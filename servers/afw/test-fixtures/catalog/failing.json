@@ -1,0 +1,42 @@
+{
+  "pluginId": "afw",
+  "pluginVersion": "0.1.0",
+  "entries": [
+    {
+      "id": "proof/line-count",
+      "revision": 1,
+      "name": "proof-line-count",
+      "resources": {
+        "playbook": "packs/proof/playbooks/line-count/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/line-count/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": ["filesystem"],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/line-count",
+      "revision": 1,
+      "name": "proof-line-count-duplicate",
+      "resources": {
+        "playbook": "packs/proof/playbooks/line-count/playbook.other.yaml",
+        "checker": "packs/proof/playbooks/line-count/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": ["filesystem"],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    }
+  ]
+}

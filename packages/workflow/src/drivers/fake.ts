@@ -1,0 +1,187 @@
+// The `fake` driver (spec section 9.1).
+//
+// A deterministic, in-process driver for the normative fixtures and the replay
+// lane. It records a **dispatch counter** to a file: one line per real
+// `dispatch()` call, so a test can assert "zero new dispatches" across a replay
+// prefix (fixture F12) and "exactly one dispatch of each operation" across two
+// racing resumes (G-E). It never makes a model call, so the fixtures run offline
+// and identically on Windows and Linux.
+//
+// Responses are scripted by prompt (or by a default function). A per-prompt
+// `delayMs` lets a fixture make one call the slowest without any wall-clock
+// dependence in the result (parallel still fills slots in input order, F5).
+
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { makeErrorEnvelope } from "@afw/mcp-kit";
+import type { CapabilityRecord, ErrorEnvelope } from "@afw/schemas";
+import { fakeTemplate } from "../capability.ts";
+import type {
+  AgentDriver,
+  CancelResult,
+  CheckerReceipt,
+  DispatchRequest,
+  DriverContext,
+  OutputSource,
+  Settlement,
+  SideEffect,
+} from "./types.ts";
+
+/** A scripted fake response. */
+export interface FakeResponse {
+  /** `value` returns a result; `failure` records an error; `skip` skips the step. */
+  readonly kind: "value" | "failure" | "skip";
+  /** The result value for `kind: "value"` (object, string or explicit null). */
+  readonly value?: unknown;
+  /** The error envelope fields for `kind: "failure"`. */
+  readonly failure?: Parameters<typeof makeErrorEnvelope>[0];
+  /** Simulated latency; affects settlement order only, never the result slot. */
+  readonly delayMs?: number;
+  /** The side-effect status to report (default `none`, or `written` with a commit). */
+  readonly sideEffect?: SideEffect;
+  /** The branch an effect landed on (for `sideEffect: "written"`). */
+  readonly branch?: string;
+  /** The commit an effect landed on (for `sideEffect: "written"`). */
+  readonly commit?: string;
+  /** The worktree checker receipt the worker produced (for `sideEffect: "written"`). */
+  readonly checkerReceipt?: CheckerReceipt;
+  /** The durable backend handle the worker produced (for `sideEffect: "written"`). */
+  readonly backendHandle?: string;
+  /** Which structured-output rung to report as the accepted source (default `repair`). */
+  readonly outputSource?: OutputSource;
+}
+
+/** Configuration for a fake driver. */
+export interface FakeDriverConfig {
+  /** A file path the dispatch counter is appended to (one line per dispatch). */
+  readonly counterPath?: string;
+  /** Scripted responses keyed by prompt. */
+  readonly responses?: Record<string, FakeResponse>;
+  /** A fallback response producer for an unscripted prompt. */
+  readonly defaultResponse?: (req: DispatchRequest) => FakeResponse;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** The deterministic in-process driver used by every offline fixture. */
+export class FakeDriver implements AgentDriver {
+  readonly id = "fake";
+  readonly version = "0.0.0";
+  private readonly config: FakeDriverConfig;
+
+  constructor(config: FakeDriverConfig = {}) {
+    this.config = config;
+  }
+
+  async capability(ctx: DriverContext): Promise<CapabilityRecord> {
+    return fakeTemplate(ctx.hostOS, ctx.model);
+  }
+
+  /** The number of dispatches recorded to the counter file so far. */
+  dispatchCount(): number {
+    const path = this.config.counterPath;
+    if (!path || !existsSync(path)) return 0;
+    const text = readFileSync(path, "utf8");
+    return text.split("\n").filter((line) => line.trim().length > 0).length;
+  }
+
+  /** The op ids recorded to the counter file, in order. */
+  dispatchedOpIds(): string[] {
+    const path = this.config.counterPath;
+    if (!path || !existsSync(path)) return [];
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  }
+
+  private recordDispatch(req: DispatchRequest): void {
+    if (this.config.counterPath) {
+      appendFileSync(this.config.counterPath, `${req.opId}\n`);
+    }
+  }
+
+  private resolveResponse(req: DispatchRequest): FakeResponse {
+    const scripted = this.config.responses?.[req.prompt];
+    if (scripted) return scripted;
+    if (this.config.defaultResponse) return this.config.defaultResponse(req);
+    // Default: free text echoing the prompt, or an object when a schema is set.
+    if (req.schema) {
+      return { kind: "value", value: { text: `fake:${req.prompt}` } };
+    }
+    return { kind: "value", value: `fake:${req.prompt}` };
+  }
+
+  async dispatch(req: DispatchRequest): Promise<Settlement> {
+    // Record the dispatch at the fake driver BEFORE any latency, so the counter
+    // reflects a dispatch that was actually issued.
+    this.recordDispatch(req);
+    const response = this.resolveResponse(req);
+    if (response.delayMs && response.delayMs > 0) {
+      await delay(response.delayMs);
+    }
+
+    const outputSource: OutputSource = response.outputSource ?? "repair";
+
+    if (response.kind === "skip") {
+      const failure = makeErrorEnvelope({
+        code: "step-skipped",
+        message: `the step for "${req.prompt}" was skipped`,
+        remediation: "re-run the step with inputs that let it produce a result",
+        retriable: true,
+      });
+      return this.failureSettlement(req, failure, outputSource, response.sideEffect);
+    }
+    if (response.kind === "failure") {
+      const failure: ErrorEnvelope = makeErrorEnvelope(
+        response.failure ?? {
+          code: "driver-terminal-failure",
+          message: `the driver terminally failed for "${req.prompt}"`,
+          remediation: "inspect the driver logs and retry the dispatch",
+          retriable: true,
+        },
+      );
+      return this.failureSettlement(req, failure, outputSource, response.sideEffect);
+    }
+
+    const sideEffect: SideEffect = response.sideEffect ?? "none";
+    return {
+      opId: req.opId,
+      outcome: "value",
+      value: response.value ?? null,
+      usage: { driver: "fake" },
+      sideEffect,
+      outputSource,
+      ...(response.branch ? { branch: response.branch } : {}),
+      ...(response.commit ? { commit: response.commit } : {}),
+      ...(response.checkerReceipt ? { checkerReceipt: response.checkerReceipt } : {}),
+      ...(response.backendHandle ? { backendHandle: response.backendHandle } : {}),
+      raw: { fake: true, prompt: req.prompt },
+    };
+  }
+
+  private failureSettlement(
+    req: DispatchRequest,
+    failure: ErrorEnvelope,
+    outputSource: OutputSource,
+    sideEffect: SideEffect = "none",
+  ): Settlement {
+    // A denied write is a real, recorded outcome: preserve `denied` (and `pending`)
+    // rather than flattening every failure to `none`, so G-C evidence survives.
+    const effect: SideEffect = sideEffect === "denied" || sideEffect === "pending" ? sideEffect : "none";
+    return {
+      opId: req.opId,
+      outcome: "failure",
+      failure,
+      usage: { driver: "fake" },
+      sideEffect: effect,
+      outputSource,
+      raw: { fake: true, prompt: req.prompt, failure: true },
+    };
+  }
+
+  async cancel(opId: string): Promise<CancelResult> {
+    return { opId, cancelled: "best-effort" };
+  }
+}

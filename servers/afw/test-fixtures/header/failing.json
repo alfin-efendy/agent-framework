@@ -1,0 +1,17 @@
+{
+  "description": "A credential-shaped MCP header must be refused: the version carries an authorization scheme token instead of a version string, and a _meta entry carries a token shaped like a JSON Web Token. The header is non-secret by contract, so both are refused and redacted.",
+  "params": {
+    "protocolVersion": "2025-06-18",
+    "clientInfo": {
+      "name": "afw-example-host",
+      "version": "Bearer afw-placeholder-value-000000000000aa"
+    },
+    "_meta": {
+      "x-afw-forwarded": "aaaaaaaa.bbbbbbbb.cccccccc"
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "refusedFields": ["client.version", "metadata"]
+  }
+}

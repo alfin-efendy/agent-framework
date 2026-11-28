@@ -1,0 +1,14 @@
+{
+  "description": "A non-secret MCP protocol/version header: a dated protocol version string and a plain host identity. Every value is accepted.",
+  "params": {
+    "protocolVersion": "2025-06-18",
+    "clientInfo": {
+      "name": "afw-example-host",
+      "version": "1.4.0"
+    }
+  },
+  "expect": {
+    "accepted": true,
+    "refusedFields": []
+  }
+}

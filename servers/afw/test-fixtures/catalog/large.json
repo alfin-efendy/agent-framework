@@ -1,0 +1,2406 @@
+{
+  "pluginId": "afw",
+  "pluginVersion": "0.1.0",
+  "entries": [
+    {
+      "id": "proof/item-000",
+      "revision": 1,
+      "name": "proof-item-000",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-000/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-000/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-001",
+      "revision": 1,
+      "name": "proof-item-001",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-001/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-001/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-002",
+      "revision": 1,
+      "name": "proof-item-002",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-002/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-002/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-003",
+      "revision": 1,
+      "name": "proof-item-003",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-003/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-003/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-004",
+      "revision": 1,
+      "name": "proof-item-004",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-004/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-004/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-005",
+      "revision": 1,
+      "name": "proof-item-005",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-005/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-005/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-006",
+      "revision": 1,
+      "name": "proof-item-006",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-006/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-006/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-007",
+      "revision": 1,
+      "name": "proof-item-007",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-007/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-007/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-008",
+      "revision": 1,
+      "name": "proof-item-008",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-008/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-008/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-009",
+      "revision": 1,
+      "name": "proof-item-009",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-009/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-009/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-010",
+      "revision": 1,
+      "name": "proof-item-010",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-010/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-010/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-011",
+      "revision": 1,
+      "name": "proof-item-011",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-011/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-011/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-012",
+      "revision": 1,
+      "name": "proof-item-012",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-012/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-012/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-013",
+      "revision": 1,
+      "name": "proof-item-013",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-013/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-013/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-014",
+      "revision": 1,
+      "name": "proof-item-014",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-014/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-014/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-015",
+      "revision": 1,
+      "name": "proof-item-015",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-015/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-015/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-016",
+      "revision": 1,
+      "name": "proof-item-016",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-016/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-016/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-017",
+      "revision": 1,
+      "name": "proof-item-017",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-017/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-017/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-018",
+      "revision": 1,
+      "name": "proof-item-018",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-018/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-018/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-019",
+      "revision": 1,
+      "name": "proof-item-019",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-019/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-019/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-020",
+      "revision": 1,
+      "name": "proof-item-020",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-020/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-020/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-021",
+      "revision": 1,
+      "name": "proof-item-021",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-021/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-021/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-022",
+      "revision": 1,
+      "name": "proof-item-022",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-022/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-022/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-023",
+      "revision": 1,
+      "name": "proof-item-023",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-023/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-023/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-024",
+      "revision": 1,
+      "name": "proof-item-024",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-024/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-024/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-025",
+      "revision": 1,
+      "name": "proof-item-025",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-025/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-025/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-026",
+      "revision": 1,
+      "name": "proof-item-026",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-026/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-026/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-027",
+      "revision": 1,
+      "name": "proof-item-027",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-027/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-027/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-028",
+      "revision": 1,
+      "name": "proof-item-028",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-028/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-028/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-029",
+      "revision": 1,
+      "name": "proof-item-029",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-029/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-029/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-030",
+      "revision": 1,
+      "name": "proof-item-030",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-030/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-030/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-031",
+      "revision": 1,
+      "name": "proof-item-031",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-031/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-031/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-032",
+      "revision": 1,
+      "name": "proof-item-032",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-032/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-032/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-033",
+      "revision": 1,
+      "name": "proof-item-033",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-033/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-033/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-034",
+      "revision": 1,
+      "name": "proof-item-034",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-034/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-034/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-035",
+      "revision": 1,
+      "name": "proof-item-035",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-035/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-035/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-036",
+      "revision": 1,
+      "name": "proof-item-036",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-036/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-036/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-037",
+      "revision": 1,
+      "name": "proof-item-037",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-037/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-037/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-038",
+      "revision": 1,
+      "name": "proof-item-038",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-038/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-038/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-039",
+      "revision": 1,
+      "name": "proof-item-039",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-039/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-039/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-040",
+      "revision": 1,
+      "name": "proof-item-040",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-040/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-040/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-041",
+      "revision": 1,
+      "name": "proof-item-041",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-041/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-041/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-042",
+      "revision": 1,
+      "name": "proof-item-042",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-042/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-042/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-043",
+      "revision": 1,
+      "name": "proof-item-043",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-043/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-043/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-044",
+      "revision": 1,
+      "name": "proof-item-044",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-044/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-044/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-045",
+      "revision": 1,
+      "name": "proof-item-045",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-045/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-045/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-046",
+      "revision": 1,
+      "name": "proof-item-046",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-046/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-046/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-047",
+      "revision": 1,
+      "name": "proof-item-047",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-047/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-047/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-048",
+      "revision": 1,
+      "name": "proof-item-048",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-048/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-048/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-049",
+      "revision": 1,
+      "name": "proof-item-049",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-049/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-049/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-050",
+      "revision": 1,
+      "name": "proof-item-050",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-050/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-050/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-051",
+      "revision": 1,
+      "name": "proof-item-051",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-051/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-051/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-052",
+      "revision": 1,
+      "name": "proof-item-052",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-052/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-052/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-053",
+      "revision": 1,
+      "name": "proof-item-053",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-053/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-053/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-054",
+      "revision": 1,
+      "name": "proof-item-054",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-054/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-054/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-055",
+      "revision": 1,
+      "name": "proof-item-055",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-055/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-055/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-056",
+      "revision": 1,
+      "name": "proof-item-056",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-056/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-056/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-057",
+      "revision": 1,
+      "name": "proof-item-057",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-057/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-057/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-058",
+      "revision": 1,
+      "name": "proof-item-058",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-058/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-058/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-059",
+      "revision": 1,
+      "name": "proof-item-059",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-059/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-059/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-060",
+      "revision": 1,
+      "name": "proof-item-060",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-060/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-060/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-061",
+      "revision": 1,
+      "name": "proof-item-061",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-061/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-061/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-062",
+      "revision": 1,
+      "name": "proof-item-062",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-062/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-062/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-063",
+      "revision": 1,
+      "name": "proof-item-063",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-063/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-063/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-064",
+      "revision": 1,
+      "name": "proof-item-064",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-064/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-064/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-065",
+      "revision": 1,
+      "name": "proof-item-065",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-065/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-065/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-066",
+      "revision": 1,
+      "name": "proof-item-066",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-066/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-066/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-067",
+      "revision": 1,
+      "name": "proof-item-067",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-067/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-067/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-068",
+      "revision": 1,
+      "name": "proof-item-068",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-068/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-068/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-069",
+      "revision": 1,
+      "name": "proof-item-069",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-069/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-069/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-070",
+      "revision": 1,
+      "name": "proof-item-070",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-070/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-070/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-071",
+      "revision": 1,
+      "name": "proof-item-071",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-071/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-071/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-072",
+      "revision": 1,
+      "name": "proof-item-072",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-072/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-072/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-073",
+      "revision": 1,
+      "name": "proof-item-073",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-073/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-073/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-074",
+      "revision": 1,
+      "name": "proof-item-074",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-074/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-074/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-075",
+      "revision": 1,
+      "name": "proof-item-075",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-075/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-075/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-076",
+      "revision": 1,
+      "name": "proof-item-076",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-076/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-076/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-077",
+      "revision": 1,
+      "name": "proof-item-077",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-077/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-077/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-078",
+      "revision": 1,
+      "name": "proof-item-078",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-078/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-078/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-079",
+      "revision": 1,
+      "name": "proof-item-079",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-079/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-079/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-080",
+      "revision": 1,
+      "name": "proof-item-080",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-080/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-080/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-081",
+      "revision": 1,
+      "name": "proof-item-081",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-081/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-081/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-082",
+      "revision": 1,
+      "name": "proof-item-082",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-082/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-082/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-083",
+      "revision": 1,
+      "name": "proof-item-083",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-083/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-083/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-084",
+      "revision": 1,
+      "name": "proof-item-084",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-084/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-084/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-085",
+      "revision": 1,
+      "name": "proof-item-085",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-085/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-085/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-086",
+      "revision": 1,
+      "name": "proof-item-086",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-086/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-086/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-087",
+      "revision": 1,
+      "name": "proof-item-087",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-087/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-087/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-088",
+      "revision": 1,
+      "name": "proof-item-088",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-088/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-088/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-089",
+      "revision": 1,
+      "name": "proof-item-089",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-089/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-089/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-090",
+      "revision": 1,
+      "name": "proof-item-090",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-090/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-090/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-091",
+      "revision": 1,
+      "name": "proof-item-091",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-091/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-091/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-092",
+      "revision": 1,
+      "name": "proof-item-092",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-092/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-092/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-093",
+      "revision": 1,
+      "name": "proof-item-093",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-093/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-093/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-094",
+      "revision": 1,
+      "name": "proof-item-094",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-094/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-094/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-095",
+      "revision": 1,
+      "name": "proof-item-095",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-095/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-095/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-096",
+      "revision": 1,
+      "name": "proof-item-096",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-096/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-096/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-097",
+      "revision": 1,
+      "name": "proof-item-097",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-097/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-097/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-098",
+      "revision": 1,
+      "name": "proof-item-098",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-098/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-098/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-099",
+      "revision": 1,
+      "name": "proof-item-099",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-099/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-099/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-100",
+      "revision": 1,
+      "name": "proof-item-100",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-100/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-100/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-101",
+      "revision": 1,
+      "name": "proof-item-101",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-101/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-101/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-102",
+      "revision": 1,
+      "name": "proof-item-102",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-102/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-102/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-103",
+      "revision": 1,
+      "name": "proof-item-103",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-103/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-103/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-104",
+      "revision": 1,
+      "name": "proof-item-104",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-104/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-104/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-105",
+      "revision": 1,
+      "name": "proof-item-105",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-105/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-105/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-106",
+      "revision": 1,
+      "name": "proof-item-106",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-106/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-106/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-107",
+      "revision": 1,
+      "name": "proof-item-107",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-107/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-107/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-108",
+      "revision": 1,
+      "name": "proof-item-108",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-108/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-108/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-109",
+      "revision": 1,
+      "name": "proof-item-109",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-109/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-109/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-110",
+      "revision": 1,
+      "name": "proof-item-110",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-110/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-110/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-111",
+      "revision": 1,
+      "name": "proof-item-111",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-111/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-111/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-112",
+      "revision": 1,
+      "name": "proof-item-112",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-112/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-112/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-113",
+      "revision": 1,
+      "name": "proof-item-113",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-113/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-113/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-114",
+      "revision": 1,
+      "name": "proof-item-114",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-114/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-114/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-115",
+      "revision": 1,
+      "name": "proof-item-115",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-115/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-115/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-116",
+      "revision": 1,
+      "name": "proof-item-116",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-116/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-116/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-117",
+      "revision": 1,
+      "name": "proof-item-117",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-117/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-117/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-118",
+      "revision": 1,
+      "name": "proof-item-118",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-118/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-118/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    },
+    {
+      "id": "proof/item-119",
+      "revision": 1,
+      "name": "proof-item-119",
+      "resources": {
+        "playbook": "packs/proof/playbooks/item-119/playbook.afw.yaml",
+        "checker": "packs/proof/playbooks/item-119/scripts/check.mjs",
+        "workflow": null,
+        "variants": []
+      },
+      "requires": [
+        "filesystem"
+      ],
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      }
+    }
+  ]
+}
