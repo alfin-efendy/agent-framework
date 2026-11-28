@@ -1,0 +1,14 @@
+{
+  "name": "@afw/plugin-afw",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Source of the proof plugin (afw): one entrypoint, the proof pack with the proof/line-count playbook and its deterministic checker, the shared hook, the pack manifest and the MCP declaration. Turned into the committed targets by @afw/build.",
+  "scripts": {
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@afw/schemas": "workspace:*"
+  }
+}

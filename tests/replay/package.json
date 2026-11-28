@@ -1,0 +1,15 @@
+{
+  "name": "@afw/tests-replay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Recorded journals for strict-prefix replay: zero-repeat-dispatch at a fault point, racing resumes, changed-writer/unchanged-reader and the crash-after-effect cases.",
+  "scripts": {
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@afw/schemas": "workspace:*",
+    "@afw/workflow": "workspace:*"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@afw/tests-gate",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Support for the exit-gate runner: the gate-report assembly, the combined capability-record set and the CI-config assertions. Consumes the acceptance runner.",
+  "scripts": {
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@afw/schemas": "workspace:*",
+    "@afw/workflow": "workspace:*"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "@afw/build",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "The per-target generator framework: the portable and opencode emitters, the generated catalog, loader-contract pieces, and the afw build / afw build --check drift check.",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@afw/schemas": "workspace:*",
+    "yaml": "2.9.1"
+  }
+}

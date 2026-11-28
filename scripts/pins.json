@@ -1,0 +1,31 @@
+{
+  "$note": "Single source of truth for every version pin: npm dependencies, harness-CLI versions and model ids. Read by CI and by the capability-record fixtures. Each pin carries a one-line note. npm dependencies are pinned to exact versions; harness-CLI versions and model ids are chosen past a short post-release cool-down and pinned on the first green gate (see OQ2).",
+  "toolchain": {
+    "bun": { "version": ">=1.4.0", "ci": "1.4.1", "note": "Runtime, package manager and test runner. `version` is the supported floor the workspace targets (engines field); `ci` is the exact version provisioned by setup-bun in both workflows and the one that wrote the committed bun.lock. The two are recorded separately so the floor and the pinned CI build do not drift." }
+  },
+  "dependencies": {
+    "typescript": { "version": "5.9.3", "note": "Type checking only (Bun runs TS directly); latest 5.x line for broad ecosystem compatibility." },
+    "@types/node": { "version": "24.19.4", "note": "Node 24 LTS-line type definitions for node: APIs used in scripts and drivers." },
+    "@types/bun": { "version": "1.4.5", "note": "Bun global and API type definitions, aligned with the Bun 1.4.x line." },
+    "yaml": { "version": "2.9.1", "note": "YAML to JSON parsing for authored *.afw.yaml formats, the generator, the checks and the repo-shape check." },
+    "ajv": { "version": "8.20.0", "note": "JSON Schema validator; the 2020-12 build (Ajv2020) backs @afw/schemas strict-mode validation." },
+    "ajv-formats": { "version": "3.0.1", "note": "Format assertions (date-time, uri, etc.) for the schema validator." },
+    "json-schema-to-typescript": { "version": "16.0.0", "note": "Generates the committed TS types from the JSON Schemas so the schema stays the single source of truth; a drift check compares against a fresh generation." },
+    "@modelcontextprotocol/sdk": { "version": "1.32.2", "note": "Model Context Protocol SDK; backs the MCP kit tool surface and the fixture server's stdio transport." },
+    "quickjs-emscripten-core": { "version": "0.32.0", "note": "QuickJS WebAssembly bindings core (no bundled wasm); hosts the workflow-script sandbox with memory and interrupt limits." },
+    "@jitl/quickjs-ng-wasmfile-release-sync": { "version": "0.32.0", "note": "The QuickJS-NG release, sync, separate-wasm variant loaded into quickjs-emscripten-core; the real isolation boundary for the workflow script." },
+    "execa": { "version": "10.2.1", "note": "Cross-platform process-spawn helper for the harness-CLI drivers (env injection, cwd, stdio control) on Windows and Linux." }
+  },
+  "harnesses": {
+    "$note": "Harness CLI versions. `claude` and `opencode` are pinned now because they are provisioned and version-checked by CI: `claude` supplies the offline manifest validator (`claude plugin validate`) that the hosted aggregate runs over the committed targets on both platforms, and both drive the harness-dependent loader and acceptance suites on the self-hosted Windows nightly runner. The install source is npm. `codex` stays unpinned: it is off the five-gate critical path (a separate capability-record probe) and is pinned in the phase that first provisions its lane. OQ2 tracks the fast model ids per harness.",
+    "claude": { "version": "2.1.314", "package": "@anthropic-ai/claude-code", "note": "Claude Code CLI (native driver, portable loader reference, and the offline `claude plugin validate` manifest validator provisioned and version-checked in hosted CI)." },
+    "opencode": { "version": "2.2.5", "package": "@opencode/cli", "note": "OpenCode CLI (ACP driver and opencode-target loader); provisioned on the self-hosted Windows nightly runner for the loader and acceptance suites." },
+    "codex": { "version": null, "note": "Codex CLI (second native-driver capability-record fixture, off the gate critical path); pinned in the phase that provisions its lane." }
+  },
+  "models": {
+    "$note": "One cheap/fast model id per harness for the proof, pinned on the first green gate; exact ids change and are confirmed under OQ2 before any paid run.",
+    "claude": { "id": null, "note": "Fast tier for Claude Code; confirm exact id (OQ2)." },
+    "opencode": { "id": null, "note": "Fast tier for the OpenCode ACP provider; confirm exact id (OQ2)." },
+    "codex": { "id": null, "note": "Fast tier for Codex; confirm exact id (OQ2)." }
+  }
+}

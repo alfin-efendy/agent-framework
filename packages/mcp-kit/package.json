@@ -1,0 +1,22 @@
+{
+  "name": "@afw/mcp-kit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "The MCP kit core: typed contract registry, error envelope, outcome taxonomy, summary-first paging, argument aliasing and the portable schema-dialect lint.",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "lint": "bun run src/lint.ts"
+  },
+  "dependencies": {
+    "@afw/schemas": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}

@@ -1,0 +1,19 @@
+# Force LF line endings for every text file, on every platform.
+# A static check (packages/checks) fails on CRLF in tracked text.
+* text=auto eol=lf
+
+# Binary assets: never normalize, never diff as text.
+*.wasm binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.woff binary
+*.woff2 binary
+
+# The lockfile is text with LF; keep it diffable.
+bun.lock text eol=lf

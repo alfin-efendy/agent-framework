@@ -1,0 +1,149 @@
+name: CI
+
+# One aggregate gate, Windows + Linux, offline only. No workflow-level path filters:
+# a skipped required workflow must leave the check pending, never green. Hosted
+# runners have no agent harnesses, so only the OFFLINE suites run here (schema,
+# mcp-kit, build unit tests, static checks, fake-driver runtime fixtures, catalog
+# byte-parity, replay) plus the one offline manifest validator that CAN be installed
+# on a hosted runner (`claude plugin validate`). The harness-dependent loader and
+# acceptance suites run on the self-hosted Windows nightly runner (nightly.yml).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The matrix leg: offline Tier 0 static checks + offline Tier 1 package/conformance
+  # suites + the offline manifest validator, run with a frozen install on both
+  # platforms. There is no `runner.*` in job-level env (that context is not available
+  # there); the work root is resolved in an early step and written to $GITHUB_ENV.
+  gate:
+    name: gate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # The exact CI Bun version (scripts/pins.json toolchain.bun.ci), kept
+          # separate from the supported floor (toolchain.bun.version).
+          bun-version: 1.4.1
+
+      - name: Resolve and export the work-root / cache / temp contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Route the work root, Bun install cache and all temp OFF the system drive,
+          # under the runner's own scratch area (RUNNER_TEMP — on hosted runners this
+          # is off the system drive). Supply it explicitly (Windows never auto-derives)
+          # and let env-bootstrap validate it and write AFW_WORK_ROOT,
+          # BUN_INSTALL_CACHE_DIR, TMPDIR, TEMP and TMP to $GITHUB_ENV for every later
+          # step, BEFORE the frozen install.
+          root="${RUNNER_TEMP//\\//}/afw-work"
+          mkdir -p "$root"
+          AFW_WORK_ROOT="$root" bun run scripts/env-bootstrap.ts --github-env
+
+      - name: Install dependencies (frozen)
+        run: bun ci
+
+      - name: Run the offline mandatory suites (per-suite accounting)
+        shell: bash
+        run: |
+          set -uo pipefail
+          RESULTS="${RUNNER_TEMP//\\//}/afw-ci-results.txt"
+          : > "$RESULTS"
+          run_suite () {
+            id="$1"; probe="$2"; shift 2
+            if [ ! -e "$probe" ]; then
+              echo "$id=unsupported" >> "$RESULTS"; echo "suite $id: MISSING path $probe"; return
+            fi
+            if "$@"; then echo "$id=pass" >> "$RESULTS"; else echo "$id=fail" >> "$RESULTS"; fi
+          }
+          run_suite tier0               packages/checks            bun run ci:tier0
+          run_suite schemas             packages/schemas           bun test packages/schemas
+          run_suite mcp-kit             packages/mcp-kit           bun test packages/mcp-kit
+          run_suite build               packages/build             bun test packages/build
+          run_suite server              servers/afw                bun test servers/afw
+          run_suite plugin              plugins/afw                bun test plugins/afw
+          run_suite cli                 packages/cli               bun test packages/cli
+          run_suite workflow            packages/workflow          bun test packages/workflow
+          run_suite conformance-runtime tests/conformance/runtime  bun test tests/conformance/runtime
+          run_suite conformance-targets tests/conformance/targets  bun test tests/conformance/targets
+          run_suite replay             tests/replay                bun test tests/replay
+          echo "---- offline suite results ----"; cat "$RESULTS"
+
+      - name: Provision and version-check the offline manifest validator, then validate the committed target
+        shell: bash
+        run: |
+          set -uo pipefail
+          RESULTS="${RUNNER_TEMP//\\//}/afw-ci-results.txt"
+          PIN=$(bun -e 'const f=await Bun.file("scripts/pins.json").json(); process.stdout.write((f.harnesses&&f.harnesses.claude&&f.harnesses.claude.version)||"")')
+          PKG=$(bun -e 'const f=await Bun.file("scripts/pins.json").json(); process.stdout.write((f.harnesses&&f.harnesses.claude&&f.harnesses.claude.package)||"@anthropic-ai/claude-code")')
+          if [ -z "$PIN" ]; then echo "validator-claude=unsupported" >> "$RESULTS"; echo "claude validator pin missing in scripts/pins.json"; exit 0; fi
+          if ! npm install -g "$PKG@$PIN"; then echo "validator-claude=unsupported" >> "$RESULTS"; echo "claude install failed"; exit 0; fi
+          HAVE=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          if [ "$HAVE" != "$PIN" ]; then echo "validator-claude=unsupported" >> "$RESULTS"; echo "claude version '$HAVE' != pinned '$PIN'"; exit 0; fi
+          if [ ! -e targets/portable/afw ]; then echo "validator-claude=fail" >> "$RESULTS"; echo "committed targets/portable/afw is missing"; exit 0; fi
+          if claude plugin validate --strict targets/portable/afw; then
+            echo "validator-claude=pass" >> "$RESULTS"
+          else
+            echo "validator-claude=fail" >> "$RESULTS"
+          fi
+          echo "---- validator result ----"; cat "$RESULTS"
+
+      - name: Require an explicit pass for every mandatory suite and validator (fail closed)
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          RESULTS="${RUNNER_TEMP//\\//}/afw-ci-results.txt"
+          # The mandatory offline coverage every hosted matrix leg must report, per OS.
+          # Harness-dependent loader/acceptance suites are NOT hosted; they run on the
+          # self-hosted Windows nightly runner and are never counted as passed here.
+          MANDATORY="tier0 schemas mcp-kit build server plugin cli workflow conformance-runtime conformance-targets replay validator-claude"
+          if [ ! -f "$RESULTS" ]; then echo "no suite results recorded -> fail closed"; exit 1; fi
+          fail=0
+          for id in $MANDATORY; do
+            line=$(grep -E "^$id=" "$RESULTS" | tail -1 || true)
+            if [ -z "$line" ]; then echo "MISSING mandatory result: $id"; fail=1; continue; fi
+            status="${line#*=}"
+            case "$status" in
+              pass) echo "OK     $id" ;;
+              *)    echo "REJECT $id=$status (missing/skipped/unsupported/failed)"; fail=1 ;;
+            esac
+          done
+          if [ "$fail" != 0 ]; then echo "matrix leg failed: missing mandatory coverage"; exit 1; fi
+          echo "all mandatory offline suites + validator passed on ${RUNNER_OS}"
+
+  # The single aggregate gate: the only required check. It fails unless EVERY matrix
+  # leg (every platform) succeeded, so missing mandatory coverage on either OS can
+  # never pass.
+  aggregate:
+    name: aggregate gate
+    needs: [gate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every matrix leg to have succeeded
+        run: |
+          result="${{ needs.gate.result }}"
+          echo "matrix gate result: $result"
+          if [ "$result" != "success" ]; then
+            echo "aggregate gate failed: a mandatory suite was missing, skipped, unsupported or failed"
+            exit 1
+          fi

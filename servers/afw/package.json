@@ -1,0 +1,25 @@
+{
+  "name": "@afw/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "The fixture MCP server built on the MCP kit: proof_ping, proof_fail and proof_catalog over stdio, the non-secret MCP protocol/version header record, and the mount point for the runtime's supervisor MCP handlers via the registration/mounting contract.",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "afw-server": "./src/server.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@afw/mcp-kit": "workspace:*",
+    "@afw/schemas": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}

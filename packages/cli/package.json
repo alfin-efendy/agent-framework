@@ -1,0 +1,25 @@
+{
+  "name": "@afw/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "The minimal afw CLI for the proof: build, build --check, run, status, resume, stop. build delegates to @afw/build; the control verbs drive the @afw/workflow supervisor.",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "afw": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@afw/build": "workspace:*",
+    "@afw/schemas": "workspace:*",
+    "@afw/workflow": "workspace:*"
+  }
+}

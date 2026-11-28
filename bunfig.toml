@@ -1,0 +1,20 @@
+# Bun configuration for the agent-framework workspace.
+# Installs are frozen in CI (`bun ci`); the one bootstrap install that writes
+# bun.lock is T1's alone. The install cache and temp directories are routed off
+# the system drive by scripts/env-bootstrap.ts (BUN_INSTALL_CACHE_DIR / TMPDIR
+# under $AFW_WORK_ROOT); no absolute path is committed here.
+
+[install]
+# Keep the committed lockfile authoritative; CI uses `bun ci`.
+exact = true
+
+[test]
+# Keep the paid, authenticated acceptance suite and the generated install roots
+# out of a bare `bun test`. The dedicated acceptance runner
+# (tests/acceptance/run.ts) imports its gate modules directly, so this exclusion
+# never hides it. `ci:tier1` additionally selects the offline suites explicitly.
+pathIgnorePatterns = [
+  "tests/acceptance/**",
+  "targets/**",
+  "**/node_modules/**"
+]

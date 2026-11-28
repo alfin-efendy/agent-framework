@@ -1,0 +1,44 @@
+# Dependencies (installed on the system drive, but never committed and kept small).
+node_modules/
+
+# Build and generated OUTPUT only. Never a source directory: the @afw/build
+# workspace lives at packages/build/ and is tracked. Scope the ignore to emitted
+# output so a directory named "build" that holds source is never excluded.
+#   - TypeScript emits nothing (noEmit in tsconfig.base.json);
+#   - the generator writes the committed targets/ (NOT ignored) and temporary
+#     output under the external work root (below);
+#   - any package-local build output lands in a dist/ directory, matched by **/dist/.
+dist/
+**/dist/
+*.tsbuildinfo
+
+# The external work root holds all heavy/generated-at-runtime state. It lives
+# OUTSIDE the repository and off the system drive and is addressed only through the
+# AFW_WORK_ROOT environment variable (env-bootstrap rejects an in-tree root), so no
+# absolute path is committed here. These sentinels are anchored to the repository
+# root with a leading slash, so they can never match a nested source directory that
+# happens to share the name (for example a future packages/*/runs/ source folder).
+/work-root/
+/.afw-work/
+/runs/
+/worktrees/
+/homes/
+
+# Local caches and coverage output (generated, never source).
+.cache/
+.bun/
+coverage/
+*.log
+
+# Local, uncommitted forbidden-names plaintext list (only the SHA-256 fingerprints
+# in scripts/forbidden-names.sha256 are committed; the plaintext is kept out).
+forbidden-names.txt
+*.forbidden-names.txt
+
+# OS / editor noise.
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/*
+!.vscode/extensions.json

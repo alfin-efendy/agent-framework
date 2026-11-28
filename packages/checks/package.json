@@ -1,0 +1,25 @@
+{
+  "name": "@afw/checks",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "The always-on Tier 0 static checks exposed as the afw-checks CLI: frontmatter/schema, name=folder, description limits, size budgets, links, shell lint, secrets, licences/provenance, pinned-knowledge hashes, instruction-contract lint, forbidden-names, line endings, static risk scan and the afw build --check drift lane.",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "afw-checks": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@afw/build": "workspace:*",
+    "@afw/schemas": "workspace:*",
+    "yaml": "2.9.1"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "@afw/tests-acceptance",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "The five exit-gate acceptance checks (G-A..G-E), the dedicated acceptance runner and the reproducible capability probes. Authenticated, real-harness; runs only on the designated Windows runner.",
+  "scripts": {
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@afw/build": "workspace:*",
+    "@afw/cli": "workspace:*",
+    "@afw/schemas": "workspace:*",
+    "@afw/server": "workspace:*",
+    "@afw/workflow": "workspace:*"
+  }
+}

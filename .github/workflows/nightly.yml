@@ -1,0 +1,82 @@
+name: Nightly real-harness acceptance
+
+# The authenticated, paid real-harness exit gate (G-A..G-E) and the harness-dependent
+# loader conformance run ONLY on the designated self-hosted Windows runner, never in
+# hosted CI by default. They need harness logins / API keys in isolated homes and
+# AFW_WORK_ROOT on an external drive, and the gate result is recorded with evidence
+# level `local-verified` (open question OQ1).
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: real-harness acceptance + gate
+    # The designated self-hosted Windows runner (labels, not a machine path). The
+    # runner supplies AFW_WORK_ROOT as a repository/organization variable pointing at
+    # an external drive; no machine-specific absolute path is committed here. `vars.*`
+    # (unlike `runner.*`) is available in job-level env.
+    runs-on: [self-hosted, windows, afw-gate]
+    env:
+      AFW_WORK_ROOT: ${{ vars.AFW_WORK_ROOT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.1
+
+      - name: Resolve and export the work-root / cache / temp contract
+        # env-bootstrap validates the supplied external AFW_WORK_ROOT (exists,
+        # writable, off the system drive, verifiable volume, outside the repo) and
+        # writes AFW_WORK_ROOT, BUN_INSTALL_CACHE_DIR, TMPDIR, TEMP and TMP to
+        # $GITHUB_ENV for every later step. It fails closed if the variable is unset.
+        run: bun run scripts/env-bootstrap.ts --github-env
+
+      - name: Install dependencies (frozen)
+        run: bun ci
+
+      - name: Mandatory capability probe (establish the worker execution boundary)
+        # Required step on its own: the restricted gates (G-B/C/D) depend on the
+        # observed enforcement + executionBoundary this fills. A failure here fails
+        # the run before any paid gate.
+        run: bun run probe:capabilities
+
+      - name: Independent Codex cross-model probe (off the critical path)
+        # Recorded separately and never on the critical path: its failure must not
+        # skip the gate, so it cannot fail the job.
+        continue-on-error: true
+        run: bun run probe:codex
+
+      - name: Loader-contract conformance (committed targets, offline provider)
+        # Harness-dependent; runs here (not hosted). Installs the committed targets
+        # into isolated harness homes and drives the scripted offline provider.
+        run: bun run gate:loader
+
+      - name: Full exit gate (G-A..G-E) with the independent verification record
+        # Invoked ONCE for the nightly run; `gate` reuses the acceptance runner, so
+        # the five checks are not run twice.
+        id: gate
+        run: bun run gate
+
+      - name: Upload the gate report (required when the gate executed)
+        if: ${{ always() && steps.gate.outcome != 'skipped' && steps.gate.outcome != 'cancelled' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gate-report
+          path: gate-report.json
+          if-no-files-found: error
+
+      - name: Require the gate report to exist when the gate executed
+        if: ${{ always() && steps.gate.outcome != 'skipped' && steps.gate.outcome != 'cancelled' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f gate-report.json || { echo "gate executed but produced no gate-report.json"; exit 1; }
+          echo "gate report present"

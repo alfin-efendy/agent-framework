@@ -1,0 +1,26 @@
+{
+  "name": "@afw/workflow",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "The minimal workflow runtime slice: AgentDriver interface and drivers, the QuickJS-NG WebAssembly sandbox, supervisor, append-only journal with strict-prefix replay, grant/permission policy, worktree manager, structured-output ladder and supervisor MCP handlers.",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@afw/build": "workspace:*",
+    "@afw/mcp-kit": "workspace:*",
+    "@afw/schemas": "workspace:*",
+    "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
+    "execa": "10.2.1",
+    "quickjs-emscripten-core": "0.32.0",
+    "yaml": "2.9.1"
+  }
+}

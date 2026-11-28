@@ -1,0 +1,21 @@
+{
+  "name": "@afw/tests-conformance",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Tier 1 conformance harness: loader-contract fixtures, the runtime fixture slice, the committed targets integration and the catalog byte-parity check. No model calls.",
+  "scripts": {
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@afw/build": "workspace:*",
+    "@afw/cli": "workspace:*",
+    "@afw/mcp-kit": "workspace:*",
+    "@afw/plugin-afw": "workspace:*",
+    "@afw/schemas": "workspace:*",
+    "@afw/server": "workspace:*",
+    "@afw/workflow": "workspace:*",
+    "yaml": "2.9.1"
+  }
+}
