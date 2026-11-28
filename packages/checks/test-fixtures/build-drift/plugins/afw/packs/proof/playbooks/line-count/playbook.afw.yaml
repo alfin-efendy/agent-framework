@@ -1,0 +1,38 @@
+# The proof/line-count playbook (validated by @afw/schemas `playbook`).
+id: proof/line-count
+revision: 1
+
+inputs:
+  type: object
+  additionalProperties: false
+  required:
+    - file
+  properties:
+    file:
+      type: string
+      minLength: 1
+      description: Path to the file whose lines are counted.
+
+output:
+  type: object
+  additionalProperties: false
+  required:
+    - lines
+  properties:
+    lines:
+      type: integer
+      minimum: 0
+      description: The verified number of lines in the file.
+
+evidenceLevel: verified
+
+invocationPolicy:
+  approval: false
+  crossModelReview: false
+  isolation: false
+  spendReservation: false
+
+checker:
+  script: scripts/check.mjs
+  contract: node <script> --input <json> --artifact <path>
+  selfTest: true

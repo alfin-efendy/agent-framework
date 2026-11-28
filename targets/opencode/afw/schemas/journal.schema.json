@@ -1,0 +1,410 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JournalRecord",
+  "description": "Validates one runs/<id>/journal.jsonl record. Record kinds per spec section 9.5, including the Phase 3 scaffold-base/scaffold-text kinds reserved now so replay ordering stays forward-compatible.",
+  "type": "object",
+  "required": ["kind"],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": [
+        "run-open",
+        "dispatch",
+        "settle",
+        "reconcile",
+        "scaffold-base",
+        "scaffold-text"
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/runOpen" },
+    { "$ref": "#/$defs/dispatch" },
+    { "$ref": "#/$defs/settle" },
+    { "$ref": "#/$defs/reconcile" },
+    { "$ref": "#/$defs/scaffoldBase" },
+    { "$ref": "#/$defs/scaffoldText" }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "jsonValue": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "null" },
+        { "type": "array", "items": { "$ref": "#/$defs/jsonValue" } },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+        }
+      ],
+      "description": "Any JSON value (object, array, string, number, boolean or null)."
+    },
+    "grantLevel": {
+      "type": "string",
+      "enum": ["read-only", "workspace-write", "full"]
+    },
+    "grant": {
+      "type": "object",
+      "required": ["level", "tools", "network"],
+      "properties": {
+        "level": { "$ref": "#/$defs/grantLevel" },
+        "tools": {
+          "type": "object",
+          "required": ["allow", "deny"],
+          "properties": {
+            "allow": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Allowed tool families (explicit empty array when none are added)."
+            },
+            "deny": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Denied tool families (explicit empty array when none are removed)."
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "network": {
+          "type": "string",
+          "enum": ["off", "broker-only", "on"],
+          "description": "Network restriction of the grant (section 9.6)."
+        }
+      },
+      "unevaluatedProperties": false,
+      "description": "A grant as level plus the tool allow/deny and network restrictions of section 9.6, not a bare level."
+    },
+    "scriptIdentity": {
+      "type": "object",
+      "required": ["id", "hash"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "hash": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "checkerReceipt": {
+      "type": "object",
+      "required": ["outcome", "evidenceLevel", "revision", "digest"],
+      "properties": {
+        "outcome": { "type": "string", "minLength": 1 },
+        "evidenceLevel": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "digest": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "resultToolReceipt": {
+      "type": "object",
+      "required": ["attemptId", "outputDigest"],
+      "properties": {
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The single accepted attempt the result-tool submission was bound to (section 9.7)."
+        },
+        "outputDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "SHA-256 over the accepted output bytes."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "durableReceipt": {
+      "type": "object",
+      "required": ["branch", "commit", "checkerReceipt"],
+      "properties": {
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "minLength": 1 },
+        "checkerReceipt": { "$ref": "#/$defs/checkerReceipt" }
+      },
+      "unevaluatedProperties": false,
+      "description": "The durable operation-bound receipt a crash-after-effect op reconciles from: branch, commit and the worktree checker receipt (section 9.5)."
+    },
+    "runOpen": {
+      "type": "object",
+      "required": [
+        "kind",
+        "runId",
+        "script",
+        "args",
+        "argsIdentity",
+        "callerGrant",
+        "projectPolicy",
+        "resolvedGrant",
+        "runCapabilityDigest"
+      ],
+      "properties": {
+        "kind": { "const": "run-open" },
+        "runId": { "type": "string", "minLength": 1 },
+        "script": { "$ref": "#/$defs/scriptIdentity" },
+        "args": {
+          "$ref": "#/$defs/jsonValue",
+          "description": "The args passed verbatim to the script, recorded so replay reproduces them (F9)."
+        },
+        "argsIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Hash identity of the args passed to the script."
+        },
+        "callerGrant": {
+          "$ref": "#/$defs/grant",
+          "description": "Trusted evidence of the caller's own grant."
+        },
+        "projectPolicy": {
+          "$ref": "#/$defs/grant",
+          "description": "Project policy read once from the trusted on-disk afw.policy.yaml."
+        },
+        "resolvedGrant": {
+          "$ref": "#/$defs/grant",
+          "description": "The effective grant: intersection(caller ceiling, project policy, requested), with its tool and network restrictions preserved."
+        },
+        "runCapabilityDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the minted run capability; cannot be derived from the run id."
+        },
+        "parentRunId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a child run: the parent run id bound to the child credential (required together with childCredentialDigest)."
+        },
+        "childCredentialDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a child run: digest of the supervisor-issued, parent-bound child credential (required together with parentRunId)."
+        }
+      },
+      "dependentRequired": {
+        "parentRunId": ["childCredentialDigest"],
+        "childCredentialDigest": ["parentRunId"]
+      }
+    },
+    "dispatch": {
+      "type": "object",
+      "required": [
+        "kind",
+        "opId",
+        "callIdentity",
+        "driver",
+        "driverVersion",
+        "model",
+        "effort",
+        "prompt",
+        "options",
+        "attachments",
+        "worktree"
+      ],
+      "properties": {
+        "kind": { "const": "dispatch" },
+        "opId": { "type": "string", "minLength": 1 },
+        "callIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical call identity: position in the call structure."
+        },
+        "driver": { "type": "string", "minLength": 1 },
+        "driverVersion": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string" },
+        "options": {
+          "type": "object",
+          "description": "Resolved dispatch options (explicit empty object when none apply)."
+        },
+        "attachments": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Resolved attachments (explicit empty array when none)."
+        },
+        "worktree": {
+          "type": "object",
+          "required": ["path", "baseCommit", "owner"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "baseCommit": { "type": "string", "minLength": 1 },
+            "owner": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Recorded worktree ownership, written before dispatch (section 9.6)."
+            }
+          },
+          "unevaluatedProperties": false
+        }
+      }
+    },
+    "settle": {
+      "type": "object",
+      "required": [
+        "kind",
+        "opId",
+        "usage",
+        "sideEffect",
+        "outputSource",
+        "settlementOrder"
+      ],
+      "properties": {
+        "kind": { "const": "settle" },
+        "opId": { "type": "string", "minLength": 1 },
+        "value": {
+          "$ref": "#/$defs/jsonValue",
+          "description": "The validated result for a success: a structured object, a plain-text string, or an explicit null (all preserved). Cached only after full host validation."
+        },
+        "failure": {
+          "$ref": "error-envelope.schema.json",
+          "description": "The canonical error envelope for a failure settlement (no separate copy)."
+        },
+        "usage": { "type": "object" },
+        "nativeSessionId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "minLength": 1 },
+        "sideEffect": {
+          "type": "string",
+          "enum": ["none", "written", "denied", "pending"]
+        },
+        "outputSource": {
+          "type": "string",
+          "enum": ["native", "result-tool", "repair"],
+          "description": "The accepted structured-output source (section 9.7); recorded for every settle, success or failure."
+        },
+        "settlementOrder": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Settlement order visible to the script."
+        },
+        "resultToolReceipt": {
+          "$ref": "#/$defs/resultToolReceipt",
+          "description": "The attempt-bound result-tool receipt; required when outputSource is result-tool (section 9.7)."
+        }
+      },
+      "oneOf": [
+        {
+          "properties": { "value": true, "failure": false },
+          "required": ["value"],
+          "description": "A success settlement: a value (structured object, plain-text string or explicit null) and no failure."
+        },
+        {
+          "properties": { "value": false, "failure": true },
+          "required": ["failure"],
+          "description": "A failure settlement: the canonical error envelope and no value."
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "outputSource": { "const": "result-tool" } },
+            "required": ["outputSource"]
+          },
+          "then": {
+            "properties": { "resultToolReceipt": true },
+            "required": ["resultToolReceipt"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "sideEffect": { "const": "written" } },
+            "required": ["sideEffect"]
+          },
+          "then": {
+            "properties": { "branch": true, "commit": true },
+            "required": ["branch", "commit"],
+            "description": "A settlement that produced an effect carries the branch and commit evidence the supervisor verified (section 9.5)."
+          }
+        }
+      ]
+    },
+    "reconcile": {
+      "type": "object",
+      "required": ["kind", "opId", "resolution"],
+      "properties": {
+        "kind": { "const": "reconcile" },
+        "opId": { "type": "string", "minLength": 1 },
+        "resolution": {
+          "type": "string",
+          "enum": ["done", "blocked"],
+          "description": "done when reconciled from a durable operation-bound receipt; blocked when the durable evidence is insufficient."
+        },
+        "receipt": {
+          "$ref": "#/$defs/durableReceipt",
+          "description": "The complete durable receipt; present and complete for done, omitted or insufficient for blocked."
+        },
+        "backendHandle": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The durable backend handle that must persist before the worker is acknowledged (section 9.5)."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the op was left blocked (required when resolution is blocked)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "resolution": { "const": "done" } },
+            "required": ["resolution"]
+          },
+          "then": {
+            "properties": { "receipt": true, "backendHandle": true },
+            "required": ["receipt", "backendHandle"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "resolution": { "const": "blocked" } },
+            "required": ["resolution"]
+          },
+          "then": {
+            "properties": { "reason": true },
+            "required": ["reason"]
+          }
+        }
+      ]
+    },
+    "scaffoldBase": {
+      "type": "object",
+      "required": ["kind", "runId", "treeHash"],
+      "properties": {
+        "kind": { "const": "scaffold-base" },
+        "runId": { "type": "string", "minLength": 1 },
+        "treeHash": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Pristine-base tree hash recorded before any text slot is filled (Phase 3; reserved now)."
+        },
+        "treeHashAlgo": {
+          "type": "string",
+          "enum": ["sha-256", "sha-512"]
+        }
+      }
+    },
+    "scaffoldText": {
+      "type": "object",
+      "required": ["kind", "runId", "slots"],
+      "properties": {
+        "kind": { "const": "scaffold-text" },
+        "runId": { "type": "string", "minLength": 1 },
+        "slots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "digest"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "digest": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Digest of the accepted text-slot content (Phase 3; reserved now)."
+              }
+            },
+            "unevaluatedProperties": false
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,145 +1,141 @@
-// afw build --check (drift lane) — no drift between the authored source of truth
-// and the committed `targets/` install roots.
+// The `afw build --check` drift lane — no drift between the authored plugin
+// source and the committed `targets/` install roots.
 //
-// Each immediate subdirectory of `targets/` is an install root carrying:
-//   - `.build-manifest.sha256`: `<sha256>  <path>` for every generated file under
-//     the root (over LF-normalized content for text);
-//   - optionally `.build-source.sha256`: `<sha256>  <source-path>` (relative to
-//     the scan root) for the AUTHORED source the root was generated from.
-// The lane recomputes each target file (hash mismatch, extra file, missing file)
-// AND recomputes each recorded source file, so a SOURCE-only change — which
-// leaves the target bytes matching their own manifest — is still caught.
+// This lane does NOT reimplement drift detection. It delegates to the public
+// `afw build --check` (the `@afw/build` `buildCheck` export the `afw` CLI calls),
+// so the always-on static check and the public build command decide drift the one
+// same way: regenerate every target from the plugin source into a throwaway
+// directory under the work root and byte-compare it against the committed roots.
+// AGENTS.md pins the committed `targets/` as "checked for drift with
+// `afw build --check`", so the generator's own check is the single source of truth.
 //
-// This is the self-contained T8 fixture lane. There is no committed `targets/` in
-// Phase 0 (it arrives with the integration task, which also wires the public
-// `afw build --check` against the committed roots), so over the real tree the
-// lane has nothing to verify and `repositoryDriftAvailable` reports that the
-// repository-mode coverage is not yet available.
+// Over the real two-level `targets/<emitter>/<plugin>/` roots (repository mode) the
+// scan root is the repository and the source is `<root>/plugins/afw`. The same lane
+// runs in FIXTURE mode over a bundled reference target: a self-contained mini-repo
+// (its own `plugins/afw` source and matching `targets/`) laid out exactly like the
+// repository, so the resolution is uniform and the fixture exercises the real
+// generator. A drift is reported FAIL, naming each changed/missing/extra file; a
+// clean tree is PASS. When no plugin source or no committed target root is present,
+// the lane has nothing to verify and reports repository-mode coverage unavailable.
 
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { buildCheck } from "@afw/build";
+import type { Drift, DriftKind } from "@afw/build";
+import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import type { Finding, ScanContext } from "../types.ts";
 
 export const ID = "build-drift";
-export const TITLE = "committed targets/ match their build manifest and source (no drift)";
+export const TITLE = "committed targets/ match a fresh `afw build` (no drift)";
 
-const MANIFEST = ".build-manifest.sha256";
-const SOURCE_MANIFEST = ".build-source.sha256";
+/** The plugin source root, relative to a scan root (repository or fixture mini-repo). */
+const SOURCE_SEGMENTS = ["plugins", "afw"] as const;
+/** The committed install-roots directory, relative to a scan root. */
+const TARGETS_DIR = "targets";
 
-function normalizedSha256(bytes: Uint8Array): string {
-  const hasNul = bytes.includes(0);
-  const h = createHash("sha256");
-  if (hasNul) h.update(bytes);
-  else h.update(Buffer.from(bytes).toString("utf8").replace(/\r\n?/g, "\n"), "utf8");
-  return h.digest("hex");
+function sourceDir(root: string): string {
+  return join(root, ...SOURCE_SEGMENTS);
 }
 
-function listFiles(root: string, dir: string, out: string[]): void {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const abs = join(dir, entry.name);
-    if (entry.isDirectory()) listFiles(root, abs, out);
-    else if (entry.isFile()) out.push(abs.slice(root.length + 1).split("\\").join("/"));
-  }
+function referenceDir(root: string): string {
+  return join(root, TARGETS_DIR);
 }
 
-function parseManifest(text: string): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line.length === 0 || line.startsWith("#")) continue;
-    const m = /^([0-9a-f]{64})\s+(.+)$/.exec(line);
-    if (m) map.set(m[2]!.trim(), m[1]!);
-  }
-  return map;
-}
-
-/** Target-vs-manifest drift for one install root. */
-function checkTargetBytes(rootName: string, rootDir: string): Finding[] {
-  const findings: Finding[] = [];
-  const manifestPath = join(rootDir, MANIFEST);
-  if (!existsSync(manifestPath)) {
-    findings.push({
-      check: ID,
-      file: `targets/${rootName}`,
-      message: `install root has no ${MANIFEST}; drift cannot be verified`,
-    });
-    return findings;
-  }
-  const recorded = parseManifest(readFileSync(manifestPath, "utf8"));
-  const actualFiles: string[] = [];
-  listFiles(rootDir, rootDir, actualFiles);
-  const actualSet = new Set(actualFiles.filter((f) => f !== MANIFEST && f !== SOURCE_MANIFEST));
-
-  for (const rel of actualSet) {
-    if (!recorded.has(rel)) {
-      findings.push({ check: ID, file: `targets/${rootName}/${rel}`, message: "file is not in the build manifest (drift)" });
-      continue;
-    }
-    const actual = normalizedSha256(readFileSync(join(rootDir, rel)));
-    if (actual !== recorded.get(rel)) {
-      findings.push({ check: ID, file: `targets/${rootName}/${rel}`, message: "content differs from the build manifest (drift)" });
-    }
-  }
-  for (const rel of recorded.keys()) {
-    if (!actualSet.has(rel)) {
-      findings.push({ check: ID, file: `targets/${rootName}/${rel}`, message: "manifest lists a file missing from the install root (drift)" });
-    }
-  }
-  return findings;
-}
-
-/** Source-vs-target drift: the authored source must still hash to its record. */
-function checkSource(scanRoot: string, rootName: string, rootDir: string): Finding[] {
-  const findings: Finding[] = [];
-  const sourcePath = join(rootDir, SOURCE_MANIFEST);
-  if (!existsSync(sourcePath)) return findings; // optional; absent means source drift is not tracked for this root
-  const recorded = parseManifest(readFileSync(sourcePath, "utf8"));
-  for (const [rel, digest] of recorded) {
-    const abs = join(scanRoot, rel);
-    if (!existsSync(abs)) {
-      findings.push({ check: ID, file: `targets/${rootName}`, message: `recorded source is missing: ${rel} (source drift)` });
-      continue;
-    }
-    const actual = normalizedSha256(readFileSync(abs));
-    if (actual !== digest) {
-      findings.push({
-        check: ID,
-        file: rel,
-        message: `authored source has drifted from the generated target "${rootName}"; regenerate with \`afw build\``,
-      });
-    }
-  }
-  return findings;
-}
-
-/** Whether a scan root actually carries committed targets to verify. */
+/**
+ * Whether a scan root carries both a plugin source and at least one committed
+ * target root — i.e. there is something for the public drift check to verify.
+ * True for the repository (and for a bundled-reference fixture laid out the same
+ * way); false for an unrelated directory, where the lane is a no-op.
+ */
 export function repositoryDriftAvailable(root: string): boolean {
-  const targetsDir = join(root, "targets");
-  if (!existsSync(targetsDir)) return false;
+  if (!existsSync(join(sourceDir(root), "plugin.afw.yaml"))) return false;
+  const targets = referenceDir(root);
   try {
-    if (!statSync(targetsDir).isDirectory()) return false;
+    if (!statSync(targets).isDirectory()) return false;
   } catch {
     return false;
   }
-  return readdirSync(targetsDir, { withFileTypes: true }).some((e) => e.isDirectory());
+  return readdirSync(targets, { withFileTypes: true }).some((e) => e.isDirectory());
+}
+
+/** A writable scratch directory under the external work root for the regeneration. */
+function resolveTempDir(): string {
+  const { workRoot } = resolveWorkRoot();
+  const tmp = join(workRoot, "tmp");
+  mkdirSync(tmp, { recursive: true });
+  return tmp;
+}
+
+const KIND_MESSAGE: Record<DriftKind, string> = {
+  changed: "differs from a fresh `afw build` generation (drift); regenerate with `afw build`",
+  missing: "is committed but a fresh `afw build` no longer generates it (drift); regenerate with `afw build`",
+  extra: "is generated by `afw build` but is missing from the committed targets (drift); regenerate with `afw build`",
+};
+
+/**
+ * The committed-tree path a drift names: `targets/<target>/<plugin>/<path>`. The
+ * plugin segment is the single install root under `targets/<target>/`; when the
+ * target directory is absent (an obsolete generated target) it is reported without
+ * one. `buildCheck` already strips the `<target>/<plugin>` prefix from `path`.
+ */
+function committedFile(reference: string, d: Drift): string {
+  let pluginSegment = "";
+  try {
+    const subs = readdirSync(join(reference, d.target), { withFileTypes: true }).filter((e) =>
+      e.isDirectory(),
+    );
+    if (subs.length === 1) pluginSegment = `${subs[0]!.name}/`;
+  } catch {
+    /* target directory absent; report the path without a plugin segment */
+  }
+  const tail = d.path.length > 0 ? `${pluginSegment}${d.path}` : pluginSegment.replace(/\/$/, "");
+  return `${TARGETS_DIR}/${d.target}/${tail}`;
 }
 
 export function run(ctx: ScanContext): Finding[] {
   if (!repositoryDriftAvailable(ctx.root)) return [];
-  const targetsDir = join(ctx.root, "targets");
-  const findings: Finding[] = [];
-  for (const entry of readdirSync(targetsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const rootDir = join(targetsDir, entry.name);
-    findings.push(...checkTargetBytes(entry.name, rootDir));
-    findings.push(...checkSource(ctx.root, entry.name, rootDir));
+
+  let tempDir: string;
+  try {
+    tempDir = resolveTempDir();
+  } catch (e) {
+    return [
+      {
+        check: ID,
+        file: TARGETS_DIR,
+        message: `cannot verify build drift without a work root: ${(e as Error).message}`,
+      },
+    ];
   }
-  return findings;
+
+  let result: ReturnType<typeof buildCheck>;
+  try {
+    result = buildCheck({
+      sourceDir: sourceDir(ctx.root),
+      referenceDir: referenceDir(ctx.root),
+      tempDir,
+    });
+  } catch (e) {
+    return [
+      {
+        check: ID,
+        file: SOURCE_SEGMENTS.join("/"),
+        message: `\`afw build --check\` could not run (invalid plugin source?): ${(e as Error).message}`,
+      },
+    ];
+  }
+
+  if (result.ok) return [];
+  const reference = referenceDir(ctx.root);
+  return result.drift.map((d) => ({
+    check: ID,
+    file: committedFile(reference, d),
+    message: KIND_MESSAGE[d.kind],
+  }));
 }
 
 export function note(ctx: ScanContext): string {
   return repositoryDriftAvailable(ctx.root)
-    ? "committed targets match their build manifest and source"
-    : "no committed targets to check (repository-mode drift lane activates with the committed roots)";
+    ? "committed targets/ match a fresh `afw build` (no drift)"
+    : "no plugin source and committed targets/ to check (the drift lane activates with them)";
 }

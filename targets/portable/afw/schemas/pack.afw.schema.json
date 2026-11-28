@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PackManifest",
+  "description": "Validates packs/<pack>/pack.afw.yaml: a pack of playbooks.",
+  "type": "object",
+  "required": ["id", "title", "playbooks", "requires"],
+  "properties": {
+    "id": { "$ref": "#/$defs/hostLegalName" },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "playbooks": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/logicalId" },
+      "description": "Logical ids of the playbooks in this pack, each pack/playbook."
+    },
+    "requires": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Tool families the pack requires."
+    },
+    "roles": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Optional role identifiers the pack defines."
+    },
+    "workflows": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Optional workflow identifiers the pack ships."
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "hostLegalName": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    },
+    "logicalId": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$"
+    }
+  }
+}

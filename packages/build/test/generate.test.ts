@@ -175,16 +175,30 @@ describe("generate produces both Phase 0 targets", () => {
       update: () => {},
       remove: () => {},
     };
+    const stored = new Map<string, unknown>();
     const ctx = {
       mcp: { transform: async (cb: (e: typeof editor) => void) => cb(editor), reload: async () => {} },
+      storage: {
+        set: async (k: string, v: unknown) => { stored.set(k, v); },
+        get: async (k: string) => stored.get(k),
+        remove: async (k: string) => { stored.delete(k); },
+        scan: async () => ({ entries: [] }),
+      },
       tool: { hook: async (name: string, cb: (event: unknown) => unknown) => hookCalls.push([name, cb]) },
+      location: { directory: "/work/tree" },
     };
-    await mod.default.setup(ctx);
+    const cleanup = await mod.default.setup(ctx);
 
     expect(mcpCalls).toContainEqual([
       "sample-fixture-server",
       { type: "local", command: ["node", "server.mjs"], environment: {}, cwd: "." },
     ]);
+    // The sentinel token is published through the host's plugin storage (a
+    // supported host-visible operation), and setup returns a cleanup function.
+    expect(stored.get("afwLoaderToken")).toBe(loaderToken("opencode", "afw", "0.0.1"));
+    expect(typeof cleanup).toBe("function");
+    await (cleanup as () => Promise<void>)();
+    expect(stored.has("afwLoaderToken")).toBe(false);
     const registered = hookCalls.find(([name]) => name === "execute.before");
     expect(registered).toBeDefined();
     const hook = registered![1];

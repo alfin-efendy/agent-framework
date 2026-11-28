@@ -1,0 +1,24 @@
+# Fixture plugin manifest (validated by @afw/schemas `plugin`).
+#
+# A bundled, self-contained plugin source the build-drift check regenerates and
+# compares against the matching committed target under `targets/`. It mirrors the
+# real proof plugin's shape so the drift lane exercises the real generator, but its
+# hook module, checker and docs are small stubs so the fixture stays compact.
+id: afw
+version: 0.1.0
+license: Apache-2.0
+
+entrypoints:
+  - name: proof
+    path: entrypoints/proof
+    description: >-
+      Count the lines in a file and verify the count. Use for the
+      proof/line-count playbook; a deterministic checker recomputes the number,
+      so a claimed count is never accepted as evidence.
+
+packs:
+  - id: proof
+    enabledByDefault: true
+
+mcp: mcp.afw.yaml
+hooks: hooks.afw.yaml

@@ -1,0 +1,169 @@
+// Subprocess-backed transports that drive the fake harness command-line programs
+// in this directory (spec sections 9.1, 9.7, 12). They implement the driver seams
+// published by `@afw/workflow` (`ClaudeTransport`, `AcpTransport`) by spawning the
+// fake `claude` and `opencode acp` stand-ins as real child processes — so the
+// `claude-cli` and `acp-generic` drivers are exercised end to end over actual
+// command-line programs, deterministically and offline, with no model call and no
+// network. The real harness connections are proven on the Windows acceptance
+// runner (task T11).
+//
+// Each child is spawned with `bun <cli>` so the `.mjs` programs run identically on
+// Windows and Linux. The transports record every call so a fixture can assert the
+// exact argv / ACP steps a driver issued.
+
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import * as path from "node:path";
+import type {
+  AcpPromptReply,
+  AcpTransport,
+  ClaudeTransport,
+  DispatchRequest,
+  ResultToolDescriptor,
+} from "@afw/workflow";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/** The absolute path to a fake harness CLI in this directory. */
+export function fakeHarnessPath(file: string): string {
+  return path.join(HERE, file);
+}
+
+/**
+ * Run a fake CLI under the current runtime binary and capture stdout + exit code
+ * (synchronous, deterministic). `process.execPath` is the running `bun` (or Node)
+ * executable, spawned directly rather than through a `bun.cmd`/`.bat` wrapper — a
+ * `.cmd` target rejects arguments with shell metacharacters such as the `{` in a
+ * JSON `--json-schema` value (a Node Windows mitigation), while the real binary
+ * takes them verbatim. The `.mjs` programs use only runtime-neutral APIs, so they
+ * run identically under either runtime and on Windows and Linux.
+ */
+function runCli(
+  cliPath: string,
+  args: readonly string[],
+  opts: { cwd?: string; env?: Record<string, string> } = {},
+): { stdout: string; stderr: string; code: number } {
+  const result = spawnSync(process.execPath, [cliPath, ...args], {
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    env: { ...process.env, ...(opts.env ?? {}) },
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  return {
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    code: typeof result.status === "number" ? result.status : 1,
+  };
+}
+
+/** A `ClaudeTransport` that spawns the fake `claude` CLI (`claude.mjs`). */
+export class SubprocessClaudeTransport implements ClaudeTransport {
+  readonly calls: { args: string[]; prompt: string }[] = [];
+  private readonly cliPath: string;
+  private readonly scriptPath: string | undefined;
+
+  constructor(opts: { cliPath?: string; scriptPath?: string } = {}) {
+    this.cliPath = opts.cliPath ?? fakeHarnessPath("claude.mjs");
+    this.scriptPath = opts.scriptPath;
+  }
+
+  async run(
+    args: readonly string[],
+    req: DispatchRequest,
+  ): Promise<{ stdout: string; code: number }> {
+    this.calls.push({ args: [...args], prompt: req.prompt });
+    const env: Record<string, string> = {
+      ...(req.workerEnv ?? {}),
+      ...(this.scriptPath ? { AFW_FAKE_CLAUDE_SCRIPT: this.scriptPath } : {}),
+    };
+    const { stdout, code } = runCli(this.cliPath, args, { cwd: req.worktree.path, env });
+    return { stdout, code };
+  }
+}
+
+/** The behaviour mode the fake ACP harness runs in (selects good vs each bad reference). */
+export type FakeAcpMode =
+  | "good"
+  | "absent-tool"
+  | "text-no-tool"
+  | "stale-submission"
+  | "broken-injection";
+
+/**
+ * An `AcpTransport` that spawns the fake `opencode acp` CLI (`opencode-acp.mjs`).
+ *
+ * The transport passes the ACTUAL `session/new` result-tool descriptor (its name
+ * and run/step/attempt scope) to the fake peer, which installs it as the session's
+ * one-shot tool. `tools/list` and `prompt` then depend on what was installed for
+ * THAT session and attempt — so a broken injection (the `broken-injection` mode,
+ * where the descriptor is deliberately withheld) installs nothing and the attempt
+ * fails at the authoritative live probe. The cross-invocation session state lives in
+ * a caller-supplied directory under the external work root.
+ */
+export class SubprocessAcpTransport implements AcpTransport {
+  readonly events: string[] = [];
+  private readonly cliPath: string;
+  private readonly mode: FakeAcpMode;
+  /** The inner result the fake agent submits (defaults to a `{ lines }` payload). */
+  private readonly result: unknown;
+  /** The directory the fake peer persists per-session installed-tool state under. */
+  private readonly stateDir: string;
+
+  constructor(opts: { cliPath?: string; mode?: FakeAcpMode; result?: unknown; stateDir: string }) {
+    this.cliPath = opts.cliPath ?? fakeHarnessPath("opencode-acp.mjs");
+    this.mode = opts.mode ?? "good";
+    this.result = opts.result;
+    this.stateDir = opts.stateDir;
+  }
+
+  private env(extra: Record<string, string> = {}): Record<string, string> {
+    return { AFW_FAKE_ACP_MODE: this.mode, AFW_FAKE_ACP_STATE_DIR: this.stateDir, ...extra };
+  }
+
+  async sessionNew(
+    descriptor: ResultToolDescriptor,
+    _req: DispatchRequest,
+  ): Promise<{ sessionId: string; reportedTools: string[] }> {
+    // Pass the ACTUAL injected descriptor to the peer so it installs the one-shot
+    // result tool for this session+attempt — UNLESS this run models a broken
+    // injection, in which case the descriptor is withheld and nothing is installed.
+    const inject =
+      this.mode === "broken-injection"
+        ? {}
+        : {
+            AFW_FAKE_ACP_INJECT_TOOL: descriptor.name,
+            AFW_FAKE_ACP_INJECT_RUNID: descriptor.scope.runId,
+            AFW_FAKE_ACP_INJECT_STEPID: descriptor.scope.stepId,
+            AFW_FAKE_ACP_INJECT_ATTEMPTID: descriptor.scope.attemptId,
+          };
+    this.events.push(
+      `session/new injected=${this.mode === "broken-injection" ? "<none>" : descriptor.name} ` +
+        `attempt=${descriptor.scope.attemptId}`,
+    );
+    const { stdout } = runCli(this.cliPath, ["session-new"], { env: this.env(inject) });
+    return JSON.parse(stdout.trim()) as { sessionId: string; reportedTools: string[] };
+  }
+
+  async toolsList(sessionId: string): Promise<string[]> {
+    this.events.push(`tools/list ${sessionId}`);
+    const { stdout } = runCli(this.cliPath, ["tools-list"], {
+      env: this.env({ AFW_FAKE_ACP_SESSION_ID: sessionId }),
+    });
+    const parsed = JSON.parse(stdout.trim()) as { tools: string[] };
+    return parsed.tools;
+  }
+
+  async prompt(sessionId: string, req: DispatchRequest): Promise<AcpPromptReply> {
+    this.events.push(`prompt ${sessionId} attempt=${req.attemptId}`);
+    // The submission binding is NOT re-supplied here: the peer submits under the
+    // scope it actually installed for this session, so the submission depends on the
+    // injected tool rather than on values the transport echoes back.
+    const env = this.env({
+      AFW_FAKE_ACP_SESSION_ID: sessionId,
+      AFW_FAKE_ACP_PROMPT: req.prompt,
+      ...(this.result !== undefined ? { AFW_FAKE_ACP_RESULT: JSON.stringify(this.result) } : {}),
+    });
+    const { stdout } = runCli(this.cliPath, ["prompt"], { env });
+    return JSON.parse(stdout.trim()) as AcpPromptReply;
+  }
+}

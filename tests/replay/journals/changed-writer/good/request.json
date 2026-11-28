@@ -1,0 +1,14 @@
+{
+  "script": "async function run(){ const w = await agent('writer-v1'); const r = await agent('reader'); return [w,r]; }",
+  "scriptId": "writer-reader",
+  "args": null,
+  "driverId": "fake",
+  "callerGrant": {
+    "level": "workspace-write",
+    "tools": {
+      "allow": [],
+      "deny": []
+    },
+    "network": "broker-only"
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Transcript",
+  "description": "Validates a normalized transcript. The raw transcript is stored beside the normalized form.",
+  "type": "object",
+  "required": ["runId", "callId", "driver", "model", "effort", "events", "usage", "provenance"],
+  "properties": {
+    "runId": { "type": "string", "minLength": 1 },
+    "callId": { "type": "string", "minLength": 1 },
+    "driver": { "type": "string", "minLength": 1 },
+    "model": { "type": "string", "minLength": 1 },
+    "effort": { "type": "string", "minLength": 1 },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/event" }
+    },
+    "usage": { "$ref": "#/$defs/usage" },
+    "provenance": {
+      "type": "object",
+      "required": ["rawTranscriptPath"],
+      "properties": {
+        "rawTranscriptPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the raw transcript stored beside the normalized form."
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "event": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["prompt", "tool-call", "tool-result", "assistant", "usage", "settlement"]
+        },
+        "at": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional ordering timestamp."
+        },
+        "payload": {
+          "type": "object",
+          "description": "Event-type specific payload."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "usage": {
+      "type": "object",
+      "required": ["outputTokens", "categories"],
+      "properties": {
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "categories": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/categoryCount" },
+          "description": "Per-category output-token counts (reasoning, cache, etc.); an explicit empty object when none are broken out. A category whose count could not be established is the explicit string unknown, never an absent key (missing coverage is unknown, not absence)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "categoryCount": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A measured output-token count for the category."
+        },
+        {
+          "const": "unknown",
+          "description": "Explicit unknown telemetry: the count could not be established."
+        }
+      ]
+    }
+  }
+}

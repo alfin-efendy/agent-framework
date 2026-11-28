@@ -6,9 +6,10 @@
 // in a finally block, so no forbidden token or credential-shaped string ever
 // enters the repository or outlives the test.
 
-import { afterAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync, cpSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { build } from "@afw/build";
 import { scan } from "../src/walk.ts";
 import { runCheck, runChecks, runOneCheck, allPassed, aggregateCheckIds } from "../src/run.ts";
 import { CHECKS } from "../src/registry.ts";
@@ -59,7 +60,10 @@ function ctxFor(dir: string, options?: ScanContext["options"]): ScanContext {
   return ctx;
 }
 
-// Checks with committed clean + failing fixtures.
+// Checks with committed clean + failing fixtures. `build-drift` is NOT in this
+// list: a byte-exact committed target tree goes stale on every emitter change, so
+// its clean + failing fixtures are GENERATED at test time from the committed
+// plugin source via the real `@afw/build` (see the `build-drift` describe below).
 const FIXTURE_CHECKS = [
   "frontmatter",
   "name-folder",
@@ -72,7 +76,6 @@ const FIXTURE_CHECKS = [
   "pinned-knowledge",
   "instruction-contract",
   "risk-scan",
-  "build-drift",
 ];
 
 describe("committed fixtures", () => {
@@ -367,14 +370,70 @@ describe("instruction-contract", () => {
 });
 
 describe("build-drift", () => {
-  it("detects source drift against a bundled reference target", () => {
-    const result = runCheck("build-drift", ctxFor(join(FIXTURES, "build-drift", "source-drift")));
+  // The fixture ships only an original plugin SOURCE (no byte-exact committed
+  // targets, which would go stale on every emitter change). Each case builds its
+  // reference `targets/` at setup time with the real `@afw/build` generator — the
+  // same one the lane's `afw build --check` uses — into a throwaway mini-repo
+  // under the external work root, laid out exactly like the repository
+  // (`<root>/plugins/afw` + `<root>/targets/`).
+  const SOURCE = join(FIXTURES, "build-drift", "plugins", "afw");
+  let base: string;
+  let cleanRoot: string;
+  let failingRoot: string;
+  // The single generated file the failing case mutates (exactly one), reported
+  // as the committed-tree path `targets/<target>/<plugin>/<path>`.
+  const DRIFTED_REL = join("targets", "portable", "afw", "catalog.json");
+
+  /** Lay out a mini-repo: copy the plugin source and generate its targets/. */
+  function layout(root: string): void {
+    const pluginDir = join(root, "plugins", "afw");
+    mkdirSync(dirname(pluginDir), { recursive: true });
+    cpSync(SOURCE, pluginDir, { recursive: true });
+    build({ sourceDir: pluginDir, outDir: join(root, "targets") });
+  }
+
+  beforeAll(() => {
+    base = mkdtempSync(join(workRootTmp(), "afw-build-drift-"));
+    // CLEAN: freshly generated targets, so a fresh `afw build` reproduces them.
+    cleanRoot = join(base, "clean");
+    layout(cleanRoot);
+    // FAILING: the same freshly generated targets with EXACTLY ONE file mutated,
+    // so a fresh `afw build` no longer reproduces it.
+    failingRoot = join(base, "failing");
+    layout(failingRoot);
+    const drifted = join(failingRoot, DRIFTED_REL);
+    writeFileSync(drifted, readFileSync(drifted, "utf8") + "\n", "utf8");
+  });
+
+  afterAll(() => {
+    if (base) rmSync(base, { recursive: true, force: true });
+  });
+
+  it("clean fixture passes: freshly built targets/ match `afw build --check`", () => {
+    const result = runCheck("build-drift", ctxFor(cleanRoot));
+    expect(result.findings).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+
+  it("fails on a drifted reference target, naming the one changed file", () => {
+    const result = runCheck("build-drift", ctxFor(failingRoot));
     expect(result.ok).toBe(false);
     expect(result.findings.some((f) => /drift/.test(f.message))).toBe(true);
+    expect(result.findings.some((f) => /catalog\.json/.test(f.file ?? ""))).toBe(true);
+    // Exactly one file was mutated, so exactly one drift is reported, and it names
+    // that file under its committed-tree path.
+    expect(result.findings.length).toBe(1);
+    expect(result.findings[0]!.file).toBe("targets/portable/afw/catalog.json");
   });
-  it("reports repository-mode coverage as unavailable until committed targets exist (T13)", () => {
-    // T8 owns no committed targets/; the real drift lane first activates at T13.
-    expect(repositoryDriftAvailable(REPO_ROOT)).toBe(false);
+
+  it("verifies the committed targets/ against a fresh `afw build` (repository mode)", () => {
+    // The real repository ships committed target roots, so the lane is active over
+    // the real tree and decides drift exactly as `afw build --check` does: green =
+    // no drift.
+    expect(repositoryDriftAvailable(REPO_ROOT)).toBe(true);
+    const [result] = runChecks(REPO_ROOT, { only: ["build-drift"], isRepoRoot: true });
+    expect(result?.ok).toBe(true);
+    expect(result?.findings).toEqual([]);
   });
 });
 
@@ -491,9 +550,9 @@ describe("repository-wide aggregate", () => {
       throw new Error(`checks failed over the repo:\n${detail}`);
     }
     expect(allPassed(results)).toBe(true);
-    // Repository-mode build-drift is a no-op in Phase 0 (its real coverage is the
-    // bundled-target fixture lane above); green here does not imply it verified
-    // the committed targets, which arrive at T13.
+    // Repository-mode build-drift is now active: it delegates to the public
+    // `afw build --check` over the committed targets/, so green here includes a
+    // verified no-drift result for the committed roots.
     expect(results.map((r) => r.id)).toEqual(aggregateCheckIds());
   });
 });

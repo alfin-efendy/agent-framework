@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GateReport",
+  "description": "Validates gate-report.json (section 16): the exit-gate report with the independent cross-model verification record. The gate runner additionally enforces revision/digest freshness, reviewer independence and the verdict (section 16).",
+  "type": "object",
+  "required": [
+    "revision",
+    "evidenceDigest",
+    "host",
+    "workRoot",
+    "pins",
+    "emitters",
+    "checks",
+    "independentVerification"
+  ],
+  "properties": {
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The commit that passed the five gates."
+    },
+    "evidenceDigest": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Digest over the gate evidence."
+    },
+    "host": { "type": "string", "minLength": 1 },
+    "workRoot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The external AFW_WORK_ROOT used, as a non-machine-specific placeholder; the gate runner substitutes the real path at runtime (AGENTS.md: no committed machine path)."
+    },
+    "pins": {
+      "type": "object",
+      "description": "The pinned versions and model ids used (from scripts/pins.json)."
+    },
+    "emitters": {
+      "type": "object",
+      "required": ["delivered", "deferred"],
+      "properties": {
+        "delivered": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "allOf": [
+            { "contains": { "const": "portable" } },
+            { "contains": { "const": "opencode" } }
+          ],
+          "description": "Delivered emitters/validators; must enumerate the section 17.1 delivered set (portable, opencode)."
+        },
+        "deferred": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "allOf": [
+            { "contains": { "const": "hermes" } },
+            { "contains": { "const": "antigravity" } },
+            { "contains": { "const": "pi" } },
+            { "contains": { "const": "gemini" } },
+            { "contains": { "const": "kimi" } },
+            { "contains": { "const": "codex" } },
+            { "contains": { "const": "skills" } }
+          ],
+          "description": "Deferred emitters; must enumerate the section 17.1 deferred set (hermes, antigravity, pi, gemini, kimi, the conditional native codex emitter and the flat skills inventory) so closure drops nothing silently."
+        }
+      },
+      "unevaluatedProperties": false,
+      "description": "Delivered and deferred emitters/validators (section 17.1), checked against the sign-off inventory."
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": { "$ref": "#/$defs/check" },
+      "allOf": [
+        {
+          "contains": { "type": "object", "properties": { "id": { "const": "G-A" } }, "required": ["id"] },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": { "type": "object", "properties": { "id": { "const": "G-B" } }, "required": ["id"] },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": { "type": "object", "properties": { "id": { "const": "G-C" } }, "required": ["id"] },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": { "type": "object", "properties": { "id": { "const": "G-D" } }, "required": ["id"] },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": { "type": "object", "properties": { "id": { "const": "G-E" } }, "required": ["id"] },
+          "minContains": 1,
+          "maxContains": 1
+        }
+      ],
+      "description": "Exactly one result per gate G-A..G-E in a full report."
+    },
+    "independentVerification": {
+      "type": "object",
+      "required": [
+        "reviewerModelFamily",
+        "observedReviewerIdentity",
+        "producerIdentity",
+        "verdict",
+        "boundRevision",
+        "boundEvidenceDigest"
+      ],
+      "properties": {
+        "reviewerModelFamily": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Reviewer model family; the gate runner rejects a review of the producer's own family."
+        },
+        "observedReviewerIdentity": { "type": "string", "minLength": 1 },
+        "producerIdentity": { "type": "string", "minLength": 1 },
+        "verdict": {
+          "type": "string",
+          "enum": ["pass", "fail"]
+        },
+        "boundRevision": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The revision the review is bound to; the gate runner rejects a mismatch (stale)."
+        },
+        "boundEvidenceDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The evidence digest the review is bound to; the gate runner rejects a mismatch (stale)."
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "check": {
+      "type": "object",
+      "required": ["id", "outcome", "evidenceLevel"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": ["G-A", "G-B", "G-C", "G-D", "G-E"]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["pass", "fail", "unsupported"]
+        },
+        "evidenceLevel": {
+          "type": "string",
+          "enum": ["local-verified", "remote-verified"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the check is unsupported; required when outcome is unsupported (section 15.6)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "outcome": { "const": "unsupported" } },
+            "required": ["outcome"]
+          },
+          "then": {
+            "properties": { "reason": true },
+            "required": ["reason"]
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

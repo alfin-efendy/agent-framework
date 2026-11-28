@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvalCase",
+  "description": "Validates evals/*.eval.yaml. Phase 0 ships the schema only; the compiler and graders are Phase 2.",
+  "type": "object",
+  "required": ["id", "kind", "arms", "grader", "pass", "inputs", "expected"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "outcome",
+        "activation",
+        "routing",
+        "action-scope",
+        "parallel-strategy",
+        "gold-from-history",
+        "recall",
+        "precision",
+        "anti-gaming",
+        "efficiency"
+      ]
+    },
+    "arms": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/arm" }
+    },
+    "grader": {
+      "type": "object",
+      "required": ["ref"],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Reference to the grader that scores this case."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "pass": {
+      "type": "number",
+      "minimum": 0,
+      "description": "The absolute pass bar for the case."
+    },
+    "inputs": {
+      "type": "object",
+      "description": "Case inputs (dataset or input contract)."
+    },
+    "expected": {
+      "$ref": "#/$defs/jsonValue",
+      "description": "The expected result the grader scores against: any JSON value, including a scalar or null."
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "jsonValue": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "null" },
+        { "type": "array", "items": { "$ref": "#/$defs/jsonValue" } },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+        }
+      ],
+      "description": "Any JSON value (object, array, string, number, boolean or null)."
+    },
+    "arm": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

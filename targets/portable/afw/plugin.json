@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "afw",
+  "version": "0.1.0",
+  "description": "Count the lines in a file and verify the count. Use for the proof/line-count playbook; a deterministic checker recomputes the number, so a claimed count is never accepted as evidence.",
+  "author": {
+    "name": "Agent Framework"
+  },
+  "license": "Apache-2.0",
+  "extensions": {
+    "dev.afw": {
+      "afwLoaderToken": "afw-loader-portable-afw-0-1-0",
+      "afwCatalog": "catalog.json"
+    }
+  }
+}

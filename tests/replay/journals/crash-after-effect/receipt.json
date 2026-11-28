@@ -1,0 +1,14 @@
+{
+  "opId": "run-0001-call-1",
+  "callIdentity": "call-1",
+  "branch": "afw-effect",
+  "commit": "__AFW_EFFECT_COMMIT__",
+  "checkerReceipt": {
+    "outcome": "pass",
+    "evidenceLevel": "verified",
+    "revision": 1,
+    "digest": "__AFW_CHECKER_DIGEST__"
+  },
+  "backendHandle": "__AFW_BACKEND_HANDLE__",
+  "value": "B"
+}

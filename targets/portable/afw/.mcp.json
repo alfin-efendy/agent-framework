@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "afw": {
+      "type": "stdio",
+      "command": "bun",
+      "args": [
+        "mcp/server.mjs"
+      ],
+      "env": {},
+      "cwd": "."
+    }
+  }
+}

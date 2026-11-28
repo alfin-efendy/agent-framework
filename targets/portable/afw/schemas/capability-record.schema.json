@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CapabilityRecord",
+  "description": "Validates a capability record: one record per (driver, adapter version, model, host OS, policy). Probed, never filled from documentation (section 9.2).",
+  "type": "object",
+  "required": [
+    "driver",
+    "adapterVersion",
+    "model",
+    "hostOS",
+    "policy",
+    "structuredOutput",
+    "effortLevels",
+    "usageAccounting",
+    "cancellation",
+    "sessionResume",
+    "mcpInjectionScope",
+    "enforcement",
+    "executionBoundary",
+    "credentialSource",
+    "billingPrincipal",
+    "states"
+  ],
+  "properties": {
+    "driver": { "type": "string", "minLength": 1 },
+    "adapterVersion": { "type": "string", "minLength": 1 },
+    "model": { "type": "string", "minLength": 1 },
+    "hostOS": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Host operating system the record was probed on, e.g. windows or linux."
+    },
+    "policy": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Policy label the record was probed under."
+    },
+    "structuredOutput": {
+      "type": "string",
+      "enum": ["native", "tool", "repair"]
+    },
+    "effortLevels": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "usageAccounting": {
+      "type": "string",
+      "enum": ["exact", "admission-only", "estimated"]
+    },
+    "cancellation": {
+      "type": "string",
+      "enum": ["confirmed", "best-effort"]
+    },
+    "sessionResume": { "type": "boolean" },
+    "mcpInjectionScope": {
+      "type": "string",
+      "enum": ["per-run", "shared-config"]
+    },
+    "enforcement": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["os-sandbox", "tool-policy", "none"]
+      },
+      "description": "Per-permission enforcement level."
+    },
+    "executionBoundary": { "$ref": "#/$defs/executionBoundary" },
+    "credentialSource": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Where the provider credential comes from; never its value."
+    },
+    "billingPrincipal": {
+      "type": "string",
+      "minLength": 1
+    },
+    "states": { "$ref": "#/$defs/states" }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "state": {
+      "type": "string",
+      "enum": ["observed", "unsupported", "auth-required", "untested"]
+    },
+    "probeReceipt": {
+      "type": "object",
+      "required": ["probe", "denied", "digest"],
+      "properties": {
+        "probe": {
+          "type": "string",
+          "enum": ["execution-boundary", "network-denial"],
+          "description": "Which required probe produced the receipt (section 9.2)."
+        },
+        "denied": {
+          "const": true,
+          "description": "The probe's prohibited action was denied; a receipt only exists for a denial."
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Durable receipt reference: a digest or handle for the persisted receipt, not its bytes."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "executionBoundary": {
+      "oneOf": [
+        { "$ref": "#/$defs/observedBoundary" },
+        { "$ref": "#/$defs/unknownBoundary" }
+      ],
+      "description": "The worker execution boundary: a fully observed gated boundary, or an explicit unknown when it has not been probed (missing coverage is unknown, not absence)."
+    },
+    "unknownBoundary": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["unsupported", "auth-required", "untested"],
+          "description": "An execution boundary that has not been observed carries only its non-observed state; it asserts no capability value."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "observedBoundary": {
+      "type": "object",
+      "required": [
+        "workerAccount",
+        "jobObject",
+        "effectiveGrant",
+        "writableRoots",
+        "egressPolicy",
+        "permittedCallbacks",
+        "executorReceipt",
+        "egressReceipt"
+      ],
+      "properties": {
+        "workerAccount": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The separate low-privilege local account the worker runs under."
+        },
+        "jobObject": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The restricted Windows Job Object the worker is spawned into."
+        },
+        "effectiveGrant": {
+          "type": "string",
+          "enum": ["read-only", "workspace-write", "full"],
+          "description": "The effective grant the boundary was observed under; it decides whether any root is writable."
+        },
+        "writableRoots": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Grant-conditioned writable roots: none under read-only, exactly the bound worktree under a write-enabling grant."
+        },
+        "egressPolicy": {
+          "type": "object",
+          "required": ["mode", "brokerEndpoint"],
+          "properties": {
+            "mode": {
+              "const": "default-deny",
+              "description": "Default-deny outbound."
+            },
+            "brokerEndpoint": {
+              "type": "string",
+              "pattern": "^(127\\.0\\.0\\.1|localhost|\\[::1\\]):(0|[1-9][0-9]{0,4})$",
+              "description": "The single allow-listed loopback broker endpoint (localhost/127.0.0.1/[::1] plus a port) holding the authenticated provider connection."
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "permittedCallbacks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["agent", "result-tool"]
+          },
+          "description": "Brokered callbacks: the agent() callback and the scoped result tool, distinct from the provider connection."
+        },
+        "executorReceipt": {
+          "$ref": "#/$defs/probeReceipt",
+          "description": "The executor write-denial receipt: the probe wrote a controlled file outside the worktree and the boundary denied it (section 9.2)."
+        },
+        "egressReceipt": {
+          "$ref": "#/$defs/probeReceipt",
+          "description": "The denied-egress receipt: the probe attempted a prohibited network call and the egress policy denied it (section 9.2)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "effectiveGrant": { "const": "read-only" } },
+            "required": ["effectiveGrant"]
+          },
+          "then": {
+            "properties": { "writableRoots": { "type": "array", "maxItems": 0 } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "effectiveGrant": { "enum": ["workspace-write", "full"] }
+            },
+            "required": ["effectiveGrant"]
+          },
+          "then": {
+            "properties": {
+              "writableRoots": { "type": "array", "minItems": 1, "maxItems": 1 }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "states": {
+      "type": "object",
+      "required": [
+        "structuredOutput",
+        "effortLevels",
+        "usageAccounting",
+        "cancellation",
+        "sessionResume",
+        "mcpInjectionScope",
+        "enforcement",
+        "executionBoundary",
+        "credentialSource",
+        "billingPrincipal"
+      ],
+      "properties": {
+        "structuredOutput": { "$ref": "#/$defs/state" },
+        "effortLevels": { "$ref": "#/$defs/state" },
+        "usageAccounting": { "$ref": "#/$defs/state" },
+        "cancellation": { "$ref": "#/$defs/state" },
+        "sessionResume": { "$ref": "#/$defs/state" },
+        "mcpInjectionScope": { "$ref": "#/$defs/state" },
+        "enforcement": { "$ref": "#/$defs/state" },
+        "executionBoundary": { "$ref": "#/$defs/state" },
+        "credentialSource": { "$ref": "#/$defs/state" },
+        "billingPrincipal": { "$ref": "#/$defs/state" }
+      },
+      "unevaluatedProperties": false,
+      "description": "A state per probed field; nothing is observed from documentation, untested until probed."
+    }
+  }
+}

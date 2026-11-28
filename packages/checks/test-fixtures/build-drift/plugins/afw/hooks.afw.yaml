@@ -1,0 +1,9 @@
+# The hook declaration (validated by @afw/schemas `hooks`).
+#
+# One shared hook implementation (hooks/deny-outside-worktree.mjs) is referenced by
+# a handler id and bound to the events each host supports.
+events:
+  - event: pre-tool
+    handler: deny-outside-worktree
+  - event: session-start
+    handler: deny-outside-worktree

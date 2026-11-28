@@ -1,0 +1,16 @@
+# The MCP declaration (validated by @afw/schemas `mcp`).
+#
+# A single-token stdio launch. The path is install-relative; no credential is ever
+# placed in env headers here. The generator rewrites this per target.
+servers:
+  - id: afw
+    command: node
+    args:
+      - mcp/server.mjs
+    env: {}
+    cwd: .
+
+tools:
+  - name: proof_ping
+    title: Proof ping
+    description: Return a sentinel token and its SHA-256 as a verified evidence outcome.

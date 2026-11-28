@@ -1,0 +1,14 @@
+{
+  "script": "async function run(){ const a = await agent('one'); const b = await agent('two'); return [a,b]; }",
+  "scriptId": "two-step",
+  "args": null,
+  "driverId": "fake",
+  "callerGrant": {
+    "level": "workspace-write",
+    "tools": {
+      "allow": [],
+      "deny": []
+    },
+    "network": "broker-only"
+  }
+}

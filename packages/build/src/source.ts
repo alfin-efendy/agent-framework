@@ -6,7 +6,8 @@
 // MCP declaration so the emitters work from one typed model, never from disk.
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { join, normalize } from "node:path";
+import { execFileSync } from "node:child_process";
+import { dirname, join, normalize, relative } from "node:path";
 import { loadYaml, validate } from "@afw/schemas";
 import type {
   HooksManifest,
@@ -248,31 +249,129 @@ function loadHook(root: string, hooks: HooksManifest): HookSource {
   };
 }
 
+/** The runtime that launches a packaged (bundled) fixture MCP server entry. */
+const PACKAGED_SERVER_RUNTIME = "bun";
+
 /**
- * Resolve the files an MCP server launch command runs. A server arg that names
- * an existing file under the server's working directory is bundled into each
- * target at the same relative path, so the generated single-token launch command
- * resolves inside a bare install root. Option flags, absolute paths and anything
- * that would escape the root are skipped.
+ * Locate the Phase 0 fixture MCP server source to package when the declared
+ * launch entry is not present in the plugin tree. Phase 0 ships one server
+ * (`@afw/server`) that lives in the repository's `servers/` tree, a sibling of
+ * the plugin source (`<repo>/plugins/<id>` -> `<repo>/servers/afw/src/server.ts`).
+ * Returns the repository root and the server entry, or `undefined` when the
+ * server source is absent (a stripped mini-repo), so nothing is packaged.
  */
-function loadServerAssets(root: string, mcp: McpManifest): ServerAsset[] {
+function fixtureServerEntry(root: string): { repoRoot: string; entry: string } | undefined {
+  const repoRoot = dirname(dirname(root));
+  const entry = join(repoRoot, "servers", "afw", "src", "server.ts");
+  if (!existsSync(entry) || !statSync(entry).isFile()) return undefined;
+  return { repoRoot, entry };
+}
+
+/**
+ * The runtime files the bundled fixture MCP server reads from disk and the Bun
+ * bundler does NOT inline: the `@afw/schemas` JSON Schema documents, which the
+ * server loads at runtime from a directory resolved relative to the running
+ * module (`<module dir>/../schemas`). They are emitted next to the bundle at the
+ * matching in-target path (`<bundle dir>/../schemas/<name>`) so the self-contained
+ * entry finds them from a bare install root. The documents are this repository's
+ * own original schemas (Apache-2.0).
+ */
+function fixtureServerRuntimeFiles(repoRoot: string, bundleRel: string): ServerAsset[] {
+  const schemaSrcDir = join(repoRoot, "packages", "schemas", "schemas");
+  if (!existsSync(schemaSrcDir) || !statSync(schemaSrcDir).isDirectory()) return [];
+  const schemaDir = toPosix(normalize(join(dirname(bundleRel), "..", "schemas")));
+  if (!isConfinedRelative(schemaDir)) return [];
+  const out: ServerAsset[] = [];
+  for (const name of readdirSync(schemaSrcDir).sort()) {
+    if (!name.endsWith(".json")) continue;
+    const file = join(schemaSrcDir, name);
+    if (!statSync(file).isFile()) continue;
+    out.push({ path: `${schemaDir}/${name}`, text: readText(file) });
+  }
+  return out;
+}
+
+/**
+ * Bundle the fixture MCP server into one self-contained Bun entry (deps inlined),
+ * so the installed root can launch it with `bun <entry>` from a bare directory
+ * with no repository, package manager or `node_modules` present. The bundle is
+ * produced by the Bun bundler the build already runs under (`process.execPath`),
+ * from the entry resolved relative to the repository root so no machine-specific
+ * path is embedded, and is deterministic for a given toolchain and sources.
+ */
+function bundleFixtureServer(repoRoot: string, entry: string): string {
+  const relEntry = toPosix(relative(repoRoot, entry));
+  let out: Buffer;
+  try {
+    out = execFileSync(process.execPath, ["build", relEntry, "--target=bun"], {
+      cwd: repoRoot,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    throw new BuildError(
+      "server-bundle-failed",
+      `could not bundle the fixture MCP server (${relEntry}): ${(err as Error).message}`,
+    );
+  }
+  const text = out.toString("utf8");
+  if (text.length === 0) {
+    throw new BuildError("server-bundle-failed", `the fixture MCP server bundle (${relEntry}) was empty`);
+  }
+  // The bundle ships as a tracked text file; keep it LF so the line-ending check
+  // and byte-for-byte drift check hold across platforms.
+  if (text.includes("\r")) {
+    throw new BuildError("server-bundle-failed", `the fixture MCP server bundle (${relEntry}) contained CR bytes`);
+  }
+  return text;
+}
+
+/**
+ * Resolve the files an MCP server launch command runs and the effective launch
+ * command per server. A server arg that names an existing file under the server's
+ * working directory is bundled into each target verbatim (its declared command is
+ * kept). When the declared entry is NOT present in the plugin tree, the Phase 0
+ * fixture MCP server is packaged as a self-contained Bun entry at that path and the
+ * server's effective command becomes `bun`, so a bare install root launches a
+ * runnable server rather than an absent file. Option flags, absolute paths and
+ * anything that would escape the root are skipped. When no server source can be
+ * located (a stripped mini-repo), nothing is packaged and the command is unchanged.
+ */
+function packageServers(root: string, mcp: McpManifest): { assets: ServerAsset[]; mcp: McpManifest } {
   const assets: ServerAsset[] = [];
   const seen = new Set<string>();
-  for (const server of mcp.servers) {
+  const servers = mcp.servers.map((server) => {
     const cwd = server.cwd && server.cwd.length > 0 ? server.cwd : ".";
-    if (cwd !== "." && !isConfinedRelative(cwd)) continue;
+    if (cwd !== "." && !isConfinedRelative(cwd)) return server;
+    let command = server.command;
     for (const arg of server.args) {
       if (arg.startsWith("-")) continue;
       if (!isConfinedRelative(arg)) continue;
-      const sourceFile = join(root, cwd, arg);
-      if (!existsSync(sourceFile) || !statSync(sourceFile).isFile()) continue;
       const rel = toPosix(normalize(join(cwd, arg)));
       if (!isConfinedRelative(rel) || seen.has(rel)) continue;
+      const sourceFile = join(root, cwd, arg);
+      if (existsSync(sourceFile) && statSync(sourceFile).isFile()) {
+        // Authored, self-contained server source present in the plugin tree.
+        seen.add(rel);
+        assets.push({ path: rel, text: readText(sourceFile) });
+        continue;
+      }
+      const fixture = fixtureServerEntry(root);
+      if (!fixture) continue;
       seen.add(rel);
-      assets.push({ path: rel, text: readText(sourceFile) });
+      assets.push({ path: rel, text: bundleFixtureServer(fixture.repoRoot, fixture.entry) });
+      // Ship the server's runtime schema files next to the bundle (the bundler
+      // cannot inline files read via `readFileSync` at runtime).
+      for (const extra of fixtureServerRuntimeFiles(fixture.repoRoot, rel)) {
+        if (seen.has(extra.path)) continue;
+        seen.add(extra.path);
+        assets.push(extra);
+      }
+      command = PACKAGED_SERVER_RUNTIME;
     }
-  }
-  return assets;
+    return command === server.command ? server : { ...server, command };
+  });
+  return { assets, mcp: { ...mcp, servers } };
 }
 
 /** Load and validate a plugin source tree rooted at `root`. */
@@ -301,6 +400,11 @@ export function loadPluginSource(root: string): PluginSource {
   const hooks = loadYaml(hooksPath) as HooksManifest;
   validateOrThrow("hooks", hooks, hooksPath);
 
+  // Package the MCP server(s): bundle the declared launch entry (verbatim when it
+  // is authored in the plugin tree, else the Phase 0 fixture server as a Bun
+  // entry) and resolve the effective launch command per server.
+  const packaged = packageServers(root, mcp);
+
   return {
     root,
     manifest,
@@ -308,8 +412,8 @@ export function loadPluginSource(root: string): PluginSource {
     packs: manifest.packs.map((p) => loadPack(root, p.id)),
     hooks,
     hook: loadHook(root, hooks),
-    mcp,
-    serverAssets: loadServerAssets(root, mcp),
+    mcp: packaged.mcp,
+    serverAssets: packaged.assets,
   };
 }
 

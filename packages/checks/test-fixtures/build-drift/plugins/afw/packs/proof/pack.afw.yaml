@@ -1,0 +1,10 @@
+# The proof pack manifest (validated by @afw/schemas `pack`).
+id: proof
+title: Proof pack
+playbooks:
+  - proof/line-count
+requires:
+  - filesystem
+roles:
+  - reader
+workflows: []

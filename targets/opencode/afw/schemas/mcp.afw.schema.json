@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "McpManifest",
+  "description": "Validates mcp.afw.yaml: declared MCP servers (stdio, single-token launch) and an optional tool surface. Credentials are never placed in headers.",
+  "type": "object",
+  "required": ["servers"],
+  "properties": {
+    "servers": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/server" }
+    },
+    "tools": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/tool" },
+      "description": "Optional declared tool surface."
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "server": {
+      "type": "object",
+      "required": ["id", "command", "args", "env", "cwd"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "command": {
+          "type": "string",
+          "pattern": "^\\S+$",
+          "description": "Launch command as a single token (no shell text, no spaces)."
+        },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Launch arguments (section 4); an explicit empty array when there are none."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Environment variables (section 4); an explicit empty object when there are none. Credentials are supplied here out of band, never in headers."
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Working directory the server is launched from (section 4)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "tool": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "Tool name within the portable tool-name charset."
+        },
+        "title": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}
