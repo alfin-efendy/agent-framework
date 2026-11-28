@@ -1,0 +1,8 @@
+{
+  "id": "proof",
+  "title": "Proof pack",
+  "playbooks": ["proof/line-count"],
+  "requires": ["filesystem"],
+  "roles": ["reader"],
+  "workflows": []
+}

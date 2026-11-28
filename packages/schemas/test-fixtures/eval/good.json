@@ -1,0 +1,9 @@
+{
+  "id": "line-count-outcome",
+  "kind": "outcome",
+  "arms": [{ "id": "baseline" }, { "id": "candidate" }],
+  "grader": { "ref": "graders/outcome" },
+  "pass": 0.9,
+  "inputs": { "file": "README.md" },
+  "expected": { "lines": 42 }
+}

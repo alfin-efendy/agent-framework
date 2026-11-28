@@ -1,0 +1,10 @@
+{
+  "runId": "run-1",
+  "callId": "call-1",
+  "driver": "fake",
+  "model": "fake-model",
+  "effort": "low",
+  "events": [{ "type": "prompt", "payload": { "text": "Count lines in README.md" } }],
+  "usage": { "outputTokens": 12 },
+  "provenance": { "rawTranscriptPath": "runs/run-1/raw/call-1.jsonl" }
+}

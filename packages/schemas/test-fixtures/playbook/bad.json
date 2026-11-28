@@ -1,0 +1,24 @@
+{
+  "id": "proof/line-count",
+  "revision": 1,
+  "inputs": {
+    "type": "object",
+    "required": ["file"],
+    "properties": { "file": { "type": "string" } }
+  },
+  "output": {
+    "type": "nonsense"
+  },
+  "evidenceLevel": "verified",
+  "invocationPolicy": {
+    "approval": false,
+    "crossModelReview": false,
+    "isolation": false,
+    "spendReservation": false
+  },
+  "checker": {
+    "script": "scripts/check.mjs",
+    "contract": "node <script> --input <json> --artifact <path>",
+    "selfTest": true
+  }
+}

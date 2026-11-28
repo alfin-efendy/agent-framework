@@ -1,0 +1,46 @@
+{
+  "driver": "fake",
+  "adapterVersion": "0.0.0",
+  "model": "fake-model",
+  "hostOS": "windows",
+  "policy": "read-only",
+  "structuredOutput": "native",
+  "effortLevels": ["low", "medium", "high"],
+  "usageAccounting": "estimated",
+  "cancellation": "best-effort",
+  "sessionResume": false,
+  "mcpInjectionScope": "per-run",
+  "enforcement": { "write": "os-sandbox", "network": "tool-policy" },
+  "executionBoundary": {
+    "workerAccount": "afw-worker",
+    "jobObject": "afw-job",
+    "effectiveGrant": "read-only",
+    "writableRoots": ["worktrees/run-1/task-a"],
+    "egressPolicy": { "mode": "default-deny", "brokerEndpoint": "localhost:7333" },
+    "permittedCallbacks": ["agent", "result-tool"],
+    "executorReceipt": {
+      "probe": "execution-boundary",
+      "denied": true,
+      "digest": "sha-256:3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b"
+    },
+    "egressReceipt": {
+      "probe": "network-denial",
+      "denied": true,
+      "digest": "sha-256:b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
+    }
+  },
+  "credentialSource": "env",
+  "billingPrincipal": "self",
+  "states": {
+    "structuredOutput": "untested",
+    "effortLevels": "untested",
+    "usageAccounting": "untested",
+    "cancellation": "untested",
+    "sessionResume": "untested",
+    "mcpInjectionScope": "untested",
+    "enforcement": "untested",
+    "executionBoundary": "observed",
+    "credentialSource": "untested",
+    "billingPrincipal": "untested"
+  }
+}

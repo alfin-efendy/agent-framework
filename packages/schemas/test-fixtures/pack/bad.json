@@ -1,0 +1,5 @@
+{
+  "id": "proof",
+  "playbooks": ["proof/line-count"],
+  "requires": ["filesystem"]
+}

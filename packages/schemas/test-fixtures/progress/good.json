@@ -1,0 +1,18 @@
+{
+  "runId": "run-1",
+  "entrypoint": "proof",
+  "tasks": [
+    {
+      "harness": "fake",
+      "model": "fake-model",
+      "effort": "low",
+      "elapsedMs": 1200,
+      "state": "running",
+      "currentAction": "run command"
+    }
+  ],
+  "stagesRemaining": 2,
+  "budget": null,
+  "worktrees": ["worktrees/run-1/task-a"],
+  "blockedCount": 0
+}

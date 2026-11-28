@@ -1,0 +1,10 @@
+{
+  "servers": [
+    {
+      "id": "afw",
+      "command": "bun",
+      "args": ["run", "servers/afw/index.ts"],
+      "env": { "AFW_MCP_RECORD": "1" }
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "runId": "run-1",
+  "entrypoint": "proof",
+  "tasks": [
+    {
+      "harness": "fake",
+      "model": "fake-model",
+      "effort": "low",
+      "elapsedMs": 1200,
+      "state": "running",
+      "currentAction": "grep the repository"
+    }
+  ],
+  "stagesRemaining": 2,
+  "budget": null,
+  "worktrees": [],
+  "blockedCount": 0
+}

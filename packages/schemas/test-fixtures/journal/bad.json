@@ -1,0 +1,8 @@
+{
+  "kind": "settle",
+  "opId": "op-1",
+  "usage": {},
+  "sideEffect": "none",
+  "outputSource": "native",
+  "settlementOrder": 0
+}

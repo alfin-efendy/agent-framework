@@ -1,0 +1,14 @@
+{
+  "servers": [
+    {
+      "id": "afw",
+      "command": "bun",
+      "args": ["run", "servers/afw/index.ts"],
+      "env": { "AFW_MCP_RECORD": "1" },
+      "cwd": "."
+    }
+  ],
+  "tools": [
+    { "name": "proof_ping", "title": "Proof ping", "description": "Return a sentinel token and its SHA-256." }
+  ]
+}

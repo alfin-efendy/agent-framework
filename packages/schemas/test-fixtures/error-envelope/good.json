@@ -1,0 +1,7 @@
+{
+  "code": "E_PROOF_FAIL",
+  "message": "Deliberate failure to prove the error path.",
+  "remediation": "Call proof_ping instead to get a passing evidence outcome.",
+  "retriable": false,
+  "details": { "tool": "proof_fail" }
+}

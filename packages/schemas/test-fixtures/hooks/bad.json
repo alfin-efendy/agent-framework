@@ -1,0 +1,3 @@
+{
+  "events": [{ "event": "on-tool", "handler": "deny-outside-worktree" }]
+}

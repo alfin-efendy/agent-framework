@@ -1,0 +1,5 @@
+{
+  "code": "E_PROOF_FAIL",
+  "message": "Deliberate failure to prove the error path.",
+  "retriable": false
+}

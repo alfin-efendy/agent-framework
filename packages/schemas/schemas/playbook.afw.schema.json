@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PlaybookManifest",
+  "description": "Validates playbooks/<id>/playbook.afw.yaml: one playbook with its output contract, evidence level, invocation policy and checker.",
+  "type": "object",
+  "required": ["id", "revision", "inputs", "output", "evidenceLevel", "invocationPolicy", "checker"],
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/logicalId",
+      "description": "Logical id pack/playbook."
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonic revision; bound to a checker receipt."
+    },
+    "inputs": {
+      "type": ["object", "boolean"],
+      "description": "Input contract expressed as a JSON Schema (an object schema or a boolean schema). validate('playbook', ...) additionally compiles it in the supported strict dialect."
+    },
+    "output": {
+      "type": ["object", "boolean"],
+      "description": "Output contract expressed as a JSON Schema (an object schema or a boolean schema). validate('playbook', ...) additionally compiles it in the supported strict dialect."
+    },
+    "evidenceLevel": {
+      "$ref": "#/$defs/evidenceLevel"
+    },
+    "invocationPolicy": {
+      "$ref": "#/$defs/invocationPolicy"
+    },
+    "checker": {
+      "type": "object",
+      "required": ["script", "contract"],
+      "properties": {
+        "script": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the deterministic checker script."
+        },
+        "contract": {
+          "const": "node <script> --input <json> --artifact <path>",
+          "description": "The one fixed checker CLI contract; a receipt is printed and the process exits non-zero on failure."
+        },
+        "selfTest": {
+          "type": "boolean",
+          "description": "Whether the checker ships a --self-test with a known-good and a known-bad fixture."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "variants": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/variant" },
+      "description": "Optional variant overrides keyed by harness/os/shell/engine/surface."
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "logicalId": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$"
+    },
+    "evidenceLevel": {
+      "type": "string",
+      "enum": [
+        "verified",
+        "failed",
+        "unverified",
+        "needs-input",
+        "skipped",
+        "blocked",
+        "manually-confirmed"
+      ]
+    },
+    "invocationPolicy": {
+      "type": "object",
+      "required": ["approval", "crossModelReview", "isolation", "spendReservation"],
+      "properties": {
+        "approval": { "type": "boolean" },
+        "crossModelReview": { "type": "boolean" },
+        "isolation": { "type": "boolean" },
+        "spendReservation": { "type": "boolean" }
+      },
+      "unevaluatedProperties": false,
+      "description": "Guarantees required before the first effect; each boolean."
+    },
+    "variant": {
+      "type": "object",
+      "required": ["when", "path"],
+      "properties": {
+        "when": {
+          "type": "object",
+          "properties": {
+            "harness": { "type": "string", "minLength": 1 },
+            "os": { "type": "string", "minLength": 1 },
+            "shell": { "type": "string", "minLength": 1 },
+            "engine": { "type": "string", "minLength": 1 },
+            "surface": { "type": "string", "minLength": 1 }
+          },
+          "minProperties": 1,
+          "unevaluatedProperties": false
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProgressCard",
+  "description": "Validates the status card (section 9.8), rendered by the supervisor and retrieved through authenticated afw status.",
+  "type": "object",
+  "required": ["runId", "entrypoint", "tasks", "stagesRemaining", "budget", "worktrees", "blockedCount"],
+  "properties": {
+    "runId": { "type": "string", "minLength": 1 },
+    "entrypoint": { "type": "string", "minLength": 1 },
+    "tasks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/task" }
+    },
+    "stagesRemaining": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "budget": {
+      "type": ["object", "null"],
+      "description": "Budget; null in standalone runs."
+    },
+    "worktrees": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Active worktree paths."
+    },
+    "blockedCount": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "task": {
+      "type": "object",
+      "required": ["harness", "model", "effort", "elapsedMs", "state", "currentAction"],
+      "properties": {
+        "harness": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Elapsed time for the task in milliseconds."
+        },
+        "state": { "type": "string", "minLength": 1 },
+        "currentAction": {
+          "type": "string",
+          "enum": [
+            "read file",
+            "edit file",
+            "search content",
+            "run command",
+            "delegate",
+            "ask the user"
+          ],
+          "description": "The task's current action, in the closed action vocabulary of docs/house-style.md (no tool or product names)."
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

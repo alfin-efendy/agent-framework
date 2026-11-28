@@ -1,0 +1,15 @@
+{
+  "id": "afw",
+  "version": "0.1.0",
+  "entrypoints": [
+    {
+      "name": "proof",
+      "path": "entrypoints/proof",
+      "description": "Count the lines in a file and verify the result deterministically."
+    }
+  ],
+  "packs": [{ "id": "proof", "enabledByDefault": true }],
+  "mcp": "mcp.afw.yaml",
+  "hooks": "hooks.afw.yaml",
+  "license": "Apache-2.0"
+}

@@ -1,0 +1,8 @@
+{
+  "id": "node-lib",
+  "kind": "typescript-library",
+  "baselineRevision": 1,
+  "toolPins": [{ "name": "bun", "version": "1.4.1", "checksum": "sha256-abc123" }],
+  "textSlots": [{ "id": "readme-intro", "constraints": { "maxWords": 120 } }],
+  "treeHashAlgo": "sha-256"
+}

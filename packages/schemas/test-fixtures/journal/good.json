@@ -1,0 +1,10 @@
+{
+  "kind": "settle",
+  "opId": "op-1",
+  "value": { "lines": 42 },
+  "usage": { "outputTokens": 3 },
+  "nativeSessionId": "session-1",
+  "sideEffect": "none",
+  "outputSource": "native",
+  "settlementOrder": 0
+}

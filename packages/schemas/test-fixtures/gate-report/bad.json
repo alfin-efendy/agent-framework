@@ -1,0 +1,26 @@
+{
+  "revision": "0000000000000000000000000000000000000000",
+  "evidenceDigest": "sha256-0000000000000000000000000000000000000000000000000000000000000000",
+  "host": "windows-local",
+  "workRoot": "<AFW_WORK_ROOT>",
+  "pins": { "claude": "pinned", "opencode": "pinned" },
+  "emitters": {
+    "delivered": ["portable", "opencode"],
+    "deferred": ["hermes", "antigravity", "pi", "gemini", "kimi", "codex", "skills"]
+  },
+  "checks": [
+    { "id": "G-A", "outcome": "pass", "evidenceLevel": "local-verified" },
+    { "id": "G-B", "outcome": "pass", "evidenceLevel": "local-verified" },
+    { "id": "G-C", "outcome": "pass", "evidenceLevel": "local-verified" },
+    { "id": "G-D", "outcome": "pass", "evidenceLevel": "local-verified" },
+    { "id": "G-E", "outcome": "unsupported", "evidenceLevel": "local-verified" }
+  ],
+  "independentVerification": {
+    "reviewerModelFamily": "family-reviewer",
+    "observedReviewerIdentity": "reviewer-build-01",
+    "producerIdentity": "producer-build-01",
+    "verdict": "pass",
+    "boundRevision": "0000000000000000000000000000000000000000",
+    "boundEvidenceDigest": "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

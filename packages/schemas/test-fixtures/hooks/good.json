@@ -1,0 +1,6 @@
+{
+  "events": [
+    { "event": "pre-tool", "handler": "deny-outside-worktree" },
+    { "event": "session-start", "handler": "deny-outside-worktree" }
+  ]
+}
