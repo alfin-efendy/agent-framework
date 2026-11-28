@@ -1,0 +1,5 @@
+# Fixture hook declaration. One pre-tool event bound to a single shared handler.
+# Per-host adapter fields (subprocess vs in-process) are generated, not authored.
+events:
+  - event: pre-tool
+    handler: deny-outside-worktree

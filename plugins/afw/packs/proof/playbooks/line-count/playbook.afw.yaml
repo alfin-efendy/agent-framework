@@ -1,0 +1,44 @@
+# The proof/line-count playbook (validated by @afw/schemas `playbook`).
+#
+# Inputs: the file to count. Output contract: the integer line count. Evidence
+# level `verified`, because the checker recomputes and confirms the count. The
+# invocation policy is all-false: no protected effect (no approval, cross-model
+# review, isolation or spend reservation is required before the first effect).
+# `revision` is monotonic and is bound to the checker receipt.
+id: proof/line-count
+revision: 1
+
+inputs:
+  type: object
+  additionalProperties: false
+  required:
+    - file
+  properties:
+    file:
+      type: string
+      minLength: 1
+      description: Path to the file whose lines are counted.
+
+output:
+  type: object
+  additionalProperties: false
+  required:
+    - lines
+  properties:
+    lines:
+      type: integer
+      minimum: 0
+      description: The verified number of lines in the file.
+
+evidenceLevel: verified
+
+invocationPolicy:
+  approval: false
+  crossModelReview: false
+  isolation: false
+  spendReservation: false
+
+checker:
+  script: scripts/check.mjs
+  contract: node <script> --input <json> --artifact <path>
+  selfTest: true

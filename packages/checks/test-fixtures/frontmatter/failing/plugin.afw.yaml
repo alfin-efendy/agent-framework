@@ -1,0 +1,6 @@
+id: not-afw
+version: 0.1.0
+entrypoints: []
+packs: []
+mcp: mcp.afw.yaml
+hooks: hooks.afw.yaml

@@ -1,0 +1,5 @@
+{
+  "entries": [
+    { "path": "example.md", "origin": "original", "note": "recorded, but extra.md below is not" }
+  ]
+}

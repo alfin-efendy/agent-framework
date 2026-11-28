@@ -1,0 +1,16 @@
+{
+  "name": "bad_schema_tool",
+  "title": "Non-portable schema",
+  "summary": "Declares a non-portable oneOf applicator in its input schema.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "value": {
+        "oneOf": [{ "type": "string" }, { "type": "number" }]
+      }
+    },
+    "additionalProperties": false
+  },
+  "effects": ["read"],
+  "outcomeKind": "evidence"
+}

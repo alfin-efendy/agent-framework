@@ -1,0 +1,30 @@
+{
+  "name": "proof_read_file",
+  "title": "Read file",
+  "summary": "Read a UTF-8 text file and return its contents as evidence.",
+  "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Path to the file to read."
+      },
+      "encoding": {
+        "type": "string",
+        "enum": ["utf8", "latin1"],
+        "default": "utf8",
+        "description": "Text encoding of the file."
+      }
+    },
+    "required": ["path"],
+    "additionalProperties": false
+  },
+  "effects": ["read"],
+  "outcomeKind": "evidence",
+  "aliases": {
+    "file_path": "path",
+    "filename": "path"
+  }
+}

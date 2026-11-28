@@ -1,0 +1,27 @@
+# The proof plugin manifest (validated by @afw/schemas `plugin`).
+#
+# Hand-authored source. The per-target generator (@afw/build) turns this and the
+# files it references into the committed install roots under targets/; the source
+# is never installed directly. One entrypoint, one pack, one MCP declaration, one
+# hook declaration.
+id: afw
+version: 0.1.0
+license: Apache-2.0
+
+entrypoints:
+  # The skill folder name equals this host-legal name (`proof`). The description's
+  # trigger sits in the first sentence, within the first 60 characters, and is
+  # plain, non-coercive wording (registry scanners flag coercive phrasing).
+  - name: proof
+    path: entrypoints/proof
+    description: >-
+      Count the lines in a file and verify the count. Use for the
+      proof/line-count playbook; a deterministic checker recomputes the number,
+      so a claimed count is never accepted as evidence.
+
+packs:
+  - id: proof
+    enabledByDefault: true
+
+mcp: mcp.afw.yaml
+hooks: hooks.afw.yaml

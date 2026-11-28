@@ -1,0 +1,2 @@
+A pinned snapshot of reference text.
+Line two of the snapshot.

@@ -1,0 +1,36 @@
+# Fixture playbook: count the lines of one file. The inputs/output are embedded
+# JSON Schemas (the output is the contract the host validates the result against).
+id: sample/line-count
+revision: 1
+inputs:
+  type: object
+  properties:
+    path:
+      type: string
+      minLength: 1
+  required:
+    - path
+  additionalProperties: false
+output:
+  type: object
+  properties:
+    lines:
+      type: integer
+      minimum: 0
+  required:
+    - lines
+  additionalProperties: false
+evidenceLevel: verified
+invocationPolicy:
+  approval: false
+  crossModelReview: false
+  isolation: false
+  spendReservation: false
+checker:
+  script: scripts/check.mjs
+  contract: node <script> --input <json> --artifact <path>
+  selfTest: true
+variants:
+  - when:
+      os: windows
+    path: variants/windows-note.md

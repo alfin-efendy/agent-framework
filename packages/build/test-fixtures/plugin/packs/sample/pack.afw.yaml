@@ -1,0 +1,7 @@
+# Fixture pack: one playbook, one required tool family.
+id: sample
+title: Sample pack
+playbooks:
+  - sample/line-count
+requires:
+  - filesystem

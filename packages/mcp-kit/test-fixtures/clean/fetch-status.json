@@ -1,0 +1,22 @@
+{
+  "name": "fetch_status",
+  "title": "Fetch status",
+  "summary": "Fetch a status document from a loopback endpoint and return it as untrusted evidence.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "uri": {
+        "type": "string",
+        "pattern": "^https?://",
+        "description": "The endpoint to fetch."
+      }
+    },
+    "required": ["uri"],
+    "additionalProperties": false
+  },
+  "effects": ["read", "network"],
+  "outcomeKind": "evidence",
+  "aliases": {
+    "url": "uri"
+  }
+}

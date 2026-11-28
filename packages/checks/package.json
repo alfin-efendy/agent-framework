@@ -15,6 +15,7 @@
     "afw-checks": "./src/cli.ts"
   },
   "scripts": {
+    "start": "bun run ./src/cli.ts",
     "test": "bun test"
   },
   "dependencies": {

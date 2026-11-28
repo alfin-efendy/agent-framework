@@ -1,0 +1,6 @@
+{
+  "entries": [
+    { "path": "example.md", "origin": "original", "note": "hand-authored sample for the self-tests" },
+    { "path": "data.json", "origin": "original", "note": "hand-authored sample data" }
+  ]
+}

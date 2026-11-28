@@ -1,0 +1,32 @@
+# The MCP declaration (validated by @afw/schemas `mcp`).
+#
+# Declares the fixture MCP server (@afw/server) as a single-token stdio launch.
+# The path is INSTALL-RELATIVE, not a repository checkout: the server is packaged
+# into every generated target at `mcp/server.mjs` and launched with `cwd: .` (the
+# installed target root), so an isolated install starts it from its own files
+# with no repository present. The generator rewrites this per target into the
+# host's MCP declaration; the installed host starts the server over stdio.
+# Credentials are never placed in env headers here (program design section 8):
+# any credential is supplied out of band through the harness's own isolated home,
+# never in this file.
+servers:
+  - id: afw
+    command: node
+    args:
+      - mcp/server.mjs
+    env: {}
+    cwd: .
+
+# The declared tool surface the fixture server exposes (optional; the server is
+# the source of truth, these mirror it for discovery). Names stay inside the
+# portable tool-name charset.
+tools:
+  - name: proof_ping
+    title: Proof ping
+    description: Return a sentinel token and its SHA-256 as a verified evidence outcome.
+  - name: proof_fail
+    title: Proof fail
+    description: Return the error envelope with a remediation, to prove the failure path.
+  - name: proof_catalog
+    title: Proof catalog
+    description: Return the installed target's catalog.json bytes as a verified evidence outcome.

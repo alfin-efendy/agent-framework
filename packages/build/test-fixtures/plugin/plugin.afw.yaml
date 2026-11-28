@@ -1,0 +1,20 @@
+# Self-contained fixture plugin for @afw/build unit tests.
+#
+# This is original fixture source owned by T4; it is NOT the real proof plugin
+# (plugins/afw, owned by T5) and is never installed. It exercises the per-target
+# generator end to end: one entrypoint skill, one pack with one playbook and a
+# deterministic checker, one shared hook, and one stdio MCP server declaration.
+id: afw
+version: 0.0.1
+entrypoints:
+  - name: sample-probe
+    path: entrypoints/sample-probe
+    description: >-
+      Count the lines of a tracked file and return the count as evidence; use
+      when asked to count lines, verify a line total, or probe the fixture.
+packs:
+  - id: sample
+    enabledByDefault: true
+mcp: mcp.afw.yaml
+hooks: hooks.afw.yaml
+license: Apache-2.0

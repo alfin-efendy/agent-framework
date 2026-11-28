@@ -1,0 +1,12 @@
+{
+  "name": "Bad-Name",
+  "title": "Illegal tool name",
+  "summary": "Uses an illegal tool name with an upper-case letter and a hyphen.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "effects": ["read"],
+  "outcomeKind": "evidence"
+}

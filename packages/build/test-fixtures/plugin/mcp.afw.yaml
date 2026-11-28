@@ -1,0 +1,19 @@
+# Fixture MCP declaration. One stdio server launched by a single-token command
+# (no shell text, no spaces). Credentials are supplied out of band through env,
+# never in a header. The generator renders this into each target's host-specific
+# MCP declaration (a .mcp.json for the portable root, the registration API for
+# OpenCode), always as a stdio server.
+servers:
+  - id: sample-fixture-server
+    command: node
+    args:
+      - server.mjs
+    env: {}
+    cwd: "."
+tools:
+  - name: proof_ping
+    title: Proof ping
+    description: Return a sentinel token and its SHA-256 as an evidence outcome.
+  - name: proof_catalog
+    title: Proof catalog
+    description: Return the installed target's catalog bytes as an evidence outcome.

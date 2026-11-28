@@ -1,0 +1,14 @@
+# The proof pack manifest (validated by @afw/schemas `pack`).
+#
+# One pack holding the one proof playbook. `requires` names the tool families the
+# pack needs; the proof reads a file deterministically, so it requires only the
+# filesystem family and no network.
+id: proof
+title: Proof pack
+playbooks:
+  - proof/line-count
+requires:
+  - filesystem
+roles:
+  - reader
+workflows: []
