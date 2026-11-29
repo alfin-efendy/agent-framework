@@ -89,7 +89,7 @@ export interface AcceptanceRun {
   /** The gate ids that were selected to run. */
   readonly selected: GateId[];
   /** The capability-probe summary (boundary + harness presence). */
-  readonly probeSummary: { boundaryEnforceable: boolean; boundaryReason: string; claude: string; opencode: string };
+  readonly probeSummary: { boundaryPolicyVerified: boolean; boundaryReason: string; claude: string; opencode: string };
 }
 
 /**
@@ -137,7 +137,7 @@ export async function runAcceptance(opts: { only?: GateId; liveModels?: boolean 
     results,
     selected,
     probeSummary: {
-      boundaryEnforceable: probe.boundary.enforceable,
+      boundaryPolicyVerified: probe.boundary.policyVerified,
       boundaryReason: probe.boundary.reason,
       claude: probe.harness.claude.present ? (probe.harness.claude.responded ? `present (${probe.harness.claude.version})` : "present (unresponsive)") : "absent",
       opencode: probe.harness.opencode.present ? (probe.harness.opencode.responded ? `present (${probe.harness.opencode.version})` : "present (unresponsive)") : "absent",
@@ -154,10 +154,10 @@ function tag(outcome: string): string {
 export function report(run: AcceptanceRun): number {
   const lines: string[] = [];
   lines.push(`afw acceptance — work root: ${resolvedWorkRoot()}`);
-  lines.push(`capability probe — boundary: ${run.probeSummary.boundaryEnforceable ? "OS-enforced" : "refused (fail-closed)"}; claude ${run.probeSummary.claude}; opencode ${run.probeSummary.opencode}`);
-  if (!run.probeSummary.boundaryEnforceable) {
-    lines.push(`  ${run.probeSummary.boundaryReason}`);
-  }
+  lines.push(
+    `capability probe — confined worker: unsupported-unimplemented (fail-closed); denial policy verified offline: ${run.probeSummary.boundaryPolicyVerified ? "yes (labeled policy check)" : "no"}; claude ${run.probeSummary.claude}; opencode ${run.probeSummary.opencode}`,
+  );
+  lines.push(`  ${run.probeSummary.boundaryReason}`);
   lines.push("");
 
   for (const result of run.results) {
@@ -169,21 +169,37 @@ export function report(run: AcceptanceRun): number {
     lines.push("");
   }
 
+  // A FAILED offline denial-policy check (for EITHER gated driver) is a real failure the
+  // runner must NOT conceal behind an `unsupported`/`pass` summary (review acceptance-r3
+  // #6): the OS-confinement deferral stays unsupported-unimplemented, but a policy check
+  // that was supposed to hold offline and did not drives exit 1.
+  const policyFailed = !run.probeSummary.boundaryPolicyVerified;
+  if (policyFailed) {
+    lines.push(
+      "FAILED: the offline denial-policy check did not hold for every gated driver (per-driver " +
+        "executor/egress denial, sentinel-unchanged, endpoint-live); this failed offline check drives " +
+        "exit 1 and is never concealed by the confined-worker unsupported-unimplemented deferral.",
+    );
+  }
+
   const counts: Record<Outcome, number> = { pass: 0, fail: 0, unsupported: 0 };
   for (const r of run.results) counts[r.outcome] += 1;
   lines.push(
-    `summary: ${counts.pass} pass, ${counts.fail} fail, ${counts.unsupported} unsupported of ${run.results.length} gate(s)`,
+    `summary: ${counts.pass} pass, ${counts.fail} fail, ${counts.unsupported} unsupported of ${run.results.length} gate(s)` +
+      `${policyFailed ? "; offline denial-policy check FAILED (exit 1)" : ""}`,
   );
-  if (counts.unsupported > 0 && counts.fail === 0) {
+  if (counts.unsupported > 0 && counts.fail === 0 && !policyFailed) {
     lines.push(
-      "note: an `unsupported` gate is an HONEST, non-pass outcome — a missing/unauthenticated harness or an " +
-        "unprovisioned restricted boundary on this host; it is never a faked pass. Run on the designated, " +
-        "provisioned Windows acceptance runner (authenticated harnesses + AFW_ACCEPTANCE_BOUNDARY) for a live pass.",
+      "note: an `unsupported` gate is an HONEST, non-pass outcome — a missing/unauthenticated real harness on this " +
+        "host, or a confined-worker leg that is unsupported-unimplemented because real OS confinement is not " +
+        "implemented in Phase 0 (the Windows Job Object + restricted-account launcher that owns process creation is " +
+        "deferred). It is never a faked pass: no real confined worker is launched on any host. Offline policy / " +
+        "hook-adapter / schema / journal checks are proven and labeled as such.",
     );
   }
   process.stdout.write(lines.join("\n") + "\n");
 
-  if (counts.fail > 0) return 1;
+  if (counts.fail > 0 || policyFailed) return 1;
   if (counts.unsupported > 0) return 3;
   return 0;
 }

@@ -134,6 +134,16 @@ export interface Settlement {
   readonly checkerReceipt?: CheckerReceipt;
   /** The durable backend handle for a committed effect (persisted before ack). */
   readonly backendHandle?: string;
+  /**
+   * The worktree-relative path of the committed artifact the checker digested, when
+   * the worker names it. When present the supervisor independently re-derives the
+   * artifact's digest from the committed bytes (`git cat-file -p <commit>:<path>`) and
+   * binds it to the checker digest, so a receipt whose digest does not match the EXACT
+   * committed bytes is refused at settlement and blocked at resume (review runtime-r3
+   * #3). Absent for a worker that supplies no artifact path; the supervisor then binds
+   * the commit object and the assigned branch but not the artifact bytes.
+   */
+  readonly artifactPath?: string;
   /** The side-effect status. */
   readonly sideEffect: SideEffect;
   /** Which structured-output rung produced the accepted value. */
@@ -178,15 +188,16 @@ export interface AgentDriver {
   /**
    * Whether `dispatch()` performs a REAL OS worker launch (`os-process`) or runs
    * in-process (`in-process`). A real launch MUST go through a verified OS-confined
-   * boundary. A typed driver SHOULD declare its launch kind explicitly: the
-   * supervisor's os-process gate exempts ONLY a driver that explicitly declares
-   * `in-process`; a real launch (`os-process`) — AND any explicit value that is not
-   * `in-process` — may dispatch only when the run's boundary is `os-enforced`
-   * (section 9.6, review T11 finding B1), so an unrecognised launch kind is never
-   * silently exempted. An OMITTED value keeps the in-process default for the
-   * trusted in-process drivers that omit it; an omitted REAL launcher that reaches
-   * a real launcher is still refused there (the launcher fails closed without a
-   * verified confinement it can actually apply), so it cannot run unconfined.
+   * boundary. A driver MUST declare its launch kind explicitly to be exempt: the
+   * supervisor's os-process gate exempts ONLY a driver that EXPLICITLY declares
+   * `in-process`. A real launch (`os-process`), any other explicit value, AND an
+   * OMITTED launch kind are ALL gated — they may dispatch only when the run's
+   * boundary is `os-enforced` (section 9.6, review T11 finding B1 / issue 5). An
+   * omitted or unknown kind on a process-backed or host-registered driver is NEVER
+   * silently exempted, so a library driver with its own process transport cannot
+   * slip past the gate by leaving `launch` unset — it is refused for a real launch
+   * rather than run unconfined. In-process conformance fixtures declare
+   * `launch: "in-process"` explicitly to opt in to the exemption.
    */
   readonly launch?: "os-process" | "in-process";
   /** Probe the harness and return a capability record (section 9.2). */

@@ -9,11 +9,21 @@
 // re-dispatch, interrupted on either side of persistence.
 
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { makeHarness, workspaceWriteGrant } from "./helpers.ts";
-import { Journal, recordsOfKind, type RunRequest } from "../src/index.ts";
+import {
+  FakeDriver,
+  Journal,
+  RecordingGitRunner,
+  Supervisor,
+  recordsOfKind,
+  type FakeResponse,
+  type RunRequest,
+} from "../src/index.ts";
 import type { JournalRecord } from "@afw/schemas";
+
+const HOST_OS = process.platform === "win32" ? "windows" : "linux";
 
 const TWO_STEP =
   "async function run(){ const a = await agent('one'); const b = await agent('two'); return [a,b]; }";
@@ -92,6 +102,26 @@ describe("journal and strict-prefix replay", () => {
     const resumed = await harness.supervisor.resume(interrupted.runId, interrupted.capabilityToken, workspaceWriteGrant());
     expect(resumed.status).toBe("completed");
     expect(resumed.value).toEqual(["fake:one", "fake:two"]);
+  });
+
+  test("stale-owner lock reclaim is ATOMIC: a contender cannot reclaim a dead lock while another holds the reclaim sentinel (review acceptance-r3 #5)", async () => {
+    const harness = makeHarness("stale-lock-atomic");
+    const interrupted = await harness.supervisor.run(
+      { ...baseRequest(), faultAfterSettleFlush: 1 },
+      workspaceWriteGrant(),
+    );
+    // A DEAD owner's lock is present (simulating an owner killed while holding it).
+    const lockPath = path.join(harness.workRoot, "runs", interrupted.runId, "run.lock");
+    writeFileSync(lockPath, JSON.stringify({ runId: interrupted.runId, pid: 2147483646, at: Date.now() }));
+    // Another contender is mid-reclaim: it holds the EXCLUSIVE reclaim sentinel.
+    writeFileSync(`${lockPath}.reclaim`, "held-by-another-reclaimer");
+    // This resume must NOT remove the dead lock and seize ownership while the sentinel is
+    // held — the reclaim is serialized, so it is refused `run-locked`. (Without the atomic
+    // reclaim the old code ignores the sentinel, removes the dead lock and completes — so
+    // this rejection is RED without the fix.)
+    await expect(
+      harness.supervisor.resume(interrupted.runId, interrupted.capabilityToken, workspaceWriteGrant()),
+    ).rejects.toThrow(/second resume cannot recover/);
   });
 
   test("resume refuses without the run capability", async () => {
@@ -228,6 +258,102 @@ describe("journal and strict-prefix replay", () => {
     const reconciles = recordsOfKind(journalOf(harness.workRoot, replay.runId), "reconcile");
     expect(reconciles.length).toBe(1);
     expect(reconciles[0]!.resolution).toBe("done");
+  });
+
+  test("a SECOND resume of the same effect journal re-dispatches NOTHING (zero dispatch BOTH times, original value BOTH times) — review runtime-r3 #4", async () => {
+    const harness = makeHarness("replay-double", {
+      responses: { one: { kind: "value", value: "A" }, two: { ...WRITTEN_OP } },
+    });
+    const interrupted = await harness.supervisor.run(
+      { ...baseRequest(), faultOnEffect: { callIdentity: "call-1", when: "after-receipt" } },
+      workspaceWriteGrant(),
+    );
+    expect(interrupted.status).toBe("interrupted");
+
+    // Two FRESH supervisors over the same work root, resumed in sequence (as two later
+    // `afw resume` processes would be). They share ONE resume-dispatch counter, which
+    // must stay at ZERO across BOTH resumes.
+    const resumeCounter = path.join(harness.workRoot, "resume-counter.log");
+    const resumeResponses: Record<string, FakeResponse> = {
+      one: { kind: "value", value: "A" },
+      two: { ...WRITTEN_OP },
+    };
+    const freshResumer = (): { supervisor: Supervisor; driver: FakeDriver } => {
+      const driver = new FakeDriver({ counterPath: resumeCounter, responses: resumeResponses });
+      const supervisor = new Supervisor({
+        workRoot: harness.workRoot,
+        drivers: { fake: driver },
+        gitRunner: new RecordingGitRunner("c".repeat(40)),
+        hostOS: HOST_OS,
+      });
+      return { supervisor, driver };
+    };
+
+    const first = freshResumer();
+    const firstResult = await first.supervisor.resume(
+      interrupted.runId,
+      interrupted.capabilityToken,
+      workspaceWriteGrant(),
+    );
+    expect(firstResult.status).toBe("completed");
+    expect(firstResult.value).toEqual(["A", "B"]);
+    expect(first.driver.dispatchCount()).toBe(0); // first resume: zero re-dispatch
+
+    // The SECOND resume (a fresh supervisor) reads the prior resume's reconcile(done)
+    // record and MUST rebuild the cached value from the durable receipt — never
+    // re-dispatch the committed effect. Without the fix the op would miss the cache and
+    // re-dispatch, so this assertion is RED without it.
+    const second = freshResumer();
+    const secondResult = await second.supervisor.resume(
+      interrupted.runId,
+      interrupted.capabilityToken,
+      workspaceWriteGrant(),
+    );
+    expect(secondResult.status).toBe("completed");
+    expect(secondResult.value).toEqual(["A", "B"]); // original value on the SECOND resume too
+    expect(second.driver.dispatchCount()).toBe(0); // second resume: zero re-dispatch (BOTH times)
+  });
+
+  test("a present-but-MISMATCHED durable receipt BLOCKS with zero re-dispatch (bindings are verified, not merely present)", async () => {
+    const harness = makeHarness("replay-mismatch", {
+      responses: { one: { kind: "value", value: "A" }, two: { ...WRITTEN_OP } },
+    });
+    // Crash AFTER the receipt fsync so a durable, well-formed receipt exists on disk.
+    const interrupted = await harness.supervisor.run(
+      { ...baseRequest(), faultOnEffect: { callIdentity: "call-1", when: "after-receipt" } },
+      workspaceWriteGrant(),
+    );
+    expect(interrupted.status).toBe("interrupted");
+    const dispatchedBefore = harness.driver.dispatchCount();
+
+    // Tamper the durable on-disk receipt so its OPERATION ID no longer matches the
+    // operation it would reconcile — a present-but-mismatched receipt. (A supervisor
+    // that only checked field presence would still reconcile it as done; the binding
+    // verification must reject it. This assertion is RED without the fix.)
+    const receiptPath = path.join(
+      harness.workRoot,
+      "runs",
+      interrupted.runId,
+      "receipts",
+      `${interrupted.runId}-call-1.json`,
+    );
+    const receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
+    receipt["opId"] = `${interrupted.runId}-call-999`; // bind to a DIFFERENT operation
+    writeFileSync(receiptPath, JSON.stringify(receipt));
+
+    const replay = await harness.supervisor.resume(
+      interrupted.runId,
+      interrupted.capabilityToken,
+      workspaceWriteGrant(),
+    );
+    // The mismatched receipt does NOT reconcile as done: the op is left BLOCKED and
+    // the side-effecting op is never re-dispatched (which could double the commit).
+    expect(replay.status).toBe("blocked");
+    expect(replay.blockedOps).toContain(`${interrupted.runId}-call-1`);
+    expect(harness.driver.dispatchCount()).toBe(dispatchedBefore);
+    const reconciles = recordsOfKind(journalOf(harness.workRoot, replay.runId), "reconcile");
+    expect(reconciles.length).toBe(1);
+    expect(reconciles[0]!.resolution).toBe("blocked");
   });
 
   test("crash-after-effect, BEFORE receipt persistence: left blocked, never re-dispatched", async () => {

@@ -49,6 +49,9 @@ const HOST_OS = process.platform === "win32" ? "windows" : "linux";
 class BarrierDriver implements AgentDriver {
   readonly id = "fake";
   readonly version = "0.0.0";
+  // Explicitly in-process: this driver never spawns a process, so it opts in to the
+  // supervisor's OS-confinement exemption by declaring the kind (review T11 issue 5).
+  readonly launch = "in-process" as const;
   private readonly inner = new FakeDriver({});
   /** Dispatches currently held at the barrier. */
   active = 0;
@@ -112,6 +115,8 @@ class BarrierDriver implements AgentDriver {
 class GatedDriver implements AgentDriver {
   readonly id = "fake";
   readonly version = "0.0.0";
+  // Explicitly in-process: declares the kind to opt in to the exemption (issue 5).
+  readonly launch = "in-process" as const;
   private readonly inner: FakeDriver;
   private readonly completionOrder: readonly string[];
   private readonly entered = new Set<string>();

@@ -1,28 +1,35 @@
 // G-E origin worker, run as its OWN process so a real process TERMINATION (not an
-// in-process throw and not a clean exit) is what the two independent resume clients
-// recover from (spec section 16, G-E; section 9.5; plan task T11; review T11 issue
-// 10).
+// in-process throw and not a clean exit) is what the two independent resume PROCESSES
+// recover from (spec section 16, G-E; section 9.5; plan task T11; review acceptance-r3
+// #1 / #3).
 //
-// It constructs a supervisor over the given external work root, runs the two-call
-// deterministic workflow, and injects a fault AFTER the first call's settle is
-// durably flushed and BEFORE the second dispatch. The supervisor returns the
-// `interrupted` result; this process then SIGNALS the parent by writing a marker
-// file and PAUSES indefinitely, leaving only durable on-disk state (journal,
-// capability digest, request). The parent TERMINATES this process abruptly at the
-// pause — so the resumers recover from a real supervisor death, not a cooperative
-// exit. The fake driver appends each real dispatch to the counter file passed in
-// argv, so the parent can count the origin's dispatches independently of the
-// resumers'.
+// It constructs a supervisor over the given external work root — cutting worktrees from
+// a DISPOSABLE REAL git repository through a hermetic real-`git` runner (review
+// acceptance-r3 #6), so the origin's worktree is a genuine `git worktree add -b` branch
+// that a fresh-process resume must REOPEN rather than recreate — and runs the two-call
+// deterministic workflow with the HOLD-AT-FAULT seam (`faultHoldAtSettleFlush: 1`,
+// review acceptance-r3 #1): after the first call's settle is fsync'd and BEFORE the
+// second dispatch record is written, the next journal append HOLDS the process LIVE
+// (blocks, still running) at the durable fault point instead of throwing-and-unwinding.
+// `onFaultHold` runs ONCE at that point and signals the parent (a marker carrying ONLY a
+// `holding` status + run id — NEVER the capability token; the resumers read the owner
+// token from durable state). The supervisor therefore NEVER writes an interrupted report
+// and never returns here: the parent's SIGKILL force-terminates a process truly
+// mid-flight, exactly as a real supervisor death would leave the durable journal
+// "call-0 settled, call-1 NOT dispatched". The resumers recover purely from that journal.
 //
-// Invoked as: `bun gates/_g-e-origin.ts <workRoot> <counterPath> <runId> <markerPath>`.
+// Invoked as:
+//   bun gates/_g-e-origin.ts <workRoot> <counterPath> <runId> <markerPath> <repoDir>
 
 import { writeFileSync } from "node:fs";
-import { FakeDriver, RecordingGitRunner, Supervisor, workspaceWriteGrant } from "@afw/workflow";
+import * as path from "node:path";
+import { FakeDriver, Supervisor, workspaceWriteGrant } from "@afw/workflow";
+import { HermeticGitRunner } from "../lib/git.ts";
 
 async function main(): Promise<void> {
-  const [workRoot, counterPath, runId, markerPath] = process.argv.slice(2);
-  if (!workRoot || !counterPath || !runId || !markerPath) {
-    process.stderr.write("usage: _g-e-origin.ts <workRoot> <counterPath> <runId> <markerPath>\n");
+  const [workRoot, counterPath, runId, markerPath, repoDir] = process.argv.slice(2);
+  if (!workRoot || !counterPath || !runId || !markerPath || !repoDir) {
+    process.stderr.write("usage: _g-e-origin.ts <workRoot> <counterPath> <runId> <markerPath> <repoDir>\n");
     process.exit(2);
   }
   const responses = {
@@ -32,12 +39,17 @@ async function main(): Promise<void> {
   const driver = new FakeDriver({ counterPath, responses });
   const supervisor = new Supervisor({
     workRoot,
+    repoDir,
     drivers: { fake: driver },
-    gitRunner: new RecordingGitRunner("c".repeat(40)),
+    gitRunner: new HermeticGitRunner(path.join(workRoot, "git-private-origin")),
     hostOS: process.platform === "win32" ? "windows" : "linux",
   });
   const script = `export default async function(){ const a = await agent('one'); const b = await agent('two'); return [a, b]; }`;
-  const result = await supervisor.run(
+  // The HOLD fires on the append that would write call-1's dispatch record — after
+  // call-0's settle fsync and before any call-1 dispatch — so the FakeDriver never
+  // dispatches call-1. `onFaultHold` writes the marker SYNCHRONOUSLY at the hold point,
+  // then the supervisor blocks live; this `run` never resolves (the parent SIGKILLs it).
+  await supervisor.run(
     {
       script,
       scriptId: "ge-det",
@@ -46,18 +58,20 @@ async function main(): Promise<void> {
       callerGrant: workspaceWriteGrant(),
       requestedGrant: workspaceWriteGrant(),
       runId,
-      faultAfterSettleFlush: 1,
+      faultHoldAtSettleFlush: 1,
+      onFaultHold: () => {
+        // SIGNAL the parent with status + run id ONLY (never the capability token — the
+        // resumers read the owner token from durable state). The process then HOLDS LIVE
+        // inside the supervisor at the durable fault point until the parent force-kills it.
+        writeFileSync(markerPath, JSON.stringify({ status: "holding", runId }) + "\n");
+      },
     },
     workspaceWriteGrant(),
   );
-  // The first call's settle is durably flushed and the second dispatch never ran.
-  // SIGNAL the parent (the marker carries the durable run id + capability token) and
-  // PAUSE: hold at the fault point with only durable on-disk state and wait to be
-  // TERMINATED abruptly by the parent (a real process death, review T11 issue 10).
-  writeFileSync(markerPath, JSON.stringify({ status: result.status, runId: result.runId, token: result.capabilityToken }) + "\n");
-  await new Promise<never>(() => {
-    /* hang until the parent kills this process at the fault point */
-  });
+  // Unreachable: `faultHoldAtSettleFlush` blocks inside the supervisor and this process
+  // is force-terminated by the parent while still live.
+  process.stderr.write("unreachable: the origin returned from a hold-at-fault run\n");
+  process.exit(3);
 }
 
 void main();

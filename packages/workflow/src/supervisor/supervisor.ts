@@ -84,6 +84,7 @@ import {
   type ProbeReceipt,
   type WorkerExecutionBoundary,
 } from "../execution-boundary.ts";
+import { CONFINEMENT_UNIMPLEMENTED_REASON } from "../capability.ts";
 import { TransportBoundaryError } from "../transports.ts";
 import type {
   AgentDriver,
@@ -179,6 +180,18 @@ export interface RunRequest {
   readonly interaction?: InteractionPolicy;
   /** A fault injected after the Nth settle flush (crash tests). */
   readonly faultAfterSettleFlush?: number;
+  /**
+   * TEST-ONLY crash-staging seam (review acceptance-r3 #1 / G-E). When set, after the
+   * Nth settle flush the next journal append HOLDS the process LIVE (blocks, still
+   * running) at the durable fault point instead of throwing-and-unwinding, so an
+   * external force-kill catches the origin truly mid-flight BEFORE the supervisor can
+   * write any interrupted report. `onFaultHold` runs ONCE at the hold point (before
+   * blocking) so the origin can signal its parent. The normal throwing
+   * `faultAfterSettleFlush` behaviour is untouched; the two are mutually exclusive.
+   */
+  readonly faultHoldAtSettleFlush?: number;
+  /** TEST-ONLY: invoked once at the hold point (before blocking) under faultHoldAtSettleFlush. */
+  readonly onFaultHold?: () => void;
   /** A fault injected around a side-effecting op's receipt persistence (B2 tests). */
   readonly faultOnEffect?: { callIdentity: string; when: "before-receipt" | "after-receipt" };
   /** For a child run: the parent run id and child-credential digest. */
@@ -247,6 +260,13 @@ interface PersistedOpReceipt {
   readonly checkerReceipt: CheckerReceipt;
   readonly backendHandle: string;
   readonly value: unknown;
+  /**
+   * The worktree-relative committed-artifact path, when the worker named it, so the
+   * resume verifier can independently re-derive the artifact digest from the committed
+   * bytes (review runtime-r3 #3). This is free-form durable state (not a schema-bound
+   * journal record), so it is absent for a worker that supplied no artifact path.
+   */
+  readonly artifactPath?: string;
 }
 
 interface CachedSettle {
@@ -278,10 +298,26 @@ interface RunState {
   readonly boundaryReceipts: { executorReceipt: ProbeReceipt; egressReceipt: ProbeReceipt };
   readonly worktree: WorktreeBinding;
   readonly observed: ObservedState;
+  /** Redact every run secret from a diagnostic before it is journaled or returned. */
+  readonly redact: (text: string) => string;
 }
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/**
+ * Replace every occurrence of a run secret (a capability / child-credential token or
+ * a scoped worker-env value) in a diagnostic with a fixed redaction marker, so a
+ * token can never travel in a workflow diagnostic or a log message. Empty secrets are
+ * skipped so an absent value never redacts the whole string.
+ */
+function redactSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length > 0) out = out.split(secret).join("***redacted***");
+  }
+  return out;
 }
 
 /** Validate, write and fsync a small JSON file (durable persistence). */
@@ -303,6 +339,22 @@ function readJsonIfPresent<T>(filePath: string): T | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Strip a `sha-256:` / `sha256:` algorithm prefix from a digest (case-insensitive). */
+function normalizeDigest(digest: string): string {
+  return digest.replace(/^sha-?256:/i, "").trim().toLowerCase();
+}
+
+/** The effect evidence a receipt (or a fresh settlement) carries, for verification. */
+interface EffectEvidence {
+  readonly opId: string;
+  readonly callIdentity: string;
+  readonly branch?: string;
+  readonly commit?: string;
+  readonly backendHandle?: string;
+  readonly checkerReceipt?: CheckerReceipt;
+  readonly artifactPath?: string;
 }
 
 /** The run supervisor. */
@@ -434,26 +486,54 @@ export class Supervisor {
     // Cut (or reopen) the bound worktree. A true resume reopens the recorded
     // binding — it never cuts a new branch; a fresh run cuts from the trusted base.
     const worktree = await this.resolveWorktree(runId, replay);
-    const boundary = this.makeBoundary(resolvedGrant, worktree.path);
 
     // Establish the execution boundary BEFORE any dispatch: a restricted worker is
     // launched only through the account / Job Object / ACL / egress boundary, and
-    // the two probe receipts must be present. If it cannot be established the run
-    // is refused fail-closed (typed error, zero dispatch). The real-OS enforcement
-    // is proven on the Windows runner (T11); here the double proves the contract.
-    const establishment = boundary.establish();
-    if (!establishment.established) {
-      throw controlError(
-        "execution-boundary-unavailable",
-        `the worker execution boundary could not be established: ${establishment.reason}; ` +
-          "the run is refused rather than launched unconfined",
-        "run on a host where the restricted Windows Job Object boundary can be established (T11)",
-      );
+    // the two probe receipts must be present. ALL confinement-setup exceptions — the
+    // boundary FACTORY, ESTABLISHMENT (throw OR fail-closed `established: false`), and
+    // any descriptor creation — are NORMALIZED into a TYPED run-level refusal, the
+    // failed run is FINALIZED and its worktree cleaned BEFORE returning, so a setup
+    // exception can never escape untyped or become a catchable guest rejection that
+    // rides the workflow to `completed` (review runtime-r3 #2). This runs before the
+    // sandbox, so the workflow never executes when setup fails.
+    let boundary: WorkerExecutionBoundary;
+    let boundaryReceipts: { executorReceipt: ProbeReceipt; egressReceipt: ProbeReceipt };
+    try {
+      boundary = this.makeBoundary(resolvedGrant, worktree.path);
+      const establishment = boundary.establish();
+      if (!establishment.established) {
+        throw controlError(
+          "execution-boundary-unavailable",
+          `the worker execution boundary could not be established: ${establishment.reason}; ` +
+            "the run is refused rather than launched unconfined",
+          "run on a host where the restricted Windows Job Object boundary can be established (T11)",
+        );
+      }
+      boundaryReceipts = {
+        executorReceipt: establishment.executorReceipt,
+        egressReceipt: establishment.egressReceipt,
+      };
+    } catch (err) {
+      const refusal =
+        err instanceof ControlError
+          ? err
+          : controlError(
+              "execution-boundary-unavailable",
+              `the worker execution boundary setup raised and the run is refused rather than launched ` +
+                `unconfined: ${String(err)}`,
+              "run on a host where the restricted Windows Job Object boundary can be established (T11)",
+            );
+      // Finalize a FAILED durable report and clean the worktree before rethrowing.
+      this.failClosedSetup({
+        dir,
+        runId,
+        entrypoint: request.scriptId,
+        driverId: defaultDriver.id,
+        resolvedGrant,
+        worktree,
+        refusal,
+      });
     }
-    const boundaryReceipts = {
-      executorReceipt: establishment.executorReceipt,
-      egressReceipt: establishment.egressReceipt,
-    };
 
     const journal = new Journal(journalPath);
     if (!replay) {
@@ -482,6 +562,16 @@ export class Supervisor {
     if (request.faultAfterSettleFlush !== undefined) {
       journal.injectFaultAfterSettleFlush(request.faultAfterSettleFlush);
     }
+    if (request.faultHoldAtSettleFlush !== undefined) {
+      // TEST-ONLY crash-staging seam (review acceptance-r3 #1 / G-E): after the Nth
+      // settle flush, the next append HOLDS the process LIVE at the durable fault
+      // point instead of throwing-and-unwinding, so an external force-kill catches the
+      // origin truly mid-flight BEFORE the supervisor can write any interrupted report.
+      journal.injectHoldAtSettleFlush(
+        request.faultHoldAtSettleFlush,
+        request.onFaultHold,
+      );
+    }
 
     const observed: ObservedState = {
       phase: "running",
@@ -500,6 +590,12 @@ export class Supervisor {
       AFW_CHILD_CREDENTIAL: childCredential.token,
       AFW_PARENT_RUN_ID: runId,
     };
+    // The run's secrets, redacted from every diagnostic/log the run surfaces: the run
+    // capability token, the parent-bound child-credential token, and the scoped
+    // worker-env values (which carry that credential). No capability token may leak
+    // into a workflow diagnostic or into a value the workflow catches and logs.
+    const runSecrets = [capability.token, childCredential.token, ...Object.values(workerEnv)];
+    const redact = (text: string): string => redactSecrets(text, runSecrets);
 
     const state: RunState = {
       runId,
@@ -513,6 +609,7 @@ export class Supervisor {
       boundaryReceipts,
       worktree,
       observed,
+      redact,
     };
     this.runs.set(runId, state);
 
@@ -522,7 +619,14 @@ export class Supervisor {
     const blockedOps: string[] = [];
     let settlementCounter = 0;
     if (replay) {
-      const outcome = this.loadReplay(runId, journal, replay, cache, recordedSettlementOrder);
+      const outcome = await this.loadReplay(
+        runId,
+        journal,
+        replay,
+        cache,
+        recordedSettlementOrder,
+        worktree.path,
+      );
       settlementCounter = outcome.settlementCounter;
       blockedOps.push(...outcome.blockedOps);
     }
@@ -559,6 +663,7 @@ export class Supervisor {
     let diverged = !replay; // a fresh run is always "live"
 
     const host: SandboxHost = {
+      redactDiagnostic: redact,
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
         const callIdentity = `call-${call.callIndex}`;
         const opId = `${runId}-${callIdentity}`;
@@ -583,32 +688,33 @@ export class Supervisor {
         }
 
         // Gate the REAL launcher on a verified OS confinement. A driver is exempt
-        // ONLY when it EXPLICITLY declares an in-process launch; a real OS worker
-        // launch (`os-process`) — AND any explicit launch value that is not
-        // `in-process` (an unrecognised kind is never silently exempted) — may
-        // dispatch ONLY when the run's boundary is a verified OS confinement
-        // (`os-enforced`). Against the in-process test double (or any boundary that
-        // is not os-enforced) the restricted dispatch is refused fail-closed here —
-        // BEFORE the dispatch is journaled or the driver is called — so zero workers
-        // are launched unconfined by any public route (spec section 9.6, review T11
-        // finding B1). An OMITTED launch keeps the in-process default for the trusted
-        // in-process drivers that omit it; an omitted REAL launcher that still
-        // reaches a real launcher is refused there (the launcher fails closed), so it
-        // cannot run unconfined either.
-        const launchKind = driver.launch ?? "in-process";
-        if (launchKind !== "in-process" && state.boundary.confinement !== "os-enforced") {
+        // ONLY when it EXPLICITLY declares `launch: "in-process"`. A real OS worker
+        // launch (`os-process`), ANY other explicit value, AND an OMITTED launch kind
+        // are ALL gated: they may dispatch ONLY when the run's boundary is a verified
+        // OS confinement (`os-enforced`). Against the in-process test double (or any
+        // boundary that is not os-enforced) the restricted dispatch is refused
+        // fail-closed here — BEFORE the dispatch is journaled or the driver is called
+        // — so zero workers are launched unconfined by any public route, and an
+        // omitted/unknown kind on a process-backed or host-registered driver is never
+        // silently exempted (spec section 9.6, review T11 finding B1 / issue 5).
+        const launchKind = driver.launch;
+        const exemptInProcess = launchKind === "in-process";
+        if (!exemptInProcess) {
+          const declared = launchKind ?? "<omitted>";
           const refusal = controlError(
             "execution-boundary-unavailable",
-            `driver "${driver.id}" declares a real OS worker launch (launch: ${launchKind}) for ` +
-              `${callIdentity}, but the run's execution boundary is not a verified OS confinement ` +
-              `(confinement: ${state.boundary.confinement}); the restricted dispatch is refused ` +
-              "rather than launched unconfined",
-            "run on a host where the restricted Windows Job Object boundary is provisioned (T11), " +
-              "or inject a verified OS-confined boundary; the test double is for in-process drivers only",
+            `driver "${driver.id}" requires a real (non-in-process) worker launch (launch: ${declared}) ` +
+              `for ${callIdentity}, but ${CONFINEMENT_UNIMPLEMENTED_REASON}; the restricted dispatch is ` +
+              "refused rather than launched unconfined. In Phase 0 NO boundary may admit a real worker — " +
+              "not even one that claims to be os-enforced — because real OS confinement is unimplemented, " +
+              'so only a driver that EXPLICITLY declares `launch: "in-process"` dispatches',
+            'declare launch:"in-process" for a genuine in-process driver, or wait for the Windows Job ' +
+              "Object + restricted-account launcher that owns process creation (spec section 9.6, task T11)",
           );
           // Record the refusal so the run rejects fail-closed after the sandbox
           // unwinds, and throw now — BEFORE any journal write, semaphore acquire or
-          // driver call — so zero workers are launched for this call.
+          // driver call — so zero workers are launched for this call, regardless of the
+          // supplied boundary or applier (review runtime-r3 #1 / finding B1).
           boundaryRefusal = refusal;
           throw refusal;
         }
@@ -709,15 +815,14 @@ export class Supervisor {
             attachments: [],
             options: call.opts,
             workerEnv,
-            // The verified confinement descriptor travels to the real launcher ONLY
-            // when the boundary is a verified OS confinement (the os-process gate
-            // above has already refused a real launch against any other boundary).
-            ...(state.boundary.confinement === "os-enforced"
-              ? { confinement: state.boundary.spawnParameters() }
-              : {}),
+            // No confinement descriptor travels to any driver in Phase 0: the gate
+            // above refuses EVERY non-in-process dispatch before reaching here, and an
+            // in-process driver performs no real launch to confine, so a descriptor is
+            // never created (nothing is os-enforced — review runtime-r3 #1 / #2). The
+            // transport backstop still fail-closes a direct caller with no descriptor.
           };
           const settlement = await driver.dispatch(req);
-          const reply = this.settle(state, settlement, schema, settlementCounter++, settlementOrder, {
+          const reply = await this.settle(state, settlement, schema, settlementCounter++, settlementOrder, {
             request,
             callIdentity,
           });
@@ -737,10 +842,17 @@ export class Supervisor {
             // refusal through the run-level rejection path).
             boundaryRefusal = controlError(
               "execution-boundary-unavailable",
-              `the launcher refused to spawn a restricted worker for ${callIdentity}: ` +
-                err.envelope.message,
-              err.envelope.remediation ??
-                "run on a host where the restricted Windows Job Object boundary is provisioned (T11)",
+              redact(
+                `the launcher refused to spawn a restricted worker for ${callIdentity}: ` +
+                  err.envelope.message,
+              ),
+              // Redact the remediation too (review runtime-r3 #8): a launcher refusal
+              // whose remediation interpolated a run-scoped token must not reach the
+              // user-facing CLI output or any log unredacted.
+              redact(
+                err.envelope.remediation ??
+                  "run on a host where the restricted Windows Job Object boundary is provisioned (T11)",
+              ),
             );
             throw err;
           }
@@ -836,11 +948,16 @@ export class Supervisor {
     runId: string,
     replay?: { records: JournalRecord[] },
   ): Promise<WorktreeBinding> {
-    const existing = this.runs.get(runId);
-    if (replay && existing) {
-      // A true resume REOPENS the recorded binding — it never cuts a new branch.
-      const recorded = this.recordedBinding(replay.records);
-      if (recorded) return recorded;
+    const recorded = replay ? this.recordedBinding(replay.records) : undefined;
+    // A TRUE resume of THIS run (the recorded binding was cut for THIS run id) REOPENS
+    // + VALIDATES the journaled binding INDEPENDENT of the in-memory run map, so a
+    // FRESH supervisor process never recreates the branch via `git worktree add -b`
+    // (real git refuses an existing branch — review runtime-r3 #9 / acceptance-r3 #3).
+    // A re-run replaying ANOTHER run's journal (a different owner) still cuts a fresh
+    // worktree with its own branch.
+    if (recorded && recorded.owner === runId) {
+      await this.worktrees.reopen(recorded);
+      return recorded;
     }
     const created = await this.worktrees.create({
       runId,
@@ -884,6 +1001,42 @@ export class Supervisor {
     throw refusal;
   }
 
+  /**
+   * Fail CLOSED a run whose confinement SETUP raised BEFORE the run state existed
+   * (boundary factory / establishment / descriptor creation — review runtime-r3 #2).
+   * Writes a FAILED durable report and cleans the bound worktree, then rethrows the
+   * typed refusal, so a setup exception leaves no "running" state and no worktree
+   * behind, and never reaches the sandbox to become a catchable guest rejection.
+   */
+  private failClosedSetup(args: {
+    dir: string;
+    runId: string;
+    entrypoint: string;
+    driverId: string;
+    resolvedGrant: Grant;
+    worktree: WorktreeBinding;
+    refusal: ControlError;
+  }): never {
+    const report: DurableReport = {
+      runId: args.runId,
+      status: "failed",
+      entrypoint: args.entrypoint,
+      driverId: args.driverId,
+      resolvedGrant: args.resolvedGrant,
+      meta: undefined,
+      precedence: {},
+      worktree: args.worktree,
+      blockedOps: [],
+    };
+    try {
+      writeFileSync(path.join(args.dir, "report.json"), JSON.stringify(report, null, 2));
+    } catch {
+      /* best-effort: the refusal is thrown regardless */
+    }
+    void this.worktrees.remove(this.repoDir(), args.worktree.path).catch(() => undefined);
+    throw args.refusal;
+  }
+
   private interrupted(
     state: RunState,
     precedence: Record<string, ResolvedModelEffort>,
@@ -906,14 +1059,14 @@ export class Supervisor {
   }
 
   /** Validate, journal and translate a settlement into a sandbox reply. */
-  private settle(
+  private async settle(
     state: RunState,
     settlement: Settlement,
     schema: Record<string, unknown> | boolean | undefined,
     settlementOrder: number,
     orderLog: string[],
     ctx: { request: RunRequest; callIdentity: string },
-  ): AgentReply {
+  ): Promise<AgentReply> {
     orderLog.push(settlement.opId);
 
     if (settlement.outcome === "value") {
@@ -935,12 +1088,14 @@ export class Supervisor {
         value = validation.value;
       }
 
-      // Side-effecting op: verify the commit, then make the operation-bound receipt
-      // and backend handle durable (fsync) BEFORE acknowledging the worker, so a
-      // crash-after-effect resume reconciles from the on-disk receipt with no
-      // re-dispatch. The fault can be injected on EITHER side of that persistence.
+      // Side-effecting op: verify the commit BINDINGS (operation id, assigned branch,
+      // the Git commit object, the committed-artifact digest), then make the
+      // operation-bound receipt and backend handle durable (fsync) BEFORE
+      // acknowledging the worker, so a crash-after-effect resume reconciles from the
+      // on-disk receipt with no re-dispatch. The fault can be injected on EITHER side
+      // of that persistence.
       if (settlement.sideEffect === "written") {
-        this.persistEffectReceipt(state, settlement, value, ctx);
+        await this.persistEffectReceipt(state, settlement, value, ctx);
       }
 
       const record: JournalRecord = {
@@ -974,29 +1129,135 @@ export class Supervisor {
   }
 
   /**
-   * Verify a committed effect and fsync its operation-bound receipt + backend
-   * handle before acknowledgement. Honours a B2 fault on either side of the fsync.
+   * Verify a committed effect's BINDINGS and fsync its operation-bound receipt +
+   * backend handle before acknowledgement. Verification is more than field presence:
+   * the receipt must carry the committed-artifact checker digest and name a commit
+   * that is a REAL Git commit object (confirmed independently through the git runner),
+   * so a worker cannot acknowledge an effect bound to no real commit. Honours a fault
+   * on either side of the fsync.
    */
-  private persistEffectReceipt(
+  /**
+   * The SINGLE effect-receipt verifier, used at BOTH settlement and resume (review
+   * runtime-r3 #3 / acceptance-r3 #4). It compares the receipt to the DISPATCHED
+   * operation and re-verifies the committed effect through git, so a present-but-
+   * MISMATCHED receipt (wrong op id/call identity, an unrelated branch, an absent or
+   * unrelated commit, or a digest that does not match the committed bytes) is refused
+   * at settlement and BLOCKED at resume — never reconciled from unverified evidence.
+   * It binds:
+   *   - the operation id + call identity (the receipt is for THIS dispatch);
+   *   - the branch/commit/backend-handle/checker-digest presence;
+   *   - the commit as a REAL git commit object (`cat-file -t` → `commit`);
+   *   - the ASSIGNED branch to the committed commit (`rev-parse <branch>` ===
+   *     `rev-parse <commit>`), so an unrelated branch — or an unrelated well-formed
+   *     commit the original branch does not point at — is rejected;
+   *   - when the worker named the committed artifact, the EXACT committed bytes to the
+   *     checker digest (`cat-file -p <commit>:<path>` re-hashed), so a wrong digest is
+   *     rejected. Real git verifies the real SHA/branch/bytes; the offline double
+   *     stands in for it.
+   */
+  private async verifyEffectReceipt(
+    worktreePath: string,
+    evidence: EffectEvidence,
+    expected: { opId: string; callIdentity: string },
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (evidence.opId !== expected.opId || evidence.callIdentity !== expected.callIdentity) {
+      return {
+        ok: false,
+        reason:
+          `the receipt op id / call identity (${evidence.opId} / ${evidence.callIdentity}) do not ` +
+          `match the dispatched operation (${expected.opId} / ${expected.callIdentity})`,
+      };
+    }
+    const digest = evidence.checkerReceipt?.digest;
+    if (
+      !evidence.branch ||
+      !evidence.commit ||
+      !evidence.backendHandle ||
+      typeof digest !== "string" ||
+      digest.length === 0
+    ) {
+      return {
+        ok: false,
+        reason:
+          "the receipt is missing the branch / commit / backend-handle / committed-artifact-digest " +
+          "evidence the supervisor must bind before acknowledgement",
+      };
+    }
+    // The commit must be a REAL git commit object.
+    const objectType = await this.opts.gitRunner.run(["cat-file", "-t", evidence.commit], worktreePath);
+    if (objectType.code !== 0 || objectType.stdout.trim() !== "commit") {
+      return {
+        ok: false,
+        reason: `the committed object ${evidence.commit} is not a verifiable git commit object`,
+      };
+    }
+    // The ASSIGNED branch must resolve to the committed commit (binds branch -> commit).
+    const branchRev = await this.opts.gitRunner.run(["rev-parse", evidence.branch], worktreePath);
+    const commitRev = await this.opts.gitRunner.run(["rev-parse", evidence.commit], worktreePath);
+    const branchSha = branchRev.stdout.trim();
+    const commitSha = commitRev.stdout.trim();
+    if (branchRev.code !== 0 || commitRev.code !== 0 || branchSha.length === 0 || branchSha !== commitSha) {
+      return {
+        ok: false,
+        reason:
+          `the assigned branch ${evidence.branch} does not point at the committed commit ${evidence.commit}`,
+      };
+    }
+    // When the worker named the committed artifact, re-derive its digest from the EXACT
+    // committed bytes and bind it to the checker digest.
+    if (evidence.artifactPath) {
+      const content = await this.opts.gitRunner.run(
+        ["cat-file", "-p", `${evidence.commit}:${evidence.artifactPath}`],
+        worktreePath,
+      );
+      if (content.code !== 0) {
+        return {
+          ok: false,
+          reason: `the committed artifact ${evidence.artifactPath} is not present in commit ${evidence.commit}`,
+        };
+      }
+      const derived = sha256(content.stdout);
+      if (normalizeDigest(digest) !== derived) {
+        return {
+          ok: false,
+          reason: "the committed artifact bytes do not match the checker digest",
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  private async persistEffectReceipt(
     state: RunState,
     settlement: Settlement,
     value: unknown,
     ctx: { request: RunRequest; callIdentity: string },
-  ): void {
-    // Verify the effect: a `written` settlement must carry the branch, commit, the
-    // worktree checker receipt and a durable backend handle — the evidence the
-    // supervisor observed. Missing evidence is not acknowledged.
-    if (
-      !settlement.branch ||
-      !settlement.commit ||
-      !settlement.checkerReceipt ||
-      !settlement.backendHandle
-    ) {
+  ): Promise<void> {
+    // Verify the effect through the SAME verifier the resume path uses: the receipt
+    // must bind to this dispatched operation, name a real git commit object, have its
+    // assigned branch point at that commit, and (when the artifact is named) match the
+    // EXACT committed bytes. A mismatch is refused fail-closed, never acknowledged
+    // (review runtime-r3 #3).
+    const evidence: EffectEvidence = {
+      opId: settlement.opId,
+      callIdentity: ctx.callIdentity,
+      ...(settlement.branch ? { branch: settlement.branch } : {}),
+      ...(settlement.commit ? { commit: settlement.commit } : {}),
+      ...(settlement.backendHandle ? { backendHandle: settlement.backendHandle } : {}),
+      ...(settlement.checkerReceipt ? { checkerReceipt: settlement.checkerReceipt } : {}),
+      ...(settlement.artifactPath ? { artifactPath: settlement.artifactPath } : {}),
+    };
+    const verified = await this.verifyEffectReceipt(state.worktree.path, evidence, {
+      opId: settlement.opId,
+      callIdentity: ctx.callIdentity,
+    });
+    if (!verified.ok) {
       throw controlError(
         "effect-unverified",
-        `the side-effecting op ${settlement.opId} did not carry the branch/commit/checker-receipt/` +
-          "backend-handle evidence the supervisor must verify before acknowledgement",
-        "have the worker commit the effect and return its checker receipt and backend handle",
+        `the side-effecting op ${settlement.opId} could not be verified before acknowledgement: ` +
+          verified.reason,
+        "have the worker commit the effect on its assigned branch and return the verified checker " +
+          "receipt, backend handle and (when it names one) the committed artifact path",
       );
     }
 
@@ -1011,11 +1272,12 @@ export class Supervisor {
     const receipt: PersistedOpReceipt = {
       opId: settlement.opId,
       callIdentity: ctx.callIdentity,
-      branch: settlement.branch,
-      commit: settlement.commit,
-      checkerReceipt: settlement.checkerReceipt,
-      backendHandle: settlement.backendHandle,
+      branch: settlement.branch!,
+      commit: settlement.commit!,
+      checkerReceipt: settlement.checkerReceipt!,
+      backendHandle: settlement.backendHandle!,
       value,
+      ...(settlement.artifactPath ? { artifactPath: settlement.artifactPath } : {}),
     };
     writeDurableJson(this.receiptPath(state.runId, settlement.opId), receipt);
 
@@ -1032,6 +1294,16 @@ export class Supervisor {
     failure: ErrorEnvelope,
     settlementOrder: number,
   ): void {
+    // Redact EVERY run secret from the failure envelope's diagnostic fields before it
+    // reaches the durable journal (review runtime-r3 #8): a driver that RETURNS a
+    // failure whose message/remediation interpolated the injected child credential (or
+    // any run-scoped worker-env value) must not leak it into the journal. The code and
+    // retriable flag are stable identifiers, not free-text diagnostics.
+    const redactedFailure: ErrorEnvelope = {
+      ...failure,
+      message: state.redact(failure.message),
+      remediation: state.redact(failure.remediation),
+    };
     // Preserve denial evidence (G-C): a denied (or pending) side-effect status is
     // a real recorded outcome, never flattened to `none`. A `written` failure
     // keeps branch/commit only when both are present (schema contract).
@@ -1044,7 +1316,7 @@ export class Supervisor {
     const record: JournalRecord = {
       kind: "settle",
       opId: settlement.opId,
-      failure,
+      failure: redactedFailure,
       usage: settlement.usage,
       sideEffect,
       outputSource: settlement.outputSource,
@@ -1057,15 +1329,21 @@ export class Supervisor {
   }
 
   /** Load a recorded journal into the replay cache; reconcile any pending op from disk. */
-  private loadReplay(
+  private async loadReplay(
     runId: string,
     journal: Journal,
     replay: { records: JournalRecord[] },
     cache: Map<string, CachedSettle>,
     recordedSettlementOrder: string[],
-  ): { settlementCounter: number; blockedOps: string[] } {
+    worktreePath: string,
+  ): Promise<{ settlementCounter: number; blockedOps: string[] }> {
     const dispatches = new Map<string, { callIdentity: string; inputsHash: string }>();
     const settled = new Set<string>();
+    // Ops a PRIOR resume already reconciled AS DONE (a durable `reconcile` record is on
+    // disk). A SECOND resume must rebuild their cached value + settlement order from the
+    // SAME durable evidence — never re-dispatch them (review runtime-r3 #4 / acceptance
+    // -r3 #2).
+    const reconciledDone = new Set<string>();
     const settleEntries: { opId: string; callIdentity: string; order: number }[] = [];
     let settlementCounter = 0;
     const blockedOps: string[] = [];
@@ -1101,7 +1379,10 @@ export class Supervisor {
           settleEntries.push({ opId: rec.opId, callIdentity: dispatch.callIdentity, order: rec.settlementOrder });
         }
       } else if (rec.kind === "reconcile") {
-        if (rec.resolution === "done") settled.add(rec.opId);
+        if (rec.resolution === "done") {
+          settled.add(rec.opId);
+          reconciledDone.add(rec.opId);
+        }
       }
     }
 
@@ -1109,11 +1390,45 @@ export class Supervisor {
     settleEntries.sort((a, b) => a.order - b.order);
     for (const entry of settleEntries) recordedSettlementOrder.push(entry.callIdentity);
 
-    // Reconcile any dispatched-but-unsettled op from its DURABLE ON-DISK receipt.
+    // R4: rebuild the validated result, input identity and settlement order for any op a
+    // PRIOR resume already reconciled as done, from DURABLE evidence re-checked by the
+    // SAME effect-receipt verifier. So a SECOND (and every later) resume returns the
+    // original value with ZERO re-dispatch; if the durable evidence is gone or no longer
+    // verifies, the op is BLOCKED rather than silently re-dispatched (which could double
+    // a committed effect).
+    for (const opId of reconciledDone) {
+      const dispatch = dispatches.get(opId);
+      if (!dispatch) continue;
+      const receipt = readJsonIfPresent<PersistedOpReceipt>(this.receiptPath(runId, opId));
+      const verified = receipt
+        ? await this.verifyEffectReceipt(worktreePath, receipt, { opId, callIdentity: dispatch.callIdentity })
+        : ({ ok: false, reason: "the durable receipt for a previously-reconciled op is absent" } as const);
+      if (receipt && verified.ok) {
+        cache.set(dispatch.callIdentity, {
+          outcome: "value",
+          value: receipt.value ?? null,
+          inputsHash: dispatch.inputsHash,
+        });
+        recordedSettlementOrder.push(dispatch.callIdentity);
+      } else {
+        blockedOps.push(opId);
+      }
+    }
+
+    // R3: reconcile any dispatched-but-unsettled op from its DURABLE ON-DISK receipt,
+    // verified by the SAME verifier the settlement path uses. A receipt is reconciled
+    // AS DONE ONLY when it binds to THIS operation and re-verifies against the dispatched
+    // op/branch/commit/bytes; a present-but-MISMATCHED receipt (wrong op id/call
+    // identity, an unrelated branch, an absent/unrelated commit, or a digest that does
+    // not match the committed bytes) is insufficient and the op is left BLOCKED — never
+    // reconciled from unverified evidence and never re-dispatched (review runtime-r3 #3).
     for (const [opId, dispatch] of dispatches) {
       if (settled.has(opId)) continue;
       const receipt = readJsonIfPresent<PersistedOpReceipt>(this.receiptPath(runId, opId));
-      if (receipt) {
+      const verified = receipt
+        ? await this.verifyEffectReceipt(worktreePath, receipt, { opId, callIdentity: dispatch.callIdentity })
+        : undefined;
+      if (receipt && verified && verified.ok) {
         const reconcileRecord: JournalRecord = {
           kind: "reconcile",
           opId,
@@ -1137,9 +1452,12 @@ export class Supervisor {
           kind: "reconcile",
           opId,
           resolution: "blocked",
-          reason:
-            "the durable operation-bound receipt is insufficient; the op is left " +
-            "blocked for explicit resolution rather than re-dispatched",
+          reason: receipt
+            ? "the durable operation-bound receipt is present but it does not verify against the " +
+              `dispatched operation: ${verified && !verified.ok ? verified.reason : "mismatch"}; the op ` +
+              "is left blocked rather than reconciled from unverified or mismatched evidence"
+            : "the durable operation-bound receipt is absent; the op is left blocked for explicit " +
+              "resolution rather than re-dispatched",
         } as JournalRecord;
         journal.appendSync(reconcileRecord);
         blockedOps.push(opId);
@@ -1207,9 +1525,14 @@ export class Supervisor {
   }
 
   /**
-   * Acquire the run lock exclusively. A lock held by a DEAD process is reclaimed
-   * (lock ownership recoverable after process death); two live racers still
-   * resolve to exactly one owner.
+   * Acquire the run lock exclusively. A lock held by a DEAD process is reclaimed, but
+   * the reclaim is ATOMIC with respect to other contenders (review acceptance-r3 #5):
+   * two resumers racing to reclaim the SAME dead owner's lock cannot BOTH acquire
+   * ownership. The reclaim is serialized by an exclusive `.reclaim` sentinel (only one
+   * contender may hold it), and the reclaimer RE-CHECKS under that sentinel that the
+   * holder is STILL the same dead process before removing it — so a late contender
+   * that already read the dead pid can never remove the fresh live lock a prior
+   * reclaimer installed. Two live racers still resolve to exactly one owner.
    */
   private acquireRunLock(runId: string, lockPath: string): number {
     const tryOpen = (): number | undefined => {
@@ -1224,16 +1547,42 @@ export class Supervisor {
     };
     const first = tryOpen();
     if (first !== undefined) return first;
-    // Someone holds it. If the holder is dead, reclaim the stale lock once.
+    // Someone holds it. If the holder is dead, reclaim the stale lock — but only one
+    // contender at a time may do so, and only while the holder is confirmed dead.
     const holder = readJsonIfPresent<{ pid: number }>(lockPath);
     if (holder && typeof holder.pid === "number" && !isProcessAlive(holder.pid)) {
+      const reclaimPath = `${lockPath}.reclaim`;
+      let reclaimFd: number | undefined;
       try {
-        rmSync(lockPath, { force: true });
+        // Win the EXCLUSIVE reclaim sentinel: if another contender holds it, we do not
+        // reclaim (fail closed to `run-locked`) rather than racing the removal.
+        reclaimFd = openSync(reclaimPath, "wx");
       } catch {
-        /* lost the race to reclaim */
+        reclaimFd = undefined;
       }
-      const second = tryOpen();
-      if (second !== undefined) return second;
+      if (reclaimFd !== undefined) {
+        try {
+          // RE-CHECK under the sentinel: another reclaimer may have already replaced
+          // the stale lock with a fresh LIVE one between our read and our sentinel win.
+          const stillHolder = readJsonIfPresent<{ pid: number }>(lockPath);
+          if (
+            stillHolder &&
+            typeof stillHolder.pid === "number" &&
+            !isProcessAlive(stillHolder.pid)
+          ) {
+            try {
+              rmSync(lockPath, { force: true });
+            } catch {
+              /* lost the race to reclaim; fall through to run-locked */
+            }
+            const second = tryOpen();
+            if (second !== undefined) return second;
+          }
+        } finally {
+          closeSync(reclaimFd);
+          rmSync(reclaimPath, { force: true });
+        }
+      }
     }
     throw controlError(
       "run-locked",

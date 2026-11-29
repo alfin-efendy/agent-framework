@@ -30,6 +30,44 @@ export function fakeHarnessPath(file: string): string {
 }
 
 /**
+ * The system environment variables a child runtime (`bun`/`node`) needs merely to
+ * launch on this host — never a secret. The worker env is built from THIS explicit
+ * allow-list plus the run-scoped values the transport passes, NOT from the whole of
+ * `process.env`: a secret present in the supervisor/parent environment must not reach
+ * the child (review safety non-blocking #2). On Windows the runtime needs a handful
+ * of system paths to initialise; on POSIX only a minimal set.
+ */
+const LAUNCH_ESSENTIAL_ENV: readonly string[] =
+  process.platform === "win32"
+    ? [
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ComSpec",
+        "PATH",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+      ]
+    : ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
+
+/**
+ * Build the child process environment from the explicit launch-essential allow-list
+ * plus the caller-supplied run-scoped values (`extra`), so no ambient secret in the
+ * parent environment is inherited by the spawned fake harness child.
+ */
+function childLaunchEnv(extra: Record<string, string>): Record<string, string> {
+  const base: Record<string, string> = {};
+  for (const key of LAUNCH_ESSENTIAL_ENV) {
+    const value = process.env[key];
+    if (value !== undefined) base[key] = value;
+  }
+  return { ...base, ...extra };
+}
+
+/**
  * Run a fake CLI under the current runtime binary and capture stdout + exit code
  * (synchronous, deterministic). `process.execPath` is the running `bun` (or Node)
  * executable, spawned directly rather than through a `bun.cmd`/`.bat` wrapper — a
@@ -45,7 +83,10 @@ function runCli(
 ): { stdout: string; stderr: string; code: number } {
   const result = spawnSync(process.execPath, [cliPath, ...args], {
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
-    env: { ...process.env, ...(opts.env ?? {}) },
+    // Build the child env from an explicit launch-essential allow-list plus the
+    // run-scoped values only — never the whole parent `process.env` — so a secret in
+    // the supervisor/parent environment does not reach the spawned child.
+    env: childLaunchEnv(opts.env ?? {}),
     encoding: "utf8",
     windowsHide: true,
   });

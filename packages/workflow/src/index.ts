@@ -44,10 +44,10 @@ export {
   codexExecTemplate,
   fakeTemplate,
   capabilityTemplates,
-  observedExecutionBoundary,
   EXECUTION_BOUNDARY_DEFERRAL,
+  CONFINEMENT_UNIMPLEMENTED_REASON,
+  ACP_TRANSPORT_UNIMPLEMENTED_REASON,
 } from "./capability.ts";
-export type { ObservedBoundaryOptions } from "./capability.ts";
 
 // Sandbox.
 export { runSandbox, loadQuickJS } from "./sandbox/engine.ts";
@@ -118,7 +118,6 @@ export type {
   EgressDecision,
   ProbeReceipt,
   BrokeredCallback,
-  ConfinementObservation,
   ConfinementSpawn,
   ConfinementApplier,
 } from "./execution-boundary.ts";

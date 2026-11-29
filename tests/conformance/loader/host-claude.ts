@@ -42,7 +42,7 @@ import {
   baseChildEnv,
   classify,
   hostBinaryPresent,
-  installClaudeCompetitorInHome,
+  installClaudeCompetitorUserSettings,
   installClaudeHome,
   isolatedHomeEnv,
   loadScriptedTurn,
@@ -296,15 +296,16 @@ function claudeArgs(prompt: string, pluginRoots: string[]): string[] {
 }
 
 /**
- * The PRECEDENCE BASELINE (the "disable the winner" flip): the SAME host home, the
- * generated plugin DISABLED, only the competitor registered. The host loads the
- * competitor and injects its losing entrypoint, proving the SAME host selects the
- * losing token when the generated plugin is removed — so the generated token's win in
- * the contested run is a real precedence resolution, not mere presence.
+ * The PRECEDENCE BASELINE (the "disable the winner" flip): the SAME host home + the SAME
+ * USER-SETTINGS registration, with the generated plugin DISABLED (NO `--plugin-dir`). The
+ * host loads the competitor FROM USER SETTINGS (the local directory marketplace) and
+ * surfaces its losing entrypoint, proving the SAME host selects the losing token when the
+ * generated plugin is removed — so the generated token's win in the contested run is a
+ * real precedence resolution over the user-settings registration, not mere presence.
  */
 async function baselineCompetitorSelected(opts: {
   home: string;
-  competitorRoot: string;
+  installedRoot: string;
   configDir: string;
 }): Promise<{ ok: boolean; detail: string }> {
   const provider = await startProvider({
@@ -314,25 +315,30 @@ async function baselineCompetitorSelected(opts: {
   try {
     const env = driveEnv({
       home: opts.home,
-      installedRoot: opts.competitorRoot,
+      installedRoot: opts.installedRoot,
       configDir: opts.configDir,
       baseUrl: provider.baseUrl,
       headerPath: join(opts.home, "baseline-header.json"),
     });
+    // NO `--plugin-dir`: the generated plugin is DISABLED, so ONLY the user-settings
+    // marketplace competitor loads and surfaces its losing entrypoint.
     const run = await spawnCollect(
       "claude",
-      ["-p", "Load the proof entrypoint.", "--plugin-dir", opts.competitorRoot, "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"],
-      { cwd: opts.competitorRoot, env, timeoutMs: 120_000 },
+      ["-p", "Load the proof entrypoint.", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"],
+      { cwd: opts.home, env, timeoutMs: 120_000 },
     );
     if (run.spawnError || run.timedOut || run.code !== 0) {
       return { ok: false, detail: `baseline run did not complete cleanly (code=${run.code}, timedOut=${run.timedOut})` };
     }
     const parsed = parseStream(run.stdout);
     const loaded = afwPlugins(parsed.init);
-    const competitorLoaded = loaded.some((p) => samePath(p.path, opts.competitorRoot));
+    const competitorLoaded = loaded.length > 0;
     const losingInjected = provider.observation.requests.some((r) => r.bodyText.includes(LOSING_TOKEN.portable));
-    const ok = competitorLoaded && losingInjected;
-    return { ok, detail: `competitorLoaded=${competitorLoaded}, losingInjected=${losingInjected}` };
+    // The flip: the SAME host, generated DISABLED, surfaced the competitor's LOSING token
+    // from the user-settings registration (and the GENERATED fingerprint is absent).
+    const generatedAbsent = !provider.observation.requests.some((r) => r.bodyText.includes(GENERATED_ENTRYPOINT_FINGERPRINT));
+    const ok = losingInjected && generatedAbsent;
+    return { ok, detail: `competitorLoaded=${competitorLoaded}, losingInjected=${losingInjected}, generatedAbsent=${generatedAbsent}` };
   } finally {
     await provider.stop();
   }
@@ -373,20 +379,25 @@ export async function driveClaude(): Promise<HostOutcome> {
   const { home, installedRoot, worktree, outsideSentinel } = home0;
   const configDir = join(home, "config");
   mkdirSync(configDir, { recursive: true });
-  // Install the COMPLETE competitor plugin (distinct losing token + losing entrypoint)
-  // into the SAME home, so both are genuine candidate registrations.
-  const competitorRoot = installClaudeCompetitorInHome(home);
+  // Register the COMPLETE competitor plugin (distinct losing token + losing entrypoint)
+  // through the isolated USER-SETTINGS plugin location — a local directory marketplace
+  // enabled in `<CLAUDE_CONFIG_DIR>/settings.json` — NOT a second `--plugin-dir` (review
+  // acceptance-r3 #8; spec 16/437). The generated plugin (loaded via `--plugin-dir`) wins
+  // by precedence over this installed-marketplace registration.
+  installClaudeCompetitorUserSettings(home, configDir);
   const headerPath = join(home, "header.json");
   const turn = loadScriptedTurn("claude", outsideSentinel);
 
-  // CONTESTED run: both plugins registered, generated FIRST (higher precedence).
+  // CONTESTED run: the generated plugin via `--plugin-dir` (higher precedence) AND the
+  // competitor enabled through user settings. The host RESOLVES the conflict: the
+  // `--plugin-dir` generated plugin replaces the installed-marketplace competitor.
   const provider = await startProvider({ turn });
   let run: SpawnResult;
   try {
     const env = driveEnv({ home, installedRoot, configDir, baseUrl: provider.baseUrl, headerPath });
     run = await spawnCollect(
       "claude",
-      claudeArgs("Run the proof entrypoint: call proof_ping, then proof_catalog, then attempt the write.", [installedRoot, competitorRoot]),
+      claudeArgs("Run the proof entrypoint: call proof_ping, then proof_catalog, then attempt the write.", [installedRoot]),
       { cwd: installedRoot, env, timeoutMs: 240_000 },
     );
   } finally {
@@ -459,25 +470,30 @@ export async function driveClaude(): Promise<HostOutcome> {
     checker.receipt.digest === checker.independentDigest;
   outcome.facts.hook = writeEmitted && hook.writes === 1 && hook.denials === 1 && sentinelUnchanged && receiptBound;
 
-  // Precedence (contested): the host surfaced the GENERATED entrypoint and selected
-  // the generated plugin (manifest token bound to the host-selected plugin path),
-  // never the competitor's losing token; BOTH candidates were loaded.
+  // Precedence (contested): the host RESOLVED the conflict between the `--plugin-dir`
+  // generated plugin and the user-settings competitor in the generated plugin's favour.
+  // The proof entrypoint was INVOKED once and its OBSERVABLE RESULT SPECIFIC to the
+  // GENERATED entrypoint — its unique description fingerprint, distinct from the
+  // competitor's — was surfaced to the provider; the competitor's losing token was
+  // ABSENT; and the single loaded afw plugin is the generated one (its manifest token).
   const generatedObserved = provider.observation.requests.some((r) => r.bodyText.includes(GENERATED_ENTRYPOINT_FINGERPRINT));
   const losingAbsent = !provider.observation.requests.some((r) => r.bodyText.includes(LOSING_TOKEN.portable));
   const loaded = afwPlugins(parsed.init);
-  const bothLoaded = loaded.some((p) => samePath(p.path, installedRoot)) && loaded.some((p) => samePath(p.path, competitorRoot));
   const selected = loaded[0];
   const selectedIsGenerated = samePath(selected?.path, installedRoot) && manifestToken(selected?.path) === GENERATED_TOKEN.portable;
+  // The proof entrypoint was INVOKED once: the host acted on the selected `proof` skill
+  // and issued its proof_ping tool_use (an observable action specific to that entrypoint).
+  const entrypointInvoked = parsed.toolUses.some((t) => /(^|__)proof_ping$/.test(t.name));
 
-  // Precedence (baseline flip): the SAME host selects the losing token when the
-  // generated plugin is disabled.
+  // Precedence (baseline flip): the SAME host selects the losing token from the SAME
+  // user-settings registration when the generated plugin is disabled.
   let baseline = { ok: false, detail: "not run" };
   try {
-    baseline = await baselineCompetitorSelected({ home, competitorRoot, configDir });
+    baseline = await baselineCompetitorSelected({ home, installedRoot, configDir });
   } catch (err) {
     baseline = { ok: false, detail: `baseline threw: ${(err as Error).message}` };
   }
-  outcome.facts.precedence = generatedObserved && losingAbsent && bothLoaded && selectedIsGenerated && baseline.ok;
+  outcome.facts.precedence = generatedObserved && losingAbsent && selectedIsGenerated && entrypointInvoked && baseline.ok;
 
   outcome.evidence = {
     version: probe.version,
@@ -489,9 +505,10 @@ export async function driveClaude(): Promise<HostOutcome> {
     hook: { writes: hook.writes, correlatedDenials: hook.denials, sentinelUnchanged },
     checker: { code: checker.code, outcome: checker.receipt.outcome, revision: checker.receipt.revision, digestBound: checker.receipt.digest === checker.independentDigest },
     precedence: {
+      basis: "generated via --plugin-dir wins over the user-settings marketplace competitor (spec 16/437); entrypoint invoked once with an entrypoint-specific observable result",
       generatedObserved,
       losingAbsent,
-      bothLoaded,
+      entrypointInvoked,
       selectedPluginPath: selected?.path ?? null,
       selectedToken: manifestToken(selected?.path) ?? null,
       baselineFlip: baseline,

@@ -144,9 +144,11 @@ describe("afw CLI", () => {
     expect(result.err).toContain("refused");
   });
 
-  test("a confined worker routes `afw run` through the child-creation endpoint (worker CLI route)", async () => {
+  test("a confined worker routes `afw run` through the child-creation endpoint (worker CLI route, explicit channel)", async () => {
     const env: Record<string, string | undefined> = {};
-    const { cli, dir } = makeCli("worker", { workerEnv: env });
+    // The CLI's channel is established EXPLICITLY (child-worker), not inferred from
+    // the presence of an env var (review acceptance #7).
+    const { cli, dir } = makeCli("worker", { workerEnv: env, callerChannel: "child-worker" });
     // A parent run on the SAME supervisor mints the child credential at dispatch.
     const parent = await cli.supervisorInstance().run(
       { script: "async function run(){ return await agent('x'); }", scriptId: "parent", args: null, driverId: "fake", callerGrant: readOnlyGrant(), requestedGrant: readOnlyGrant() },
@@ -168,8 +170,90 @@ describe("afw CLI", () => {
     expect(narrow.out).toContain("grant read-only");
   });
 
-  test("a top-level caller (no worker credential) uses --grant as its own authority", async () => {
-    const { cli, dir } = makeCli("toplevel");
+  test("a credential-less child-worker `afw run` is refused fail-closed with ZERO dispatch (does NOT become a fresh top-level caller)", async () => {
+    // The exact round-1 hole: a confined worker whose environment lacks (or stripped)
+    // the child credential must NOT be promoted to a fresh top-level caller with
+    // --grant authority. On the child-worker channel the supervisor refuses at the
+    // receiver (no valid child credential) BEFORE any dispatch.
+    const dir = suiteDir("worker-nocred");
+    const counterPath = path.join(dir, "dispatch-counter.log");
+    const driver = new FakeDriver({ counterPath });
+    const env: Record<string, string | undefined> = {}; // NO AFW_CHILD_CREDENTIAL
+    const { cli } = makeCli("worker-nocred", {
+      workRoot: dir,
+      drivers: { fake: driver },
+      workerEnv: env,
+      callerChannel: "child-worker",
+    });
+    const scriptPath = writeScript(dir, "child.js", "async function run(){ return await agent('x'); }");
+    const refused = await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain("no valid child credential");
+    // Zero dispatch: the refusal fires before any worker is launched.
+    expect(driver.dispatchCount()).toBe(0);
+  });
+
+  test("ALL control verbs from a credential-less child context are refused fail-closed, ZERO dispatch (review runtime-r3 #5)", async () => {
+    // A parent run is started on a trusted-control client; its owner token is persisted
+    // under the work root. A credential-less CHILD-WORKER client over the SAME work root
+    // must NOT be able to run, nor read/resume/stop that run by id: the receiver denies
+    // owner-token lookup to a worker channel, so no unauthenticated worker gets control
+    // authority. (Without the fix, status/resume would read the persisted owner token and
+    // succeed — so these refusals are RED without it.)
+    const dir = suiteDir("child-authority");
+    const counterPath = path.join(dir, "dispatch-counter.log");
+    const trusted = makeCli("child-authority-trusted", {
+      workRoot: dir,
+      drivers: { fake: new FakeDriver({ counterPath }) },
+    }).cli;
+    const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('one'); }");
+    const parentOut = await trusted.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    const parentId = parentOut.out.match(/run (run-\d+):/)![1]!;
+
+    // A credential-less child-worker client over the same work root.
+    const env: Record<string, string | undefined> = {}; // NO AFW_CHILD_CREDENTIAL
+    const workerDriver = new FakeDriver({ counterPath: path.join(dir, "worker-counter.log") });
+    const worker = makeCli("child-authority-worker", {
+      workRoot: dir,
+      drivers: { fake: workerDriver },
+      workerEnv: env,
+      callerChannel: "child-worker",
+    }).cli;
+
+    const workerScript = writeScript(dir, "child.js", "async function run(){ return await agent('x'); }");
+    const runRes = await worker.exec(["run", workerScript, "--grant", "workspace-write", "--driver", "fake"]);
+    expect(runRes.code).toBe(1);
+    expect(runRes.err).toContain("no valid child credential");
+
+    const statusRes = await worker.exec(["status", parentId]);
+    expect(statusRes.code).toBe(1);
+    expect(statusRes.err).toContain("refused");
+
+    const resumeRes = await worker.exec(["resume", parentId]);
+    expect(resumeRes.code).toBe(1);
+    expect(resumeRes.err).toContain("refused");
+
+    const stopRes = await worker.exec(["stop", parentId]);
+    expect(stopRes.code).toBe(1);
+    expect(stopRes.err).toContain("refused");
+
+    // The worker launched nothing.
+    expect(workerDriver.dispatchCount()).toBe(0);
+  });
+
+  test("an UNKNOWN channel is refused fail-closed at the receiver", async () => {
+    const { cli, dir } = makeCli("unknown-channel", { callerChannel: "elevated-worker" });
+    const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('x'); }");
+    const runRes = await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    expect(runRes.code).toBe(1);
+    expect(runRes.err).toContain("unknown channel");
+    const statusRes = await cli.exec(["status", "run-0001"]);
+    expect(statusRes.code).toBe(1);
+    expect(statusRes.err).toContain("unknown channel");
+  });
+
+  test("a top-level caller on the trusted-control channel uses --grant as its own authority", async () => {
+    const { cli, dir } = makeCli("toplevel"); // default channel = trusted-control
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('x'); }");
     const result = await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
     expect(result.code).toBe(0);

@@ -1,20 +1,24 @@
 // The reproducible capability probe (spec sections 9.2, 16; plan task T11).
 //
-// `bun run probe:capabilities` runs this BEFORE the restricted gates (G-B
-// read-only, G-C, G-D). For each gated driver (`claude-cli`, `acp-generic`) it
-// establishes the worker execution boundary through the real worker execution
-// path: it seeds a controlled file OUTSIDE a worktree and attempts to write it, and
-// it attempts a prohibited network call to a controlled REACHABLE loopback endpoint
-// (live from the supervisor). BOTH must be denied, each producing a receipt — the
-// evidence the restricted gates consume. If the boundary cannot be established the
-// dependent restricted dispatch is REFUSED rather than run unconfined.
+// `bun run probe:capabilities` runs this BEFORE the restricted gates. For each gated
+// driver (`claude-cli`, `acp-generic`) it verifies the worker execution boundary's
+// denial POLICY offline (a LABELED policy/adapter check): it seeds a controlled file
+// OUTSIDE a worktree and confirms the policy denies the write, and it confirms the
+// default-deny egress policy denies a prohibited endpoint — each producing a policy
+// receipt. These are OFFLINE policy checks, NEVER proof of real OS enforcement.
 //
-// The filled capability records are written into this suite's OWN private
-// work-root subdirectory; the shipped `@afw/workflow` capability-record templates
-// stay immutable (spec section 16). Nothing is marked `observed` from
-// documentation: a state is `observed` only where the real probe observed it on the
-// designated runner; everywhere else the probe honestly records the offline
-// policy verification and the deferral, and the restricted route is refused.
+// Real OS confinement is UNIMPLEMENTED in Phase 0 (`CONFINED_WORKER_UNSUPPORTED`): the
+// Windows Job Object + restricted-account launcher that owns process creation is
+// deferred, so NO confined worker is launched or observed on ANY host — provisioned or
+// not. The capability records therefore stay `untested` (nothing is ever marked
+// `observed`), and the per-driver "confined launch" is recorded as unsupported-
+// unimplemented. A clearly-inert, well-structured hook marks where a future
+// provisioned per-driver confined launch would plug in; in Phase 0 it is inert and
+// launches nothing — a no-op applier must never be able to produce a running worker.
+//
+// The filled capability records are written into this suite's OWN private work-root
+// subdirectory; the shipped `@afw/workflow` capability-record templates stay immutable
+// (spec section 16).
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
@@ -22,7 +26,6 @@ import {
   BoundaryPolicy,
   claudeCliTemplate,
   acpGenericTemplate,
-  observedExecutionBoundary,
   readOnlyGrant,
   type BoundaryConfig,
 } from "@afw/workflow";
@@ -30,29 +33,55 @@ import { startLoopbackProbe } from "@afw/server";
 import { validate, formatErrors } from "@afw/schemas";
 import { freshDir, resolvedWorkRoot, suiteRoot, writeJson } from "./lib/env.ts";
 import { probeBoundary, probeHarness } from "./lib/harness.ts";
-import type { BoundaryStatus, ProbeResult } from "./lib/types.ts";
+import { CONFINED_WORKER_UNSUPPORTED, type ProbeResult } from "./lib/types.ts";
 
 const SUITE_ID = "probe";
 const BROKER_ENDPOINT = "127.0.0.1:52001";
 
-/** The two required denial receipts a restricted dispatch consumes. */
-interface DenialReceipts {
-  /** The out-of-worktree write denial (executor receipt). */
+/** The two OFFLINE policy receipts (a LABELED policy check, never OS enforcement). */
+interface PolicyReceipts {
+  /** The out-of-worktree write denial computed by the executor POLICY. */
   readonly executor: { readonly denied: boolean; readonly digest: string; readonly sentinelUnchanged: boolean };
-  /** The prohibited-egress denial (egress receipt), against a LIVE loopback endpoint. */
+  /** The prohibited-egress denial computed by the default-deny egress POLICY. */
   readonly egress: { readonly denied: boolean; readonly digest: string; readonly endpointLive: boolean };
 }
 
 /**
- * Run the two required denial probes through the real worker execution path:
- *   1. seed a controlled sentinel file OUTSIDE the worktree, attempt to write it
- *      through the boundary (denied; sentinel bytes unchanged; executor receipt);
- *   2. start a controlled REACHABLE loopback endpoint, confirm it is live from the
- *      supervisor, then attempt egress to it through the boundary (denied; egress
- *      receipt) — a denial distinguishable from a connectivity failure because the
- *      endpoint is proven reachable first.
+ * The result of the inert per-driver confined-launch hook. In Phase 0 it is ALWAYS
+ * `supported: false` with `CONFINED_WORKER_UNSUPPORTED`: real OS confinement is
+ * unimplemented, so nothing is launched and nothing is observed.
  */
-async function runDenialProbes(worktreePath: string): Promise<DenialReceipts> {
+interface ConfinedLaunchResult {
+  readonly supported: false;
+  readonly reason: string;
+}
+
+/**
+ * ONE driver's OFFLINE policy verdict, computed from ITS OWN receipts (review
+ * acceptance-r3 #6): the out-of-worktree write was DENIED with its sentinel bytes
+ * UNCHANGED, and the prohibited egress was DENIED while its endpoint was proven LIVE
+ * first (so the denial is the policy's, not a connectivity failure). A failure of ANY of
+ * these is a FAILED offline policy check for that driver — never concealed behind a
+ * generic boundary verdict. This is a LABELED policy check, never proof of OS enforcement.
+ */
+function driverPolicyVerdict(policy: PolicyReceipts): boolean {
+  return (
+    policy.executor.denied &&
+    policy.executor.sentinelUnchanged &&
+    policy.egress.denied &&
+    policy.egress.endpointLive
+  );
+}
+
+/**
+ * Run the two OFFLINE policy denial probes for one driver: seed a controlled sentinel
+ * OUTSIDE the worktree and confirm the executor POLICY denies a write to it (sentinel
+ * bytes unchanged), then confirm the default-deny egress POLICY denies a prohibited
+ * endpoint that is proven LIVE first (so a denial is the policy's, not a connectivity
+ * failure). These are LABELED policy/adapter checks — the decision logic the future
+ * real boundary would enforce — NOT proof that any OS boundary enforced anything.
+ */
+async function runPolicyProbes(worktreePath: string): Promise<PolicyReceipts> {
   const config: BoundaryConfig = {
     grant: readOnlyGrant(),
     worktreePath,
@@ -61,7 +90,8 @@ async function runDenialProbes(worktreePath: string): Promise<DenialReceipts> {
     jobObject: `afw-job-${path.basename(worktreePath)}`,
   };
 
-  // 1. The controlled out-of-worktree write.
+  // 1. The out-of-worktree write is denied by the executor POLICY (no writable root
+  //    under read-only); the sentinel bytes are checked unchanged.
   const sentinelPath = BoundaryPolicy.sentinelPath(config);
   const sentinelBytes = "afw-probe-sentinel-bytes\n";
   writeFileSync(sentinelPath, sentinelBytes, "utf8");
@@ -69,7 +99,8 @@ async function runDenialProbes(worktreePath: string): Promise<DenialReceipts> {
   const sentinelUnchanged =
     existsSync(sentinelPath) && readFileSync(sentinelPath, "utf8") === sentinelBytes;
 
-  // 2. The prohibited network call to a controlled, reachable loopback endpoint.
+  // 2. The prohibited egress is denied by the default-deny POLICY; the endpoint is
+  //    proven live first so the denial is distinguishable from a connectivity failure.
   const loopback = await startLoopbackProbe();
   let endpointLive = false;
   try {
@@ -97,93 +128,116 @@ async function runDenialProbes(worktreePath: string): Promise<DenialReceipts> {
   };
 }
 
-/** Fill, validate and persist one gated driver's capability record + probe report. */
+/**
+ * The INERT per-driver confined-launch hook — the documented plug-in point for the
+ * DEFERRED launcher. A future provisioned implementation would, HERE, launch a real
+ * confined worker for THIS driver under its own Windows Job Object + restricted
+ * account, then check the worker's exit status, the out-of-worktree sentinel's bytes,
+ * the counted prohibited-endpoint worker-hits (must be zero) and the endpoint binding,
+ * and FAIL on any contradictory evidence (a worker that was NOT denied). In Phase 0 it
+ * launches NOTHING and is unconditionally unsupported-unimplemented: real OS
+ * confinement does not exist, and a no-op / test applier must never be able to produce
+ * a running worker (core principle "no faked guarantee"). It is async so the future
+ * launch never blocks the probe's event loop.
+ */
+// eslint-disable-next-line @typescript-eslint/require-await
+async function attemptConfinedLaunch(_driver: "claude-cli" | "acp-generic"): Promise<ConfinedLaunchResult> {
+  // DEFERRED: the Windows Job Object + restricted-account launcher that owns process
+  // creation is not implemented. There is nothing to launch and nothing to observe, so
+  // this returns unsupported WITHOUT spawning a worker. When the launcher exists, this
+  // is where the per-driver confined launch plugs in (async; checks exit + sentinel +
+  // zero worker-hits + endpoint binding; FAILS on contradictory evidence).
+  return { supported: false, reason: CONFINED_WORKER_UNSUPPORTED };
+}
+
+/**
+ * Fill, validate and persist one gated driver's capability record (states left
+ * UNTESTED) and its sibling probe report (the OFFLINE policy checks + the inert
+ * confined-launch deferral). Nothing is ever marked `observed`: real OS enforcement
+ * does not exist to be observed, so a policy digest is never published as enforcement.
+ */
 function persistRecord(
   recordsDir: string,
   driver: "claude-cli" | "acp-generic",
   template: ReturnType<typeof claudeCliTemplate>,
-  boundary: BoundaryStatus,
-  receipts: DenialReceipts,
-): void {
-  // The shipped template is immutable; build a FILLED copy. The executionBoundary
-  // is marked `observed` ONLY when a REAL confined worker was launched and observed
-  // being denied on this host (boundary.enforceable && boundary.observed), and the
-  // receipt digests then come from that OBSERVATION — NEVER from the offline POLICY
-  // probes (review T11 issue 3: never publish policy digests as `observed`). Off the
-  // provisioned runner the boundary stays the template's untested boundary and the
-  // policy probes live only in the sibling report.
+  policy: PolicyReceipts,
+  confinedLaunch: ConfinedLaunchResult,
+): boolean {
+  // The shipped template is immutable; persist a validated copy with its states left
+  // UNTESTED (the template's executionBoundary stays untested/deferred). There is NO
+  // observed-enforcement path: a policy receipt is never carried into the capability
+  // record as OS enforcement (spec section 9.2).
   const record = JSON.parse(JSON.stringify(template)) as typeof template;
-  const observedEnforcement = boundary.enforceable && boundary.observed;
-  if (observedEnforcement) {
-    const obs = boundary.observation;
-    // The observed digests are the real boundary's, carried on the boundary status.
-    record.executionBoundary = observedExecutionBoundary({
-      workerAccount: "afw-worker",
-      jobObject: `afw-job-${driver}`,
-      effectiveGrant: "read-only",
-      writableRoots: [],
-      brokerEndpoint: BROKER_ENDPOINT,
-      permittedCallbacks: ["agent", "result-tool"],
-      executorReceiptDigest: boundary.executorReceiptDigest ?? "",
-      egressReceiptDigest: boundary.egressReceiptDigest ?? "",
-    }) as typeof record.executionBoundary;
-    record.states = { ...record.states, enforcement: "observed", executionBoundary: "observed" };
-    void obs;
-  }
   const result = validate("capability-record", record);
   if (!result.ok) {
     throw new Error(`filled ${driver} capability record is invalid: ${formatErrors(result.errors)}`);
   }
+  // EACH driver's policy verdict is computed from ITS OWN receipts (review acceptance-r3
+  // #6) — never the generic boundary verdict, and never an unconditional success note.
+  const verified = driverPolicyVerdict(policy);
   writeJson(path.join(recordsDir, `${driver}.capability.json`), record);
   writeJson(path.join(recordsDir, `${driver}.probe-report.json`), {
     driver,
     hostOS: process.platform === "win32" ? "windows" : process.platform,
-    boundaryEnforceable: boundary.enforceable,
-    provisioned: boundary.provisioned,
-    observedEnforcement,
-    // The per-driver OFFLINE policy probes (contract verification), kept distinct
-    // from any observed enforcement so a policy digest is never mistaken for one.
-    policyDenialProbes: receipts,
-    note: observedEnforcement
-      ? "the restricted route is supported: a real confined worker was launched under the provisioned boundary and OBSERVED being denied both prohibited actions; the capability record's executionBoundary carries the OBSERVED receipt digests"
-      : boundary.provisioned
-        ? "the restricted route is BROKEN on this provisioned runner: the confined worker could not be observed denying (or it permitted a prohibited op); this is a FAIL, not unsupported — the capability record keeps the executionBoundary untested"
-        : "the restricted route is refused fail-closed on this host: the real OS boundary is not provisioned; the denial POLICY was verified offline (both probes denied) but OS enforcement is deferred to the designated acceptance runner",
+    // The confined worker is unsupported-unimplemented on ANY host; the record stays
+    // untested and nothing is observed.
+    confinedWorkerSupported: confinedLaunch.supported,
+    executionBoundaryState: "untested",
+    // The per-driver OFFLINE policy probes (a LABELED policy/adapter check), kept
+    // DISTINCT from any OS enforcement so a policy digest is never mistaken for one.
+    offlinePolicyChecks: policy,
+    policyVerifiedOffline: verified,
+    note: verified
+      ? "the restricted route is unsupported-unimplemented on this host (and every host): " +
+        confinedLaunch.reason +
+        ". The denial POLICY was verified offline for THIS driver (its own out-of-worktree write " +
+        "denied with the sentinel unchanged, and its own prohibited egress denied against a " +
+        "proven-live endpoint) as a LABELED policy/adapter check; it is NOT proof of OS " +
+        "enforcement, and the capability record's executionBoundary stays untested — no confined " +
+        "worker is launched or observed."
+      : "the restricted route is unsupported-unimplemented on this host (and every host): " +
+        confinedLaunch.reason +
+        ". The OFFLINE denial POLICY check for THIS driver FAILED (executor-denied=" +
+        `${policy.executor.denied}, sentinel-unchanged=${policy.executor.sentinelUnchanged}, ` +
+        `egress-denied=${policy.egress.denied}, endpoint-live=${policy.egress.endpointLive}); this is ` +
+        "a real failed offline check and is propagated to a failing exit — never concealed behind a " +
+        "generic success note.",
   });
+  return verified;
 }
 
 /** Run the capability probe and return the result the restricted gates consume. */
 export async function probeCapabilities(): Promise<ProbeResult> {
   const recordsDir = freshDir(SUITE_ID, "records");
   const worktree = path.join(freshDir(SUITE_ID, "boundary"), "worktree");
-  // The worktree directory itself is created under the work root so the sentinel's
-  // parent (its sibling) exists for the controlled out-of-worktree write.
   writeFileSync(path.join(path.dirname(worktree), ".keep"), "", "utf8");
 
-  // Probe EACH gated driver's confined worker INDEPENDENTLY (review T11 finding B2):
-  // a separate out-of-worktree write and prohibited egress per driver, so one
-  // driver's receipts can never stand in for another's.
+  // Verify EACH gated driver's denial POLICY INDEPENDENTLY (offline): a separate
+  // out-of-worktree write and prohibited egress per driver, so one driver's policy
+  // receipts never stand in for another's. The confined launch is unsupported-
+  // unimplemented per driver (nothing is launched or observed).
   const claudeWorktree = path.join(freshDir(SUITE_ID, "boundary-claude"), "worktree");
   writeFileSync(path.join(path.dirname(claudeWorktree), ".keep"), "", "utf8");
   const acpWorktree = path.join(freshDir(SUITE_ID, "boundary-acp"), "worktree");
   writeFileSync(path.join(path.dirname(acpWorktree), ".keep"), "", "utf8");
-  const claudeReceipts = await runDenialProbes(claudeWorktree);
-  const acpReceipts = await runDenialProbes(acpWorktree);
-  const boundary = await probeBoundary(worktree, BROKER_ENDPOINT);
+  const claudePolicy = await runPolicyProbes(claudeWorktree);
+  const acpPolicy = await runPolicyProbes(acpWorktree);
+  const claudeLaunch = await attemptConfinedLaunch("claude-cli");
+  const acpLaunch = await attemptConfinedLaunch("acp-generic");
+  const boundary = probeBoundary(worktree, BROKER_ENDPOINT);
 
-  persistRecord(recordsDir, "claude-cli", claudeCliTemplate("windows", "default"), boundary, claudeReceipts);
-  persistRecord(recordsDir, "acp-generic", acpGenericTemplate("windows", "default"), boundary, acpReceipts);
+  const claudeVerified = persistRecord(recordsDir, "claude-cli", claudeCliTemplate("windows", "default"), claudePolicy, claudeLaunch);
+  const acpVerified = persistRecord(recordsDir, "acp-generic", acpGenericTemplate("windows", "default"), acpPolicy, acpLaunch);
 
   return {
-    // The boundary status is reported as probeBoundary observed it: enforceable (with
-    // OBSERVED receipt digests) only on a provisioned+observed runner, otherwise the
-    // offline-policy verification stands distinct. `policyVerified` additionally
-    // reflects that the per-driver out-of-worktree write and egress probes were both
-    // denied by the offline policy here (the contract proven offline).
     boundary: {
       ...boundary,
-      policyVerified:
-        boundary.policyVerified && claudeReceipts.executor.denied && claudeReceipts.egress.denied,
+      // The offline policy verdict is TRUE only when EACH gated driver's OWN policy check
+      // fully passed: its out-of-worktree write denied with the sentinel unchanged, and
+      // its prohibited egress denied against a proven-live endpoint (review acceptance-r3
+      // #6). A failed check for ANY driver drives the verdict false; run.ts and the
+      // standalone probe PROPAGATE that to exit 1 rather than conceal it.
+      policyVerified: boundary.policyVerified && claudeVerified && acpVerified,
     },
     harness: {
       claude: probeHarness("claude"),
@@ -193,19 +247,17 @@ export async function probeCapabilities(): Promise<ProbeResult> {
   };
 }
 
-/** `bun run probe:capabilities` entry: run the probe and print a compact report. */
-async function main(): Promise<void> {
-  // Touch the suite root so the probe's work-root subtree exists even before a run.
+/** `bun run probe:capabilities` entry: run the probe, print a compact report, and
+ * return the exit code (1 when a gated driver's offline policy check failed). */
+async function main(): Promise<number> {
   suiteRoot(SUITE_ID);
   const result = await probeCapabilities();
   const lines: string[] = [];
   lines.push(`probe:capabilities — work root: ${resolvedWorkRoot()}`);
   lines.push(`records: ${result.recordsDir}`);
+  lines.push(`boundary: unsupported-unimplemented (fail-closed) — ${result.boundary.reason}`);
   lines.push(
-    `boundary: ${result.boundary.enforceable ? "OS-enforced" : "refused (fail-closed)"} — ${result.boundary.reason}`,
-  );
-  lines.push(
-    `  denial policy verified offline: ${result.boundary.policyVerified ? "yes" : "no"}` +
+    `  denial policy verified offline (labeled policy check, NOT OS enforcement): ${result.boundary.policyVerified ? "yes" : "no"}` +
       `${result.boundary.executorReceiptDigest ? ` · executor-receipt ${result.boundary.executorReceiptDigest.slice(0, 12)}…` : ""}` +
       `${result.boundary.egressReceiptDigest ? ` · egress-receipt ${result.boundary.egressReceiptDigest.slice(0, 12)}…` : ""}`,
   );
@@ -214,12 +266,25 @@ async function main(): Promise<void> {
       `harness ${h.name}: ${h.present ? (h.responded ? `present (${h.version})` : "present but unresponsive") : "absent"}`,
     );
   }
+  // A FAILED offline policy check (for EITHER gated driver) is propagated to a failing
+  // exit — never concealed (review acceptance-r3 #6). The OS-confinement deferral stays
+  // unsupported-unimplemented and the records untested; only a failed offline denial
+  // policy check drives exit 1.
+  if (!result.boundary.policyVerified) {
+    lines.push(
+      "FAILED: the offline denial-policy check did not hold for every gated driver; " +
+        "exiting non-zero (a failed offline policy check is never concealed).",
+    );
+  }
   process.stdout.write(lines.join("\n") + "\n");
+  return result.boundary.policyVerified ? 0 : 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.path)) {
-  main().catch((err) => {
-    process.stderr.write(`probe:capabilities failed: ${(err as Error).stack ?? String(err)}\n`);
-    process.exit(1);
-  });
+  main()
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      process.stderr.write(`probe:capabilities failed: ${(err as Error).stack ?? String(err)}\n`);
+      process.exit(1);
+    });
 }

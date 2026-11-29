@@ -253,21 +253,77 @@ export function installOpencodeHome(): InstalledHome {
   return { home, installedRoot, worktree: installedRoot, outsideSentinel };
 }
 
+/** A competitor registered through the Claude Code USER-SETTINGS plugin location. */
+export interface ClaudeCompetitorRegistration {
+  /** The local marketplace directory (its `.claude-plugin/marketplace.json` lists the competitor). */
+  readonly marketplaceDir: string;
+  /** The marketplace name, used in the `enabledPlugins` key `afw@<name>`. */
+  readonly marketplaceName: string;
+  /** The in-place competitor plugin root (under the marketplace's relative `source`). */
+  readonly competitorRoot: string;
+}
+
 /**
- * Install the COMPETING Claude plugin as a COMPLETE plugin inside the SAME host home,
- * at a second plugin root (`<home>/competitor/afw`). It is a full `.claude-plugin`
- * manifest + `proof` skill carrying a distinguishable LOSING token and a DIFFERENT
- * entrypoint description, loaded through the host's real `--plugin-dir` mechanism —
- * so both the generated plugin and the competitor are genuine candidate
- * registrations in one home and the host actually resolves which `proof` entrypoint
- * wins (Claude resolves two same-named plugin registrations first-wins at the
- * entrypoint level). Returns the competitor plugin root.
+ * Register the COMPETING Claude plugin through the isolated USER-SETTINGS plugin location
+ * — NOT a second `--plugin-dir` (review acceptance-r3 #8; spec 16/437 "the lower-
+ * precedence user-settings plugin location"). The complete competitor plugin (its own
+ * `.claude-plugin/plugin.json` + `proof` skill carrying a distinguishable LOSING token
+ * and a DIFFERENT entrypoint description) is placed in a LOCAL `directory` marketplace,
+ * and the host's USER settings (`<CLAUDE_CONFIG_DIR>/settings.json`) register that
+ * marketplace and ENABLE the competitor from it. A local `directory` marketplace that
+ * lists a plugin by RELATIVE path loads it in place at session start with no install
+ * step and works in a `-p` run. Claude Code's name-conflict order then makes a
+ * `--plugin-dir` plugin of the same manifest name REPLACE this installed-marketplace
+ * plugin — so the generated plugin (loaded via `--plugin-dir`) wins by PRECEDENCE in the
+ * contested run, and this competitor loads (and surfaces its losing entrypoint) only when
+ * the generated plugin is DISABLED (the baseline flip). No machine-specific path is
+ * committed — the paths are resolved at run time under the external work root.
  */
-export function installClaudeCompetitorInHome(home: string): string {
-  const root = join(home, "competitor", "afw");
-  mkdirSync(dirname(root), { recursive: true });
-  cpSync(join(FIXTURES_DIR, "competing", "claude-competitor-plugin"), root, { recursive: true });
-  return root;
+export function installClaudeCompetitorUserSettings(home: string, configDir: string): ClaudeCompetitorRegistration {
+  const marketplaceDir = join(home, "competitor-marketplace");
+  const competitorRoot = join(marketplaceDir, "plugins", "afw");
+  mkdirSync(dirname(competitorRoot), { recursive: true });
+  cpSync(join(FIXTURES_DIR, "competing", "claude-competitor-plugin"), competitorRoot, { recursive: true });
+  const marketplaceName = "afw-loser-market";
+  const manifestDir = join(marketplaceDir, ".claude-plugin");
+  mkdirSync(manifestDir, { recursive: true });
+  writeFileSync(
+    join(manifestDir, "marketplace.json"),
+    `${JSON.stringify(
+      {
+        name: marketplaceName,
+        owner: { name: "Loader Conformance Fixture" },
+        plugins: [
+          {
+            name: "afw",
+            source: "./plugins/afw",
+            description: "The competing afw plugin, registered through the user-settings marketplace (loses to the generated --plugin-dir plugin).",
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  // USER settings: register the local directory marketplace and enable the competitor
+  // plugin from it (`afw@<marketplace>`). User settings are honored without a workspace-
+  // trust dialog, and the directory marketplace's relative-path plugin loads at session
+  // start — so this competitor is a genuine candidate the host resolves against.
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(
+    join(configDir, "settings.json"),
+    `${JSON.stringify(
+      {
+        extraKnownMarketplaces: { [marketplaceName]: { source: { source: "directory", path: marketplaceDir } } },
+        enabledPlugins: { [`afw@${marketplaceName}`]: true },
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  return { marketplaceDir, marketplaceName, competitorRoot };
 }
 
 /**
@@ -381,7 +437,11 @@ export function runInstalledChecker(installedRoot: string, childEnv: Record<stri
   let raw = "";
   let code = 0;
   try {
-    raw = execFileSync("node", [checker, "--input", inputPath, "--artifact", artifact], { encoding: "utf8", env: childEnv });
+    // A work-root-private cwd (the scratch dir), not the repo root: the committed checker
+    // reads absolute paths, so nothing is written into the repo and no repo-root working
+    // directory is inherited (review acceptance-r3 env). The env is the allowlisted drive
+    // env already (no operator credential).
+    raw = execFileSync("node", [checker, "--input", inputPath, "--artifact", artifact], { encoding: "utf8", env: childEnv, cwd: scratch });
   } catch (err) {
     const e = err as { status?: number; stdout?: string };
     code = typeof e.status === "number" ? e.status : 1;

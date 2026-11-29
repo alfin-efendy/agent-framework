@@ -36,6 +36,8 @@ export class Journal {
   readonly path: string;
   private settleFlushes = 0;
   private faultAfterSettleFlush: number | undefined;
+  private holdAtSettleFlush: number | undefined;
+  private onHold: (() => void) | undefined;
 
   constructor(path: string) {
     this.path = path;
@@ -50,6 +52,21 @@ export class Journal {
     this.faultAfterSettleFlush = n;
   }
 
+  /**
+   * TEST-ONLY crash-staging seam (review acceptance-r3 #1 / G-E). After the Nth
+   * `settle` record is durably flushed, the NEXT append HOLDS the process LIVE
+   * (blocks, still running) at the durable fault point instead of throwing-and-
+   * unwinding, so an external force-kill catches the origin truly mid-flight BEFORE
+   * the supervisor can write any interrupted report. `onHold` is invoked ONCE at the
+   * hold point (before the process blocks) so the origin can signal its parent. This
+   * is distinct from and mutually exclusive with `injectFaultAfterSettleFlush`, whose
+   * throwing behaviour is untouched; the normal (unarmed) path is unaffected.
+   */
+  injectHoldAtSettleFlush(n: number, onHold?: () => void): void {
+    this.holdAtSettleFlush = n;
+    this.onHold = onHold;
+  }
+
   /** Validate and durably append one record, fsync'ing before returning. */
   appendSync(record: JournalRecord): void {
     const result = validate("journal", record);
@@ -57,6 +74,21 @@ export class Journal {
       throw new Error(
         `refusing to journal an invalid ${record.kind} record: ${formatErrors(result.errors)}`,
       );
+    }
+    if (
+      this.holdAtSettleFlush !== undefined &&
+      this.settleFlushes >= this.holdAtSettleFlush
+    ) {
+      // Signal (the origin writes its marker), then HOLD the process LIVE at the
+      // durable fault point: block without unwinding, so the supervisor never writes
+      // an interrupted report and an external force-kill catches a still-live process
+      // mid-flight. In a unit test, `onHold` may throw to assert the hold point was
+      // reached deterministically instead of blocking forever.
+      if (this.onHold) this.onHold();
+      // eslint-disable-next-line no-constant-condition
+      for (;;) {
+        /* hold live until the parent force-terminates this process */
+      }
     }
     if (
       this.faultAfterSettleFlush !== undefined &&

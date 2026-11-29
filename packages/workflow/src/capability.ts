@@ -9,13 +9,15 @@
 // never here. These templates are owned by this package and kept immutable
 // during the unit tests.
 //
-// The observed-boundary builder (`observedExecutionBoundary`) is exercised by
-// the execution-boundary test double so the shape a probe will fill is itself
-// tested offline; the shipped templates still carry the `untested` boundary.
+// The observed-boundary RECORD SHAPE (the object a real launcher's probe would
+// fill) is NOT part of the shipping API: in Phase 0 no real launcher exists to
+// issue receipts bound to driver/boundary/attempt/endpoint, so the shipping surface
+// must offer no way to fabricate an observed boundary from caller-supplied flags or
+// digests (review runtime-r3 #6). The shape proof + synthetic observations live in
+// the unit-test fixtures only (`packages/workflow/test/_observed-boundary.ts`).
 
 import { validate, formatErrors } from "@afw/schemas";
 import type { CapabilityRecord } from "@afw/schemas";
-import type { GrantLevel } from "./permissions/grant.ts";
 
 /** Every capability `state` is `untested` until a probe observes it. */
 function untestedStates(): CapabilityRecord["states"] {
@@ -33,53 +35,48 @@ function untestedStates(): CapabilityRecord["states"] {
   };
 }
 
-/** The deferral note attached to each Phase 0 template (not a schema field). */
-export const EXECUTION_BOUNDARY_DEFERRAL =
-  "executionBoundary left untested: the restricted Windows Job Object under a " +
-  "low-privilege account is probed by the acceptance task on the designated " +
-  "Windows runner; Phase 0 unit tests use a test double.";
-
-/** Options for an observed execution boundary (filled by a probe, tested offline). */
-export interface ObservedBoundaryOptions {
-  readonly workerAccount: string;
-  readonly jobObject: string;
-  readonly effectiveGrant: GrantLevel;
-  readonly writableRoots: readonly string[];
-  readonly brokerEndpoint: string;
-  readonly permittedCallbacks: readonly ("agent" | "result-tool")[];
-  readonly executorReceiptDigest: string;
-  readonly egressReceiptDigest: string;
-}
+/**
+ * The single, exact reason every confined-worker leg is UNSUPPORTED in Phase 0.
+ * There is no real OS confinement to observe or apply: the interface is defined,
+ * but the launcher that OWNS process creation (the Windows Job Object + restricted
+ * low-privilege account) and its provisioning are deferred. Every refusal and every
+ * deferral note reuses this one string so the honest state is stated identically
+ * wherever it surfaces (the native launcher refusal, the capability deferral).
+ */
+export const CONFINEMENT_UNIMPLEMENTED_REASON =
+  "real OS confinement is not implemented in Phase 0 (interface defined; the Windows " +
+  "Job Object + restricted-account launcher that owns process creation, and its " +
+  "provisioning, are deferred)";
 
 /**
- * Build the observed `executionBoundary` object: the shape a probe fills after
- * writing a controlled out-of-worktree file (denied, executor receipt) and
- * attempting a prohibited network call (denied, egress receipt). Under a
- * read-only grant `writableRoots` must be empty; under a write-enabling grant it
- * is exactly the bound worktree — the same invariant the schema enforces.
+ * The deferral note attached to each Phase 0 template (not a schema field). The
+ * executionBoundary stays `untested` because the real enforcement does not exist to
+ * be observed: Phase 0 unit tests exercise only the denial POLICY through a test
+ * double (a policy/adapter check), never real OS enforcement. A probe on the
+ * designated Windows runner would fill it ONLY once the deferred launcher exists.
  */
-export function observedExecutionBoundary(
-  opts: ObservedBoundaryOptions,
-): Record<string, unknown> {
-  return {
-    workerAccount: opts.workerAccount,
-    jobObject: opts.jobObject,
-    effectiveGrant: opts.effectiveGrant,
-    writableRoots: [...opts.writableRoots],
-    egressPolicy: { mode: "default-deny", brokerEndpoint: opts.brokerEndpoint },
-    permittedCallbacks: [...opts.permittedCallbacks],
-    executorReceipt: {
-      probe: "execution-boundary",
-      denied: true,
-      digest: opts.executorReceiptDigest,
-    },
-    egressReceipt: {
-      probe: "network-denial",
-      denied: true,
-      digest: opts.egressReceiptDigest,
-    },
-  };
-}
+export const EXECUTION_BOUNDARY_DEFERRAL =
+  "executionBoundary left untested (unsupported-unimplemented): " +
+  CONFINEMENT_UNIMPLEMENTED_REASON +
+  ". Phase 0 unit tests prove only the denial policy through a test double (a " +
+  "policy/adapter check, never proof of real OS enforcement); a probe on the " +
+  "designated Windows runner would fill it only once the launcher exists.";
+
+/**
+ * The single, exact reason the standalone `afw` executable's real ACP transport (to
+ * `opencode acp`) is UNSUPPORTED in Phase 0: the real Agent Client Protocol transport
+ * that would drive a live `opencode acp` session is not implemented in the shipping
+ * entry — it is exercised only on the designated Windows acceptance runner (task
+ * T11). The CLI's ACP transport reuses THIS one string so the honest cause is stated
+ * identically wherever the deferral surfaces (the CLI stub, the acp-live acceptance
+ * leg — review acceptance-r3 #10). It is a transport-wiring deferral, distinct from
+ * the OS-confinement deferral (`CONFINEMENT_UNIMPLEMENTED_REASON`).
+ */
+export const ACP_TRANSPORT_UNIMPLEMENTED_REASON =
+  "the real ACP transport to `opencode acp` is not implemented in the shipping `afw` " +
+  "entry (the live Agent Client Protocol session that would drive `opencode acp` is " +
+  "wired and proven only on the designated Windows acceptance runner, task T11); off " +
+  "that runner the standalone entry has no ACP transport to attempt";
 
 /** The non-observed execution boundary carried by an untested template. */
 function untestedBoundary(): Record<string, unknown> {

@@ -10,6 +10,7 @@
 import { execa } from "execa";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import type { ErrorEnvelope } from "@afw/schemas";
+import { CONFINEMENT_UNIMPLEMENTED_REASON } from "./capability.ts";
 import type { GitRunner, GitResult } from "./worktree.ts";
 import type { ClaudeTransport } from "./drivers/claude-cli.ts";
 import type { DispatchRequest } from "./drivers/types.ts";
@@ -50,10 +51,13 @@ export class RealClaudeTransport implements ClaudeTransport {
   readonly launch = "os-process" as const;
   private readonly command: string;
   /**
-   * The provisioned OS-confinement applier, present ONLY on the designated Windows
-   * acceptance runner (task T11). Off that runner it is absent, so the launcher
-   * cannot apply the envelope and refuses to spawn — the native restricted path
-   * stays fail-closed (finding B1).
+   * A DOCUMENTED EXTENSION SEAM only. In Phase 0 there is NO `ConfinementApplier`
+   * implementation and this launcher never calls one: real OS confinement is
+   * unimplemented (`CONFINEMENT_UNIMPLEMENTED_REASON`), so the launcher refuses to
+   * spawn on ANY host — provisioned or not. Accepting the seam here keeps the API
+   * stable for the deferred launcher without letting a no-op/test applier EVER
+   * produce a running worker (review T11 finding B1; core principle "no faked
+   * guarantee"). It is deliberately inert.
    */
   private readonly applier?: ConfinementApplier;
 
@@ -62,18 +66,19 @@ export class RealClaudeTransport implements ClaudeTransport {
     if (opts.applier) this.applier = opts.applier;
   }
 
+  /** The configured launcher command (kept for diagnostics; never spawned in Phase 0). */
+  commandName(): string {
+    return this.command;
+  }
+
   async run(
-    args: readonly string[],
+    _args: readonly string[],
     req: DispatchRequest,
   ): Promise<{ stdout: string; code: number }> {
-    // Backstop 1 — an unconfined request: a restricted worker is spawned ONLY under
-    // a verified OS-confinement descriptor (the Windows Job Object under a separate
-    // low-privilege account, the worktree as the only writable root, default-deny
-    // egress). The supervisor populates it only when a boundary with
-    // `confinement: "os-enforced"` is established. Absent (or not OS-enforced) the
-    // launcher refuses rather than run a worker unconfined — the fail-closed
-    // backstop even for a caller that reaches the launcher outside the supervisor
-    // gate (spec section 9.6, review T11 finding B1).
+    // Backstop 1 — an unconfined request: a restricted worker would be spawned ONLY
+    // under a verified OS-confinement descriptor. Absent (or not OS-enforced) the
+    // launcher refuses — the fail-closed backstop even for a caller that reaches the
+    // launcher outside the supervisor gate (spec section 9.6, review T11 finding B1).
     if (!req.confinement || req.confinement.osEnforced !== true) {
       throw new TransportBoundaryError(
         makeErrorEnvelope({
@@ -90,47 +95,33 @@ export class RealClaudeTransport implements ClaudeTransport {
         }),
       );
     }
-    // Backstop 2 — the descriptor REQUESTS OS confinement, but applying the real OS
-    // envelope (the restricted account + Job Object + NTFS ACL + default-deny
-    // egress) to the child is provisioned ONLY on the designated Windows runner
-    // (T11). Off that runner there is no applier, so the launcher CANNOT apply the
-    // envelope and refuses to spawn rather than run a worker it only CLAIMS to
-    // confine. The descriptor is a request, never a promise the launcher already
-    // fulfilled; an `osEnforced` flag nothing applies never yields an unconfined
-    // worker (finding B1). This leg is `unsupported` until T11 provisions the
-    // applier, never a silent unconfined launch.
-    if (!this.applier) {
-      throw new TransportBoundaryError(
-        makeErrorEnvelope({
-          code: "launcher-confinement-unsupported",
-          message:
-            "the real claude launcher cannot APPLY the OS-confinement envelope on this host: the " +
-            "restricted low-privilege account and Windows Job Object are provisioned only on the " +
-            "designated Windows acceptance runner (task T11). It refuses to spawn rather than run a " +
-            "worker it cannot actually confine — the restricted native launch is unsupported here, " +
-            "never run unconfined",
-          remediation:
-            "run on the provisioned Windows acceptance runner (T11), where the launcher is given a " +
-            "ConfinementApplier that establishes the account / Job Object / ACL / egress before the " +
-            "worker starts",
-          retriable: false,
-        }),
-      );
-    }
-    // Apply the verified OS envelope to the child BEFORE any worker code runs; a
-    // failure here throws (fail closed) and no worker is spawned.
-    this.applier.applyBeforeLaunch(req.confinement);
-    // The parent-bound child credential is injected into the WORKER process
-    // environment only (never into the sandboxed script), so a worker that starts
-    // a child run can authenticate at the child-creation endpoint (section 9.4).
-    const result = await execa(this.command, [...args], {
-      cwd: req.worktree.path,
-      reject: false,
-      ...(req.workerEnv ? { env: { ...process.env, ...req.workerEnv } } : {}),
-    });
-    return {
-      stdout: result.stdout ?? "",
-      code: typeof result.exitCode === "number" ? result.exitCode : 1,
-    };
+    // Backstop 2 — UNCONDITIONAL fail-closed refusal. Even with an `osEnforced`
+    // descriptor AND an applier present, the launcher does NOT spawn: real OS
+    // confinement is UNIMPLEMENTED in Phase 0. There is no launcher that owns
+    // process creation under the Windows Job Object + restricted low-privilege
+    // account, so there is nothing to apply and nothing to observe. A no-op / test
+    // applier must never be able to produce a running worker — on ANY host,
+    // provisioned or not — so this refusal is independent of the applier. The
+    // refusal is a TYPED run-level refusal (`TransportBoundaryError`), never an
+    // ordinary error the sandbox could turn into a catchable guest rejection a
+    // workflow rides to `completed` (findings B1, #2/#4; core principle "no faked
+    // guarantee"). The applier seam is inert and is intentionally never invoked, so
+    // a THROWING applier cannot leak an untyped error out of this transport.
+    throw new TransportBoundaryError(
+      makeErrorEnvelope({
+        code: "launcher-confinement-unimplemented",
+        message:
+          "the real claude launcher refuses to spawn a restricted worker: " +
+          CONFINEMENT_UNIMPLEMENTED_REASON +
+          ". It will not run a worker it cannot actually confine, and it never applies a no-op/test " +
+          "applier to fake confinement — the restricted native launch is unsupported-unimplemented, " +
+          "never run unconfined",
+        remediation:
+          "the confined-worker leg is deferred; it becomes supportable only once the Windows Job " +
+          "Object + restricted-account launcher that owns process creation is implemented and " +
+          "provisioned (spec section 9.6, task T11)",
+        retriable: false,
+      }),
+    );
   }
 }

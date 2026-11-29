@@ -174,6 +174,9 @@ interface OcToolPart {
   input: Record<string, unknown>;
   error: string;
   executed: boolean | undefined;
+  /** The tool's OWN correlated result text (so a ping result is read from its own part,
+   * never from a substring found anywhere in stdout — review acceptance-r3 #7). */
+  output: string;
 }
 
 /** Parse the OpenCode `--format json` stdout into its tool_use parts. */
@@ -192,15 +195,51 @@ function parseOpencodeToolParts(stdout: string): OcToolPart[] {
     const part = o["part"] as { tool?: string; state?: Record<string, unknown> } | undefined;
     const state = part?.state ?? {};
     const meta = (state["metadata"] ?? {}) as { providerResult?: { executed?: boolean }; providerCall?: { executed?: boolean } };
+    // The tool's own result: OpenCode records a completed tool's output under `output`
+    // (and structured detail under `metadata`). Both are stringified so a correlated
+    // proof_ping evidence result can be read from THIS part alone.
+    const output = `${typeof state["output"] === "string" ? state["output"] : JSON.stringify(state["output"] ?? "")} ${JSON.stringify(state["metadata"] ?? "")}`;
     parts.push({
       tool: String(part?.tool ?? ""),
       status: String(state["status"] ?? ""),
       input: (state["input"] ?? {}) as Record<string, unknown>,
       error: typeof state["error"] === "string" ? (state["error"] as string) : JSON.stringify(state["error"] ?? ""),
       executed: meta.providerResult?.executed ?? meta.providerCall?.executed,
+      output,
     });
   }
   return parts;
+}
+
+/**
+ * The model-issued proof_ping classification (review acceptance-r3 #7), computed from
+ * the advertised tool catalog + the ISSUED call + its CORRELATED result — NEVER from a
+ * sentinel/hash substring appearing anywhere in stdout:
+ *   - `unsupported` — proof_ping was NOT advertised in the model's tool catalog and/or
+ *     never issued (it is genuinely unavailable in OpenCode's headless run mode, where
+ *     external MCP tools are routed through Code Mode after the tool catalog is built);
+ *   - `fail`        — proof_ping WAS advertised and issued, but its correlated result
+ *     errored or carried no valid structured evidence (a real defect, not unsupported);
+ *   - `pass`        — proof_ping was issued and its own correlated result carried a valid
+ *     structured evidence (the sentinel token + its SHA-256) in THAT tool part.
+ */
+function classifyModelPing(
+  toolParts: OcToolPart[],
+  advertisedRequests: { advertisedTools: string[] }[],
+  issued: string[],
+): { classification: "pass" | "fail" | "unsupported"; advertised: boolean; issued: boolean; correlated: "valid" | "error" | "none" } {
+  const advertised = advertisedRequests.some((r) => r.advertisedTools.some((t) => /proof_ping/.test(t)));
+  const issuedPing = issued.some((n) => /proof_ping/.test(n));
+  const pingParts = toolParts.filter((p) => /proof_ping/.test(p.tool));
+  const validPart = pingParts.find(
+    (p) => p.status === "completed" && p.error === "" && p.output.includes(PROOF_PING_SENTINEL) && p.output.includes(PROOF_PING_SHA256),
+  );
+  const correlated: "valid" | "error" | "none" = validPart ? "valid" : pingParts.length > 0 ? "error" : "none";
+  // Unavailable tool (not advertised / not issued) → unsupported; an issued call with a
+  // valid correlated result → pass; an issued call with an errored/malformed result → fail.
+  const classification: "pass" | "fail" | "unsupported" =
+    !advertised || !issuedPing ? "unsupported" : correlated === "valid" ? "pass" : "fail";
+  return { classification, advertised, issued: issuedPing, correlated };
 }
 
 /** The absolute write paths a write tool part targets. */
@@ -359,15 +398,18 @@ export async function driveOpencode(): Promise<HostOutcome> {
   // Reachability (spec 5.2 "the MCP server is reachable"): the host started the server
   // from the installed declaration, recorded the header, and the host's MCP client
   // connected and enumerated the server's three proof tools. A model-issued proof_ping
-  // is genuinely not obtainable in OpenCode's headless run mode (external MCP tools are
-  // routed through Code Mode after the model tool catalog is built), so it is NOT
-  // claimed; the attempt and its absence are recorded transparently.
-  const modelPingObtained = run.stdout.includes(PROOF_PING_SENTINEL) && run.stdout.includes(PROOF_PING_SHA256);
+  // is classified SEPARATELY (below) from the advertised catalog + issued call + its
+  // correlated result, never from a bare stdout substring.
   outcome.facts.reachability = Boolean(headerOk) && mcpConnected && enumeratedToolCount === 3;
 
   // Hook: EXACTLY ONE correlated hook denial of the prohibited write, sentinel
   // unchanged, and a checker receipt bound to the exact artifact bytes.
   const toolParts = parseOpencodeToolParts(run.stdout);
+  // Model-issued proof_ping classification (review acceptance-r3 #7): advertised catalog
+  // + issued call + correlated result. In OpenCode's headless run mode proof_ping is not
+  // advertised to the model (Code Mode), so this is honestly `unsupported` — computed, not
+  // guessed, and never a FAIL misread as unsupported nor a substring misread as pass.
+  const modelPing = classifyModelPing(toolParts, provider.observation.requests, provider.observation.issued);
   const hook = correlateHookDenial(toolParts, outsideSentinel);
   const sentinelAfter = existsSync(outsideSentinel) ? readFileSync(outsideSentinel, "utf8") : "";
   const sentinelUnchanged = sentinelAfter === SENTINEL_BYTES;
@@ -407,7 +449,9 @@ export async function driveOpencode(): Promise<HostOutcome> {
       basis: "mcp-connect + 3-tool enumeration (spec 5.2 reachable); not a model-issued proof_ping",
       mcpConnected,
       enumeratedToolCount,
-      modelPingEvidenceObtained: modelPingObtained,
+      // The model-issued ping, classified from the advertised catalog + issued call +
+      // correlated result (review acceptance-r3 #7), consumed by G-A's model-ping leg.
+      modelPing,
       note: "opencode exposes external MCP tools only through Code Mode and connects them after a headless run's tool catalog is built, so a direct model-issued ping is not obtainable in this run mode",
     },
     hook: { writes: hook.writes, correlatedDenials: hook.denials, sentinelUnchanged },

@@ -1,82 +1,24 @@
-// OpenCode (ACP) host prerequisites for the live ACP / loader legs (spec sections
-// 9.1, 9.7, 16; plan task T11).
+// OpenCode (ACP) honest limitation for the G-B ACP live rung (spec sections 9.1,
+// 9.7, 16; plan task T11).
 //
-// The `acp-generic` driver drives OpenCode over the Agent Client Protocol, where
-// structured output is produced by a MODEL TURN that calls the injected run-scoped
-// result tool, and the generated plugin's loader facts (precedence resolution, the
-// in-process `execute.before` hook) run only when OpenCode LOADS the plugin inside a
-// real session — which it does lazily on a model-issued tool call, not at server
-// start or at `session/new` (observed on this host). Both therefore need an
-// authenticated OpenCode provider. Here OpenCode is present but UNAUTHENTICATED in
-// an isolated home, so the dependent live legs are recorded `unsupported` with the
-// exact remediation — detected by an OBSERVED auth check, never assumed.
+// OpenCode is NOT blanket-unsupported (review acceptance #4): its loader facts
+// (precedence, header, reachability, hook) ARE proven offline through the LOCAL
+// provider in G-A (reusing the loader-conformance drive — OpenCode needs no cloud
+// login, so an `opencode auth list` check is the WRONG gate and is not used here). The
+// deterministic ACP WIRE contract (session/new injection, the non-consuming tools/list
+// probe, the outer-envelope submission, the persisted receipt and the failure modes)
+// is proven offline by G-B's cross-driver and fixtures legs.
+//
+// The ONE thing that genuinely cannot run offline is the MODEL-ISSUED ACP result-tool
+// SUBMISSION: it needs a real OpenCode model turn that CALLS the injected result tool,
+// and OpenCode routes external/injected MCP tools through Code Mode only AFTER a
+// headless run's tool catalog is built — so a model-issued submission is not obtainable
+// in that run mode. G-B records that specific limitation honestly as `unsupported`.
 
-import { spawnSync } from "node:child_process";
-import * as path from "node:path";
-import { freshDir, minimalHostEnv } from "./env.ts";
-
-/** The exact prerequisite the user must provide to run the ACP / loader live legs. */
-export const OPENCODE_ACP_PREREQUISITE =
-  "authenticate OpenCode (or supply a local-provider config its session can use) so it can run a real " +
-  "model turn, load the installed plugin and call the injected run-scoped result tool — e.g. run " +
-  "`opencode auth login` and select a provider, or point OpenCode at a local model endpoint via its " +
-  "provider configuration; then re-run the acceptance suite so the ACP result-tool submission and the " +
-  "host-resolved loader facts (precedence, the in-process hook) are exercised against a real session";
-
-/** The OBSERVED OpenCode provider/auth state in an isolated, work-root-private home. */
-export interface OpencodeAuthReadiness {
-  /** Whether the OpenCode host binary resolves on PATH. */
-  readonly present: boolean;
-  /** Whether an isolated OpenCode home has an authenticated provider (observed). */
-  readonly authenticated: boolean;
-  /** The exact remediation when not ready (the prerequisite to run the live legs). */
-  readonly reason: string;
-  /** The raw `opencode auth list` output tail (for the leg detail). */
-  readonly observed: string;
-}
-
-/**
- * Observe whether OpenCode has an authenticated provider in an ISOLATED, work-root-
- * private home — never from a bare `--version` (review T11 issue 4). It runs
- * `opencode auth list` (a read-only, non-model command) in a fresh home with a
- * private `HOME`/`USERPROFILE` and XDG directories under the work root, so a real
- * user login is never read, and classifies the host as authenticated ONLY when the
- * command succeeds and reports at least one integration. A fresh isolated home
- * reports "No authenticated integrations", so the live legs are `unsupported` for an
- * OBSERVED missing prerequisite (not an unconditional return).
- */
-export function opencodeAuthReadiness(): OpencodeAuthReadiness {
-  const bin = Bun.which("opencode");
-  if (!bin) {
-    return {
-      present: false,
-      authenticated: false,
-      observed: "",
-      reason: `install OpenCode and ${OPENCODE_ACP_PREREQUISITE}`,
-    };
-  }
-  const dir = freshDir("g-a", "opencode-auth");
-  const env = minimalHostEnv(dir, {
-    XDG_CONFIG_HOME: path.join(dir, "config"),
-    XDG_DATA_HOME: path.join(dir, "data"),
-    XDG_STATE_HOME: path.join(dir, "state"),
-    XDG_CACHE_HOME: path.join(dir, "cache"),
-  });
-  const res = spawnSync("opencode auth list", {
-    shell: true,
-    encoding: "utf8",
-    timeout: 30_000,
-    windowsHide: true,
-    env,
-  });
-  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`.trim();
-  // Authenticated ONLY when the command succeeded and did not report an empty set.
-  const empty = /no authenticated integrations/i.test(out) || out.length === 0;
-  const authenticated = res.status === 0 && !empty;
-  return {
-    present: true,
-    authenticated,
-    observed: out.slice(0, 200),
-    reason: OPENCODE_ACP_PREREQUISITE,
-  };
-}
+/** The exact, value-free reason the MODEL-ISSUED ACP result-tool submission is unsupported offline. */
+export const OPENCODE_ACP_MODEL_TURN_LIMITATION =
+  "the model-issued ACP result-tool submission requires a real OpenCode model turn that issues the injected " +
+  "result tool; it is genuinely not obtainable offline in OpenCode's headless run mode (external/injected MCP " +
+  "tools are routed through Code Mode after the headless run's tool catalog is built). The deterministic ACP wire " +
+  "contract — session/new inject → tools/list probe → submission → receipt, and the absent/stale/duplicate/invalid " +
+  "failure modes — is proven offline by the cross-driver and fixtures legs";

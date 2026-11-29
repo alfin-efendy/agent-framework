@@ -20,7 +20,21 @@
 // harness that is missing makes the gate `unsupported`, which is not a pass — so a
 // gate never "passes" by papering over a missing live leg.
 
-import type { ConfinementObservation } from "@afw/workflow";
+import { CONFINEMENT_UNIMPLEMENTED_REASON } from "@afw/workflow";
+
+/**
+ * The single, exact reason every confined-worker leg is UNSUPPORTED in Phase 0,
+ * imported from the runtime so the acceptance suite states the honest deferral in the
+ * SAME words the shipping native launcher refuses with. Real OS confinement (a worker
+ * launched under a Windows Job Object + a separate low-privilege account with
+ * ACL-restricted writable roots and default-deny egress) is NOT IMPLEMENTED: the
+ * interface is defined and fail-closed, but the launcher that owns process creation is
+ * deferred. No shipping or test code path may launch, or report a pass for, a real
+ * confined worker on ANY host — so every confined-worker proof is an honest
+ * unsupported-unimplemented carrying this exact reason (core principle "no faked
+ * guarantee").
+ */
+export const CONFINED_WORKER_UNSUPPORTED = CONFINEMENT_UNIMPLEMENTED_REASON;
 
 /** The outcome vocabulary shared by legs and gates. */
 export type Outcome = "pass" | "fail" | "unsupported";
@@ -98,13 +112,14 @@ export interface HarnessProbe {
 
 /**
  * The capability-probe result consumed by the restricted gates (G-B read-only,
- * G-C, G-D) before they run. The probe establishes each gated driver's execution
- * boundary through the real worker execution path (spec section 16, "Capability
- * probe first"); if the boundary cannot be established the dependent restricted
- * dispatch is refused rather than run unconfined.
+ * G-C, G-D) before they run. In Phase 0 the probe records the worker execution
+ * boundary as UNPROVISIONED / unsupported-unimplemented (fail-closed) — real OS
+ * confinement does not exist to be observed or applied — and verifies ONLY the denial
+ * POLICY offline (a labeled policy check, never proof of OS enforcement). The
+ * capability records stay `untested`. No restricted worker is launched on any host.
  */
 export interface ProbeResult {
-  /** The restricted Windows worker execution boundary status. */
+  /** The worker execution boundary status (offline policy check + the honest deferral). */
   readonly boundary: BoundaryStatus;
   /** Real-harness presence/version for the two gated harnesses. */
   readonly harness: {
@@ -115,67 +130,43 @@ export interface ProbeResult {
   readonly recordsDir: string;
 }
 
-/** The restricted worker execution boundary status (spec section 9.6). */
+/**
+ * The worker execution boundary status (spec section 9.6).
+ *
+ * In Phase 0 there is NO enforceable boundary and no provisioned/observed path: real
+ * OS confinement is unimplemented and unconditionally fail-closed, so a confined
+ * worker is never launched — the confined-worker gate legs are UNCONDITIONALLY an
+ * honest unsupported-unimplemented (`CONFINED_WORKER_UNSUPPORTED`). This status
+ * therefore records ONLY what IS genuinely provable offline: the denial POLICY (the
+ * decision logic the future real boundary would enforce) verified through the two
+ * required policy probes — a LABELED policy/adapter check, never OS enforcement.
+ */
 export interface BoundaryStatus {
   /**
-   * Whether the REAL OS-enforced boundary (a restricted Windows Job Object under a
-   * separate low-privilege local account, with default-deny per-SID egress) is
-   * established AND OBSERVED on this host. True only on the designated, provisioned
-   * acceptance runner where a real confined worker was launched and observed denying
-   * both prohibited actions; false everywhere else, where the restricted route is
-   * refused.
-   */
-  readonly enforceable: boolean;
-  /**
-   * Whether the host SIGNALLED that it is the designated, provisioned acceptance
-   * runner (`AFW_ACCEPTANCE_BOUNDARY` set on win32). The signal only SELECTS whether
-   * the real confined-worker probe is attempted; it is never, on its own, evidence
-   * of enforcement. It lets the gates distinguish three outcomes so the live-OS legs
-   * are NOT a blind constant (review T11 issue 3):
-   *   - `!provisioned`            → the leg is honestly `unsupported` (this host);
-   *   - `provisioned && !enforceable` → a provisioned boundary that could not be
-   *     observed denying, or that PERMITTED a prohibited op, is a `fail`;
-   *   - `enforceable`             → the real confined worker was observed denying, so
-   *     the leg is a real `pass` bound to the observed receipts.
-   */
-  readonly provisioned: boolean;
-  /** Why the real boundary is (not) enforceable on this host. */
-  readonly reason: string;
-  /**
-   * Whether the boundary POLICY (the denial logic the real boundary enforces) was
-   * verified offline through the probe's two required denial probes — a controlled
-   * out-of-worktree write and a prohibited egress, each denied with a receipt. This
-   * proves the contract offline; it is NOT a substitute for OS enforcement.
+   * Whether the denial POLICY was verified offline through the two required policy
+   * probes — a controlled out-of-worktree write and a prohibited egress, each denied
+   * with a receipt. This is a LABELED policy check that proves the decision logic is
+   * coherent offline; it is NOT a substitute for, and never a claim of, OS enforcement.
    */
   readonly policyVerified: boolean;
-  /** The executor (out-of-worktree write denied) receipt digest, when probed. */
+  /** The honest deferral reason: real OS confinement is unimplemented in Phase 0. */
+  readonly reason: string;
+  /** The executor (out-of-worktree write denied) policy receipt digest, when probed. */
   readonly executorReceiptDigest?: string;
-  /** The egress (prohibited network call denied) receipt digest, when probed. */
+  /** The egress (prohibited network call denied) policy receipt digest, when probed. */
   readonly egressReceiptDigest?: string;
-  /**
-   * Whether the receipt digests above came from an OBSERVED real confined worker
-   * (true) or from the offline denial POLICY alone (false). Only observed receipts
-   * are ever published as OS enforcement in a capability record (spec section 9.2).
-   */
-  readonly observed: boolean;
-  /** The real confined-worker observation, present only when `enforceable` is true. */
-  readonly observation?: ConfinementObservation;
 }
 
-/** The live-OS verdict a gate derives from the boundary status (review T11 issue 3). */
-export type BoundaryVerdict = "enforced" | "failed" | "unsupported";
-
 /**
- * Classify the boundary for a live-OS gate leg: a provisioned-and-observed boundary
- * is `enforced` (a real pass path), a provisioned-but-unobserved-or-permissive one
- * is `failed` (a present prerequisite that misbehaved — never papered over as
- * unsupported), and an unprovisioned host is `unsupported` (an honest, non-pass
- * outcome naming the exact provisioning prerequisite).
+ * An honest unsupported-unimplemented leg for a confined-worker proof. Every
+ * confined-worker leg across the five gates reuses this so the deferral is stated in
+ * the SAME exact words (`CONFINED_WORKER_UNSUPPORTED`) wherever it surfaces — a real
+ * restricted/confined worker is never launched or passed on ANY host (core principle
+ * "no faked guarantee"). `detail` names what the leg WOULD prove and points at the
+ * offline policy/adapter check that stands in its place.
  */
-export function boundaryVerdict(boundary: BoundaryStatus): BoundaryVerdict {
-  if (boundary.enforceable) return "enforced";
-  if (boundary.provisioned) return "failed";
-  return "unsupported";
+export function confinedWorkerUnsupported(name: string, detail: string): Leg {
+  return unsupported(name, detail, CONFINED_WORKER_UNSUPPORTED);
 }
 
 /** The aggregate outcome over a set of legs (fail > unsupported > pass). */

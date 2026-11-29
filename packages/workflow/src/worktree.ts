@@ -101,6 +101,26 @@ export class WorktreeManager {
   }
 
   /**
+   * Reopen + VALIDATE a journaled worktree binding on resume, WITHOUT recreating its
+   * branch. A fresh supervisor process has no in-memory record of the run, but the
+   * worktree the original run cut still exists under the external work root; a resume
+   * must reopen that binding rather than call `git worktree add -b <branch>` again,
+   * which real git refuses for an already-existing branch (review runtime-r3 #9 /
+   * acceptance-r3 #3). Runs the supervisor's OWN git verification over the recorded
+   * path so a fresh process confirms the binding it will reconcile against is a real
+   * git worktree; throws fail-closed when it is not.
+   */
+  async reopen(binding: WorktreeBinding): Promise<void> {
+    const result = await this.git.run(["rev-parse", "--is-inside-work-tree"], binding.path);
+    if (result.code !== 0 || result.stdout.trim() !== "true") {
+      throw new Error(
+        `the journaled worktree ${binding.path} is not a valid git worktree on resume ` +
+          `(code ${result.code}): ${result.stderr || result.stdout}; refusing to recreate its branch`,
+      );
+    }
+  }
+
+  /**
    * Assert every changed path is under the worktree. Returns the offending paths
    * (empty when all writes are confined). Used at settlement so an out-of-worktree
    * write is caught even if a layer below failed open.
@@ -185,8 +205,24 @@ export class RecordingGitRunner implements GitRunner {
     if (args.includes("-B")) {
       return { stdout: "", stderr: "refusing -B in the test double", code: 1 };
     }
+    if (args[0] === "rev-parse" && args.includes("--is-inside-work-tree")) {
+      // A fresh-process resume validates the journaled worktree binding without
+      // recreating its branch; the double reports it IS a valid worktree.
+      return { stdout: "true\n", stderr: "", code: 0 };
+    }
     if (args[0] === "rev-parse") {
       return { stdout: `${this.head}\n`, stderr: "", code: 0 };
+    }
+    if (args[0] === "cat-file" && args[1] === "-t") {
+      // `git cat-file -t <object>` reports an object's type. The double answers
+      // "commit" for any non-empty object id (so the supervisor's commit-object
+      // verification is exercised offline) and fails for an empty/absent id (so a
+      // receipt whose commit is missing is rejected). Real git verifies the real SHA.
+      const object = args[2];
+      if (typeof object === "string" && object.length > 0) {
+        return { stdout: "commit\n", stderr: "", code: 0 };
+      }
+      return { stdout: "", stderr: "fatal: Not a valid object name", code: 128 };
     }
     if (args[0] === "status" && args.includes("--porcelain")) {
       // `cwd` is the worktree; report it dirty when it has been marked so.

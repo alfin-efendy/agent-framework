@@ -28,7 +28,7 @@ import {
   validateAgainstAuthorSchema,
   workspaceWriteGrant,
 } from "@afw/workflow";
-import type { RunResult } from "@afw/workflow";
+import type { DispatchRequest, RunResult } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
 import {
   SubprocessAcpTransport,
@@ -260,6 +260,54 @@ describe("runtime fixture slice via fake harness CLIs — acp-generic (run/step/
     expect(settles(textOnly.records)[0]!.failure?.code).toBe("result-tool-missing-submission");
     expect(stale.result.value).toBe("null");
     expect(textOnly.result.value).toBe("null");
+  });
+});
+
+describe("worker env is built from an explicit allow-list, not the whole parent env (safety non-blocking #2)", () => {
+  test("a synthetic secret in the parent/supervisor env does NOT reach the spawned child; launch essentials and the run-scoped credential DO", async () => {
+    const probeDir = freshWorkRoot("env-probe");
+    // A probe child that reports exactly which env values it can see. It is spawned
+    // through the SAME subprocess-transport path the real fake harness uses.
+    const probePath = path.join(probeDir, "env-probe.mjs");
+    writeFileSync(
+      probePath,
+      "process.stdout.write(JSON.stringify({" +
+        " secret: process.env.AFW_TEST_SYNTHETIC_SECRET ?? null," +
+        " credential: process.env.AFW_CHILD_CREDENTIAL ?? null," +
+        " script: process.env.AFW_FAKE_CLAUDE_SCRIPT ?? null," +
+        " hasPath: Boolean(process.env.PATH) }));\n",
+    );
+
+    // A planted, non-secret marker (no credential name, no mixed-entropy value) that
+    // stands in for an ambient secret in the parent environment.
+    const PLANTED = "planted-marker-not-a-real-value";
+    process.env.AFW_TEST_SYNTHETIC_SECRET = PLANTED;
+    try {
+      const transport = new SubprocessClaudeTransport({ cliPath: probePath, scriptPath: "scripted-value" });
+      const req = {
+        prompt: "p",
+        worktree: { path: probeDir, baseCommit: "c".repeat(40), owner: "o" },
+        // The run-scoped worker values (incl. the parent-bound child credential) are
+        // the ONLY run-specific values the transport forwards.
+        workerEnv: { AFW_CHILD_CREDENTIAL: "child-cred-token", AFW_PARENT_RUN_ID: "run-x" },
+      } as unknown as DispatchRequest;
+      const { stdout, code } = await transport.run(["-p", "x"], req);
+      expect(code).toBe(0);
+      const seen = JSON.parse(stdout.trim()) as {
+        secret: string | null;
+        credential: string | null;
+        script: string | null;
+        hasPath: boolean;
+      };
+      // The synthetic secret in the parent env did NOT reach the child.
+      expect(seen.secret).toBeNull();
+      // Launch essentials (PATH) and the run-scoped worker values DID reach it.
+      expect(seen.hasPath).toBe(true);
+      expect(seen.credential).toBe("child-cred-token");
+      expect(seen.script).toBe("scripted-value");
+    } finally {
+      delete process.env.AFW_TEST_SYNTHETIC_SECRET;
+    }
   });
 });
 

@@ -12,9 +12,12 @@ import {
   acpGenericTemplate,
   codexExecTemplate,
   fakeTemplate,
-  observedExecutionBoundary,
   EXECUTION_BOUNDARY_DEFERRAL,
 } from "../src/index.ts";
+// The observed-boundary SHAPE builder is TEST-ONLY (review runtime-r3 #6): the shipping
+// surface offers no way to fabricate an observed boundary, so the shape proof imports
+// the construction from the unit-test fixture, not from the package.
+import { observedExecutionBoundary } from "./_observed-boundary.ts";
 
 describe("capability record templates", () => {
   test("claude-cli, acp-generic and codex-exec templates exist and validate", () => {

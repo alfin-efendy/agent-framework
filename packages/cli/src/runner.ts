@@ -28,6 +28,16 @@ import {
   type GitRunner,
   type RunResult,
 } from "@afw/workflow";
+import type { ErrorEnvelope } from "@afw/schemas";
+
+/** The two control channels this CLI speaks on; any other value is refused. */
+export type CallerChannel = "trusted-control" | "child-worker";
+
+/** Build a typed control refusal (the kit envelope, constructed without @afw/mcp-kit here). */
+function controlError(code: string, message: string, remediation: string): ControlError {
+  const envelope: ErrorEnvelope = { code, message, remediation, retriable: false };
+  return new ControlError(envelope);
+}
 
 /** The grant a `--grant` flag selects. */
 export type GrantFlag = "read-only" | "workspace-write";
@@ -53,10 +63,27 @@ export interface CliDeps {
   readonly targetsDir?: string;
   readonly tempDir?: string;
   /**
-   * The worker environment this invocation observes (defaults to `process.env`).
-   * When it carries `AFW_CHILD_CREDENTIAL`, the CLI is running as a confined
-   * worker, so `afw run` routes through the child-creation endpoint instead of
-   * treating `--grant` as fresh initial-caller authority (section 9.4).
+   * Which channel this CLI invocation speaks on — established EXPLICITLY at
+   * construction, never inferred from an optional environment value (review
+   * acceptance #7). `trusted-control` (the default) is the user-invoked,
+   * same-OS-user control channel: `--grant` is the caller's own authority and
+   * `afw run` starts a top-level run. `child-worker` is the child-creation route a
+   * confined worker uses: `afw run` MUST present a valid parent-bound child
+   * credential and is refused fail-closed (zero dispatch) without one — a
+   * credential-less worker is never promoted to a fresh top-level caller (section
+   * 9.4). The real executable wires `trusted-control` only for a genuine same-OS-user
+   * invocation (no parent-run marker); a parent-bound worker invocation is wired
+   * `child-worker`. Any value other than these two is an UNKNOWN channel and is refused
+   * fail-closed at the receiver (review runtime-r3 #5). Typed broadly so a mis-wired or
+   * non-TypeScript caller cannot smuggle an unrecognised channel past the guard.
+   */
+  readonly callerChannel?: string;
+  /**
+   * The worker environment this invocation observes (defaults to `process.env`). On
+   * the `child-worker` channel the CLI reads the REQUIRED `AFW_CHILD_CREDENTIAL`
+   * from it; the credential is verified by the supervisor at the receiver, and its
+   * mere presence/absence NEVER selects the route (the explicit `callerChannel`
+   * does). On the `trusted-control` channel it is not consulted for routing.
    */
   readonly workerEnv?: Record<string, string | undefined>;
   /** stdout / stderr sinks (default: the real streams). */
@@ -128,9 +155,37 @@ export class Cli {
     return this.deps.workerEnv ?? process.env;
   }
 
-  /** The run capability held in memory, else the persisted same-user owner token. */
+  /**
+   * The channel this invocation speaks on, validated at the RECEIVER. An unknown
+   * channel is refused fail-closed (review runtime-r3 #5): only the two recognised
+   * channels are accepted, so a mis-wired or forged channel value never selects a
+   * route or grants authority.
+   */
+  private channel(): CallerChannel {
+    const ch = this.deps.callerChannel ?? "trusted-control";
+    if (ch !== "trusted-control" && ch !== "child-worker") {
+      throw controlError(
+        "unknown-channel",
+        `the control caller presented an unknown channel "${ch}"; the operation is refused`,
+        "invoke afw on the trusted-control channel (a same-OS-user control invocation) or the " +
+          "child-worker channel (a parent-bound worker)",
+      );
+    }
+    return ch;
+  }
+
+  /**
+   * The run capability for a control verb. Held in memory for a run THIS CLI started,
+   * else — ONLY for an authenticated trusted-control caller — the persisted same-user
+   * owner token, so a separate trusted client can drive a run it did not start. A
+   * child-worker caller gets NO owner-token lookup: it cannot read, resume or stop an
+   * arbitrary run by id (review runtime-r3 #5 / acceptance-r3 #3).
+   */
   private tokenFor(runId: string): string | undefined {
-    return this.capabilities.get(runId) ?? this.supervisor.ownerToken(runId);
+    const held = this.capabilities.get(runId);
+    if (held) return held;
+    if (this.channel() === "trusted-control") return this.supervisor.ownerToken(runId);
+    return undefined;
   }
 
   /** The underlying supervisor (for tests that drive child runs / MCP handlers). */
@@ -229,13 +284,18 @@ export class Cli {
     const source = readFileSync(path.resolve(scriptPath), "utf8");
     const callerGrant = grantFromFlag(grantFlag);
 
-    // A confined worker (child credential present in its environment) is NOT a
-    // fresh initial caller: its `afw run` routes through the child-creation
-    // endpoint presenting that credential, so `--grant` cannot grant it fresh
-    // authority — the child ceiling is the parent's (section 9.4).
-    const childCredential = this.workerEnv()["AFW_CHILD_CREDENTIAL"];
+    // Worker-vs-trusted-control identity is established EXPLICITLY by the channel
+    // this CLI was constructed on — never inferred from whether an optional
+    // environment value is present (review acceptance #7). On the `child-worker`
+    // channel the request is a child-creation request: it MUST present a valid
+    // parent-bound child credential, which the supervisor verifies at the receiver;
+    // a credential-less request is refused fail-closed (zero dispatch) rather than
+    // promoted to a fresh top-level caller. On the `trusted-control` channel (the
+    // same-OS-user, user-invoked CLI) `--grant` is the caller's own authority.
+    const channel = this.channel();
     let result: RunResult;
-    if (childCredential) {
+    if (channel === "child-worker") {
+      const childCredential = this.workerEnv()["AFW_CHILD_CREDENTIAL"];
       result = await this.supervisor.createChildRun(
         childCredential,
         {

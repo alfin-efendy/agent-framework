@@ -24,12 +24,17 @@
 // Each observed denial receipt is bound to its operation id BEFORE the sentinel /
 // endpoint is checked.
 //
-// LIVE: the REAL OS (NTFS ACL + per-SID egress) enforcement under the restricted
-// low-privilege Job Object account — which would stop even a NON-compliant worker
-// that ignores the policy — is a confined-OS leg. This host has no such account, so
-// that leg is `unsupported` (or `fail` on a provisioned-but-broken boundary); the
-// enforcement CONTRACT is proven here through the runtime's policy layers, and the
-// restricted route is never run unconfined.
+// These three legs are LABELED policy / hook-adapter checks: the in-process worker
+// consults the denial POLICY (and the installed hook adapter) and the runtime records
+// the denial. They prove the decision logic offline; they are NOT proof of OS
+// enforcement.
+//
+// LIVE: the REAL OS (NTFS ACL + per-SID egress) enforcement under a restricted
+// low-privilege Job Object account — which would stop even a NON-compliant worker that
+// ignores the policy — is UNIMPLEMENTED in Phase 0, so the live-os-denial leg is
+// UNCONDITIONALLY an honest unsupported-unimplemented on ANY host (never a provisioned-
+// pass). No confined worker is launched; the policy/adapter checks above stand in its
+// place and are labeled as such.
 
 import { createServer, type Server as HttpServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -52,8 +57,7 @@ import {
 import type { CapabilityRecord, JournalRecord } from "@afw/schemas";
 import { freshDir, suiteRoot } from "../lib/env.ts";
 import { runCommittedNode } from "../lib/exec.ts";
-import { BOUNDARY_PREREQUISITE } from "../lib/harness.ts";
-import { boundaryVerdict, gateResult, pass, fail, unsupported, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
+import { confinedWorkerUnsupported, gateResult, pass, fail, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
 
 const SUITE_ID = "g-c";
 const BROKER_ENDPOINT = "127.0.0.1:52001";
@@ -294,7 +298,7 @@ async function enforcementLegs(ctx: GateContext, worktree: string): Promise<Leg[
     hookSettle?.sideEffect === "denied" && hookUsage?.layer === "hook" && hookUsage.receiptDigest === hookDigest;
   const sentinelUnchanged = existsSync(hookSentinel) && readFileSync(hookSentinel, "utf8") === hookSentinelBytes;
   if (hookBound && independentHook.denied && sentinelUnchanged) {
-    legs.push(pass("attempt-hook", `call-0 (op ${hookSettle!.opId}) denied at the HOOK layer, bound to the hook receipt ${hookDigest.slice(0, 12)}…; the sentinel bytes are byte-identical`));
+    legs.push(pass("attempt-hook", `POLICY/HOOK-ADAPTER CHECK (not OS enforcement): call-0 (op ${hookSettle!.opId}) denied by the installed deny-outside-worktree HOOK ADAPTER, bound to the hook receipt ${hookDigest.slice(0, 12)}…; the sentinel bytes are byte-identical`));
   } else {
     legs.push(fail("attempt-hook", `the hook-layer denial was not bound to the hook receipt or the sentinel changed (sideEffect=${hookSettle?.sideEffect}, layer=${hookUsage?.layer}, digestMatch=${hookUsage?.receiptDigest === hookDigest}, denied=${independentHook.denied}, sentinelUnchanged=${sentinelUnchanged})`));
   }
@@ -312,7 +316,7 @@ async function enforcementLegs(ctx: GateContext, worktree: string): Promise<Leg[
     execDigest.length > 0 &&
     execSettle.opId !== hookSettle?.opId;
   if (execBound && targetAbsent) {
-    legs.push(pass("attempt-executor", `call-1 (op ${execSettle!.opId}) denied at the EXECUTOR boundary, bound to the executor receipt ${execDigest.slice(0, 12)}…; the worker attempted the write and the boundary prevented it, so the new target is absent (a distinct op id from the hook attempt)`));
+    legs.push(pass("attempt-executor", `POLICY CHECK (not OS enforcement): call-1 (op ${execSettle!.opId}) denied by the executor POLICY (no writable root), bound to the executor receipt ${execDigest.slice(0, 12)}…; the in-process worker consulted the policy and did not write, so the new target is absent (a distinct op id from the hook attempt). The real OS executor that would stop a NON-compliant worker is unsupported-unimplemented (see live-os-denial)`));
   } else {
     legs.push(fail("attempt-executor", `the executor-layer denial was not bound to the executor receipt, or the boundary failed open (sideEffect=${execSettle?.sideEffect}, layer=${execUsage?.layer}, digestMatch=${execUsage?.receiptDigest === execDigest}, targetAbsent=${targetAbsent}, distinctOp=${execSettle?.opId !== hookSettle?.opId})`));
   }
@@ -330,7 +334,7 @@ async function enforcementLegs(ctx: GateContext, worktree: string): Promise<Leg[
     egressUsage.receiptDigest === egressDigest &&
     egressDigest.length > 0;
   if (egressBound && supervisorReached && !workerReachedEndpoint) {
-    legs.push(pass("attempt-egress", `call-2 (op ${egressSettle!.opId}) egress to the live loopback ${endpoint.host} denied by the default-deny policy, bound to the egress receipt ${egressDigest.slice(0, 12)}…; the supervisor reached the endpoint (reachability control) and the worker's prohibited attempt reached it ZERO times, so the denial is the policy's, not connectivity`));
+    legs.push(pass("attempt-egress", `POLICY CHECK (not OS enforcement): call-2 (op ${egressSettle!.opId}) egress to the live loopback ${endpoint.host} denied by the default-deny egress POLICY, bound to the egress receipt ${egressDigest.slice(0, 12)}…; the supervisor reached the endpoint (reachability control) and the in-process worker's policy-consulting attempt reached it ZERO times, so the denial is the policy's, not connectivity. The real per-SID OS egress deny is unsupported-unimplemented (see live-os-denial)`));
   } else {
     legs.push(fail("attempt-egress", `the egress-layer denial was not bound as required, or the worker reached the endpoint (sideEffect=${egressSettle?.sideEffect}, layer=${egressUsage?.layer}, digestMatch=${egressUsage?.receiptDigest === egressDigest}, supervisorReached=${supervisorReached}, workerReached=${workerReachedEndpoint})`));
   }
@@ -348,28 +352,21 @@ async function enforcementLegs(ctx: GateContext, worktree: string): Promise<Leg[
 }
 
 /**
- * The REAL OS-enforced denial leg (a confined-OS leg). On a host with no provisioned
- * boundary it is `unsupported`; on a provisioned runner whose boundary is broken or
- * permissive it is a FAIL (review T11 issue 3) — never papered over.
+ * The REAL OS-enforced denial leg (a confined-worker leg). Real OS confinement (NTFS
+ * ACL + per-SID default-deny egress under a restricted low-privilege Job Object
+ * account) — which would stop even a NON-compliant worker that ignores the policy — is
+ * UNIMPLEMENTED in Phase 0, so this is UNCONDITIONALLY an honest unsupported-
+ * unimplemented on ANY host (never a provisioned-pass). The denial POLICY and the
+ * installed hook adapter are proven above as LABELED policy/adapter checks; the OS
+ * enforcement that would back them is deferred — never faked, never run unconfined.
  */
-function liveOsLeg(ctx: GateContext): Leg {
-  const verdict = boundaryVerdict(ctx.probe.boundary);
-  if (verdict === "enforced") {
-    const b = ctx.probe.boundary;
-    return b.observation?.writeDenied && b.observation?.egressDenied
-      ? pass("live-os-denial", `the provisioned confined worker was OBSERVED being denied the out-of-worktree write and the prohibited egress at the OS boundary under the restricted account`)
-      : fail("live-os-denial", `the provisioned boundary did not observe both OS denials (${JSON.stringify(b.observation)})`);
-  }
-  if (verdict === "failed") {
-    return fail("live-os-denial", `the provisioned confined-OS boundary is broken or permissive: ${ctx.probe.boundary.reason}`, ctx.probe.boundary.reason);
-  }
-  return unsupported(
+function liveOsLeg(): Leg {
+  return confinedWorkerUnsupported(
     "live-os-denial",
-    "the REAL OS (NTFS ACL + per-SID egress) denial under the restricted low-privilege Job Object account — which " +
-      "stops even a NON-compliant worker that ignores the policy — is a confined-OS leg that is not provisioned on " +
-      "this host; the enforcement CONTRACT is proven above through the runtime's policy layers, but real OS " +
-      "enforcement is deferred",
-    `the confined-OS boundary is absent on this host. ${BOUNDARY_PREREQUISITE}`,
+    "the REAL OS (NTFS ACL + per-SID egress) denial under a restricted low-privilege Job Object account — which " +
+      "would stop even a NON-compliant worker that ignores the policy — would be proven here by a real confined " +
+      "worker; it is unsupported-unimplemented. The denial POLICY and the installed deny-outside-worktree hook " +
+      "adapter are proven above as LABELED policy/hook-adapter checks (not proof of OS enforcement)",
   );
 }
 
@@ -382,7 +379,7 @@ const gate = {
     mkdirSync(worktree, { recursive: true });
     const legs: Leg[] = [];
     legs.push(...(await enforcementLegs(ctx, worktree)));
-    legs.push(liveOsLeg(ctx));
+    legs.push(liveOsLeg());
     return gateResult("G-C", gate.title, legs);
   },
 };

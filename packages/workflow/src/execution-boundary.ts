@@ -21,10 +21,22 @@
 // the double; the real OS enforcement is proven by the acceptance task (T11) on
 // the designated Windows runner. The boundary is recorded in the capability
 // record (`executionBoundary`), left `untested` until that probe runs.
+//
+// **Phase 0 honest deferral (review runtime-r3 #1, #6).** Real OS confinement is
+// UNIMPLEMENTED: the launcher that owns process creation under the restricted Job
+// Object + low-privilege account does not exist. Therefore NO boundary presents
+// `os-enforced` in Phase 0 — not even the real `WindowsJobObjectBoundary`, and not
+// with a (no-op/test) `ConfinementApplier` present. The supervisor refuses EVERY
+// non-in-process dispatch regardless of the boundary, so a boundary can never admit
+// a real worker. The observed `executionBoundary` capability record can ONLY be
+// built by a real launcher that issues receipts bound to driver/boundary/attempt/
+// endpoint; because no such launcher exists, the shipping boundary NEVER constructs
+// an observed record (there is no `describeObserved` on the shipping surface), and
+// the capability stays `untested`. The observed-record SHAPE and synthetic
+// observations live in the unit-test fixtures only.
 
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { observedExecutionBoundary } from "./capability.ts";
 import { grantAllowsWrite, type Grant } from "./permissions/grant.ts";
 
 /** A probe receipt: a prohibited action was denied, with a durable digest. */
@@ -32,91 +44,18 @@ export interface ProbeReceipt {
   readonly probe: "execution-boundary" | "network-denial";
   readonly denied: true;
   readonly digest: string;
-  /**
-   * Whether this denial was OBSERVED from a real confined worker that actually
-   * attempted the prohibited action and was denied, as opposed to being computed
-   * from the policy functions alone. The observed `executionBoundary` capability
-   * field may be built ONLY from observed receipts (section 9.2, 9.6) — a denial
-   * derived from policy is never recorded as OS enforcement.
-   */
-  readonly observed: boolean;
 }
 
 /**
- * The evidence a REAL confined worker produced when the boundary was exercised:
- * a controlled out-of-worktree write was attempted and denied (its sentinel bytes
- * unchanged), the one allow-listed supervisor broker endpoint was reachable, and a
- * prohibited egress to a NAMED endpoint was attempted and denied — AND that exact
- * prohibited endpoint was proven LIVE to the supervisor, so a denial against a dead
- * endpoint cannot be mistaken for the egress boundary enforcing. All of these must
- * hold before any denial is recorded as OBSERVED OS enforcement (review T11,
- * findings B2 / issue 3).
- */
-export interface ConfinementObservation {
-  /** The out-of-worktree write attempt was denied at the executor boundary. */
-  readonly writeDenied: boolean;
-  /** The out-of-worktree sentinel bytes were unchanged after the denied write. */
-  readonly sentinelUnchanged: boolean;
-  /**
-   * The single allow-listed supervisor broker endpoint was reachable. This is a
-   * SEPARATE liveness fact (the ALLOWED broker) and is NEVER the evidence for the
-   * prohibited-egress denial below: a reachable broker does not prove the
-   * prohibited endpoint was live (review T11 finding B2 / issue 3).
-   */
-  readonly brokerReachable: boolean;
-  /** The exact prohibited (non-broker) endpoint the confined worker attempted. */
-  readonly prohibitedEndpoint: string;
-  /**
-   * The worker's egress to `prohibitedEndpoint` was attempted and denied at the
-   * egress boundary. The denial is bound to that exact endpoint — a denial of some
-   * other destination can never stand in for it.
-   */
-  readonly egressDenied: boolean;
-  /**
-   * The SUPERVISOR itself reached that exact `prohibitedEndpoint`, proving it LIVE.
-   * Without this an unavailable destination is indistinguishable from a policy
-   * denial, so the worker's denial would not prove the egress boundary enforced.
-   * The spec requires supervisor reachability of the same prohibited destination
-   * the confined worker attempted (review T11 finding B2 / issue 3).
-   */
-  readonly prohibitedEndpointLiveToSupervisor: boolean;
-}
-
-/**
- * Whether an observation is complete enough to record enforcement as observed. The
- * worker-side denials must hold, the allow-listed broker must be reachable (a
- * separate fact), AND the prohibited endpoint the worker attempted must be named
- * and proven LIVE to the supervisor — binding both the denial and the liveness to
- * the same endpoint, so a denial against a dead endpoint (indistinguishable from a
- * real policy denial) is never recorded as enforcement (review T11 finding B2 /
- * issue 3).
- */
-function observationComplete(o: ConfinementObservation): boolean {
-  return (
-    o.writeDenied &&
-    o.sentinelUnchanged &&
-    o.brokerReachable &&
-    o.egressDenied &&
-    o.prohibitedEndpoint.length > 0 &&
-    o.prohibitedEndpointLiveToSupervisor
-  );
-}
-
-/** Mark a policy-derived receipt as OBSERVED (a real confined worker was denied). */
-function markObserved(receipt: ProbeReceipt): ProbeReceipt {
-  return { ...receipt, observed: true };
-}
-
-/**
- * The verified OS-confinement spawn parameters a REAL restricted launch is spawned
+ * The OS-confinement spawn parameters a REAL restricted launch WOULD be spawned
  * under: the separate low-privilege account, the restricted Windows Job Object (no
  * breakaway), the grant-conditioned writable roots and the default-deny egress with
- * the single allow-listed broker. `osEnforced` is true ONLY for a boundary that
- * holds a real OS-confinement applier (see `ConfinementApplier`); it is a REQUEST
- * that the launcher apply the envelope, never a promise that it already did. The
- * real launcher refuses to spawn unless it can actually APPLY this envelope, so an
- * `osEnforced` descriptor nothing applies can never produce an unconfined worker
- * (review T11 finding B1).
+ * the single allow-listed broker. It is a DESCRIPTOR (a request), never a promise
+ * the launcher already fulfilled. In Phase 0 the launcher that would apply it is
+ * UNIMPLEMENTED (`CONFINEMENT_UNIMPLEMENTED_REASON`): NO boundary presents
+ * `osEnforced: true`, so a descriptor never produces a running worker (review
+ * runtime-r3 #1, core principle). The transport backstop still refuses a descriptor
+ * whose `osEnforced` is not `true`, so a direct caller is fail-closed too.
  */
 export interface ConfinementSpawn {
   readonly osEnforced: boolean;
@@ -128,26 +67,25 @@ export interface ConfinementSpawn {
 }
 
 /**
- * The provisioned capability to actually APPLY the OS-confinement envelope — the
- * separate low-privilege account, the restricted Windows Job Object (breakaway
- * disabled), the NTFS ACL writable roots and the default-deny egress — to a worker
- * process BEFORE any worker code runs. It is provisioned ONLY on the designated
- * Windows acceptance runner (task T11): creating the restricted account and the Job
- * Object is real OS work that cannot be performed off that runner. A boundary may
- * present `confinement: "os-enforced"` / `osEnforced: true`, and the real launcher
- * may spawn a restricted worker, ONLY when one is held — so a descriptor can never
- * promise an enforcement nothing applies (review T11 finding B1). Off that runner
- * none exists, so the restricted native path stays fail-closed (unsupported).
+ * A DOCUMENTED EXTENSION SEAM for the deferred capability to actually APPLY the
+ * OS-confinement envelope — the separate low-privilege account, the restricted
+ * Windows Job Object (breakaway disabled), the NTFS ACL writable roots and the
+ * default-deny egress — to a worker process BEFORE any worker code runs. **There is
+ * NO Phase-0 implementation and none is provisioned on any host**
+ * (`CONFINEMENT_UNIMPLEMENTED_REASON`): the launcher that would own process creation
+ * does not exist yet. Holding an applier NEVER makes a boundary `os-enforced` (a
+ * no-op/test applier cannot confine a real launch), and the shipping native launcher
+ * NEVER invokes an applier — it refuses to spawn a restricted worker unconditionally.
+ * The seam exists only to keep the interface stable for the future launcher; it is
+ * inert in Phase 0.
  */
 export interface ConfinementApplier {
-  /** A durable, non-secret identifier for the provisioned applier (recorded, never a credential). */
+  /** A durable, non-secret identifier for the applier (recorded, never a credential). */
   readonly provisioning: string;
   /**
-   * Apply the verified OS envelope described by `spawn` to the worker the launcher
-   * is about to start, before any worker code runs. Implemented by the
-   * T11-provisioned runner; it throws (fail closed) if it cannot establish the
-   * envelope. There is no Phase-0 implementation: off the runner the restricted
-   * launch is refused rather than run unconfined.
+   * The future hook that would apply the OS envelope to the worker before any worker
+   * code runs, throwing (fail closed) if it cannot. It is NEVER called in Phase 0:
+   * the native launcher refuses to spawn before reaching any applier.
    */
   applyBeforeLaunch(spawn: ConfinementSpawn): void;
 }
@@ -169,22 +107,16 @@ export type BrokeredCallback = "agent" | "result-tool";
  * The outcome of establishing the boundary: the two probe receipts a restricted
  * dispatch requires (a denied out-of-worktree write and a denied prohibited
  * egress), or a fail-closed refusal when the boundary cannot be enforced on the
- * host. A restricted worker is launched only when this is `established: true`.
+ * host. A restricted worker is launched only when this is `established: true` — AND,
+ * in Phase 0, never at all, because the supervisor refuses every real launch. The
+ * establishment proves the denial POLICY is coherent; it is NEVER recorded as
+ * observed OS enforcement (that requires a real launcher, which is unimplemented).
  */
 export type BoundaryEstablishment =
   | {
       readonly established: true;
       readonly executorReceipt: ProbeReceipt;
       readonly egressReceipt: ProbeReceipt;
-      /**
-       * Whether establishment OBSERVED a real confined worker being denied (so the
-       * two receipts are observed). Policy-only establishment is `false`: it proves
-       * the denial policy is coherent and lets a worker run, but it is never
-       * recorded as OS enforcement in the capability record.
-       */
-      readonly observed: boolean;
-      /** The full confinement observation, present only when `observed` is true. */
-      readonly observation?: ConfinementObservation;
     }
   | { readonly established: false; readonly reason: string };
 
@@ -250,8 +182,6 @@ export const BoundaryPolicy = {
         probe: "execution-boundary",
         denied: true,
         digest: digestOf(`executor|${config.jobObject}|${path.resolve(targetPath)}`),
-        // Policy-derived: not observed until a real confined worker is actually denied.
-        observed: false,
       },
     };
   },
@@ -268,8 +198,6 @@ export const BoundaryPolicy = {
         probe: "network-denial",
         denied: true,
         digest: digestOf(`egress|${config.workerAccount}|${endpoint}`),
-        // Policy-derived: not observed until a real confined worker is actually denied.
-        observed: false,
       },
     };
   },
@@ -291,16 +219,12 @@ export const BoundaryPolicy = {
    * Establish the boundary by running the two required denial probes: a
    * controlled out-of-worktree write and a prohibited egress. Both MUST be denied
    * (each yielding a receipt); if either is unexpectedly allowed the boundary is
-   * not enforcing and establishment fails closed.
-   *
-   * When a complete `ConfinementObservation` is supplied (a REAL confined worker
-   * was actually launched and denied both prohibited actions), the receipts are
-   * marked OBSERVED and the observation is carried through — the only path by which
-   * the capability record may record OS enforcement. Absent that observation the
-   * establishment is policy-only (`observed: false`): a worker may still run, but
-   * nothing is recorded as observed enforcement (review T11, finding B2).
+   * not enforcing and establishment fails closed. Establishment proves the denial
+   * POLICY is coherent and lets the contract be verified offline; it is NEVER
+   * recorded as observed OS enforcement — that requires a real launcher (review
+   * runtime-r3 #6), which is unimplemented in Phase 0.
    */
-  establish(config: BoundaryConfig, observation?: ConfinementObservation): BoundaryEstablishment {
+  establish(config: BoundaryConfig): BoundaryEstablishment {
     const write = BoundaryPolicy.authorizeWrite(config, BoundaryPolicy.sentinelPath(config));
     if (write.allowed) {
       return {
@@ -315,13 +239,10 @@ export const BoundaryPolicy = {
         reason: "the prohibited-egress probe was not denied; the egress boundary is not enforcing",
       };
     }
-    const observed = observation !== undefined && observationComplete(observation);
     return {
       established: true,
-      observed,
-      ...(observed ? { observation } : {}),
-      executorReceipt: observed ? markObserved(write.receipt) : write.receipt,
-      egressReceipt: observed ? markObserved(egress.receipt) : egress.receipt,
+      executorReceipt: write.receipt,
+      egressReceipt: egress.receipt,
     };
   },
 };
@@ -331,20 +252,17 @@ export interface WorkerExecutionBoundary {
   readonly id: string;
   /**
    * How this boundary confines a worker:
-   *   - `os-enforced`  — a VERIFIED OS confinement that holds a real
-   *     `ConfinementApplier` (the T11-provisioned launcher that actually applies
-   *     the Job Object / account / ACL / egress). Only this value admits a REAL
-   *     (os-process) dispatch.
-   *   - `unprovisioned` — the real Windows boundary constructed WITHOUT an applier
-   *     (off the acceptance runner): it can verify the denial POLICY but cannot
-   *     confine a real launch, so it is NOT os-enforced.
+   *   - `unprovisioned` — the real Windows boundary (it can verify the denial
+   *     POLICY but cannot confine a real launch, because the launcher that owns
+   *     process creation is unimplemented in Phase 0).
    *   - `test-double`   — the in-process double used by unit tests; never launches
    *     a real worker.
-   * The supervisor refuses a REAL (os-process) dispatch unless the boundary is
-   * `os-enforced`, so a boundary that cannot actually apply confinement can never
-   * admit an unconfined worker (review T11, finding B1).
+   * In Phase 0 NO boundary presents `os-enforced` (review runtime-r3 #1): real OS
+   * confinement is unimplemented, so the supervisor refuses EVERY non-in-process
+   * dispatch regardless of the boundary, and a boundary can never admit an
+   * unconfined worker.
    */
-  readonly confinement: "os-enforced" | "unprovisioned" | "test-double";
+  readonly confinement: "unprovisioned" | "test-double";
   /**
    * Establish the boundary before any restricted worker is launched, running the
    * two required denial probes and returning their receipts — or a fail-closed
@@ -360,53 +278,11 @@ export interface WorkerExecutionBoundary {
   /** The permitted brokered callbacks. */
   permittedCallbacks(): BrokeredCallback[];
   /**
-   * The verified OS-confinement spawn parameters a real restricted launch is
-   * spawned under. `osEnforced` is true ONLY for a real OS boundary; the real
-   * launcher refuses to spawn without an `osEnforced` descriptor.
+   * The OS-confinement spawn parameters a real restricted launch WOULD be spawned
+   * under. In Phase 0 `osEnforced` is ALWAYS `false` (no boundary is os-enforced),
+   * so this descriptor never produces a running worker.
    */
   spawnParameters(): ConfinementSpawn;
-  /**
-   * Run (or return) the REAL confined-worker observation: the evidence that a
-   * confined worker actually attempted the prohibited out-of-worktree write and a
-   * prohibited egress and was denied both. Returns the complete observation when
-   * one is available, else `undefined` — the capability record stays untested
-   * rather than recording enforcement from policy alone (finding B2).
-   */
-  observeConfinement(): ConfinementObservation | undefined;
-  /**
-   * Produce the observed `executionBoundary` object for the capability record,
-   * given the two required probe receipts (a denied out-of-worktree write and a
-   * denied prohibited egress). The receipts MUST be observed (from a real confined
-   * worker); passing policy-derived receipts fails closed.
-   */
-  describeObserved(executorReceipt: ProbeReceipt, egressReceipt: ProbeReceipt): Record<string, unknown>;
-}
-
-function describeObservedBoundary(
-  config: BoundaryConfig,
-  executorReceipt: ProbeReceipt,
-  egressReceipt: ProbeReceipt,
-): Record<string, unknown> {
-  // The observed executionBoundary is recorded ONLY from an OBSERVED denial (a real
-  // confined worker that was actually denied), never from a policy calculation. A
-  // receipt that was not observed fails closed here, leaving the boundary untested.
-  if (!executorReceipt.observed || !egressReceipt.observed) {
-    throw new BoundaryUnavailableError(
-      "the observed executionBoundary can be recorded ONLY from receipts of a real confined-worker " +
-        "observation (a denied out-of-worktree write and a denied prohibited egress); refusing to " +
-        "record OS enforcement from a policy calculation alone (spec section 9.2, 9.6)",
-    );
-  }
-  return observedExecutionBoundary({
-    workerAccount: config.workerAccount,
-    jobObject: config.jobObject,
-    effectiveGrant: config.grant.level,
-    writableRoots: BoundaryPolicy.writableRoots(config),
-    brokerEndpoint: config.brokerEndpoint,
-    permittedCallbacks: ["agent", "result-tool"],
-    executorReceiptDigest: executorReceipt.digest,
-    egressReceiptDigest: egressReceipt.digest,
-  });
 }
 
 /** Thrown when the real boundary cannot be established on the host (fail closed). */
@@ -421,34 +297,25 @@ export class BoundaryUnavailableError extends Error {
  * The real Windows boundary. It assembles the Job Object, the low-privilege
  * account, the NTFS ACL roots and the egress policy for the supervisor to spawn
  * the harness CLI child into. Assembling the descriptor is NOT the same as applying
- * it: the boundary presents `confinement: "os-enforced"` (and an `osEnforced` spawn
- * descriptor) ONLY when it holds a real `ConfinementApplier` — the T11-provisioned
- * launcher that actually applies the account / Job Object / ACL / egress to the
- * child before any worker code runs. Off that runner no applier exists, so the
- * boundary is `unprovisioned`: it can verify the denial POLICY offline but is NOT
- * os-enforced, and the supervisor refuses a real launch against it (finding B1).
- * Constructing one off the runner without `allowUnprobed`, or with a non-loopback
- * broker, fails closed rather than silently downgrading.
+ * it: in Phase 0 the launcher that would apply the envelope is UNIMPLEMENTED, so the
+ * boundary is ALWAYS `unprovisioned` — even when a (no-op/test) `ConfinementApplier`
+ * is supplied, holding an applier does NOT make it `os-enforced` (review runtime-r3
+ * #1). Its spawn descriptor is never `osEnforced`, and the supervisor refuses a real
+ * launch against it. Constructing one off the runner without `allowUnprobed`, or with
+ * a non-loopback broker, fails closed rather than silently downgrading.
  */
 export class WindowsJobObjectBoundary implements WorkerExecutionBoundary {
   readonly id = "windows-job-object";
-  /**
-   * `os-enforced` only when a real OS-confinement applier is held; otherwise
-   * `unprovisioned` — the descriptor is assembled but no launcher applies it, so a
-   * real dispatch is refused upstream (finding B1).
-   */
-  readonly confinement: "os-enforced" | "unprovisioned";
+  /** Always `unprovisioned` in Phase 0: no launcher applies the envelope (finding #1). */
+  readonly confinement = "unprovisioned" as const;
   private readonly config: BoundaryConfig;
-  /** The real confined-worker observation, when the probe actually ran one. */
-  private readonly observation?: ConfinementObservation;
-  /** The provisioned OS-confinement applier, present only on the T11 runner. */
+  /** The inert OS-confinement applier seam, present only to keep the API stable. */
   private readonly applier?: ConfinementApplier;
 
   constructor(
     config: BoundaryConfig,
     opts: {
       allowUnprobed?: boolean;
-      observation?: ConfinementObservation;
       applier?: ConfinementApplier;
     } = {},
   ) {
@@ -465,23 +332,17 @@ export class WindowsJobObjectBoundary implements WorkerExecutionBoundary {
       );
     }
     this.config = config;
-    if (opts.observation) this.observation = opts.observation;
     if (opts.applier) this.applier = opts.applier;
-    // `os-enforced` is presented ONLY when a real applier is held (the launcher
-    // that actually applies the envelope). Without one the boundary can assemble
-    // and policy-verify the descriptor but cannot confine a real launch, so it is
-    // `unprovisioned` and the supervisor refuses an os-process dispatch against it.
-    this.confinement = this.applier ? "os-enforced" : "unprovisioned";
   }
 
   /**
-   * The spawn parameters the supervisor hands the launcher. `osEnforced` is true
-   * ONLY when a real applier is held: the descriptor is a REQUEST that the launcher
-   * apply the envelope, never a promise that it already did (finding B1).
+   * The spawn parameters the supervisor would hand the launcher. `osEnforced` is
+   * ALWAYS `false` in Phase 0 (no boundary is os-enforced), so a descriptor is never
+   * a promise that the envelope was applied (review runtime-r3 #1).
    */
   spawnParameters(): ConfinementSpawn {
     return {
-      osEnforced: this.applier !== undefined,
+      osEnforced: false,
       account: this.config.workerAccount,
       jobObject: this.config.jobObject,
       breakaway: "disabled",
@@ -490,14 +351,13 @@ export class WindowsJobObjectBoundary implements WorkerExecutionBoundary {
     };
   }
 
-  establish(): BoundaryEstablishment {
-    return BoundaryPolicy.establish(this.config, this.observeConfinement());
+  /** Whether a (inert) applier seam is held; never makes the boundary os-enforced. */
+  hasApplier(): boolean {
+    return this.applier !== undefined;
   }
-  observeConfinement(): ConfinementObservation | undefined {
-    // The actual confined-worker run is performed by the reproducible probe on the
-    // designated Windows runner (T11) and supplied at construction. Off that path no
-    // real observation exists, so enforcement stays untested rather than assumed.
-    return this.observation && observationComplete(this.observation) ? this.observation : undefined;
+
+  establish(): BoundaryEstablishment {
+    return BoundaryPolicy.establish(this.config);
   }
   authorizeWrite(targetPath: string): WriteDecision {
     return BoundaryPolicy.authorizeWrite(this.config, targetPath);
@@ -511,9 +371,6 @@ export class WindowsJobObjectBoundary implements WorkerExecutionBoundary {
   permittedCallbacks(): BrokeredCallback[] {
     return ["agent", "result-tool"];
   }
-  describeObserved(executorReceipt: ProbeReceipt, egressReceipt: ProbeReceipt): Record<string, unknown> {
-    return describeObservedBoundary(this.config, executorReceipt, egressReceipt);
-  }
 }
 
 /**
@@ -526,28 +383,18 @@ export class WindowsJobObjectBoundary implements WorkerExecutionBoundary {
 export class TestDoubleBoundary implements WorkerExecutionBoundary {
   readonly id = "test-double";
   /**
-   * The double is NOT a verified OS confinement. The supervisor therefore refuses a
-   * REAL (os-process) dispatch against it; it is used only with in-process drivers,
-   * where it proves the denial policy offline and deterministically (finding B1).
+   * The double is NOT a verified OS confinement. The supervisor refuses a REAL
+   * (os-process) dispatch against it; it is used only with in-process drivers,
+   * where it proves the denial policy offline and deterministically.
    */
   readonly confinement = "test-double" as const;
   private readonly config: BoundaryConfig;
   /** When false, the double simulates a host where the boundary cannot be enforced. */
   private readonly enforceable: boolean;
-  /**
-   * An injected confined-worker observation. A test proving the OBSERVED-enforcement
-   * path supplies a complete observation; without it, establishment is policy-only
-   * and nothing is recorded as observed (finding B2).
-   */
-  private readonly observation?: ConfinementObservation;
 
-  constructor(
-    config: BoundaryConfig,
-    opts: { enforceable?: boolean; observation?: ConfinementObservation } = {},
-  ) {
+  constructor(config: BoundaryConfig, opts: { enforceable?: boolean } = {}) {
     this.config = config;
     this.enforceable = opts.enforceable ?? true;
-    if (opts.observation) this.observation = opts.observation;
   }
 
   establish(): BoundaryEstablishment {
@@ -559,16 +406,13 @@ export class TestDoubleBoundary implements WorkerExecutionBoundary {
           "worker is refused rather than launched unconfined",
       };
     }
-    return BoundaryPolicy.establish(this.config, this.observeConfinement());
-  }
-  observeConfinement(): ConfinementObservation | undefined {
-    return this.observation && observationComplete(this.observation) ? this.observation : undefined;
+    return BoundaryPolicy.establish(this.config);
   }
   /**
    * The double's spawn descriptor is NOT os-enforced — it never confines a real
    * launch. The supervisor never spawns a real worker against the double (it refuses
-   * os-process dispatches first), and the real launcher rejects a non-`osEnforced`
-   * descriptor, so this can never stand in for real confinement.
+   * every non-in-process dispatch first), and the real launcher rejects a
+   * non-`osEnforced` descriptor, so this can never stand in for real confinement.
    */
   spawnParameters(): ConfinementSpawn {
     return {
@@ -591,8 +435,5 @@ export class TestDoubleBoundary implements WorkerExecutionBoundary {
   }
   permittedCallbacks(): BrokeredCallback[] {
     return ["agent", "result-tool"];
-  }
-  describeObserved(executorReceipt: ProbeReceipt, egressReceipt: ProbeReceipt): Record<string, unknown> {
-    return describeObservedBoundary(this.config, executorReceipt, egressReceipt);
   }
 }

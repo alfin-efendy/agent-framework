@@ -52,6 +52,15 @@ export type AgentReply = { readonly ok: true; readonly value: unknown } | { read
 /** The host the sandbox dispatches `agent()` calls to. */
 export interface SandboxHost {
   dispatch(call: AgentCall): Promise<AgentReply>;
+  /**
+   * Optionally redact secrets (run capability / child-credential tokens, scoped
+   * worker-env values) from a diagnostic string before it is surfaced to the guest.
+   * The internal-dispatch-failure diagnostic the sandbox hands the guest passes
+   * through this, so a capability token can never leak into workflow diagnostics or
+   * a value the workflow catches and logs (review finding: redact the capability
+   * token from diagnostics). Absent, the diagnostic is used verbatim.
+   */
+  redactDiagnostic?(text: string): string;
 }
 
 /** Options bounding a sandbox run. */
@@ -189,9 +198,11 @@ export async function runSandbox(
           deferred.resolve(outHandle);
           outHandle.dispose();
         } catch (err) {
-          const errHandle = ctx.newString(
-            `agent dispatch failed internally: ${String(err)}`,
-          );
+          // Redact any run secret (capability / child-credential token, scoped
+          // worker-env value) from the diagnostic before it reaches the guest, so a
+          // token can never surface in a value the workflow catches and logs.
+          const raw = `agent dispatch failed internally: ${String(err)}`;
+          const errHandle = ctx.newString(host.redactDiagnostic ? host.redactDiagnostic(raw) : raw);
           deferred.reject(errHandle);
           errHandle.dispose();
         }

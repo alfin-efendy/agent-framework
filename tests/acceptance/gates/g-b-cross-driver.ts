@@ -23,14 +23,22 @@
 // LIVE: the native rung runs LIVE through the REAL `claude` host over the local
 // scripted offline provider (no paid model, no cloud login) — its structured
 // output is host-validated against the author schema and the accepted source is
-// journaled. The ACP rung needs OpenCode to run a model turn; OpenCode cannot be
-// driven by the local offline provider and has no authenticated provider on this
-// host, so the ACP live leg is recorded `unsupported` with the exact prerequisite.
+// journaled. The ACP rung's MODEL-ISSUED result-tool submission needs a real OpenCode
+// model turn that calls the injected result tool, which OpenCode exposes only through
+// Code Mode after a headless run's tool catalog is built — genuinely not obtainable
+// offline — so the ACP live leg is recorded `unsupported` for that specific
+// limitation. The deterministic ACP WIRE contract is proven offline above.
+//
+// The restricted-workflow legs prove, offline, that the public restricted route
+// REFUSES fail-closed (the real ClaudeCliDriver + RealClaudeTransport is refused with
+// a typed envelope, zero launches), and record the confined POSITIVE settlement as an
+// honest unsupported-unimplemented (real OS confinement is deferred).
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import {
+  ACP_TRANSPORT_UNIMPLEMENTED_REASON,
   AcpGenericDriver,
   ClaudeCliDriver,
   ControlError,
@@ -55,12 +63,10 @@ import {
 } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
 import { freshDir, suiteRoot } from "../lib/env.ts";
-import { BOUNDARY_PREREQUISITE } from "../lib/harness.ts";
 import { structuredStream } from "../lib/native-stream.ts";
 import { startOfflineProvider } from "../lib/offline-provider.ts";
 import { driveClaudeHost, resolveClaudeExecutable } from "../lib/claude-host.ts";
-import { OPENCODE_ACP_PREREQUISITE, opencodeAuthReadiness } from "../lib/opencode-host.ts";
-import { boundaryVerdict, gateResult, pass, fail, unsupported, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
+import { confinedWorkerUnsupported, gateResult, pass, fail, unsupported, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
 import { mkdtempSync } from "node:fs";
 
 const SUITE_ID = "g-b";
@@ -299,10 +305,15 @@ async function nativeLiveLeg(ctx: GateContext): Promise<Leg> {
     );
   }
   if (!resolveClaudeExecutable()) {
-    return unsupported(
+    // A PRESENT, supported Claude host whose launcher wrapper the suite could not parse
+    // into a spawnable executable is a FAIL, not `unsupported` (review acceptance-r3 #10
+    // native rung): only a genuinely ABSENT host is unsupported. A present host the suite
+    // cannot drive is a real defect in the suite's wrapper resolution, surfaced as such.
+    return fail(
       "native-live",
-      "the `claude` host is present but a directly-spawnable executable could not be resolved",
-      "ensure the `claude` launcher resolves to a spawnable executable on PATH",
+      "the `claude` host is PRESENT but the suite's launcher-wrapper parser could not resolve a " +
+        "directly-spawnable executable from it; a present, supported host that cannot be driven is a " +
+        "FAILED leg (only a genuinely absent host is unsupported)",
     );
   }
   const cfg = mkdtempSync(path.join(suiteRoot(SUITE_ID), "native-cfg-"));
@@ -354,105 +365,93 @@ async function nativeLiveLeg(ctx: GateContext): Promise<Leg> {
 }
 
 /**
- * The restricted read-only workflow proof (review T11 issues 5 & 6). The real
- * proof must dispatch the workflow THROUGH `ClaudeCliDriver` + the real transport +
- * the supervisor UNDER a verified OS confinement, then inspect the settlement the
- * SUPERVISOR produced (not a settlement the test wrote). On this host the confined-OS
- * boundary is not provisioned, so the supervisor REFUSES the real `os-process`
- * dispatch fail-closed (a typed `execution-boundary-unavailable`, zero launches)
- * rather than run a worker unconfined — proven here with the REAL `ClaudeCliDriver` +
- * `RealClaudeTransport` — and the positive settlement proof is honestly `unsupported`
- * with the exact boundary prerequisite. A route that did NOT refuse would be a FAIL;
- * a provisioned-but-broken boundary is a FAIL (never unsupported).
+ * The restricted read-only workflow legs (review T11 issues 5 & 6; accept-r2 #5). Two
+ * legs:
+ *   1. a GENUINE offline proof that the public restricted route REFUSES fail-closed —
+ *      the REAL `ClaudeCliDriver` + `RealClaudeTransport` dispatched through the
+ *      supervisor is refused with a typed `execution-boundary-unavailable` BEFORE any
+ *      launch (zero workers), so a restricted worker is never run unconfined;
+ *   2. an HONEST unsupported-unimplemented for the POSITIVE settlement (the workflow
+ *      running UNDER real OS confinement and the supervisor's recorded settlement).
+ *
+ * There is NO provisioned-pass path and no pass-on-boundary-verdict: real OS
+ * confinement is unimplemented, so the confined positive settlement is unconditionally
+ * unsupported-unimplemented on ANY host — never faked with a test-written settlement.
  */
-async function restrictedWorkflowLeg(ctx: GateContext): Promise<Leg> {
-  const verdict = boundaryVerdict(ctx.probe.boundary);
-  if (verdict === "failed") {
-    return fail(
-      "restricted-workflow",
-      `the provisioned confinement boundary is broken, so the restricted workflow cannot run: ${ctx.probe.boundary.reason}`,
-      ctx.probe.boundary.reason,
-    );
-  }
+async function restrictedWorkflowLegs(): Promise<Leg[]> {
   // Drive the REAL claude driver + transport through the supervisor; the supervisor's
-  // os-process gate refuses before any launch when the boundary is not os-enforced.
+  // os-process gate refuses before any launch when the boundary is not os-enforced
+  // (the default boundary is never os-enforced in Phase 0 — real confinement is
+  // unimplemented), so this is a deterministic offline proof.
   const { supervisor } = makeSupervisor("restricted-workflow", {
     "claude-cli": new ClaudeCliDriver(new RealClaudeTransport()),
   });
   const script = `export default async function(){ return await agent('report-read-only'); }`;
   let refused: ControlError | undefined;
   let launched = false;
+  let nonControl: string | undefined;
   try {
     const result = await supervisor.run(
       { script, scriptId: "restricted-read-only", args: null, driverId: "claude-cli", callerGrant: readOnlyGrant(), requestedGrant: readOnlyGrant() },
       readOnlyGrant(),
     );
-    // Reaching here means a worker was dispatched (only possible under a verified
-    // confinement). On this host it must not happen.
+    // Reaching here would mean a worker was dispatched; it must never happen.
     launched = result.status === "completed" || result.status === "failed";
   } catch (err) {
     if (err instanceof ControlError) refused = err;
-    else return fail("restricted-workflow", `the restricted dispatch threw a non-control error: ${String(err)}`);
+    else nonControl = String(err);
   }
-  if (verdict === "enforced") {
-    // On a provisioned+observed runner the workflow would run under confinement and
-    // the supervisor's settlement would be inspected here. (Not reachable off it.)
-    return launched
-      ? pass("restricted-workflow", "the restricted read-only workflow ran through ClaudeCliDriver under the verified OS confinement and the supervisor recorded its settlement")
-      : fail("restricted-workflow", "the verified OS confinement was established but the restricted workflow did not run");
-  }
-  const refusedClosed = refused?.envelope.code === "execution-boundary-unavailable";
-  if (!refusedClosed) {
-    return fail(
-      "restricted-workflow",
-      `the restricted route did NOT refuse fail-closed without a verified OS confinement (launched=${launched}, code=${refused?.envelope.code}); it must never run a worker unconfined`,
-    );
-  }
-  return unsupported(
+  const refusedClosed = refused?.envelope.code === "execution-boundary-unavailable" && !launched;
+  const refusalLeg = nonControl
+    ? fail("restricted-route-refused", `the restricted dispatch threw a non-control error: ${nonControl}`)
+    : refusedClosed
+      ? pass(
+          "restricted-route-refused",
+          "the public restricted route (REAL ClaudeCliDriver + RealClaudeTransport dispatched through the supervisor) " +
+            "was REFUSED fail-closed (execution-boundary-unavailable) BEFORE any launch — zero workers — so a " +
+            "restricted worker is never run unconfined (proven offline through the real transport)",
+        )
+      : fail(
+          "restricted-route-refused",
+          `the restricted route did NOT refuse fail-closed (launched=${launched}, code=${refused?.envelope.code}); it must never run a worker unconfined`,
+        );
+
+  const settlementLeg = confinedWorkerUnsupported(
     "restricted-workflow",
-    "the restricted read-only workflow through ClaudeCliDriver + the real transport + the supervisor is REFUSED " +
-      "fail-closed here (execution-boundary-unavailable, zero launches) because the confined-OS boundary is not " +
-      "provisioned; the positive settlement proof (the workflow running UNDER confinement and the supervisor's " +
-      "recorded settlement) needs that boundary and is deferred — never faked with a test-written settlement",
-    `the confined-OS boundary is absent on this host. ${BOUNDARY_PREREQUISITE}`,
+    "the POSITIVE settlement proof — the read-only workflow running THROUGH ClaudeCliDriver UNDER a real OS-confined " +
+      "worker and the supervisor's recorded settlement — would be proven here by a real confined worker; it is " +
+      "unsupported-unimplemented. It is never faked with a test-written settlement or a pass from a boundary verdict; " +
+      "the fail-closed refusal above is the genuine offline proof that no worker runs unconfined",
   );
+  return [refusalLeg, settlementLeg];
 }
 
 /**
- * The ACP rung LIVE: OpenCode must run a MODEL TURN to exercise the result-tool
- * submission over a real ACP session. This probes OpenCode's provider/auth readiness
- * in an ISOLATED home (review T11 issue 4) rather than returning unsupported
- * unconditionally: an OBSERVED missing provider is `unsupported` with the exact
- * remediation; an authenticated provider would be driven live, but the submission
- * needs a real model turn, which this offline suite does not spend on (the scripted
- * loopback provider stands in only for the Claude host). The deterministic ACP wire
- * contract — session/new injection, the non-consuming tools/list probe, submission,
- * receipt, and the failure modes — is proven offline by the cross-driver and
- * fixtures legs above.
+ * The ACP rung LIVE — reported as the ACTUAL transport deferral (review acceptance-r3
+ * #10 acp rung). The real cause the live ACP rung cannot run is NOT merely OpenCode's
+ * Code-Mode routing: the SHIPPING `afw` CLI ITSELF wires an UNIMPLEMENTED ACP transport
+ * (every ACP method defers with the Runtime's shared `ACP_TRANSPORT_UNIMPLEMENTED_REASON`
+ * / R11), so there is no live `opencode acp` transport to carry a model-issued result-
+ * tool submission even where OpenCode is present. The leg is therefore `unsupported`
+ * with THAT exact reason (R11), stated honestly — never a vague "unavailable", never a
+ * faked pass. The deterministic ACP WIRE contract (session/new injection, the
+ * non-consuming tools/list probe, the outer-envelope submission, the persisted receipt
+ * and the absent/stale/duplicate/invalid failure modes) is proven OFFLINE above by the
+ * cross-driver and fixtures legs; OpenCode's own Code-Mode limitation is noted as a
+ * secondary cause for completeness.
  */
-function acpLiveLeg(): Leg {
-  const readiness = opencodeAuthReadiness();
-  if (!readiness.present) {
-    return unsupported(
-      "acp-live",
-      "the real OpenCode host is required for the ACP live rung but is absent",
-      `install OpenCode and ${OPENCODE_ACP_PREREQUISITE}`,
-    );
-  }
-  if (!readiness.authenticated) {
-    return unsupported(
-      "acp-live",
-      `OpenCode is present but an ISOLATED home has no authenticated provider (observed: ${readiness.observed || "no authenticated integrations"}); ` +
-        "the ACP result-tool live submission needs a real model turn and is unsupported here (the deterministic ACP wire contract is proven offline above)",
-      readiness.reason,
-    );
-  }
+function acpLiveLeg(ctx: GateContext): Leg {
+  const present = ctx.probe.harness.opencode.present;
   return unsupported(
     "acp-live",
-    "OpenCode has an authenticated provider, but the ACP result-tool SUBMISSION requires a real model turn; this " +
-      "offline suite does not spend on model turns (the scripted loopback provider stands in only for the Claude host), " +
-      "so the live submission is deferred — the deterministic ACP wire contract is proven offline above",
-    readiness.reason,
+    "the LIVE ACP rung (a model-issued ACP result-tool submission over a real `opencode acp` session) cannot run: " +
+      "the shipping `afw` CLI wires an UNIMPLEMENTED ACP transport (every ACP method defers with the Runtime's shared " +
+      `ACP-transport-unimplemented reason), so no live ACP transport exists to carry it${present ? " even though OpenCode is present" : " (OpenCode is also absent on this host)"}. ` +
+      "Secondary cause: OpenCode routes external/injected MCP tools through Code Mode only after a headless run's tool " +
+      "catalog is built, so a model-issued submission is not obtainable in that run mode either. The deterministic ACP " +
+      "wire contract (session/new inject → tools/list probe → submission → receipt, and the absent/stale/duplicate/" +
+      "invalid failure modes) is proven OFFLINE above",
+    ACP_TRANSPORT_UNIMPLEMENTED_REASON,
   );
 }
 
@@ -466,8 +465,8 @@ const gate = {
     legs.push(await fixturesLeg());
     legs.push(await publicRouteRefusalLeg());
     legs.push(await nativeLiveLeg(ctx));
-    legs.push(await restrictedWorkflowLeg(ctx));
-    legs.push(acpLiveLeg());
+    legs.push(...(await restrictedWorkflowLegs()));
+    legs.push(acpLiveLeg(ctx));
     return gateResult("G-B", gate.title, legs);
   },
 };

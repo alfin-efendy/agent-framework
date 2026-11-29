@@ -9,7 +9,7 @@
 // first on PATH.
 
 import { spawnSync } from "node:child_process";
-import { childEnv } from "./env.ts";
+import { childEnv, suiteRoot } from "./env.ts";
 
 /** The result of running a committed program. */
 export interface RunResult {
@@ -30,11 +30,15 @@ export function runCommittedNode(
   args: readonly string[],
   opts: { input?: string; env?: Record<string, string>; cwd?: string } = {},
 ): RunResult {
+  // A work-root-private cwd by default (never the repo root): the committed programs
+  // read absolute paths from their arguments, so nothing is ever written into the repo
+  // at runtime, and no repo-root working directory is inherited (review acceptance env).
+  const cwd = opts.cwd ?? suiteRoot("exec");
   const result = spawnSync("node", [scriptPath, ...args], {
     encoding: "utf8",
     windowsHide: true,
     env: childEnv(opts.env ?? {}),
-    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    cwd,
     ...(opts.input !== undefined ? { input: opts.input } : {}),
   });
   return {
