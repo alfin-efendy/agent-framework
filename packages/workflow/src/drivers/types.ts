@@ -8,6 +8,7 @@
 
 import type { ErrorEnvelope } from "@afw/schemas";
 import type { Grant } from "../permissions/grant.ts";
+import type { ConfinementSpawn } from "../execution-boundary.ts";
 
 /** The accepted structured-output source of a settlement (section 9.7). */
 export type OutputSource = "native" | "result-tool" | "repair";
@@ -93,6 +94,14 @@ export interface DispatchRequest {
    * child-creation endpoint (section 9.4). Empty object when none.
    */
   readonly workerEnv?: Record<string, string>;
+  /**
+   * The verified OS-confinement spawn parameters for a REAL restricted launch. The
+   * supervisor populates it ONLY when a verified OS-confined boundary is established
+   * (`confinement: "os-enforced"`); it is absent for in-process/scripted transports.
+   * A real process launcher refuses to spawn a worker without it (fail closed),
+   * so a restricted worker can never be launched unconfined (section 9.6).
+   */
+  readonly confinement?: ConfinementSpawn;
 }
 
 /** The side-effect status a settlement reports. */
@@ -166,6 +175,20 @@ export interface AgentDriver {
   readonly id: string;
   /** The adapter version, recorded in the dispatch journal. */
   readonly version: string;
+  /**
+   * Whether `dispatch()` performs a REAL OS worker launch (`os-process`) or runs
+   * in-process (`in-process`). A real launch MUST go through a verified OS-confined
+   * boundary. A typed driver SHOULD declare its launch kind explicitly: the
+   * supervisor's os-process gate exempts ONLY a driver that explicitly declares
+   * `in-process`; a real launch (`os-process`) — AND any explicit value that is not
+   * `in-process` — may dispatch only when the run's boundary is `os-enforced`
+   * (section 9.6, review T11 finding B1), so an unrecognised launch kind is never
+   * silently exempted. An OMITTED value keeps the in-process default for the
+   * trusted in-process drivers that omit it; an omitted REAL launcher that reaches
+   * a real launcher is still refused there (the launcher fails closed without a
+   * verified confinement it can actually apply), so it cannot run unconfined.
+   */
+  readonly launch?: "os-process" | "in-process";
   /** Probe the harness and return a capability record (section 9.2). */
   capability(ctx: DriverContext): Promise<CapabilityRecord>;
   /** Dispatch one `agent()` call and return its settlement. */

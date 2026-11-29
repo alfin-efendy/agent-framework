@@ -23930,85 +23930,6 @@ function resolveWorkRoot() {
   validateWorkRoot(workRoot, false);
   return { workRoot, derived: false };
 }
-function bootstrapEnv(opts = {}) {
-  const ensureDirs = opts.ensureDirs ?? true;
-  const { workRoot, derived } = resolveWorkRoot();
-  process.env.AFW_WORK_ROOT = workRoot;
-  const dirs = {
-    runs: path.join(workRoot, "runs"),
-    worktrees: path.join(workRoot, "worktrees"),
-    homes: path.join(workRoot, "homes"),
-    tmp: path.join(workRoot, "tmp"),
-    logs: path.join(workRoot, "logs"),
-    cache: path.join(workRoot, "cache"),
-    suites: path.join(workRoot, "suites")
-  };
-  const cacheDir = path.join(dirs.cache, "bun");
-  const tmpDir = dirs.tmp;
-  if (ensureDirs) {
-    for (const d of [...Object.values(dirs), cacheDir]) {
-      fs.mkdirSync(d, { recursive: true });
-    }
-  }
-  process.env.BUN_INSTALL_CACHE_DIR = cacheDir;
-  process.env.TMPDIR = tmpDir;
-  process.env.TEMP = tmpDir;
-  process.env.TMP = tmpDir;
-  return { workRoot, derived, cacheDir, tmpDir, dirs };
-}
-function contractPairs(env) {
-  return {
-    AFW_WORK_ROOT: env.workRoot,
-    BUN_INSTALL_CACHE_DIR: env.cacheDir,
-    TMPDIR: env.tmpDir,
-    TEMP: env.tmpDir,
-    TMP: env.tmpDir
-  };
-}
-function main2() {
-  const asExport = process.argv.includes("--export");
-  const asGithubEnv = process.argv.includes("--github-env");
-  const env = bootstrapEnv();
-  const pairs = contractPairs(env);
-  if (asGithubEnv) {
-    const githubEnv = process.env.GITHUB_ENV;
-    if (!githubEnv) {
-      throw new Error("--github-env requires GITHUB_ENV to be set (run inside GitHub Actions).");
-    }
-    const lines = Object.entries(pairs).map(([k, v]) => `${k}=${v}`).join(`
-`);
-    fs.appendFileSync(githubEnv, `${lines}
-`);
-    process.stdout.write(`env-bootstrap: wrote the work-root contract to GITHUB_ENV ` + `(AFW_WORK_ROOT=${env.workRoot}${env.derived ? ", derived from Linux runner scratch" : ""}).
-`);
-    return;
-  }
-  if (asExport) {
-    for (const [k, v] of Object.entries(pairs)) {
-      process.stdout.write(`export ${k}="${v}"
-`);
-    }
-    return;
-  }
-  process.stdout.write([
-    "afw environment contract resolved:",
-    `  AFW_WORK_ROOT         = ${env.workRoot}${env.derived ? " (derived from the Linux runner scratch area)" : ""}`,
-    `  BUN_INSTALL_CACHE_DIR = ${env.cacheDir}`,
-    `  TMPDIR/TEMP/TMP       = ${env.tmpDir}`,
-    `  runs/worktrees/homes  = ${env.dirs.runs}, ${env.dirs.worktrees}, ${env.dirs.homes}`,
-    ""
-  ].join(`
-`));
-}
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    main2();
-  } catch (err) {
-    process.stderr.write(`env-bootstrap: ${err.message}
-`);
-    process.exit(1);
-  }
-}
 
 // servers/afw/src/header-record.ts
 var REDACTED = "[refused: credential-shaped header value]";
@@ -24516,19 +24437,19 @@ function optionsFromEnv(env = process.env) {
     ...recordName ? { recordName } : {}
   };
 }
-async function main3() {
+async function main2() {
   const app = createAfwServer(optionsFromEnv());
   const transport = new StdioServerTransport;
   await app.connect(transport);
 }
 if (import.meta.main) {
-  main3().catch((err) => {
+  main2().catch((err) => {
     process.stderr.write(`afw-server: ${err.message}
 `);
     process.exit(1);
   });
 }
 export {
-  main3 as main,
+  main2 as main,
   optionsFromEnv
 };

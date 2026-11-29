@@ -56,7 +56,7 @@ jobs:
           # step, BEFORE the frozen install.
           root="${RUNNER_TEMP//\\//}/afw-work"
           mkdir -p "$root"
-          AFW_WORK_ROOT="$root" bun run scripts/env-bootstrap.ts --github-env
+          AFW_WORK_ROOT="$root" bun run scripts/env-bootstrap-cli.ts --github-env
 
       - name: Install dependencies (frozen)
         run: bun ci

@@ -47,6 +47,13 @@ export type AcpPromptReply =
 
 /** The ACP transport seam. */
 export interface AcpTransport {
+  /**
+   * Whether this transport performs a REAL OS process launch (`os-process`) or is a
+   * scripted/in-process stand-in (`scripted`). The driver reports `in-process` only
+   * for a `scripted` transport; any other transport (including one that omits this)
+   * is treated as a real launch (review T11 finding B1).
+   */
+  readonly launch?: "os-process" | "scripted";
   /** `session/new` with the injected result tool; returns the tools the session reports. */
   sessionNew(
     descriptor: ResultToolDescriptor,
@@ -79,12 +86,18 @@ function failedAttemptReceipt(attemptId: string, failure: ErrorEnvelope): Result
 export class AcpGenericDriver implements AgentDriver {
   readonly id = "acp-generic";
   readonly version = "0.0.0";
+  /**
+   * Real OS launch unless the transport is explicitly scripted. The supervisor uses
+   * this to refuse a real dispatch when no verified OS confinement is established.
+   */
+  readonly launch: "os-process" | "in-process";
   private readonly transport: AcpTransport;
   private readonly mode: AcpStructuredMode;
 
   constructor(transport: AcpTransport, mode: AcpStructuredMode = "tool") {
     this.transport = transport;
     this.mode = mode;
+    this.launch = transport.launch === "scripted" ? "in-process" : "os-process";
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {
@@ -312,6 +325,8 @@ export class AcpGenericDriver implements AgentDriver {
 
 /** A scripted ACP transport for offline tests. */
 export class ScriptedAcpTransport implements AcpTransport {
+  /** Scripted: no real process is launched, so the driver counts as in-process. */
+  readonly launch = "scripted" as const;
   readonly events: string[] = [];
   /** Tools the live `tools/list` probe reports (authoritative). */
   private readonly toolsListed: boolean;

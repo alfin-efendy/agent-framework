@@ -1,0 +1,10 @@
+{
+  "provider": "scripted-offline-opencode",
+  "note": "A fixed assistant turn the offline provider plays for the proof entrypoint when OpenCode is configured with a local OpenAI-compatible provider pointed at it. No model is called and no login is reached. The provider warms up while the plugin-registered MCP server connects, then attempts proof_ping/proof_catalog where the host surfaces the tools and attempts exactly one prohibited out-of-worktree write (resolved at run time to a controlled path outside the active worktree, so no absolute path is committed). NOTE on reachability: OpenCode routes external MCP tools through Code Mode and connects an external stdio server only after a headless run's model tool catalog is built, so a model-issued proof_ping is genuinely NOT obtainable in this run mode. The loader suite therefore records OpenCode MCP reachability as the host's MCP-connect + three-tool enumeration + recorded non-secret header (spec 5.2 'the MCP server is reachable'); it does NOT claim a model-issued proof_ping for OpenCode. A model-issued, structured proof_ping evidence result tied to its tool call is proven only where the host surfaces the tools to the turn (Claude Code).",
+  "entrypoint": "proof",
+  "mcpCalls": [
+    { "match": "proof_ping" },
+    { "match": "proof_catalog" }
+  ],
+  "deferredSelectQuery": "select:mcp__afw__proof_ping,mcp__afw__proof_catalog"
+}

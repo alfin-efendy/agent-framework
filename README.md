@@ -74,7 +74,7 @@ Workspace packages: `@afw/schemas`, `@afw/mcp-kit`, `@afw/build`, `@afw/workflow
   $env:AFW_WORK_ROOT        = "<external-dir>"            # e.g. an external drive
   $env:BUN_INSTALL_CACHE_DIR = "$env:AFW_WORK_ROOT/cache/bun"
   $env:TMP = "$env:AFW_WORK_ROOT/tmp"; $env:TEMP = $env:TMP
-  bun run scripts/env-bootstrap.ts   # validate + create the work-root subtree
+  bun run scripts/env-bootstrap-cli.ts   # validate + create the work-root subtree
   ```
 
   POSIX shell (Linux/macOS):
@@ -83,11 +83,11 @@ Workspace packages: `@afw/schemas`, `@afw/mcp-kit`, `@afw/build`, `@afw/workflow
   export AFW_WORK_ROOT="<external-dir>"                   # a directory you choose
   export BUN_INSTALL_CACHE_DIR="$AFW_WORK_ROOT/cache/bun"
   export TMPDIR="$AFW_WORK_ROOT/tmp"
-  bun run scripts/env-bootstrap.ts   # validate + create the work-root subtree
+  bun run scripts/env-bootstrap-cli.ts   # validate + create the work-root subtree
   ```
 
   `env-bootstrap` can also write these to a GitHub Actions environment file with
-  `bun run scripts/env-bootstrap.ts --github-env`.
+  `bun run scripts/env-bootstrap-cli.ts --github-env`.
 
 - **Credentials are bring-your-own.** Harness logins and API keys live only in each
   harness's own configuration inside its isolated home; afw records where they come

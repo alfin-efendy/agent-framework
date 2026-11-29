@@ -84,6 +84,7 @@ import {
   type ProbeReceipt,
   type WorkerExecutionBoundary,
 } from "../execution-boundary.ts";
+import { TransportBoundaryError } from "../transports.ts";
 import type {
   AgentDriver,
   CheckerReceipt,
@@ -551,6 +552,10 @@ export class Supervisor {
     const semaphore = new Semaphore(this.cap());
     const replayGate = new ReplayGate(recordedSettlementOrder);
     let faulted: InjectedFault | undefined;
+    // A restricted dispatch refused for want of a verified OS confinement: the run
+    // is rejected fail-closed (typed envelope) after the sandbox unwinds, so the
+    // refusal surfaces as a hard refusal rather than a soft failed-run result.
+    let boundaryRefusal: ControlError | undefined;
     let diverged = !replay; // a fresh run is always "live"
 
     const host: SandboxHost = {
@@ -575,6 +580,37 @@ export class Supervisor {
             `no driver registered with id "${driverId}" for call ${callIdentity}`,
             "register the driver before starting a run",
           );
+        }
+
+        // Gate the REAL launcher on a verified OS confinement. A driver is exempt
+        // ONLY when it EXPLICITLY declares an in-process launch; a real OS worker
+        // launch (`os-process`) — AND any explicit launch value that is not
+        // `in-process` (an unrecognised kind is never silently exempted) — may
+        // dispatch ONLY when the run's boundary is a verified OS confinement
+        // (`os-enforced`). Against the in-process test double (or any boundary that
+        // is not os-enforced) the restricted dispatch is refused fail-closed here —
+        // BEFORE the dispatch is journaled or the driver is called — so zero workers
+        // are launched unconfined by any public route (spec section 9.6, review T11
+        // finding B1). An OMITTED launch keeps the in-process default for the trusted
+        // in-process drivers that omit it; an omitted REAL launcher that still
+        // reaches a real launcher is refused there (the launcher fails closed), so it
+        // cannot run unconfined either.
+        const launchKind = driver.launch ?? "in-process";
+        if (launchKind !== "in-process" && state.boundary.confinement !== "os-enforced") {
+          const refusal = controlError(
+            "execution-boundary-unavailable",
+            `driver "${driver.id}" declares a real OS worker launch (launch: ${launchKind}) for ` +
+              `${callIdentity}, but the run's execution boundary is not a verified OS confinement ` +
+              `(confinement: ${state.boundary.confinement}); the restricted dispatch is refused ` +
+              "rather than launched unconfined",
+            "run on a host where the restricted Windows Job Object boundary is provisioned (T11), " +
+              "or inject a verified OS-confined boundary; the test double is for in-process drivers only",
+          );
+          // Record the refusal so the run rejects fail-closed after the sandbox
+          // unwinds, and throw now — BEFORE any journal write, semaphore acquire or
+          // driver call — so zero workers are launched for this call.
+          boundaryRefusal = refusal;
+          throw refusal;
         }
 
         const resolved = resolveModelEffort({
@@ -673,6 +709,12 @@ export class Supervisor {
             attachments: [],
             options: call.opts,
             workerEnv,
+            // The verified confinement descriptor travels to the real launcher ONLY
+            // when the boundary is a verified OS confinement (the os-process gate
+            // above has already refused a real launch against any other boundary).
+            ...(state.boundary.confinement === "os-enforced"
+              ? { confinement: state.boundary.spawnParameters() }
+              : {}),
           };
           const settlement = await driver.dispatch(req);
           const reply = this.settle(state, settlement, schema, settlementCounter++, settlementOrder, {
@@ -683,6 +725,23 @@ export class Supervisor {
         } catch (err) {
           if (err instanceof InjectedFault) {
             faulted = err;
+            throw err;
+          }
+          if (err instanceof TransportBoundaryError) {
+            // A launcher-side refusal: the real launcher would not (or could not)
+            // confine this worker, so it refused to spawn. Preserve it through the
+            // SAME run-level fail-closed rejection path as a supervisor boundary
+            // refusal (below), so a refused spawn can never be swallowed — e.g. by
+            // the sandbox turning the dispatch error into a guest rejection the
+            // workflow catches — into a reported completion (non-blocking: launcher
+            // refusal through the run-level rejection path).
+            boundaryRefusal = controlError(
+              "execution-boundary-unavailable",
+              `the launcher refused to spawn a restricted worker for ${callIdentity}: ` +
+                err.envelope.message,
+              err.envelope.remediation ??
+                "run on a host where the restricted Windows Job Object boundary is provisioned (T11)",
+            );
             throw err;
           }
           throw err;
@@ -697,11 +756,16 @@ export class Supervisor {
     try {
       sandboxResult = await runSandbox(request.script, request.args, host);
     } catch (err) {
+      if (boundaryRefusal) this.failClosedRefusal(state, precedence, boundaryRefusal);
       if (err instanceof InjectedFault || faulted) {
         return this.interrupted(state, precedence, settlementOrder, timings);
       }
       throw err;
     }
+    // A restricted dispatch refused for want of a verified OS confinement rejects
+    // the run fail-closed (zero workers launched, terminal state + worktree cleaned),
+    // never a soft failed-run result and never retained "running" state.
+    if (boundaryRefusal) this.failClosedRefusal(state, precedence, boundaryRefusal);
     if (faulted) {
       return this.interrupted(state, precedence, settlementOrder, timings);
     }
@@ -800,6 +864,24 @@ export class Supervisor {
       }
     }
     return undefined;
+  }
+
+  /**
+   * Fail a refused run CLOSED: finalize its terminal state, persist the report and
+   * clean the worktree BEFORE rethrowing the typed refusal — so a later status call
+   * never renders retained "running" state and the refused run leaves no worktree
+   * behind (review T11 non-blocking: finalize + clean-worktree a refused run).
+   */
+  private failClosedRefusal(
+    state: RunState,
+    precedence: Record<string, ResolvedModelEffort>,
+    refusal: ControlError,
+  ): never {
+    state.observed.phase = "failed";
+    state.observed.endedAt = now();
+    this.writeReport(state, { status: "failed", precedence, meta: undefined });
+    this.cleanupWorktree(state);
+    throw refusal;
   }
 
   private interrupted(

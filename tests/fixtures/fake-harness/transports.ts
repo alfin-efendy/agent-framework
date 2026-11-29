@@ -58,6 +58,12 @@ function runCli(
 
 /** A `ClaudeTransport` that spawns the fake `claude` CLI (`claude.mjs`). */
 export class SubprocessClaudeTransport implements ClaudeTransport {
+  // Declared `scripted`, the subprocess analog of the in-process ScriptedClaudeTransport:
+  // `run()` still spawns a child process, but that child is the deterministic fake `claude`
+  // stand-in (no model call, no network, no untrusted model-driven work), so this is not a
+  // real restricted worker launch and must not require the OS-confinement boundary. `launch`
+  // is consumed only by the supervisor gate; it never alters the real spawn `run()` performs.
+  readonly launch = "scripted" as const;
   readonly calls: { args: string[]; prompt: string }[] = [];
   private readonly cliPath: string;
   private readonly scriptPath: string | undefined;
@@ -101,6 +107,12 @@ export type FakeAcpMode =
  * a caller-supplied directory under the external work root.
  */
 export class SubprocessAcpTransport implements AcpTransport {
+  // Declared `scripted`, the subprocess analog of the in-process ScriptedAcpTransport:
+  // `sessionNew`/`toolsList`/`prompt` still spawn the deterministic fake `opencode acp`
+  // stand-in (no model call, no network, no untrusted model-driven work), so this is not a
+  // real restricted worker launch and must not require the OS-confinement boundary. `launch`
+  // is consumed only by the supervisor gate; it never alters the real spawns the run performs.
+  readonly launch = "scripted" as const;
   readonly events: string[] = [];
   private readonly cliPath: string;
   private readonly mode: FakeAcpMode;

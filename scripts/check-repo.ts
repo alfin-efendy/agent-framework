@@ -57,6 +57,7 @@ const REQUIRED_FILES = [
   "docs/out-of-scope/README.md",
   "scripts/pins.json",
   "scripts/env-bootstrap.ts",
+  "scripts/env-bootstrap-cli.ts",
   "scripts/check-repo.ts",
   ".github/workflows/ci.yml",
   ".github/workflows/nightly.yml",

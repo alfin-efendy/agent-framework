@@ -118,6 +118,9 @@ export type {
   EgressDecision,
   ProbeReceipt,
   BrokeredCallback,
+  ConfinementObservation,
+  ConfinementSpawn,
+  ConfinementApplier,
 } from "./execution-boundary.ts";
 
 // Worktree.
@@ -169,4 +172,4 @@ export { WorkflowRuntime, run } from "./library.ts";
 export type { RunHandle, LibraryRunOptions } from "./library.ts";
 
 // Real, process-backed transports (production; not exercised by offline tests).
-export { RealGitRunner, RealClaudeTransport } from "./transports.ts";
+export { RealGitRunner, RealClaudeTransport, TransportBoundaryError } from "./transports.ts";

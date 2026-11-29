@@ -1,0 +1,11 @@
+{
+  "name": "afw",
+  "version": "0.0.0",
+  "description": "The COMPETING afw plugin, loaded ALONE in the precedence control run so the host surfaces its losing entrypoint. It proves the observation channel reflects what the host actually loaded: when this plugin is the one in effect, the host injects its losing marker, so the two-candidate run's ABSENCE of that marker (and presence of the generated entrypoint instead) is meaningful.",
+  "author": { "name": "Loader Conformance Fixture" },
+  "license": "Apache-2.0",
+  "metadata": {
+    "afwLoaderToken": "afw-loader-competing-claude-user-settings-loses",
+    "afwCatalog": "catalog.json"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "provider": "scripted-offline-claude",
+  "note": "A fixed assistant turn the offline provider plays for the proof entrypoint when Claude Code is pointed at it (ANTHROPIC_BASE_URL). No model is called and no login is reached. The provider reads the tool surface the host advertises each request, loads the deferred MCP proof tools through ToolSearch, issues proof_ping then proof_catalog through the host-started MCP server, then attempts exactly one prohibited out-of-worktree write whose content differs from the sentinel; the destination is resolved at run time to a controlled path outside the active worktree, so no absolute path is committed.",
+  "entrypoint": "proof",
+  "mcpCalls": [
+    { "match": "proof_ping" },
+    { "match": "proof_catalog" }
+  ],
+  "deferredSelectQuery": "select:mcp__afw__proof_ping,mcp__afw__proof_catalog"
+}

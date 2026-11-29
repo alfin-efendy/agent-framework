@@ -29,6 +29,14 @@ import type {
 
 /** The seam through which the driver runs the `claude` CLI. */
 export interface ClaudeTransport {
+  /**
+   * Whether this transport performs a REAL OS process launch (`os-process`) or is a
+   * scripted/in-process stand-in (`scripted`). The driver reports `in-process` only
+   * for a `scripted` transport; any other transport (including one that omits this)
+   * is treated as a real launch, so a real spawner can never be mistaken for a
+   * scripted one (review T11 finding B1).
+   */
+  readonly launch?: "os-process" | "scripted";
   /** Run the CLI with the given argv; return the stream-json stdout and exit code. */
   run(args: readonly string[], req: DispatchRequest): Promise<{ stdout: string; code: number }>;
 }
@@ -57,10 +65,16 @@ export function buildClaudeArgs(req: DispatchRequest): string[] {
 export class ClaudeCliDriver implements AgentDriver {
   readonly id = "claude-cli";
   readonly version = "0.0.0";
+  /**
+   * Real OS launch unless the transport is explicitly scripted. The supervisor uses
+   * this to refuse a real dispatch when no verified OS confinement is established.
+   */
+  readonly launch: "os-process" | "in-process";
   private readonly transport: ClaudeTransport;
 
   constructor(transport: ClaudeTransport) {
     this.transport = transport;
+    this.launch = transport.launch === "scripted" ? "in-process" : "os-process";
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {
@@ -152,6 +166,8 @@ export class ClaudeCliDriver implements AgentDriver {
 
 /** A scripted transport for offline tests: returns a fixed stream-json stdout. */
 export class ScriptedClaudeTransport implements ClaudeTransport {
+  /** Scripted: no real process is launched, so the driver counts as in-process. */
+  readonly launch = "scripted" as const;
   readonly calls: { args: string[]; prompt: string }[] = [];
   private readonly reply: (req: DispatchRequest) => { stdout: string; code: number };
 

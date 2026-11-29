@@ -58,6 +58,13 @@ export interface FakeDriverConfig {
   readonly responses?: Record<string, FakeResponse>;
   /** A fallback response producer for an unscripted prompt. */
   readonly defaultResponse?: (req: DispatchRequest) => FakeResponse;
+  /**
+   * The launch kind the fake driver reports (default `in-process`). A unit test
+   * sets `os-process` to represent a REAL restricted dispatch, so it can prove the
+   * supervisor refuses it fail-closed when no verified OS confinement is available
+   * (review T11 finding B1). The fake driver never actually spawns a process.
+   */
+  readonly launch?: "os-process" | "in-process";
 }
 
 function delay(ms: number): Promise<void> {
@@ -68,10 +75,13 @@ function delay(ms: number): Promise<void> {
 export class FakeDriver implements AgentDriver {
   readonly id = "fake";
   readonly version = "0.0.0";
+  /** In-process by default; a test may set `os-process` to model a restricted dispatch. */
+  readonly launch: "os-process" | "in-process";
   private readonly config: FakeDriverConfig;
 
   constructor(config: FakeDriverConfig = {}) {
     this.config = config;
+    this.launch = config.launch ?? "in-process";
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {

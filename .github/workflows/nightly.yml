@@ -37,7 +37,7 @@ jobs:
         # writable, off the system drive, verifiable volume, outside the repo) and
         # writes AFW_WORK_ROOT, BUN_INSTALL_CACHE_DIR, TMPDIR, TEMP and TMP to
         # $GITHUB_ENV for every later step. It fails closed if the variable is unset.
-        run: bun run scripts/env-bootstrap.ts --github-env
+        run: bun run scripts/env-bootstrap-cli.ts --github-env
 
       - name: Install dependencies (frozen)
         run: bun ci

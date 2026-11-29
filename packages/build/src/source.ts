@@ -292,14 +292,55 @@ function fixtureServerRuntimeFiles(repoRoot: string, bundleRel: string): ServerA
 }
 
 /**
+ * The literal banner the env-bootstrap CLI writes to STDOUT. The resolver library
+ * the fixture server inlines (`scripts/env-bootstrap.ts`) is pure and never writes
+ * it; the banner lives only in the separate CLI entry (`scripts/env-bootstrap-cli.ts`),
+ * which the server does not import. Its presence in a produced bundle therefore means
+ * a CLI side effect has been pulled back into the resolver's import graph and could
+ * write to the server's JSON-RPC stdout channel on launch, so a bundle that carries
+ * it is refused (see `assertBundleBannerFree`).
+ */
+const ENV_BOOTSTRAP_BANNER = "afw environment contract resolved";
+
+/**
+ * Fail CLOSED when a produced fixture-server bundle carries the env-bootstrap CLI
+ * banner.
+ *
+ * A bundle has exactly one real entry, gated by `import.meta.main` (correctly false
+ * for every inlined module). The fixture server inlines only the PURE env-bootstrap
+ * resolver, which parses no argv, never self-executes and never writes to stdout, so
+ * a correct bundle writes nothing to stdout before the server connects and a
+ * banner-free bundle is the precise, positive proof of that. If the banner ever
+ * reappears — because the CLI and the resolver were merged back together, or the
+ * server's import graph pulled the CLI entry in — a startup side effect could corrupt
+ * the JSON-RPC channel, so the bundle is never shipped. This is a direct content
+ * assertion over the produced bundle: it rewrites nothing, so it can never alter
+ * unrelated server data, and it cannot be masked by an unrelated match.
+ */
+export function assertBundleBannerFree(text: string, relEntry: string): void {
+  if (text.includes(ENV_BOOTSTRAP_BANNER)) {
+    throw new BuildError(
+      "server-bundle-unsafe",
+      `the fixture MCP server bundle (${relEntry}) carries the env-bootstrap CLI ` +
+        `banner, so a CLI side effect reached the pure resolver's import graph and ` +
+        `could write to stdout on launch; refusing to ship a bundle that may corrupt ` +
+        `the JSON-RPC channel`,
+    );
+  }
+}
+
+/**
  * Bundle the fixture MCP server into one self-contained Bun entry (deps inlined),
  * so the installed root can launch it with `bun <entry>` from a bare directory
  * with no repository, package manager or `node_modules` present. The bundle is
  * produced by the Bun bundler the build already runs under (`process.execPath`),
  * from the entry resolved relative to the repository root so no machine-specific
- * path is embedded, and is deterministic for a given toolchain and sources.
+ * path is embedded, and is deterministic for a given toolchain and sources. The
+ * server inlines only the PURE env-bootstrap resolver, so no inlined module writes
+ * to stdout on launch; the build fails closed if the env-bootstrap CLI banner ever
+ * reappears in the produced bundle (see `assertBundleBannerFree`).
  */
-function bundleFixtureServer(repoRoot: string, entry: string): string {
+export function bundleFixtureServer(repoRoot: string, entry: string): string {
   const relEntry = toPosix(relative(repoRoot, entry));
   let out: Buffer;
   try {
@@ -323,6 +364,11 @@ function bundleFixtureServer(repoRoot: string, entry: string): string {
   if (text.includes("\r")) {
     throw new BuildError("server-bundle-failed", `the fixture MCP server bundle (${relEntry}) contained CR bytes`);
   }
+  // A bundled module must never write to the server's stdout on launch: the stdout
+  // channel carries only JSON-RPC. The fixture server inlines only the PURE
+  // env-bootstrap resolver (no CLI side effect), so fail closed if the env-bootstrap
+  // CLI banner ever reappears in the produced bundle (see `assertBundleBannerFree`).
+  assertBundleBannerFree(text, relEntry);
   return text;
 }
 
