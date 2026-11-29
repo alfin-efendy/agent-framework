@@ -1,0 +1,239 @@
+// Offline unit tests for the exit-gate orchestrator (spec section 16; plan task
+// T12). The acceptance runner is STUBBED with synthetic results — no real host, no
+// model, no live boundary — and the report writer is captured in memory.
+
+import { describe, expect, test } from "bun:test";
+import { executeGate } from "./lib/run-gate.ts";
+import {
+  checksFromResults,
+  computeEvidenceDigest,
+  gitRevision,
+  hostString,
+  readPins,
+} from "./lib/report.ts";
+import type { ReviewSource } from "./lib/review.ts";
+import { repoRoot } from "../../scripts/env-bootstrap.ts";
+import { GATE_IDS, fail, gateResult, pass, unsupported, type GateResult } from "../acceptance/lib/types.ts";
+import type { AcceptanceRun } from "../acceptance/run.ts";
+import type { GateReport } from "@afw/schemas";
+
+const ROOT = repoRoot();
+
+/** A synthetic all-pass set of five gate results. */
+function allPass(): GateResult[] {
+  return GATE_IDS.map((id) => gateResult(id, `gate ${id}`, [pass("leg", "established")]));
+}
+
+/** A synthetic all-unsupported set (this host's honest outcome). */
+function allUnsupported(): GateResult[] {
+  return GATE_IDS.map((id) =>
+    gateResult(id, `gate ${id}`, [unsupported("boundary", "unprovisioned", "no AFW_ACCEPTANCE_BOUNDARY / harness")]),
+  );
+}
+
+/** Wrap results as the AcceptanceRun the runner would return. */
+function stubRun(results: GateResult[]): AcceptanceRun {
+  return {
+    results,
+    selected: [...GATE_IDS],
+    probeSummary: { boundaryEnforceable: false, boundaryReason: "synthetic", claude: "absent", opencode: "absent" },
+  };
+}
+
+/** The revision + evidence digest executeGate will compute for the given results. */
+function binding(results: GateResult[]): { revision: string; digest: string } {
+  const revision = gitRevision(ROOT);
+  const pins = readPins(ROOT);
+  const host = hostString();
+  const checks = checksFromResults(results);
+  const digest = computeEvidenceDigest({ revision, host, pins, checks });
+  return { revision, digest };
+}
+
+/** A supplied review source carrying a raw handoff. */
+function supplied(raw: unknown): ReviewSource {
+  return { supplied: true, path: "review.json", raw };
+}
+
+/** An accepted (independent, fresh, pass) review bound to these results. */
+function acceptedReview(results: GateResult[]): ReviewSource {
+  const { revision, digest } = binding(results);
+  return supplied({
+    reviewerModelFamily: "gpt-6.2-astra",
+    observedReviewerIdentity: "codex-cli reviewer",
+    producerIdentity: "claude-opus-4-8",
+    verdict: "pass",
+    boundRevision: revision,
+    boundEvidenceDigest: digest,
+  });
+}
+
+/** Run executeGate against the real repo (CI assertion passes) with a captured writer. */
+async function runGate(results: GateResult[], reviewSource: ReviewSource, runAcceptanceOverride?: () => Promise<AcceptanceRun>) {
+  const captured = new Map<string, string>();
+  const exec = await executeGate({
+    runAcceptance: runAcceptanceOverride ?? (async () => stubRun(results)),
+    repoRoot: ROOT,
+    reviewSource,
+    reportPath: "gate-report.json",
+    producerIdentity: "afw producer (Opus/Claude family)",
+    producerFamily: "anthropic",
+    writeFile: (p, c) => captured.set(p, c),
+  });
+  return { exec, captured };
+}
+
+describe("a synthetic all-pass run with an accepted review passes and emits a valid report", () => {
+  test("exit 0, schema-valid gate-report.json written, independent verification accepted", async () => {
+    const results = allPass();
+    const { exec, captured } = await runGate(results, acceptedReview(results));
+    expect(exec.code).toBe(0);
+    expect(exec.reportWritten).toBe(true);
+    expect(exec.reviewDecision.accepted).toBe(true);
+
+    const written = captured.get("gate-report.json");
+    expect(written).toBeDefined();
+    const report = JSON.parse(written!) as GateReport;
+    expect(report.checks).toHaveLength(5);
+    expect(report.checks.every((c) => c.outcome === "pass")).toBe(true);
+    expect(report.independentVerification.verdict).toBe("pass");
+    expect(report.emitters.delivered).toContain("portable");
+    expect(report.emitters.delivered).toContain("opencode");
+
+    // The report passes the gate-report schema (executeGate validated it before writing).
+    const { validateGateReport } = await import("./lib/report.ts");
+    expect(validateGateReport(report).ok).toBe(true);
+
+    // Five per-gate lines + the independent-verification line are printed.
+    for (const id of GATE_IDS) expect(exec.lines.some((l) => l.startsWith(`${id}  `))).toBe(true);
+    expect(exec.lines.some((l) => /^independent verification: accepted:/.test(l))).toBe(true);
+  });
+});
+
+describe("a forced single-check failure exits non-zero and marks exactly that line", () => {
+  test("G-C failed => exit 1, only the G-C line is FAILED, no report written", async () => {
+    const results = allPass();
+    results[2] = gateResult("G-C", "gate G-C", [fail("boundary", "a prohibited op was PERMITTED")]);
+    const { exec } = await runGate(results, acceptedReview(results));
+    expect(exec.code).toBe(1);
+    expect(exec.checksOutcome).toBe("fail");
+    expect(exec.reportWritten).toBe(false);
+
+    const gcLine = exec.lines.find((l) => l.startsWith("G-C  "));
+    expect(gcLine).toMatch(/FAIL/);
+    for (const id of ["G-A", "G-B", "G-D", "G-E"]) {
+      expect(exec.lines.find((l) => l.startsWith(`${id}  `))).not.toMatch(/FAIL/);
+    }
+  });
+});
+
+describe("each independent-verification rejection fails closed with its own message", () => {
+  test("ABSENT review (all-pass) => exit 1, refuse, no report", async () => {
+    const results = allPass();
+    const { exec } = await runGate(results, { supplied: false });
+    expect(exec.code).toBe(1);
+    expect(exec.reportWritten).toBe(false);
+    expect(exec.lines.join("\n")).toMatch(/independent verification: rejected: absent/);
+  });
+
+  test("SAME model family review => exit 1, refuse", async () => {
+    const results = allPass();
+    const { revision, digest } = binding(results);
+    const review = supplied({
+      reviewerModelFamily: "claude-opus-4-8",
+      observedReviewerIdentity: "a claude reviewer",
+      producerIdentity: "claude-opus-4-8",
+      verdict: "pass",
+      boundRevision: revision,
+      boundEvidenceDigest: digest,
+    });
+    const { exec } = await runGate(results, review);
+    expect(exec.code).toBe(1);
+    expect(exec.lines.join("\n")).toMatch(/same model family/);
+  });
+
+  test("STALE review (revision mismatch) => exit 1, refuse", async () => {
+    const results = allPass();
+    const { digest } = binding(results);
+    const review = supplied({
+      reviewerModelFamily: "gpt-6.2-astra",
+      observedReviewerIdentity: "codex",
+      producerIdentity: "claude-opus",
+      verdict: "pass",
+      boundRevision: "0000000deadbeef",
+      boundEvidenceDigest: digest,
+    });
+    const { exec } = await runGate(results, review);
+    expect(exec.code).toBe(1);
+    expect(exec.lines.join("\n")).toMatch(/stale review.*boundRevision/);
+  });
+
+  test("STALE review (digest mismatch) => exit 1, refuse", async () => {
+    const results = allPass();
+    const { revision } = binding(results);
+    const review = supplied({
+      reviewerModelFamily: "gpt-6.2-astra",
+      observedReviewerIdentity: "codex",
+      producerIdentity: "claude-opus",
+      verdict: "pass",
+      boundRevision: revision,
+      boundEvidenceDigest: "sha256:" + "0".repeat(64),
+    });
+    const { exec } = await runGate(results, review);
+    expect(exec.code).toBe(1);
+    expect(exec.lines.join("\n")).toMatch(/stale review.*boundEvidenceDigest/);
+  });
+
+  test("FAILED verdict review => exit 1, refuse", async () => {
+    const results = allPass();
+    const { revision, digest } = binding(results);
+    const review = supplied({
+      reviewerModelFamily: "gpt-6.2-astra",
+      observedReviewerIdentity: "codex",
+      producerIdentity: "claude-opus",
+      verdict: "fail",
+      boundRevision: revision,
+      boundEvidenceDigest: digest,
+    });
+    const { exec } = await runGate(results, review);
+    expect(exec.code).toBe(1);
+    expect(exec.lines.join("\n")).toMatch(/failed verdict/);
+  });
+});
+
+describe("honest non-pass and structural outcomes", () => {
+  test("all-unsupported with no review => exit 3 (honest non-pass), no report", async () => {
+    const results = allUnsupported();
+    const { exec } = await runGate(results, { supplied: false });
+    expect(exec.code).toBe(3);
+    expect(exec.checksOutcome).toBe("unsupported");
+    expect(exec.reportWritten).toBe(false);
+  });
+
+  test("all-unsupported WITH a supplied-but-bad review => exit 1 (active refuse)", async () => {
+    const results = allUnsupported();
+    const { exec } = await runGate(results, supplied({ reviewerModelFamily: "claude", observedReviewerIdentity: "x", producerIdentity: "y", verdict: "pass", boundRevision: "z", boundEvidenceDigest: "w" }));
+    expect(exec.code).toBe(1);
+  });
+
+  test("a structural GateRegistryError => exit 2", async () => {
+    const throwing = async (): Promise<AcceptanceRun> => {
+      const err = new Error("missing gate id(s): G-E");
+      err.name = "GateRegistryError";
+      throw err;
+    };
+    const { exec } = await runGate(allPass(), { supplied: false }, throwing);
+    expect(exec.code).toBe(2);
+    expect(exec.checksOutcome).toBe("structural");
+  });
+
+  test("a short result set (missing a gate) => exit 2 (structural)", async () => {
+    const short = async (): Promise<AcceptanceRun> => ({
+      results: allPass().slice(0, 4),
+      selected: [...GATE_IDS],
+      probeSummary: { boundaryEnforceable: false, boundaryReason: "synthetic", claude: "absent", opencode: "absent" },
+    });
+    const { exec } = await runGate(allPass(), acceptedReview(allPass()), short);
+    expect(exec.code).toBe(2);
+  });
+});
