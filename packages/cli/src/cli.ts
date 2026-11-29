@@ -8,6 +8,7 @@
 // offline with the `fake` driver and a git test double; this entry is the real
 // wiring the Windows acceptance runner exercises.
 
+import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import {
   FakeDriver,
@@ -20,7 +21,7 @@ import {
   type Grant,
 } from "@afw/workflow";
 import { bootstrapEnv, repoRoot } from "../../../scripts/env-bootstrap.ts";
-import { Cli, type CallerChannel } from "./runner.ts";
+import { Cli } from "./runner.ts";
 
 /**
  * The real ACP transport (to a live `opencode acp` session) is itself UNIMPLEMENTED in
@@ -43,20 +44,13 @@ const unimplementedAcpTransport: AcpTransport = {
   },
 };
 
-/**
- * Select the control channel this invocation speaks on from its LAUNCH CONTEXT, not by
- * granting trusted-control to every invocation (review runtime-r3 #5). A parent-bound
- * worker is spawned by the supervisor with the parent-run marker (`AFW_PARENT_RUN_ID`)
- * injected into its environment; such an invocation routes through the `child-worker`
- * child-creation endpoint (where a missing/invalid credential is refused at the
- * receiver, and no owner-token lookup is granted). A genuine same-OS-user invocation
- * carries no parent-run marker and is `trusted-control`. (A confined worker that strips
- * its injected marker to appear trusted is prevented by the OS boundary itself, which
- * is honestly deferred in Phase 0; the receiver-side credential check and owner-token
- * restriction still fail-close every worker control verb.)
- */
-function resolveCallerChannel(env: Record<string, string | undefined>): CallerChannel {
-  return env["AFW_PARENT_RUN_ID"] !== undefined ? "child-worker" : "trusted-control";
+/** Load the operator-provisioned verifier from trusted repository metadata. */
+function readControlCredentialDigest(root: string): string | undefined {
+  try {
+    return readFileSync(path.join(root, ".git", "afw-control.sha256"), "utf8").trim();
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -70,20 +64,24 @@ function resolveProjectPolicy(root: string): Grant | string {
 }
 
 async function main(): Promise<void> {
+  // The presentation value is scoped to this receiver and must not reach a
+  // driver, launcher or git subprocess through inheritance.
+  const credential = process.env.AFW_CONTROL_CREDENTIAL;
+  delete process.env.AFW_CONTROL_CREDENTIAL;
+  const worker = process.env.AFW_PARENT_RUN_ID !== undefined || process.env.AFW_CHILD_CREDENTIAL !== undefined;
+
   const env = bootstrapEnv();
   // Use the repository-root resolver (physical path, correct on Windows) rather
   // than a file URL's pathname, which prefixes a drive letter with a slash.
   const root = repoRoot();
+  const controlCredentialDigest = worker || !credential ? undefined : readControlCredentialDigest(root);
   const cli = new Cli({
     workRoot: env.workRoot,
     repoDir: root,
-    // The channel is selected from the LAUNCH CONTEXT, not granted to every invocation
-    // (review runtime-r3 #5): a same-OS-user invocation (no parent-run marker) is
-    // `trusted-control` with `--grant` as its own authority; a parent-bound worker
-    // (carrying the injected parent-run marker) is `child-worker` and reaches the
-    // supervisor through the child-creation endpoint, authenticated at the receiver,
-    // never as a fresh top-level caller (section 9.4).
-    callerChannel: resolveCallerChannel(process.env),
+    // Worker hints can narrow the route. This process has no connection to
+    // the supervisor that issued the worker credential.
+    ...(worker ? { callerChannel: "child-worker", childReceiverAvailable: false } : {}),
+    ...(controlCredentialDigest === undefined ? {} : { controlCredentialDigest }),
     projectPolicy: resolveProjectPolicy(root),
     drivers: {
       fake: new FakeDriver(),
@@ -96,7 +94,7 @@ async function main(): Promise<void> {
     targetsDir: path.join(root, "targets"),
     tempDir: env.dirs.tmp,
   });
-  const result = await cli.exec(process.argv.slice(2));
+  const result = await cli.exec(process.argv.slice(2), credential);
   process.exit(result.code);
 }
 

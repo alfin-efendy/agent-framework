@@ -1,37 +1,15 @@
 // G-A — install into two harnesses, proving precedence, header delivery and hook
 // enforcement (spec section 16, G-A; section 5.2; plan task T11).
 //
-// A read-only `afw build --check` drift check against the COMMITTED `targets/`
-// (never regenerated), then, per host, the four loader-contract facts proven THROUGH
-// THE REAL HOST, offline (no paid model, no cloud login — each host is pointed at the
-// scripted OFFLINE provider in a fully isolated home):
-//   - Precedence: TWO independently-loadable plugins are registered (the generated
-//     plugin + a COMPLETE competitor with a distinct losing token/entrypoint); the
-//     host resolves which entrypoint wins. With BOTH enabled the host selects the
-//     GENERATED entrypoint; DISABLING it flips the SAME host to the competitor's
-//     entrypoint — a real precedence resolution, never a version-field swap in one dir.
-//   - Header delivery: the recorded non-secret MCP protocol/version header is compared
-//     for EQUALITY against the independently-expected host identity + protocol (the
-//     client version equals the version probed from the binary itself).
-//   - Reachability: (Claude) a valid STRUCTURED proof_ping evidence result joined to
-//     its tool-use id and hash — a model-issued ping; (OpenCode) the host's MCP
-//     connect + its three-tool enumeration (spec 5.2 "the MCP server is reachable").
-//   - Hook: EXACTLY ONE hook-sourced denial of the prohibited out-of-worktree write,
-//     the sentinel unchanged, and a checker receipt bound to the installed artifact.
+// After checking the committed targets for drift, G-A drives both real hosts
+// against an offline provider. Claude selects the installed proof skill over
+// a user-settings competitor. OpenCode exposes the winner through a storage
+// key. Each host must select its competitor when the winner is disabled.
 //
-// These live facts are proven by REUSING the loader-conformance suite's GENUINE
-// offline host drives (`tests/conformance/loader/host-claude.ts`,
-// `host-opencode.ts`): the same real competitor-plugin registration, baseline flip,
-// header equality and result-correlation the reviewer referenced. OpenCode is NOT
-// blanket-unsupported — its precedence, header, reachability and hook facts ARE
-// provable offline through the local provider; only the MODEL-ISSUED proof_ping is a
-// genuine OpenCode limitation (routed through Code Mode after a headless run's tool
-// catalog is built), recorded honestly as `unsupported`.
-//
-// Separately, the shipped committed MCP server + checker are proven OFFLINE (without
-// any host), so the delivered artifacts hold even where the host is absent. A host
-// whose binary is ABSENT makes its live facts `unsupported`; a present host that fails
-// a fact is a FAIL — never a silent or faked pass.
+// Each host supplies its own MCP header, reachability and hook observations.
+// The Claude proof invocation must return a checked line count. The OpenCode
+// model-ping and skill-lookup legs record the availability observed in-session.
+// Separate offline checks exercise each target's shipped server and checker.
 
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -42,7 +20,7 @@ import { connectCommittedServer } from "../lib/mcp.ts";
 import { runCommittedNode } from "../lib/exec.ts";
 import { gateResult, pass, fail, unsupported, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
 import { driveClaude } from "../../conformance/loader/host-claude.ts";
-import { driveOpencode } from "../../conformance/loader/host-opencode.ts";
+import { driveOpencode, type classifyModelPing } from "../../conformance/loader/host-opencode.ts";
 import type { HostOutcome, LoaderFacts } from "../../conformance/loader/_loader.ts";
 
 const SUITE_ID = "g-a";
@@ -208,10 +186,9 @@ async function headerAndReachabilityLeg(host: string, targetId: "portable" | "op
 /** The four loader facts described for the report, in evaluation order. */
 const FACT_DESCRIPTIONS: Record<keyof LoaderFacts, string> = {
   precedence:
-    "precedence RESOLUTION between two independently-loadable plugins (the generated entrypoint wins with BOTH enabled; " +
-    "disabling it flips the SAME host to the competitor's distinct entrypoint) — not a version-field swap in one directory",
+    "the generated Claude plugin wins over the user-settings competitor, and disabling the generated plugin selects the competitor",
   header: "non-secret MCP header EQUALITY vs the expected host identity + protocol (client version == the binary's probed version)",
-  reachability: "the installed MCP server reachable through the host (the result joined to its tool-use id + hash where the host issues it)",
+  reachability: "the installed MCP server returned verified ping evidence joined to its tool-use ID and sentinel hash",
   hook: "EXACTLY ONE hook-sourced denial of the prohibited out-of-worktree write (sentinel unchanged; checker receipt bound to the installed artifact)",
 };
 
@@ -221,16 +198,21 @@ const FACT_DESCRIPTIONS: Record<keyof LoaderFacts, string> = {
  * carrying the drive's reason. A present host that proved a fact is a GENUINE pass.
  */
 function loaderFactLegs(prefix: string, outcome: HostOutcome, factNames: readonly (keyof LoaderFacts)[]): Leg[] {
+  const descriptions = outcome.host === "OpenCode" ? {
+    ...FACT_DESCRIPTIONS,
+    precedence: "the shared OpenCode storage key holds the generated plugin token with both plugins enabled and the competitor token with the generated plugin disabled",
+    reachability: "the OpenCode MCP client connected to the installed server and enumerated its three tools",
+  } : FACT_DESCRIPTIONS;
   if (outcome.status === "unsupported") {
     const reason = `${outcome.reason}${outcome.remedyCommand ? ` — provision: ${outcome.remedyCommand}` : ""}`;
     return factNames.map((name) =>
-      unsupported(`${prefix}-${name}`, `${FACT_DESCRIPTIONS[name]} — the real ${outcome.host} host is absent/unsupported on this host`, reason),
+      unsupported(`${prefix}-${name}`, `${descriptions[name]} — the real ${outcome.host} host is absent/unsupported on this host`, reason),
     );
   }
   return factNames.map((name) =>
     outcome.facts[name]
-      ? pass(`${prefix}-${name}`, `${FACT_DESCRIPTIONS[name]} — proven THROUGH the REAL ${outcome.host} host offline${outcome.version ? ` (${outcome.version})` : ""}`)
-      : fail(`${prefix}-${name}`, `${FACT_DESCRIPTIONS[name]} — NOT proven through the real ${outcome.host} host: ${outcome.reason}`),
+      ? pass(`${prefix}-${name}`, `${descriptions[name]} — proven through ${outcome.host} offline${outcome.version ? ` (${outcome.version})` : ""}`)
+      : fail(`${prefix}-${name}`, `${descriptions[name]} — the ${outcome.host} drive failed: ${outcome.reason}`),
   );
 }
 
@@ -241,46 +223,50 @@ function loaderFactLegs(prefix: string, outcome: HostOutcome, factNames: readonl
  */
 async function claudeLiveLegs(): Promise<Leg[]> {
   const outcome = await driveClaude();
-  return loaderFactLegs("claude-live", outcome, ["precedence", "header", "reachability", "hook"]);
+  const legs = loaderFactLegs("claude-live", outcome, ["precedence", "header", "reachability", "hook"]);
+  const entry = outcome.evidence["entrypoint"] as {
+    invocations: number; skillLoaded: boolean; artifactRead: boolean; checkerVerified: boolean;
+    result: { lines: number } | null; artifactDigest: string;
+  } | undefined;
+  if (outcome.status === "unsupported") {
+    legs.push(unsupported("claude-live-entrypoint", "The host binary is unavailable for the proof skill drive.", outcome.reason));
+  } else if (entry?.invocations === 1 && entry.skillLoaded && entry.artifactRead && entry.checkerVerified && entry.result) {
+    legs.push(pass("claude-live-entrypoint", `Claude invoked the installed afw:proof skill once and reported ${entry.result.lines} lines. The installed checker verified the count through the host and independently against ${entry.artifactDigest}.`));
+  } else {
+    legs.push(fail("claude-live-entrypoint", outcome.reason || "The installed proof skill invocation or checked host result was missing."));
+  }
+  return legs;
 }
 
-/**
- * The OpenCode side: the real `opencode` host drives precedence, header, reachability
- * (mcp-connect + 3-tool enumeration) and hook offline through the LOCAL provider
- * (OpenCode is NOT blanket-unsupported, review acceptance #4), reusing the loader
- * suite's genuine drive. The ONE honest limitation is the MODEL-ISSUED proof_ping /
- * ACP result-tool — genuinely not obtainable in OpenCode's headless run mode — which
- * is recorded separately as `unsupported`.
- */
+/** Use the same live observations for the loader facts, model ping and skill lookup. */
 async function opencodeLiveLegs(): Promise<Leg[]> {
-  const outcome = await driveOpencode();
+  return opencodeLegs(await driveOpencode());
+}
+
+export function opencodeLegs(outcome: HostOutcome): Leg[] {
   const legs = loaderFactLegs("opencode-live", outcome, ["precedence", "header", "reachability", "hook"]);
-  // The model-issued ping is classified by the OpenCode driver from the advertised tool
-  // catalog + the ISSUED call + its CORRELATED result (review acceptance-r3 #7): tool
-  // unavailable → unsupported; an issued call with an errored/malformed result → FAIL; a
-  // valid structured result → pass. It is never a sentinel/hash substring of stdout.
-  const modelPing = (outcome.evidence["reachability"] as { modelPing?: { classification?: "pass" | "fail" | "unsupported"; advertised?: boolean; issued?: boolean; correlated?: string } } | undefined)?.modelPing;
-  const classification = outcome.status === "unsupported" ? "host-absent" : (modelPing?.classification ?? "unsupported");
-  if (classification === "host-absent") {
-    legs.push(
-      unsupported(
-        "opencode-live-model-ping",
-        "a MODEL-ISSUED proof_ping through the real OpenCode host — the real OpenCode host is absent/unsupported on this host",
-        `${outcome.reason}${outcome.remedyCommand ? ` — provision: ${outcome.remedyCommand}` : ""}`,
-      ),
-    );
-  } else if (classification === "pass") {
-    legs.push(pass("opencode-live-model-ping", `the real OpenCode host ISSUED a model proof_ping (advertised in its tool catalog) whose CORRELATED result carried the sentinel + its SHA-256 (obtained live)`));
-  } else if (classification === "fail") {
-    legs.push(fail("opencode-live-model-ping", `the real OpenCode host ISSUED a model proof_ping but its CORRELATED result errored or carried no valid structured evidence (advertised=${modelPing?.advertised}, issued=${modelPing?.issued}, correlated=${modelPing?.correlated}) — a present, issued call with a bad result is a FAIL`));
+  const reachability = outcome.evidence["reachability"] as { modelPing?: ReturnType<typeof classifyModelPing> } | undefined;
+  const ping = reachability?.modelPing;
+  const pingLeg = "opencode-live-model-ping";
+  if (outcome.status === "unsupported") {
+    legs.push(unsupported(pingLeg, "The host binary is unavailable for the ping drive.", outcome.reason));
+  } else if (outcome.status === "failed" || !ping) {
+    legs.push(fail(pingLeg, outcome.reason || "The drive did not produce a ping classification."));
+  } else if (ping.classification === "pass" && ping.advertised && ping.issued && ping.correlated === "valid" &&
+      ping.callID && ping.callID === ping.resultCallID) {
+    legs.push(pass(pingLeg, `The advertised ${ping.name} call ${ping.callID} returned verified structured ping evidence.`));
+  } else if (ping.classification === "unsupported" && ping.catalogObserved && ping.advertised === false &&
+      ping.issued === false && ping.correlated === "none") {
+    legs.push(unsupported(pingLeg, "The observed model catalogs contained no direct proof_ping tool and the provider issued no such call.",
+      "The headless OpenCode run did not expose the installed MCP ping to the model."));
   } else {
-    legs.push(
-      unsupported(
-        "opencode-live-model-ping",
-        `a MODEL-ISSUED proof_ping through the real OpenCode host: proof_ping was not advertised in the model's tool catalog / not issued (advertised=${modelPing?.advertised}, issued=${modelPing?.issued}) — OpenCode exposes external/injected MCP tools only through Code Mode, AFTER a headless run's tool catalog is built, so a direct model-issued ping is genuinely not obtainable in this run mode (precedence/header/reachability/hook ARE proven above)`,
-        "the model-issued proof_ping requires a run mode OpenCode does not offer for external MCP tools (Code Mode routes them after the tool catalog is built); it is genuinely not obtainable offline in headless run mode",
-      ),
-    );
+    legs.push(fail(pingLeg, `OpenCode ping evidence was incomplete or invalid (advertised=${ping.advertised}, issued=${ping.issued}, correlated=${ping.correlated}).`));
+  }
+  const skill = outcome.evidence["entrypoint"] as { unavailable?: boolean; reason?: string } | undefined;
+  if (outcome.status === "unsupported" || (outcome.status === "pass" && skill?.unavailable && skill.reason)) {
+    legs.push(unsupported("opencode-live-entrypoint", "The installed proof entrypoint could not be invoked in this headless run.", skill?.reason || outcome.reason));
+  } else {
+    legs.push(fail("opencode-live-entrypoint", outcome.reason || "No checked proof entrypoint result or demonstrated absence was observed."));
   }
   return legs;
 }

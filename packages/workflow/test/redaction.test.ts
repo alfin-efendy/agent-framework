@@ -105,7 +105,8 @@ describe("capability token redaction in workflow diagnostics (finding #8)", () =
           opId: req.opId,
           outcome: "failure",
           failure: makeErrorEnvelope({
-            code: "driver-leak",
+            code: `driver-${this.seen}`,
+            details: { nested: [{ [this.seen!]: this.seen }] },
             message: `the driver failed; token=${this.seen}`,
             remediation: `retry presenting token=${this.seen}`,
             retriable: true,

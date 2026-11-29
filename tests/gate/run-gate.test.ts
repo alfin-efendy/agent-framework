@@ -36,7 +36,7 @@ function stubRun(results: GateResult[]): AcceptanceRun {
   return {
     results,
     selected: [...GATE_IDS],
-    probeSummary: { boundaryEnforceable: false, boundaryReason: "synthetic", claude: "absent", opencode: "absent" },
+    probeSummary: { boundaryPolicyVerified: true, boundaryReason: "synthetic", claude: "absent", opencode: "absent" },
   };
 }
 
@@ -46,7 +46,7 @@ function binding(results: GateResult[]): { revision: string; digest: string } {
   const pins = readPins(ROOT);
   const host = hostString();
   const checks = checksFromResults(results);
-  const digest = computeEvidenceDigest({ revision, host, pins, checks });
+  const digest = computeEvidenceDigest({ revision, host, pins, checks, boundaryPolicyVerified: true });
   return { revision, digest };
 }
 
@@ -82,6 +82,19 @@ async function runGate(results: GateResult[], reviewSource: ReviewSource, runAcc
   });
   return { exec, captured };
 }
+
+test("a failed offline probe overrides unsupported gates and invalidates previous sign-off evidence", async () => {
+  const results = allUnsupported();
+  const run = stubRun(results);
+  const failed = { ...run, probeSummary: { ...run.probeSummary, boundaryPolicyVerified: false } };
+  const { exec } = await runGate(results, { supplied: false }, async () => failed);
+  expect(exec.code).toBe(1);
+  expect(exec.checksOutcome).toBe("fail");
+  expect(exec.lines.join("\n")).toMatch(/offline denial-policy check failed/i);
+  const reviewed = await runGate(results, acceptedReview(results), async () => failed);
+  expect(reviewed.exec.reviewDecision.accepted).toBe(false);
+  expect(reviewed.exec.reportWritten).toBe(false);
+});
 
 describe("a synthetic all-pass run with an accepted review passes and emits a valid report", () => {
   test("exit 0, schema-valid gate-report.json written, independent verification accepted", async () => {
@@ -231,7 +244,7 @@ describe("honest non-pass and structural outcomes", () => {
     const short = async (): Promise<AcceptanceRun> => ({
       results: allPass().slice(0, 4),
       selected: [...GATE_IDS],
-      probeSummary: { boundaryEnforceable: false, boundaryReason: "synthetic", claude: "absent", opencode: "absent" },
+      probeSummary: { boundaryPolicyVerified: true, boundaryReason: "synthetic", claude: "absent", opencode: "absent" },
     });
     const { exec } = await runGate(allPass(), acceptedReview(allPass()), short);
     expect(exec.code).toBe(2);

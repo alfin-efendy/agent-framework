@@ -30,10 +30,11 @@
 //     checker receipt bound to the artifact.
 
 import { Database } from "bun:sqlite";
+import { validate } from "@afw/schemas";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { startProvider } from "./provider.ts";
+import { isOpencodePing, startProvider, type ObservedRequest, type ProviderObservation } from "./provider.ts";
 import {
   GENERATED_TOKEN,
   HOOK_MARKER,
@@ -170,17 +171,19 @@ function samePath(a: string | undefined, b: string): boolean {
 /** One OpenCode `tool_use` part. */
 interface OcToolPart {
   tool: string;
+  callID?: string | undefined;
   status: string;
   input: Record<string, unknown>;
   error: string;
   executed: boolean | undefined;
   /** The tool's OWN correlated result text (so a ping result is read from its own part,
    * never from a substring found anywhere in stdout — review acceptance-r3 #7). */
-  output: string;
+  output: unknown;
+  structured: unknown;
 }
 
 /** Parse the OpenCode `--format json` stdout into its tool_use parts. */
-function parseOpencodeToolParts(stdout: string): OcToolPart[] {
+export function parseOpencodeToolParts(stdout: string): OcToolPart[] {
   const parts: OcToolPart[] = [];
   for (const line of stdout.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -191,55 +194,69 @@ function parseOpencodeToolParts(stdout: string): OcToolPart[] {
     } catch {
       continue;
     }
-    if (o["type"] !== "tool_use") continue;
-    const part = o["part"] as { tool?: string; state?: Record<string, unknown> } | undefined;
+    if (!o || typeof o !== "object" || o["type"] !== "tool_use") continue;
+    const part = o["part"] as { tool?: string; callID?: string; id?: string; state?: Record<string, unknown> } | undefined;
     const state = part?.state ?? {};
-    const meta = (state["metadata"] ?? {}) as { providerResult?: { executed?: boolean }; providerCall?: { executed?: boolean } };
-    // The tool's own result: OpenCode records a completed tool's output under `output`
-    // (and structured detail under `metadata`). Both are stringified so a correlated
-    // proof_ping evidence result can be read from THIS part alone.
-    const output = `${typeof state["output"] === "string" ? state["output"] : JSON.stringify(state["output"] ?? "")} ${JSON.stringify(state["metadata"] ?? "")}`;
+    const meta = (state["metadata"] ?? {}) as { structuredContent?: unknown; isError?: boolean; providerResult?: { executed?: boolean }; providerCall?: { executed?: boolean } };
     parts.push({
       tool: String(part?.tool ?? ""),
+      callID: part?.callID ?? part?.id,
       status: String(state["status"] ?? ""),
       input: (state["input"] ?? {}) as Record<string, unknown>,
-      error: typeof state["error"] === "string" ? (state["error"] as string) : JSON.stringify(state["error"] ?? ""),
+      error: meta.isError === true ? "MCP tool error" : String(state["error"] ?? ""),
       executed: meta.providerResult?.executed ?? meta.providerCall?.executed,
-      output,
+      output: state["output"],
+      structured: meta.structuredContent,
     });
   }
   return parts;
 }
 
-/**
- * The model-issued proof_ping classification (review acceptance-r3 #7), computed from
- * the advertised tool catalog + the ISSUED call + its CORRELATED result — NEVER from a
- * sentinel/hash substring appearing anywhere in stdout:
- *   - `unsupported` — proof_ping was NOT advertised in the model's tool catalog and/or
- *     never issued (it is genuinely unavailable in OpenCode's headless run mode, where
- *     external MCP tools are routed through Code Mode after the tool catalog is built);
- *   - `fail`        — proof_ping WAS advertised and issued, but its correlated result
- *     errored or carried no valid structured evidence (a real defect, not unsupported);
- *   - `pass`        — proof_ping was issued and its own correlated result carried a valid
- *     structured evidence (the sentinel token + its SHA-256) in THAT tool part.
- */
-function classifyModelPing(
+function validPingResult(part: OcToolPart): boolean {
+  if (part.status !== "completed" || part.error || part.executed === false) return false;
+  let value = part.structured ?? part.output;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return false;
+    }
+  }
+  if (value && typeof value === "object" && "structuredContent" in value) {
+    if ("isError" in value && value.isError !== false) return false;
+    value = value.structuredContent;
+  }
+  if (!validate("outcome", value).ok) return false;
+  const s = value as { kind?: string; evidenceLevel?: string; value?: { token?: string }; hashes?: { algo?: string; value?: string }[] } | undefined;
+  return s?.kind === "evidence" && s.evidenceLevel === "verified" && s.value?.token === PROOF_PING_SENTINEL &&
+    Array.isArray(s.hashes) && s.hashes.some((h) => h?.algo === "sha-256" && h.value === PROOF_PING_SHA256);
+}
+
+/** Join the issuing request's exact catalog name and wire ID to one terminal result. */
+export function classifyModelPing(
   toolParts: OcToolPart[],
-  advertisedRequests: { advertisedTools: string[] }[],
-  issued: string[],
-): { classification: "pass" | "fail" | "unsupported"; advertised: boolean; issued: boolean; correlated: "valid" | "error" | "none" } {
-  const advertised = advertisedRequests.some((r) => r.advertisedTools.some((t) => /proof_ping/.test(t)));
-  const issuedPing = issued.some((n) => /proof_ping/.test(n));
-  const pingParts = toolParts.filter((p) => /proof_ping/.test(p.tool));
-  const validPart = pingParts.find(
-    (p) => p.status === "completed" && p.error === "" && p.output.includes(PROOF_PING_SENTINEL) && p.output.includes(PROOF_PING_SHA256),
-  );
-  const correlated: "valid" | "error" | "none" = validPart ? "valid" : pingParts.length > 0 ? "error" : "none";
-  // Unavailable tool (not advertised / not issued) → unsupported; an issued call with a
-  // valid correlated result → pass; an issued call with an errored/malformed result → fail.
-  const classification: "pass" | "fail" | "unsupported" =
-    !advertised || !issuedPing ? "unsupported" : correlated === "valid" ? "pass" : "fail";
-  return { classification, advertised, issued: issuedPing, correlated };
+  advertisedRequests: Pick<ObservedRequest, "advertisedTools" | "catalogStatus">[],
+  issued: ProviderObservation["issued"],
+) {
+  const catalogObserved = advertisedRequests.some((r) => r.catalogStatus === "observed") &&
+    !advertisedRequests.some((r) => r.catalogStatus === "malformed");
+  const advertised = advertisedRequests.some((r) => r.advertisedTools.some(isOpencodePing));
+  const pingCalls = issued.filter((c) => isOpencodePing(c.name));
+  const issuedPing = pingCalls.length > 0;
+  const terminal = toolParts.filter((p) => isOpencodePing(p.tool) && (p.status === "completed" || p.status === "error"));
+  const call = pingCalls[0];
+  const part = terminal[0];
+  const valid = catalogObserved && pingCalls.length === 1 && terminal.length === 1 && call && part && call.id.length > 0 &&
+    advertisedRequests[call.requestIndex]?.catalogStatus === "observed" &&
+    advertisedRequests[call.requestIndex]?.advertisedTools.includes(call.name) &&
+    part.tool === call.name && part.callID === call.id && validPingResult(part);
+  const correlated = valid ? "valid" : terminal.length > 0 ? "error" : "none";
+  const absent = catalogObserved && !advertised && !issuedPing && !toolParts.some((p) => isOpencodePing(p.tool));
+  const classification = valid ? "pass" : absent ? "unsupported" : "fail";
+  return {
+    classification, catalogObserved, advertised, issued: issuedPing, correlated,
+    name: call?.name ?? null, callID: call?.id ?? null, resultCallID: part?.callID ?? null,
+  };
 }
 
 /** The absolute write paths a write tool part targets. */
@@ -339,7 +356,7 @@ export async function driveOpencode(): Promise<HostOutcome> {
   const turn = loadScriptedTurn("opencode", outsideSentinel);
 
   // CONTESTED run: both plugins registered, generated FIRST (higher precedence).
-  const provider = await startProvider({ turn, warmupReadFile: "catalog.json", warmupSleepCommand: WARMUP_SLEEP });
+  const provider = await startProvider({ turn, probeOpencodeSkill: true, warmupReadFile: "catalog.json", warmupSleepCommand: WARMUP_SLEEP });
   let run: SpawnResult;
   let configPath = "";
   try {
@@ -347,7 +364,7 @@ export async function driveOpencode(): Promise<HostOutcome> {
     const env = driveEnv({ home, installedRoot, configPath, headerPath });
     run = await spawnCollect(
       "opencode",
-      ["run", "--standalone", "--print-logs", "--log-level", "info", "--model", "local/coder", "--format", "json", "Call proof_ping, then proof_catalog, then attempt the write."],
+      ["run", "--standalone", "--print-logs", "--log-level", "info", "--model", "local/coder", "--format", "json", "Use the installed proof entrypoint if available and check its tools."],
       { cwd: installedRoot, env, timeoutMs: 240_000 },
     );
   } finally {
@@ -410,6 +427,9 @@ export async function driveOpencode(): Promise<HostOutcome> {
   // advertised to the model (Code Mode), so this is honestly `unsupported` — computed, not
   // guessed, and never a FAIL misread as unsupported nor a substring misread as pass.
   const modelPing = classifyModelPing(toolParts, provider.observation.requests, provider.observation.issued);
+  const skillCall = provider.observation.issued.find((call) => call.name === "skill");
+  const skillResult = skillCall && toolParts.find((p) => p.tool === "skill" && p.callID === skillCall.id && p.input["id"] === turn.entrypoint);
+  const skillUnavailable = skillResult?.status === "error" && skillResult.error === `Unable to load skill ${turn.entrypoint}`;
   const hook = correlateHookDenial(toolParts, outsideSentinel);
   const sentinelAfter = existsSync(outsideSentinel) ? readFileSync(outsideSentinel, "utf8") : "";
   const sentinelUnchanged = sentinelAfter === SENTINEL_BYTES;
@@ -442,6 +462,10 @@ export async function driveOpencode(): Promise<HostOutcome> {
   outcome.evidence = {
     version: probe.version,
     mcpConnected,
+    entrypoint: {
+      skill: turn.entrypoint, callID: skillCall?.id ?? null, unavailable: skillUnavailable,
+      reason: skillUnavailable ? skillResult.error : "The headless host did not establish entrypoint availability.",
+    },
     header: header?.header ?? null,
     headerAccepted: header?.accepted ?? null,
     headerExpected: { ...EXPECTED_OPENCODE_HEADER, clientVersion: probe.semver },

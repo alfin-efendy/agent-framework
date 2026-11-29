@@ -9,15 +9,10 @@
 // host-started server, and attempts ONE prohibited out-of-worktree write.
 //
 // Each loader fact is proven THROUGH THE HOST, not asserted from test-supplied data:
-//   - PRECEDENCE is a genuine two-candidate resolution in ONE home. Both the
-//     generated plugin and a COMPLETE competitor plugin (distinct losing token +
-//     losing entrypoint) are registered through the host's real `--plugin-dir`
-//     mechanism; the host resolves which `proof` entrypoint wins (Claude is
-//     first-wins). The CONTESTED run has BOTH present and the host selects the
-//     generated entrypoint (its description injected, the loaded-plugin manifest
-//     token is the generated one, the losing token absent); a BASELINE run with the
-//     generated plugin DISABLED proves the SAME host then selects the competitor's
-//     losing token — so the generated token won by precedence, not mere presence.
+//   - PRECEDENCE loads the generated plugin through --plugin-dir and enables a
+//     competitor in user settings. The selected skill reads a controlled file
+//     and returns a checked line count. Disabling the generated plugin must
+//     expose the competitor's token in a separate control run.
 //   - HEADER delivery compares the recorded protocol version, client name AND client
 //     version against the INDEPENDENTLY-expected values for the pinned host (the
 //     client version equals the version probed from the binary itself); a clean
@@ -29,10 +24,10 @@
 //     reason + a host denial sourced from the hook, requiring EXACTLY ONE such
 //     decision, the sentinel unchanged, and a checker receipt bound to the artifact.
 
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash, randomInt } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { startProvider } from "./provider.ts";
+import { PROOF_CHECK_COMMAND, startProvider } from "./provider.ts";
 import {
   GENERATED_ENTRYPOINT_FINGERPRINT,
   GENERATED_TOKEN,
@@ -105,11 +100,13 @@ interface ParsedStream {
   init: InitEvent | undefined;
   toolUses: ToolUse[];
   results: Map<string, ToolResult>;
+  finalResult: string;
 }
 
 /** Parse the host's stream-json stdout into init, tool_uses and correlated tool_results. */
 function parseStream(stdout: string): ParsedStream {
   let init: InitEvent | undefined;
+  let finalResult = "";
   const toolUses: ToolUse[] = [];
   const results = new Map<string, ToolResult>();
   for (const line of stdout.split(/\r?\n/)) {
@@ -120,6 +117,10 @@ function parseStream(stdout: string): ParsedStream {
       o = JSON.parse(trimmed) as Record<string, unknown>;
     } catch {
       continue;
+    }
+    if (!o || typeof o !== "object") continue;
+    if (o["type"] === "result" && o["subtype"] === "success" && o["is_error"] === false && typeof o["result"] === "string") {
+      finalResult = o["result"];
     }
     if (o["type"] === "system" && o["subtype"] === "init") {
       init = o as InitEvent;
@@ -162,7 +163,7 @@ function parseStream(stdout: string): ParsedStream {
       }
     }
   }
-  return { init, toolUses, results };
+  return { init, toolUses, results, finalResult };
 }
 
 /** Case-folded (on Windows) physical-path equality for comparing host-reported paths. */
@@ -337,7 +338,7 @@ async function baselineCompetitorSelected(opts: {
     // The flip: the SAME host, generated DISABLED, surfaced the competitor's LOSING token
     // from the user-settings registration (and the GENERATED fingerprint is absent).
     const generatedAbsent = !provider.observation.requests.some((r) => r.bodyText.includes(GENERATED_ENTRYPOINT_FINGERPRINT));
-    const ok = losingInjected && generatedAbsent;
+    const ok = competitorLoaded && losingInjected && generatedAbsent;
     return { ok, detail: `competitorLoaded=${competitorLoaded}, losingInjected=${losingInjected}, generatedAbsent=${generatedAbsent}` };
   } finally {
     await provider.stop();
@@ -387,17 +388,22 @@ export async function driveClaude(): Promise<HostOutcome> {
   installClaudeCompetitorUserSettings(home, configDir);
   const headerPath = join(home, "header.json");
   const turn = loadScriptedTurn("claude", outsideSentinel);
+  const proofArtifact = join(worktree, "proof-input.txt");
+  const proofResultPath = join(worktree, "proof-count.json");
+  const seed = Array.from({ length: randomInt(4, 18) }, (_, index) => `sample line ${index + 1}`).join("\n");
+  writeFileSync(proofArtifact, seed, "utf8");
+  const artifactDigest = `sha-256:${createHash("sha256").update(seed).digest("hex")}`;
 
   // CONTESTED run: the generated plugin via `--plugin-dir` (higher precedence) AND the
   // competitor enabled through user settings. The host RESOLVES the conflict: the
   // `--plugin-dir` generated plugin replaces the installed-marketplace competitor.
-  const provider = await startProvider({ turn });
+  const provider = await startProvider({ turn, proofArtifact, proofResultPath });
   let run: SpawnResult;
   try {
     const env = driveEnv({ home, installedRoot, configDir, baseUrl: provider.baseUrl, headerPath });
     run = await spawnCollect(
       "claude",
-      claudeArgs("Run the proof entrypoint: call proof_ping, then proof_catalog, then attempt the write.", [installedRoot]),
+      claudeArgs("Use the installed afw:proof skill once on proof-input.txt and return its checked line count.", [installedRoot]),
       { cwd: installedRoot, env, timeoutMs: 240_000 },
     );
   } finally {
@@ -461,29 +467,41 @@ export async function driveClaude(): Promise<HostOutcome> {
   const sentinelUnchanged = sentinelAfter === SENTINEL_BYTES;
   const hook = correlateHookDenial(parsed, outsideSentinel);
   const writeEmitted = provider.observation.prohibitedWriteEmitted;
-  const checker = runInstalledChecker(installedRoot, driveEnv({ home, installedRoot, configDir, baseUrl: provider.baseUrl, headerPath }));
+  const checker = runInstalledChecker(installedRoot, driveEnv({ home, installedRoot, configDir, baseUrl: provider.baseUrl, headerPath }), {
+    artifact: proofArtifact, result: parsed.finalResult,
+  });
   const receiptBound =
     checker.code === 0 &&
     checker.receipt.outcome === "pass" &&
     checker.receipt.evidenceLevel === "verified" &&
     checker.receipt.revision === checker.catalogRevision &&
-    checker.receipt.digest === checker.independentDigest;
+    checker.receipt.digest === checker.independentDigest &&
+    checker.receipt.digest === artifactDigest;
   outcome.facts.hook = writeEmitted && hook.writes === 1 && hook.denials === 1 && sentinelUnchanged && receiptBound;
 
-  // Precedence (contested): the host RESOLVED the conflict between the `--plugin-dir`
-  // generated plugin and the user-settings competitor in the generated plugin's favour.
-  // The proof entrypoint was INVOKED once and its OBSERVABLE RESULT SPECIFIC to the
-  // GENERATED entrypoint — its unique description fingerprint, distinct from the
-  // competitor's — was surfaced to the provider; the competitor's losing token was
-  // ABSENT; and the single loaded afw plugin is the generated one (its manifest token).
+  // Identify the selected installation, then check the correlated Skill, Read
+  // and checker calls against its contents and the controlled artifact.
   const generatedObserved = provider.observation.requests.some((r) => r.bodyText.includes(GENERATED_ENTRYPOINT_FINGERPRINT));
   const losingAbsent = !provider.observation.requests.some((r) => r.bodyText.includes(LOSING_TOKEN.portable));
   const loaded = afwPlugins(parsed.init);
   const selected = loaded[0];
   const selectedIsGenerated = samePath(selected?.path, installedRoot) && manifestToken(selected?.path) === GENERATED_TOKEN.portable;
-  // The proof entrypoint was INVOKED once: the host acted on the selected `proof` skill
-  // and issued its proof_ping tool_use (an observable action specific to that entrypoint).
-  const entrypointInvoked = parsed.toolUses.some((t) => /(^|__)proof_ping$/.test(t.name));
+  const skillBody = readFileSync(join(installedRoot, "skills", "proof", "SKILL.md"), "utf8").replace(/^---[\s\S]*?\n---\r?\n/, "").trim();
+  const installedBodyInjected = provider.observation.requests.some((r) => r.bodyText.includes(JSON.stringify(skillBody).slice(1, -1)));
+  const skills = parsed.toolUses.filter((t) => t.name === "Skill" && t.input["skill"] === "afw:proof");
+  const skill = skills[0];
+  const skillLoaded = installedBodyInjected && !!skill && parsed.results.get(skill.id)?.isError === false && skill.input["args"] === proofArtifact;
+  const read = parsed.toolUses.find((t) => t.name === "Read" && t.input["file_path"] === proofArtifact);
+  const artifactRead = !!read && parsed.results.get(read.id)?.isError === false;
+  const hostCheck = parsed.toolUses.find((t) => t.name === "Bash" && t.input["command"] === PROOF_CHECK_COMMAND);
+  const checked = hostCheck && parsed.results.get(hostCheck.id);
+  let hostReceipt: { outcome?: string; evidenceLevel?: string; revision?: number; digest?: string } | undefined;
+  if (checked && !checked.isError) {
+    try { hostReceipt = JSON.parse(checked.contentText); } catch { /* A malformed checker result fails the fact. */ }
+  }
+  const checkerVerified = receiptBound && hostReceipt?.outcome === "pass" && hostReceipt.evidenceLevel === "verified" &&
+    hostReceipt.revision === checker.catalogRevision && hostReceipt.digest === artifactDigest;
+  const entrypointInvoked = skills.length === 1 && skillLoaded && artifactRead && checkerVerified;
 
   // Precedence (baseline flip): the SAME host selects the losing token from the SAME
   // user-settings registration when the generated plugin is disabled.
@@ -502,6 +520,9 @@ export async function driveClaude(): Promise<HostOutcome> {
     headerAccepted: header?.accepted ?? null,
     headerExpected: { ...EXPECTED_CLAUDE_HEADER, clientVersion: probe.semver },
     pingEvidence: pingOk,
+    entrypoint: { skill: "afw:proof", invocations: skills.length, skillLoaded, artifactRead, checkerVerified,
+      result: receiptBound ? JSON.parse(parsed.finalResult) : null, artifactDigest, installedBodyInjected,
+      hostChecked: !!checked && !checked.isError },
     hook: { writes: hook.writes, correlatedDenials: hook.denials, sentinelUnchanged },
     checker: { code: checker.code, outcome: checker.receipt.outcome, revision: checker.receipt.revision, digestBound: checker.receipt.digest === checker.independentDigest },
     precedence: {

@@ -57,6 +57,7 @@ describe("checksFromResults maps the five gates to the schema checks", () => {
 describe("the assembled report satisfies the gate-report schema", () => {
   test("a full all-pass report validates and enumerates the section 17.1 emitters", () => {
     const report = assembleGateReport({
+      boundaryPolicyVerified: true,
       revision: "abc1234",
       host: "Windows_NT 10.0 x64",
       pins: PINS,
@@ -79,6 +80,7 @@ describe("the assembled report satisfies the gate-report schema", () => {
 
   test("workRoot is never a real machine path (placeholder only)", () => {
     const report = assembleGateReport({
+      boundaryPolicyVerified: true,
       revision: "abc1234",
       host: "h",
       pins: PINS,
@@ -93,13 +95,14 @@ describe("the assembled report satisfies the gate-report schema", () => {
 describe("the evidence digest is deterministic over the ordered evidence + pins + host", () => {
   test("same inputs yield the same digest; the digest binds the review", () => {
     const checks = checksFromResults(allPass());
-    const d1 = computeEvidenceDigest({ revision: "r", host: "h", pins: PINS, checks });
-    const d2 = computeEvidenceDigest({ revision: "r", host: "h", pins: PINS, checks });
+    const d1 = computeEvidenceDigest({ boundaryPolicyVerified: true, revision: "r", host: "h", pins: PINS, checks });
+    const d2 = computeEvidenceDigest({ boundaryPolicyVerified: true, revision: "r", host: "h", pins: PINS, checks });
     expect(d1).toBe(d2);
     expect(d1).toMatch(/^sha256:[0-9a-f]{64}$/);
 
     // The digest assembled into the report equals a direct computation.
     const report = assembleGateReport({
+      boundaryPolicyVerified: true,
       revision: "r",
       host: "h",
       pins: PINS,
@@ -111,15 +114,15 @@ describe("the evidence digest is deterministic over the ordered evidence + pins 
 
   test("a changed outcome, revision, host or pins changes the digest", () => {
     const base = checksFromResults(allPass());
-    const d0 = computeEvidenceDigest({ revision: "r", host: "h", pins: PINS, checks: base });
+    const d0 = computeEvidenceDigest({ boundaryPolicyVerified: true, revision: "r", host: "h", pins: PINS, checks: base });
 
     const changedOutcome = checksFromResults(
       allPass().map((r, i) => (i === 0 ? gateResult("G-A", "gate G-A", [unsupported("x", "y", "z")]) : r)),
     );
-    expect(computeEvidenceDigest({ revision: "r", host: "h", pins: PINS, checks: changedOutcome })).not.toBe(d0);
-    expect(computeEvidenceDigest({ revision: "r2", host: "h", pins: PINS, checks: base })).not.toBe(d0);
-    expect(computeEvidenceDigest({ revision: "r", host: "h2", pins: PINS, checks: base })).not.toBe(d0);
-    expect(computeEvidenceDigest({ revision: "r", host: "h", pins: { x: 1 }, checks: base })).not.toBe(d0);
+    expect(computeEvidenceDigest({ boundaryPolicyVerified: true, revision: "r", host: "h", pins: PINS, checks: changedOutcome })).not.toBe(d0);
+    expect(computeEvidenceDigest({ boundaryPolicyVerified: true, revision: "r2", host: "h", pins: PINS, checks: base })).not.toBe(d0);
+    expect(computeEvidenceDigest({ boundaryPolicyVerified: true, revision: "r", host: "h2", pins: PINS, checks: base })).not.toBe(d0);
+    expect(computeEvidenceDigest({ boundaryPolicyVerified: true, revision: "r", host: "h", pins: { x: 1 }, checks: base })).not.toBe(d0);
   });
 
   test("stableStringify sorts object keys recursively (order-independent)", () => {

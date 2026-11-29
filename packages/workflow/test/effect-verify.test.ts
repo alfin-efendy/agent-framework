@@ -1,21 +1,10 @@
-// Effect-receipt verification against a disposable REAL git repository (review
-// runtime-r3 #3 / #9, acceptance-r3 #3 / #4). The SAME verifier runs at settlement
-// (the origin) and at resume (a FRESH supervisor process), through RealGitRunner — so
-// the supervisor's OWN git verification runs end to end, not a double that answers
-// "commit" for any id. It proves:
-//   - R6: a fresh-process resume REOPENS + validates the journaled worktree binding and
-//     does NOT recreate the branch via `git worktree add -b` (real git would refuse an
-//     existing branch); it reaches receipt verification and reconciles AS DONE.
-//   - R3: a receipt whose IDs stay valid but whose ASSIGNED BRANCH, COMMIT or committed
-//     ARTIFACT DIGEST is tampered BLOCKS with zero re-dispatch — each tamper separately.
-//
-// These tests drive real `git`, exactly as the replay recorder and G-E already do.
+// Exercise the supervisor's written-effect verifier at settlement and resume
+// against real Git worktrees and retained commit objects.
 
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
   FakeDriver,
@@ -31,24 +20,17 @@ import {
   type DriverContext,
   type Settlement,
 } from "../src/index.ts";
+import { freshWorkRoot } from "./helpers.ts";
 
 const HOST_OS = process.platform === "win32" ? "windows" : "linux";
 const ARTIFACT = "effect-artifact.txt";
-/** No trailing newline, so execa's stripFinalNewline on `cat-file -p` cannot change the bytes. */
 const ARTIFACT_BYTES = "alpha\nbeta\ngamma";
 const GIT_EMAIL = ["afw-ev", "localhost"].join("@");
 
-function suitesRoot(): string {
-  const base = process.env["AFW_WORK_ROOT"]
-    ? path.join(process.env["AFW_WORK_ROOT"], "suites")
-    : path.join(os.tmpdir(), "afw-suites");
-  mkdirSync(base, { recursive: true });
-  return base;
-}
-
-function freshWorkRoot(label: string): string {
-  return mkdtempSync(path.join(suitesRoot(), `ev-${label}-`));
-}
+type ChangeReceipt = (
+  receipt: Record<string, unknown>,
+  repoDir: string,
+) => void;
 
 function git(args: readonly string[], cwd: string): { stdout: string; code: number } {
   const r = spawnSync("git", ["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args], {
@@ -72,10 +54,10 @@ function git(args: readonly string[], cwd: string): { stdout: string; code: numb
 function initRepo(workRoot: string): string {
   const repoDir = path.join(workRoot, "repo");
   mkdirSync(repoDir, { recursive: true });
-  git(["init", "-b", "main"], repoDir);
+  expect(git(["init", "-b", "main"], repoDir).code).toBe(0);
   writeFileSync(path.join(repoDir, "seed.txt"), "seed", "utf8");
-  git(["add", "-A"], repoDir);
-  git(["commit", "-m", "seed"], repoDir);
+  expect(git(["add", "-A"], repoDir).code).toBe(0);
+  expect(git(["commit", "-m", "seed"], repoDir).code).toBe(0);
   return repoDir;
 }
 
@@ -89,7 +71,11 @@ class CommittingDriver implements AgentDriver {
   readonly id = "fake";
   readonly version = "0.0.0";
   readonly launch = "in-process" as const;
-  constructor(private readonly counterPath: string) {}
+  constructor(
+    private readonly counterPath: string,
+    private readonly bytes: string | Uint8Array = ARTIFACT_BYTES,
+    private readonly changeReceipt?: ChangeReceipt,
+  ) {}
   async capability(ctx: DriverContext): ReturnType<FakeDriver["capability"]> {
     return new FakeDriver({}).capability(ctx);
   }
@@ -99,18 +85,18 @@ class CommittingDriver implements AgentDriver {
       return { opId: req.opId, outcome: "value", value: "A", usage: {}, sideEffect: "none", outputSource: "repair", raw: {} };
     }
     const wt = req.worktree.path;
-    writeFileSync(path.join(wt, ARTIFACT), ARTIFACT_BYTES, "utf8");
-    git(["add", "-A"], wt);
-    git(["commit", "-m", "effect"], wt);
+    writeFileSync(path.join(wt, ARTIFACT), this.bytes);
+    expect(git(["add", "-A"], wt).code).toBe(0);
+    expect(git(["commit", "-m", "effect"], wt).code).toBe(0);
     const branch = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout;
     const commit = git(["rev-parse", "HEAD"], wt).stdout;
     const checkerReceipt: CheckerReceipt = {
       outcome: "pass",
       evidenceLevel: "verified",
       revision: 1,
-      digest: "sha-256:" + createHash("sha256").update(ARTIFACT_BYTES, "utf8").digest("hex"),
+      digest: "sha-256:" + createHash("sha256").update(this.bytes).digest("hex"),
     };
-    return {
+    const settlement: Settlement = {
       opId: req.opId,
       outcome: "value",
       value: "B",
@@ -124,6 +110,8 @@ class CommittingDriver implements AgentDriver {
       artifactPath: ARTIFACT,
       raw: {},
     };
+    this.changeReceipt?.(settlement as unknown as Record<string, unknown>, wt);
+    return settlement;
   }
   async cancel(opId: string): Promise<CancelResult> {
     return { opId, cancelled: "best-effort" };
@@ -147,14 +135,19 @@ interface Staged {
   runId: string;
   token: string;
   receiptPath: string;
+  checkoutPath: string;
 }
 
-/** Run an origin to the after-receipt fault point over a REAL git repo; leave a durable receipt. */
-async function stageInterrupted(label: string): Promise<Staged> {
+/** Start an effect over a real Git repository and retain the supervisor's durable receipt. */
+async function stageEffect(label: string, options: {
+  bytes?: string | Uint8Array;
+  changeReceipt?: ChangeReceipt;
+  interrupt?: false;
+} = {}): Promise<Staged> {
   const workRoot = freshWorkRoot(label);
   const repoDir = initRepo(workRoot);
   const runId = "run-ev";
-  const originDriver = new CommittingDriver(path.join(workRoot, "origin-counter.log"));
+  const originDriver = new CommittingDriver(path.join(workRoot, "origin-counter.log"), options.bytes, options.changeReceipt);
   const supervisor = new Supervisor({
     workRoot,
     drivers: { fake: originDriver },
@@ -162,7 +155,7 @@ async function stageInterrupted(label: string): Promise<Staged> {
     repoDir,
     hostOS: HOST_OS,
   });
-  const interrupted = await supervisor.run(
+  const result = await supervisor.run(
     {
       script: EFFECT_SCRIPT,
       scriptId: "effecting",
@@ -170,16 +163,19 @@ async function stageInterrupted(label: string): Promise<Staged> {
       driverId: "fake",
       callerGrant: workspaceWriteGrant(),
       runId,
-      faultOnEffect: { callIdentity: "call-1", when: "after-receipt" },
+      ...(options.interrupt === false ? {} : {
+        faultOnEffect: { callIdentity: "call-1", when: "after-receipt" as const },
+      }),
     },
     workspaceWriteGrant(),
   );
-  expect(interrupted.status).toBe("interrupted");
+  expect(result.status).toBe(options.interrupt === false ? "completed" : "interrupted");
   const receiptPath = path.join(workRoot, "runs", runId, "receipts", `${runId}-call-1.json`);
-  return { workRoot, repoDir, runId, token: interrupted.capabilityToken, receiptPath };
+  const checkoutPath = path.join(workRoot, "worktrees", runId, "main");
+  return { workRoot, repoDir, runId, token: result.capabilityToken, receiptPath, checkoutPath };
 }
 
-/** A FRESH supervisor process over the same durable state, using real git. */
+/** An independent supervisor instance over the same durable state. */
 function freshResumer(staged: Staged): { supervisor: Supervisor; driver: CommittingDriver } {
   const driver = new CommittingDriver(path.join(staged.workRoot, "resume-counter.log"));
   const supervisor = new Supervisor({
@@ -198,29 +194,105 @@ function resumeDispatchCount(staged: Staged): number {
     .filter((l) => l.trim().length > 0).length;
 }
 
-describe("effect-receipt verification against a disposable REAL git repo", () => {
-  test("R6 + R3 positive: a fresh-process resume REOPENS the worktree (no branch recreate) and reconciles AS DONE with zero re-dispatch", async () => {
-    const staged = await stageInterrupted("positive");
-    const { supervisor } = freshResumer(staged);
-    const result = await supervisor.resume(staged.runId, staged.token, workspaceWriteGrant());
-    expect(result.status).toBe("completed");
-    expect(result.value).toEqual(["A", "B"]);
+const unverifiedReceipts: [string, ChangeReceipt][] = [
+  ["wrong operation", receipt => { receipt["opId"] = "run-ev-call-999"; }],
+  ["branch alias at valid tip", (receipt, repo) => {
+    expect(git(["branch", "alias", String(receipt["commit"])], repo).code).toBe(0);
+    receipt["branch"] = "alias";
+  }],
+  ["symbolic branch", receipt => { receipt["branch"] = "HEAD"; }],
+  ["existing unrelated branch and commit", (receipt, repo) => {
+    const unrelated = git(["commit-tree", `${String(receipt["commit"])}^{tree}`, "-m", "unrelated effect"], repo);
+    expect(unrelated.code).toBe(0);
+    expect(git(["branch", "other", unrelated.stdout], repo).code).toBe(0);
+    receipt["branch"] = "other";
+    receipt["commit"] = unrelated.stdout;
+  }],
+  ["symbolic commit", receipt => { receipt["commit"] = "HEAD"; }],
+  ["abbreviated commit", receipt => { receipt["commit"] = String(receipt["commit"]).slice(0, 12); }],
+  ["absent artifact identity", receipt => { delete receipt["artifactPath"]; }],
+  ["absent artifact path with wrong digest", receipt => {
+    delete receipt["artifactPath"];
+    (receipt["checkerReceipt"] as Record<string, unknown>)["digest"] = "sha-256:" + "0".repeat(64);
+  }],
+  ["absent committed artifact", receipt => { receipt["artifactPath"] = "missing.txt"; }],
+  ["wrong digest", receipt => {
+    const checker = receipt["checkerReceipt"] as Record<string, unknown>;
+    checker["digest"] = "sha-256:" + "0".repeat(64);
+  }],
+  ["failed checker with correct digest", receipt => {
+    const checker = receipt["checkerReceipt"] as Record<string, unknown>;
+    checker["outcome"] = "fail";
+  }],
+  ["passing unverified checker", receipt => {
+    const checker = receipt["checkerReceipt"] as Record<string, unknown>;
+    checker["evidenceLevel"] = "claimed";
+  }],
+];
+
+describe("effect-receipt verification in a real Git repository", () => {
+  test("two fresh supervisors resume the effect across clean checkout removal", async () => {
+    const staged = await stageEffect("positive");
+    expect(existsSync(staged.checkoutPath)).toBe(true);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { supervisor } = freshResumer(staged);
+      const result = await supervisor.resume(staged.runId, staged.token, workspaceWriteGrant());
+      expect(result.status).toBe("completed");
+      expect(result.value).toEqual(["A", "B"]);
+      expect(existsSync(staged.checkoutPath)).toBe(false);
+    }
     const reconciles = recordsOfKind(
       new Journal(path.join(staged.workRoot, "runs", staged.runId, "journal.jsonl")).readAll(),
       "reconcile",
     );
     expect(reconciles[0]?.resolution).toBe("done");
     expect(resumeDispatchCount(staged)).toBe(0);
-  });
+  }, 30_000);
+
+  test("rejects a substituted checkout containing the same branch and commit", async () => {
+    const staged = await stageEffect("substitute");
+    expect(git(["worktree", "remove", staged.checkoutPath], staged.repoDir).code).toBe(0);
+    expect(git(["clone", "--no-hardlinks", "--branch", "afw/run-ev/main", staged.repoDir, staged.checkoutPath], staged.repoDir).code).toBe(0);
+    writeFileSync(path.join(staged.checkoutPath, "scratch.txt"), "untracked checkout data\n");
+    const { supervisor } = freshResumer(staged);
+    await expect(supervisor.resume(staged.runId, staged.token, workspaceWriteGrant()))
+      .rejects.toThrow(/different Git repository/);
+    expect(resumeDispatchCount(staged)).toBe(0);
+  }, 30_000);
+
+  test("normal settlement and resume agree on the qualified name of the assigned branch", async () => {
+    const staged = await stageEffect("qualified-ref", {
+      interrupt: false,
+      changeReceipt: receipt => { receipt["branch"] = `refs/heads/${String(receipt["branch"])}`; },
+    });
+    const { supervisor } = freshResumer(staged);
+    const result = await supervisor.resume(staged.runId, staged.token, workspaceWriteGrant());
+    expect(result.status).toBe("completed");
+    expect(result.value).toEqual(["A", "B"]);
+    expect(resumeDispatchCount(staged)).toBe(0);
+  }, 30_000);
+
+  const exactArtifacts: [string, string | Uint8Array][] = [
+    ["final LF", "alpha\nbeta\ngamma\n"],
+    ["binary", Uint8Array.of(0, 255, 128, 13, 10, 195, 40, 10)],
+  ];
+  test.each(exactArtifacts)("verifies the exact committed bytes at settlement and resume for %s", async (label, bytes) => {
+    const staged = await stageEffect(label, { bytes });
+    const { supervisor } = freshResumer(staged);
+    const result = await supervisor.resume(staged.runId, staged.token, workspaceWriteGrant());
+    expect(result.status).toBe("completed");
+    expect(result.value).toEqual(["A", "B"]);
+    expect(resumeDispatchCount(staged)).toBe(0);
+  }, 30_000);
 
   /** Tamper one field of the durable receipt, then resume; expect BLOCKED + zero dispatch. */
   async function expectTamperBlocks(
     label: string,
-    tamper: (r: Record<string, unknown>) => void,
+    tamper: ChangeReceipt,
   ): Promise<void> {
-    const staged = await stageInterrupted(label);
+    const staged = await stageEffect(label);
     const receipt = JSON.parse(readFileSync(staged.receiptPath, "utf8")) as Record<string, unknown>;
-    tamper(receipt);
+    tamper(receipt, staged.checkoutPath);
     writeFileSync(staged.receiptPath, JSON.stringify(receipt));
     const { supervisor } = freshResumer(staged);
     const result = await supervisor.resume(staged.runId, staged.token, workspaceWriteGrant());
@@ -234,29 +306,35 @@ describe("effect-receipt verification against a disposable REAL git repo", () =>
     expect(resumeDispatchCount(staged)).toBe(0);
   }
 
-  test("R3 negative: a WRONG op id BLOCKS with zero re-dispatch", async () => {
-    await expectTamperBlocks("wrong-op-id", (r) => {
-      r["opId"] = "run-ev-call-999";
-    });
-  });
+  test.each(unverifiedReceipts)("resume blocks %s with no re-dispatch", expectTamperBlocks, 30_000);
 
-  test("R3 negative: an UNRELATED branch (valid ids, real commit) BLOCKS with zero re-dispatch", async () => {
-    await expectTamperBlocks("unrelated-branch", (r) => {
-      r["branch"] = "refs/heads/not-the-assigned-branch";
+  test.each(unverifiedReceipts)("settlement refuses %s even when the script catches the error", async (label, changeReceipt) => {
+    const workRoot = freshWorkRoot(label);
+    const repoDir = initRepo(workRoot);
+    const runDir = path.join(workRoot, "runs", "run-ev");
+    const receiptDir = path.join(runDir, "receipts");
+    const driver = new CommittingDriver(path.join(workRoot, "origin-counter.log"), ARTIFACT_BYTES, changeReceipt);
+    const supervisor = new Supervisor({
+      workRoot,
+      drivers: { fake: driver },
+      gitRunner: new RealGitRunner(),
+      repoDir,
+      hostOS: HOST_OS,
     });
-  });
-
-  test("R3 negative: an UNRELATED / absent commit BLOCKS with zero re-dispatch", async () => {
-    await expectTamperBlocks("unrelated-commit", (r) => {
-      // A well-formed but unrelated sha the assigned branch does not point at.
-      r["commit"] = "0".repeat(40);
-    });
-  });
-
-  test("R3 negative: a WRONG committed-artifact digest BLOCKS with zero re-dispatch", async () => {
-    await expectTamperBlocks("wrong-digest", (r) => {
-      const checker = r["checkerReceipt"] as Record<string, unknown>;
-      checker["digest"] = "sha-256:" + "0".repeat(64); // does not match the committed bytes
-    });
-  });
+    await expect(supervisor.run({
+      script: "async function run(){ try { return await agent('effect'); } catch { return 'caught'; } }",
+      scriptId: "effecting",
+      args: null,
+      driverId: "fake",
+      callerGrant: workspaceWriteGrant(),
+      runId: "run-ev",
+    }, workspaceWriteGrant())).rejects.toMatchObject({ envelope: { code: "effect-unverified" } });
+    const report = JSON.parse(readFileSync(path.join(runDir, "report.json"), "utf8"));
+    expect(report.status).toBe("failed");
+    const records = new Journal(path.join(runDir, "journal.jsonl")).readAll();
+    expect(recordsOfKind(records, "dispatch").map(record => record.opId)).toEqual(["run-ev-call-0"]);
+    expect(recordsOfKind(records, "settle").filter(record => Object.hasOwn(record, "value"))).toEqual([]);
+    expect(existsSync(path.join(receiptDir, "run-ev-call-0.json"))).toBe(false);
+    expect(existsSync(path.join(receiptDir, "run-ev-call-999.json"))).toBe(false);
+  }, 30_000);
 });

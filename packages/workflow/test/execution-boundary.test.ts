@@ -11,7 +11,7 @@
 // real boundary refuses to construct off the acceptance runner (fail closed).
 
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import {
   TestDoubleBoundary,
@@ -507,16 +507,21 @@ describe("a throwing confinement SETUP is a TYPED run-level refusal, never a cat
     } as unknown as WorkerExecutionBoundary;
   }
 
-  test("a SETUP method that throws + a workflow that CATCHES guest rejections -> ZERO launches, REJECTED run, FAILED durable report", async () => {
+  test.each(["factory", "establishment"])("a throwing %s removes its clean checkout before the typed refusal", async (stage) => {
     const workRoot = freshWorkRoot("throwing-setup");
     const driver = new FakeDriver({ launch: "in-process", counterPath: path.join(workRoot, "c.log") });
     const gitRunner = new RecordingGitRunner("c".repeat(40));
+    const originalRun = gitRunner.run.bind(gitRunner);
+    gitRunner.run = async (args, cwd) => {
+      if (args.includes("remove")) await Bun.sleep(20);
+      return originalRun(args, cwd);
+    };
     const supervisor = new Supervisor({
       workRoot,
       drivers: { fake: driver },
       gitRunner,
       hostOS: HOST_OS,
-      boundaryFactory: throwingEstablishFactory,
+      boundaryFactory: stage === "establishment" ? throwingEstablishFactory : () => { throw new Error("setup failed"); },
     });
     const runId = "run-throwing-setup";
     // The workflow CATCHES the guest rejection and would reach `completed` with "caught"
@@ -535,6 +540,7 @@ describe("a throwing confinement SETUP is a TYPED run-level refusal, never a cat
         workspaceWriteGrant(),
       ),
     ).rejects.toThrow(ControlError);
+    expect(existsSync(path.join(workRoot, "worktrees", runId, "main"))).toBe(false);
     // Zero launches: the sandbox never ran (setup failed before it).
     expect(driver.dispatchCount()).toBe(0);
     // The run finalized FAILED (not a reported completion despite the catch).

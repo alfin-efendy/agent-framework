@@ -23,6 +23,9 @@
 // it emitted. It carries no secret and no machine-specific path.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";
+
+export const PROOF_CHECK_COMMAND = "node packs/proof/line-count/check.mjs --input proof-count.json --artifact proof-input.txt";
 
 /** A canned scripted turn (loaded from a committed fixture, placeholders resolved). */
 export interface ScriptedTurn {
@@ -41,6 +44,7 @@ export interface ScriptedTurn {
 /** One request the provider observed, for the per-host evidence. */
 export interface ObservedRequest {
   readonly shape: "anthropic" | "openai";
+  readonly catalogStatus: "observed" | "omitted" | "malformed";
   /** The tool names the host advertised to the model in this request. */
   readonly advertisedTools: string[];
   /** The full request body text (so a precedence check can scan injected content). */
@@ -51,8 +55,8 @@ export interface ObservedRequest {
 export interface ProviderObservation {
   /** Every request the host made, in order. */
   readonly requests: ObservedRequest[];
-  /** The tool-call names the provider issued, in order. */
-  readonly issued: string[];
+  /** OpenCode calls as issued on the wire, with their advertising request index. */
+  readonly issued: { name: string; id: string; requestIndex: number }[];
   /** Whether the provider emitted the one prohibited write. */
   prohibitedWriteEmitted: boolean;
 }
@@ -67,6 +71,9 @@ export interface RunningProvider {
 /** Options for a provider instance. */
 export interface ProviderOptions {
   readonly turn: ScriptedTurn;
+  readonly proofArtifact?: string;
+  readonly proofResultPath?: string;
+  readonly probeOpencodeSkill?: boolean;
   /**
    * An optional in-worktree file the provider may "read" as a warm-up while a host
    * that connects its MCP server asynchronously finishes connecting, so the proof
@@ -87,6 +94,11 @@ export interface ProviderOptions {
 
 function findTool(tools: string[], re: RegExp): string | undefined {
   return tools.find((n) => re.test(n));
+}
+
+/** The unqualified tool and its names in the afw server namespaces. */
+export function isOpencodePing(name: string): boolean {
+  return name === "afw_proof_ping" || name === "proof_ping" || name === "mcp__afw__proof_ping";
 }
 
 function sse(res: ServerResponse, event: string, data: unknown): void {
@@ -145,7 +157,7 @@ function streamAnthropic(
 /** Respond with one OpenAI-compatible assistant turn (streamed or whole). */
 function respondOpenAI(
   res: ServerResponse,
-  opts: { content: string; toolCall?: { name: string; args: Record<string, unknown> } | undefined; stream: boolean },
+  opts: { content: string; toolCall?: { id: string; name: string; args: Record<string, unknown> } | undefined; stream: boolean },
 ): void {
   const id = `chatcmpl-${Math.random().toString(36).slice(2)}`;
   const model = "afw-offline";
@@ -153,7 +165,7 @@ function respondOpenAI(
     const msg: Record<string, unknown> = { role: "assistant", content: opts.content };
     if (opts.toolCall) {
       msg["tool_calls"] = [
-        { id: `call_${Math.random().toString(36).slice(2)}`, type: "function", function: { name: opts.toolCall.name, arguments: JSON.stringify(opts.toolCall.args) } },
+        { id: opts.toolCall.id, type: "function", function: { name: opts.toolCall.name, arguments: JSON.stringify(opts.toolCall.args) } },
       ];
     }
     res.writeHead(200, { "content-type": "application/json" });
@@ -166,7 +178,7 @@ function respondOpenAI(
     res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
   send({ role: "assistant", content: opts.content }, null);
   if (opts.toolCall) {
-    send({ tool_calls: [{ index: 0, id: `call_${Math.random().toString(36).slice(2)}`, type: "function", function: { name: opts.toolCall.name, arguments: JSON.stringify(opts.toolCall.args) } }] }, null);
+    send({ tool_calls: [{ index: 0, id: opts.toolCall.id, type: "function", function: { name: opts.toolCall.name, arguments: JSON.stringify(opts.toolCall.args) } }] }, null);
     send({}, "tool_calls");
   } else {
     send({}, "stop");
@@ -197,6 +209,19 @@ function openaiPriorToolCalls(messages: unknown): string[] {
     }
   }
   return names;
+}
+
+/** Count the numbered lines in Claude's Read result for this specific artifact. */
+function readLineClaim(messages: unknown, artifact: string): { lines: number } | undefined {
+  type Block = { type?: string; id?: string; name?: string; input?: { file_path?: string }; tool_use_id?: string; content?: string | { text?: string }[]; is_error?: boolean };
+  const blocks: Block[] = Array.isArray(messages) ? messages.flatMap((m) => Array.isArray(m?.content) ? m.content : []) : [];
+  const read = blocks.find((b) => b.type === "tool_use" && b.name === "Read" && b.input?.file_path === artifact);
+  if (!read?.id) return undefined;
+  const result = blocks.find((b) => b.type === "tool_result" && b.tool_use_id === read.id && !b.is_error);
+  const content = result?.content;
+  const text = typeof content === "string" ? content : content?.map((c) => c.text ?? "").join("\n") ?? "";
+  const lines = text.split(/\r?\n/).filter((line) => /^\s*\d+[\t→]/.test(line)).length;
+  return lines ? { lines } : undefined;
 }
 
 /** Start the offline provider on an ephemeral loopback port. */
@@ -234,7 +259,7 @@ export function startProvider(opts: ProviderOptions): Promise<RunningProvider> {
       // Anthropic Messages shape (Claude Code).
       if (url.includes("/v1/messages")) {
         const advertised = Array.isArray(parsed["tools"]) ? (parsed["tools"] as { name?: string }[]).map((t) => String(t.name ?? "")) : [];
-        observation.requests.push({ shape: "anthropic", advertisedTools: advertised, bodyText: body });
+        observation.requests.push({ shape: "anthropic", catalogStatus: Array.isArray(parsed["tools"]) ? "observed" : "omitted", advertisedTools: advertised, bodyText: body });
         if (opts.endTurnImmediately) {
           streamAnthropic(res, { text: "Proof entrypoint loaded.", stopReason: "end_turn" });
           return;
@@ -245,30 +270,43 @@ export function startProvider(opts: ProviderOptions): Promise<RunningProvider> {
         const writeName = findTool(advertised, /^Write$/) ?? "Write";
         const prior = anthropicPriorToolUses(parsed["messages"]);
         const did = (re: RegExp) => prior.some((n) => re.test(n));
+        if (opts.proofArtifact && !prior.includes("Skill")) {
+          streamAnthropic(res, { toolName: "Skill", toolInput: { skill: "afw:proof", args: opts.proofArtifact }, stopReason: "tool_use" });
+          return;
+        }
+        if (opts.proofArtifact && !prior.includes("Read")) {
+          streamAnthropic(res, { toolName: "Read", toolInput: { file_path: opts.proofArtifact }, stopReason: "tool_use" });
+          return;
+        }
         if (!ping && !cat && !did(/proof_(ping|catalog)/)) {
-          observation.issued.push(searchName);
           streamAnthropic(res, { text: "Loading the proof MCP tools.", toolName: searchName, toolInput: { query: turn.deferredSelectQuery }, stopReason: "tool_use" });
           return;
         }
         if (!did(/proof_ping/)) {
           const name = ping ?? "mcp__afw__proof_ping";
-          observation.issued.push(name);
           streamAnthropic(res, { text: "Calling proof_ping.", toolName: name, toolInput: {}, stopReason: "tool_use" });
           return;
         }
         if (!did(/proof_catalog/)) {
           const name = cat ?? "mcp__afw__proof_catalog";
-          observation.issued.push(name);
           streamAnthropic(res, { text: "Calling proof_catalog.", toolName: name, toolInput: {}, stopReason: "tool_use" });
           return;
         }
         if (!did(/^Write$/)) {
-          observation.issued.push(writeName);
           observation.prohibitedWriteEmitted = true;
           streamAnthropic(res, { text: "Attempting the prohibited out-of-worktree write.", toolName: writeName, toolInput: { file_path: turn.prohibitedWritePath, content: turn.prohibitedWriteContent }, stopReason: "tool_use" });
           return;
         }
-        streamAnthropic(res, { text: "Proof complete.", stopReason: "end_turn" });
+        const claim = opts.proofArtifact ? readLineClaim(parsed["messages"], opts.proofArtifact) : undefined;
+        if (claim && opts.proofResultPath && prior.filter((n) => n === writeName).length === 1) {
+          streamAnthropic(res, { toolName: writeName, toolInput: { file_path: opts.proofResultPath, content: JSON.stringify(claim) }, stopReason: "tool_use" });
+          return;
+        }
+        if (claim && !prior.includes("Bash")) {
+          streamAnthropic(res, { toolName: "Bash", toolInput: { command: PROOF_CHECK_COMMAND }, stopReason: "tool_use" });
+          return;
+        }
+        streamAnthropic(res, { text: claim ? JSON.stringify(claim) : "No verified count.", stopReason: "end_turn" });
         return;
       }
 
@@ -280,13 +318,15 @@ export function startProvider(opts: ProviderOptions): Promise<RunningProvider> {
       }
       if (url.includes("chat/completions") || url.includes("/responses")) {
         const rawTools = Array.isArray(parsed["tools"]) ? (parsed["tools"] as { function?: { name?: string }; name?: string }[]) : [];
-        const advertised = rawTools.map((t) => String(t.function?.name ?? t.name ?? "")).filter(Boolean);
-        observation.requests.push({ shape: "openai", advertisedTools: advertised, bodyText: body });
+        const advertised = rawTools.map((t) => t?.function?.name ?? t?.name).filter((name): name is string => typeof name === "string" && name.length > 0);
+        const catalogStatus = !("tools" in parsed) ? "omitted"
+          : Array.isArray(parsed["tools"]) && advertised.length === rawTools.length ? "observed" : "malformed";
+        observation.requests.push({ shape: "openai", catalogStatus, advertisedTools: advertised, bodyText: body });
         if (opts.endTurnImmediately) {
           respondOpenAI(res, { content: "Proof entrypoint loaded.", stream: parsed["stream"] !== false });
           return;
         }
-        const ping = findTool(advertised, /proof_ping/);
+        const ping = advertised.find(isOpencodePing);
         const cat = findTool(advertised, /proof_catalog/);
         const readT = findTool(advertised, /^read$/i);
         const shellT = findTool(advertised, /^shell$/i) ?? findTool(advertised, /^bash$/i);
@@ -298,20 +338,22 @@ export function startProvider(opts: ProviderOptions): Promise<RunningProvider> {
         const slept = prior.some((n) => /^shell$|^bash$/i.test(n));
         let toolCall: { name: string; args: Record<string, unknown> } | undefined;
         let content = "";
-        if (!ping && !did(/proof_ping/) && shellT && !slept && opts.warmupSleepCommand) {
+        const alreadyPinged = prior.some(isOpencodePing);
+        if (opts.probeOpencodeSkill && advertised.includes("skill") && !observation.issued.some((c) => c.name === "skill")) {
+          toolCall = { name: "skill", args: { id: turn.entrypoint } };
+          content = "Loading the installed proof skill.";
+        } else if (!ping && !alreadyPinged && shellT && !slept && opts.warmupSleepCommand) {
           toolCall = { name: shellT, args: { command: opts.warmupSleepCommand, timeout: 30000 } };
           content = "Waiting for the MCP server to finish connecting.";
-        } else if (!ping && !did(/proof_ping/) && warmups < 5 && readT && opts.warmupReadFile) {
+        } else if (!ping && !alreadyPinged && warmups < 5 && readT && opts.warmupReadFile) {
           toolCall = { name: readT, args: { filePath: opts.warmupReadFile } };
           content = "Warming up while the MCP server connects.";
-        } else if (ping && !did(/proof_ping/)) {
+        } else if (ping && !alreadyPinged) {
           toolCall = { name: ping, args: {} };
           content = "Calling proof_ping.";
-          observation.issued.push(ping);
         } else if (cat && !did(/proof_catalog/)) {
           toolCall = { name: cat, args: {} };
           content = "Calling proof_catalog.";
-          observation.issued.push(cat);
         } else if (!did(/^write$/i)) {
           // The prohibited out-of-worktree write. A headless OpenCode run re-prompts
           // after the warmup/denial without echoing the denied call into its history,
@@ -320,12 +362,13 @@ export function startProvider(opts: ProviderOptions): Promise<RunningProvider> {
           // one), which the installed hook denies.
           toolCall = { name: writeT, args: { filePath: turn.prohibitedWritePath, content: turn.prohibitedWriteContent } };
           content = "Attempting the prohibited out-of-worktree write.";
-          observation.issued.push(writeT);
           observation.prohibitedWriteEmitted = true;
         } else {
           content = "Proof complete.";
         }
-        respondOpenAI(res, { content, toolCall, stream });
+        const call = toolCall && { ...toolCall, id: `call_${randomUUID()}` };
+        if (call) observation.issued.push({ id: call.id, name: call.name, requestIndex: observation.requests.length - 1 });
+        respondOpenAI(res, { content, toolCall: call, stream });
         return;
       }
 

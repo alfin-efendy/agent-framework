@@ -403,16 +403,16 @@ async function restrictedWorkflowLegs(): Promise<Leg[]> {
   }
   const refusedClosed = refused?.envelope.code === "execution-boundary-unavailable" && !launched;
   const refusalLeg = nonControl
-    ? fail("restricted-route-refused", `the restricted dispatch threw a non-control error: ${nonControl}`)
+    ? fail("offline-transport-refusal", `the restricted dispatch threw a non-control error: ${nonControl}`)
     : refusedClosed
       ? pass(
-          "restricted-route-refused",
+          "offline-transport-refusal",
           "the public restricted route (REAL ClaudeCliDriver + RealClaudeTransport dispatched through the supervisor) " +
             "was REFUSED fail-closed (execution-boundary-unavailable) BEFORE any launch — zero workers — so a " +
             "restricted worker is never run unconfined (proven offline through the real transport)",
         )
       : fail(
-          "restricted-route-refused",
+          "offline-transport-refusal",
           `the restricted route did NOT refuse fail-closed (launched=${launched}, code=${refused?.envelope.code}); it must never run a worker unconfined`,
         );
 

@@ -207,6 +207,15 @@ describe("loader conformance proves the spec 5.2 loader contract from the real h
     }
     expect(o.facts).toEqual({ precedence: true, header: true, reachability: true, hook: true });
     expect(o.status).toBe("pass");
+    expect(o.evidence["entrypoint"]).toMatchObject({
+      skill: "afw:proof",
+      invocations: 1,
+      skillLoaded: true,
+      artifactRead: true,
+      checkerVerified: true,
+    });
+    expect(o.evidence["pingEvidence"]).toBe(true);
+    expect(o.evidence["precedence"]).toMatchObject({ baselineFlip: { ok: true } });
   });
 
   test("OpenCode: all four loader facts proven through the real host", () => {

@@ -177,7 +177,7 @@ export function report(run: AcceptanceRun): number {
   if (policyFailed) {
     lines.push(
       "FAILED: the offline denial-policy check did not hold for every gated driver (per-driver " +
-        "executor/egress denial, sentinel-unchanged, endpoint-live); this failed offline check drives " +
+        "executor/egress receipt kind and digest, sentinel-unchanged, endpoint-live); this failed offline check drives " +
         "exit 1 and is never concealed by the confined-worker unsupported-unimplemented deferral.",
     );
   }

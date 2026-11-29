@@ -6,18 +6,9 @@
 
 import { describe, expect, test } from "bun:test";
 import { validate } from "@afw/schemas";
-import { makeHarness, workspaceWriteGrant, syntheticPath } from "./helpers.ts";
+import { effectHarness, makeHarness, workspaceWriteGrant, syntheticPath } from "./helpers.ts";
 import { renderProgressCard } from "../src/index.ts";
 
-const WRITTEN_OP = {
-  kind: "value" as const,
-  value: "B",
-  sideEffect: "written" as const,
-  branch: "afw/x",
-  commit: "deadbeef",
-  checkerReceipt: { outcome: "pass", evidenceLevel: "verified", revision: 1, digest: "d1" },
-  backendHandle: "handle-1",
-};
 const TWO_STEP = "async function run(){ const a = await agent('one'); const b = await agent('two'); return [a,b]; }";
 
 describe("progress card", () => {
@@ -70,9 +61,7 @@ describe("progress card", () => {
   });
 
   test("status on a blocked run reports a non-zero blocked count and the blocked state", async () => {
-    const harness = makeHarness("progress-blocked", {
-      responses: { one: { kind: "value", value: "A" }, two: { ...WRITTEN_OP } },
-    });
+    const harness = effectHarness("progress-blocked");
     const interrupted = await harness.supervisor.run(
       {
         script: TWO_STEP,

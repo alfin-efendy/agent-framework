@@ -128,6 +128,7 @@ export function stableStringify(value: unknown): string {
 
 /** The ordered evidence the digest is computed over. */
 export interface EvidenceInputs {
+  readonly boundaryPolicyVerified: boolean;
   readonly revision: string;
   readonly host: string;
   readonly pins: Record<string, unknown>;
@@ -142,6 +143,7 @@ export interface EvidenceInputs {
  *     revision,                                   // git HEAD sha
  *     host,                                       // os + version
  *     pins,                                       // the full scripts/pins.json object
+ *     boundaryPolicyVerified,                     // offline probe, both drivers
  *     emitters: { delivered, deferred },          // the section 17.1 inventory
  *     checks: [ { id, outcome, reason|null } ]    // ordered G-A..G-E
  *   }) )
@@ -160,6 +162,7 @@ export function computeEvidenceDigest(e: EvidenceInputs): string {
     revision: e.revision,
     host: e.host,
     pins: e.pins,
+    boundaryPolicyVerified: e.boundaryPolicyVerified,
     emitters: { delivered: [...EMITTERS.delivered], deferred: [...EMITTERS.deferred] },
     checks: orderedChecks,
   });
@@ -168,6 +171,7 @@ export function computeEvidenceDigest(e: EvidenceInputs): string {
 
 /** The inputs needed to assemble the whole gate-report object. */
 export interface AssembleParams {
+  readonly boundaryPolicyVerified: boolean;
   readonly revision: string;
   readonly host: string;
   readonly pins: Record<string, unknown>;
@@ -189,6 +193,7 @@ export function assembleGateReport(p: AssembleParams): GateReport {
     revision: p.revision,
     host: p.host,
     pins: p.pins,
+    boundaryPolicyVerified: p.boundaryPolicyVerified,
     checks: p.checks,
   });
   const checks = [...p.checks] as [GateCheck, GateCheck, GateCheck, GateCheck, GateCheck];

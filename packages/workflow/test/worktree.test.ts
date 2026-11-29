@@ -8,7 +8,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { freshWorkRoot, suitesRoot, syntheticPath } from "./helpers.ts";
 import { WorktreeManager, RecordingGitRunner, RealGitRunner } from "../src/index.ts";
@@ -123,4 +123,59 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     expect(await manager.remove(repoDir, created.binding.path)).toBe(true);
     expect(existsSync(created.binding.path)).toBe(false);
   });
+
+  test("reopens retained Git objects after removal and reattaches the assigned branch on demand", async () => {
+    const { repoDir } = initRepo();
+    const manager = new WorktreeManager(new RealGitRunner());
+    const worktreesRoot = mkdtempSync(path.join(suitesRoot(), "real-wt-"));
+    const options = { runId: "run-1", task: "main", repoDir, worktreesRoot, owner: "run-1" };
+    const created = await manager.create(options);
+    expect((await manager.reopen(created, options)).checkoutPresent).toBe(true);
+    expect(await manager.remove(repoDir, created.binding.path)).toBe(true);
+    expect((await manager.reopen(created, options)).checkoutPresent).toBe(false);
+    expect(existsSync(created.binding.path)).toBe(false);
+
+    await manager.restore(created, options);
+    expect((await manager.reopen(created, options)).checkoutPresent).toBe(true);
+    expect(await manager.remove(repoDir, created.binding.path)).toBe(true);
+  }, 30_000);
+
+  test("surfaces Git errors when a clean worktree cannot be removed", async () => {
+    const { repoDir } = initRepo();
+    const manager = new WorktreeManager(new RealGitRunner());
+    const worktreesRoot = mkdtempSync(path.join(suitesRoot(), "real-wt-"));
+    const created = await manager.create({ runId: "run-1", task: "main", repoDir, worktreesRoot, owner: "run-1" });
+    const checkout = created.binding.path;
+    execFileSync("git", ["worktree", "lock", checkout], { cwd: repoDir, stdio: "ignore" });
+    expect(await manager.isClean(checkout)).toBe(true);
+    await expect(manager.remove(repoDir, checkout)).rejects.toThrow(/git worktree remove failed/);
+    expect(existsSync(checkout)).toBe(true);
+    execFileSync("git", ["worktree", "unlock", checkout], { cwd: repoDir, stdio: "ignore" });
+    expect(await manager.remove(repoDir, checkout)).toBe(true);
+  }, 30_000);
+
+  test("rejects an altered binding or a different checkout at the recorded path", async () => {
+    const { repoDir } = initRepo();
+    const manager = new WorktreeManager(new RealGitRunner());
+    const worktreesRoot = mkdtempSync(path.join(suitesRoot(), "real-wt-"));
+    const options = { runId: "run-1", task: "main", repoDir, worktreesRoot, owner: "run-1" };
+    const created = await manager.create(options);
+    const checkout = created.binding.path;
+    const nested = path.join(checkout, "nested");
+    mkdirSync(nested);
+    await expect(manager.reopen({ ...created, binding: { ...created.binding, path: nested } }, options))
+      .rejects.toThrow("assigned run, checkout path and branch");
+    await expect(manager.reopen({ ...created, branch: "main" }, options))
+      .rejects.toThrow("assigned run, checkout path and branch");
+    await expect(manager.reopen({ ...created, binding: { ...created.binding, baseCommit: "HEAD" } }, options))
+      .rejects.toThrow("recorded worktree base");
+
+    execFileSync("git", ["switch", "--detach", "HEAD"], { cwd: checkout, stdio: "ignore" });
+    await expect(manager.reopen(created, options)).rejects.toThrow("different branch");
+    expect(await manager.remove(repoDir, checkout)).toBe(true);
+
+    mkdirSync(checkout);
+    execFileSync("git", ["init", "-b", created.branch], { cwd: checkout, stdio: "ignore" });
+    await expect(manager.reopen(created, options)).rejects.toThrow("different Git repository");
+  }, 30_000);
 });

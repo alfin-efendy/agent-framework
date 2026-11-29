@@ -1,14 +1,15 @@
 {
   "opId": "run-0001-call-1",
   "callIdentity": "call-1",
-  "branch": "afw-effect",
-  "commit": "__AFW_EFFECT_COMMIT__",
+  "branch": "afw/run-0001/main",
+  "commit": "592c981b07882d70db10057345b5de75f57fcfef",
   "checkerReceipt": {
     "outcome": "pass",
     "evidenceLevel": "verified",
     "revision": 1,
-    "digest": "__AFW_CHECKER_DIGEST__"
+    "digest": "sha-256:4fdbc441ea7b546100e086ac1e4fc5ae6749b7314311c99db05be450eca12996"
   },
-  "backendHandle": "__AFW_BACKEND_HANDLE__",
+  "backendHandle": "backend-592c981b07882d70",
+  "artifactPath": "effect-artifact.txt",
   "value": "B"
 }

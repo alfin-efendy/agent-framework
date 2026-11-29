@@ -8,10 +8,9 @@
 // a git test double. The executable entry (`cli.ts`) wires the real
 // dependencies and the work-root contract.
 //
-// A user-invoked CLI is the trusted control channel: its `--grant` is the
-// caller's own grant evidence. The CLI holds the run capability the supervisor
-// minted for each run it started, so `status`/`resume`/`stop` present it; a
-// control operation without it is refused by the supervisor.
+// The receiver verifies the control credential before using a caller's
+// `--grant` or recovering a persisted owner token. A child worker's run
+// request instead carries a credential issued by the receiving supervisor.
 
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
@@ -21,6 +20,8 @@ import {
   Supervisor,
   readOnlyGrant,
   workspaceWriteGrant,
+  digestToken,
+  digestsEqual,
   capabilityTemplates,
   EXECUTION_BOUNDARY_DEFERRAL,
   type AgentDriver,
@@ -63,27 +64,19 @@ export interface CliDeps {
   readonly targetsDir?: string;
   readonly tempDir?: string;
   /**
-   * Which channel this CLI invocation speaks on — established EXPLICITLY at
-   * construction, never inferred from an optional environment value (review
-   * acceptance #7). `trusted-control` (the default) is the user-invoked,
-   * same-OS-user control channel: `--grant` is the caller's own authority and
-   * `afw run` starts a top-level run. `child-worker` is the child-creation route a
-   * confined worker uses: `afw run` MUST present a valid parent-bound child
-   * credential and is refused fail-closed (zero dispatch) without one — a
-   * credential-less worker is never promoted to a fresh top-level caller (section
-   * 9.4). The real executable wires `trusted-control` only for a genuine same-OS-user
-   * invocation (no parent-run marker); a parent-bound worker invocation is wired
-   * `child-worker`. Any value other than these two is an UNKNOWN channel and is refused
-   * fail-closed at the receiver (review runtime-r3 #5). Typed broadly so a mis-wired or
-   * non-TypeScript caller cannot smuggle an unrecognised channel past the guard.
+   * Requested route for control verbs. The receiver validates unrecognized
+   * channel values at runtime. An omitted route and `trusted-control` both
+   * require the control credential. `child-worker` uses the supervisor's
+   * parent-bound child credential for run creation.
    */
   readonly callerChannel?: string;
+  /** Trusted receiver configuration, provisioned independently of request input. */
+  readonly controlCredentialDigest?: string;
+  /** False when a worker invocation cannot reach the issuing supervisor. */
+  readonly childReceiverAvailable?: boolean;
   /**
-   * The worker environment this invocation observes (defaults to `process.env`). On
-   * the `child-worker` channel the CLI reads the REQUIRED `AFW_CHILD_CREDENTIAL`
-   * from it; the credential is verified by the supervisor at the receiver, and its
-   * mere presence/absence NEVER selects the route (the explicit `callerChannel`
-   * does). On the `trusted-control` channel it is not consulted for routing.
+   * The worker environment (defaults to `process.env`). The child receiver
+   * verifies the presented `AFW_CHILD_CREDENTIAL` against its registry.
    */
   readonly workerEnv?: Record<string, string | undefined>;
   /** stdout / stderr sinks (default: the real streams). */
@@ -136,12 +129,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 export class Cli {
   private readonly deps: CliDeps;
   private readonly supervisor: Supervisor;
+  private readonly callerChannel: string | undefined;
+  private readonly controlCredentialDigest: string | undefined;
+  private readonly childReceiverAvailable: boolean;
   private readonly capabilities = new Map<string, string>();
   private out = "";
   private err = "";
 
   constructor(deps: CliDeps) {
     this.deps = deps;
+    this.callerChannel = deps.callerChannel;
+    this.controlCredentialDigest = deps.controlCredentialDigest;
+    this.childReceiverAvailable = deps.childReceiverAvailable ?? true;
     this.supervisor = new Supervisor({
       workRoot: deps.workRoot,
       drivers: deps.drivers,
@@ -155,23 +154,39 @@ export class Cli {
     return this.deps.workerEnv ?? process.env;
   }
 
-  /**
-   * The channel this invocation speaks on, validated at the RECEIVER. An unknown
-   * channel is refused fail-closed (review runtime-r3 #5): only the two recognised
-   * channels are accepted, so a mis-wired or forged channel value never selects a
-   * route or grants authority.
-   */
-  private channel(): CallerChannel {
-    const ch = this.deps.callerChannel ?? "trusted-control";
-    if (ch !== "trusted-control" && ch !== "child-worker") {
+  /** Validate the requested route and authenticate top-level control. */
+  private channel(credential: string | undefined): CallerChannel {
+    const channel = this.callerChannel;
+    if (channel === "child-worker") {
+      if (!this.childReceiverAvailable) {
+        throw controlError(
+          "unsupported-unimplemented",
+          "standalone worker CLI control has no connection to the supervisor that issued its credential",
+          "use a child receiver connected to the credential-issuing supervisor",
+        );
+      }
+      return channel;
+    }
+    if (channel !== undefined && channel !== "trusted-control") {
       throw controlError(
         "unknown-channel",
-        `the control caller presented an unknown channel "${ch}"; the operation is refused`,
-        "invoke afw on the trusted-control channel (a same-OS-user control invocation) or the " +
-          "child-worker channel (a parent-bound worker)",
+        "the control caller presented an unknown channel; the operation is refused",
+        "use the trusted-control or child-worker channel with its corresponding credential",
       );
     }
-    return ch;
+    const digest = this.controlCredentialDigest;
+    if (
+      typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest) ||
+      typeof credential !== "string" || !credential ||
+      !digestsEqual(digest, digestToken(credential))
+    ) {
+      throw controlError(
+        "control-unauthorized",
+        "the receiver could not verify a control credential; the operation is refused",
+        "provision the receiver's control credential digest and present the matching credential",
+      );
+    }
+    return "trusted-control";
   }
 
   /**
@@ -181,10 +196,10 @@ export class Cli {
    * child-worker caller gets NO owner-token lookup: it cannot read, resume or stop an
    * arbitrary run by id (review runtime-r3 #5 / acceptance-r3 #3).
    */
-  private tokenFor(runId: string): string | undefined {
+  private tokenFor(runId: string, channel: CallerChannel): string | undefined {
     const held = this.capabilities.get(runId);
     if (held) return held;
-    if (this.channel() === "trusted-control") return this.supervisor.ownerToken(runId);
+    if (channel === "trusted-control") return this.supervisor.ownerToken(runId);
     return undefined;
   }
 
@@ -203,44 +218,51 @@ export class Cli {
     (this.deps.stdout ?? ((s: string) => process.stdout.write(`${s}\n`)))(line);
   }
 
-  private writeErr(line: string): void {
-    this.err += `${line}\n`;
-    (this.deps.stderr ?? ((s: string) => process.stderr.write(`${s}\n`)))(line);
+  private writeErr(line: string, controlCredential?: string): void {
+    const workerCredential = this.workerEnv()["AFW_CHILD_CREDENTIAL"];
+    let safe = line;
+    for (const credential of [workerCredential, controlCredential]) {
+      if (typeof credential === "string" && credential) {
+        safe = safe.replaceAll(credential, "***redacted***");
+      }
+    }
+    this.err += `${safe}\n`;
+    (this.deps.stderr ?? ((s: string) => process.stderr.write(`${s}\n`)))(safe);
   }
 
-  /** Execute one invocation. Returns the exit code and captured output. */
-  async exec(argv: readonly string[]): Promise<CliResult> {
+  /** Execute one invocation, verifying the separately presented control credential when required. */
+  async exec(argv: readonly string[], controlCredential?: string): Promise<CliResult> {
     this.out = "";
     this.err = "";
     const parsed = parseArgs(argv);
     let code: number;
     try {
-      code = await this.dispatch(parsed);
+      code = await this.dispatch(parsed, controlCredential);
     } catch (err) {
       if (err instanceof ControlError) {
-        this.writeErr(`error: ${err.envelope.code}: ${err.envelope.message}`);
-        this.writeErr(`remediation: ${err.envelope.remediation}`);
+        this.writeErr(`error: ${err.envelope.code}: ${err.envelope.message}`, controlCredential);
+        this.writeErr(`remediation: ${err.envelope.remediation}`, controlCredential);
         code = 1;
       } else {
-        this.writeErr(`error: ${String(err)}`);
+        this.writeErr(`error: ${String(err)}`, controlCredential);
         code = 1;
       }
     }
     return { code, out: this.out, err: this.err };
   }
 
-  private async dispatch(parsed: ParsedArgs): Promise<number> {
+  private async dispatch(parsed: ParsedArgs, credential: string | undefined): Promise<number> {
     switch (parsed.command) {
       case "build":
         return this.cmdBuild(parsed);
       case "run":
-        return this.cmdRun(parsed);
+        return this.cmdRun(parsed, this.channel(credential));
       case "status":
-        return this.cmdStatus(parsed);
+        return this.cmdStatus(parsed, this.channel(credential));
       case "resume":
-        return this.cmdResume(parsed);
+        return this.cmdResume(parsed, this.channel(credential));
       case "stop":
-        return this.cmdStop(parsed);
+        return this.cmdStop(parsed, this.channel(credential));
       case "probe:capabilities":
         return this.cmdProbe();
       default:
@@ -268,7 +290,7 @@ export class Cli {
     return result.code;
   }
 
-  private async cmdRun(parsed: ParsedArgs): Promise<number> {
+  private async cmdRun(parsed: ParsedArgs, channel: CallerChannel): Promise<number> {
     const scriptPath = parsed.positionals[0];
     if (!scriptPath) {
       this.writeErr("afw run requires a script path");
@@ -284,15 +306,6 @@ export class Cli {
     const source = readFileSync(path.resolve(scriptPath), "utf8");
     const callerGrant = grantFromFlag(grantFlag);
 
-    // Worker-vs-trusted-control identity is established EXPLICITLY by the channel
-    // this CLI was constructed on — never inferred from whether an optional
-    // environment value is present (review acceptance #7). On the `child-worker`
-    // channel the request is a child-creation request: it MUST present a valid
-    // parent-bound child credential, which the supervisor verifies at the receiver;
-    // a credential-less request is refused fail-closed (zero dispatch) rather than
-    // promoted to a fresh top-level caller. On the `trusted-control` channel (the
-    // same-OS-user, user-invoked CLI) `--grant` is the caller's own authority.
-    const channel = this.channel();
     let result: RunResult;
     if (channel === "child-worker") {
       const childCredential = this.workerEnv()["AFW_CHILD_CREDENTIAL"];
@@ -325,7 +338,7 @@ export class Cli {
     return result.status === "completed" ? 0 : 1;
   }
 
-  private cmdStatus(parsed: ParsedArgs): number {
+  private cmdStatus(parsed: ParsedArgs, channel: CallerChannel): number {
     const runId = parsed.positionals[0];
     if (!runId) {
       this.writeErr("afw status requires a run id");
@@ -333,7 +346,7 @@ export class Cli {
     }
     // Held in memory, or read from durable state over the same-user control
     // channel, so a separate client can read a run it did not start.
-    const token = this.tokenFor(runId);
+    const token = this.tokenFor(runId, channel);
     if (!token) {
       this.writeErr(`no run capability held for ${runId}; status is refused`);
       return 1;
@@ -343,13 +356,13 @@ export class Cli {
     return 0;
   }
 
-  private async cmdResume(parsed: ParsedArgs): Promise<number> {
+  private async cmdResume(parsed: ParsedArgs, channel: CallerChannel): Promise<number> {
     const runId = parsed.positionals[0];
     if (!runId) {
       this.writeErr("afw resume requires a run id");
       return 2;
     }
-    const token = this.tokenFor(runId);
+    const token = this.tokenFor(runId, channel);
     if (!token) {
       this.writeErr(`no run capability held for ${runId}; resume is refused`);
       return 1;
@@ -362,13 +375,13 @@ export class Cli {
     return result.status === "completed" || result.status === "blocked" ? 0 : 1;
   }
 
-  private async cmdStop(parsed: ParsedArgs): Promise<number> {
+  private async cmdStop(parsed: ParsedArgs, channel: CallerChannel): Promise<number> {
     const runId = parsed.positionals[0];
     if (!runId) {
       this.writeErr("afw stop requires a run id");
       return 2;
     }
-    const token = this.tokenFor(runId);
+    const token = this.tokenFor(runId, channel);
     if (!token) {
       this.writeErr(`no run capability held for ${runId}; stop is refused`);
       return 1;

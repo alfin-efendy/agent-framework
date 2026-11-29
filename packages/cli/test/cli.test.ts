@@ -7,10 +7,13 @@
 // worker routes `afw run` through the child-creation endpoint.
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { cpSync, mkdtempSync, writeFileSync, mkdirSync, readdirSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  ControlError,
+  digestToken,
   FakeDriver,
   RecordingGitRunner,
   workspaceWriteGrant,
@@ -18,6 +21,8 @@ import {
   type Grant,
 } from "@afw/workflow";
 import { Cli, parseArgs, type CliDeps } from "../src/runner.ts";
+
+const controlCredential = randomBytes(32).toString("hex");
 
 function suitesRoot(): string {
   const base = process.env.AFW_WORK_ROOT
@@ -40,6 +45,7 @@ function makeCli(label: string, overrides: Partial<CliDeps> = {}): { cli: Cli; d
     drivers: { fake: new FakeDriver() },
     gitRunner: new RecordingGitRunner("c".repeat(40)),
     defaultDriverId: "fake",
+    controlCredentialDigest: digestToken(controlCredential),
     stdout: () => undefined,
     stderr: () => undefined,
     ...overrides,
@@ -51,6 +57,36 @@ function writeScript(dir: string, name: string, body: string): string {
   const p = path.join(dir, name);
   writeFileSync(p, body, "utf8");
   return p;
+}
+
+async function seedRun(dir: string) {
+  const { cli } = makeCli("seed", { workRoot: dir });
+  const result = await cli.supervisorInstance().run(
+    { script: "async function run(){ return 1; }", scriptId: "seed", args: null, driverId: "fake", callerGrant: readOnlyGrant() },
+    readOnlyGrant(),
+  );
+  expect(result.status).toBe("completed");
+  return { runId: result.runId, workerCredential: cli.supervisorInstance().childCredentialOf(result.runId)!.token };
+}
+
+async function spawnCli(entry: string, workRoot: string, argv: readonly string[], env: Record<string, string> = {}) {
+  const subprocess = Bun.spawn([process.execPath, "--no-env-file", entry, ...argv], {
+    cwd: workRoot,
+    env: {
+      AFW_WORK_ROOT: workRoot,
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      ...(process.env.SystemDrive ? { SystemDrive: process.env.SystemDrive } : {}),
+      ...env,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, out, err] = await Promise.all([
+    subprocess.exited,
+    new Response(subprocess.stdout).text(),
+    new Response(subprocess.stderr).text(),
+  ]);
+  return { code, out, err };
 }
 
 describe("afw CLI", () => {
@@ -92,7 +128,7 @@ describe("afw CLI", () => {
   test("run starts a run with the fake driver and narrows the grant via --grant", async () => {
     const { cli, dir } = makeCli("run");
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('x'); }");
-    const result = await cli.exec(["run", scriptPath, "--grant", "read-only", "--driver", "fake"]);
+    const result = await cli.exec(["run", scriptPath, "--grant", "read-only", "--driver", "fake"], controlCredential);
     expect(result.code).toBe(0);
     expect(result.out).toContain("grant read-only");
   });
@@ -101,13 +137,13 @@ describe("afw CLI", () => {
     const dir = suiteDir("shared");
     const starter = makeCli("shared-a", { workRoot: dir }).cli;
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('one'); }");
-    const runOut = await starter.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    const runOut = await starter.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
     const runId = runOut.out.match(/run (run-\d+):/)![1]!;
 
     // A separate client (fresh supervisor, same work root) reads status from
     // durable state, authenticated by the persisted same-user run capability.
     const reader = makeCli("shared-b", { workRoot: dir }).cli;
-    const status = await reader.exec(["status", runId]);
+    const status = await reader.exec(["status", runId], controlCredential);
     expect(status.code).toBe(0);
     expect(status.out).toContain(runId);
     expect(status.out).toContain("completed"); // real terminal state, not "running"
@@ -115,14 +151,14 @@ describe("afw CLI", () => {
     // A separate client resumes it (reconstructed from durable state): a real
     // resume, not a no-op.
     const resumer = makeCli("shared-c", { workRoot: dir }).cli;
-    const resumed = await resumer.exec(["resume", runId]);
+    const resumed = await resumer.exec(["resume", runId], controlCredential);
     expect(resumed.code).toBe(0);
     expect(resumed.out).toContain(`resume ${runId}: completed`);
   });
 
   test("status with no capability held and no durable state is refused", async () => {
     const { cli } = makeCli("status-refuse");
-    const refused = await cli.exec(["status", "run-9999"]);
+    const refused = await cli.exec(["status", "run-9999"], controlCredential);
     expect(refused.code).toBe(1);
     expect(refused.err).toContain("refused");
   });
@@ -130,8 +166,8 @@ describe("afw CLI", () => {
   test("stop reports the real cancellation outcome (a completed run is not running)", async () => {
     const { cli, dir } = makeCli("stop");
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return 1; }");
-    await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
-    const stopped = await cli.exec(["stop", "run-0001"]);
+    await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
+    const stopped = await cli.exec(["stop", "run-0001"], controlCredential);
     expect(stopped.code).toBe(0);
     // Truthful: a finished run has nothing running to cancel.
     expect(stopped.out).toContain("stop run-0001: not running");
@@ -139,7 +175,7 @@ describe("afw CLI", () => {
 
   test("resume is refused without a held or persisted capability", async () => {
     const { cli } = makeCli("resume-refuse");
-    const result = await cli.exec(["resume", "run-unknown"]);
+    const result = await cli.exec(["resume", "run-unknown"], controlCredential);
     expect(result.code).toBe(1);
     expect(result.err).toContain("refused");
   });
@@ -207,7 +243,7 @@ describe("afw CLI", () => {
       drivers: { fake: new FakeDriver({ counterPath }) },
     }).cli;
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('one'); }");
-    const parentOut = await trusted.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    const parentOut = await trusted.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
     const parentId = parentOut.out.match(/run (run-\d+):/)![1]!;
 
     // A credential-less child-worker client over the same work root.
@@ -244,20 +280,136 @@ describe("afw CLI", () => {
   test("an UNKNOWN channel is refused fail-closed at the receiver", async () => {
     const { cli, dir } = makeCli("unknown-channel", { callerChannel: "elevated-worker" });
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('x'); }");
-    const runRes = await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    const runRes = await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
     expect(runRes.code).toBe(1);
     expect(runRes.err).toContain("unknown channel");
-    const statusRes = await cli.exec(["status", "run-0001"]);
+    const statusRes = await cli.exec(["status", "run-0001"], controlCredential);
     expect(statusRes.code).toBe(1);
     expect(statusRes.err).toContain("unknown channel");
   });
 
   test("a top-level caller on the trusted-control channel uses --grant as its own authority", async () => {
-    const { cli, dir } = makeCli("toplevel"); // default channel = trusted-control
+    const { cli, dir } = makeCli("toplevel", { callerChannel: "trusted-control" });
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('x'); }");
-    const result = await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    const result = await cli.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
     expect(result.code).toBe(0);
     expect(result.out).toContain("grant workspace-write");
+  });
+
+  test.each([
+    { label: "omitted control channel", channel: undefined, credential: undefined },
+    { label: "selected control channel", channel: "trusted-control", credential: undefined },
+    { label: "wrong credential", channel: "trusted-control", credential: randomBytes(32).toString("hex") },
+  ])("$label cannot authorize any control verb", async ({ channel, credential }) => {
+    const dir = suiteDir("unverified-control");
+    const { runId } = await seedRun(dir);
+    const driver = new FakeDriver({ counterPath: path.join(dir, "dispatch-counter.log") });
+    const { cli } = makeCli("unverified-control", {
+      workRoot: dir,
+      drivers: { fake: driver },
+      ...(channel === undefined ? {} : { callerChannel: channel }),
+    });
+    const script = writeScript(dir, "wf.js", "async function run(){ return await agent('one'); }");
+
+    const outcomes = [
+      await cli.exec(["run", script], credential),
+      await cli.exec(["status", runId], credential),
+      await cli.exec(["resume", runId], credential),
+      await cli.exec(["stop", runId], credential),
+    ];
+    expect(outcomes.map(({ code, out }) => ({ code, out }))).toEqual(
+      Array.from({ length: 4 }, () => ({ code: 1, out: "" })),
+    );
+    expect(outcomes.every(({ err }) => err.startsWith("error: control-unauthorized:"))).toBe(true);
+    expect(driver.dispatchCount()).toBe(0);
+    expect(readdirSync(path.join(dir, "runs"))).toEqual([runId]);
+  });
+
+  test.each([
+    { label: "without either credential or worker marker", marker: false, child: false, error: "control-unauthorized" },
+    { label: "with a worker marker but no receiver", marker: true, child: false, error: "unsupported-unimplemented" },
+    { label: "with a valid worker credential but no receiver", marker: false, child: true, error: "unsupported-unimplemented" },
+  ])("the executable refuses all control verbs $label", async ({ marker, child, error }) => {
+    const dir = suiteDir("executable-refusal");
+    const { runId, workerCredential } = await seedRun(dir);
+    const entry = path.resolve(import.meta.dir, "../src/cli.ts");
+    const env = {
+      ...(marker ? { AFW_PARENT_RUN_ID: runId } : {}),
+      ...(child ? { AFW_CHILD_CREDENTIAL: workerCredential } : {}),
+    };
+    // An active owner and an absent script keep any mistaken fall-through offline.
+    writeFileSync(path.join(dir, "runs", runId, "run.lock"), JSON.stringify({ runId, pid: process.pid }));
+    const outcomes = await Promise.all([
+      spawnCli(entry, dir, ["run", "absent.js", "--driver", "fake"], env),
+      spawnCli(entry, dir, ["status", runId], env),
+      spawnCli(entry, dir, ["resume", runId], env),
+      spawnCli(entry, dir, ["stop", runId], env),
+    ]);
+
+    expect(outcomes.map(({ code, out, err }) => ({ code, out, kind: err.split(":")[1]?.trim() }))).toEqual(
+      Array.from({ length: 4 }, () => ({ code: 1, out: "", kind: error })),
+    );
+    expect(readdirSync(path.join(dir, "runs"))).toEqual([runId]);
+  });
+
+  test("the executable matches a presented credential to an independently provisioned verifier", async () => {
+    const dir = suiteDir("executable-authority");
+    const { runId } = await seedRun(dir);
+    const entry = path.resolve(import.meta.dir, "../src/cli.ts");
+    const root = path.join(dir, "project");
+    const scripts = path.join(root, "scripts");
+    const verifier = path.join(root, ".git");
+    mkdirSync(verifier, { recursive: true });
+    const build = await Bun.build({ entrypoints: [entry], outdir: scripts, target: "bun" });
+    expect(build.success).toBe(true);
+    cpSync(path.resolve(import.meta.dir, "../../schemas/schemas"), path.join(root, "schemas"), { recursive: true });
+    const executable = path.join(scripts, "cli.js");
+    const presented = { AFW_CONTROL_CREDENTIAL: controlCredential };
+    const unprovisioned = await spawnCli(executable, dir, ["status", runId], presented);
+    const verifierFile = path.join(verifier, "afw-control.sha256");
+    writeFileSync(verifierFile, `${digestToken(controlCredential)}\n`);
+    const accepted = await spawnCli(executable, dir, ["status", runId], presented);
+    expect(accepted.code).toBe(0);
+    expect(accepted.out).toContain(runId);
+
+    const wrong = randomBytes(32).toString("hex");
+    const mismatched = await spawnCli(executable, dir, ["status", runId], { AFW_CONTROL_CREDENTIAL: wrong });
+    writeFileSync(verifierFile, "invalid digest\n");
+    const malformed = await spawnCli(executable, dir, ["status", runId], presented);
+    expect([unprovisioned, mismatched, malformed].map(({ code, err }) => ({
+      code,
+      unauthorized: err.startsWith("error: control-unauthorized:"),
+    }))).toEqual(Array.from({ length: 3 }, () => ({ code: 1, unauthorized: true })));
+  });
+
+  test("the CLI redacts a scoped worker credential from structured errors and captured stderr", async () => {
+    const dir = suiteDir("redacted-stderr");
+    const { workerCredential } = await seedRun(dir);
+    const stderr: string[] = [];
+    const { cli } = makeCli("redacted-stderr", {
+      workRoot: dir,
+      callerChannel: "child-worker",
+      workerEnv: { AFW_CHILD_CREDENTIAL: workerCredential },
+      sourceDir: dir,
+      targetsDir: dir,
+      stderr: (line) => stderr.push(line),
+      buildFn: () => {
+        throw new ControlError({
+          code: `driver-error-${workerCredential}`,
+          message: `driver failure containing ${workerCredential}`,
+          remediation: `retry without ${workerCredential}`,
+          details: { context: [workerCredential] },
+          retriable: false,
+        });
+      },
+    });
+    const result = await cli.exec(["build", "--check"]);
+    expect(result.code).toBe(1);
+    // Assert on presence without printing the test credential even when the test fails.
+    expect(result.err.includes(workerCredential)).toBe(false);
+    expect(stderr.some((line) => line.includes(workerCredential))).toBe(false);
+    expect(result.err).toContain("driver-error-***redacted***");
+    expect(result.err).toContain("retry without ***redacted***");
   });
 
   test("probe:capabilities reports the templates and the execution-boundary deferral (offline)", async () => {

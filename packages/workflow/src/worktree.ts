@@ -10,13 +10,15 @@
 // never `-B`) and simulates the tree, keeping the unit offline. The real
 // `git`-backed runner is the one used on the Windows acceptance runner (T11).
 
-import { mkdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import type { WorktreeBinding } from "./drivers/types.ts";
 
 /** The result of running one git command. */
 export interface GitResult {
   readonly stdout: string;
+  /** The unmodified stdout bytes when provided by the runner. */
+  readonly stdoutBytes?: Uint8Array;
   readonly stderr: string;
   readonly code: number;
 }
@@ -42,16 +44,50 @@ export interface CreateWorktreeOptions {
   readonly baseCommit?: string;
 }
 
-/** A created worktree: its binding plus the branch the manager cut. */
+/** A created worktree and its assigned branch and Git repository. */
 export interface CreatedWorktree {
   readonly binding: WorktreeBinding;
   readonly branch: string;
+  readonly repository: string;
 }
 
 function assertSingleComponent(value: string, label: string): void {
   if (value.length === 0 || /[\\/]/.test(value) || value === "." || value === "..") {
     throw new Error(`${label} must be a single path component, got "${value}"`);
   }
+}
+
+export function isFullCommitId(value: unknown): value is string {
+  return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+}
+
+function samePath(left: string, right: string): boolean {
+  if (process.platform !== "win32") return left === right;
+  return left.replaceAll("/", "\\").toLowerCase() === right.replaceAll("/", "\\").toLowerCase();
+}
+
+function pathPresent(location: string): boolean {
+  try {
+    lstatSync(location);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function worktreeLocation(opts: CreateWorktreeOptions): { checkout: string; branch: string } {
+  assertSingleComponent(opts.runId, "runId");
+  assertSingleComponent(opts.task, "task");
+  const root = path.resolve(opts.worktreesRoot);
+  const canonicalRoot = realpathSync(root);
+  const expectedRoot = path.join(realpathSync(path.dirname(root)), path.basename(root));
+  if (!samePath(canonicalRoot, expectedRoot)) throw new Error("the worktrees root is redirected");
+  const runDir = path.join(canonicalRoot, opts.runId);
+  if (pathPresent(runDir) && !samePath(realpathSync(runDir), runDir)) {
+    throw new Error("the worktree run directory is redirected");
+  }
+  return { checkout: path.join(runDir, opts.task), branch: `afw/${opts.runId}/${opts.task}` };
 }
 
 /** Create and manage git worktrees for a run. */
@@ -69,14 +105,17 @@ export class WorktreeManager {
   async create(opts: CreateWorktreeOptions): Promise<CreatedWorktree> {
     assertSingleComponent(opts.runId, "runId");
     assertSingleComponent(opts.task, "task");
-
-    const baseCommit = opts.baseCommit ?? (await this.resolveHead(opts.repoDir));
-    const worktreePath = path.join(opts.worktreesRoot, opts.runId, opts.task);
-    const branch = `afw/${opts.runId}/${opts.task}`;
+    mkdirSync(opts.worktreesRoot, { recursive: true });
+    const { checkout, branch } = worktreeLocation(opts);
+    const baseCommit = await this.resolveCommit(opts.repoDir, opts.baseCommit ?? "HEAD");
+    const repository = await this.repositoryIdentity(opts.repoDir);
+    if (pathPresent(checkout) && !samePath(realpathSync(checkout), checkout)) {
+      throw new Error("the worktree checkout is redirected");
+    }
 
     // `-b` creates a NEW branch and fails if it already exists; `-B` would
     // force-move an existing branch, which the manager never does.
-    const args = ["worktree", "add", "-b", branch, worktreePath, baseCommit];
+    const args = ["worktree", "add", "-b", branch, checkout, baseCommit];
     const result = await this.git.run(args, opts.repoDir);
     if (result.code !== 0) {
       throw new Error(
@@ -85,39 +124,86 @@ export class WorktreeManager {
     }
 
     return {
-      binding: { path: worktreePath, baseCommit, owner: opts.owner },
+      binding: { path: checkout, baseCommit, owner: opts.owner },
       branch,
+      repository,
     };
   }
 
-  private async resolveHead(repoDir: string): Promise<string> {
-    const result = await this.git.run(["rev-parse", "HEAD"], repoDir);
-    if (result.code !== 0) {
-      throw new Error(
-        `git rev-parse HEAD failed (code ${result.code}): ${result.stderr || result.stdout}`,
-      );
+  private async resolveCommit(repoDir: string, revision: string): Promise<string> {
+    const result = await this.git.run(["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`], repoDir);
+    const commit = result.stdout.trim();
+    if (result.code !== 0 || !isFullCommitId(commit)) {
+      throw new Error("Git could not resolve the worktree commit");
     }
-    return result.stdout.trim();
+    return commit;
   }
 
-  /**
-   * Reopen + VALIDATE a journaled worktree binding on resume, WITHOUT recreating its
-   * branch. A fresh supervisor process has no in-memory record of the run, but the
-   * worktree the original run cut still exists under the external work root; a resume
-   * must reopen that binding rather than call `git worktree add -b <branch>` again,
-   * which real git refuses for an already-existing branch (review runtime-r3 #9 /
-   * acceptance-r3 #3). Runs the supervisor's OWN git verification over the recorded
-   * path so a fresh process confirms the binding it will reconcile against is a real
-   * git worktree; throws fail-closed when it is not.
-   */
-  async reopen(binding: WorktreeBinding): Promise<void> {
-    const result = await this.git.run(["rev-parse", "--is-inside-work-tree"], binding.path);
-    if (result.code !== 0 || result.stdout.trim() !== "true") {
-      throw new Error(
-        `the journaled worktree ${binding.path} is not a valid git worktree on resume ` +
-          `(code ${result.code}): ${result.stderr || result.stdout}; refusing to recreate its branch`,
-      );
+  /** Resolve the common Git directory shared by a repository and its linked worktrees. */
+  async repositoryIdentity(repoDir: string): Promise<string> {
+    const common = await this.git.run(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
+    if (common.code !== 0 || !path.isAbsolute(common.stdout.trim())) {
+      throw new Error("Git could not resolve the worktree repository");
     }
+    return realpathSync(common.stdout.trim());
+  }
+
+  /** Validate the recorded binding and use the configured repository to read retained Git objects. */
+  async reopen(
+    recorded: CreatedWorktree,
+    opts: CreateWorktreeOptions,
+  ): Promise<{ verificationDir: string; checkoutPresent: boolean }> {
+    const { binding } = recorded;
+    const { checkout, branch } = worktreeLocation(opts);
+    if (binding?.owner !== opts.owner || recorded.branch !== branch ||
+        typeof binding.path !== "string" || !samePath(binding.path, checkout)) {
+      throw new Error("the recorded worktree does not match the assigned run, checkout path and branch");
+    }
+
+    const verificationDir = realpathSync(opts.repoDir);
+    const repository = await this.repositoryIdentity(verificationDir);
+    if (typeof recorded.repository !== "string" || !samePath(recorded.repository, repository)) {
+      throw new Error("the recorded worktree repository changed");
+    }
+    const ref = `refs/heads/${branch}`;
+    const branchTip = await this.git.run(["show-ref", "--hash", "--verify", ref], verificationDir);
+    const tip = branchTip.stdout.trim();
+    if (branchTip.code !== 0 || !isFullCommitId(tip)) {
+      throw new Error("the recorded worktree branch is missing");
+    }
+    if (!isFullCommitId(binding.baseCommit) ||
+        await this.resolveCommit(verificationDir, binding.baseCommit) !== binding.baseCommit ||
+        (opts.baseCommit !== undefined && await this.resolveCommit(verificationDir, opts.baseCommit) !== binding.baseCommit) ||
+        (await this.git.run(["merge-base", "--is-ancestor", binding.baseCommit, tip], verificationDir)).code !== 0) {
+      throw new Error("the assigned branch does not preserve the recorded worktree base");
+    }
+
+    const checkoutPresent = pathPresent(checkout);
+    if (checkoutPresent) {
+      if (!samePath(realpathSync(checkout), checkout)) throw new Error("the recorded checkout path is redirected");
+      const top = await this.git.run(["rev-parse", "--show-toplevel"], checkout);
+      if (top.code !== 0 || !path.isAbsolute(top.stdout.trim()) ||
+          !samePath(realpathSync(top.stdout.trim()), checkout)) {
+        throw new Error("the recorded checkout path is not the root of a Git worktree");
+      }
+      if (!samePath(await this.repositoryIdentity(checkout), repository)) {
+        throw new Error("the recorded checkout belongs to a different Git repository");
+      }
+      const head = await this.git.run(["symbolic-ref", "--quiet", "HEAD"], checkout);
+      if (head.code !== 0 || head.stdout.trim() !== ref) {
+        throw new Error("the recorded checkout is on a different branch");
+      }
+    }
+    return { verificationDir, checkoutPresent };
+  }
+
+  /** Reattach a removed checkout to the retained assigned branch before a live dispatch. */
+  async restore(recorded: CreatedWorktree, opts: CreateWorktreeOptions): Promise<void> {
+    const { verificationDir, checkoutPresent } = await this.reopen(recorded, opts);
+    if (checkoutPresent) return;
+    const result = await this.git.run(["worktree", "add", "--", recorded.binding.path, recorded.branch], verificationDir);
+    if (result.code !== 0) throw new Error("Git could not reattach the recorded worktree branch");
+    await this.reopen(recorded, opts);
   }
 
   /**
@@ -159,8 +245,11 @@ export class WorktreeManager {
    * worktree is never force-removed; its state is preserved for inspection.
    */
   async isClean(worktreePath: string): Promise<boolean> {
-    const result = await this.git.run(["status", "--porcelain"], worktreePath);
-    if (result.code !== 0) return false;
+    if (!pathPresent(worktreePath)) return false;
+    const result = await this.git.run(["status", "--porcelain", "--untracked-files=normal"], worktreePath);
+    if (result.code !== 0) {
+      throw new Error(`git status failed (code ${result.code}): ${result.stderr || result.stdout}`);
+    }
     return result.stdout.trim().length === 0;
   }
 
@@ -168,13 +257,16 @@ export class WorktreeManager {
    * Remove a worktree ONLY when it is verified clean (and prune its
    * administrative entry). A dirty worktree is left in place rather than
    * force-removed, so uncommitted work is never silently discarded. Returns
-   * whether the worktree was removed.
+   * whether the worktree was removed. Git errors propagate to the caller.
    */
   async remove(repoDir: string, worktreePath: string): Promise<boolean> {
     if (!(await this.isClean(worktreePath))) return false;
     // No `--force`: git refuses to drop a worktree with changes, a second guard.
     const result = await this.git.run(["worktree", "remove", worktreePath], repoDir);
-    return result.code === 0;
+    if (result.code !== 0) {
+      throw new Error(`git worktree remove failed (code ${result.code}): ${result.stderr || result.stdout}`);
+    }
+    return true;
   }
 }
 
@@ -186,7 +278,10 @@ export class WorktreeManager {
  */
 export class RecordingGitRunner implements GitRunner {
   readonly calls: string[][] = [];
+  readonly blobs = new Map<string, Uint8Array>();
   private readonly head: string;
+  private readonly checkoutRepos = new Map<string, string>();
+  private repository: string | undefined;
 
   constructor(head = "0".repeat(40)) {
     this.head = head;
@@ -205,24 +300,32 @@ export class RecordingGitRunner implements GitRunner {
     if (args.includes("-B")) {
       return { stdout: "", stderr: "refusing -B in the test double", code: 1 };
     }
-    if (args[0] === "rev-parse" && args.includes("--is-inside-work-tree")) {
-      // A fresh-process resume validates the journaled worktree binding without
-      // recreating its branch; the double reports it IS a valid worktree.
-      return { stdout: "true\n", stderr: "", code: 0 };
+    if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
+      const repo = this.checkoutRepos.get(cwd) ?? cwd;
+      this.repository = repo;
+      return { stdout: `${repo}\n`, stderr: "", code: 0 };
     }
-    if (args[0] === "rev-parse") {
+    if (args[0] === "rev-parse" && args.includes("--show-toplevel")) {
+      // Resume queries the repository first. A fresh double can reopen the
+      // directory left by a previous instance using that repository identity.
+      if (!this.checkoutRepos.has(cwd)) this.checkoutRepos.set(cwd, this.repository ?? cwd);
+      return { stdout: `${cwd}\n`, stderr: "", code: 0 };
+    }
+    if (args[0] === "rev-parse" || args[0] === "show-ref") {
       return { stdout: `${this.head}\n`, stderr: "", code: 0 };
     }
-    if (args[0] === "cat-file" && args[1] === "-t") {
-      // `git cat-file -t <object>` reports an object's type. The double answers
-      // "commit" for any non-empty object id (so the supervisor's commit-object
-      // verification is exercised offline) and fails for an empty/absent id (so a
-      // receipt whose commit is missing is rejected). Real git verifies the real SHA.
-      const object = args[2];
-      if (typeof object === "string" && object.length > 0) {
-        return { stdout: "commit\n", stderr: "", code: 0 };
-      }
-      return { stdout: "", stderr: "fatal: Not a valid object name", code: 128 };
+    if (args[0] === "symbolic-ref" && args.includes("HEAD")) {
+      const runId = path.basename(path.dirname(cwd));
+      return { stdout: `refs/heads/afw/${runId}/${path.basename(cwd)}\n`, stderr: "", code: 0 };
+    }
+    if (args[0] === "merge-base" && args[1] === "--is-ancestor") {
+      return { stdout: "", stderr: "", code: args[2] === this.head && args[3] === this.head ? 0 : 1 };
+    }
+    if (args[0] === "cat-file" && args[1] === "blob") {
+      const bytes = this.blobs.get(args[2] ?? "");
+      return bytes === undefined
+        ? { stdout: "", stderr: "the test blob is missing", code: 1 }
+        : { stdout: Buffer.from(bytes).toString("utf8"), stdoutBytes: bytes, stderr: "", code: 0 };
     }
     if (args[0] === "status" && args.includes("--porcelain")) {
       // `cwd` is the worktree; report it dirty when it has been marked so.
@@ -230,9 +333,10 @@ export class RecordingGitRunner implements GitRunner {
       return { stdout: porcelain, stderr: "", code: 0 };
     }
     if (args[0] === "worktree" && args[1] === "add") {
-      const target = args[4];
+      const target = args[2] === "-b" ? args[4] : args[3];
       if (typeof target === "string") {
         mkdirSync(target, { recursive: true });
+        this.checkoutRepos.set(target, cwd);
       }
       return { stdout: "", stderr: "", code: 0 };
     }

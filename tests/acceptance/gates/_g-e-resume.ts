@@ -1,92 +1,103 @@
-// G-E resume client, run as its OWN process so the two resumers that race the
-// interrupted run are INDEPENDENT OS processes contending for the run lock across a
-// real process boundary (spec section 16, G-E; section 9.5; plan task T11; review
-// acceptance #10).
-//
-// It reconstructs a supervisor over the given external work root — cutting/reopening
-// worktrees from a DISPOSABLE REAL git repository through a hermetic real-`git` runner
-// (review acceptance-r3 #6), so a fresh-process resume genuinely REOPENS the journaled
-// worktree rather than recreating its branch (real git refuses an existing branch) —
-// reads the owner token from DURABLE state (never handed the token by the origin — a
-// real resumer authenticates from persisted state), synchronises with its sibling on a
-// shared barrier so both attempt `resume` within milliseconds of each other, and
-// resumes. The winner holds the run lock across a brief call-1 dispatch delay (`holdMs`)
-// so the loser deterministically observes a live-held lock and is `run-locked`. The
-// outcome — status, value, the op ids this process dispatched, and any typed rejection
-// code — is printed as a single JSON line for the parent to adjudicate.
-//
-// Invoked as:
-//   bun gates/_g-e-resume.ts <workRoot> <counterPath> <runId> <barrierDir> <role> <holdMs> <repoDir>
-
-import { existsSync, writeFileSync } from "node:fs";
+// Each contender authenticates and calls the public resume method in its own process.
+import { createHash } from "node:crypto";
+import { appendFileSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { ControlError, FakeDriver, Supervisor, workspaceWriteGrant } from "@afw/workflow";
+import { ControlError, FakeDriver, Supervisor, TestDoubleBoundary, workspaceWriteGrant } from "@afw/workflow";
 import { HermeticGitRunner } from "../lib/git.ts";
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+const [root, runId, role] = process.argv.slice(2);
+if (!root || !runId || !role) throw new Error("invalid resumer arguments");
+const workRoot = root;
+const event = (name: string) => path.join(workRoot, role + "." + name);
+const lock = path.join(workRoot, "runs", runId, "run.lock");
+const counterPath = event("dispatches");
+
+function waitFor(file: string) {
+  const until = Date.now() + 45_000;
+  const word = new Int32Array(new SharedArrayBuffer(4));
+  while (!existsSync(file)) {
+    if (Date.now() >= until) throw new Error("fixture barrier timed out");
+    Atomics.wait(word, 0, 0, 10);
+  }
 }
 
-async function awaitGo(barrierDir: string, role: string, timeoutMs: number): Promise<boolean> {
-  // Signal readiness, then wait for the parent's `go` so both resumers fire together.
-  writeFileSync(path.join(barrierDir, `ready-${role}`), "ready\n", "utf8");
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path.join(barrierDir, "go"))) return true;
-    await sleep(10);
-  }
-  return false;
+function hold() {
+  writeFileSync(event("held"), JSON.stringify({ stage: role, runId }));
+  waitFor(event("release"));
 }
 
-async function main(): Promise<void> {
-  const [workRoot, counterPath, runId, barrierDir, role, holdRaw, repoDir] = process.argv.slice(2);
-  if (!workRoot || !counterPath || !runId || !barrierDir || !role || !repoDir) {
-    process.stderr.write("usage: _g-e-resume.ts <workRoot> <counterPath> <runId> <barrierDir> <role> <holdMs> <repoDir>\n");
-    process.exit(2);
-  }
-  const holdMs = Number(holdRaw ?? "0") || 0;
-  // The winner holds the run lock across a brief call-1 dispatch delay so the loser
-  // reliably contends with a live-held lock. Only the lock WINNER reaches dispatch.
-  const driver = new FakeDriver({
-    counterPath,
-    responses: {
-      one: { kind: "value", value: "fake:one" },
-      two: { kind: "value", value: "fake:two", delayMs: holdMs },
-    },
-  });
-  const supervisor = new Supervisor({
-    workRoot,
-    repoDir,
-    drivers: { fake: driver },
-    gitRunner: new HermeticGitRunner(path.join(workRoot, `git-private-resume-${role}`)),
-    hostOS: process.platform === "win32" ? "windows" : "linux",
-  });
-
-  const token = supervisor.ownerToken(runId);
-  const emit = (value: Record<string, unknown>): void => {
-    process.stdout.write(JSON.stringify({ role, dispatched: driver.dispatchedOpIds(), ...value }) + "\n");
-  };
-  if (!token) {
-    emit({ status: "error", error: "no durable owner token" });
-    process.exit(1);
-  }
-
-  const started = await awaitGo(barrierDir, role, 60_000);
-  if (!started) {
-    emit({ status: "error", error: "barrier go timed out" });
-    process.exit(1);
-  }
-
-  try {
-    const result = await supervisor.resume(runId, token, workspaceWriteGrant());
-    emit({ status: result.status, value: result.value ?? null, rejectedCode: null });
-  } catch (err) {
-    if (err instanceof ControlError) {
-      emit({ status: "rejected", rejectedCode: err.envelope.code });
-    } else {
-      emit({ status: "error", error: String(err) });
+if (role === "legacy-owner" || role === "legacy-reclaimer") {
+  // Exercise the file format produced by earlier versions. The live owner writes
+  // its own PID. The old reclaimer can take the sentinel only once that owner dies.
+  if (role === "legacy-reclaimer") {
+    const owner = JSON.parse(readFileSync(lock, "utf8"));
+    if (owner.runId !== runId || !Number.isInteger(owner.pid) || owner.pid <= 0) throw new Error("invalid legacy owner");
+    try {
+      process.kill(owner.pid, 0);
+      throw new Error("legacy owner remains live");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
   }
+  const fd = openSync(role === "legacy-owner" ? lock : lock + ".reclaim", "wx");
+  try {
+    if (role === "legacy-owner") writeFileSync(fd, JSON.stringify({ runId, pid: process.pid, at: Date.now() }));
+    fsyncSync(fd);
+    hold();
+  } finally {
+    closeSync(fd);
+  }
+} else {
+  if (role === "recovering") {
+    // Suspend the current resumer inside its writer transaction, immediately after
+    // the OS has reported that the legacy owner is dead, before recovery completes.
+    const owner = JSON.parse(readFileSync(lock, "utf8"));
+    const kill = process.kill.bind(process);
+    process.kill = (pid, signal) => {
+      try {
+        return kill(pid, signal);
+      } catch (error) {
+        if (pid === owner.pid && signal === 0 && (error as NodeJS.ErrnoException).code === "ESRCH") hold();
+        throw error;
+      }
+    };
+  }
+  const driver = new FakeDriver({ counterPath });
+  const racing = role === "a" || role === "b";
+  class ObservedGitRunner extends HermeticGitRunner {
+    override async run(args: readonly string[], cwd: string) {
+      const result = await super.run(args, cwd);
+      if (role === "second" && args[0] === "cat-file" && args[1] === "blob" && result.code === 0 && result.stdoutBytes) {
+        const digest = "sha-256:" + createHash("sha256").update(result.stdoutBytes).digest("hex");
+        appendFileSync(event("blobs"), JSON.stringify({ object: args[2], digest }) + "\n");
+      }
+      return result;
+    }
+  }
+  const supervisor = new Supervisor({
+    workRoot, repoDir: path.join(workRoot, "repo"), drivers: { fake: driver },
+    gitRunner: new ObservedGitRunner(path.join(workRoot, "git-" + role)),
+    hostOS: process.platform === "win32" ? "windows" : "linux",
+    ...(racing || role === "owner" ? {
+      boundaryFactory(grant, worktreePath) {
+        hold();
+        return new TestDoubleBoundary({
+          grant, worktreePath, brokerEndpoint: "127.0.0.1:0", workerAccount: "test-worker", jobObject: "test-job",
+        });
+      },
+    } : {}),
+  });
+  const token = supervisor.ownerToken(runId);
+  if (!token) throw new Error("missing durable owner credential");
+  if (racing) {
+    writeFileSync(event("ready"), "ready");
+    waitFor(path.join(workRoot, "go"));
+  }
+  try {
+    const result = await supervisor.resume(runId, token, workspaceWriteGrant());
+    writeFileSync(event("result"), JSON.stringify({ status: result.status, value: result.value, blockedOps: result.blockedOps }));
+  } catch (error) {
+    if (!(error instanceof ControlError)) throw error;
+    writeFileSync(event("result"), JSON.stringify({ status: "rejected", code: error.envelope.code }));
+  }
 }
-
-void main();

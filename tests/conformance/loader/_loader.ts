@@ -415,7 +415,7 @@ export function installedCatalogRevision(installedRoot: string): number {
  * the prefix) so an empty or wrong digest cannot pass. The checker is resolved from
  * the installed catalog so the receipt is bound to THIS installed playbook.
  */
-export function runInstalledChecker(installedRoot: string, childEnv: Record<string, string>): {
+export function runInstalledChecker(installedRoot: string, childEnv: Record<string, string>, observed?: { artifact: string; result: string }): {
   code: number;
   receipt: CheckerReceipt;
   independentDigest: string;
@@ -428,11 +428,10 @@ export function runInstalledChecker(installedRoot: string, childEnv: Record<stri
   if (!entry) throw new Error("installed catalog is missing the proof/line-count entry");
   const checker = join(installedRoot, entry.resources.checker);
   const scratch = suiteDir("checker");
-  const artifactBytes = "alpha\nbeta\ngamma";
-  const artifact = join(scratch, "artifact.txt");
-  writeFileSync(artifact, artifactBytes, "utf8");
+  const artifact = observed?.artifact ?? join(scratch, "artifact.txt");
+  if (!observed) writeFileSync(artifact, "alpha\nbeta\ngamma", "utf8");
   const inputPath = join(scratch, "result.json");
-  writeFileSync(inputPath, JSON.stringify({ lines: 3 }), "utf8");
+  writeFileSync(inputPath, observed?.result ?? JSON.stringify({ lines: 3 }), "utf8");
   const independentDigest = `sha-256:${createHash("sha256").update(readFileSync(artifact)).digest("hex")}`;
   let raw = "";
   let code = 0;
@@ -525,7 +524,12 @@ export function spawnCollect(
       if (pid === undefined) return;
       try {
         if (process.platform === "win32") {
-          execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+          execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+            cwd: opts.cwd,
+            env: baseChildEnv(),
+            stdio: "ignore",
+            windowsHide: true,
+          });
         } else {
           process.kill(-pid, "SIGKILL");
         }

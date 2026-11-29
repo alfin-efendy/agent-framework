@@ -152,7 +152,8 @@ export async function executeGate(deps: GateDeps): Promise<GateExecution> {
   const revision = gitRevision(deps.repoRoot);
   const pins = readPins(deps.repoRoot);
   const host = hostString();
-  const evidenceDigest = computeEvidenceDigest({ revision, host, pins, checks });
+  const { boundaryPolicyVerified } = run.probeSummary;
+  const evidenceDigest = computeEvidenceDigest({ revision, host, pins, checks, boundaryPolicyVerified });
 
   // 4. Consume the independent cross-model verification record (fail closed).
   const reviewDecision = consumeReview(deps.reviewSource, {
@@ -168,6 +169,7 @@ export async function executeGate(deps: GateDeps): Promise<GateExecution> {
   let schemaError = "";
   if (reviewDecision.record) {
     report = assembleGateReport({
+      boundaryPolicyVerified,
       revision,
       host,
       pins,
@@ -180,7 +182,7 @@ export async function executeGate(deps: GateDeps): Promise<GateExecution> {
   }
 
   // 6. Aggregate checks outcome and derive the exit code.
-  const anyFail = checks.some((c) => c.outcome === "fail");
+  const anyFail = !boundaryPolicyVerified || checks.some((c) => c.outcome === "fail");
   const anyUnsupported = checks.some((c) => c.outcome === "unsupported");
   const checksOutcome: Outcome = anyFail ? "fail" : anyUnsupported ? "unsupported" : "pass";
 
@@ -247,6 +249,7 @@ export async function executeGate(deps: GateDeps): Promise<GateExecution> {
     `afw gate — revision ${revision.slice(0, 12)} · host ${host} · work root ${WORK_ROOT_PLACEHOLDER}`,
   );
   lines.push("");
+  lines.push(`offline denial-policy check ${boundaryPolicyVerified ? "passed" : "FAILED (exit 1)"}`);
   for (const id of GATE_IDS) {
     const r = byId.get(id) as GateResult;
     const detail = r.outcome === "pass" ? "" : `  — ${r.reason ?? r.outcome}`;

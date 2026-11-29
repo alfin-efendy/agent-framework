@@ -46,6 +46,7 @@ export interface FakeResponse {
   readonly checkerReceipt?: CheckerReceipt;
   /** The durable backend handle the worker produced (for `sideEffect: "written"`). */
   readonly backendHandle?: string;
+  readonly artifactPath?: string;
   /** Which structured-output rung to report as the accepted source (default `repair`). */
   readonly outputSource?: OutputSource;
 }
@@ -166,6 +167,7 @@ export class FakeDriver implements AgentDriver {
       ...(response.branch ? { branch: response.branch } : {}),
       ...(response.commit ? { commit: response.commit } : {}),
       ...(response.checkerReceipt ? { checkerReceipt: response.checkerReceipt } : {}),
+      ...(response.artifactPath ? { artifactPath: response.artifactPath } : {}),
       ...(response.backendHandle ? { backendHandle: response.backendHandle } : {}),
       raw: { fake: true, prompt: req.prompt },
     };

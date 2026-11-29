@@ -45,6 +45,8 @@ export interface CheckerReceipt {
 
 /** The worktree a dispatch is bound to (recorded before dispatch, section 9.6). */
 export interface WorktreeBinding {
+  /** The branch the supervisor assigned to this dispatch. */
+  readonly branch?: string;
   readonly path: string;
   readonly baseCommit: string;
   readonly owner: string;
@@ -135,13 +137,8 @@ export interface Settlement {
   /** The durable backend handle for a committed effect (persisted before ack). */
   readonly backendHandle?: string;
   /**
-   * The worktree-relative path of the committed artifact the checker digested, when
-   * the worker names it. When present the supervisor independently re-derives the
-   * artifact's digest from the committed bytes (`git cat-file -p <commit>:<path>`) and
-   * binds it to the checker digest, so a receipt whose digest does not match the EXACT
-   * committed bytes is refused at settlement and blocked at resume (review runtime-r3
-   * #3). Absent for a worker that supplies no artifact path; the supervisor then binds
-   * the commit object and the assigned branch but not the artifact bytes.
+   * Required for a written effect. The supervisor checks the digest of the raw
+   * committed blob at this repository-relative path at settlement and on resume.
    */
   readonly artifactPath?: string;
   /** The side-effect status. */

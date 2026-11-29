@@ -47,6 +47,10 @@ export class HermeticGitRunner implements GitRunner {
     // inherits NO `GIT_*` variable from the operator. The git-hardening overrides make
     // the absence explicit and deterministic.
     this.env = minimalHostEnv(privateDir, {
+      // Disposable commits are replay fixtures. Stable timestamps keep their real
+      // object IDs reproducible when the same tree and parent are recorded again.
+      GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: emptyConfig,
       GIT_TERMINAL_PROMPT: "0",
@@ -66,13 +70,14 @@ export class HermeticGitRunner implements GitRunner {
     const result = spawnSync(this.exe, ["-c", "core.autocrlf=false", "-c", "core.eol=lf", ...args], {
       cwd,
       env: this.env,
-      encoding: "utf8",
+      encoding: "buffer",
       windowsHide: true,
       maxBuffer: 64 * 1024 * 1024,
     });
     return {
-      stdout: result.stdout ?? "",
-      stderr: result.stderr ?? "",
+      stdout: args[0] === "cat-file" && args[1] === "blob" ? "" : (result.stdout?.toString("utf8") ?? ""),
+      ...(result.stdout ? { stdoutBytes: result.stdout } : {}),
+      stderr: result.stderr?.toString("utf8") ?? "",
       code: typeof result.status === "number" ? result.status : 1,
     };
   }

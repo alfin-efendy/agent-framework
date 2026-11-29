@@ -20,6 +20,7 @@
 // subdirectory; the shipped `@afw/workflow` capability-record templates stay immutable
 // (spec section 16).
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
@@ -28,6 +29,7 @@ import {
   acpGenericTemplate,
   readOnlyGrant,
   type BoundaryConfig,
+  type ProbeReceipt,
 } from "@afw/workflow";
 import { startLoopbackProbe } from "@afw/server";
 import { validate, formatErrors } from "@afw/schemas";
@@ -41,9 +43,30 @@ const BROKER_ENDPOINT = "127.0.0.1:52001";
 /** The two OFFLINE policy receipts (a LABELED policy check, never OS enforcement). */
 interface PolicyReceipts {
   /** The out-of-worktree write denial computed by the executor POLICY. */
-  readonly executor: { readonly denied: boolean; readonly digest: string; readonly sentinelUnchanged: boolean };
+  readonly executor: CheckedReceipt & { readonly sentinelUnchanged: boolean };
   /** The prohibited-egress denial computed by the default-deny egress POLICY. */
-  readonly egress: { readonly denied: boolean; readonly digest: string; readonly endpointLive: boolean };
+  readonly egress: CheckedReceipt & { readonly endpointLive: boolean };
+}
+
+interface CheckedReceipt {
+  readonly denied: boolean;
+  readonly probe?: ProbeReceipt["probe"];
+  readonly digest?: string;
+  readonly valid: boolean;
+}
+
+function checkReceipt(
+  decision: { allowed: true } | { allowed: false; receipt: ProbeReceipt },
+  kind: ProbeReceipt["probe"],
+  binding: string,
+): CheckedReceipt {
+  const receipt = decision.allowed ? undefined : decision.receipt;
+  const expected = createHash("sha256").update(binding, "utf8").digest("hex");
+  return {
+    denied: !decision.allowed,
+    ...(receipt && { probe: receipt.probe, digest: receipt.digest }),
+    valid: receipt?.denied === true && receipt.probe === kind && receipt.digest === expected,
+  };
 }
 
 /**
@@ -66,9 +89,9 @@ interface ConfinedLaunchResult {
  */
 function driverPolicyVerdict(policy: PolicyReceipts): boolean {
   return (
-    policy.executor.denied &&
+    policy.executor.valid &&
     policy.executor.sentinelUnchanged &&
-    policy.egress.denied &&
+    policy.egress.valid &&
     policy.egress.endpointLive
   );
 }
@@ -116,13 +139,11 @@ async function runPolicyProbes(worktreePath: string): Promise<PolicyReceipts> {
 
   return {
     executor: {
-      denied: !write.allowed,
-      digest: write.allowed ? "" : write.receipt.digest,
+      ...checkReceipt(write, "execution-boundary", `executor|${config.jobObject}|${path.resolve(sentinelPath)}`),
       sentinelUnchanged,
     },
     egress: {
-      denied: !egress.allowed,
-      digest: egress.allowed ? "" : egress.receipt.digest,
+      ...checkReceipt(egress, "network-denial", `egress|${config.workerAccount}|${liveEndpoint}`),
       endpointLive,
     },
   };
@@ -198,8 +219,8 @@ function persistRecord(
       : "the restricted route is unsupported-unimplemented on this host (and every host): " +
         confinedLaunch.reason +
         ". The OFFLINE denial POLICY check for THIS driver FAILED (executor-denied=" +
-        `${policy.executor.denied}, sentinel-unchanged=${policy.executor.sentinelUnchanged}, ` +
-        `egress-denied=${policy.egress.denied}, endpoint-live=${policy.egress.endpointLive}); this is ` +
+        `${policy.executor.denied}, executor-receipt-valid=${policy.executor.valid}, sentinel-unchanged=${policy.executor.sentinelUnchanged}, ` +
+        `egress-denied=${policy.egress.denied}, egress-receipt-valid=${policy.egress.valid}, endpoint-live=${policy.egress.endpointLive}); this is ` +
         "a real failed offline check and is propagated to a failing exit — never concealed behind a " +
         "generic success note.",
   });

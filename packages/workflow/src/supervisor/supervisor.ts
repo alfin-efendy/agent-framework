@@ -38,9 +38,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
-  rmSync,
   writeFileSync,
-  writeSync,
   fsyncSync,
 } from "node:fs";
 import * as path from "node:path";
@@ -77,7 +75,9 @@ import {
   type Profile,
   type ResolvedModelEffort,
 } from "./precedence.ts";
-import { WorktreeManager, type GitRunner } from "../worktree.ts";
+import { tryAcquireRunLock } from "./run-lock.ts";
+import { verifyEffectReceipt, type VerifiedEffectReceipt } from "../effect-verifier.ts";
+import { WorktreeManager, type CreatedWorktree, type CreateWorktreeOptions, type GitRunner } from "../worktree.ts";
 import { renderProgressCard, type ProgressCard, type ProgressAction } from "../progress.ts";
 import {
   TestDoubleBoundary,
@@ -88,7 +88,6 @@ import { CONFINEMENT_UNIMPLEMENTED_REASON } from "../capability.ts";
 import { TransportBoundaryError } from "../transports.ts";
 import type {
   AgentDriver,
-  CheckerReceipt,
   DispatchRequest,
   InteractionPolicy,
   Settlement,
@@ -190,10 +189,10 @@ export interface RunRequest {
    * `faultAfterSettleFlush` behaviour is untouched; the two are mutually exclusive.
    */
   readonly faultHoldAtSettleFlush?: number;
-  /** TEST-ONLY: invoked once at the hold point (before blocking) under faultHoldAtSettleFlush. */
+  /** TEST-ONLY: signal the parent before blocking at a journal or receipt fault point. */
   readonly onFaultHold?: () => void;
   /** A fault injected around a side-effecting op's receipt persistence (B2 tests). */
-  readonly faultOnEffect?: { callIdentity: string; when: "before-receipt" | "after-receipt" };
+  readonly faultOnEffect?: { callIdentity: string; when: "before-receipt" | "after-receipt"; hold?: boolean };
   /** For a child run: the parent run id and child-credential digest. */
   readonly parentRunId?: string;
   /** For a child run: the child-credential digest recorded in run-open. */
@@ -252,21 +251,15 @@ interface PersistedRequest {
 }
 
 /** The durable, on-disk operation-bound receipt a crash-after-effect reconciles from. */
-interface PersistedOpReceipt {
-  readonly opId: string;
-  readonly callIdentity: string;
-  readonly branch: string;
-  readonly commit: string;
-  readonly checkerReceipt: CheckerReceipt;
-  readonly backendHandle: string;
+interface PersistedOpReceipt extends VerifiedEffectReceipt {
   readonly value: unknown;
-  /**
-   * The worktree-relative committed-artifact path, when the worker named it, so the
-   * resume verifier can independently re-derive the artifact digest from the committed
-   * bytes (review runtime-r3 #3). This is free-form durable state (not a schema-bound
-   * journal record), so it is absent for a worker that supplied no artifact path.
-   */
-  readonly artifactPath?: string;
+}
+
+interface EffectDispatch {
+  readonly request: RunRequest;
+  readonly callIdentity: string;
+  readonly opId: string;
+  readonly branch: string;
 }
 
 interface CachedSettle {
@@ -320,12 +313,25 @@ function redactSecrets(text: string, secrets: readonly string[]): string {
   return out;
 }
 
+/** Sanitize both keys and values in the JSON envelope before crossing a diagnostic boundary. */
+function redactEnvelope(envelope: ErrorEnvelope, redact: (text: string) => string): ErrorEnvelope {
+  function visit(value: unknown): unknown {
+    if (typeof value === "string") return redact(value);
+    if (Array.isArray(value)) return value.map(visit);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), visit(item)]));
+    }
+    return value;
+  }
+  return visit(envelope) as ErrorEnvelope;
+}
+
 /** Validate, write and fsync a small JSON file (durable persistence). */
 function writeDurableJson(filePath: string, value: unknown): void {
   mkdirSync(path.dirname(filePath), { recursive: true });
   const fd = openSync(filePath, "w");
   try {
-    writeSync(fd, JSON.stringify(value));
+    writeFileSync(fd, JSON.stringify(value));
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -339,22 +345,6 @@ function readJsonIfPresent<T>(filePath: string): T | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** Strip a `sha-256:` / `sha256:` algorithm prefix from a digest (case-insensitive). */
-function normalizeDigest(digest: string): string {
-  return digest.replace(/^sha-?256:/i, "").trim().toLowerCase();
-}
-
-/** The effect evidence a receipt (or a fresh settlement) carries, for verification. */
-interface EffectEvidence {
-  readonly opId: string;
-  readonly callIdentity: string;
-  readonly branch?: string;
-  readonly commit?: string;
-  readonly backendHandle?: string;
-  readonly checkerReceipt?: CheckerReceipt;
-  readonly artifactPath?: string;
 }
 
 /** The run supervisor. */
@@ -456,11 +446,39 @@ export class Supervisor {
     let dir: string;
     if (request.runId) {
       runId = request.runId;
+      if (runId === "." || runId === ".." || /[\\/:\x00]/.test(runId)) {
+        throw controlError("invalid-run-id", "the run id must be a single path component", "provide a local run id");
+      }
       dir = path.join(this.opts.workRoot, "runs", runId);
       mkdirSync(dir, { recursive: true });
     } else {
       ({ runId, dir } = this.allocateRunDir());
     }
+    const release = this.lock(runId, dir);
+    try {
+      if (existsSync(this.requestPath(runId))) {
+        throw controlError("run-exists", "the run already exists", "resume the existing run or use a fresh run id");
+      }
+      return await this.execute(runId, dir, request, projectPolicy, replay, false);
+    } finally {
+      release();
+    }
+  }
+
+  private lock(runId: string, dir: string): () => void {
+    const release = tryAcquireRunLock(dir);
+    if (!release) throw controlError(
+      "run-locked",
+      `run ${runId} has a live owner; a second resume cannot recover it`,
+      "wait for the current owner to finish, then read the result",
+    );
+    return release;
+  }
+
+  private async execute(
+    runId: string, dir: string, request: RunRequest, projectPolicy: Grant | string,
+    replay: { records: JournalRecord[] } | undefined, sameRun: boolean,
+  ): Promise<RunResult> {
     const journalPath = path.join(dir, "journal.jsonl");
 
     const policyGrant = this.resolveProjectPolicy(projectPolicy);
@@ -485,7 +503,12 @@ export class Supervisor {
 
     // Cut (or reopen) the bound worktree. A true resume reopens the recorded
     // binding — it never cuts a new branch; a fresh run cuts from the trusted base.
-    const worktree = await this.resolveWorktree(runId, replay);
+    const opts: CreateWorktreeOptions = {
+      runId, task: "main", repoDir: this.repoDir(), worktreesRoot: path.join(this.opts.workRoot, "worktrees"), owner: runId,
+    };
+    const assigned = await this.resolveWorktree(opts, dir, sameRun, replay?.records ?? []);
+    const worktree = assigned.binding;
+    let checkoutReady: Promise<void> | undefined;
 
     // Establish the execution boundary BEFORE any dispatch: a restricted worker is
     // launched only through the account / Job Object / ACL / egress boundary, and
@@ -524,7 +547,7 @@ export class Supervisor {
               "run on a host where the restricted Windows Job Object boundary can be established (T11)",
             );
       // Finalize a FAILED durable report and clean the worktree before rethrowing.
-      this.failClosedSetup({
+      return await this.failClosedSetup({
         dir,
         runId,
         entrypoint: request.scriptId,
@@ -532,6 +555,7 @@ export class Supervisor {
         resolvedGrant,
         worktree,
         refusal,
+        redact: (message) => redactSecrets(message, [capability.token]),
       });
     }
 
@@ -616,6 +640,7 @@ export class Supervisor {
     // Build the replay cache from the recorded journal, reconciling pending ops.
     const cache = new Map<string, CachedSettle>();
     const recordedSettlementOrder: string[] = [];
+    const completedEffects = new Set<string>();
     const blockedOps: string[] = [];
     let settlementCounter = 0;
     if (replay) {
@@ -625,7 +650,7 @@ export class Supervisor {
         replay,
         cache,
         recordedSettlementOrder,
-        worktree.path,
+        assigned, sameRun, completedEffects, redact,
       );
       settlementCounter = outcome.settlementCounter;
       blockedOps.push(...outcome.blockedOps);
@@ -659,12 +684,13 @@ export class Supervisor {
     // A restricted dispatch refused for want of a verified OS confinement: the run
     // is rejected fail-closed (typed envelope) after the sandbox unwinds, so the
     // refusal surfaces as a hard refusal rather than a soft failed-run result.
-    let boundaryRefusal: ControlError | undefined;
+    let runRefusal: ControlError | undefined;
     let diverged = !replay; // a fresh run is always "live"
 
     const host: SandboxHost = {
       redactDiagnostic: redact,
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
+        if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
         const callIdentity = `call-${call.callIndex}`;
         const opId = `${runId}-${callIdentity}`;
 
@@ -715,8 +741,8 @@ export class Supervisor {
           // unwinds, and throw now — BEFORE any journal write, semaphore acquire or
           // driver call — so zero workers are launched for this call, regardless of the
           // supplied boundary or applier (review runtime-r3 #1 / finding B1).
-          boundaryRefusal = refusal;
-          throw refusal;
+          runRefusal = new ControlError(redactEnvelope(refusal.envelope, redact));
+          throw runRefusal;
         }
 
         const resolved = resolveModelEffort({
@@ -774,6 +800,11 @@ export class Supervisor {
           replayGate.diverge();
         }
 
+        if (completedEffects.has(opId)) {
+          blockedOps.push(opId);
+          throw controlError("replay-diverged", "the completed effect has a different execution identity",
+            "resolve the operation explicitly or start a new run");
+        }
         // Live dispatch under the concurrency cap.
         const queuedAt = now();
         const release = await semaphore.acquire();
@@ -782,6 +813,11 @@ export class Supervisor {
         observed.activeOps.set(opId, { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value });
         observed.lastResolved = { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value };
         try {
+          if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
+          if (!assigned.checkoutPresent) {
+            checkoutReady ??= this.worktrees.restore(assigned, opts);
+            await checkoutReady;
+          }
           const dispatchRecord: JournalRecord = {
             kind: "dispatch",
             opId,
@@ -809,7 +845,7 @@ export class Supervisor {
             effort: resolved.effort.value,
             ...(schema !== undefined ? { schema } : {}),
             grant: resolvedGrant,
-            worktree,
+            worktree: { ...worktree, branch: assigned.branch },
             interaction: request.interaction ?? "autonomous",
             timeoutMs: 60_000,
             attachments: [],
@@ -822,15 +858,18 @@ export class Supervisor {
             // transport backstop still fail-closes a direct caller with no descriptor.
           };
           const settlement = await driver.dispatch(req);
-          const reply = await this.settle(state, settlement, schema, settlementCounter++, settlementOrder, {
-            request,
-            callIdentity,
-          });
-          return reply;
+          return await this.settle(state, settlement, schema, () => {
+            settlementOrder.push(opId);
+            return settlementCounter++;
+          }, { request, callIdentity, opId, branch: assigned.branch });
         } catch (err) {
           if (err instanceof InjectedFault) {
             faulted = err;
             throw err;
+          }
+          if (err instanceof ControlError && err.envelope.code === "effect-unverified") {
+            runRefusal = new ControlError(redactEnvelope(err.envelope, redact));
+            throw runRefusal;
           }
           if (err instanceof TransportBoundaryError) {
             // A launcher-side refusal: the real launcher would not (or could not)
@@ -840,7 +879,7 @@ export class Supervisor {
             // the sandbox turning the dispatch error into a guest rejection the
             // workflow catches — into a reported completion (non-blocking: launcher
             // refusal through the run-level rejection path).
-            boundaryRefusal = controlError(
+            runRefusal = controlError(
               "execution-boundary-unavailable",
               redact(
                 `the launcher refused to spawn a restricted worker for ${callIdentity}: ` +
@@ -868,7 +907,7 @@ export class Supervisor {
     try {
       sandboxResult = await runSandbox(request.script, request.args, host);
     } catch (err) {
-      if (boundaryRefusal) this.failClosedRefusal(state, precedence, boundaryRefusal);
+      if (runRefusal) return await this.failClosedRefusal(state, precedence, runRefusal);
       if (err instanceof InjectedFault || faulted) {
         return this.interrupted(state, precedence, settlementOrder, timings);
       }
@@ -877,29 +916,30 @@ export class Supervisor {
     // A restricted dispatch refused for want of a verified OS confinement rejects
     // the run fail-closed (zero workers launched, terminal state + worktree cleaned),
     // never a soft failed-run result and never retained "running" state.
-    if (boundaryRefusal) this.failClosedRefusal(state, precedence, boundaryRefusal);
+    if (runRefusal) return await this.failClosedRefusal(state, precedence, runRefusal);
     if (faulted) {
       return this.interrupted(state, precedence, settlementOrder, timings);
     }
 
     const meta = sandboxResult.meta;
-    const status: RunStatus = sandboxResult.failed ? "failed" : "completed";
+    const status: RunStatus = blockedOps.length ? "blocked" : sandboxResult.failed ? "failed" : "completed";
+    observed.blockedOps = blockedOps;
     observed.phase = status;
     observed.endedAt = now();
     this.writeReport(state, { status, precedence, meta });
-    this.cleanupWorktree(state);
+    if (status !== "blocked") await this.cleanupWorktree(state);
 
     return {
       runId,
       status,
       capabilityToken: capability.token,
-      ...(sandboxResult.failed ? {} : { value: sandboxResult.value }),
+      ...(status === "completed" ? { value: sandboxResult.value } : {}),
       meta,
-      ...(sandboxResult.failed ? { error: sandboxResult.error } : {}),
+      ...(sandboxResult.error ? { error: redact(sandboxResult.error) } : {}),
       precedence,
       settlementOrder,
       timings,
-      blockedOps: [],
+      blockedOps,
       resolvedGrant,
     };
   }
@@ -943,44 +983,28 @@ export class Supervisor {
     writeDurableJson(this.requestPath(runId), persisted);
   }
 
-  /** Reopen the recorded worktree binding on a true resume; else cut a fresh one. */
   private async resolveWorktree(
-    runId: string,
-    replay?: { records: JournalRecord[] },
-  ): Promise<WorktreeBinding> {
-    const recorded = replay ? this.recordedBinding(replay.records) : undefined;
-    // A TRUE resume of THIS run (the recorded binding was cut for THIS run id) REOPENS
-    // + VALIDATES the journaled binding INDEPENDENT of the in-memory run map, so a
-    // FRESH supervisor process never recreates the branch via `git worktree add -b`
-    // (real git refuses an existing branch — review runtime-r3 #9 / acceptance-r3 #3).
-    // A re-run replaying ANOTHER run's journal (a different owner) still cuts a fresh
-    // worktree with its own branch.
-    if (recorded && recorded.owner === runId) {
-      await this.worktrees.reopen(recorded);
-      return recorded;
+    opts: CreateWorktreeOptions, dir: string, sameRun: boolean, records: JournalRecord[],
+  ): Promise<CreatedWorktree & { checkoutPresent: boolean }> {
+    const bindingFile = path.join(dir, "worktree.json");
+    if (!sameRun) {
+      const created = await this.worktrees.create(opts);
+      writeDurableJson(bindingFile, created);
+      return { ...created, checkoutPresent: true };
     }
-    const created = await this.worktrees.create({
-      runId,
-      task: "main",
-      repoDir: this.repoDir(),
-      worktreesRoot: path.join(this.opts.workRoot, "worktrees"),
-      owner: runId,
-    });
-    return created.binding;
-  }
-
-  /** The worktree binding recorded in the first dispatch record, if any. */
-  private recordedBinding(records: JournalRecord[]): WorktreeBinding | undefined {
-    for (const rec of records) {
-      if (rec.kind === "dispatch" && rec.worktree) {
-        return {
-          path: rec.worktree.path,
-          baseCommit: rec.worktree.baseCommit,
-          owner: rec.worktree.owner,
-        };
+    let assigned = readJsonIfPresent<CreatedWorktree>(bindingFile);
+    if (!assigned && !existsSync(bindingFile)) {
+      // Older runs first published the checkout in their dispatch record.
+      const first = records.find(r => r.kind === "dispatch");
+      if (first?.kind === "dispatch" && first.worktree) {
+        assigned = { binding: first.worktree, branch: `afw/${opts.runId}/main`,
+          repository: await this.worktrees.repositoryIdentity(opts.repoDir) };
       }
     }
-    return undefined;
+    if (!assigned) throw controlError("worktree-unverified", "the run has no valid worktree binding",
+      "restore the binding recorded by the origin");
+    const opened = await this.worktrees.reopen(assigned, opts);
+    return { ...assigned, checkoutPresent: opened.checkoutPresent };
   }
 
   /**
@@ -989,16 +1013,17 @@ export class Supervisor {
    * never renders retained "running" state and the refused run leaves no worktree
    * behind (review T11 non-blocking: finalize + clean-worktree a refused run).
    */
-  private failClosedRefusal(
+  private async failClosedRefusal(
     state: RunState,
     precedence: Record<string, ResolvedModelEffort>,
     refusal: ControlError,
-  ): never {
+  ): Promise<never> {
     state.observed.phase = "failed";
     state.observed.endedAt = now();
-    this.writeReport(state, { status: "failed", precedence, meta: undefined });
-    this.cleanupWorktree(state);
-    throw refusal;
+    return this.finalizeRefusal(refusal, state.redact,
+      () => this.writeReport(state, { status: "failed", precedence, meta: undefined }),
+      state.worktree);
+
   }
 
   /**
@@ -1008,7 +1033,7 @@ export class Supervisor {
    * typed refusal, so a setup exception leaves no "running" state and no worktree
    * behind, and never reaches the sandbox to become a catchable guest rejection.
    */
-  private failClosedSetup(args: {
+  private async failClosedSetup(args: {
     dir: string;
     runId: string;
     entrypoint: string;
@@ -1016,7 +1041,8 @@ export class Supervisor {
     resolvedGrant: Grant;
     worktree: WorktreeBinding;
     refusal: ControlError;
-  }): never {
+    redact: (text: string) => string;
+  }): Promise<never> {
     const report: DurableReport = {
       runId: args.runId,
       status: "failed",
@@ -1028,13 +1054,23 @@ export class Supervisor {
       worktree: args.worktree,
       blockedOps: [],
     };
+    return this.finalizeRefusal(args.refusal, args.redact,
+      () => writeDurableJson(path.join(args.dir, "report.json"), report), args.worktree);
+  }
+
+  private async finalizeRefusal(
+    refusal: ControlError, redact: (text: string) => string, report: () => void, worktree: WorktreeBinding,
+  ): Promise<never> {
+    const errors: string[] = [];
+    try { report(); } catch (error) { errors.push(`report: ${String(error)}`); }
     try {
-      writeFileSync(path.join(args.dir, "report.json"), JSON.stringify(report, null, 2));
-    } catch {
-      /* best-effort: the refusal is thrown regardless */
+      if (existsSync(worktree.path)) await this.worktrees.remove(this.repoDir(), worktree.path);
+    } catch (error) {
+      errors.push(`worktree cleanup: ${String(error)}`);
     }
-    void this.worktrees.remove(this.repoDir(), args.worktree.path).catch(() => undefined);
-    throw args.refusal;
+    const envelope = { ...refusal.envelope };
+    if (errors.length) envelope.message += ` (finalization: ${errors.join(", ")})`;
+    throw new ControlError(redactEnvelope(envelope, redact));
   }
 
   private interrupted(
@@ -1063,11 +1099,13 @@ export class Supervisor {
     state: RunState,
     settlement: Settlement,
     schema: Record<string, unknown> | boolean | undefined,
-    settlementOrder: number,
-    orderLog: string[],
-    ctx: { request: RunRequest; callIdentity: string },
+    nextPosition: () => number,
+    ctx: EffectDispatch,
   ): Promise<AgentReply> {
-    orderLog.push(settlement.opId);
+    if (settlement.opId !== ctx.opId || (settlement.sideEffect === "written" && settlement.outcome !== "value")) {
+      throw controlError("effect-unverified", "the worker did not return a successful settlement for the dispatched operation",
+        "inspect the operation and its checker evidence before continuing");
+    }
 
     if (settlement.outcome === "value") {
       let value: unknown = settlement.value ?? null;
@@ -1076,13 +1114,17 @@ export class Supervisor {
       if (schema !== undefined) {
         const validation = validateAgainstAuthorSchema(schema, value);
         if (!validation.ok) {
+          if (settlement.sideEffect === "written") {
+            throw controlError("effect-unverified", "a written effect returned a value outside the requested schema",
+              "inspect the committed operation and provide validated evidence");
+          }
           const failure = makeErrorEnvelope({
             code: "result-invalid",
             message: `the structured result failed host validation: ${validation.error}`,
             remediation: "a step may settle as needs-input rather than guess",
             retriable: true,
           });
-          this.writeSettleFailure(state, settlement, failure, settlementOrder);
+          this.writeSettleFailure(state, settlement, failure, nextPosition());
           return { ok: false };
         }
         value = validation.value;
@@ -1094,9 +1136,9 @@ export class Supervisor {
       // acknowledging the worker, so a crash-after-effect resume reconciles from the
       // on-disk receipt with no re-dispatch. The fault can be injected on EITHER side
       // of that persistence.
-      if (settlement.sideEffect === "written") {
-        await this.persistEffectReceipt(state, settlement, value, ctx);
-      }
+      const effect = settlement.sideEffect === "written"
+        ? await this.persistEffectReceipt(state, settlement, value, ctx)
+        : undefined;
 
       const record: JournalRecord = {
         kind: "settle",
@@ -1105,10 +1147,12 @@ export class Supervisor {
         usage: settlement.usage,
         sideEffect: settlement.sideEffect,
         outputSource: settlement.outputSource,
-        settlementOrder,
+        settlementOrder: nextPosition(),
         ...(settlement.nativeSessionId ? { nativeSessionId: settlement.nativeSessionId } : {}),
-        ...(settlement.branch ? { branch: settlement.branch } : {}),
-        ...(settlement.commit ? { commit: settlement.commit } : {}),
+        ...(effect ? { branch: effect.branch, commit: effect.commit } : {
+          ...(settlement.branch ? { branch: settlement.branch } : {}),
+          ...(settlement.commit ? { commit: settlement.commit } : {}),
+        }),
         ...(settlement.resultToolReceipt ? { resultToolReceipt: settlement.resultToolReceipt } : {}),
       } as JournalRecord;
       state.journal.appendSync(record);
@@ -1124,168 +1168,45 @@ export class Supervisor {
         remediation: "inspect the driver output and retry",
         retriable: true,
       });
-    this.writeSettleFailure(state, settlement, failure, settlementOrder);
+    this.writeSettleFailure(state, settlement, failure, nextPosition());
     return { ok: false };
-  }
-
-  /**
-   * Verify a committed effect's BINDINGS and fsync its operation-bound receipt +
-   * backend handle before acknowledgement. Verification is more than field presence:
-   * the receipt must carry the committed-artifact checker digest and name a commit
-   * that is a REAL Git commit object (confirmed independently through the git runner),
-   * so a worker cannot acknowledge an effect bound to no real commit. Honours a fault
-   * on either side of the fsync.
-   */
-  /**
-   * The SINGLE effect-receipt verifier, used at BOTH settlement and resume (review
-   * runtime-r3 #3 / acceptance-r3 #4). It compares the receipt to the DISPATCHED
-   * operation and re-verifies the committed effect through git, so a present-but-
-   * MISMATCHED receipt (wrong op id/call identity, an unrelated branch, an absent or
-   * unrelated commit, or a digest that does not match the committed bytes) is refused
-   * at settlement and BLOCKED at resume — never reconciled from unverified evidence.
-   * It binds:
-   *   - the operation id + call identity (the receipt is for THIS dispatch);
-   *   - the branch/commit/backend-handle/checker-digest presence;
-   *   - the commit as a REAL git commit object (`cat-file -t` → `commit`);
-   *   - the ASSIGNED branch to the committed commit (`rev-parse <branch>` ===
-   *     `rev-parse <commit>`), so an unrelated branch — or an unrelated well-formed
-   *     commit the original branch does not point at — is rejected;
-   *   - when the worker named the committed artifact, the EXACT committed bytes to the
-   *     checker digest (`cat-file -p <commit>:<path>` re-hashed), so a wrong digest is
-   *     rejected. Real git verifies the real SHA/branch/bytes; the offline double
-   *     stands in for it.
-   */
-  private async verifyEffectReceipt(
-    worktreePath: string,
-    evidence: EffectEvidence,
-    expected: { opId: string; callIdentity: string },
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    if (evidence.opId !== expected.opId || evidence.callIdentity !== expected.callIdentity) {
-      return {
-        ok: false,
-        reason:
-          `the receipt op id / call identity (${evidence.opId} / ${evidence.callIdentity}) do not ` +
-          `match the dispatched operation (${expected.opId} / ${expected.callIdentity})`,
-      };
-    }
-    const digest = evidence.checkerReceipt?.digest;
-    if (
-      !evidence.branch ||
-      !evidence.commit ||
-      !evidence.backendHandle ||
-      typeof digest !== "string" ||
-      digest.length === 0
-    ) {
-      return {
-        ok: false,
-        reason:
-          "the receipt is missing the branch / commit / backend-handle / committed-artifact-digest " +
-          "evidence the supervisor must bind before acknowledgement",
-      };
-    }
-    // The commit must be a REAL git commit object.
-    const objectType = await this.opts.gitRunner.run(["cat-file", "-t", evidence.commit], worktreePath);
-    if (objectType.code !== 0 || objectType.stdout.trim() !== "commit") {
-      return {
-        ok: false,
-        reason: `the committed object ${evidence.commit} is not a verifiable git commit object`,
-      };
-    }
-    // The ASSIGNED branch must resolve to the committed commit (binds branch -> commit).
-    const branchRev = await this.opts.gitRunner.run(["rev-parse", evidence.branch], worktreePath);
-    const commitRev = await this.opts.gitRunner.run(["rev-parse", evidence.commit], worktreePath);
-    const branchSha = branchRev.stdout.trim();
-    const commitSha = commitRev.stdout.trim();
-    if (branchRev.code !== 0 || commitRev.code !== 0 || branchSha.length === 0 || branchSha !== commitSha) {
-      return {
-        ok: false,
-        reason:
-          `the assigned branch ${evidence.branch} does not point at the committed commit ${evidence.commit}`,
-      };
-    }
-    // When the worker named the committed artifact, re-derive its digest from the EXACT
-    // committed bytes and bind it to the checker digest.
-    if (evidence.artifactPath) {
-      const content = await this.opts.gitRunner.run(
-        ["cat-file", "-p", `${evidence.commit}:${evidence.artifactPath}`],
-        worktreePath,
-      );
-      if (content.code !== 0) {
-        return {
-          ok: false,
-          reason: `the committed artifact ${evidence.artifactPath} is not present in commit ${evidence.commit}`,
-        };
-      }
-      const derived = sha256(content.stdout);
-      if (normalizeDigest(digest) !== derived) {
-        return {
-          ok: false,
-          reason: "the committed artifact bytes do not match the checker digest",
-        };
-      }
-    }
-    return { ok: true };
   }
 
   private async persistEffectReceipt(
     state: RunState,
     settlement: Settlement,
     value: unknown,
-    ctx: { request: RunRequest; callIdentity: string },
-  ): Promise<void> {
-    // Verify the effect through the SAME verifier the resume path uses: the receipt
-    // must bind to this dispatched operation, name a real git commit object, have its
-    // assigned branch point at that commit, and (when the artifact is named) match the
-    // EXACT committed bytes. A mismatch is refused fail-closed, never acknowledged
-    // (review runtime-r3 #3).
-    const evidence: EffectEvidence = {
-      opId: settlement.opId,
-      callIdentity: ctx.callIdentity,
-      ...(settlement.branch ? { branch: settlement.branch } : {}),
-      ...(settlement.commit ? { commit: settlement.commit } : {}),
-      ...(settlement.backendHandle ? { backendHandle: settlement.backendHandle } : {}),
-      ...(settlement.checkerReceipt ? { checkerReceipt: settlement.checkerReceipt } : {}),
-      ...(settlement.artifactPath ? { artifactPath: settlement.artifactPath } : {}),
-    };
-    const verified = await this.verifyEffectReceipt(state.worktree.path, evidence, {
-      opId: settlement.opId,
-      callIdentity: ctx.callIdentity,
-    });
+    ctx: EffectDispatch,
+  ): Promise<PersistedOpReceipt> {
+    const verified = await verifyEffectReceipt(this.opts.gitRunner, this.repoDir(),
+      { ...settlement, callIdentity: ctx.callIdentity },
+      { opId: ctx.opId, callIdentity: ctx.callIdentity, branch: ctx.branch }, "settlement");
     if (!verified.ok) {
       throw controlError(
         "effect-unverified",
         `the side-effecting op ${settlement.opId} could not be verified before acknowledgement: ` +
           verified.reason,
         "have the worker commit the effect on its assigned branch and return the verified checker " +
-          "receipt, backend handle and (when it names one) the committed artifact path",
+          "receipt, backend handle and committed artifact path",
       );
     }
 
     const fault = ctx.request.faultOnEffect;
-    const faultHere = fault && fault.callIdentity === ctx.callIdentity;
-    if (faultHere && fault!.when === "before-receipt") {
-      // Crash BEFORE the receipt is durable: nothing on disk, the op is left
-      // blocked on resume (never re-dispatched, which could double the effect).
-      throw new InjectedFault(`injected fault before receipt persistence for ${settlement.opId}`);
-    }
-
-    const receipt: PersistedOpReceipt = {
-      opId: settlement.opId,
-      callIdentity: ctx.callIdentity,
-      branch: settlement.branch!,
-      commit: settlement.commit!,
-      checkerReceipt: settlement.checkerReceipt!,
-      backendHandle: settlement.backendHandle!,
-      value,
-      ...(settlement.artifactPath ? { artifactPath: settlement.artifactPath } : {}),
+    const interrupt = (when: "before-receipt" | "after-receipt"): void => {
+      if (fault?.callIdentity !== ctx.callIdentity || fault.when !== when) return;
+      if (fault.hold) {
+        ctx.request.onFaultHold?.();
+        // A held origin can only leave this point through external termination.
+        const gate = new Int32Array(new SharedArrayBuffer(4));
+        while (true) Atomics.wait(gate, 0, 0);
+      }
+      throw new InjectedFault(`injected fault ${when} persistence for ${ctx.opId}`);
     };
-    writeDurableJson(this.receiptPath(state.runId, settlement.opId), receipt);
-
-    if (faultHere && fault!.when === "after-receipt") {
-      // Crash AFTER the receipt fsync but before the settle flush: on resume the
-      // receipt is on disk and the op reconciles as done with no re-dispatch.
-      throw new InjectedFault(`injected fault after receipt persistence for ${settlement.opId}`);
-    }
+    interrupt("before-receipt");
+    const receipt: PersistedOpReceipt = { ...verified.receipt, value };
+    writeDurableJson(this.receiptPath(state.runId, ctx.opId), receipt);
+    interrupt("after-receipt");
+    return receipt;
   }
 
   private writeSettleFailure(
@@ -1294,25 +1215,9 @@ export class Supervisor {
     failure: ErrorEnvelope,
     settlementOrder: number,
   ): void {
-    // Redact EVERY run secret from the failure envelope's diagnostic fields before it
-    // reaches the durable journal (review runtime-r3 #8): a driver that RETURNS a
-    // failure whose message/remediation interpolated the injected child credential (or
-    // any run-scoped worker-env value) must not leak it into the journal. The code and
-    // retriable flag are stable identifiers, not free-text diagnostics.
-    const redactedFailure: ErrorEnvelope = {
-      ...failure,
-      message: state.redact(failure.message),
-      remediation: state.redact(failure.remediation),
-    };
-    // Preserve denial evidence (G-C): a denied (or pending) side-effect status is
-    // a real recorded outcome, never flattened to `none`. A `written` failure
-    // keeps branch/commit only when both are present (schema contract).
-    const sideEffect =
-      settlement.sideEffect === "denied" || settlement.sideEffect === "pending"
-        ? settlement.sideEffect
-        : settlement.sideEffect === "written" && settlement.branch && settlement.commit
-          ? "written"
-          : "none";
+    const redactedFailure = redactEnvelope(failure, state.redact);
+    const sideEffect = settlement.sideEffect === "denied" || settlement.sideEffect === "pending"
+      ? settlement.sideEffect : "none";
     const record: JournalRecord = {
       kind: "settle",
       opId: settlement.opId,
@@ -1321,8 +1226,6 @@ export class Supervisor {
       sideEffect,
       outputSource: settlement.outputSource,
       settlementOrder,
-      ...(sideEffect === "written" && settlement.branch ? { branch: settlement.branch } : {}),
-      ...(sideEffect === "written" && settlement.commit ? { commit: settlement.commit } : {}),
       ...(settlement.resultToolReceipt ? { resultToolReceipt: settlement.resultToolReceipt } : {}),
     } as JournalRecord;
     state.journal.appendSync(record);
@@ -1335,135 +1238,99 @@ export class Supervisor {
     replay: { records: JournalRecord[] },
     cache: Map<string, CachedSettle>,
     recordedSettlementOrder: string[],
-    worktreePath: string,
+    assigned: CreatedWorktree,
+    sameRun: boolean,
+    completedEffects: Set<string>,
+    redact: (value: string) => string,
   ): Promise<{ settlementCounter: number; blockedOps: string[] }> {
-    const dispatches = new Map<string, { callIdentity: string; inputsHash: string }>();
-    const settled = new Set<string>();
-    // Ops a PRIOR resume already reconciled AS DONE (a durable `reconcile` record is on
-    // disk). A SECOND resume must rebuild their cached value + settlement order from the
-    // SAME durable evidence — never re-dispatch them (review runtime-r3 #4 / acceptance
-    // -r3 #2).
-    const reconciledDone = new Set<string>();
-    const settleEntries: { opId: string; callIdentity: string; order: number }[] = [];
+    type Dispatch = Extract<JournalRecord, { kind: "dispatch" }>;
+    const dispatches = new Map<string, Dispatch>();
+    const settled = new Map<string, Extract<JournalRecord, { kind: "settle" }>>();
+    const done = new Map<string, Extract<JournalRecord, { kind: "reconcile" }>>();
+    const order = new Map<string, number>();
+    const blocked = new Set<string>();
     let settlementCounter = 0;
-    const blockedOps: string[] = [];
-
-    for (const rec of replay.records) {
-      if (rec.kind === "dispatch") {
-        const inputsHash = sha256(
-          JSON.stringify({
-            prompt: rec.prompt,
-            model: rec.model,
-            effort: rec.effort,
-            schema:
-              rec.options && typeof rec.options === "object" && "schema" in rec.options
-                ? (rec.options as Record<string, unknown>)["schema"]
-                : null,
-            options: rec.options,
-            driver: rec.driver,
-            driverVersion: rec.driverVersion,
-            worktreeBase: rec.worktree?.baseCommit,
-          }),
-        );
-        dispatches.set(rec.opId, { callIdentity: rec.callIdentity, inputsHash });
-      } else if (rec.kind === "settle") {
-        settled.add(rec.opId);
-        settlementCounter = Math.max(settlementCounter, rec.settlementOrder + 1);
-        const dispatch = dispatches.get(rec.opId);
-        if (dispatch) {
-          cache.set(dispatch.callIdentity, {
-            outcome: rec.failure ? "failure" : "value",
-            value: rec.failure ? undefined : (rec.value as unknown),
-            inputsHash: dispatch.inputsHash,
-          });
-          settleEntries.push({ opId: rec.opId, callIdentity: dispatch.callIdentity, order: rec.settlementOrder });
+    for (const record of replay.records) {
+      if (record.kind === "dispatch") {
+        if (sameRun && (record.opId !== `${runId}-${record.callIdentity}` ||
+            !/^call-[0-9]+$/.test(record.callIdentity) || record.worktree?.owner !== runId ||
+            record.worktree.path !== assigned.binding.path || record.worktree.baseCommit !== assigned.binding.baseCommit)) {
+          blocked.add(record.opId);
         }
-      } else if (rec.kind === "reconcile") {
-        if (rec.resolution === "done") {
-          settled.add(rec.opId);
-          reconciledDone.add(rec.opId);
-        }
+        dispatches.set(record.opId, record);
+      } else if (record.kind === "settle") {
+        settled.set(record.opId, record);
+        order.set(record.opId, record.settlementOrder);
+        settlementCounter = Math.max(settlementCounter, record.settlementOrder + 1);
+      } else if (record.kind === "reconcile" && record.resolution === "done") {
+        if (!done.has(record.opId)) order.set(record.opId, settlementCounter++);
+        done.set(record.opId, record);
       }
     }
 
-    // Release cached results in recorded settlement order (B6).
-    settleEntries.sort((a, b) => a.order - b.order);
-    for (const entry of settleEntries) recordedSettlementOrder.push(entry.callIdentity);
-
-    // R4: rebuild the validated result, input identity and settlement order for any op a
-    // PRIOR resume already reconciled as done, from DURABLE evidence re-checked by the
-    // SAME effect-receipt verifier. So a SECOND (and every later) resume returns the
-    // original value with ZERO re-dispatch; if the durable evidence is gone or no longer
-    // verifies, the op is BLOCKED rather than silently re-dispatched (which could double
-    // a committed effect).
-    for (const opId of reconciledDone) {
-      const dispatch = dispatches.get(opId);
-      if (!dispatch) continue;
-      const receipt = readJsonIfPresent<PersistedOpReceipt>(this.receiptPath(runId, opId));
-      const verified = receipt
-        ? await this.verifyEffectReceipt(worktreePath, receipt, { opId, callIdentity: dispatch.callIdentity })
-        : ({ ok: false, reason: "the durable receipt for a previously-reconciled op is absent" } as const);
-      if (receipt && verified.ok) {
-        cache.set(dispatch.callIdentity, {
-          outcome: "value",
-          value: receipt.value ?? null,
-          inputsHash: dispatch.inputsHash,
-        });
-        recordedSettlementOrder.push(dispatch.callIdentity);
-      } else {
-        blockedOps.push(opId);
-      }
-    }
-
-    // R3: reconcile any dispatched-but-unsettled op from its DURABLE ON-DISK receipt,
-    // verified by the SAME verifier the settlement path uses. A receipt is reconciled
-    // AS DONE ONLY when it binds to THIS operation and re-verifies against the dispatched
-    // op/branch/commit/bytes; a present-but-MISMATCHED receipt (wrong op id/call
-    // identity, an unrelated branch, an absent/unrelated commit, or a digest that does
-    // not match the committed bytes) is insufficient and the op is left BLOCKED — never
-    // reconciled from unverified evidence and never re-dispatched (review runtime-r3 #3).
     for (const [opId, dispatch] of dispatches) {
-      if (settled.has(opId)) continue;
-      const receipt = readJsonIfPresent<PersistedOpReceipt>(this.receiptPath(runId, opId));
-      const verified = receipt
-        ? await this.verifyEffectReceipt(worktreePath, receipt, { opId, callIdentity: dispatch.callIdentity })
-        : undefined;
-      if (receipt && verified && verified.ok) {
-        const reconcileRecord: JournalRecord = {
-          kind: "reconcile",
-          opId,
-          resolution: "done",
-          receipt: {
-            branch: receipt.branch,
-            commit: receipt.commit,
-            checkerReceipt: receipt.checkerReceipt,
-          },
-          backendHandle: receipt.backendHandle,
-        } as JournalRecord;
-        journal.appendSync(reconcileRecord);
-        cache.set(dispatch.callIdentity, {
-          outcome: "value",
-          value: receipt.value ?? null,
-          inputsHash: dispatch.inputsHash,
-        });
-        recordedSettlementOrder.push(dispatch.callIdentity);
-      } else {
-        const reconcileRecord: JournalRecord = {
-          kind: "reconcile",
-          opId,
-          resolution: "blocked",
-          reason: receipt
-            ? "the durable operation-bound receipt is present but it does not verify against the " +
-              `dispatched operation: ${verified && !verified.ok ? verified.reason : "mismatch"}; the op ` +
-              "is left blocked rather than reconciled from unverified or mismatched evidence"
-            : "the durable operation-bound receipt is absent; the op is left blocked for explicit " +
-              "resolution rather than re-dispatched",
-        } as JournalRecord;
-        journal.appendSync(reconcileRecord);
-        blockedOps.push(opId);
+      if (blocked.has(opId)) continue;
+      const schema = (dispatch.options as { schema?: Record<string, unknown> | boolean } | undefined)?.schema;
+      const inputsHash = sha256(JSON.stringify({
+        prompt: dispatch.prompt, model: dispatch.model, effort: dispatch.effort,
+        schema: schema ?? null, options: dispatch.options, driver: dispatch.driver,
+        driverVersion: dispatch.driverVersion, worktreeBase: dispatch.worktree?.baseCommit,
+      }));
+      const normal = settled.get(opId);
+      const prior = done.get(opId);
+      if (normal && !prior && (!sameRun || normal.sideEffect !== "written")) {
+        cache.set(dispatch.callIdentity, { inputsHash, outcome: normal.failure ? "failure" : "value", value: normal.value });
+        continue;
       }
+      if (!sameRun) {
+        // Pending effects belong to the run that dispatched them.
+        blocked.add(opId);
+        continue;
+      }
+      const snapshotPath = path.join(this.opts.workRoot, "runs", runId, "reconciled", opId + ".json");
+      const snapshot = prior ? readJsonIfPresent<{ receipt: PersistedOpReceipt; position: number }>(snapshotPath) : undefined;
+      const receipt = prior ? snapshot?.receipt : readJsonIfPresent<PersistedOpReceipt>(this.receiptPath(runId, opId));
+      const expected = { opId, callIdentity: dispatch.callIdentity, branch: assigned.branch };
+      // Only a durably accepted commit may be behind the current branch tip.
+      const phase = prior || normal ? "resume" : "settlement";
+      const verification = receipt && await verifyEffectReceipt(this.opts.gitRunner, this.repoDir(), receipt, expected, phase);
+      const schemaValid = receipt && Object.hasOwn(receipt, "value") &&
+        (schema === undefined || validateAgainstAuthorSchema(schema, receipt.value).ok);
+      const matchesSnapshot = !prior || (snapshot && snapshot.position === order.get(opId) &&
+        prior.reason === "Verified snapshot sha256 " + sha256(JSON.stringify(snapshot)));
+      const matchesSettle = !normal || ((normal.branch === receipt?.branch || normal.branch === "refs/heads/" + receipt?.branch) &&
+        normal.commit === receipt?.commit &&
+        JSON.stringify(normal.value) === JSON.stringify(receipt?.value));
+      if (!receipt || !verification?.ok || !schemaValid || !matchesSnapshot || !matchesSettle) {
+        blocked.add(opId);
+        journal.appendSync({
+          kind: "reconcile", opId, resolution: "blocked",
+          reason: redact(verification && !verification.ok ? verification.reason :
+            "the durable receipt, result or first reconciliation could not be verified"),
+        });
+        continue;
+      }
+      if (!prior && !normal) {
+        const position = settlementCounter++;
+        const accepted = { receipt: { ...verification.receipt, value: receipt.value }, position };
+        writeDurableJson(snapshotPath, accepted);
+        journal.appendSync({
+          kind: "reconcile", opId, resolution: "done",
+          receipt: { branch: receipt.branch, commit: receipt.commit, checkerReceipt: verification.receipt.checkerReceipt },
+          backendHandle: receipt.backendHandle,
+          reason: "Verified snapshot sha256 " + sha256(JSON.stringify(accepted)),
+        });
+        order.set(opId, position);
+      }
+      completedEffects.add(opId);
+      if (this.opts.drivers[dispatch.driver]?.version !== dispatch.driverVersion) blocked.add(opId);
+      cache.set(dispatch.callIdentity, { inputsHash, outcome: "value", value: receipt.value });
     }
-    return { settlementCounter, blockedOps };
+    for (const [opId] of [...order].sort((a, b) => a[1] - b[1])) {
+      const dispatch = dispatches.get(opId);
+      if (dispatch) recordedSettlementOrder.push(dispatch.callIdentity);
+    }
+    return { settlementCounter, blockedOps: [...blocked] };
   }
 
   /**
@@ -1497,8 +1364,7 @@ export class Supervisor {
         "resume a run started on this work root",
       );
     }
-    const lockPath = path.join(dir, "run.lock");
-    const lockFd = this.acquireRunLock(runId, lockPath);
+    const release = this.lock(runId, dir);
     try {
       const journalPath = path.join(dir, "journal.jsonl");
       const records = new Journal(journalPath).readAll();
@@ -1517,78 +1383,10 @@ export class Supervisor {
         ...(persisted.childCredentialDigest ? { childCredentialDigest: persisted.childCredentialDigest } : {}),
         runId,
       };
-      return await this.run(request, projectPolicy, { records });
+      return await this.execute(runId, dir, request, projectPolicy, { records }, true);
     } finally {
-      closeSync(lockFd);
-      rmSync(lockPath, { force: true });
+      release();
     }
-  }
-
-  /**
-   * Acquire the run lock exclusively. A lock held by a DEAD process is reclaimed, but
-   * the reclaim is ATOMIC with respect to other contenders (review acceptance-r3 #5):
-   * two resumers racing to reclaim the SAME dead owner's lock cannot BOTH acquire
-   * ownership. The reclaim is serialized by an exclusive `.reclaim` sentinel (only one
-   * contender may hold it), and the reclaimer RE-CHECKS under that sentinel that the
-   * holder is STILL the same dead process before removing it — so a late contender
-   * that already read the dead pid can never remove the fresh live lock a prior
-   * reclaimer installed. Two live racers still resolve to exactly one owner.
-   */
-  private acquireRunLock(runId: string, lockPath: string): number {
-    const tryOpen = (): number | undefined => {
-      try {
-        const fd = openSync(lockPath, "wx");
-        writeSync(fd, JSON.stringify({ runId, pid: process.pid, at: Date.now() }));
-        fsyncSync(fd);
-        return fd;
-      } catch {
-        return undefined;
-      }
-    };
-    const first = tryOpen();
-    if (first !== undefined) return first;
-    // Someone holds it. If the holder is dead, reclaim the stale lock — but only one
-    // contender at a time may do so, and only while the holder is confirmed dead.
-    const holder = readJsonIfPresent<{ pid: number }>(lockPath);
-    if (holder && typeof holder.pid === "number" && !isProcessAlive(holder.pid)) {
-      const reclaimPath = `${lockPath}.reclaim`;
-      let reclaimFd: number | undefined;
-      try {
-        // Win the EXCLUSIVE reclaim sentinel: if another contender holds it, we do not
-        // reclaim (fail closed to `run-locked`) rather than racing the removal.
-        reclaimFd = openSync(reclaimPath, "wx");
-      } catch {
-        reclaimFd = undefined;
-      }
-      if (reclaimFd !== undefined) {
-        try {
-          // RE-CHECK under the sentinel: another reclaimer may have already replaced
-          // the stale lock with a fresh LIVE one between our read and our sentinel win.
-          const stillHolder = readJsonIfPresent<{ pid: number }>(lockPath);
-          if (
-            stillHolder &&
-            typeof stillHolder.pid === "number" &&
-            !isProcessAlive(stillHolder.pid)
-          ) {
-            try {
-              rmSync(lockPath, { force: true });
-            } catch {
-              /* lost the race to reclaim; fall through to run-locked */
-            }
-            const second = tryOpen();
-            if (second !== undefined) return second;
-          }
-        } finally {
-          closeSync(reclaimFd);
-          rmSync(reclaimPath, { force: true });
-        }
-      }
-    }
-    throw controlError(
-      "run-locked",
-      `run ${runId} is already owned by another live resumer; a second resume cannot recover it`,
-      "wait for the current owner to finish, then read the result",
-    );
   }
 
   /**
@@ -1810,12 +1608,12 @@ export class Supervisor {
       worktree: state.worktree,
       blockedOps: [...state.observed.blockedOps],
     };
-    writeFileSync(path.join(state.dir, "report.json"), JSON.stringify(report, null, 2));
+    writeDurableJson(path.join(state.dir, "report.json"), report);
   }
 
-  private cleanupWorktree(state: RunState): void {
+  private async cleanupWorktree(state: RunState): Promise<void> {
     // Remove the worktree only when it is verified clean (never force-remove dirty).
-    void this.worktrees.remove(this.repoDir(), state.worktree.path).catch(() => undefined);
+    if (existsSync(state.worktree.path)) await this.worktrees.remove(this.repoDir(), state.worktree.path);
   }
 
   /** The bound worktree for a run (for tests / the worktree lane). */
@@ -1850,18 +1648,6 @@ interface DurableReport {
 /** Monotonic millisecond clock (host-side; sandbox clocks are banned). */
 function now(): number {
   return Number(process.hrtime.bigint() / 1000n) / 1000;
-}
-
-/** Whether a process id is alive (for stale-lock recovery). */
-function isProcessAlive(pid: number): boolean {
-  if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // ESRCH: no such process (dead). EPERM: exists but not ours (alive).
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 /** The CPU count, guarded for environments that do not report one. */

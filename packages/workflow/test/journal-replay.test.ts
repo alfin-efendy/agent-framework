@@ -11,7 +11,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { makeHarness, workspaceWriteGrant } from "./helpers.ts";
+import { makeHarness, workspaceWriteGrant, effectHarness, writtenResponse, loadCheckedBlob } from "./helpers.ts";
 import {
   FakeDriver,
   Journal,
@@ -43,18 +43,77 @@ function baseRequest(runId?: string): RunRequest {
   };
 }
 
-/** The checker receipt + backend handle a committed worktree effect carries. */
-const WRITTEN_OP = {
-  kind: "value" as const,
-  value: "B",
-  sideEffect: "written" as const,
-  branch: "afw/x",
-  commit: "deadbeef",
-  checkerReceipt: { outcome: "pass", evidenceLevel: "verified", revision: 1, digest: "d1" },
-  backendHandle: "handle-1",
-};
-
 describe("journal and strict-prefix replay", () => {
+  test("recovery before the first dispatch reopens the branch cut by the origin", async () => {
+    const harness = makeHarness("before-dispatch");
+    const first = await harness.supervisor.run({ ...baseRequest(), faultAfterSettleFlush: 0 }, workspaceWriteGrant());
+    expect(first.status).toBe("interrupted");
+    expect(harness.driver.dispatchCount()).toBe(0);
+    const fresh = new Supervisor({ workRoot: harness.workRoot, drivers: { fake: harness.driver }, gitRunner: harness.gitRunner });
+    const second = await fresh.resume(first.runId, first.capabilityToken, workspaceWriteGrant());
+    expect(second.value).toEqual(["fake:one", "fake:two"]);
+    expect(harness.gitRunner.calls.filter(args => args.includes("-b"))).toHaveLength(1);
+  });
+
+  test("a caught rejection for an unverified written effect fails the durable run", async () => {
+    const harness = makeHarness("caught-effect", {
+      responses: { two: { kind: "value", value: "B", sideEffect: "written" } },
+    });
+    const runId = "run-caught";
+    const run = harness.supervisor.run({
+      ...baseRequest(runId),
+      script: "async function run(){ try { await agent('two'); } catch {} return 'finished'; }",
+    }, workspaceWriteGrant());
+    await expect(run).rejects.toMatchObject({ envelope: { code: "effect-unverified" } });
+    const dir = path.join(harness.workRoot, "runs", runId);
+    expect(JSON.parse(readFileSync(path.join(dir, "report.json"), "utf8")).status).toBe("failed");
+    expect(recordsOfKind(journalOf(harness.workRoot, runId), "settle")).toBeEmpty();
+  });
+
+  async function reconcile(label: string, script = TWO_STEP) {
+    const harness = effectHarness(label);
+    const interrupted = await harness.supervisor.run({
+      ...baseRequest(), script, faultOnEffect: { callIdentity: "call-1", when: "after-receipt" },
+    }, workspaceWriteGrant());
+    expect(interrupted.status).toBe("interrupted");
+    const resume = (supervisor = harness.supervisor) =>
+      supervisor.resume(interrupted.runId, interrupted.capabilityToken, workspaceWriteGrant());
+    const first = await resume();
+    expect(first.status).toBe("completed");
+    return { harness, resume, first };
+  }
+
+  test("a driver upgrade blocks same-run replay of a reconciled effect before dispatch", async () => {
+    const { harness, resume } = await reconcile("driver-upgrade");
+    const driver = new FakeDriver({ counterPath: path.join(harness.workRoot, "upgraded-counter.log") });
+    const upgraded = new Supervisor({ workRoot: harness.workRoot, gitRunner: harness.gitRunner,
+      drivers: { fake: { ...driver, id: driver.id, version: "1.0.0", capability: driver.capability.bind(driver),
+        dispatch: driver.dispatch.bind(driver), cancel: driver.cancel.bind(driver) } } });
+    expect((await resume(upgraded)).status).toBe("blocked");
+    expect(driver.dispatchCount()).toBe(0);
+  });
+
+  test("a later edit to the incoming receipt cannot change the first reconciled value", async () => {
+    const { harness, resume, first } = await reconcile("immutable-value");
+    const incoming = path.join(harness.workRoot, "runs", first.runId, "receipts", first.runId + "-call-1.json");
+    const receipt = JSON.parse(readFileSync(incoming, "utf8"));
+    writeFileSync(incoming, JSON.stringify({ ...receipt, value: "replacement" }));
+    const count = harness.driver.dispatchCount();
+    expect((await resume()).value).toEqual(["A", "B"]);
+    expect(harness.driver.dispatchCount()).toBe(count);
+  });
+
+  test("a dependent call after reconciliation replays in the same order", async () => {
+    const { harness, resume, first } = await reconcile("dependent",
+      "async function run(){ const a = await agent('one'); const b = await agent('two'); return [a,b,await agent(b)]; }");
+    expect(first.value).toEqual(["A", "B", "fake:B"]);
+    const count = harness.driver.dispatchCount();
+    const second = await resume();
+    expect(second.value).toEqual(first.value);
+    expect(second.settlementOrder).toEqual(first.settlementOrder);
+    expect(harness.driver.dispatchCount()).toBe(count);
+  });
+
   test("interrupt after first settle, before second dispatch; two racing resumes; one owner; one dispatch each", async () => {
     const harness = makeHarness("replay-interrupt");
     const interrupted = await harness.supervisor.run(
@@ -229,9 +288,7 @@ describe("journal and strict-prefix replay", () => {
   });
 
   test("crash-after-effect, AFTER receipt persistence: reconcile-as-done from DISK, no re-dispatch", async () => {
-    const harness = makeHarness("replay-done", {
-      responses: { one: { kind: "value", value: "A" }, two: { ...WRITTEN_OP } },
-    });
+    const harness = effectHarness("replay-done");
     // The supervisor commits + verifies + fsyncs the operation-bound receipt
     // BEFORE acknowledging; we crash AFTER that fsync, before the settle flush.
     const interrupted = await harness.supervisor.run(
@@ -261,9 +318,7 @@ describe("journal and strict-prefix replay", () => {
   });
 
   test("a SECOND resume of the same effect journal re-dispatches NOTHING (zero dispatch BOTH times, original value BOTH times) — review runtime-r3 #4", async () => {
-    const harness = makeHarness("replay-double", {
-      responses: { one: { kind: "value", value: "A" }, two: { ...WRITTEN_OP } },
-    });
+    const harness = effectHarness("replay-double");
     const interrupted = await harness.supervisor.run(
       { ...baseRequest(), faultOnEffect: { callIdentity: "call-1", when: "after-receipt" } },
       workspaceWriteGrant(),
@@ -276,14 +331,14 @@ describe("journal and strict-prefix replay", () => {
     const resumeCounter = path.join(harness.workRoot, "resume-counter.log");
     const resumeResponses: Record<string, FakeResponse> = {
       one: { kind: "value", value: "A" },
-      two: { ...WRITTEN_OP },
+      two: writtenResponse,
     };
     const freshResumer = (): { supervisor: Supervisor; driver: FakeDriver } => {
       const driver = new FakeDriver({ counterPath: resumeCounter, responses: resumeResponses });
       const supervisor = new Supervisor({
         workRoot: harness.workRoot,
         drivers: { fake: driver },
-        gitRunner: new RecordingGitRunner("c".repeat(40)),
+        gitRunner: loadCheckedBlob(new RecordingGitRunner("c".repeat(40))),
         hostOS: HOST_OS,
       });
       return { supervisor, driver };
@@ -315,9 +370,7 @@ describe("journal and strict-prefix replay", () => {
   });
 
   test("a present-but-MISMATCHED durable receipt BLOCKS with zero re-dispatch (bindings are verified, not merely present)", async () => {
-    const harness = makeHarness("replay-mismatch", {
-      responses: { one: { kind: "value", value: "A" }, two: { ...WRITTEN_OP } },
-    });
+    const harness = effectHarness("replay-mismatch");
     // Crash AFTER the receipt fsync so a durable, well-formed receipt exists on disk.
     const interrupted = await harness.supervisor.run(
       { ...baseRequest(), faultOnEffect: { callIdentity: "call-1", when: "after-receipt" } },
@@ -357,9 +410,7 @@ describe("journal and strict-prefix replay", () => {
   });
 
   test("crash-after-effect, BEFORE receipt persistence: left blocked, never re-dispatched", async () => {
-    const harness = makeHarness("replay-blocked", {
-      responses: { one: { kind: "value", value: "A" }, two: { ...WRITTEN_OP } },
-    });
+    const harness = effectHarness("replay-blocked");
     const interrupted = await harness.supervisor.run(
       { ...baseRequest(), faultOnEffect: { callIdentity: "call-1", when: "before-receipt" } },
       workspaceWriteGrant(),

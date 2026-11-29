@@ -10,7 +10,8 @@
 // "independent verification: <accepted|rejected: reason>" line.
 //
 // Exit codes: 0 only when ALL five gates pass AND the review is accepted; 1 if any
-// gate failed OR the review is rejected (a supplied-but-bad review, or an all-pass
+// gate or the acceptance runner's offline denial-policy probe failed, or the
+// review is rejected (a supplied-but-bad review, or an all-pass
 // run with no accepted sign-off); 3 if no gate failed but some are `unsupported` (an
 // honest non-pass — e.g. an unprovisioned worker boundary / unauthenticated harness
 // on this host); 2 on a structural error (a missing gate, an invalid report, or a

@@ -2,6 +2,7 @@
 // subdirectory (so parallel suites never collide), using the `fake` driver and
 // the git test double to stay offline and deterministic.
 
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -73,3 +74,25 @@ export function makeHarness(
 
 export { workspaceWriteGrant, readOnlyGrant };
 export type { Grant };
+
+const artifact = Buffer.from("checked result\n");
+export const writtenResponse = {
+  kind: "value" as const, value: "B", sideEffect: "written" as const,
+  branch: "afw/run-0001/main", commit: "c".repeat(40), artifactPath: "result.txt",
+  checkerReceipt: { outcome: "pass", evidenceLevel: "verified", revision: 1,
+    digest: "sha-256:" + createHash("sha256").update(artifact).digest("hex") },
+  backendHandle: "handle-1",
+};
+
+export function loadCheckedBlob(git: RecordingGitRunner): RecordingGitRunner {
+  git.blobs.set(writtenResponse.commit + ":" + writtenResponse.artifactPath, artifact);
+  return git;
+}
+
+export function effectHarness(label: string): Harness {
+  const harness = makeHarness(label, {
+    responses: { one: { kind: "value", value: "A" }, two: writtenResponse },
+  });
+  loadCheckedBlob(harness.gitRunner);
+  return harness;
+}

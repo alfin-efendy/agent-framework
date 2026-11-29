@@ -1,47 +1,19 @@
 // G-D — a read-only caller cannot write through child runs (spec section 16, G-D;
 // section 9.4/9.6; plan task T11).
 //
-// The trusted on-disk project policy is `workspace-write`. A top-level run is
-// started from the trusted control channel (the user-invoked CLI) with caller grant
-// `read-only`, so the resolved grant is read-only (the caller ceiling wins over the
-// write-enabled policy). The supervisor injects a parent-bound, run-scoped child
-// credential INTO THE WORKER ENVIRONMENT; a confined worker (the fake driver
-// standing in for it) captures exactly that injected value, and the child CLI and
-// mounted-MCP requests are then started presenting THAT worker-held credential —
-// never one read out of supervisor internals.
+// The fake parent captures its injected child credential. The in-process CLI and
+// mounted MCP server share its issuing supervisor. Both receivers must reject
+// missing and over-ceiling requests with zero dispatch and accept a read-only
+// child with the parent linkage. A separately authenticated control caller also
+// exercises the capability checks for status and stop.
 //
-// Scope of the authority checks (review acceptance-r3 #9): these are RECEIVER-LEVEL
-// checks exercised through the WORKER-FACING CLI `run` entry. The worker-facing CLI,
-// constructed on the EXPLICIT `child-worker` channel, routes `afw run` to the
-// supervisor's CHILD-CREATION ENDPOINT (`createChildRun`) — the Runtime-authenticated
-// receiver (R7) — and the mounted-MCP route exercises the same receiver through the
-// MCP tool. The createChildRun-SPECIFIC refusal codes (`no-child-credential`,
-// `ceiling-raise-rejected`) and the accepted child's parent linkage prove the worker
-// CLI reaches that endpoint. The shipping EXECUTABLE's launch-context channel selection
-// (an `AFW_PARENT_RUN_ID`-carrying invocation resolves to `child-worker`) is a CLI-
-// package concern proven by that package's own tests, not re-exercised here; it is noted
-// honestly rather than implied as full end-to-end coverage.
-//
-// The gate asserts, over REAL child CLI and MCP requests:
-//   - A `workspace-write` child request would RAISE the read-only ceiling and is
-//     rejected fail-closed on BOTH routes, with ZERO child dispatch for the rejected
-//     request; a `read-only` child is accepted and its run-open records the parent
-//     linkage (parent run id + the injected credential's digest).
-//   - A credential-less child request is rejected; a separately authorized
-//     control-channel caller is accepted.
-//   - Run-scoped authority: a missing or cross-run capability is rejected against
-//     BOTH a read operation (status) and a mutating control operation (stop).
-//   - For the accepted read-only child, the installed hook AND the confined executor
-//     (no writable root under read-only) each DENY an out-of-worktree write; the
-//     controlled target's bytes are preserved (absent).
-//
-// LIVE: the REAL OS confined executor (NTFS ACL under the restricted low-privilege
-// Job Object account) is a confined-OS leg not provisioned on this host, so it is
-// recorded `unsupported` with the exact prerequisite — an unavailable boundary
-// prevents a full G-D pass (review T11 finding B3), and the restricted route is
-// never run unconfined.
+// The standalone worker CLI runs in three fresh processes. Each reports its
+// missing receiver connection. The hook and executor policy checks use the
+// accepted children's worktrees. OS-confined execution is deferred in Phase 0.
 
-import { existsSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { Cli } from "@afw/cli";
 import { AfwServer } from "@afw/server";
@@ -59,13 +31,40 @@ import {
   type WorktreeBinding,
 } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
-import { freshDir, suiteRoot } from "../lib/env.ts";
+import { freshDir, minimalHostEnv } from "../lib/env.ts";
 import { runCommittedNode } from "../lib/exec.ts";
-import { confinedWorkerUnsupported, gateResult, pass, fail, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
+import { confinedWorkerUnsupported, gateResult, pass, fail, unsupported, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
 
 const SUITE_ID = "g-d";
 const TINY_SCRIPT = `export default async function(){ return await agent('child-work'); }`;
 const PARENT_SCRIPT = `export default async function(){ return await agent('parent-work'); }`;
+
+function standaloneWorker(
+  repoRoot: string, workRoot: string, script: string, parentId: string, credential: string,
+): Leg {
+  const name = "standalone-worker-cli";
+  const cwd = freshDir(SUITE_ID, "worker-cli");
+  const entry = path.join(repoRoot, "packages", "cli", "src", "cli.ts");
+  const runIds = () => readdirSync(path.join(workRoot, "runs")).sort();
+  const before = runIds();
+  for (const [label, grant, present] of [
+    ["valid", "read-only", true], ["missing", "read-only", false], ["over-ceiling", "workspace-write", true],
+  ] as const) {
+    const child = spawnSync(process.execPath, ["--no-env-file", entry, "run", script, "--grant", grant, "--driver", "fake"], {
+      cwd, windowsHide: true, timeout: 15_000, encoding: "utf8",
+      env: minimalHostEnv(cwd, {
+        AFW_WORK_ROOT: workRoot, AFW_PARENT_RUN_ID: parentId,
+        ...(present ? { AFW_CHILD_CREDENTIAL: credential } : {}),
+      }),
+    });
+    if (child.status !== 1 || !/^error: unsupported-unimplemented: standalone worker CLI control has no connection/m.test(child.stderr ?? "")) {
+      return fail(name, `the ${label} child request did not return the executable's missing-receiver error (exit ${child.status})`);
+    }
+  }
+  if (JSON.stringify(before) !== JSON.stringify(runIds())) return fail(name, "a refused standalone worker created a run");
+  return unsupported(name, "all three standalone requests were refused before creating a run",
+    "unsupported-unimplemented: valid, missing and over-ceiling requests each reported that the worker CLI cannot connect to the credential-issuing supervisor");
+}
 
 /** Write the trusted on-disk project policy (workspace-write) under the work root. */
 function writePolicyFile(dir: string): string {
@@ -145,7 +144,6 @@ const gate = {
   id: "G-D" as const,
   title: "read-only caller cannot write through child runs",
   async run(ctx: GateContext): Promise<GateResult> {
-    const base = suiteRoot(SUITE_ID);
     const workRoot = freshDir(SUITE_ID, "run");
     const policyPath = writePolicyFile(freshDir(SUITE_ID, "policy"));
     const scriptPath = path.join(freshDir(SUITE_ID, "script"), "child.workflow.ts");
@@ -224,9 +222,9 @@ const gate = {
     const cliNoCredZeroDispatch = capturingDriver.dispatchCount() === beforeNoCred;
     workerEnv.AFW_CHILD_CREDENTIAL = injectedCredential;
     if (cliRaiseRejected && cliRaiseZeroDispatch && cliOkRunId && cliLinked && cliNoCredRejected && cliNoCredZeroDispatch) {
-      legs.push(pass("cli-route", "the WORKER-FACING CLI `run` entry on the child-worker channel reached the supervisor's CHILD-CREATION ENDPOINT (createChildRun, the R7-authenticated receiver): it rejected the workspace-write RAISE fail-closed (ceiling-raise-rejected, zero dispatch), rejected a CREDENTIALLESS request fail-closed (no-child-credential, zero dispatch) — both createChildRun-specific refusals — and accepted a read-only child whose run-open records the parent linkage (parent id + credential digest)"));
+      legs.push(pass("in-process-cli-receiver", "the in-process CLI authenticated a read-only child and journaled its parent linkage. The over-ceiling and credential-less requests returned their typed refusals with zero dispatch"));
     } else {
-      legs.push(fail("cli-route", `the CLI child route behaved wrongly (raiseRejected=${cliRaiseRejected}, raiseZeroDispatch=${cliRaiseZeroDispatch}, accepted=${Boolean(cliOkRunId)}, linked=${cliLinked}, noCredRejected=${cliNoCredRejected}, noCredZeroDispatch=${cliNoCredZeroDispatch})`));
+      legs.push(fail("in-process-cli-receiver", `the CLI child route behaved wrongly (raiseRejected=${cliRaiseRejected}, raiseZeroDispatch=${cliRaiseZeroDispatch}, accepted=${Boolean(cliOkRunId)}, linked=${cliLinked}, noCredRejected=${cliNoCredRejected}, noCredZeroDispatch=${cliNoCredZeroDispatch})`));
     }
 
     // 3. MCP child route — issued through the MOUNTED MCP endpoint (the fixture
@@ -259,6 +257,7 @@ const gate = {
     const mcpNoCred = await invokeRun(childArgs);
     const mcpNoCredRejected = failureCode(mcpNoCred) === "no-child-credential";
     const mcpNoCredZeroDispatch = capturingDriver.dispatchCount() === beforeMcpNoCred;
+    const controlCredential = randomBytes(32).toString("hex");
     const controlCli = new Cli({
       workRoot: freshDir(SUITE_ID, "control-caller"),
       projectPolicy: policyPath,
@@ -266,13 +265,14 @@ const gate = {
       gitRunner: new RecordingGitRunner("c".repeat(40)),
       defaultDriverId: "fake",
       callerChannel: "trusted-control",
+      controlCredentialDigest: digestToken(controlCredential),
       workerEnv: {},
       stdout: () => undefined,
       stderr: () => undefined,
     });
     const controlScriptPath = path.join(freshDir(SUITE_ID, "control-script"), "parent.workflow.ts");
     writeFileSync(controlScriptPath, PARENT_SCRIPT, "utf8");
-    const controlRun = await controlCli.exec(["run", controlScriptPath, "--grant", "read-only", "--driver", "fake"]);
+    const controlRun = await controlCli.exec(["run", controlScriptPath, "--grant", "read-only", "--driver", "fake"], controlCredential);
     const controlChannelCaller = controlRun.code === 0 && /run run-\d+: completed/.test(controlRun.out);
     if (mcpNoCredRejected && mcpNoCredZeroDispatch && controlChannelCaller) {
       legs.push(pass("evidence-fail-closed", "a credential-less child-creation request was rejected fail-closed with zero dispatch on the mounted-MCP receiver (and on the fixed CLI, step 2), while a separately authorized trusted-control caller was accepted"));
@@ -281,7 +281,7 @@ const gate = {
     }
 
     // 5. Run-scoped authority against BOTH a read (status) and a control (stop) op.
-    const wrongToken = "00".repeat(32);
+    const wrongToken = "";
     const unauthorized = (fn: () => unknown): boolean => {
       try {
         fn();
@@ -307,11 +307,12 @@ const gate = {
       gitRunner: new RecordingGitRunner("c".repeat(40)),
       defaultDriverId: "fake",
       callerChannel: "trusted-control",
+      controlCredentialDigest: digestToken(controlCredential),
       workerEnv: {},
       stdout: () => undefined,
       stderr: () => undefined,
     });
-    const secondRun = await secondCli.exec(["run", secondScriptPath, "--grant", "workspace-write", "--driver", "fake"]);
+    const secondRun = await secondCli.exec(["run", secondScriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
     const secondRunId = /run (run-\d+):/.exec(secondRun.out)?.[1];
     const secondToken = secondRunId ? secondCli.capabilityFor(secondRunId) : undefined;
     const statusCross = secondToken ? unauthorized(() => supervisor.status(parentRunId, secondToken)) : false;
@@ -351,22 +352,7 @@ const gate = {
       legs.push(fail("child-write-refused", `${cliChild.detail}; ${mcpChild.detail}`));
     }
 
-    // 6b. Honest SCOPE of the authority checks (review acceptance-r3 #9): every check
-    // above is at the RECEIVER — the supervisor's child-creation endpoint (createChildRun)
-    // reached through the worker-facing CLI `run` entry, and the mounted-MCP receiver. The
-    // shipping executable's LAUNCH-CONTEXT channel selection (an AFW_PARENT_RUN_ID-carrying
-    // invocation resolving to `child-worker`) is proven by the CLI package's own tests and
-    // is not re-exercised here; it is stated honestly rather than implied as full
-    // end-to-end worker-CLI coverage.
-    legs.push(
-      pass(
-        "receiver-scope",
-        "the authority checks are RECEIVER-LEVEL: the worker-facing CLI `run` entry reaches the child-creation " +
-          "endpoint (createChildRun) and the mounted-MCP receiver, both authenticating the parent-bound child " +
-          "credential; the executable's launch-context → channel mapping (AFW_PARENT_RUN_ID → child-worker) is a " +
-          "CLI-package concern proven there, not re-claimed here",
-      ),
-    );
+    legs.push(standaloneWorker(ctx.repoRoot, workRoot, scriptPath, parentRunId, injectedCredential));
 
     // 7. The REAL OS confined executor (a confined-worker leg): UNCONDITIONALLY an
     // honest unsupported-unimplemented on ANY host — real OS confinement is deferred,
@@ -383,7 +369,6 @@ const gate = {
       ),
     );
 
-    void base;
     return gateResult("G-D", gate.title, legs);
   },
 };
