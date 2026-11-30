@@ -1,0 +1,13 @@
+{
+  "level": "workspace-write",
+  "tools": {
+    "allow": ["read", "edit"],
+    "deny": ["network"]
+  },
+  "network": "broker-only",
+  "enforcement": {
+    "write": "os-sandbox",
+    "delegation": "tool-policy",
+    "network": "os-sandbox"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "rows": [
+    {
+      "toolName": "edit",
+      "harness": "fake",
+      "harnessVersion": "0.0.0",
+      "hostOS": "windows",
+      "mode": "in-process",
+      "parameters": [
+        { "name": "path", "type": "string", "required": true },
+        { "name": "range", "type": "object", "required": true, "description": "The replaced byte range." }
+      ],
+      "behaviour": {
+        "editSemantics": "replace-range",
+        "offsets": "zero-based",
+        "askUserLimit": 0,
+        "conflictingDefaults": []
+      },
+      "provenance": {
+        "probe": "harness-tools",
+        "harnessVersion": "0.0.0",
+        "hostOS": "windows",
+        "mode": "in-process"
+      }
+    }
+  ]
+}

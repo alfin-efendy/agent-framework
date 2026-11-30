@@ -29,6 +29,11 @@ export const SCHEMA_FILES = {
   "gate-report": "gate-report.schema.json",
   "error-envelope": "error-envelope.schema.json",
   outcome: "outcome.schema.json",
+  grant: "grant.schema.json",
+  budget: "budget.schema.json",
+  approval: "approval.schema.json",
+  "probe-report": "probe-report.schema.json",
+  "harness-tools-registry": "harness-tools-registry.schema.json",
 } as const satisfies Record<string, string>;
 
 /** The canonical short-stem lookup key for a schema (e.g. `plugin`). */

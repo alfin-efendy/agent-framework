@@ -46,7 +46,24 @@ export type {
   SupervisorMcpHandler,
   SupervisorMcpRegistration,
   SupervisorMcpMountPoint,
+  SupervisorProgressNotification,
+  SupervisorProgressSink,
 } from "./registration.ts";
+
+// The IPC control-channel message shapes and the on-disk run-registry format
+// (spec section 8.1), shared by the detached supervisor and its clients.
+export { IPC_PROTOCOL } from "./ipc.ts";
+export type {
+  IpcProtocol,
+  IpcOperationName,
+  IpcRequestEnvelope,
+  IpcResponseEnvelope,
+  IpcProgressNotification,
+  IpcCreationAck,
+  IpcCreationHandoff,
+  RunRegistryStatus,
+  RunRegistryEntry,
+} from "./ipc.ts";
 
 // Generated TypeScript types (schemas are the single source of truth).
 export type {
@@ -65,4 +82,9 @@ export type {
   GateReport,
   ErrorEnvelope,
   Outcome,
+  Grant,
+  Budget,
+  Approval,
+  ProbeReport,
+  HarnessToolsRegistry,
 } from "./types.ts";

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "JournalRecord",
-  "description": "Validates one runs/<id>/journal.jsonl record. Record kinds per spec section 9.5, including the Phase 3 scaffold-base/scaffold-text kinds reserved now so replay ordering stays forward-compatible.",
+  "description": "Validates one runs/<id>/journal.jsonl record. The closed Phase-0 record variants (run-open, dispatch, settle, reconcile and the reserved scaffold kinds) are preserved and round-trip unchanged. Phase 1 adds records discriminated by a Phase-1 format tag (sections 6.1, 13.3): grant-bearing dispatches, early key/handle checkpoints, candidate/receipt/ref publication, revocation, ordered budget observations and pending/resolved human decisions. A local reconcile: done requires the verified commit and publication receipt, with a provider handle optional.",
   "type": "object",
   "required": ["kind"],
   "properties": {
@@ -13,7 +13,14 @@
         "settle",
         "reconcile",
         "scaffold-base",
-        "scaffold-text"
+        "scaffold-text",
+        "handle-checkpoint",
+        "candidate",
+        "receipt",
+        "publication",
+        "revocation",
+        "budget-observation",
+        "human-decision"
       ]
     }
   },
@@ -23,10 +30,21 @@
     { "$ref": "#/$defs/settle" },
     { "$ref": "#/$defs/reconcile" },
     { "$ref": "#/$defs/scaffoldBase" },
-    { "$ref": "#/$defs/scaffoldText" }
+    { "$ref": "#/$defs/scaffoldText" },
+    { "$ref": "#/$defs/handleCheckpoint" },
+    { "$ref": "#/$defs/candidate" },
+    { "$ref": "#/$defs/receipt" },
+    { "$ref": "#/$defs/publication" },
+    { "$ref": "#/$defs/revocation" },
+    { "$ref": "#/$defs/budgetObservation" },
+    { "$ref": "#/$defs/humanDecision" }
   ],
   "unevaluatedProperties": false,
   "$defs": {
+    "format": {
+      "const": "afw-journal/phase-1",
+      "description": "The Phase-1 format tag that discriminates each new record and binds it to the run-open format (section 13.3)."
+    },
     "jsonValue": {
       "anyOf": [
         { "type": "string" },
@@ -233,8 +251,28 @@
             }
           },
           "unevaluatedProperties": false
+        },
+        "format": { "$ref": "#/$defs/format" },
+        "resolvedGrant": {
+          "$ref": "#/$defs/grant",
+          "description": "The full receiver-derived effective grant hashed into the input identity; required on a Phase-1 (format-tagged) grant-bearing dispatch (sections 6.1, 13.3)."
+        },
+        "effectIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The effect identity bound to the operation, distinct from the structural call identity (section 13.3)."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "format": true }, "required": ["format"] },
+          "then": {
+            "required": ["resolvedGrant"],
+            "properties": { "resolvedGrant": true },
+            "description": "A format-tagged dispatch carries its resolved grant (grant-bearing dispatch, section 13.3)."
+          }
+        }
+      ]
     },
     "settle": {
       "type": "object",
@@ -334,7 +372,7 @@
         "backendHandle": {
           "type": "string",
           "minLength": 1,
-          "description": "The durable backend handle that must persist before the worker is acknowledged (section 9.5)."
+          "description": "The durable provider handle, where the route has one; optional for a local checkout-only reconcile, whose local receipt and publication are sufficient evidence (sections 7.3, 13.3)."
         },
         "reason": {
           "type": "string",
@@ -349,8 +387,9 @@
             "required": ["resolution"]
           },
           "then": {
-            "properties": { "receipt": true, "backendHandle": true },
-            "required": ["receipt", "backendHandle"]
+            "properties": { "receipt": true },
+            "required": ["receipt"],
+            "description": "A local reconcile: done requires the verified commit and publication receipt; the provider handle is optional (section 13.3)."
           }
         },
         {
@@ -405,6 +444,284 @@
           }
         }
       }
+    },
+    "handleCheckpoint": {
+      "type": "object",
+      "required": ["kind", "format", "opId"],
+      "properties": {
+        "kind": { "const": "handle-checkpoint" },
+        "format": { "$ref": "#/$defs/format" },
+        "opId": { "type": "string", "minLength": 1 },
+        "backendHandle": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A durable backend handle checkpointed as soon as it exists, before settlement (section 3.1)."
+        },
+        "providerKey": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A pre-assigned, supported provider idempotency key persisted before dispatch (section 3.1)."
+        }
+      },
+      "anyOf": [
+        { "required": ["backendHandle"], "properties": { "backendHandle": true } },
+        { "required": ["providerKey"], "properties": { "providerKey": true } }
+      ],
+      "unevaluatedProperties": false,
+      "description": "An early key/handle checkpoint: at least one of a durable backend handle or a pre-assigned provider key (sections 3.1, 13.3)."
+    },
+    "candidate": {
+      "type": "object",
+      "required": ["kind", "format", "opId", "candidateId", "baseCommit", "payloadDigest"],
+      "properties": {
+        "kind": { "const": "candidate" },
+        "format": { "$ref": "#/$defs/format" },
+        "opId": { "type": "string", "minLength": 1 },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The immutable single-parent candidate commit id held under the private quarantine reference (section 7.3 step 2)."
+        },
+        "baseCommit": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The expected base the candidate's single parent is bound to."
+        },
+        "payloadDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the validated payload durably bound to this operation."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "required": [
+        "kind",
+        "format",
+        "opId",
+        "candidateId",
+        "expectedBase",
+        "scopeDigest",
+        "fullDiffDigest",
+        "payloadDigest",
+        "outcome"
+      ],
+      "properties": {
+        "kind": { "const": "receipt" },
+        "format": { "$ref": "#/$defs/format" },
+        "opId": { "type": "string", "minLength": 1 },
+        "candidateId": { "type": "string", "minLength": 1 },
+        "expectedBase": { "type": "string", "minLength": 1 },
+        "scopeDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the operation-specific permitted change set (section 7.3 step 3)."
+        },
+        "fullDiffDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the full base-to-candidate diff checked against the permitted paths and kinds (section 7.4)."
+        },
+        "payloadDigest": { "type": "string", "minLength": 1 },
+        "checkerReceipt": { "$ref": "#/$defs/checkerReceipt" },
+        "outcome": {
+          "type": "string",
+          "enum": ["pass", "fail"],
+          "description": "Pass issues the receipt used for promotion; fail retains a denial with its evidence and quarantines the candidate (section 7.3)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "outcome": { "const": "pass" } },
+            "required": ["outcome"]
+          },
+          "then": {
+            "required": ["checkerReceipt"],
+            "properties": { "checkerReceipt": true },
+            "description": "A passing receipt carries the trusted-side checker receipt (section 7.4)."
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "publication": {
+      "type": "object",
+      "required": ["kind", "format", "opId", "branch", "commit", "candidateId"],
+      "properties": {
+        "kind": { "const": "publication" },
+        "format": { "$ref": "#/$defs/format" },
+        "opId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The receipt's exact commit id the assigned ref was compare-and-swapped to (section 7.3 step 4)."
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The candidate id the publication corresponds to; equals the published commit."
+        }
+      },
+      "unevaluatedProperties": false,
+      "description": "The ref publication record fsynced before cache publication or acknowledgement (section 7.3 step 4)."
+    },
+    "revocation": {
+      "type": "object",
+      "required": ["kind", "format", "opId", "cause"],
+      "properties": {
+        "kind": { "const": "revocation" },
+        "format": { "$ref": "#/$defs/format" },
+        "opId": { "type": "string", "minLength": 1 },
+        "cause": {
+          "type": "string",
+          "enum": ["timeout", "stop", "superseded"],
+          "description": "Why the attempt's callbacks, result acceptance and promotion eligibility were revoked and fsynced before returning null (sections 6.6, 4.3)."
+        },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "budgetObservation": {
+      "type": "object",
+      "required": ["kind", "format", "order", "observation"],
+      "properties": {
+        "kind": { "const": "budget-observation" },
+        "format": { "$ref": "#/$defs/format" },
+        "order": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Position in the ordered budget-observation sequence, ordered against settlements and sibling usage (section 6.4)."
+        },
+        "opId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The operation the observation is associated with, where one applies (a refused call has an observation but no dispatch/settle)."
+        },
+        "observation": { "$ref": "#/$defs/observationBody" }
+      },
+      "unevaluatedProperties": false,
+      "description": "An ordered usage/read/refusal/recovery budget observation recorded for replay (section 6.4)."
+    },
+    "observationBody": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "metric"],
+          "properties": {
+            "type": { "const": "read" },
+            "metric": { "type": "string", "enum": ["spent", "remaining"] },
+            "value": { "type": "integer", "minimum": 0 },
+            "unbounded": { "const": true },
+            "fault": { "type": "string", "enum": ["telemetry-unknown", "telemetry-incomplete"] }
+          },
+          "oneOf": [
+            { "required": ["value"], "properties": { "value": true, "unbounded": false, "fault": false } },
+            { "required": ["unbounded"], "properties": { "unbounded": true, "value": false, "fault": false } },
+            { "required": ["fault"], "properties": { "fault": true, "value": false, "unbounded": false } }
+          ],
+          "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "reason"],
+          "properties": {
+            "type": { "const": "admission-refused" },
+            "reason": {
+              "type": "string",
+              "enum": ["budget-exhausted", "telemetry-incomplete", "telemetry-unknown", "call-budget-refused"]
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "cached-to-live" } },
+          "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "amount"],
+          "properties": {
+            "type": { "type": "string", "enum": ["reservation", "release", "debit"] },
+            "amount": { "type": "integer", "minimum": 0 },
+            "source": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "scope"],
+          "properties": {
+            "type": { "const": "telemetry-fault" },
+            "scope": { "type": "string", "enum": ["turn", "source"] },
+            "detail": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        }
+      ],
+      "description": "A single budget observation body mirroring budget.schema.json's observation kinds (section 6.4)."
+    },
+    "humanDecision": {
+      "type": "object",
+      "required": ["kind", "format", "opId", "state", "revision", "target"],
+      "properties": {
+        "kind": { "const": "human-decision" },
+        "format": { "$ref": "#/$defs/format" },
+        "opId": { "type": "string", "minLength": 1 },
+        "state": {
+          "type": "string",
+          "enum": ["pending", "resolved"],
+          "description": "A persisted pending item, or a resolved decision journaled under the run lock before answering or releasing (section 9.3)."
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The exact revision the decision is bound to (section 9.3)."
+        },
+        "target": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["needs-input", "approval-gate"] },
+            "question": { "type": "string", "minLength": 1 },
+            "gateId": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["answer", "approve", "deny"]
+        },
+        "humanIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The trusted interactive human identity bound to the decision (section 9.3)."
+        },
+        "runCapabilityDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest binding the decision to the run capability, not the capability bytes."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "state": { "const": "resolved" } },
+            "required": ["state"]
+          },
+          "then": {
+            "required": ["decision", "humanIdentity", "runCapabilityDigest"],
+            "properties": { "decision": true, "humanIdentity": true, "runCapabilityDigest": true },
+            "description": "A resolved decision binds the human, run capability and chosen decision (section 9.3)."
+          }
+        }
+      ],
+      "unevaluatedProperties": false
     }
   }
 }

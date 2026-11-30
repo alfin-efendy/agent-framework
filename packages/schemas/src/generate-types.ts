@@ -27,6 +27,11 @@ export const ROOT_TYPE_NAMES = {
   "gate-report": "GateReport",
   "error-envelope": "ErrorEnvelope",
   outcome: "Outcome",
+  grant: "Grant",
+  budget: "Budget",
+  approval: "Approval",
+  "probe-report": "ProbeReport",
+  "harness-tools-registry": "HarnessToolsRegistry",
 } as const satisfies Record<SchemaKey, string>;
 
 /** The generated file name (relative to GENERATED_DIR) for a schema key. */

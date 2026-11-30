@@ -5,8 +5,16 @@ import type {
   SupervisorMcpMountPoint,
   SupervisorMcpHandler,
   SupervisorHandlerName,
+  SupervisorProgressNotification,
 } from "../src/registration.ts";
-import type { JournalRecord, Outcome, EvalCase } from "../src/types.ts";
+import type {
+  IpcRequestEnvelope,
+  IpcResponseEnvelope,
+  IpcProgressNotification,
+  IpcCreationHandoff,
+  RunRegistryEntry,
+} from "../src/ipc.ts";
+import type { JournalRecord, Outcome, EvalCase, ProgressCard } from "../src/types.ts";
 
 describe("@afw/schemas publishes its exports", () => {
   test("the runtime surface is present", () => {
@@ -16,7 +24,7 @@ describe("@afw/schemas publishes its exports", () => {
     expect(typeof pkg.runSelfTest).toBe("function");
     expect(typeof pkg.getValidator).toBe("function");
     expect(Array.isArray(pkg.SCHEMA_KEYS)).toBe(true);
-    expect(pkg.SCHEMA_KEYS.length).toBe(15);
+    expect(pkg.SCHEMA_KEYS.length).toBe(20);
     expect(pkg.SCHEMA_FILES.plugin).toBe("plugin.afw.schema.json");
   });
 
@@ -39,75 +47,187 @@ describe("@afw/schemas publishes its exports", () => {
 describe("the typed registration/mounting contract is usable", () => {
   // @afw/workflow would produce these; @afw/server would mount them. Each
   // handler takes a post-validation request whose `args` are `unknown` and
-  // narrows them, and returns the generated `Outcome` type.
-  const runHandler: SupervisorMcpHandler = {
-    name: "workflow_run",
-    title: "Run a workflow",
-    description: "Start a top-level run from the trusted control channel.",
-    inputSchema: { type: "object", properties: { script: { type: "string" } } },
+  // narrows them, and returns the generated `Outcome` type. Phase 1 grows the
+  // family to five tools, adds a progress-notification channel, and mounts run
+  // creation under two names (top-level + child-only).
+  function handler(
+    name: SupervisorHandlerName,
+    extra: Partial<SupervisorMcpHandler> = {},
+  ): SupervisorMcpHandler {
+    return {
+      name,
+      title: `Tool ${name}`,
+      description: `Handler for ${name}.`,
+      inputSchema: { type: "object", properties: { runId: { type: "string" } } },
+      invoke: async (req) => {
+        const args = req.args as { runId?: string };
+        return {
+          outcome: {
+            kind: "evidence",
+            evidenceLevel: "verified",
+            hashes: [{ algo: "sha-256", value: "b5bb9d80" }],
+            value: { name: req.name, runId: args.runId ?? null },
+          },
+        };
+      },
+      ...extra,
+    };
+  }
+
+  const resultHandler: SupervisorMcpHandler = handler("workflow_result", {
+    emitsProgress: true,
     invoke: async (req) => {
-      const args = req.args as { script: string };
-      return {
-        outcome: { kind: "administrative", handle: args.script, status: "running" },
-      };
-    },
-  };
-  const statusHandler: SupervisorMcpHandler = {
-    name: "workflow_status",
-    title: "Status of a run",
-    description: "Report the status of a run started on the control channel.",
-    inputSchema: { type: "object", properties: { runId: { type: "string" } } },
-    invoke: async (req) => {
-      const args = req.args as { runId: string };
+      // The mount supplies onProgress for the { wait } route.
+      req.onProgress?.({
+        runId: "run-1",
+        card: {
+          runId: "run-1",
+          entrypoint: "proof",
+          tasks: [],
+          stagesRemaining: 1,
+          budget: null,
+          worktrees: [],
+          blockedCount: 0,
+        } satisfies ProgressCard,
+      });
       return {
         outcome: {
           kind: "evidence",
           evidenceLevel: "verified",
           hashes: [{ algo: "sha-256", value: "b5bb9d80" }],
-          value: { runId: args.runId },
+          value: { final: true },
         },
       };
     },
-  };
-
-  test("a registration carries both required handlers, keyed by name", () => {
-    const registration: SupervisorMcpRegistration = {
-      handlers: { workflow_run: runHandler, workflow_status: statusHandler },
-    };
-    const names = Object.keys(registration.handlers).sort();
-    expect(names).toEqual(["workflow_run", "workflow_status"]);
   });
 
-  test("a consumer mounts and invokes both handlers", async () => {
-    const registration: SupervisorMcpRegistration = {
-      handlers: { workflow_run: runHandler, workflow_status: statusHandler },
+  function fullRegistration(): SupervisorMcpRegistration {
+    return {
+      handlers: {
+        workflow_run: handler("workflow_run", { creationScope: "top-level" }),
+        workflow_status: handler("workflow_status"),
+        workflow_result: resultHandler,
+        workflow_stop: handler("workflow_stop"),
+        workflow_guide: handler("workflow_guide"),
+      },
+      childRunCreation: handler("workflow_run", { creationScope: "child" }),
     };
+  }
 
-    let mounted: SupervisorMcpRegistration["handlers"] | undefined;
+  test("a registration carries the five tools keyed by name plus the child-creation route", () => {
+    const registration = fullRegistration();
+    const names = Object.keys(registration.handlers).sort();
+    expect(names).toEqual([
+      "workflow_guide",
+      "workflow_result",
+      "workflow_run",
+      "workflow_status",
+      "workflow_stop",
+    ]);
+    // The two-name mount: top-level creation is distinct from the child route.
+    expect(registration.handlers.workflow_run.creationScope).toBe("top-level");
+    expect(registration.childRunCreation.creationScope).toBe("child");
+    expect(registration.handlers.workflow_result.emitsProgress).toBe(true);
+  });
+
+  test("a consumer mounts and invokes the family, and the progress channel streams", async () => {
+    const registration = fullRegistration();
+
+    let mounted: SupervisorMcpRegistration | undefined;
     const mountPoint: SupervisorMcpMountPoint = {
       mount(reg) {
-        mounted = reg.handlers;
+        mounted = reg;
       },
     };
     mountPoint.mount(registration);
 
     expect(mounted).toBeDefined();
-    const names: SupervisorHandlerName[] = ["workflow_run", "workflow_status"];
+    const names: SupervisorHandlerName[] = [
+      "workflow_run",
+      "workflow_status",
+      "workflow_result",
+      "workflow_stop",
+      "workflow_guide",
+    ];
     for (const name of names) {
-      expect(mounted![name].name).toBe(name);
+      expect(mounted!.handlers[name].name).toBe(name);
     }
 
-    const runResult = await mounted!.workflow_run.invoke({
-      name: "workflow_run",
-      args: { script: "s.ts" },
-    });
-    expect(runResult.outcome).toMatchObject({ kind: "administrative", handle: "s.ts" });
-
-    const statusResult = await mounted!.workflow_status.invoke({
+    const statusResult = await mounted!.handlers.workflow_status.invoke({
       name: "workflow_status",
       args: { runId: "run-1" },
     });
     expect(statusResult.outcome).toMatchObject({ kind: "evidence" });
+
+    const notes: SupervisorProgressNotification[] = [];
+    const resultResult = await mounted!.handlers.workflow_result.invoke({
+      name: "workflow_result",
+      args: { runId: "run-1" },
+      onProgress: (note) => notes.push(note),
+    });
+    expect(resultResult.outcome).toMatchObject({ kind: "evidence" });
+    expect(notes.length).toBe(1);
+    expect(notes[0].card.runId).toBe("run-1");
+  });
+});
+
+describe("the IPC control-channel message shapes are usable", () => {
+  test("request/response/progress envelopes carry the protocol tag", () => {
+    expect(pkg.IPC_PROTOCOL).toBe("afw-ipc/1");
+
+    const request: IpcRequestEnvelope<{ script: string }> = {
+      protocol: pkg.IPC_PROTOCOL,
+      id: "corr-1",
+      op: "run",
+      params: { script: "s.ts" },
+      callerEvidenceDigest: "sha-256:cap",
+    };
+    const response: IpcResponseEnvelope<{ runId: string }> = {
+      protocol: pkg.IPC_PROTOCOL,
+      id: "corr-1",
+      ok: true,
+      result: { runId: "run-1" },
+    };
+    const failure: IpcResponseEnvelope = {
+      protocol: pkg.IPC_PROTOCOL,
+      id: "corr-2",
+      ok: false,
+      error: { code: "grant-evidence-missing", message: "no evidence", remediation: "present evidence", retriable: false },
+    };
+    const progress: IpcProgressNotification = {
+      protocol: pkg.IPC_PROTOCOL,
+      id: "corr-3",
+      kind: "progress",
+      card: {
+        runId: "run-1",
+        entrypoint: "proof",
+        tasks: [],
+        stagesRemaining: 0,
+        budget: null,
+        worktrees: [],
+        blockedCount: 0,
+      },
+    };
+
+    expect(request.op).toBe("run");
+    expect(response.ok).toBe(true);
+    expect(failure.error?.code).toBe("grant-evidence-missing");
+    expect(progress.card.runId).toBe("run-1");
+  });
+
+  test("the creation handoff and the registry entry keep bearer material and metadata separate", () => {
+    const handoff: IpcCreationHandoff = { runId: "run-1", runCapability: "cap-opaque" };
+    const entry: RunRegistryEntry = {
+      runId: "run-1",
+      entrypoint: "proof",
+      status: "running",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      controlEndpoint: "same-user-control",
+    };
+    // The registry carries discovery metadata only; it has no capability field.
+    expect("runCapability" in entry).toBe(false);
+    expect(handoff.runCapability).toBe("cap-opaque");
+    expect(entry.status).toBe("running");
   });
 });
 

@@ -1,0 +1,66 @@
+{
+  "probeId": "probe-1",
+  "revision": "rev-1",
+  "evidenceDigest": "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "subject": {
+    "driver": "fake",
+    "harness": "fake",
+    "mode": "in-process",
+    "adapterVersion": "0.0.0",
+    "model": "fake-model",
+    "hostOS": "windows",
+    "policy": "read-only"
+  },
+  "bootstrap": {
+    "launcherKind": "production",
+    "configurationDigest": "sha-256:3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
+    "workerIdentity": "afw-worker",
+    "grant": "read-only",
+    "launcherRevision": "0.0.0",
+    "challenge": "nonce-1",
+    "sentinelUnchanged": true
+  },
+  "dimensions": {
+    "usageAccounting": {
+      "state": "observed",
+      "witness": "two completed operations reconciled to the provider terminal output-token totals",
+      "failureOutcome": "counts without source reconciliation support at most estimated accounting"
+    },
+    "hostTurnFeed": {
+      "state": "untested",
+      "failureOutcome": "missing identity or incomplete accounting prevents Workflow-compatible admission"
+    },
+    "cancellation": {
+      "state": "observed",
+      "failureOutcome": "receipt of a request alone establishes at most best-effort"
+    },
+    "sessionResume": {
+      "state": "untested",
+      "failureOutcome": "a new session cannot attest to recovery of a pending operation"
+    },
+    "modelEffortStructuredOutput": {
+      "state": "untested",
+      "failureOutcome": "requested settings or free text cannot attest to the claim"
+    },
+    "mcpInjectionScope": {
+      "state": "untested",
+      "failureOutcome": "discovery alone is insufficient; a peer invocation disqualifies the restricted route"
+    },
+    "perPermissionEnforcement": {
+      "state": "untested",
+      "failureOutcome": "a configured rule or hook-only denial cannot establish OS enforcement"
+    },
+    "interactionHostChat": {
+      "state": "untested",
+      "failureOutcome": "sending alone cannot establish either round trip"
+    },
+    "executionBoundaryCrossRun": {
+      "state": "untested",
+      "failureOutcome": "dead destinations, missing positive controls or receipts from another profile fail the check"
+    },
+    "credentialBilling": {
+      "state": "untested",
+      "failureOutcome": "a changed or unverifiable required credential or billing route refuses fallback"
+    }
+  }
+}

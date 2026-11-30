@@ -81,9 +81,15 @@ export type {
 export {
   assertAuthorSchemaValid,
   validateAgainstAuthorSchema,
+  checkAuthorSchemaWellFormed,
+  adaptToPortableDialect,
   InvalidAuthorSchemaError,
 } from "./structured/author-schema.ts";
-export type { AuthorValidationResult } from "./structured/author-schema.ts";
+export type {
+  AuthorValidationResult,
+  WellFormedResult,
+  PortableSchemaResult,
+} from "./structured/author-schema.ts";
 
 // Journal.
 export { Journal, InjectedFault, recordsOfKind } from "./journal/journal.ts";
@@ -99,8 +105,25 @@ export {
   grantAllowsWrite,
   readOnlyGrant,
   workspaceWriteGrant,
+  PERMISSION_DIMENSIONS,
+  strongestEnforcement,
+  enforcementAtLeast,
+  strongestRequiredEnforcement,
+  enforcementMeetsAll,
+  canonicalEnforcement,
+  canonicalGrant,
+  grantCanonicalString,
 } from "./permissions/grant.ts";
-export type { Grant, GrantLevel, NetworkMode, ToolRestriction } from "./permissions/grant.ts";
+export type {
+  Grant,
+  GrantLevel,
+  NetworkMode,
+  ToolRestriction,
+  EnforcementLevel,
+  PermissionDimension,
+  EnforcementMinima,
+  CanonicalGrant,
+} from "./permissions/grant.ts";
 export { parseProjectPolicy, readProjectPolicy } from "./permissions/policy.ts";
 
 // Execution boundary.
@@ -169,6 +192,68 @@ export { createSupervisorRegistration } from "./supervisor/mcp-handlers.ts";
 // Library.
 export { WorkflowRuntime, run } from "./library.ts";
 export type { RunHandle, LibraryRunOptions } from "./library.ts";
+
+// Runtime contracts — the pure seams every later wave composes against
+// (W1-CONTRACTS). PURE TypeScript with no generated-schema import; the concrete
+// implementations land in later waves and are injected at the composition root.
+export {
+  MAX_NESTING_DEPTH,
+  PER_TREE_AGENT_CAP,
+  MAX_GROUP_ITEMS,
+  RECOVERY_UNAVAILABLE,
+  hasOperationRecovery,
+  hasProviderKey,
+  RUN_REGISTRY_DIRNAME,
+  RUN_REGISTRY_ENTRY_FILENAME,
+  GC_PROTECTED_LIFECYCLES,
+  isGcProtected,
+  runDir,
+  runRegistryEntryPath,
+} from "./contracts/index.ts";
+export type {
+  BackendHandle,
+  BackendHandleKind,
+  RecoveryMapping,
+  DispatchContext,
+  McpBrokerTransport,
+  BrokeredCallbackKind,
+  BrokeredToolDescriptor,
+  BrokeredMount,
+  JournalWriter,
+  JournalReader,
+  JournalEntry,
+  AdmissionAuthority,
+  AdmissionRequest,
+  AdmissionDecision,
+  AdmissionRefusal,
+  BudgetMode,
+  CommitService,
+  WriterVerification,
+  OperationAssignment,
+  PermittedChange,
+  ChangeKind,
+  CheckerIdentity,
+  CandidateCapture,
+  VerificationVerdict,
+  CommitReceipt,
+  PublishOutcome,
+  MergeRequest,
+  MergeOutcome,
+  IpcClientTransport,
+  IpcServerTransport,
+  IpcRequest,
+  IpcReply,
+  IpcNotification,
+  IpcRequestHandler,
+  IpcPeerIdentity,
+  IpcEndpointInfo,
+  RunHandoff,
+  PrivateControlChannel,
+  RunLifecycle,
+  RunRegistryEntry,
+  RunRegistryReader,
+  RunRegistryWriter,
+} from "./contracts/index.ts";
 
 // Real, process-backed transports (production; not exercised by offline tests).
 export { RealGitRunner, RealClaudeTransport, TransportBoundaryError } from "./transports.ts";

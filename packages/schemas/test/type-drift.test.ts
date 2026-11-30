@@ -28,6 +28,6 @@ describe("generated TypeScript types match a fresh generation", () => {
     for (const key of SCHEMA_KEYS) {
       expect(ROOT_TYPE_NAMES[key]).toBeTruthy();
     }
-    expect(Object.keys(ROOT_TYPE_NAMES).length).toBe(15);
+    expect(Object.keys(ROOT_TYPE_NAMES).length).toBe(20);
   });
 });

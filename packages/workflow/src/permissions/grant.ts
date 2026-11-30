@@ -23,12 +23,45 @@ export interface ToolRestriction {
   readonly deny: readonly string[];
 }
 
-/** A grant: a level plus the tool and network restrictions of section 9.6. */
+/**
+ * The required enforcement minimum for one permission dimension (spec 7.6),
+ * ordered least to most demanding: `none < tool-policy < os-sandbox`. A tool-policy
+ * denial cannot attest to OS-level enforcement; an `os-sandbox` minimum requires an
+ * observed OS boundary on the selected route before dispatch.
+ */
+export type EnforcementLevel = "none" | "tool-policy" | "os-sandbox";
+
+/** The permission dimensions an enforcement minimum is tracked per (spec 7.6). */
+export type PermissionDimension = "filesystem" | "tool" | "network";
+
+/**
+ * The per-permission enforcement minima of a grant (spec 7.6). Each dimension's
+ * value is the STRONGEST required minimum retained across the intersected inputs;
+ * an absent dimension means `none` (no enforcement required beyond policy).
+ */
+export type EnforcementMinima = {
+  readonly [K in PermissionDimension]?: EnforcementLevel;
+};
+
+/**
+ * A grant: a level plus the tool and network restrictions of section 9.6, and the
+ * optional per-permission enforcement minima of spec 7.6. `enforcement` is OPTIONAL
+ * so every Phase-0 grant literal still constructs; when present it agrees with the
+ * `enforcement` field of `grant.schema.json` (checked at the wave-1 gate).
+ */
 export interface Grant {
   readonly level: GrantLevel;
   readonly tools: ToolRestriction;
   readonly network: NetworkMode;
+  readonly enforcement?: EnforcementMinima;
 }
+
+/** The permission dimensions, in canonical order. */
+export const PERMISSION_DIMENSIONS: readonly PermissionDimension[] = [
+  "filesystem",
+  "network",
+  "tool",
+];
 
 const LEVEL_RANK: Record<GrantLevel, number> = {
   "read-only": 0,
@@ -41,6 +74,75 @@ const NETWORK_RANK: Record<NetworkMode, number> = {
   "broker-only": 1,
   on: 2,
 };
+
+const ENFORCEMENT_RANK: Record<EnforcementLevel, number> = {
+  none: 0,
+  "tool-policy": 1,
+  "os-sandbox": 2,
+};
+
+/** The STRONGER (higher-ranked) of two enforcement levels (spec 7.6). */
+export function strongestEnforcement(a: EnforcementLevel, b: EnforcementLevel): EnforcementLevel {
+  return ENFORCEMENT_RANK[a] >= ENFORCEMENT_RANK[b] ? a : b;
+}
+
+/**
+ * True when `observed` enforcement is at least as strong as the `required`
+ * minimum. An absent/`none` requirement is always satisfied; a `tool-policy`
+ * observation never satisfies an `os-sandbox` requirement (spec 7.6: a tool denial
+ * cannot attest to OS-level enforcement).
+ */
+export function enforcementAtLeast(
+  observed: EnforcementLevel,
+  required: EnforcementLevel,
+): boolean {
+  return ENFORCEMENT_RANK[observed] >= ENFORCEMENT_RANK[required];
+}
+
+/**
+ * The strongest required enforcement minima across a list of inputs (spec 7.6):
+ * per dimension, the maximum required level, so a more demanding input ratchets the
+ * requirement UP (the opposite direction from privilege, which intersection narrows
+ * down). Returns `undefined` only when no input required any enforcement, so a
+ * grant without enforcement needs stays enforcement-free.
+ */
+export function strongestRequiredEnforcement(
+  inputs: readonly (EnforcementMinima | undefined)[],
+): EnforcementMinima | undefined {
+  const merged: { -readonly [K in PermissionDimension]?: EnforcementLevel } = {};
+  let any = false;
+  for (const minima of inputs) {
+    if (minima === undefined) continue;
+    for (const dim of PERMISSION_DIMENSIONS) {
+      const required = minima[dim];
+      if (required === undefined || required === "none") continue;
+      any = true;
+      const current = merged[dim];
+      merged[dim] = current === undefined ? required : strongestEnforcement(current, required);
+    }
+  }
+  return any ? merged : undefined;
+}
+
+/**
+ * True when `observed` enforcement meets EVERY dimension's `required` minimum
+ * (spec 7.6). An absent required minima is met trivially; a required dimension with
+ * no observation (or a weaker one) fails — an absent observation for a required
+ * guarantee refuses dispatch.
+ */
+export function enforcementMeetsAll(
+  observed: EnforcementMinima | undefined,
+  required: EnforcementMinima | undefined,
+): boolean {
+  if (required === undefined) return true;
+  for (const dim of PERMISSION_DIMENSIONS) {
+    const need = required[dim];
+    if (need === undefined || need === "none") continue;
+    const have = observed?.[dim] ?? "none";
+    if (!enforcementAtLeast(have, need)) return false;
+  }
+  return true;
+}
 
 /** The more restrictive (lower-ranked) of two grant levels. */
 export function minLevel(a: GrantLevel, b: GrantLevel): GrantLevel {
@@ -93,10 +195,15 @@ export function intersectPair(a: Grant, b: Grant): Grant {
   const denySet = new Set(deny);
   const allowCandidates = a.tools.allow.filter((t) => b.tools.allow.includes(t));
   const allow = uniqueSorted(allowCandidates.filter((t) => !denySet.has(t)));
+  // Privilege narrows to the weaker input; the REQUIRED enforcement minimum
+  // ratchets to the stronger input (spec 7.6), so intersection cannot weaken a
+  // required guarantee.
+  const enforcement = strongestRequiredEnforcement([a.enforcement, b.enforcement]);
   return {
     level: minLevel(a.level, b.level),
     tools: { allow, deny },
     network: minNetwork(a.network, b.network),
+    ...(enforcement !== undefined ? { enforcement } : {}),
   };
 }
 
@@ -142,4 +249,57 @@ export function raisesAbove(candidate: Grant, ceiling: Grant): boolean {
     if (!candidateDeny.has(denied)) return true;
   }
   return false;
+}
+
+/**
+ * The fully-normalized enforcement minima: every dimension present, in canonical
+ * order, defaulting an absent dimension to `none`. Two grants that require the same
+ * enforcement canonicalize identically regardless of which dimensions were spelled
+ * out.
+ */
+export function canonicalEnforcement(
+  enforcement: EnforcementMinima | undefined,
+): Record<PermissionDimension, EnforcementLevel> {
+  return {
+    filesystem: enforcement?.filesystem ?? "none",
+    network: enforcement?.network ?? "none",
+    tool: enforcement?.tool ?? "none",
+  };
+}
+
+/**
+ * The canonical, normalized form of a grant: level, network, sorted+deduped tool
+ * allow/deny and the fully-normalized enforcement minima, with a fixed key order.
+ * It is the basis of the replay input hash (spec 6.1: "the full receiver-derived
+ * effective grant, including normalized tools, network and enforcement minima"), so
+ * two semantically-equal grants produce an identical canonical form.
+ */
+export interface CanonicalGrant {
+  readonly level: GrantLevel;
+  readonly network: NetworkMode;
+  readonly tools: { readonly allow: readonly string[]; readonly deny: readonly string[] };
+  readonly enforcement: Record<PermissionDimension, EnforcementLevel>;
+}
+
+/** Build the canonical, normalized form of a grant (spec 6.1). */
+export function canonicalGrant(grant: Grant): CanonicalGrant {
+  return {
+    level: grant.level,
+    network: grant.network,
+    tools: {
+      allow: uniqueSorted(grant.tools.allow),
+      deny: uniqueSorted(grant.tools.deny),
+    },
+    enforcement: canonicalEnforcement(grant.enforcement),
+  };
+}
+
+/**
+ * A deterministic canonical string for a grant, suitable as a component of the
+ * replay input hash (spec 6.1). Equal grants produce equal strings; it never
+ * depends on tool ordering, duplicate entries, or which enforcement dimensions were
+ * spelled out. The field order is fixed by `canonicalGrant`'s literal.
+ */
+export function grantCanonicalString(grant: Grant): string {
+  return JSON.stringify(canonicalGrant(grant));
 }

@@ -1,0 +1,25 @@
+{
+  "rows": [
+    {
+      "toolName": "edit",
+      "harness": "fake",
+      "harnessVersion": "0.0.0",
+      "hostOS": "windows",
+      "mode": "in-process",
+      "parameters": [
+        { "name": "path", "type": "string", "required": true }
+      ],
+      "behaviour": {
+        "editSemantics": "replace-range",
+        "offsets": "zero-based",
+        "askUserLimit": 0,
+        "conflictingDefaults": []
+      },
+      "provenance": {
+        "harnessVersion": "0.0.0",
+        "hostOS": "windows",
+        "mode": "in-process"
+      }
+    }
+  ]
+}

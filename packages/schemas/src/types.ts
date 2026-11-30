@@ -19,3 +19,8 @@ export type { ProgressCard } from "./generated/progress.ts";
 export type { GateReport } from "./generated/gate-report.ts";
 export type { ErrorEnvelope } from "./generated/error-envelope.ts";
 export type { Outcome } from "./generated/outcome.ts";
+export type { Grant } from "./generated/grant.ts";
+export type { Budget } from "./generated/budget.ts";
+export type { Approval } from "./generated/approval.ts";
+export type { ProbeReport } from "./generated/probe-report.ts";
+export type { HarnessToolsRegistry } from "./generated/harness-tools-registry.ts";

@@ -19,6 +19,25 @@ import {
 // the construction from the unit-test fixture, not from the package.
 import { observedExecutionBoundary } from "./_observed-boundary.ts";
 
+// Phase-1 capability-record (§12.2): when a dimension state is `observed` the
+// record must carry its top-level witness, and an observed boundary references
+// its linked probe report. These are the fields a real probe would fill; mirror
+// the shape of packages/schemas/test-fixtures/capability-record/good.json.
+const OBSERVED_BOUNDARY_TOP_LEVEL = {
+  witnesses: {
+    executionBoundary: {
+      witness:
+        "launcher-owned bootstrap; executor and egress denials plus cross-run control denials observed with positive controls",
+      failureOutcome:
+        "dead destinations, missing positive controls or receipts from another profile fail the check",
+    },
+  },
+  probeReportRef: {
+    probeId: "probe-1",
+    digest: "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  },
+};
+
 describe("capability record templates", () => {
   test("claude-cli, acp-generic and codex-exec templates exist and validate", () => {
     const templates = capabilityTemplates();
@@ -77,11 +96,13 @@ describe("capability record templates", () => {
       ...base,
       executionBoundary: readOnly,
       states: { ...base.states, executionBoundary: "observed" },
+      ...OBSERVED_BOUNDARY_TOP_LEVEL,
     };
     const wRecord = {
       ...base,
       executionBoundary: writeGrant,
       states: { ...base.states, executionBoundary: "observed" },
+      ...OBSERVED_BOUNDARY_TOP_LEVEL,
     };
     expect(validate("capability-record", roRecord).ok).toBe(true);
     expect(validate("capability-record", wRecord).ok).toBe(true);
@@ -104,6 +125,9 @@ describe("capability record templates", () => {
         egressReceiptDigest: "d2",
       }),
       states: { ...base.states, executionBoundary: "observed" },
+      // Everything else is valid, so the only fault is the writable root under
+      // a read-only grant (the invariant this test pins).
+      ...OBSERVED_BOUNDARY_TOP_LEVEL,
     };
     expect(validate("capability-record", invalid).ok).toBe(false);
   });

@@ -14,5 +14,24 @@
   "stagesRemaining": 2,
   "budget": null,
   "worktrees": ["worktrees/run-1/task-a"],
-  "blockedCount": 0
+  "blockedCount": 1,
+  "plan": {
+    "phases": [
+      { "name": "scan", "stagesRemaining": 0, "state": "done" },
+      { "name": "verify", "stagesRemaining": 2, "state": "active" }
+    ]
+  },
+  "pendingItem": {
+    "kind": "needs-input",
+    "opId": "op-7",
+    "revision": "rev-1",
+    "question": "Which target branch should the change land on?",
+    "evidenceSoFar": "diff summary: 1 file, 3 insertions"
+  },
+  "standaloneLedger": {
+    "mode": "standalone",
+    "total": 1000,
+    "spent": 120,
+    "remaining": 880
+  }
 }

@@ -52,5 +52,27 @@ export function observedExecutionBoundary(
       denied: true,
       digest: opts.egressReceiptDigest,
     },
+    // Phase-1 observed-boundary requirements (capability-record §7.2/§12.2): an
+    // observed boundary carries what the bootstrap probe witnessed plus the
+    // cross-run control-denial receipts (own-worktree access succeeds; peer
+    // worktree, run-store and peer control are denied, each with a positive
+    // control). TEST-ONLY fixed values — a real probe fills these on the runner.
+    witness:
+      "two concurrently confined workers under distinct identities; own-checkout write allowed, peer checkout / run-store / peer control denied with positive controls",
+    crossRunControlDenial: {
+      ownWorktreeAccess: { probe: "own-worktree", allowed: true, digest: "cr-own" },
+      peerWorktree: {
+        denial: { probe: "peer-worktree", denied: true, digest: "cr-peer-wt" },
+        positiveControl: { probe: "peer-worktree-own-identity", allowed: true, digest: "cr-peer-wt-pos" },
+      },
+      runStore: {
+        denial: { probe: "run-store", denied: true, digest: "cr-run-store" },
+        positiveControl: { probe: "run-store-own-identity", allowed: true, digest: "cr-run-store-pos" },
+      },
+      peerControl: {
+        denial: { probe: "peer-control", denied: true, digest: "cr-peer-ctl" },
+        positiveControl: { probe: "peer-control-held-operation-stop", allowed: true, digest: "cr-peer-ctl-pos" },
+      },
+    },
   };
 }

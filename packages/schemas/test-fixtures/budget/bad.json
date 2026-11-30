@@ -1,0 +1,14 @@
+{
+  "mode": "workflow-compatible",
+  "admissionUnit": "output-tokens",
+  "total": 1000,
+  "spent": 120,
+  "reserved": 40,
+  "sources": [
+    { "sourceId": "host", "lastCounter": 80 },
+    { "sourceId": "worker-a", "lastCounter": 40 }
+  ],
+  "observations": [
+    { "kind": "read", "order": 0, "metric": "spent", "value": 120 }
+  ]
+}

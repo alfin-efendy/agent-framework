@@ -1,0 +1,20 @@
+{
+  "mode": "workflow-compatible",
+  "admissionUnit": "output-tokens",
+  "total": 1000,
+  "spent": 120,
+  "reserved": 40,
+  "turnIdentity": "turn-1",
+  "sources": [
+    { "sourceId": "host", "lastCounter": 80 },
+    { "sourceId": "worker-a", "lastCounter": 40 }
+  ],
+  "observations": [
+    { "kind": "read", "order": 0, "metric": "spent", "value": 120 },
+    { "kind": "read", "order": 1, "metric": "remaining", "value": 880 },
+    { "kind": "reservation", "order": 2, "amount": 40, "source": "worker-b" },
+    { "kind": "debit", "order": 3, "amount": 40, "source": "worker-b" },
+    { "kind": "cached-to-live", "order": 4 },
+    { "kind": "admission-refused", "order": 5, "reason": "budget-exhausted" }
+  ]
+}

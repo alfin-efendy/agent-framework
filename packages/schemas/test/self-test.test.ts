@@ -8,7 +8,7 @@ describe("every schema's known-good / known-bad self-test passes", () => {
     const failing = result.entries.filter((e) => !e.ok);
     expect(failing.map((e) => `${e.key}: ${e.detail}`)).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.entries.length).toBe(15);
+    expect(result.entries.length).toBe(20);
   });
 
   for (const key of SCHEMA_KEYS) {

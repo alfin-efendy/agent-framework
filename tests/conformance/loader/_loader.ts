@@ -645,7 +645,26 @@ export function writeFilledCapabilityRecord(opts: {
 }): string {
   const states = { ...(opts.template["states"] as Record<string, unknown>) };
   states["mcpInjectionScope"] = opts.mcpObserved ? "observed" : opts.hostAbsent ? "unsupported" : "untested";
-  const filled = { ...opts.template, states };
+  const filled: Record<string, unknown> = { ...opts.template, states };
+  // Phase-1 capability-record (§12.2): an observed dimension must carry its
+  // witness. The loader genuinely observes exactly one dimension —
+  // `mcpInjectionScope` — when the host started and reached the installed MCP
+  // server (the reachability loader fact). We attach ONLY that witness, derived
+  // from what the ping actually proved; every other dimension stays at its honest
+  // non-observed state, so no other witness (and no probeReportRef, since the
+  // executionBoundary is left untested) is invented.
+  if (states["mcpInjectionScope"] === "observed") {
+    const templateWitnesses = (opts.template["witnesses"] as Record<string, unknown> | undefined) ?? {};
+    filled["witnesses"] = {
+      ...templateWitnesses,
+      mcpInjectionScope: {
+        witness:
+          "the host started and reached the installed MCP server over the host-mounted transport (loader reachability fact)",
+        failureOutcome:
+          "discovery or reachability alone is insufficient for per-run isolation; a visible shared registration is recorded as shared-config",
+      },
+    };
+  }
   const result = opts.validate("capability-record", filled);
   if (!result.ok) {
     throw new Error(`filled capability record for ${opts.driver} is invalid: ${opts.formatErrors(result.errors)}`);

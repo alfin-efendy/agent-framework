@@ -9,9 +9,19 @@
 import type { ErrorEnvelope } from "@afw/schemas";
 import type { Grant } from "../permissions/grant.ts";
 import type { ConfinementSpawn } from "../execution-boundary.ts";
+import type {
+  DispatchContext,
+  RecoveryMapping,
+} from "../contracts/index.ts";
 
-/** The accepted structured-output source of a settlement (section 9.7). */
-export type OutputSource = "native" | "result-tool" | "repair";
+/**
+ * The accepted output source of a settlement (spec 3.1/3.2). `text` is a
+ * plain-text terminal settlement of a schema-less call: it sends no schema flag
+ * and carries no result-tool receipt. `native`, `result-tool` and `repair` are the
+ * three schema-bearing rungs, selected before prompting from the driver's observed
+ * capability.
+ */
+export type OutputSource = "text" | "native" | "result-tool" | "repair";
 
 /** The interaction policy for a dispatch: whether the step may ask for input. */
 export type InteractionPolicy = "autonomous" | "may-ask";
@@ -104,6 +114,13 @@ export interface DispatchRequest {
    * so a restricted worker can never be launched unconfined (section 9.6).
    */
   readonly confinement?: ConfinementSpawn;
+  /**
+   * A pre-assigned provider idempotency key the supervisor recorded BEFORE dispatch
+   * (spec 3.1), so a crash during a real generation can reconnect by key. Present
+   * only on a route whose recovery mapping proves a provider idempotency-key field;
+   * absent otherwise (the supervisor always also allocates a local operation id).
+   */
+  readonly requestKey?: string;
 }
 
 /** The side-effect status a settlement reports. */
@@ -141,12 +158,29 @@ export interface Settlement {
    * committed blob at this repository-relative path at settlement and on resume.
    */
   readonly artifactPath?: string;
-  /** The side-effect status. */
+  /**
+   * The side-effect status the DRIVER claims. Phase 1 treats this as an honest
+   * report, NOT authority: the supervisor derives the authoritative effect from the
+   * committed diff and the pinned checker (spec 3.1, 7.4), never from this claim.
+   */
   readonly sideEffect: SideEffect;
+  /**
+   * The worktree-relative paths the driver reports it changed (spec 3.1, honest
+   * side-effect reporting). Advisory only — the supervisor verifies the real diff.
+   * Absent when the driver makes no claim.
+   */
+  readonly reportedChanges?: readonly string[];
   /** Which structured-output rung produced the accepted value. */
   readonly outputSource: OutputSource;
   /** The result-tool receipt, required when `outputSource` is `result-tool`. */
   readonly resultToolReceipt?: ResultToolReceipt;
+  /**
+   * The recovery mapping this route demonstrated (spec 3.1): the outbound
+   * idempotency-key field and the inbound operation locator + lookup, each
+   * `"unavailable"` when the route did not prove it. Advisory for the route report;
+   * absent when the driver reports nothing.
+   */
+  readonly recovery?: RecoveryMapping;
   /** The raw driver payload, retained for diagnostics. */
   readonly raw: unknown;
 }
@@ -157,8 +191,15 @@ export interface CancelResult {
   readonly cancelled: "confirmed" | "best-effort" | "unknown";
 }
 
-/** Context handed to a driver when it is probed or dispatched. */
-export interface DriverContext {
+/**
+ * Context handed to a driver when it is probed or dispatched. For `capability()`
+ * only the probe dimensions (host OS, work root, policy, model) are populated. For
+ * `dispatch()` the per-worker brokered callbacks it inherits from `DispatchContext`
+ * are also populated: the operation-scoped backend-handle callback, the per-worker
+ * MCP broker (result-tool-through-broker, spec 7.2/7.5) and the abort signal. Those
+ * are optional on the seam so the three Phase-0 drivers still satisfy the interface.
+ */
+export interface DriverContext extends DispatchContext {
   /** The host operating system label (e.g. `windows`, `linux`). */
   readonly hostOS: string;
   /** The work-root path the run state resolves under. */
@@ -199,8 +240,15 @@ export interface AgentDriver {
   readonly launch?: "os-process" | "in-process";
   /** Probe the harness and return a capability record (section 9.2). */
   capability(ctx: DriverContext): Promise<CapabilityRecord>;
-  /** Dispatch one `agent()` call and return its settlement. */
-  dispatch(req: DispatchRequest): Promise<Settlement>;
+  /**
+   * Dispatch one `agent()` call and return its settlement. The optional
+   * per-worker `ctx` carries the operation-scoped backend-handle callback, the MCP
+   * broker and the abort signal (spec 3.1, 7.2); it is optional so the three
+   * Phase-0 drivers that implement `dispatch(req)` still satisfy the seam and
+   * existing callers that pass only `req` keep working. The dispatch-guard is
+   * unchanged (see `launch`).
+   */
+  dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement>;
   /** Request cancellation of an in-flight operation. */
   cancel(opId: string): Promise<CancelResult>;
 }

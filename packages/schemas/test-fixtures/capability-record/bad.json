@@ -27,6 +27,22 @@
       "probe": "network-denial",
       "denied": true,
       "digest": "sha-256:b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
+    },
+    "witness": "two concurrently confined workers under distinct identities; own-checkout write allowed, peer checkout/run-store/peer-control denied with positive controls",
+    "crossRunControlDenial": {
+      "ownWorktreeAccess": { "probe": "own-worktree", "allowed": true, "digest": "sha-256:aa01" },
+      "peerWorktree": {
+        "denial": { "probe": "peer-worktree", "denied": true, "digest": "sha-256:bb02" },
+        "positiveControl": { "probe": "peer-worktree-own-identity", "allowed": true, "digest": "sha-256:cc03" }
+      },
+      "runStore": {
+        "denial": { "probe": "run-store", "denied": true, "digest": "sha-256:dd04" },
+        "positiveControl": { "probe": "run-store-own-identity", "allowed": true, "digest": "sha-256:ee05" }
+      },
+      "peerControl": {
+        "denial": { "probe": "peer-control", "denied": true, "digest": "sha-256:ff06" },
+        "positiveControl": { "probe": "peer-control-held-operation-stop", "allowed": true, "digest": "sha-256:1107" }
+      }
     }
   },
   "credentialSource": "env",
@@ -42,5 +58,15 @@
     "executionBoundary": "observed",
     "credentialSource": "untested",
     "billingPrincipal": "untested"
+  },
+  "witnesses": {
+    "executionBoundary": {
+      "witness": "launcher-owned bootstrap; executor and egress denials plus cross-run control denials observed with positive controls",
+      "failureOutcome": "dead destinations, missing positive controls or receipts from another profile fail the check"
+    }
+  },
+  "probeReportRef": {
+    "probeId": "probe-1",
+    "digest": "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
   }
 }

@@ -27,10 +27,102 @@
     "blockedCount": {
       "type": "integer",
       "minimum": 0
+    },
+    "plan": {
+      "$ref": "#/$defs/plan",
+      "description": "The run plan: the phases and their remaining stages as a structured plan, not only a count (section 9.2)."
+    },
+    "pendingItem": {
+      "$ref": "#/$defs/pendingItem",
+      "description": "The awaited approval gate or needs-input question with the evidence so far; present only while a call is suspended (section 9.2/9.3)."
+    },
+    "standaloneLedger": {
+      "$ref": "#/$defs/standaloneLedger",
+      "description": "The configured standalone ledger, so a configured standalone budget is shown rather than hidden as null (section 9.2)."
     }
   },
   "unevaluatedProperties": false,
   "$defs": {
+    "plan": {
+      "type": "object",
+      "required": ["phases"],
+      "properties": {
+        "phases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "stagesRemaining"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "stagesRemaining": { "type": "integer", "minimum": 0 },
+              "state": {
+                "type": "string",
+                "enum": ["pending", "active", "done"]
+              }
+            },
+            "unevaluatedProperties": false
+          }
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "pendingItem": {
+      "type": "object",
+      "required": ["kind", "opId", "revision", "evidenceSoFar"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["approval-gate", "needs-input"]
+        },
+        "opId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The needs-input question shown to the user."
+        },
+        "gateId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The approval gate identity."
+        },
+        "evidenceSoFar": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The evidence gathered so far, a credential-free projection (section 13.1)."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "needs-input" } }, "required": ["kind"] },
+          "then": { "required": ["question"], "properties": { "question": true } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "approval-gate" } }, "required": ["kind"] },
+          "then": { "required": ["gateId"], "properties": { "gateId": true } }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "standaloneLedger": {
+      "type": "object",
+      "required": ["mode", "total", "spent", "remaining"],
+      "properties": {
+        "mode": { "const": "standalone" },
+        "total": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "The configured output-token target, or null for no target."
+        },
+        "spent": { "type": "integer", "minimum": 0 },
+        "remaining": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "The remaining balance, or null when unbounded (no target)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
     "task": {
       "type": "object",
       "required": ["harness", "model", "effort", "elapsedMs", "state", "currentAction"],

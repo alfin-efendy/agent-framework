@@ -1,0 +1,9 @@
+{
+  "kind": "decision",
+  "decision": "approve",
+  "runId": "run-1",
+  "opId": "op-1",
+  "revision": "rev-1",
+  "runCapabilityDigest": "sha-256:5d41402abc4b2a76b9719d911017c592",
+  "target": { "kind": "approval-gate", "gateId": "gate-1" }
+}

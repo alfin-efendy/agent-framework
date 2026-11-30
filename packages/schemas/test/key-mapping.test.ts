@@ -19,15 +19,20 @@ const EXPECTED: Record<string, string> = {
   "gate-report": "gate-report.schema.json",
   "error-envelope": "error-envelope.schema.json",
   outcome: "outcome.schema.json",
+  grant: "grant.schema.json",
+  budget: "budget.schema.json",
+  approval: "approval.schema.json",
+  "probe-report": "probe-report.schema.json",
+  "harness-tools-registry": "harness-tools-registry.schema.json",
 };
 
 // The six authored-format schemas carry the `.afw.schema.json` suffix.
 const AFW_SUFFIX_KEYS = ["plugin", "pack", "playbook", "starter", "hooks", "mcp"];
 
 describe("the published key -> filename mapping", () => {
-  test("is exactly the fifteen schemas of spec section 4", () => {
-    expect(SCHEMA_KEYS.length).toBe(15);
-    expect(new Set(SCHEMA_KEYS).size).toBe(15);
+  test("is exactly the twenty schemas of spec section 4 and section 13.3", () => {
+    expect(SCHEMA_KEYS.length).toBe(20);
+    expect(new Set(SCHEMA_KEYS).size).toBe(20);
     expect(SCHEMA_FILES).toEqual(EXPECTED);
   });
 
@@ -37,7 +42,7 @@ describe("the published key -> filename mapping", () => {
     }
   });
 
-  test("maps the remaining nine to <key>.schema.json", () => {
+  test("maps the remaining runtime schemas to <key>.schema.json", () => {
     for (const key of SCHEMA_KEYS) {
       if (AFW_SUFFIX_KEYS.includes(key)) continue;
       expect(SCHEMA_FILES[key]).toBe(`${key}.schema.json`);

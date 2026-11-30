@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProbeReport",
+  "description": "Validates the linked probe report (sections 12.1-12.2) a capability record references. Evidence is keyed by a concrete (driver, harness, mode/transport, version, model, OS, policy) tuple so an observed route never certifies an arbitrary peer and a fallback mode is a distinct row. Each dimension carries a witness (what the probe observed) and a failure outcome, so a nonempty provenance string can never attach observed to a feature the probe did not exercise.",
+  "type": "object",
+  "required": ["probeId", "revision", "evidenceDigest", "subject", "bootstrap", "dimensions"],
+  "properties": {
+    "probeId": { "type": "string", "minLength": 1 },
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The revision the probe was bound to."
+    },
+    "evidenceDigest": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Digest over the probe evidence this report attests."
+    },
+    "subject": { "$ref": "#/$defs/subject" },
+    "bootstrap": { "$ref": "#/$defs/bootstrap" },
+    "dimensions": { "$ref": "#/$defs/dimensions" }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "state": {
+      "type": "string",
+      "enum": ["observed", "unsupported", "auth-required", "untested"]
+    },
+    "subject": {
+      "type": "object",
+      "required": ["driver", "harness", "mode", "adapterVersion", "model", "hostOS", "policy"],
+      "properties": {
+        "driver": { "type": "string", "minLength": 1 },
+        "harness": { "type": "string", "minLength": 1 },
+        "mode": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The concrete transport/mode (e.g. a native stream, an ACP peer or a fallback); a fallback mode is a distinct row (section 12.1)."
+        },
+        "adapterVersion": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "hostOS": { "type": "string", "minLength": 1 },
+        "policy": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "bootstrap": {
+      "type": "object",
+      "required": [
+        "launcherKind",
+        "configurationDigest",
+        "workerIdentity",
+        "grant",
+        "launcherRevision",
+        "challenge",
+        "sentinelUnchanged"
+      ],
+      "properties": {
+        "launcherKind": {
+          "type": "string",
+          "enum": ["production", "test-double"],
+          "description": "The launcher the probe was confined from at process creation; a test-double launcher fails the probe on a provisioned runner (section 12.2)."
+        },
+        "configurationDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The effective configuration digest the receipts are bound to; a changed descriptor requires fresh matching evidence (section 12.2)."
+        },
+        "workerIdentity": { "type": "string", "minLength": 1 },
+        "grant": {
+          "type": "string",
+          "enum": ["read-only", "workspace-write", "full"],
+          "description": "The grant level the bootstrap was bound to."
+        },
+        "launcherRevision": { "type": "string", "minLength": 1 },
+        "challenge": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The fresh challenge the receipts are bound to."
+        },
+        "sentinelUnchanged": {
+          "type": "boolean",
+          "description": "The privileged observer confirmed the outside sentinel's bytes are unchanged and a new target is absent after each attempt (section 12.2)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "required": ["probe", "denied", "digest"],
+      "properties": {
+        "probe": { "type": "string", "minLength": 1 },
+        "denied": {
+          "const": true,
+          "description": "The probe's prohibited action was denied; a receipt only exists for a denial (section 12.2)."
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Durable receipt reference bound to its effective configuration, not its bytes."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "dimensionEntry": {
+      "type": "object",
+      "required": ["state", "failureOutcome"],
+      "properties": {
+        "state": { "$ref": "#/$defs/state" },
+        "witness": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the probe observed; required when state is observed (section 12.2)."
+        },
+        "failureOutcome": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+        },
+        "receipts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/receipt" },
+          "description": "Bound denial/control receipts, where the dimension requires them."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "state": { "const": "observed" } },
+            "required": ["state"]
+          },
+          "then": {
+            "required": ["witness"],
+            "properties": { "witness": true },
+            "description": "An observed dimension must carry its witness; observed without a witness fails the gate (section 12.2)."
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "dimensions": {
+      "type": "object",
+      "required": [
+        "usageAccounting",
+        "hostTurnFeed",
+        "cancellation",
+        "sessionResume",
+        "modelEffortStructuredOutput",
+        "mcpInjectionScope",
+        "perPermissionEnforcement",
+        "interactionHostChat",
+        "executionBoundaryCrossRun",
+        "credentialBilling"
+      ],
+      "properties": {
+        "usageAccounting": { "$ref": "#/$defs/dimensionEntry" },
+        "hostTurnFeed": { "$ref": "#/$defs/dimensionEntry" },
+        "cancellation": { "$ref": "#/$defs/dimensionEntry" },
+        "sessionResume": { "$ref": "#/$defs/dimensionEntry" },
+        "modelEffortStructuredOutput": { "$ref": "#/$defs/dimensionEntry" },
+        "mcpInjectionScope": { "$ref": "#/$defs/dimensionEntry" },
+        "perPermissionEnforcement": { "$ref": "#/$defs/dimensionEntry" },
+        "interactionHostChat": { "$ref": "#/$defs/dimensionEntry" },
+        "executionBoundaryCrossRun": { "$ref": "#/$defs/dimensionEntry" },
+        "credentialBilling": { "$ref": "#/$defs/dimensionEntry" }
+      },
+      "unevaluatedProperties": false,
+      "description": "One entry per dimension of the section 12.2 evidence table; every dimension is present so missing coverage is explicit, not absent."
+    }
+  }
+}

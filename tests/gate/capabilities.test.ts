@@ -35,6 +35,22 @@ function writeRecord(dir: string, name: string, record: CapabilityRecord): void 
 function observedCopy(base: CapabilityRecord): CapabilityRecord {
   const rich = structuredClone(base);
   rich.states = { ...rich.states, enforcement: "observed", structuredOutput: "observed" };
+  // Phase-1 capability-record (§12.2): an observed dimension must carry its
+  // witness, or the record fails validation and mergeCapabilityRecords skips it.
+  // This is a merge-precedence unit fixture, so the witnesses are declared as
+  // such — the point is only that this record has more observed states than the
+  // sparse one, so it wins on a key clash.
+  rich.witnesses = {
+    ...(rich.witnesses ?? {}),
+    enforcement: {
+      witness: "merge-precedence unit fixture: enforcement observed to make this the richer record on a key clash",
+      failureOutcome: "a sparser record with fewer observed states does not displace it",
+    },
+    structuredOutput: {
+      witness: "merge-precedence unit fixture: structuredOutput observed to make this the richer record on a key clash",
+      failureOutcome: "a sparser record with fewer observed states does not displace it",
+    },
+  };
   return rich;
 }
 

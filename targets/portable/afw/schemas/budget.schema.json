@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Budget",
+  "description": "Validates the budget ledger state and its ordered observations (sections 6.2-6.4). The admission unit is output tokens; cost, context occupancy and provider token categories are tracked separately. The ledger is one of two contracts: Workflow-compatible (a shared turn identity spanning the host loop, siblings and children) or standalone (the runtime owns the ledger for the run tree only).",
+  "type": "object",
+  "required": ["mode", "admissionUnit", "total", "spent", "reserved", "observations"],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["workflow-compatible", "standalone"],
+      "description": "The budget contract fixed before the first dispatch (section 6.2)."
+    },
+    "admissionUnit": {
+      "const": "output-tokens",
+      "description": "Admission is in output tokens (section 6.2)."
+    },
+    "total": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "The output-token target, or null for no target (then remaining() is unbounded)."
+    },
+    "spent": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Accounted output tokens spent so far."
+    },
+    "reserved": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Still-unspent reserved output tokens, subtracted from the balance for admission (section 6.4)."
+    },
+    "turnIdentity": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The stable shared turn identity; required in Workflow-compatible mode, where one atomic admission authority spans the host loop, siblings and children (section 6.2)."
+    },
+    "sources": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/source" },
+      "description": "Per-source usage accounting, deduplicated by source (section 6.2). Each source carries its last authenticated counter so a duplicate reading charges zero."
+    },
+    "observations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/observation" },
+      "description": "Ordered budget observations (section 6.4): script-visible reads, pre-dispatch admission refusals, the cached-to-live transition, reservations, releases, debits and telemetry faults, all ordered against settlements and sibling usage so replay reproduces the branch with zero double charges."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "mode": { "const": "workflow-compatible" } },
+        "required": ["mode"]
+      },
+      "then": {
+        "required": ["turnIdentity"],
+        "properties": { "turnIdentity": true },
+        "description": "Workflow-compatible admission requires the stable shared turn identity (section 6.2)."
+      }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "source": {
+      "type": "object",
+      "required": ["sourceId", "lastCounter"],
+      "properties": {
+        "sourceId": { "type": "string", "minLength": 1 },
+        "lastCounter": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The last authenticated cumulative counter for this source; readings at or below it charge zero (section 6.4)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "observation": {
+      "oneOf": [
+        { "$ref": "#/$defs/readObservation" },
+        { "$ref": "#/$defs/admissionRefused" },
+        { "$ref": "#/$defs/cachedToLive" },
+        { "$ref": "#/$defs/reservation" },
+        { "$ref": "#/$defs/release" },
+        { "$ref": "#/$defs/debit" },
+        { "$ref": "#/$defs/telemetryFault" }
+      ]
+    },
+    "order": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Position in the ordered observation sequence visible to the script (section 6.4)."
+    },
+    "readObservation": {
+      "type": "object",
+      "required": ["kind", "order", "metric"],
+      "properties": {
+        "kind": { "const": "read" },
+        "order": { "$ref": "#/$defs/order" },
+        "metric": {
+          "type": "string",
+          "enum": ["spent", "remaining"],
+          "description": "The script-visible read: spent() or remaining()."
+        },
+        "value": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The exact value read."
+        },
+        "unbounded": {
+          "const": true,
+          "description": "For remaining() with no target: the balance is unbounded (Infinity)."
+        },
+        "fault": {
+          "type": "string",
+          "enum": ["telemetry-unknown", "telemetry-incomplete"],
+          "description": "A typed fault instead of a value (section 6.3)."
+        }
+      },
+      "oneOf": [
+        { "required": ["value"], "properties": { "value": true, "unbounded": false, "fault": false } },
+        { "required": ["unbounded"], "properties": { "unbounded": true, "value": false, "fault": false } },
+        { "required": ["fault"], "properties": { "fault": true, "value": false, "unbounded": false } }
+      ],
+      "unevaluatedProperties": false
+    },
+    "admissionRefused": {
+      "type": "object",
+      "required": ["kind", "order", "reason"],
+      "properties": {
+        "kind": { "const": "admission-refused" },
+        "order": { "$ref": "#/$defs/order" },
+        "reason": {
+          "type": "string",
+          "enum": ["budget-exhausted", "telemetry-incomplete", "telemetry-unknown", "call-budget-refused"],
+          "description": "A pre-dispatch admission throw has a refusal observation but no dispatch/settle (sections 6.3, 6.4, 4.3)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "cachedToLive": {
+      "type": "object",
+      "required": ["kind", "order"],
+      "properties": {
+        "kind": { "const": "cached-to-live" },
+        "order": { "$ref": "#/$defs/order" }
+      },
+      "unevaluatedProperties": false,
+      "description": "The transition from cached to live accounting; replay applies the live ledger only to new work after it (section 6.4)."
+    },
+    "reservation": {
+      "type": "object",
+      "required": ["kind", "order", "amount"],
+      "properties": {
+        "kind": { "const": "reservation" },
+        "order": { "$ref": "#/$defs/order" },
+        "amount": { "type": "integer", "minimum": 0 },
+        "source": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "release": {
+      "type": "object",
+      "required": ["kind", "order", "amount"],
+      "properties": {
+        "kind": { "const": "release" },
+        "order": { "$ref": "#/$defs/order" },
+        "amount": { "type": "integer", "minimum": 0 },
+        "source": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "debit": {
+      "type": "object",
+      "required": ["kind", "order", "amount", "source"],
+      "properties": {
+        "kind": { "const": "debit" },
+        "order": { "$ref": "#/$defs/order" },
+        "amount": { "type": "integer", "minimum": 0 },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The usage source; a matching reservation converts to a debit without counting twice (section 6.4)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "telemetryFault": {
+      "type": "object",
+      "required": ["kind", "order", "scope"],
+      "properties": {
+        "kind": { "const": "telemetry-fault" },
+        "order": { "$ref": "#/$defs/order" },
+        "scope": {
+          "type": "string",
+          "enum": ["turn", "source"],
+          "description": "A recorded thrown observation for telemetry loss; an incomplete turn takes precedence over any numeric read or admission decision (section 6.3)."
+        },
+        "detail": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}
