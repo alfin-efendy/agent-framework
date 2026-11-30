@@ -13,6 +13,7 @@ export interface BudgetOperation {
 }
 
 export interface AdmissionRequest extends BudgetOperation {
+  readonly route?: string;
   readonly outputTokenCap?: number;
 }
 
@@ -31,6 +32,13 @@ export interface SourceReading {
   readonly opId?: string;
 }
 
+export interface CapOverrun extends BudgetOperation {
+  readonly code: "call-budget-overrun";
+  readonly cap: number;
+  readonly charged: number;
+  readonly route?: string;
+}
+
 type WithoutOrder<T> = T extends BudgetObservation ? Omit<T, "order"> : never;
 export type BudgetEvent = WithoutOrder<BudgetObservation>;
 
@@ -39,10 +47,10 @@ export interface AdmissionAuthority {
   /** Commits both the per-tree agent slot and the turn token hold in one record. */
   admit(req: AdmissionRequest): AdmissionDecision;
   /** The trusted telemetry adapter authenticates the source, turn and cumulative counter. */
-  debit(evidence: unknown): void;
+  debit(evidence: unknown): CapOverrun | void;
   faultSource(source: string): string;
   /** Authenticates the missing counter and commits its delta and recovery in one record. */
-  reconcile(evidence: unknown): void;
+  reconcile(evidence: unknown): CapOverrun | void;
   /** Called after the worker's terminal usage is accounted, or after confirmed fencing. */
   release(op: BudgetOperation): void;
   spent(): number;

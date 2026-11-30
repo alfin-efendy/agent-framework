@@ -10,9 +10,10 @@ import * as os from "node:os";
 import { join } from "node:path";
 import { encodeIpcFrame, IPC_PROTOCOL } from "@afw/schemas";
 import type { Grant, IpcRequestEnvelope, ProgressCard, RunRegistryEntry } from "@afw/schemas";
-import { createInProcessServer, FrameDecoder } from "../src/ipc/index.ts";
+import { attachRegisteredRun, createInProcessServer, FrameDecoder } from "../src/ipc/index.ts";
 import type { ServerAuthenticator } from "../src/ipc/index.ts";
 import type { IpcRequestHandler, RunHandoff } from "../src/contracts/ipc.ts";
+import { tryAcquireRunLock } from "../src/supervisor/run-lock.ts";
 import { isGcProtected, RunRegistry, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { CredentialRegistry, mintRunCapability } from "../src/supervisor/credentials.ts";
 
@@ -61,6 +62,7 @@ describe("authenticated same-user control channel (spec 8.1)", () => {
 
     const client = server.openClient();
     await client.connect();
+    await expect(client.request(req("status", " ", { runId: "r1" }), { runCapability: cap.token })).rejects.toThrow();
     const ok = await client.request(req("status", "a", { runId: "r1" }), { runCapability: cap.token });
     expect(ok).toMatchObject({ ok: true, result: "running", id: "a" });
 
@@ -119,6 +121,7 @@ describe("authenticated same-user control channel (spec 8.1)", () => {
 
   test("creation needs a private descriptor; a second client presents the transferred capability", async () => {
     const credentials = new CredentialRegistry();
+    const publicFrames: Uint8Array[] = [];
     let created = 0;
     const handler: IpcRequestHandler = async (request, context) => {
       if (request.op === "run") {
@@ -128,9 +131,10 @@ describe("authenticated same-user control channel (spec 8.1)", () => {
         await context.handoff!.deliver({ runId: cap.runId, runCapability: cap.token });
         return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: { runId: cap.runId } };
       }
+      if (request.op === "result") await context.progress(card("new-run"));
       return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: "running" };
     };
-    const server = createInProcessServer({ authenticate: authenticatorFor(credentials) });
+    const server = createInProcessServer({ authenticate: authenticatorFor(credentials), observeFrame: bytes => publicFrames.push(bytes) });
     await server.listen(handler);
 
     // A creating client without a private control descriptor is refused before dispatch.
@@ -155,7 +159,7 @@ describe("authenticated same-user control channel (spec 8.1)", () => {
     for (const [token, admitted] of [[undefined, false], ["00bad00", false], [handed!.runCapability, true]] as const) {
       const reader = server.openClient();
       await reader.connect();
-      const result = await reader.request(req("status", `s-${token}`, { runId: "new-run" }),
+      const result = await reader.request(req("status", crypto.randomUUID(), { runId: "new-run" }),
         token ? { runCapability: token } : {});
       expect(result.ok).toBe(admitted);
       await reader.close();
@@ -164,6 +168,16 @@ describe("authenticated same-user control channel (spec 8.1)", () => {
     // Even the capability holder cannot answer/approve without human evidence.
     const owner = server.openClient();
     await owner.connect();
+    await owner.request(req("result", crypto.randomUUID(), { runId: "new-run", wait: true }), { runCapability: handed!.runCapability });
+    await expect(owner.request(req("status", "s-" + handed!.runCapability, { runId: "new-run" }),
+      { runCapability: handed!.runCapability })).rejects.toThrow();
+    const publicText = publicFrames.map(bytes => new TextDecoder().decode(bytes));
+    const wireIds = publicFrames.map(bytes => new FrameDecoder().push(bytes)[0]!.id);
+    expect(wireIds).not.toContain("c1");
+    expect(wireIds).not.toContain("c0");
+    expect(publicText.some(text => text.includes('"kind":"progress"'))).toBe(true);
+    expect(publicText.filter(text => text.includes('"op":"status"'))).toHaveLength(3);
+    expect(publicText.join("")).not.toContain(handed!.runCapability);
     const human = await owner.request(req("approve", "ap", { runId: "new-run" }), { runCapability: handed!.runCapability });
     expect(human).toMatchObject({ ok: false, error: { code: "human-evidence-required" } });
     await owner.close();
@@ -196,6 +210,40 @@ describe("the shared on-disk run registry (spec 8.1, 10)", () => {
     createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
   };
 
+  test("registry attach requires an operating-system transport and an address it can dial", async () => {
+    const root = freshWorkRoot("attach");
+    const registry = new RunRegistry(root);
+    const server = createInProcessServer({ authenticate: async () => undefined });
+    const { address } = await server.listen(async () => { throw Error("unexpected request"); });
+    await registry.put({ ...entry, controlAddress: address });
+    await expect(attachRegisteredRun(registry, entry.runId, undefined)).rejects.toThrow("transport");
+    const dialed: string[] = [];
+    const transport = { kind: "os-local" as const, listen: server.listen, close: server.close,
+      connect: async (endpoint: { address: string }) => { dialed.push(endpoint.address); return server.openClient(); } };
+    await expect(attachRegisteredRun(registry, entry.runId, transport)).rejects.toThrow("address");
+    expect(dialed).toEqual([]);
+    await registry.put({ ...entry, controlAddress: "recorded-address" });
+    const attached = await attachRegisteredRun(registry, entry.runId, transport);
+    expect(dialed).toEqual(["recorded-address"]);
+    await attached.close();
+    await server.close();
+  });
+
+  test("the existing supervisor owner can update lifecycle and excludes collection", async () => {
+    const root = freshWorkRoot("owner");
+    const registry = new RunRegistry(root);
+    await registry.put({ ...entry, lifecycle: "running" });
+    const release = tryAcquireRunLock(runDir(root, entry.runId))!;
+    try {
+      await registry.put(entry, release);
+      expect(await registry.get(entry.runId)).toMatchObject({ lifecycle: "completed" });
+      expect(await registry.removeIfTerminal(entry.runId)).toBe(false);
+      await expect(registry.put({ ...entry, runId: "another" }, release)).rejects.toThrow();
+    } finally { release(); }
+    await expect(registry.put(entry, release)).rejects.toThrow();
+    expect(await registry.removeIfTerminal(entry.runId)).toBe(true);
+  });
+
   test("an unknown or malformed registry entry is ineligible for GC and survives on disk", async () => {
     const root = freshWorkRoot("registry");
     const registry = new RunRegistry(root);
@@ -227,4 +275,42 @@ describe("the shared on-disk run registry (spec 8.1, 10)", () => {
     }
     expect(existsSync(join(root, "runs"))).toBe(false);
   });
+});
+
+test("a server close rejects active waits and closes their progress sender", async () => {
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const server = createInProcessServer({ authenticate: async () => ({ kind: "owner", runId: "r", grant }) });
+  await server.listen(async (request, context) => {
+    started.resolve();
+    await resume.promise;
+    try { await context.progress(card("r")); } finally { finished.resolve(); }
+    return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: "done" };
+  });
+  const client = server.openClient();
+  await client.connect();
+  const seen: string[] = [];
+  const wait = client.request(req("result", "active", { runId: "r", wait: true }), {}, note => seen.push(note.id))
+    .then(() => "reply", () => "closed");
+  await started.promise;
+  await server.close();
+  resume.resolve();
+  await finished.promise;
+  expect(await wait).toBe("closed");
+  expect(seen).toEqual([]);
+});
+
+test("checks frame length at the prefix and finishes fragmented input or reports truncation", () => {
+  const decoder = new FrameDecoder();
+  expect(() => decoder.push(Uint8Array.of(255, 255, 255, 255))).toThrow();
+  expect(() => encodeIpcFrame({ protocol: IPC_PROTOCOL, id: "r", ok: true, result: "x".repeat(9 * 1024 * 1024) })).toThrow();
+  const frame = encodeIpcFrame({ protocol: IPC_PROTOCOL, id: "r", ok: true, result: "x".repeat(256 * 1024) });
+  const complete = new FrameDecoder();
+  const frames = [];
+  for (let i = 0; i < frame.length; i += 31) frames.push(...complete.push(frame.subarray(i, i + 31)));
+  complete.finish();
+  expect(frames).toEqual([{ protocol: IPC_PROTOCOL, id: "r", ok: true, result: "x".repeat(256 * 1024) }]);
+  complete.push(frame.subarray(0, -1));
+  expect(() => complete.finish()).toThrow("truncated");
 });

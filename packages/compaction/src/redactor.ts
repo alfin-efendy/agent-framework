@@ -14,6 +14,7 @@
 // matching only and never persisted. The "recoverable original" a handle resolves
 // to is therefore already the credential-free admitted bytes, not the raw stream.
 
+import { types } from "node:util";
 import type { RawBytes, RawHandle } from "./types.ts";
 
 /**
@@ -97,7 +98,11 @@ export interface Redactor {
    * reviewer or host chat (spec 13.1). On failure, returns a typed error or,
    * where authorized, an opaque `reference` — never the raw secret.
    */
-  project<T>(evidence: T, sink: RedactionSink): RedactionOutcome<T>;
+  project<T>(evidence: T, sink: RedactionSink, fallback?: RawHandle): RedactionOutcome<T>;
+
+  /** One complete logical message, including fallback and replay deliveries. */
+  deliver(fragments: Iterable<RawBytes> | AsyncIterable<RawBytes>, sink: RedactionSink,
+    receive: (bytes: RawBytes) => void | Promise<void>): Promise<RedactionOutcome<RawBytes>>;
 
   /**
    * Resolve an opaque authorized reference to inspected bytes under the current
@@ -123,16 +128,15 @@ export interface RedactorConfig {
   /** Replacement written in place of a detected secret. Default `"[redacted]"`. */
   readonly placeholder?: string;
   /**
-   * Authorizes an opaque reference to the recoverable original when projection
-   * cannot produce a safe inline form (spec 13.1). Absent → a typed error.
+   * Open the supplied fallback handle under the receiver's current grant. The
+   * referenced capture must already exist and contain admitted bytes.
    */
-  readonly escrow?: (evidence: unknown, sink: RedactionSink) => RawHandle;
+  readonly escrow?: (reference: RawHandle, sink: RedactionSink) => RawBytes;
 }
 
 const DEFAULT_PLACEHOLDER = "[redacted]";
 
 interface SecretMatcher {
-  readonly empty: boolean;
   contains(value: unknown): boolean;
   scrub(value: unknown): unknown;
 }
@@ -181,7 +185,6 @@ function buildMatcher(config: RedactorConfig): SecretMatcher {
   const patterns = (config.patterns ?? []).map(
     (p) => new RegExp(p.source, p.flags.includes("g") ? p.flags : `${p.flags}g`),
   );
-  const empty = literals.length === 0 && patterns.length === 0;
 
   function stringHasSecret(s: string): boolean {
     for (const lit of literals) if (s.includes(lit)) return true;
@@ -250,20 +253,22 @@ function buildMatcher(config: RedactorConfig): SecretMatcher {
     if (Array.isArray(value)) {
       if (seen.has(value)) return value;
       seen.add(value);
-      return value.map((v) => scrub(v, seen));
+      const copy = value.map((v) => scrub(v, seen));
+      seen.delete(value);
+      return copy;
     }
     if (value !== null && typeof value === "object") {
       if (seen.has(value)) return value;
       seen.add(value);
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value)) out[scrubStringValue(k)] = scrub(v, seen);
-      return out;
+      const entries = Object.entries(value).map(([k, v]) => [scrubStringValue(k), scrub(v, seen)] as const);
+      if (new Set(entries.map(([k]) => k)).size !== entries.length) throw new Error("ambiguous projection");
+      seen.delete(value);
+      return Object.fromEntries(entries);
     }
     return value;
   }
 
   return {
-    empty,
     contains: (value) => contains(value, new WeakSet()),
     scrub: (value) => scrub(value, new WeakSet()),
   };
@@ -273,54 +278,80 @@ function buildMatcher(config: RedactorConfig): SecretMatcher {
  * The concrete credential-redaction boundary (spec 13.1). Seeded from
  * {@link RedactorConfig}; injected at composition (W4-INT). Pure and offline.
  */
+function isData(value: unknown, allowBytes = false, seen = new Set<object>()): boolean {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return true;
+  if (typeof value === "number") return Number.isFinite(value) && !Object.is(value, -0);
+  if (typeof value !== "object" || types.isProxy(value) || seen.has(value)) return false;
+  if (value instanceof Uint8Array) return allowBytes;
+  const array = Array.isArray(value);
+  const proto = Object.getPrototypeOf(value);
+  if (array ? proto !== Array.prototype : proto !== null && proto !== Object.prototype) return false;
+  seen.add(value);
+  const keys = Reflect.ownKeys(value);
+  if (array && keys.length !== value.length + 1) return false;
+  for (const key of keys) {
+    if (array && key === "length") continue;
+    if (typeof key !== "string" || (array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= value.length))) return false;
+    const d = Object.getOwnPropertyDescriptor(value, key)!;
+    if (!d.enumerable || !("value" in d) || !isData(d.value, allowBytes, seen)) return false;
+  }
+  seen.delete(value);
+  return true;
+}
+
 export function createRedactor(config: RedactorConfig = {}): Redactor {
   const matcher = buildMatcher(config);
-  const escrow = config.escrow;
+  const failed = { kind: "error", error: { code: "projection-failed", message: "Credential-free projection could not be verified" } } as const;
+
+  function inspect<T>(value: T): RedactionOutcome<T> {
+    try {
+      if (!isData(value, true)) return failed;
+      const copy = matcher.scrub(value);
+      if (!isData(copy, true) || matcher.contains(copy)) return failed;
+      return { kind: "admitted", value: (copy instanceof Uint8Array ? new Uint8Array(copy) : copy) as T };
+    } catch { return failed; }
+  }
+
+  function project<T>(evidence: T, sink: RedactionSink, fallback?: RawHandle): RedactionOutcome<T> {
+    const out = inspect(evidence);
+    if (out.kind === "admitted") return out;
+    // Escrow may look up a reference to a previously admitted capture. It never receives raw evidence.
+    try {
+      if (config.escrow && fallback && isData(fallback) && typeof fallback.handle === "string" &&
+          fallback.handle && !matcher.contains(fallback)) {
+        const handle = { handle: fallback.handle };
+        const stored = config.escrow(handle, sink);
+        if (stored instanceof Uint8Array && !matcher.contains(new Uint8Array(stored))) return { kind: "reference", handle };
+      }
+    } catch { /* A failed lookup leaves only the safe diagnostic. */ }
+    return failed;
+  }
 
   return {
     admitArgs<T>(input: T): ArgumentAdmission<T> {
-      // Verbatim-input contract: admit only an unchanged value that carries no
-      // credential anywhere (deep), else refuse the whole input (spec 13.1, F9).
-      if (matcher.contains(input)) {
-        return {
-          kind: "error",
-          error: {
-            code: "credential-bearing-input",
-            message: "script args carried a credential; the whole input is refused before run-open",
-          },
-        };
-      }
-      return { kind: "admitted", value: input };
-    },
-
-    project<T>(evidence: T, sink: RedactionSink): RedactionOutcome<T> {
-      let scrubbed: unknown;
       try {
-        scrubbed = matcher.scrub(evidence);
-      } catch {
-        return escrow
-          ? { kind: "reference", handle: escrow(evidence, sink) }
-          : { kind: "error", error: { code: "projection-failed", message: `could not build a credential-free projection for ${sink}` } };
-      }
-      // Independent re-inspection: the projection must carry no credential (spec 13.1).
-      if (matcher.contains(scrubbed)) {
-        return escrow
-          ? { kind: "reference", handle: escrow(evidence, sink) }
-          : { kind: "error", error: { code: "projection-failed", message: `credential-free projection could not be verified for ${sink}` } };
-      }
-      return { kind: "admitted", value: scrubbed as T };
+        if (isData(input) && !matcher.contains(input)) return { kind: "admitted", value: input };
+      } catch { /* Never propagate input exceptions. */ }
+      return { kind: "error", error: { code: "credential-bearing-input", message: "Input could not be admitted verbatim" } };
     },
-
-    resolve(reference: RawHandle, reader: AuthorizedRawReader): RedactionOutcome<RawBytes> {
-      let bytes: RawBytes;
+    project,
+    async deliver(fragments, sink, receive) {
+      let bytes: Uint8Array;
       try {
-        bytes = reader.open(reference);
+        const parts: Uint8Array[] = [];
+        for await (const part of fragments) parts.push(new Uint8Array(part));
+        bytes = Buffer.concat(parts);
+      } catch { return failed; }
+      const out = project(bytes, sink);
+      if (out.kind === "admitted") await receive(out.value);
+      return out;
+    },
+    resolve(reference, reader) {
+      try {
+        return inspect(new Uint8Array(reader.open(reference)));
       } catch {
-        return { kind: "error", error: { code: "capability-required", message: "handle lookup requires the run capability" } };
+        return { kind: "error", error: { code: "capability-required", message: "Handle lookup requires the run capability" } };
       }
-      // The stored original is already credential-free; re-scrub defensively so a
-      // reader can never widen access to a credential (spec 13.1).
-      return { kind: "admitted", value: matcher.scrub(bytes) as RawBytes };
     },
   };
 }

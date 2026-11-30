@@ -7,10 +7,9 @@
 export { BudgetRefusalError } from "./errors.ts";
 export { MemoryAdmissionStore } from "./store.ts";
 export type { MemoryAdmissionStoreInit } from "./store.ts";
-export { sourceReading, trustedSourceAdapter } from "./sources.ts";
-export type { SourceReadingOptions } from "./sources.ts";
+export type { ObservedTurnFeed } from "./sources.ts";
 export { RunTopology } from "./topology.ts";
 export { BudgetLedger } from "./ledger.ts";
 export type { BudgetReport } from "./ledger.ts";
 export { standaloneLedger, workflowCompatibleLedger } from "./factory.ts";
-export type { LedgerConfig } from "./factory.ts";
+export type { LedgerConfig, WorkflowLedgerConfig } from "./factory.ts";

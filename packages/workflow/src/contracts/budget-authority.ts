@@ -3,7 +3,7 @@ import { BudgetState, budgetOperationKey, type JournalRecord } from "@afw/schema
 import type { JournalWriter } from "./journal-writer.ts";
 import type {
   AdmissionAuthority, AdmissionDecision, AdmissionOptions, AdmissionRequest,
-  BudgetEvent, BudgetMode, BudgetOperation, AdmissionStore, BudgetObservation,
+  BudgetEvent, CapOverrun, BudgetMode, BudgetOperation, AdmissionStore, BudgetObservation,
 } from "./admission.ts";
 
 export { replayBudgetObservations } from "@afw/schemas";
@@ -34,7 +34,7 @@ export class SharedAdmissionAuthority implements AdmissionAuthority {
   readonly mode: BudgetMode;
   private state: BudgetState;
 
-  constructor(private readonly options: AdmissionOptions) {
+  constructor(private readonly options: AdmissionOptions, private readonly requireCapRoute = false) {
     if (!options.identity?.trim()) throw new Error("Missing budget identity");
     this.mode = options.mode;
     this.state = this.restore();
@@ -64,8 +64,8 @@ export class SharedAdmissionAuthority implements AdmissionAuthority {
     if (this.state.ops.has(budgetOperationKey(req))) throw new Error("Operation already admitted");
     const amount = req.outputTokenCap ?? null;
     if (amount !== null && (!Number.isSafeInteger(amount) || amount < 0)) throw new Error("Invalid output-token cap");
-    const reason = this.state.refusal(treeId, amount, aborted);
-    const binding = { runId: req.runId, opId: req.opId, treeId };
+    const reason = this.state.refusal(treeId, amount, aborted, req.route, this.requireCapRoute);
+    const binding = { runId: req.runId, opId: req.opId, treeId, ...(req.route !== undefined ? { route: req.route } : {}) };
     if (reason) {
       this.record({ kind: "admission-refused", ...binding, reason,
         ...(amount === null ? {} : { outputTokenCap: amount }) });
@@ -75,8 +75,10 @@ export class SharedAdmissionAuthority implements AdmissionAuthority {
     return { admitted: true, reservation: amount };
   }
 
-  private reading(kind: "debit" | "telemetry-recovered", evidence: unknown) {
+  private reading(kind: "debit" | "telemetry-recovered", evidence: unknown): CapOverrun | undefined {
     const { source, runId, opId, counter, evidenceRef, faultId } = this.options.authenticate(evidence, this.options.identity);
+    const operation = runId && opId ? this.state.ops.get(budgetOperationKey({ runId, opId })) : undefined;
+    const withinCap = operation && operation.cap !== null && operation.charged <= operation.cap;
     const prior = this.state.sources.get(source)?.counter ?? 0;
     const reading = { source, counter, evidenceRef, amount: Math.max(0, counter - prior),
       ...(runId !== undefined ? { runId } : {}), ...(opId !== undefined ? { opId } : {}) };
@@ -85,10 +87,18 @@ export class SharedAdmissionAuthority implements AdmissionAuthority {
       if (!faultId) throw new Error("Recovery reading does not cover the outstanding fault");
       this.record({ kind, ...reading, faultId });
     }
+    if (runId && opId && withinCap) return this.capOverrun({ runId, opId });
   }
 
-  debit(evidence: unknown) { this.reading("debit", evidence); }
-  reconcile(evidence: unknown) { this.reading("telemetry-recovered", evidence); }
+  capOverrun(binding: BudgetOperation): CapOverrun | undefined {
+    const operation = this.state.ops.get(budgetOperationKey(binding));
+    if (!operation || operation.cap === null || operation.charged <= operation.cap) return undefined;
+    return { code: "call-budget-overrun", runId: binding.runId, opId: binding.opId,
+      cap: operation.cap, charged: operation.charged, ...(operation.route ? { route: operation.route } : {}) };
+  }
+
+  debit(evidence: unknown) { return this.reading("debit", evidence); }
+  reconcile(evidence: unknown) { return this.reading("telemetry-recovered", evidence); }
 
   faultSource(source: string) {
     const existing = this.state.outstanding.get(source);
@@ -118,5 +128,8 @@ export class SharedAdmissionAuthority implements AdmissionAuthority {
 
   spent() { return this.read("spent"); }
   remaining() { return this.read("remaining"); }
-  cachedToLive() { this.record({ kind: "cached-to-live" }); }
+  cachedToLive(generation: string) {
+    if (!generation?.trim()) throw new Error("Missing replay generation");
+    if (!this.state.liveGenerations.has(generation)) this.record({ kind: "cached-to-live", generation });
+  }
 }

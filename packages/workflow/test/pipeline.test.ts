@@ -4,6 +4,7 @@
 // through to the next stage (F18), stage overlap / independence (F37), group phase
 // (F38), and the pure-item limit (F20).
 
+import { createRedactor } from "@afw/compaction";
 import { describe, expect, test } from "bun:test";
 import { runSandbox, type AgentCall, type AgentReply, type SandboxHost } from "../src/sandbox/engine.ts";
 import { MAX_GROUP_ITEMS } from "../src/contracts/limits.ts";
@@ -17,6 +18,9 @@ function makeHost(responses: Record<string, Response> = {}) {
   const dispatched: AgentCall[] = [];
   const settleOrder: string[] = [];
   const host: SandboxHost = {
+    redactor: createRedactor(),
+    admit() {},
+
     async dispatch(call: AgentCall): Promise<AgentReply> {
       dispatched.push(call);
       const r = responses[call.prompt];

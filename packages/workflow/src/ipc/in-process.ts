@@ -16,13 +16,15 @@ import type {
   IpcReply, IpcRequest, IpcRequestHandler, IpcServerTransport, PrivateControlChannel, RunHandoff,
 } from "../contracts/ipc.ts";
 import { FrameDecoder } from "./framing.ts";
-import { localPeer } from "./identity.ts";
+import { localUser } from "./identity.ts";
 import type { ServerAuthenticator } from "./identity.ts";
 import { serveFramedRequest } from "./session.ts";
 
 export interface InProcessServerConfig {
   /** Maps a request's out-of-band presentation to the receiver's authority, or denies. */
   readonly authenticate: ServerAuthenticator;
+  /** Observe copies of public wire frames for offline transport tests. */
+  readonly observeFrame?: (frame: Uint8Array) => void;
   /** The peer identity observed for connections that do not override it (defaults to same-user). */
   readonly peer?: IpcPeerIdentity;
 }
@@ -44,6 +46,7 @@ export interface InProcessServer extends IpcServerTransport {
 }
 
 interface Pending {
+  readonly localId: string;
   resolve(reply: IpcReply): void;
   reject(error: unknown): void;
   readonly onProgress: ((notification: IpcNotification) => void) | undefined;
@@ -53,25 +56,39 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
   const address = `afw-ipc-inproc:${randomUUID()}`;
   let handler: IpcRequestHandler | undefined;
   let serverClosed = false;
+  const clients = new Set<() => void>();
 
   function openClient(options: InProcessClientOptions = {}): IpcClientTransport {
-    const peer = options.peer ?? config.peer ?? localPeer();
+    const peer = options.peer ?? config.peer ?? { sameUser: true, user: localUser() };
     const privateDescriptor = options.privateDescriptor;
     const decoder = new FrameDecoder();
     const pending = new Map<string, Pending>();
+    const localIds = new Set<string>();
     let connected = false;
     let clientClosed = false;
 
+    function close() {
+      clientClosed = true;
+      connected = false;
+      clients.delete(close);
+      for (const entry of pending.values()) entry.reject(new Error("control connection is closed"));
+      pending.clear();
+      localIds.clear();
+    }
+
     // Server -> client byte path: reassemble frames and route each by its id.
     function feed(bytes: Uint8Array): void {
+      if (clientClosed || serverClosed) throw new Error("control connection is closed");
+      config.observeFrame?.(new Uint8Array(bytes));
       for (const frame of decoder.push(bytes)) {
         const entry = pending.get(frame.id);
         if (!entry) continue;
         if ("kind" in frame && frame.kind === "progress") {
-          entry.onProgress?.(frame);
+          entry.onProgress?.({ ...frame, id: entry.localId });
         } else if ("ok" in frame) {
           pending.delete(frame.id);
-          entry.resolve(frame);
+          localIds.delete(entry.localId);
+          entry.resolve({ ...frame, id: entry.localId });
         }
       }
     }
@@ -81,6 +98,7 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
       if (!entry) return;
       if (serverClosed || !handler) {
         pending.delete(id);
+        localIds.delete(entry.localId);
         entry.reject(new Error("control server is not listening"));
         return;
       }
@@ -90,44 +108,55 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
         authenticate: config.authenticate,
         send: async (bytes: Uint8Array): Promise<void> => { feed(bytes); },
         prepareHandoff: async (): Promise<PrivateControlChannel | undefined> =>
-          privateDescriptor ? { deliver: (pair: RunHandoff) => privateDescriptor(pair) } : undefined,
+          privateDescriptor ? { deliver: async (pair: RunHandoff) => {
+            if (clientClosed || serverClosed) throw new Error("control connection is closed");
+            await privateDescriptor(pair);
+          } } : undefined,
       };
       try {
         feed(await serveFramedRequest(frame, link, handler));
       } catch (error) {
-        if (pending.delete(id)) entry.reject(error);
+        if (pending.delete(id)) {
+          localIds.delete(entry.localId);
+          entry.reject(error);
+        }
       }
     }
 
     return {
       async connect(): Promise<void> {
-        if (clientClosed) throw new Error("control client is closed");
+        if (clientClosed || serverClosed) throw new Error("control client is closed");
         connected = true;
+        clients.add(close);
       },
       request(message: IpcRequest, presentation: IpcPresentation,
         onProgress?: (notification: IpcNotification) => void): Promise<IpcReply> {
         if (clientClosed) return Promise.reject(new Error("control client is closed"));
         if (!connected) return Promise.reject(new Error("control client is not connected"));
-        if (pending.has(message.id)) return Promise.reject(new Error("duplicate request correlation id"));
+        if (localIds.has(message.id)) return Promise.reject(new Error("duplicate request correlation id"));
+        const localId = message.id;
+        if (typeof localId !== "string" || !localId.trim()) return Promise.reject(new Error("invalid request correlation id"));
+        const wireId = randomUUID();
         let frame: Uint8Array;
         try {
-          frame = encodeIpcFrame(message);
+          frame = encodeIpcFrame({ ...message, id: wireId });
+          const publicText = new TextDecoder().decode(frame.subarray(4));
+          if (Object.values(presentation).some(value => value && (publicText.includes(value) || localId.includes(value)))) {
+            throw new Error("private presentation in public request");
+          }
+          config.observeFrame?.(new Uint8Array(frame));
         } catch (error) {
           return Promise.reject(error);
         }
         const reply = new Promise<IpcReply>((resolve, reject) => {
-          pending.set(message.id, { resolve, reject, onProgress });
+          localIds.add(localId);
+          pending.set(wireId, { localId, resolve, reject, onProgress });
         });
-        queueMicrotask(() => { void process(message.id, frame, presentation); });
+        queueMicrotask(() => { void process(wireId, frame, presentation); });
         return reply;
       },
       async close(): Promise<void> {
-        clientClosed = true;
-        connected = false;
-        for (const [id, entry] of pending) {
-          pending.delete(id);
-          entry.reject(new Error("control client is closed"));
-        }
+        close();
       },
     };
   }
@@ -141,6 +170,7 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
     },
     async close(): Promise<void> {
       serverClosed = true;
+      for (const close of clients) close();
       handler = undefined;
     },
     openClient,

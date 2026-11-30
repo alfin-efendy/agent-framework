@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { isRunId, parseRegistryEntry, serializeRegistryEntry } from "@afw/schemas";
 import type { RunRegistryEntry, RunRegistryStatus } from "@afw/schemas";
-import { tryAcquireRunLock } from "../supervisor/run-lock.ts";
+import { ownsRunLock, tryAcquireRunLock } from "../supervisor/run-lock.ts";
 
 export type { RunRegistryEntry };
 export type RunLifecycle = RunRegistryStatus;
@@ -45,7 +45,7 @@ export interface RunRegistryReader {
   get(runId: string): Promise<RunRegistryEntry | undefined>;
 }
 export interface RunRegistryWriter {
-  put(entry: RunRegistryEntry): Promise<void>;
+  put(entry: RunRegistryEntry, owner?: () => void): Promise<void>;
   removeIfTerminal(runId: string): Promise<boolean>;
 }
 
@@ -75,12 +75,13 @@ export class RunRegistry implements RunRegistryReader, RunRegistryWriter {
     return entries;
   }
 
-  async put(entry: RunRegistryEntry): Promise<void> {
+  async put(entry: RunRegistryEntry, owner?: () => void): Promise<void> {
     const body = serializeRegistryEntry(entry);
     const dir = runDir(this.workRoot, entry.runId);
+    if (owner && !ownsRunLock(owner, dir)) throw new Error("invalid registry lock owner");
     mkdirSync(dir, { recursive: true });
-    const release = tryAcquireRunLock(dir);
-    if (!release) throw new Error("run registry is busy");
+    const release = owner ? undefined : tryAcquireRunLock(dir);
+    if (!owner && !release) throw new Error("run registry is busy");
     try {
       const file = runRegistryEntryPath(this.workRoot, entry.runId);
       const temp = file + "." + randomUUID() + ".tmp";
@@ -99,7 +100,7 @@ export class RunRegistry implements RunRegistryReader, RunRegistryWriter {
         if (lstatSync(temp, { throwIfNoEntry: false })) unlinkSync(temp);
         throw err;
       }
-    } finally { release(); }
+    } finally { release?.(); }
   }
 
   async removeIfTerminal(id: string): Promise<boolean> {

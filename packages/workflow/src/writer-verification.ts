@@ -9,15 +9,15 @@
 // worker claim (fixtures F47, F48, F49).
 
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import type { JournalRecord } from "@afw/schemas";
+import { isDeepStrictEqual } from "node:util";
+import { gitBytes, treeEntries } from "./candidate-tree.ts";
 import type {
   CandidateCapture, CommitReceipt, OperationAssignment, VerificationVerdict, WriterVerification,
 } from "./contracts/commit-service.ts";
-import { checkCandidateIntegrity, scopeViolations } from "./journal/verified-object.ts";
-import type { CheckerResult, CheckerRunner } from "./checker-runner.ts";
+import type { Journal } from "./journal/journal.ts";
+import { candidateFullDiff, checkCandidateIntegrity, scopeViolations } from "./journal/verified-object.ts";
+import type { CheckerResult, CheckerRunner, ImmutableCandidateView } from "./checker-runner.ts";
 
 /** The denial payload of a non-passing verdict (the schema's JSON evidence shape). */
 type Denial = Extract<VerificationVerdict, { verdict: "scope-denied" | "checker-failed" | "unverified" }>["denial"];
@@ -28,40 +28,31 @@ function digest(value: unknown): string {
   return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-function git(repository: string, args: readonly string[], env?: NodeJS.ProcessEnv): void {
-  execFileSync("git", ["--no-replace-objects", ...args], {
-    cwd: repository, windowsHide: true, stdio: ["ignore", "ignore", "pipe"], ...(env ? { env } : {}),
+function immutableView(repository: string, revision: string): ImmutableCandidateView {
+  const files = treeEntries(repository, revision);
+  return Object.freeze({
+    paths: Object.freeze([...files.keys()]),
+    read(name: string): Uint8Array {
+      const entry = files.get(name);
+      if (!entry) throw new Error("Artifact is absent from the immutable tree");
+      return new Uint8Array(gitBytes(repository, ["cat-file", "blob", entry.oid]));
+    },
   });
-}
-
-/**
- * Materialise a read-only view of the immutable candidate tree with a private
- * index and work tree, touching neither the repository index nor any live
- * checkout. The caller removes the returned directory.
- */
-function materializeCandidateView(repository: string, candidateId: string): { view: string; cleanup: () => void } {
-  const view = mkdtempSync(path.join(os.tmpdir(), "afw-candidate-"));
-  const indexDir = mkdtempSync(path.join(os.tmpdir(), "afw-index-"));
-  const env = { ...process.env, GIT_INDEX_FILE: path.join(indexDir, "index"), GIT_WORK_TREE: view };
-  const cleanup = () => {
-    rmSync(view, { recursive: true, force: true });
-    rmSync(indexDir, { recursive: true, force: true });
-  };
-  try {
-    git(repository, ["read-tree", candidateId], env);
-    git(repository, ["checkout-index", "-a", "-f"], env);
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
-  return { view, cleanup };
 }
 
 /** The concrete trusted writer verification. */
 export class TrustedWriterVerification implements WriterVerification {
   constructor(private readonly repository: string, private readonly checker: CheckerRunner) {}
 
-  async verify(assignment: OperationAssignment, candidate: CandidateCapture): Promise<VerificationVerdict> {
+  async verify(request: OperationAssignment, requested: CandidateCapture,
+    checkpoint: Journal): Promise<VerificationVerdict> {
+    const rows = checkpoint.readAll().filter(row => "format" in row && "attemptId" in row && "runId" in row &&
+      "opId" in row && row.runId === request.runId && row.opId === request.opId && row.attemptId === request.attemptId);
+    const dispatch = rows.find((row): row is Extract<JournalRecord, { kind: "dispatch"; format: string }> => row.kind === "dispatch" && "format" in row);
+    const assignment = dispatch?.assignment;
+    const candidate = rows.find(row => row.kind === "candidate");
+    if (!assignment || !isDeepStrictEqual(assignment, request) || !candidate || candidate.candidateId !== requested.candidateId ||
+        rows.some(r => r.kind === "revocation" || r.kind === "verification-denied")) throw new Error("No eligible candidate checkpoint");
     const binding = { runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId, candidateId: candidate.candidateId };
 
     // Reject a candidate whose immutable object does not match its checkpoint.
@@ -80,17 +71,28 @@ export class TrustedWriterVerification implements WriterVerification {
       return { verdict: "scope-denied", denial: { ...binding, outcome: "scope-denied", evidence, evidenceDigest: digest(evidence) } };
     }
 
-    // Pinned checker against a read-only view of the immutable candidate.
-    const { view, cleanup } = materializeCandidateView(this.repository, candidate.candidateId);
+    const payloadJson = JSON.stringify(candidate.payload.value);
+    const payloadDigest = "sha-256:" + createHash("sha256").update(payloadJson).digest("hex");
+    if (payloadDigest !== candidate.payload.digest) throw new Error("Checkpoint payload digest differs");
+    const fullDiff = candidateFullDiff(this.repository, assignment.expectedBase, candidate.candidateId);
+    if ("sha-256:" + createHash("sha256").update(fullDiff).digest("hex") !== candidate.fullDiffDigest) {
+      throw new Error("Checker diff differs from its checkpoint");
+    }
+    const invocation = {
+      checker: assignment.checker, deadlineAt: assignment.deadlineAt, runId: assignment.runId,
+      artifactView: immutableView(this.repository, candidate.candidateId),
+      baseView: immutableView(this.repository, assignment.expectedBase),
+      permittedPaths: Object.freeze(assignment.permitted.map(entry => entry.path)),
+      payloadJson, get payload(): unknown { return JSON.parse(payloadJson); },
+      fullDiffDigest: candidate.fullDiffDigest, get fullDiff() { return new Uint8Array(fullDiff); },
+    };
     let result: CheckerResult;
     try {
-      result = await this.checker.run({
-        checker: assignment.checker, artifactView: view, payload: candidate.payload.value, fullDiffDigest: candidate.fullDiffDigest,
-      });
-    } finally {
-      cleanup();
+      result = await this.checker.run(Object.freeze(invocation));
+    } catch {
+      const evidence = { reason: "checker-execution-failed" };
+      result = { outcome: "unverified", evidence, evidenceDigest: digest(evidence) };
     }
-
     if (result.outcome !== "pass") {
       const outcome = result.outcome === "unverified" ? "unverified" : "checker-failed";
       return {
@@ -102,7 +104,7 @@ export class TrustedWriterVerification implements WriterVerification {
     const receipt: CommitReceipt = {
       runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId,
       branch: assignment.branch, candidateId: candidate.candidateId, tree: candidate.tree, expectedBase: candidate.expectedBase,
-      scopeDigest: digest(assignment.permitted), fullDiffDigest: candidate.fullDiffDigest, payloadDigest: candidate.payload.digest,
+      scopeDigest: digest(assignment.permitted), fullDiffDigest: candidate.fullDiffDigest, payloadDigest,
       checker: assignment.checker,
       checkerOutcome: { outcome: "pass", exitCode: 0, evidence: result.evidence as Evidence, evidenceDigest: result.evidenceDigest },
     };

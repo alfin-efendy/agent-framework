@@ -748,6 +748,7 @@
       "required": ["value", "digest"],
       "properties": {
         "value": { "$ref": "#/$defs/jsonValue" },
+        "resultToolReceipt": { "$ref": "#/$defs/resultToolReceipt" },
         "digest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
       },
       "additionalProperties": false

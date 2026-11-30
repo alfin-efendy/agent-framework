@@ -20,8 +20,10 @@
 // guest's pending jobs until the top-level promise settles.
 
 import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
-import type { QuickJSContext, QuickJSWASMModule } from "quickjs-emscripten-core";
+import type { QuickJSContext, QuickJSHandle, QuickJSWASMModule } from "quickjs-emscripten-core";
 import variant from "@jitl/quickjs-ng-wasmfile-release-sync";
+import type { Redactor } from "@afw/compaction";
+import type { LogicalPosition } from "../journal/identities.ts";
 import { SANDBOX_PRELUDE } from "./prelude.ts";
 import { hostToQuickJS } from "./marshal.ts";
 import { preflightScript } from "./preflight.ts";
@@ -48,6 +50,7 @@ export interface AgentCall {
   readonly opts: Record<string, unknown>;
   /** Position in the call structure, assigned when `agent()` is invoked. */
   readonly callIndex: number;
+  readonly position: LogicalPosition;
 }
 
 /** One child `workflow()` call marshalled out of the sandbox. */
@@ -60,6 +63,7 @@ export interface WorkflowCall {
   readonly opts: Record<string, unknown>;
   /** Position in the call structure, assigned when `workflow()` is invoked. */
   readonly callIndex: number;
+  readonly position: LogicalPosition;
 }
 
 /** The host's reply to an `agent()` or child `workflow()` call. A terminal failure/skip is `ok: false`. */
@@ -67,6 +71,10 @@ export type AgentReply = { readonly ok: true; readonly value: unknown } | { read
 
 /** The host the sandbox dispatches `agent()`, `workflow()`, `budget` and `log()` to. */
 export interface SandboxHost {
+  /** Receiver-owned inspection policy for inputs, diagnostics, logs and delivery. */
+  redactor: Redactor;
+  /** Ordered completion of every parallel slot or pipeline stage, including pure stages. */
+  groupOutcome?(event: {position: LogicalPosition; order: number; outcome: "value" | "null" | "failed"}): void;
   /** Dispatch one `agent()` call and settle it (never throws for a worker failure). */
   dispatch(call: AgentCall): Promise<AgentReply>;
   /**
@@ -74,23 +82,22 @@ export interface SandboxHost {
    * agent-count scheduler). Called at the `agent()` call site BEFORE any dispatch
    * is scheduled; throwing refuses the call before dispatch (budget exhaustion,
    * the per-tree agent cap, a per-call `budget` cap) so no dispatch is issued.
-   * Absent, no pre-dispatch admission is applied by the sandbox.
    */
-  admit?(call: AgentCall): void;
+  admit(call: AgentCall): void;
   /** Invoke a child workflow (one nesting level). Absent, `workflow()` is unavailable. */
   workflow?(call: WorkflowCall): Promise<AgentReply>;
-  /** The run's token budget total (number) or `null` for no target. Absent → `null`. */
+  /** Supply all three budget operations together. An unconfigured read is refused. */
   budgetTotal?(): number | null;
-  /** The accounted output tokens spent; an ordered observation. Absent → `0`. May throw a typed fault. */
+  /** Record a script-visible spend read, returning a count or throwing a typed fault. */
   budgetSpent?(): number;
-  /** The remaining balance (a number, or `Infinity` when unbounded). Absent → `Infinity`. May throw. */
+  /** Record a script-visible remaining balance, including Infinity for an unbounded ledger. */
   budgetRemaining?(): number;
   /** Record one `log()` call's verbatim arguments in call order. Absent → recorded in the result only. */
   log?(args: readonly unknown[]): void;
   /**
    * Optionally redact secrets (run capability / child-credential tokens, scoped
    * worker-env values) from a diagnostic string before it is surfaced to the guest.
-   * Absent, the diagnostic is used verbatim.
+   * The run redactor independently inspects the result.
    */
   redactDiagnostic?(text: string): string;
 }
@@ -108,6 +115,7 @@ export interface SandboxOptions {
    * child-creation routes cannot reset it (spec 4.1, 6.6).
    */
   readonly nestingDepth?: number;
+  readonly parentPath?: string;
 }
 
 /** The result of running a workflow script in the sandbox. */
@@ -125,64 +133,26 @@ export interface SandboxRunResult {
   /** True when the failure was the static preflight (rejected before evaluation). */
   readonly preflightFailed?: boolean;
   /** The `log()` lines recorded in call order (each is the call's verbatim arguments). */
+  readonly diagnostics?: readonly string[];
   readonly logs?: readonly (readonly unknown[])[];
 }
 
 const DEFAULT_MEMORY_LIMIT = 32 * 1024 * 1024;
 const DEFAULT_INTERRUPT_MS = 5000;
 
-/**
- * Accept the ESM entrypoint shape a workflow file uses (`export const meta`,
- * `export default async function () {}`) alongside the plain `function run(args)`
- * form, by rewriting module syntax to classic-script declarations the QuickJS
- * sandbox evaluates. The default export becomes the `run` entrypoint when no
- * named `run` is present. Only `export`/entrypoint shaping is touched; the body
- * is unchanged.
- */
-export function normalizeEntrypoint(source: string): string {
-  let s = source;
-  // `export default (async) function` → assign the default to a well-known global.
-  s = s.replace(
-    /\bexport\s+default\s+(async\s+)?function\b/g,
-    (_m, asyncKw: string | undefined) =>
-      `globalThis.__afw_default = ${asyncKw ? "async " : ""}function`,
-  );
-  // `export default <anything else>` (an arrow, a reference, an expression).
-  s = s.replace(/\bexport\s+default\s+/g, "globalThis.__afw_default = ");
-  // Strip the `export` keyword from named declarations, keeping the declaration.
-  s = s.replace(/\bexport\s+(async\s+function|function|const|let|var|class)\b/g, "$1");
-  // Drop re-export / named-export statements that declare nothing runnable.
-  s = s.replace(/\bexport\s*\{[^}]*\}\s*(from\s*['"][^'"]*['"])?\s*;?/g, "");
-  s = s.replace(/\bexport\s+\*\s+(as\s+\w+\s+)?from\s*['"][^'"]*['"]\s*;?/g, "");
-  return s;
+function wrapScript(prepared: string): string {
+  return `(function () { "use strict";\n${prepared}\nreturn typeof run === 'function' ? run : globalThis.__afw_default; })()`;
 }
 
-function wrapScript(source: string): string {
-  return (
-    `(function () {\n${normalizeEntrypoint(source)}\n` +
-    `return { __meta: (typeof meta !== 'undefined' ? meta : undefined), ` +
-    `__run: (typeof run !== 'undefined' ? run : ` +
-    `(typeof globalThis.__afw_default !== 'undefined' ? globalThis.__afw_default : undefined)) };\n})()`
-  );
-}
-
-/**
- * True when `value` is a pure JSON-shaped literal (defence in depth behind the
- * static preflight): object, array, string, finite number, boolean or null.
- */
-function isPureData(value: unknown, depth = 0): boolean {
-  if (depth > 256) return false;
-  if (value === null) return true;
-  const t = typeof value;
-  if (t === "string" || t === "boolean") return true;
-  if (t === "number") return Number.isFinite(value as number);
-  if (Array.isArray(value)) return value.every((v) => isPureData(v, depth + 1));
-  if (t === "object") {
-    return Object.values(value as Record<string, unknown>).every((v) =>
-      isPureData(v, depth + 1),
-    );
-  }
-  return false;
+function admittedArgs(host: SandboxHost, value: unknown): unknown {
+  try {
+    const inspected = host.redactor.admitArgs(value);
+    if (inspected.kind === "admitted") {
+      const snapshot: unknown = structuredClone(inspected.value);
+      if (host.redactor.admitArgs(snapshot).kind === "admitted") return snapshot;
+    }
+  } catch { /* Inspection failures carry no input or exception into diagnostics. */ }
+  throw new Error("credential-bearing-input");
 }
 
 /**
@@ -199,6 +169,19 @@ export async function runSandbox(
 ): Promise<SandboxRunResult> {
   // Static preflight BEFORE any evaluation (spec 4.2): a rejection issues zero
   // dispatch and never creates a sandbox context.
+  let input: unknown;
+  try { input = admittedArgs(host, args ?? null); }
+  catch { return { meta: undefined, failed: true, error: "credential-bearing-input", logs: [] }; }
+  const depth = opts.nestingDepth ?? 0;
+  const parent = opts.parentPath ?? "root";
+  if (!Number.isInteger(depth) || depth < 0 || depth > MAX_NESTING_DEPTH ||
+      (depth === 0) !== (parent === "root") || !/^[^/@\0]+$/.test(parent)) {
+    return { meta: undefined, failed: true, error: "sandbox-parent-path-required", logs: [] };
+  }
+  const meter = [host.budgetSpent, host.budgetRemaining, host.budgetTotal];
+  if (!host.admit || (meter.some(Boolean) && !meter.every(Boolean))) {
+    return { meta: undefined, failed: true, error: "sandbox-admission-unavailable", logs: [] };
+  }
   const preflight = preflightScript(source);
   if (!preflight.ok) {
     const error = preflight.error ?? "the workflow script failed the static preflight (spec 4.2).";
@@ -209,10 +192,17 @@ export async function runSandbox(
   const ctx: QuickJSContext = quickjs.newContext();
   const inflight = new Set<Promise<void>>();
   const logs: (readonly unknown[])[] = [];
+  const diagnostics: string[] = [];
   let nextCallIndex = 0;
   let deadline = Date.now() + (opts.interruptAfterMs ?? DEFAULT_INTERRUPT_MS);
 
-  const redact = (text: string): string => (host.redactDiagnostic ? host.redactDiagnostic(text) : text);
+  const redact = (text: string): string => {
+    try {
+      const projected = host.redactor.project(host.redactDiagnostic?.(text) ?? text, "log");
+      if (projected.kind === "admitted") return projected.value;
+    } catch { /* Only a constant diagnostic crosses a failed boundary. */ }
+    return "diagnostic-unavailable";
+  };
 
   /** Set a numeric guest global. */
   const setGlobalNumber = (name: string, value: number): void => {
@@ -226,14 +216,14 @@ export async function runSandbox(
     ctx.runtime.setInterruptHandler(() => Date.now() > deadline);
 
     // Install `args`.
-    const argsHandle = hostToQuickJS(ctx, args);
+    const argsHandle = hostToQuickJS(ctx, input);
     ctx.setProp(ctx.global, "args", argsHandle);
     argsHandle.dispose();
 
     // Run constants the prelude reads at call time (item limit, nesting depth).
     setGlobalNumber("__afw_max_group_items", MAX_GROUP_ITEMS);
     setGlobalNumber("__afw_max_nesting_depth", MAX_NESTING_DEPTH);
-    setGlobalNumber("__afw_nesting_depth", opts.nestingDepth ?? 0);
+    setGlobalNumber("__afw_nesting_depth", depth);
 
     // Run the prelude (bans + the full API as deterministic guest code). The host
     // callbacks it composes are NOT yet installed, so top-level code and `meta`
@@ -246,45 +236,23 @@ export async function runSandbox(
     }
     preludeResult.value.dispose();
 
-    // Evaluate the user script, capturing `meta` and the entrypoint.
-    const evalResult = ctx.evalCode(wrapScript(source), "workflow.js");
+    const meta = preflight.meta;
+    const literal = hostToQuickJS(ctx, meta ?? null);
+    ctx.setProp(ctx.global, "__afw_meta_literal", literal);
+    literal.dispose();
+    const freezeResult = ctx.evalCode("__afw_freeze_meta(__afw_meta_literal)");
+    if (freezeResult.error) {
+      freezeResult.error.dispose();
+      throw new Error("Could not bind the declared metadata.");
+    }
+    freezeResult.value.dispose();
+    const evalResult = ctx.evalCode(wrapScript(preflight.source!), "workflow.js");
     if (evalResult.error) {
-      const message = String(ctx.dump(evalResult.error));
+      const message = errorMessage(ctx.dump(evalResult.error));
       evalResult.error.dispose();
-      return { ...classifyFailure(undefined, message), logs };
+      return { ...classifyFailure(meta, redact(message)), logs, diagnostics };
     }
-    const captured = evalResult.value;
-    const metaHandle = ctx.getProp(captured, "__meta");
-    let meta: unknown;
-    try {
-      meta = ctx.dump(metaHandle);
-    } catch (err) {
-      metaHandle.dispose();
-      captured.dispose();
-      return {
-        meta: undefined,
-        failed: true,
-        error: `meta must be a pure data literal; reading it raised: ${String(err)}`,
-        logs,
-      };
-    }
-    metaHandle.dispose();
-
-    // Defence in depth behind the static preflight: a non-data `meta` is rejected
-    // before the workflow body runs, so no dispatch is ever issued.
-    if (meta !== undefined && !isPureData(meta)) {
-      captured.dispose();
-      return {
-        meta: undefined,
-        failed: true,
-        error: "meta must be a pure data literal (no functions, getters or effects).",
-        logs,
-      };
-    }
-
-    const runHandle = ctx.getProp(captured, "__run");
-    captured.dispose();
-
+    const runHandle = evalResult.value;
     if (ctx.typeof(runHandle) !== "function") {
       runHandle.dispose();
       return {
@@ -312,16 +280,18 @@ export async function runSandbox(
       logs,
       redact,
       nextCallIndex: () => nextCallIndex++,
+      parentPath: parent,
+      diagnostics,
     });
 
-    const argsForRun = hostToQuickJS(ctx, args);
+    const argsForRun = hostToQuickJS(ctx, input);
     const callResult = ctx.callFunction(runHandle, ctx.undefined, argsForRun);
     argsForRun.dispose();
     runHandle.dispose();
     if (callResult.error) {
       const message = errorMessage(ctx.dump(callResult.error));
       callResult.error.dispose();
-      return { ...classifyFailure(meta, message), logs };
+      return { ...classifyFailure(meta, redact(message)), logs, diagnostics };
     }
 
     const hostResultPromise = ctx.resolvePromise(callResult.value);
@@ -341,12 +311,18 @@ export async function runSandbox(
     if (settled.error) {
       const message = errorMessage(ctx.dump(settled.error));
       settled.error.dispose();
-      return { ...classifyFailure(meta, message), logs };
+      return { ...classifyFailure(meta, redact(message)), logs, diagnostics };
     }
     const value = ctx.dump(settled.value);
     settled.value.dispose();
-    return { meta, failed: false, value, logs };
+    if (value === undefined) return { meta, failed: false, logs, diagnostics };
+    const projection = host.redactor.project(value, "host-chat");
+    if (projection.kind !== "admitted") return { meta, failed: true, error: "delivery-projection-failed", logs, diagnostics };
+    return { meta, failed: false, value: projection.value, logs, diagnostics };
   } finally {
+    // No guest jobs run during terminal cleanup. Already-issued host callbacks
+    // finish and release their deferred handles while the context is still live.
+    await Promise.allSettled([...inflight]);
     ctx.dispose();
   }
 }
@@ -364,6 +340,8 @@ interface HostCallbackContext {
   readonly logs: (readonly unknown[])[];
   readonly redact: (text: string) => string;
   readonly nextCallIndex: () => number;
+  readonly parentPath: string;
+  readonly diagnostics: string[];
 }
 
 /** Install `agent`, `workflow`, `budget` and `log` host callbacks as guest globals. */
@@ -377,8 +355,26 @@ function installHostCallbacks(
     void task.finally(() => cb.inflight.delete(task));
   };
 
+  const position = (handle: QuickJSHandle): LogicalPosition => ({
+    ...(ctx.dump(handle) as Omit<LogicalPosition, "parentPath">), parentPath: cb.parentPath,
+  });
+  if (host.groupOutcome) {
+    let order = 0;
+    const groupFn = ctx.newFunction("__afw_group_host", (handle, outcome) => {
+      host.groupOutcome!({ position: position(handle), order: order++,
+        outcome: ctx.getString(outcome) as "value" | "null" | "failed" });
+    });
+    ctx.setProp(ctx.global, "__afw_group_host", groupFn);
+    groupFn.dispose();
+  }
+  function delivered(value: unknown): unknown {
+    const projected = host.redactor.project(value, "model-delivery");
+    if (projected.kind !== "admitted") throw new Error("delivery-projection-failed");
+    return projected.value;
+  }
+
   // agent(prompt, opts) — pre-dispatch schema rejection and admission, then dispatch.
-  const agentFn = ctx.newFunction("__afw_agent_host", (promptHandle, optsHandle) => {
+  const agentFn = ctx.newFunction("__afw_agent_host", (promptHandle, optsHandle, positionHandle) => {
     const prompt = String(ctx.dump(promptHandle));
     const opts =
       optsHandle && ctx.typeof(optsHandle) === "object"
@@ -389,17 +385,18 @@ function installHostCallbacks(
     if (opts && "schema" in opts && opts["schema"] !== undefined) {
       assertAuthorSchemaValid(opts["schema"]);
     }
-    const call: AgentCall = { prompt, opts, callIndex: cb.nextCallIndex() };
+    if ("budget" in opts && !host.budgetTotal) throw new Error("sandbox-budget-unavailable");
+    const call: AgentCall = { prompt, opts, callIndex: cb.nextCallIndex(), position: position(positionHandle) };
     // Pre-dispatch admission (injected budget ledger + agent-count cap). Throwing
     // refuses the call before any dispatch is scheduled (F19, F25, F39).
-    if (host.admit) host.admit(call);
+    host.admit(call);
     const deferred = ctx.newPromise();
     track(
       (async () => {
         try {
           const reply = await host.dispatch(call);
           const outValue = reply.ok ? reply.value ?? null : null;
-          const outHandle = hostToQuickJS(ctx, outValue);
+          const outHandle = hostToQuickJS(ctx, delivered(outValue));
           deferred.resolve(outHandle);
           outHandle.dispose();
         } catch (err) {
@@ -415,17 +412,17 @@ function installHostCallbacks(
   agentFn.dispose();
 
   // workflow(script, args, opts) — a child workflow (the depth guard is in the prelude).
-  const workflowFn = ctx.newFunction("__afw_workflow_host", (scriptHandle, argsHandle, optsHandle) => {
+  const workflowFn = ctx.newFunction("__afw_workflow_host", (scriptHandle, argsHandle, optsHandle, positionHandle) => {
     if (!host.workflow) {
       throw new Error("workflow() is not available: no child-workflow host is configured.");
     }
     const script = String(ctx.dump(scriptHandle));
-    const childArgs = argsHandle ? ctx.dump(argsHandle) : null;
+    const childArgs = admittedArgs(host, argsHandle ? ctx.dump(argsHandle) : null);
     const opts =
       optsHandle && ctx.typeof(optsHandle) === "object"
         ? (ctx.dump(optsHandle) as Record<string, unknown>)
         : {};
-    const call: WorkflowCall = { script, args: childArgs, opts, callIndex: cb.nextCallIndex() };
+    const call: WorkflowCall = { script, args: childArgs, opts, callIndex: cb.nextCallIndex(), position: position(positionHandle) };
     const workflow = host.workflow.bind(host);
     const deferred = ctx.newPromise();
     track(
@@ -433,7 +430,7 @@ function installHostCallbacks(
         try {
           const reply = await workflow(call);
           if (reply.ok) {
-            const outHandle = hostToQuickJS(ctx, reply.value ?? null);
+            const outHandle = hostToQuickJS(ctx, delivered(reply.value ?? null));
             deferred.resolve(outHandle);
             outHandle.dispose();
           } else {
@@ -454,34 +451,32 @@ function installHostCallbacks(
   workflowFn.dispose();
 
   // budget.spent() / budget.remaining() — ordered observations; may throw a typed fault.
-  const spentFn = ctx.newFunction("__afw_budget_spent", () =>
-    ctx.newNumber(host.budgetSpent ? host.budgetSpent() : 0),
-  );
-  ctx.setProp(ctx.global, "__afw_budget_spent", spentFn);
-  spentFn.dispose();
-
-  const remainingFn = ctx.newFunction("__afw_budget_remaining", () =>
-    ctx.newNumber(host.budgetRemaining ? host.budgetRemaining() : Infinity),
-  );
-  ctx.setProp(ctx.global, "__afw_budget_remaining", remainingFn);
-  remainingFn.dispose();
-
-  // budget.total — a value set after evaluation.
-  const budgetObj = ctx.getProp(ctx.global, "budget");
-  if (ctx.typeof(budgetObj) === "object") {
-    const totalValue = host.budgetTotal ? host.budgetTotal() : null;
-    const totalHandle = hostToQuickJS(ctx, totalValue);
-    ctx.setProp(budgetObj, "total", totalHandle);
-    totalHandle.dispose();
+  for (const [name, read] of [
+    ["__afw_budget_spent", host.budgetSpent],
+    ["__afw_budget_remaining", host.budgetRemaining],
+    ["__afw_budget_total", host.budgetTotal],
+  ] as const) {
+    const fn = ctx.newFunction(name, () => {
+      if (!read) throw new Error("sandbox-budget-unavailable");
+      const amount = read.call(host);
+      return amount === null ? ctx.null : ctx.newNumber(amount);
+    });
+    ctx.setProp(ctx.global, name, fn);
+    fn.dispose();
   }
-  budgetObj.dispose();
 
   // log(...args) — record in call order, relay verbatim, no control-flow effect.
   const logFn = ctx.newFunction("__afw_log_host", (argsHandle) => {
     const args = argsHandle ? (ctx.dump(argsHandle) as unknown[]) : [];
     const line = Array.isArray(args) ? args : [args];
-    cb.logs.push(line);
-    if (host.log) host.log(line);
+    try {
+      const projected = host.redactor.project(line, "log");
+      if (projected.kind !== "admitted") throw new Error();
+      cb.logs.push(projected.value);
+      host.log?.(structuredClone(projected.value));
+    } catch {
+      cb.diagnostics.push("log-delivery-failed");
+    }
   });
   ctx.setProp(ctx.global, "__afw_log_host", logFn);
   logFn.dispose();

@@ -23,17 +23,16 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { JournalRecord } from "@afw/schemas";
+import { captureTree, expectedMergeTree, gitBytes } from "./candidate-tree.ts";
+import { compileAuthorValidator, type JournalRecord } from "@afw/schemas";
 import type {
   CandidateCapture, CommitReceipt, CommitService, MergeOutcome, MergeRequest,
   OperationAssignment, PublishOutcome, ValidatedPayload, VerificationVerdict, WriterVerification,
+  CaptureOutcome, WriterCompletion, WriterFenceSource,
 } from "./contracts/commit-service.ts";
 import type { Journal } from "./journal/journal.ts";
-import { fullDiffDigestOf } from "./journal/verified-object.ts";
+import { assignedRefTip, fullDiffDigestOf, noChangeEvidenceDigest } from "./journal/verified-object.ts";
 
 const FORMAT = "afw-journal/phase-1" as const;
 const COMMITTER = { name: "afw-supervisor", email: "supervisor@afw.local" } as const;
@@ -75,8 +74,30 @@ function committerEnv(): NodeJS.ProcessEnv {
 }
 
 function quarantineRef(assignment: OperationAssignment): string {
-  const safe = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, "-");
-  return `refs/afw/quarantine/${safe(assignment.runId)}/${safe(assignment.opId)}/${safe(assignment.attemptId)}`;
+  return "refs/afw/quarantine/" + digest([assignment.runId, assignment.opId, assignment.attemptId]).slice(8);
+}
+
+/** Retention is repairable from a durable checkpoint. Both Git ref conditions are one transaction. */
+function retainCheckpoint(repository: string, assignment: OperationAssignment, candidateId: string): void {
+  const ref = quarantineRef(assignment);
+  const existing = git(repository, ["show-ref", "--verify", "--hash", ref]);
+  if (existing.code === 0) {
+    if (existing.stdout !== candidateId) throw new Error("Quarantine ref differs from durable checkpoint");
+    return;
+  }
+  const assigned = "refs/heads/" + assignment.branch;
+  gitOrThrow(repository, ["check-ref-format", assigned]);
+  const command = "verify " + assigned + " " + assignment.expectedBase + "\ncreate " + ref + " " + candidateId + "\n";
+  gitBytes(repository, ["update-ref", "--stdin"], process.env, Buffer.from(command));
+}
+
+type AttemptRow = Extract<JournalRecord, { attemptId: string; format: string; runId: string }>;
+function attemptRows(rows: readonly JournalRecord[], a: OperationAssignment): AttemptRow[] {
+  return rows.filter((row): row is AttemptRow => "format" in row && "attemptId" in row &&
+    "runId" in row && "opId" in row && row.runId === a.runId && row.opId === a.opId && row.attemptId === a.attemptId);
+}
+function body<T extends { kind: string; format: string }>({ kind: _kind, format: _format, ...evidence }: T) {
+  return evidence;
 }
 
 /** The concrete supervisor-owned commit service. */
@@ -85,6 +106,7 @@ export class SupervisorCommitService implements CommitService {
     private readonly journal: Journal,
     private readonly repository: string,
     private readonly verification: WriterVerification,
+    private readonly launcher?: WriterFenceSource,
   ) {}
 
   private records(): readonly JournalRecord[] {
@@ -107,58 +129,102 @@ export class SupervisorCommitService implements CommitService {
     }
   }
 
-  /** Step 2: fence the worker and capture the immutable candidate under quarantine. */
-  async captureCandidate(assignment: OperationAssignment, payload: ValidatedPayload): Promise<CandidateCapture> {
-    await this.bindAssignment(assignment);
-    if (digest(payload.value) !== payload.digest) throw new Error("The validated payload digest differs from its value");
-    const dispatch = this.dispatchFor(assignment);
-    const checkout = dispatch.worktree.path;
-    const base = assignment.expectedBase;
-
-    // Establish the worker has exited or lost write access before capture.
-    const binding = { format: FORMAT, runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId };
-    if (!this.records().some(row => row.kind === "writer-fenced" && "attemptId" in row && row.attemptId === assignment.attemptId)) {
-      const fenceEvidence = { runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId, observed: "terminated" };
-      this.journal.append({ ...binding, kind: "writer-fenced", observation: "terminated", evidenceDigest: digest(fenceEvidence) });
-    }
-
-    // Capture the entire final checkout delta against the expected base with a
-    // PRIVATE index — including newly created files — as one single-parent commit.
-    const indexDir = mkdtempSync(path.join(os.tmpdir(), "afw-capture-"));
-    const env = { ...committerEnv(), GIT_INDEX_FILE: path.join(indexDir, "index"), GIT_WORK_TREE: checkout };
-    let candidateId: string;
-    let tree: string;
-    try {
-      gitOrThrow(this.repository, ["read-tree", base], env);
-      gitOrThrow(this.repository, ["add", "-A"], env);
-      tree = gitOrThrow(this.repository, ["write-tree"], env);
-      candidateId = gitOrThrow(this.repository, ["commit-tree", tree, "-p", base, "-m", "afw candidate"], env);
-    } finally {
-      rmSync(indexDir, { recursive: true, force: true });
-    }
-
-    // Retain under a private quarantine reference; the assigned branch stays at base.
-    gitOrThrow(this.repository, ["update-ref", quarantineRef(assignment), candidateId]);
-
-    const fullDiffDigest = fullDiffDigestOf(this.repository, base, candidateId);
-    const candidate: CandidateCapture = {
-      runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId,
-      candidateId, tree, expectedBase: base, fullDiffDigest, payload,
-    };
-    // Durably bind the candidate id and validated payload to this operation.
-    this.journal.append({ ...binding, kind: "candidate", ...candidate });
-    return candidate;
+  async captureCandidate(request: OperationAssignment, payload: ValidatedPayload, completion: WriterCompletion = {}): Promise<CaptureOutcome> {
+    return this.journal.withOwner(async journal => {
+      const rows = journal.readAll();
+      const mine = attemptRows(rows, request);
+      const dispatch = mine.find(row => row.kind === "dispatch");
+      const assignment = dispatch?.assignment;
+      if (!dispatch || !assignment || !isDeepStrictEqual(assignment, request)) throw new Error("The durable assignment differs");
+      const binding = { format: FORMAT, runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId };
+      const settled = mine.find(row => row.kind === "settle");
+      if (settled?.sideEffect === "none") return { state: "unchanged" };
+      if (settled?.failure) return { state: "denied", reason: settled.failure.code };
+      if (mine.some(row => row.kind === "revocation" || row.kind === "verification-denied")) throw new Error("The attempt is closed");
+      const existing = mine.find(row => row.kind === "candidate");
+      if (existing) {
+        retainCheckpoint(this.repository, assignment, existing.candidateId);
+        return body(existing);
+      }
+      if (Date.now() >= dispatch.deadlineAt) throw new Error("The capture deadline expired");
+      const refAtBase = () => {
+        if (assignedRefTip(this.repository, assignment.branch) !== assignment.expectedBase) throw new Error("Assigned ref differs from its base");
+      };
+      refAtBase();
+      if (digest(payload.value) !== payload.digest) throw new Error("The validated payload digest differs from its value");
+      const value = journal.projectEvidence(payload.value);
+      const admitted = { ...payload, value, digest: digest(value) };
+      const valid = dispatch.outputSource === "text" ? typeof value === "string" : compileAuthorValidator(dispatch.options.schema)(value);
+      if (!valid) throw new Error("Payload fails its admitted output contract");
+      if (!mine.some(row => row.kind === "writer-fenced")) {
+        const witness = await this.launcher?.observe(structuredClone(assignment));
+        if (!witness || witness.runId !== assignment.runId || witness.opId !== assignment.opId ||
+            witness.attemptId !== assignment.attemptId) return { state: "pending" };
+        journal.append({ ...binding, kind: "writer-fenced", observation: witness.observation, evidenceDigest: witness.evidenceDigest });
+      }
+      refAtBase();
+      const ref = quarantineRef(assignment);
+      if (git(this.repository, ["show-ref", "--verify", "--hash", ref]).code === 0) {
+        throw new Error("Quarantine ref has no durable payload checkpoint");
+      }
+      const treeResult = captureTree(this.repository, dispatch.worktree.path, assignment, journal);
+      const settlement = { ...binding, kind: "settle", outputSource: dispatch.outputSource,
+        settlementOrder: rows.filter(row => row.kind === "settle").length, usage: completion.usage ?? {} };
+      if ("reason" in treeResult) {
+        const code = treeResult.reason;
+        journal.append({ ...settlement, sideEffect: "denied", failure: { code, message: "Checkout capture refused",
+          remediation: "Review the checkout and the approved assignment", retriable: false } });
+        return { state: "denied", reason: code };
+      }
+      const { tree } = treeResult;
+      const base = assignment.expectedBase;
+      if (tree === gitOrThrow(this.repository, ["rev-parse", base + "^{tree}"])) {
+        const evidenceDigest = noChangeEvidenceDigest(this.repository, assignment, tree);
+        if (!mine.some(row => row.kind === "effect-disposition" && row.effect === "none" && row.evidenceDigest === evidenceDigest)) {
+          journal.append({ ...binding, kind: "effect-disposition", effect: "none", evidenceDigest });
+        }
+        journal.append({ ...settlement, sideEffect: "none", value,
+          ...(completion.nativeSessionId ? { nativeSessionId: completion.nativeSessionId } : {}),
+          ...(completion.resultToolReceipt ? { resultToolReceipt: completion.resultToolReceipt } : {}) });
+        return { state: "unchanged" };
+      }
+      const candidateId = gitOrThrow(this.repository, ["commit-tree", tree, "-p", base, "-m", "afw candidate"], committerEnv());
+      refAtBase();
+      const candidate = { runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId,
+        candidateId, tree, expectedBase: base, fullDiffDigest: fullDiffDigestOf(this.repository, base, candidateId), payload: admitted };
+      journal.append({ ...binding, kind: "candidate", ...candidate });
+      retainCheckpoint(this.repository, assignment, candidateId);
+      return candidate;
+    });
   }
 
-  /** Step 3: verify (scope + pinned checker) and fsync a receipt on pass, a denial on failure. */
   async verifyCandidate(assignment: OperationAssignment, candidate: CandidateCapture): Promise<VerificationVerdict> {
-    const verdict = await this.verification.verify(assignment, candidate);
-    if (verdict.verdict === "pass") {
-      this.journal.append({ kind: "receipt", format: FORMAT, ...verdict.receipt });
-    } else {
-      this.journal.append({ kind: "verification-denied", format: FORMAT, ...verdict.denial });
-    }
-    return verdict;
+    return this.journal.withOwner(async journal => {
+      const mine = attemptRows(journal.readAll(), assignment);
+      if (!isDeepStrictEqual(mine.find(r => r.kind === "dispatch")?.assignment, assignment)) throw new Error("The durable assignment differs");
+      const captured = mine.find(row => row.kind === "candidate");
+      if (!captured || captured.candidateId !== candidate.candidateId) throw new Error("Missing exact candidate checkpoint");
+      if (mine.some(row => row.kind === "revocation")) throw new Error("Attempt was revoked");
+      const denial = mine.find(row => row.kind === "verification-denied");
+      if (denial) return { verdict: denial.outcome, denial: body(denial) };
+      const receipt = mine.find(row => row.kind === "receipt");
+      if (receipt) return { verdict: "pass", receipt: body(receipt) };
+      if (Date.now() >= assignment.deadlineAt || assignedRefTip(this.repository, assignment.branch) !== assignment.expectedBase) {
+        throw new Error("Verification requires a live assignment at its base");
+      }
+      retainCheckpoint(this.repository, assignment, captured.candidateId);
+      const verdict = await this.verification.verify(assignment, body(captured), journal);
+      if (verdict.verdict === "pass") {
+        const evidence = journal.projectEvidence(verdict.receipt.checkerOutcome.evidence);
+        const receipt = { ...verdict.receipt, checkerOutcome: { ...verdict.receipt.checkerOutcome, evidence, evidenceDigest: digest(evidence) } };
+        journal.append({ kind: "receipt", format: FORMAT, ...receipt });
+        return { verdict: "pass", receipt };
+      }
+      const evidence = journal.projectEvidence(verdict.denial.evidence);
+      const failed = { ...verdict.denial, evidence, evidenceDigest: digest(evidence) };
+      journal.append({ kind: "verification-denied", format: FORMAT, ...failed });
+      return { verdict: verdict.verdict, denial: failed };
+    });
   }
 
   /** Step 4: CAS-promote the assigned ref to the receipt's exact commit id, then fsync the publication. */
@@ -169,19 +235,18 @@ export class SupervisorCommitService implements CommitService {
   /** Step 5: an explicit merge of an authorized set of published, passing commit ids only. */
   async merge(request: MergeRequest): Promise<MergeOutcome> {
     try {
-      return this.mergeChecked(request);
+      return await this.journal.withOwner(async journal => this.mergeChecked(request, journal.readAll()));
     } catch (error) {
       return { merged: false, reason: error instanceof Error ? error.message : "The checked merge could not complete" };
     }
   }
 
-  private mergeChecked(request: MergeRequest): MergeOutcome {
+  private mergeChecked(request: MergeRequest, rows: readonly JournalRecord[]): MergeOutcome {
     const { integrationBase, destination, commits } = request;
     if (commits.length === 0) return { merged: false, reason: "No verified commit ids were selected for the merge" };
     const unique = new Set(commits);
     if (unique.size !== commits.length) return { merged: false, reason: "The selected commit set has duplicates" };
 
-    const rows = this.records();
     // Recheck each selected commit's receipt, base and publication record.
     for (const commit of commits) {
       const receipt = rows.find((row): row is Extract<JournalRecord, { kind: "receipt"; format: "afw-journal/phase-1" }> =>
@@ -202,6 +267,9 @@ export class SupervisorCommitService implements CommitService {
 
     // Accumulate the checked diffs onto the integration base with real 3-way merges;
     // any overlap or additional change is a conflict that blocks the merge.
+    const header = rows[0];
+    if (!header || !("runId" in header)) throw new Error("Missing merge run");
+    const expectedTree = expectedMergeTree(this.repository, integrationBase, commits, header.runId);
     const env = committerEnv();
     let accumulator = integrationBase;
     for (const commit of commits) {
@@ -211,6 +279,8 @@ export class SupervisorCommitService implements CommitService {
       accumulator = gitOrThrow(this.repository, ["commit-tree", mergedTree, "-p", accumulator, "-m", "afw merge step"], env);
     }
     const mergedTree = gitOrThrow(this.repository, ["rev-parse", `${accumulator}^{tree}`]);
+
+    if (mergedTree !== expectedTree) throw new Error("Merge tree differs from the approved changes");
 
     // The merge commit's parents are the integration base and exactly the selected commits.
     const parents = ["-p", integrationBase, ...commits.flatMap(commit => ["-p", commit])];

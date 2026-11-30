@@ -10,10 +10,13 @@
 //         candidate (scope-denied), before the checker even runs.
 //   F49 — the receipt is derived by the trusted side, independent of worker claims.
 
+import { logicalCallIdentity, effectIdentity } from "../src/journal/identities.ts";
+import { Journal } from "../src/journal/journal.ts";
+import type { JournalRecord } from "@afw/schemas";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { suitesRoot } from "./helpers.ts";
 import { TrustedWriterVerification } from "../src/writer-verification.ts";
@@ -77,19 +80,45 @@ function buildCandidate(repo: string, base: string, files: Record<string, string
 const ids = { runId: "run-wv", opId: "run-wv-op0", attemptId: "run-wv-at0" };
 
 function assignmentFor(base: string, permitted: OperationAssignment["permitted"], checkerDigest = digest("checker")): OperationAssignment {
-  return {
+  const assignment = {
     ...ids, branch: "assigned", expectedBase: base, permitted,
     checker: { id: "check-answer", revision: 1, digest: checkerDigest },
     inputDigest: digest("inputs"), deadlineAt: Date.now() + 600000,
   };
+  assignment.inputDigest = Journal.inputDigest(digest({}), dispatchFor(assignment));
+  return assignment;
 }
 
-function candidateFor(repo: string, base: string, files: Record<string, string | null>, value: string): CandidateCapture {
+function candidateFor(repo: string, base: string, files: Record<string, string | null>, value: CandidateCapture["payload"]["value"]): CandidateCapture {
   const built = buildCandidate(repo, base, files);
   return { ...ids, candidateId: built.candidateId, tree: built.tree, expectedBase: base, fullDiffDigest: built.fullDiffDigest, payload: { value, digest: digest(value) } };
 }
 
 /** A stub checker runner with an injected outcome, to isolate the scope/receipt logic. */
+const writerGrant: Extract<JournalRecord, { kind: "dispatch"; format: string }>["resolvedGrant"] = { level: "workspace-write", network: "off", tools: { allow: [], deny: [] }, enforcement: { filesystem: "os-sandbox" } };
+function dispatchFor(a: OperationAssignment) {
+  const position = { parentPath: "root", callSite: "0", occurrence: 0 };
+  return { ...ids, kind: "dispatch", format: "afw-journal/phase-1",
+    callIdentity: logicalCallIdentity(position), effectIdentity: effectIdentity(a.runId, position, 0),
+    driver: "fixture", route: "local", driverVersion: "1", effort: "low", model: "local",
+    prompt: "inspect artifact", options: { schema: true }, attachments: [],
+    worktree: { path: "checkout", owner: a.runId, baseCommit: a.expectedBase },
+    resolvedGrant: writerGrant, outputSource: "native", deadlineAt: a.deadlineAt,
+    admissionOrder: 0, inputDigest: a.inputDigest, assignment: a,
+  } as Extract<JournalRecord, { kind: "dispatch"; format: string }>;
+}
+function checkpoint(repo: string, assignment: OperationAssignment, candidate: CandidateCapture): Journal {
+  const directory = mkdtempSync(path.join(suitesRoot(), "wv-checkpoint-"));
+  const journal = new Journal(path.join(directory, "journal.jsonl"), repo);
+  journal.append({ format: "afw-journal/phase-1", kind: "run-open", runId: ids.runId,
+    script: { id: "entry", hash: digest("script") }, args: {}, argsIdentity: digest({}),
+    callerGrant: writerGrant, projectPolicy: writerGrant, resolvedGrant: writerGrant,
+    runCapabilityDigest: digest("binding"), budget: { mode: "standalone", total: 100, identity: ids.runId } });
+  journal.append(dispatchFor(assignment));
+  journal.append({ ...ids, kind: "writer-fenced", format: "afw-journal/phase-1", observation: "terminated", evidenceDigest: digest("fixture exit") });
+  journal.append({ ...candidate, kind: "candidate", format: "afw-journal/phase-1" });
+  return journal;
+}
 class StubChecker implements CheckerRunner {
   seen: CheckerInvocation | undefined;
   constructor(private readonly produce: (inv: CheckerInvocation) => CheckerResult) {}
@@ -105,7 +134,7 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const checker = new StubChecker(() => passResult({ checked: "answer.txt", lines: 1 }));
     const verification = new TrustedWriterVerification(repo, checker);
 
-    const verdict = await verification.verify(assignment, candidate);
+    const verdict = await verification.verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("pass");
     if (verdict.verdict !== "pass") throw new Error("unreachable");
     // The checker ran against the candidate view (never the worker's checkout).
@@ -129,7 +158,7 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const checker = new StubChecker(() => failResult(1, { reason: "assertion-failed" }));
     const verification = new TrustedWriterVerification(repo, checker);
 
-    const verdict = await verification.verify(assignment, candidate);
+    const verdict = await verification.verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("checker-failed");
     if (verdict.verdict === "pass") throw new Error("a failing checker must not pass");
     expect(verdict.denial.outcome).toBe("checker-failed");
@@ -145,7 +174,7 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const checker = new StubChecker(() => { ran = true; return passResult({}); });
     const verification = new TrustedWriterVerification(repo, checker);
 
-    const verdict = await verification.verify(assignment, candidate);
+    const verdict = await verification.verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("scope-denied");
     if (verdict.verdict === "pass") throw new Error("an out-of-scope file must not pass");
     expect(verdict.denial.outcome).toBe("scope-denied");
@@ -158,17 +187,15 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
     const candidate = candidateFor(repo, base, { "answer.txt": "four\n", "seed.txt": "tampered\n" }, "four");
     const verification = new TrustedWriterVerification(repo, new StubChecker(() => passResult({})));
-    const verdict = await verification.verify(assignment, candidate);
+    const verdict = await verification.verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("scope-denied");
   });
 
-  test("a tampered candidate (full diff digest mismatch) is unverified", async () => {
+  test("a tampered candidate (full diff digest mismatch) cannot enter the checkpoint", () => {
     const { repo, base } = initRepo();
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
     const candidate = { ...candidateFor(repo, base, { "answer.txt": "four\n" }, "four"), fullDiffDigest: digest("tampered") };
-    const verification = new TrustedWriterVerification(repo, new StubChecker(() => passResult({})));
-    const verdict = await verification.verify(assignment, candidate);
-    expect(verdict.verdict).toBe("unverified");
+    expect(() => checkpoint(repo, assignment, candidate)).toThrow(/full diff/);
   });
 
   test("a missing or unpinned checker is unverified via the process runner", async () => {
@@ -176,7 +203,7 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
     const candidate = candidateFor(repo, base, { "answer.txt": "four\n" }, "four");
     const missing = new ProcessCheckerRunner({ resolve: () => ({ command: undefined }) });
-    const verdict = await new TrustedWriterVerification(repo, missing).verify(assignment, candidate);
+    const verdict = await new TrustedWriterVerification(repo, missing).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("unverified");
   });
 
@@ -189,32 +216,78 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }], digest("not-the-program"));
     const candidate = candidateFor(repo, base, { "answer.txt": "four\n" }, "four");
     const runner = new ProcessCheckerRunner({ resolve: () => ({ command: checkerPath }) });
-    const verdict = await new TrustedWriterVerification(repo, runner).verify(assignment, candidate);
+    const verdict = await new TrustedWriterVerification(repo, runner).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("unverified");
     rmSync(checkerDir, { recursive: true, force: true });
   });
 
-  test("the process checker runner runs a real pinned checker against the candidate view and passes", async () => {
+
+  test("the shipped proof checker binds the payload and artifact bytes", async () => {
     const { repo, base } = initRepo();
-    const checkerDir = mkdtempSync(path.join(suitesRoot(), "wv-checker-"));
-    const checkerPath = path.join(checkerDir, "check.mjs");
-    const program = [
-      'import { existsSync } from "node:fs";',
-      'const args = process.argv.slice(2);',
-      'const artifact = args[args.indexOf("--artifact") + 1];',
-      'const ok = existsSync(artifact + "/answer.txt");',
-      'process.stdout.write(JSON.stringify({ outcome: ok ? "pass" : "fail", evidenceLevel: "verified", revision: 1, digest: "sha-256:" + "0".repeat(64) }));',
-      'process.exit(ok ? 0 : 1);',
-      "",
-    ].join("\n");
-    writeFileSync(checkerPath, program);
-    const checkerDigest = "sha-256:" + createHash("sha256").update(require("node:fs").readFileSync(checkerPath)).digest("hex");
+    const program = path.resolve(import.meta.dir, "../../../plugins/afw/packs/proof/playbooks/line-count/scripts/check.mjs");
+    const artifact = "one\ntwo\n";
+    const checkerDigest = "sha-256:" + createHash("sha256").update(readFileSync(program)).digest("hex");
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }], checkerDigest);
-    const candidate = candidateFor(repo, base, { "answer.txt": "four\n" }, "four");
-    const runner = new ProcessCheckerRunner({ resolve: () => ({ command: checkerPath }) });
-    const verdict = await new TrustedWriterVerification(repo, runner).verify(assignment, candidate);
-    expect(verdict.verdict).toBe("pass");
-    rmSync(checkerDir, { recursive: true, force: true });
+    const runner = new ProcessCheckerRunner({ resolve: () => ({ command: program }) });
+    for (const lines of [2, 3]) {
+      const candidate = candidateFor(repo, base, { "answer.txt": artifact }, { lines });
+      const verdict = await new TrustedWriterVerification(repo, runner).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
+      expect(verdict.verdict).toBe(lines === 2 ? "pass" : "checker-failed");
+      if (verdict.verdict === "pass") {
+        expect(verdict.receipt.checkerOutcome.evidence).toMatchObject({ report: {
+          digest: "sha-256:" + createHash("sha256").update(artifact).digest("hex"),
+        } });
+      }
+    }
+  });
+
+  test.each(["deadline", "null", "write", "diff"])("the pinned checker handles %s evidence through the real process", async kind => {
+    const { repo, base } = initRepo();
+    const checkerPath = path.join(repo, "inspect.mjs");
+    const program = kind === "deadline" ? "setTimeout(() => process.exit(0), 1500)" :
+      kind === "null" ? "console.log('null')" : [
+        'import { readFileSync, writeFileSync, statSync } from "node:fs";',
+        'import { createHash } from "node:crypto";',
+        'const arg = process.argv[process.argv.indexOf("--artifact") + 1]; const artifact = statSync(arg).isDirectory() ? arg + "/answer.txt" : arg;',
+        kind === "write" ? 'writeFileSync(artifact, "changed by checker");' :
+          'if (!readFileSync(process.env.AFW_CHECKER_DIFF_V1, "utf8").includes("-seed")) process.exit(3);',
+        'console.log(JSON.stringify({outcome:"pass", evidenceLevel:"verified", revision:1, input:process.argv[process.argv.indexOf("--input")+1], artifact, diff:process.env.AFW_CHECKER_DIFF_V1, digest:"sha-256:"+createHash("sha256").update(readFileSync(artifact)).digest("hex")}));',
+      ].join("\n");
+    writeFileSync(checkerPath, program);
+    const hash = "sha-256:" + createHash("sha256").update(program).digest("hex");
+    const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }, { path: "seed.txt", kinds: ["delete"] }], hash);
+    const runner = new ProcessCheckerRunner({ resolve: () => ({ command: checkerPath, artifact: "answer.txt" }), timeoutMs: kind === "deadline" ? 100 : 3000 });
+    const candidate = candidateFor(repo, base, { "answer.txt": "replacement\n", "seed.txt": null }, "value");
+    const start = performance.now();
+    const verdict = await new TrustedWriterVerification(repo, runner).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
+    if (kind === "deadline") expect(performance.now() - start).toBeLessThan(1300);
+    expect(verdict.verdict).toBe(kind === "diff" ? "pass" : "checker-failed");
+    if (kind === "diff" && verdict.verdict === "pass") {
+      const { report } = verdict.receipt.checkerOutcome.evidence as { report: { input: string; artifact: string; diff: string } };
+      const scratchParent = path.resolve(process.env.AFW_WORK_ROOT!, "tmp", ids.runId);
+      for (const file of [report.input, report.artifact, report.diff]) {
+        expect(path.relative(scratchParent, file).split(path.sep)[0]).toStartWith("checker-");
+      }
+    }
+    if (kind === "null" && verdict.verdict !== "pass") expect(verdict.denial.evidence).toMatchObject({ reason: "invalid-checker-report" });
+    expect(git(repo, ["show", candidate.candidateId + ":answer.txt"])).toBe("replacement");
+  });
+  test("a deletion-only checker reads the approved preimage and the complete diff", async () => {
+    const { repo, base } = initRepo();
+    const command = path.join(repo, "verify-removal.mjs");
+    const program = [
+      'import { readFileSync } from "node:fs";',
+      'import { createHash } from "node:crypto";',
+      'const bytes = readFileSync(process.argv[process.argv.indexOf("--artifact")+1]);',
+      'if (!readFileSync(process.env.AFW_CHECKER_DIFF_V1, "utf8").includes("-seed")) process.exit(1);',
+      'console.log(JSON.stringify({ outcome:"pass", evidenceLevel:"verified", revision:1, digest:"sha-256:"+createHash("sha256").update(bytes).digest("hex") }));',
+    ].join("\n");
+    writeFileSync(command, program);
+    const assignment = assignmentFor(base, [{ path: "seed.txt", kinds: ["delete"] }], "sha-256:" + createHash("sha256").update(program).digest("hex"));
+    const candidate = candidateFor(repo, base, { "seed.txt": null }, "removed");
+    const checker = new ProcessCheckerRunner({ resolve: () => ({ command }) });
+    const verified = await new TrustedWriterVerification(repo, checker).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
+    expect(verified.verdict).toBe("pass");
   });
 
   test("unverifiedResult and failResult digest their own evidence", () => {

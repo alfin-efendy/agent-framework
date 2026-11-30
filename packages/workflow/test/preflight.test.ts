@@ -137,3 +137,14 @@ describe("static preflight: lexical binding resolution", () => {
     );
   });
 });
+
+test("the frozen workflow workspace pins the parser that actually evaluates preflight", async () => {
+  const manifest = await Bun.file(new URL("../package.json", import.meta.url)).json();
+  const lock = Bun.JSONC.parse(await Bun.file(new URL("../../../bun.lock", import.meta.url)).text()) as {
+    workspaces: { "packages/workflow": { dependencies: { typescript?: string } } };
+  };
+  const parser = await import("typescript");
+  expect(lock.workspaces["packages/workflow"].dependencies.typescript).toBe(manifest.dependencies.typescript);
+  expect(parser.version).toBe(manifest.dependencies.typescript);
+  expect(preflightScript("export function run(){return 1}").ok).toBe(true);
+});

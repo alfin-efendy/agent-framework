@@ -133,7 +133,7 @@ export class ClaudeCliDriver implements AgentDriver {
         return this.failure(
           req,
           makeErrorEnvelope({
-            code: "native-result-invalid",
+            code: "result-invalid",
             message: `the native structured result failed host validation: ${validation.error}`,
             remediation: "tighten the prompt or schema so the result conforms",
             retriable: true,

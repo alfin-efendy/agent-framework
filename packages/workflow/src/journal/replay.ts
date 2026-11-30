@@ -12,6 +12,10 @@
 // concurrent results are released in their recorded settlement order.
 
 import type { JournalRecord } from "@afw/schemas";
+import { isDeepStrictEqual } from "node:util";
+import type { BudgetLedger } from "../budget/ledger.ts";
+import { BudgetRefusalError } from "../budget/errors.ts";
+import type { AdmissionRequest } from "../contracts/admission.ts";
 import { replayBudgetObservations } from "../contracts/budget-authority.ts";
 import type { CommitReceipt, PublishedCandidate } from "../contracts/commit-service.ts";
 
@@ -55,6 +59,8 @@ export interface ReplayPlan {
   readonly firstDivergenceCallIdentity?: string;
   /** Committed writers (publication durable) in the invalidated suffix: dependent work blocks. */
   readonly blockedOps: readonly string[];
+  /** All affected publications, including retries of the same logical operation. */
+  readonly blockedPublications: readonly PublishedCandidate[];
   /** The reusable call identities in recorded settlement order. */
   readonly settlementOrder: readonly string[];
 }
@@ -62,17 +68,15 @@ export interface ReplayPlan {
 interface RecordedDispatch {
   readonly dispatch: Row<"dispatch">;
   settle?: Row<"settle">;
-  committed: boolean;
+  publication?: PublishedCandidate;
 }
 
 /** Index the tagged journal by its recorded dispatches, settlements and publications. */
 function indexAttempts(records: readonly JournalRecord[]): Map<string, RecordedDispatch> {
-  const byCall = new Map<string, RecordedDispatch>();
   const byAttempt = new Map<string, RecordedDispatch>();
   for (const row of records) {
     if (!isTagged(row) || row.kind !== "dispatch") continue;
-    const entry: RecordedDispatch = { dispatch: row, committed: false };
-    byCall.set(row.callIdentity, entry);
+    const entry: RecordedDispatch = { dispatch: row };
     byAttempt.set(row.attemptId, entry);
   }
   for (const row of records) {
@@ -82,10 +86,10 @@ function indexAttempts(records: readonly JournalRecord[]): Map<string, RecordedD
       if (entry) entry.settle = row;
     } else if (row.kind === "publication") {
       const entry = byAttempt.get(row.attemptId);
-      if (entry) entry.committed = true;
+      if (entry) entry.publication = stripTag(row);
     }
   }
-  return byCall;
+  return byAttempt;
 }
 
 /** True only for a settlement that produced a cacheable success value. */
@@ -103,21 +107,26 @@ function isCacheableSuccess(settle: Row<"settle"> | undefined): boolean {
 export function planReplay(records: readonly JournalRecord[], current: readonly CurrentCall[]): ReplayPlan {
   const indexed = indexAttempts(records);
   const recorded = [...indexed.values()].sort((left, right) => left.dispatch.admissionOrder - right.dispatch.admissionOrder);
-  const currentByCall = new Map(current.map(call => [call.callIdentity, call]));
+  const seen = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const { dispatch } of recorded) {
+    if (seen.has(dispatch.callIdentity)) ambiguous.add(dispatch.callIdentity);
+    seen.add(dispatch.callIdentity);
+  }
 
   const reusable: ReusedCall[] = [];
   let firstDivergenceCallIdentity: string | undefined;
   let diverged = false;
-  const blockedOps: string[] = [];
+  const blockedPublications: PublishedCandidate[] = [];
 
-  for (const entry of recorded) {
+  for (const [index, entry] of recorded.entries()) {
     const { dispatch } = entry;
     if (diverged) {
-      if (entry.committed) blockedOps.push(dispatch.opId);
+      if (entry.publication) blockedPublications.push(entry.publication);
       continue;
     }
-    const cur = currentByCall.get(dispatch.callIdentity);
-    const eligible = !!cur &&
+    const cur = current[index];
+    const eligible = !!cur && cur.callIdentity === dispatch.callIdentity && !ambiguous.has(cur.callIdentity) &&
       cur.inputDigest === dispatch.inputDigest &&
       cur.driver === dispatch.driver &&
       cur.driverVersion === dispatch.driverVersion &&
@@ -126,7 +135,7 @@ export function planReplay(records: readonly JournalRecord[], current: readonly 
     if (!eligible) {
       diverged = true;
       firstDivergenceCallIdentity = dispatch.callIdentity;
-      if (entry.committed) blockedOps.push(dispatch.opId);
+      if (entry.publication) blockedPublications.push(entry.publication);
       continue;
     }
     const settle = entry.settle!;
@@ -140,11 +149,13 @@ export function planReplay(records: readonly JournalRecord[], current: readonly 
     });
   }
 
+  if (!diverged && current.length > recorded.length) firstDivergenceCallIdentity = current[recorded.length]?.callIdentity;
   reusable.sort((left, right) => left.settlementOrder - right.settlementOrder);
   return {
     reusable,
     ...(firstDivergenceCallIdentity !== undefined ? { firstDivergenceCallIdentity } : {}),
-    blockedOps,
+    blockedOps: blockedPublications.map(entry => entry.opId),
+    blockedPublications,
     settlementOrder: reusable.map(call => call.callIdentity),
   };
 }
@@ -154,25 +165,109 @@ export function budgetObservationsInOrder(records: readonly JournalRecord[]): re
   return records.flatMap(row => isTagged(row) && row.kind === "budget-observation" ? [row.observation] : []);
 }
 
-/**
- * Feed the recorded budget observations through a fresh ledger to reproduce the
- * accounting state at the end of the cached prefix. Throws on an out-of-order or
- * inconsistent observation stream, exactly as the owner would on append — so a
- * script that branched on `spent()`/`remaining()` reproduces the branch and the
- * live ledger applies only to new work (fixtures F30, F44).
- */
-export function replayBudget(records: readonly JournalRecord[]): { spent: number; reserved: number; outstandingSources: readonly string[] } {
+/** W4 supplies one owner across the run tree and the authoritative live turn ledger.
+ * Its read decision must reflect the receiver's current grant, including for cached writers. */
+export interface BudgetReplayOwner {
+  readonly ledger: BudgetLedger;
+  readonly generation: string;
+  readonly current: readonly CurrentCall[];
+  ownsRun(runId: string): boolean;
+  authorizeRead(call: Readonly<Omit<ReusedCall, "value">>): boolean;
+}
+
+type Observation = Row<"budget-observation">["observation"];
+type ReplayEvent = Extract<Observation, { kind: "read" | "admission-refused" | "reservation" }>
+  | { kind: "result"; call: ReusedCall };
+
+export function replayBudget(records: readonly JournalRecord[], owner: BudgetReplayOwner) {
   const header = records[0];
   if (!header || header.kind !== "run-open" || !isTagged(header) || !header.budget) {
     throw new Error("The journal has no budget ledger binding to replay");
   }
-  return replayBudgetObservations(header.budget.mode, header.budget.total, budgetObservationsInOrder(records));
+  const { mode, identity, total } = header.budget;
+  const observations = budgetObservationsInOrder(records);
+  replayBudgetObservations(mode, total, observations);
+  const ledger = owner.ledger;
+  if (!owner.generation?.trim() || !owner.ownsRun(header.runId) || ledger.identity !== identity || ledger.mode !== mode ||
+      ledger.total !== total || !isDeepStrictEqual(ledger.observations().slice(0, observations.length), observations)) {
+    throw new Error("Replay requires the authoritative ledger containing this journal prefix");
+  }
+  const plan = planReplay(records, owner.current);
+  const unreleasedPublications = new Set(records.flatMap(row =>
+    isTagged(row) && row.kind === "publication" ? [row.attemptId] : []));
+  const hits = new Map(plan.reusable.map(call => [call.attemptId, call]));
+  const cachedOps = new Set(plan.reusable.map(call => call.opId));
+  const events: ReplayEvent[] = [];
+  for (const row of records) {
+    if (!isTagged(row)) continue;
+    if (row.kind === "dispatch" && !hits.has(row.attemptId)) break;
+    if (row.kind === "settle") {
+      const call = hits.get(row.attemptId);
+      if (call) events.push({ kind: "result", call: structuredClone(call) });
+    }
+    if (row.kind !== "budget-observation") continue;
+    const event = row.observation;
+    if (event.kind === "reservation" && owner.ownsRun(event.runId) && !cachedOps.has(event.opId)) break;
+    if (event.kind === "read" || ((event.kind === "admission-refused" || event.kind === "reservation") && owner.ownsRun(event.runId))) {
+      events.push(structuredClone(event));
+    }
+  }
+  let cursor = 0;
+  let live = false;
+  function handoff(): void {
+    if (live) return;
+    cursor = events.length;
+    if (unreleasedPublications.size) throw new Error("Invalidated published writers require explicit resolution");
+    ledger.cachedToLive(owner.generation);
+    live = true;
+  }
+  function read(metric: "spent" | "remaining"): number {
+    const event = events[cursor];
+    if (event?.kind === "read" && event.metric === metric) {
+      cursor++;
+      if ("fault" in event && event.fault) throw new Error(event.fault);
+      return event.value ?? Infinity;
+    }
+    handoff();
+    return ledger[metric]();
+  }
+  return {
+    spent: () => read("spent"),
+    remaining: () => read("remaining"),
+    requireAdmission(req: AdmissionRequest): number | null {
+      if (!owner.ownsRun(req.runId)) throw new Error("Run outside replay owner");
+      const event = events[cursor];
+      if (event && (event.kind === "reservation" || event.kind === "admission-refused") &&
+          event.runId === req.runId && event.opId === req.opId && event.route === req.route &&
+          (event.kind === "reservation" ? event.amount : event.outputTokenCap ?? null) === (req.outputTokenCap ?? null)) {
+        cursor++;
+        if (event.kind === "admission-refused") throw new BudgetRefusalError(event.reason);
+        return event.amount;
+      }
+      handoff();
+      return ledger.requireAdmission(req);
+    },
+    releaseResult(attemptId: string): ReusedCall | undefined {
+      const event = events[cursor];
+      if (event?.kind === "result" && event.call.attemptId === attemptId) {
+        const { value: _value, ...binding } = event.call;
+        if (!owner.authorizeRead(binding)) throw new Error("grant-denied");
+        cursor++;
+        unreleasedPublications.delete(attemptId);
+        return structuredClone(event.call);
+      }
+      handoff();
+      return undefined;
+    },
+    handoff,
+  };
 }
 
 /** The local crash-recovery decision for one writer attempt (spec 7.3, fixture F41). */
 export type EffectRecovery =
   | { readonly action: "done"; readonly receipt: CommitReceipt; readonly publication: PublishedCandidate; readonly backendHandle?: Row<"handle-checkpoint">["backendHandle"] }
   | { readonly action: "promote"; readonly receipt: CommitReceipt }
+  | { readonly action: "record-publication"; readonly receipt: CommitReceipt }
   | { readonly action: "verify"; readonly candidate: Omit<Row<"candidate">, "kind" | "format"> }
   | { readonly action: "block"; readonly reason: string };
 
@@ -238,11 +333,15 @@ export function recoverWrittenEffect(
     };
   }
 
-  if (revoked && !receipt) return { action: "block", reason: "the attempt was revoked before a passing receipt" };
+  if (revoked) return { action: "block", reason: "the writer attempt was revoked" };
+  const denial = records.find((row): row is Row<"verification-denied"> => mine(row) && row.kind === "verification-denied");
+  if (denial) return { action: "block", reason: denial.outcome };
 
   const tip = context.refTip?.(assignment.branch);
 
   if (receipt) {
+    if (tip === receipt.candidateId) return { action: "record-publication", receipt: stripTag(receipt) };
+    if (context.refTip && tip === undefined) return { action: "block", reason: "the assigned ref is missing" };
     // A passing receipt is durable but no publication record exists yet.
     if (now >= dispatch.deadlineAt) return { action: "block", reason: "the operation deadline expired before promotion" };
     if (tip !== undefined && tip !== assignment.expectedBase && tip !== receipt.candidateId) {
@@ -252,6 +351,7 @@ export function recoverWrittenEffect(
   }
 
   if (candidate) {
+    if (now >= dispatch.deadlineAt) return { action: "block", reason: "the operation deadline expired before verification" };
     if (tip !== undefined && tip !== assignment.expectedBase) {
       return { action: "block", reason: "the assigned ref advanced before a passing receipt" };
     }

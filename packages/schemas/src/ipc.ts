@@ -170,9 +170,12 @@ function checkedFrame(v: unknown): IpcFrame {
   throw new Error("invalid IPC envelope");
 }
 
+export const MAX_IPC_PAYLOAD_BYTES = 8 * 1024 * 1024;
+
 /** Big-endian payload length followed by exactly one UTF-8 JSON envelope. */
 export function encodeIpcFrame(frame: IpcFrame): Uint8Array {
   const json = JSON.stringify(frame);
+  if (Buffer.byteLength(json) > MAX_IPC_PAYLOAD_BYTES) throw new Error("oversized IPC frame");
   checkedFrame(JSON.parse(json));
   const body = new TextEncoder().encode(json);
   const bytes = new Uint8Array(4 + body.length);
@@ -181,7 +184,7 @@ export function encodeIpcFrame(frame: IpcFrame): Uint8Array {
   return bytes;
 }
 export function decodeIpcFrame(bytes: Uint8Array): IpcFrame {
-  if (bytes.length < 4 || new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) !== bytes.length - 4) {
+  if (bytes.length < 4 || bytes.length - 4 > MAX_IPC_PAYLOAD_BYTES || new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) !== bytes.length - 4) {
     throw new Error("invalid IPC frame length");
   }
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(4));

@@ -219,6 +219,7 @@ reason: ("budget-exhausted" | "telemetry-incomplete" | "telemetry-unknown" | "ca
 treeId: string
 runId: string
 opId: string
+route?: string
 outputTokenCap?: number
 }
 /**
@@ -706,7 +707,18 @@ payload: Payload
 }
 export interface Payload {
 value: JsonValue
+resultToolReceipt?: ResultToolReceipt1
 digest: string
+}
+export interface ResultToolReceipt1 {
+/**
+ * The single accepted attempt the result-tool submission was bound to (section 9.7).
+ */
+attemptId: string
+/**
+ * SHA-256 over the accepted output bytes.
+ */
+outputDigest: string
 }
 export interface CommitReceiptFields {
 runId: string
@@ -795,6 +807,7 @@ kind: "cached-to-live"
  * Position in the ordered observation sequence visible to the script (section 6.4).
  */
 order: number
+generation?: string
 }
 export interface Reservation {
 kind: "reservation"
@@ -805,6 +818,7 @@ order: number
 treeId: string
 runId: string
 opId: string
+route?: string
 amount: (number | null)
 }
 export interface Release {

@@ -27,7 +27,7 @@ import { BudgetState } from "@afw/schemas";
 import { SharedAdmissionAuthority } from "../contracts/budget-authority.ts";
 import type {
   AdmissionAuthority, AdmissionDecision, AdmissionOptions, AdmissionRequest,
-  BudgetMode, BudgetObservation, BudgetOperation, SourceReading,
+  BudgetMode, BudgetObservation, BudgetOperation,
 } from "../contracts/admission.ts";
 import { BudgetRefusalError } from "./errors.ts";
 
@@ -52,14 +52,14 @@ export class BudgetLedger implements AdmissionAuthority {
   constructor(private readonly options: AdmissionOptions) {
     this.mode = options.mode;
     this.total = options.total;
-    this.authority = new SharedAdmissionAuthority(options);
+    this.authority = new SharedAdmissionAuthority(options, true);
   }
 
   // --- AdmissionAuthority, delegated to the wave-1 shared authority ---
 
   admit(req: AdmissionRequest): AdmissionDecision { return this.authority.admit(req); }
-  debit(evidence: unknown): void { this.authority.debit(evidence); }
-  reconcile(evidence: unknown): void { this.authority.reconcile(evidence); }
+  debit(evidence: unknown) { return this.authority.debit(evidence); }
+  reconcile(evidence: unknown) { return this.authority.reconcile(evidence); }
   faultSource(source: string): string { return this.authority.faultSource(source); }
   release(op: BudgetOperation): void { this.authority.release(op); }
 
@@ -85,16 +85,21 @@ export class BudgetLedger implements AdmissionAuthority {
   }
 
   /** Charge an authenticated cumulative usage reading (debit-once per source, delta charging). */
-  charge(reading: SourceReading): void { this.authority.debit(reading); }
+  charge(reading: unknown) { return this.authority.debit(reading); }
+
+  /** Read a durable overrun disposition, including after a supervisor restart. */
+  capOverrun(op: BudgetOperation) { return this.authority.capOverrun(op); }
 
   /** Reconcile a faulted source with its authenticated counter, charging the missing delta once (spec 6.3). */
-  recover(reading: SourceReading): void { this.authority.reconcile(reading); }
+  recover(reading: unknown) { return this.authority.reconcile(reading); }
 
   /** Mark a source's telemetry incomplete (fail-closed), returning its fault id (spec 6.3). */
   fault(source: string): string { return this.authority.faultSource(source); }
 
   /** Record the cached-to-live transition before applying live work during replay (spec 6.4). */
-  cachedToLive(): void { this.authority.cachedToLive(); }
+  cachedToLive(generation: string): void { this.authority.cachedToLive(generation); }
+
+  get identity(): string { return this.options.identity; }
 
   // --- Non-recording projections for the run report and status card ---
 

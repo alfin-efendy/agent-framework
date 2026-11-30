@@ -232,7 +232,7 @@ export class AcpGenericDriver implements AgentDriver {
       return this.failure(
         req,
         makeErrorEnvelope({
-          code: "repair-extract-failed",
+          code: "result-invalid",
           message: "no JSON value could be extracted from the assistant text after repair",
           remediation: "re-prompt asking for a strict JSON response",
           retriable: true,

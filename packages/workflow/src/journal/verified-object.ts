@@ -18,6 +18,15 @@ export function fullDiffDigestOf(repository: string, base: string, commit: strin
   return "sha-256:" + createHash("sha256").update(candidateFullDiff(repository, base, commit)).digest("hex");
 }
 
+/** Bind the supervisor's complete fenced checkout inspection to the immutable base. */
+export function noChangeEvidenceDigest(repository: string, assignment: OperationAssignment, checkoutTree?: string): string {
+  const { runId, opId, attemptId, expectedBase: base } = assignment;
+  const baseTree = git(repository, "rev-parse", base + "^{tree}").toString().trim();
+  if (checkoutTree !== undefined && checkoutTree !== baseTree) throw new Error("Checkout differs from its assigned base");
+  const evidence = { runId, opId, attemptId, base, checkoutTree: baseTree, fullDiffDigest: fullDiffDigestOf(repository, base, base) };
+  return "sha-256:" + createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+}
+
 /**
  * Verify the candidate's immutable identity: exactly one parent (the expected
  * base), the recorded tree, and a full base-to-candidate diff that matches its
@@ -89,12 +98,11 @@ export function assignedRefTip(repository: string, branch: string): string | und
   }
 }
 
-/** Idempotent recovery also handles a crash between update-ref and the JSONL fsync. */
+/** Only a fresh, eligible promotion may CAS the recorded old value. */
 export function promoteCandidate(repository: string, receipt: CommitReceipt): void {
   const ref = "refs/heads/" + receipt.branch;
   git(repository, "check-ref-format", ref);
-  const tip = git(repository, "show-ref", "--verify", "--hash", ref).toString().trim();
-  if (tip !== receipt.candidateId) git(repository, "update-ref", ref, receipt.candidateId, receipt.expectedBase);
+  git(repository, "update-ref", ref, receipt.candidateId, receipt.expectedBase);
 }
 
 /** Verify immutable Git evidence and, for a published effect, the exact current tip. */

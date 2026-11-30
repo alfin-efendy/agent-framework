@@ -9,6 +9,9 @@ type BudgetOperation = Pick<Extract<BudgetObservation, {kind: "reservation"}>, "
 
 interface OperationState {
   treeId: string;
+  cap: number | null;
+  route?: string;
+  charged: number;
   held: number;
   released: boolean;
 }
@@ -31,7 +34,8 @@ export class BudgetState {
   order = 0;
   used = 0;
   held = 0;
-  live = false;
+  readonly liveGenerations = new Set<string | undefined>();
+  readonly disabledCapRoutes = new Set<string>();
   readonly slots = new Map<string, number>();
   readonly ops = new Map<string, OperationState>();
   readonly sources = new Map<string, SourceReading>();
@@ -49,11 +53,12 @@ export class BudgetState {
 
   get balance() { return this.total === null ? Infinity : Math.max(this.total - this.used, 0); }
 
-  refusal(tree: string, cap: number | null, aborted: boolean): AdmissionRefusal | undefined {
+  refusal(tree: string, cap: number | null, aborted: boolean, route?: string, requireCapRoute = false): AdmissionRefusal | undefined {
     if (this.fault) return this.fault;
     if (aborted) return "aborted";
     if ((this.slots.get(tree) ?? 0) >= PER_TREE_AGENT_CAP) return "agent-cap-exceeded";
     const available = this.balance - this.held;
+    if (cap !== null && ((requireCapRoute && !route?.trim()) || (route && this.disabledCapRoutes.has(route)))) return "call-budget-refused";
     if (cap !== null && (!Number.isSafeInteger(cap) || cap <= 0)) return "call-budget-refused";
     if (available <= 0) return "budget-exhausted";
     if (cap !== null && cap > available) return "call-budget-refused";
@@ -66,9 +71,10 @@ export class BudgetState {
       case "reservation": {
         const key = budgetOperationKey(event);
         const tree = id(event.treeId);
-        if (this.ops.has(key) || this.refusal(tree, event.amount, false)) throw new Error("Invalid admission");
+        if (this.ops.has(key) || this.refusal(tree, event.amount, false, event.route)) throw new Error("Invalid admission");
         this.slots.set(tree, (this.slots.get(tree) ?? 0) + 1);
-        this.ops.set(key, { treeId: tree, held: event.amount ?? 0, released: false });
+        this.ops.set(key, { treeId: tree, held: event.amount ?? 0, released: false, cap: event.amount, charged: 0,
+          ...(event.route !== undefined ? { route: id(event.route) } : {}) });
         this.held += event.amount ?? 0;
         break;
       }
@@ -99,6 +105,8 @@ export class BudgetState {
         if (event.opId !== undefined && event.runId !== undefined) {
           const op = this.ops.get(budgetOperationKey({ runId: event.runId, opId: event.opId }));
           if (!op || (op.released && event.amount > 0)) throw new Error("Source outside active operation");
+          op.charged += event.amount;
+          if (op.route && op.cap !== null && op.charged > op.cap) this.disabledCapRoutes.add(op.route);
           const converted = Math.min(event.amount, op.held);
           this.held -= converted;
           op.held -= converted;
@@ -121,13 +129,13 @@ export class BudgetState {
         }
         break;
       case "admission-refused": {
-        const reason = this.refusal(id(event.treeId), event.outputTokenCap ?? null, event.reason === "aborted");
+        const reason = this.refusal(id(event.treeId), event.outputTokenCap ?? null, event.reason === "aborted", event.route, event.reason === "call-budget-refused");
         if (reason !== event.reason || this.ops.has(budgetOperationKey(event))) throw new Error("Invalid admission refusal");
         break;
       }
       case "cached-to-live":
-        if (this.live) throw new Error("Duplicate cached-to-live transition");
-        this.live = true;
+        if (this.liveGenerations.has(event.generation)) throw new Error("Duplicate cached-to-live transition");
+        this.liveGenerations.add(event.generation);
         break;
       default: throw new Error("Unknown budget observation");
     }

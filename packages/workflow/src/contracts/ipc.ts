@@ -57,6 +57,17 @@ export interface IpcServerTransport {
   close(): Promise<void>;
 }
 
+/** Required by the Wave 4 supervisor and attach clients. The operating-system
+ * adapter authenticates the accepted peer and binds private handoff descriptors
+ * to that connection. The in-process test server cannot satisfy this interface. */
+export interface AddressableIpcTransport {
+  readonly kind: "os-local";
+  listen(handler: IpcRequestHandler): Promise<IpcEndpointInfo>;
+  /** Return an already connected client. Peer authentication belongs to this adapter. */
+  connect(endpoint: IpcEndpointInfo): Promise<IpcClientTransport>;
+  close(): Promise<void>;
+}
+
 /** Execute one framed request on its authenticated request channel. */
 export async function receiveIpcRequest(
   bytes: Uint8Array, channel: IpcRequestChannel, handler: IpcRequestHandler,

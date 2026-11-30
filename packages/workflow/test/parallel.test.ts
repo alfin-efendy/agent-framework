@@ -5,6 +5,7 @@
 // split (F19/F20): a pure batch dispatches no agent, while an over-cap agent
 // fan-out is bounded by the injected agent cap, not the item limit.
 
+import { createRedactor } from "@afw/compaction";
 import { describe, expect, test } from "bun:test";
 import { runSandbox, type AgentCall, type AgentReply, type SandboxHost } from "../src/sandbox/engine.ts";
 import { MAX_GROUP_ITEMS } from "../src/contracts/limits.ts";
@@ -20,6 +21,8 @@ function makeHost(responses: Record<string, Response> = {}, admitCap?: number) {
   const settleOrder: string[] = [];
   let admitted = 0;
   const host: SandboxHost = {
+    redactor: createRedactor(),
+
     async dispatch(call: AgentCall): Promise<AgentReply> {
       dispatched.push(call);
       const r = responses[call.prompt];

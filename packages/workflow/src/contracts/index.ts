@@ -38,7 +38,7 @@ export type {
   AdmissionDecision,
   AdmissionRefusal,
   BudgetMode,
-  BudgetObservation, BudgetOperation, AdmissionOptions, AdmissionStore, SourceReading,
+  BudgetObservation, BudgetOperation, CapOverrun, AdmissionOptions, AdmissionStore, SourceReading,
 } from "./admission.ts";
 
 // The supervisor-owned commit service and writer verification.
@@ -49,7 +49,7 @@ export type {
   PermittedChange,
   ChangeKind,
   CheckerIdentity,
-  CandidateCapture,
+  CandidateCapture, CaptureOutcome, WriterCompletion, WriterFenceWitness, WriterFenceSource,
   VerificationVerdict,
   CommitReceipt,
   CheckerEvidence, ValidatedPayload, PublishedCandidate,
@@ -65,6 +65,7 @@ export type {
 export { receiveIpcRequest } from "./ipc.ts";
 export type {
   IpcPresentation, IpcAuthority, IpcRequestChannel, IpcRequestContext,
+  AddressableIpcTransport,
   IpcClientTransport,
   IpcServerTransport,
   IpcRequest,

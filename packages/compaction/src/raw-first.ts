@@ -12,11 +12,15 @@
 //   - the capability-bound handle retrieves the complete recoverable original, and
 //     the compacted form is summary-first with that handle.
 //
-// The concrete store is the reference in-memory storage bound at the authenticated
-// receiver (`bindCompactionStore`); the real on-disk store wires in at composition
-// (W4-INT). Inputs are already credential-free admitted bytes — redaction happens
+// The receiver binds SQLite-backed storage (or the in-memory test store) through
+// bindCompactionStore. Inputs are already credential-free admitted bytes — redaction happens
 // at the boundary in `redactor.ts` before capture (see `captureAdmitted`).
 
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import type { RawBytes, RawHandle, CaptureBinding, ReadAuthority, RunCapability } from "./types.ts";
 import type { Redactor, RedactionOutcome } from "./redactor.ts";
 
@@ -150,12 +154,12 @@ function buildProjection(bytes: RawBytes, handle: RawHandle, compacted: boolean,
 function projectCapture(capture: Capture, fallbackProjector: Projector, options: CompactOptions = {}): Projection {
   const raw = capture.raw;
   const exitCode = options.exitCode;
-  if (options.keepInFull) return buildProjection(raw, capture.handle, false, exitCode);
+  if (options.keepInFull || (exitCode !== undefined && exitCode !== 0)) return buildProjection(raw, capture.handle, false, exitCode);
 
   const projector = options.projector ?? fallbackProjector;
   let candidate: RawBytes;
   try {
-    candidate = projector(raw);
+    candidate = new Uint8Array(projector(new Uint8Array(raw)));
   } catch {
     candidate = raw; // transform failed -> fall back to the raw
   }
@@ -188,11 +192,12 @@ export function createInMemoryCaptureStorage(options: CaptureStorageOptions = {}
   return {
     capture(raw: RawBytes, producer: CaptureBinding): Capture {
       // One operation: durable store + handle creation, before any projection.
-      const stored = raw.slice();
+      const stored = new Uint8Array(raw);
       const handle: RawHandle = { handle: newHandle() };
+      if (store.has(handle.handle)) throw new Error("raw handle collision");
       store.set(handle.handle, { raw: stored, producer: structuredClone(producer) });
       record("store", handle.handle);
-      return { producer: structuredClone(producer), handle, raw: stored };
+      return { producer: structuredClone(producer), handle, raw: new Uint8Array(stored) };
     },
     open(handle: RawHandle): RawBytes {
       const entry = store.get(handle.handle);
@@ -206,8 +211,44 @@ export function createInMemoryCaptureStorage(options: CaptureStorageOptions = {}
     },
     compact(capture: Capture, compactOptions?: CompactOptions): Projection {
       record("compact", capture.handle.handle);
-      return projectCapture(capture, fallbackProjector, compactOptions);
+      return projectCapture({ ...capture, raw: this.open(capture.handle) }, fallbackProjector, compactOptions);
     },
+  };
+}
+
+/** Store bytes, provenance and handle in one durable insert before publication. */
+export function createDurableCaptureStorage(runDirectory: string, options: CaptureStorageOptions = {}): CaptureStorage & { close(): void } {
+  const directory = realpathSync(runDirectory);
+  const suffix = relative(resolveWorkRoot().workRoot, directory);
+  if (!suffix || isAbsolute(suffix) || suffix === ".." || suffix.startsWith(".." + sep)) throw new Error("invalid capture directory");
+  const file = join(directory, "captures.sqlite");
+  if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("redirected capture database");
+  const db = new Database(file, { create: true });
+  db.exec("PRAGMA synchronous=FULL");
+  db.exec("CREATE TABLE IF NOT EXISTS captures (handle TEXT PRIMARY KEY, raw BLOB NOT NULL, producer TEXT NOT NULL)");
+  const insert = db.prepare("INSERT INTO captures(handle, raw, producer) VALUES (?, ?, ?)");
+  const read = db.prepare<{ raw: Uint8Array }, [string]>("SELECT raw FROM captures WHERE handle=?");
+  const origin = db.prepare<{ producer: string }, [string]>("SELECT producer FROM captures WHERE handle=?");
+  return {
+    capture(raw, producer) {
+      const handle = { handle: options.newHandle?.() ?? randomUUID() };
+      const copy = new Uint8Array(raw);
+      insert.run(handle.handle, copy, JSON.stringify(producer));
+      return { handle, raw: copy, producer: structuredClone(producer) };
+    },
+    open(handle) {
+      const result = read.get(handle.handle);
+      if (!result) throw new Error("raw handle not found");
+      return new Uint8Array(result.raw);
+    },
+    producer(handle) {
+      const row = origin.get(handle.handle);
+      return row ? JSON.parse(row.producer) as CaptureBinding : undefined;
+    },
+    compact(capture, compactOptions) {
+      return projectCapture({ ...capture, raw: this.open(capture.handle) }, options.projector ?? defaultProjector, compactOptions);
+    },
+    close() { db.close(); },
   };
 }
 

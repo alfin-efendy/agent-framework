@@ -12,7 +12,7 @@
 export { FrameDecoder, decodeIpcFrame, encodeIpcFrame } from "./framing.ts";
 export type { IpcFrame } from "./framing.ts";
 
-export { localPeer, localUser } from "./identity.ts";
+export { localUser } from "./identity.ts";
 export type { ServerAuthenticator } from "./identity.ts";
 
 export { serveFramedRequest } from "./session.ts";
@@ -20,3 +20,17 @@ export type { RequestLink } from "./session.ts";
 
 export { createInProcessServer } from "./in-process.ts";
 export type { InProcessServer, InProcessServerConfig, InProcessClientOptions } from "./in-process.ts";
+
+import type { AddressableIpcTransport, IpcClientTransport } from "../contracts/ipc.ts";
+import type { RunRegistryReader } from "../contracts/run-registry.ts";
+
+/** Dial the address published by the supervisor. Wave 4 supplies the OS transport. */
+export async function attachRegisteredRun(registry: RunRegistryReader, runId: string,
+  transport: AddressableIpcTransport | undefined): Promise<IpcClientTransport> {
+  if (transport?.kind !== "os-local") throw new Error("An OS-backed local transport is required");
+  const entry = await registry.get(runId);
+  if (!entry || !entry.controlAddress || entry.controlAddress.startsWith("afw-ipc-inproc:")) {
+    throw new Error("Run has no addressable control endpoint");
+  }
+  return transport.connect({ address: entry.controlAddress });
+}

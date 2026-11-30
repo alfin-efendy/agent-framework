@@ -31,6 +31,8 @@
 // (the test double in unit tests; the real Job Object boundary on the Windows
 // acceptance runner, task T11).
 
+import { createRedactor, type Redactor } from "@afw/compaction";
+import { PER_TREE_AGENT_CAP } from "../contracts/limits.ts";
 import { isRunId } from "@afw/schemas";
 import { registryRoot, runDir } from "../contracts/run-registry.ts";
 import {
@@ -130,6 +132,8 @@ export interface CallProfile {
 
 /** Options to construct a supervisor. */
 export interface SupervisorOptions {
+  /** Receiver-owned secrets known before the run request is admitted. */
+  readonly credentialSeeds?: readonly string[];
   /** The external work root run state resolves under. */
   readonly workRoot: string;
   /** The drivers available by id. */
@@ -295,6 +299,7 @@ interface RunState {
   readonly worktree: WorktreeBinding;
   readonly observed: ObservedState;
   /** Redact every run secret from a diagnostic before it is journaled or returned. */
+  readonly redactor: Redactor;
   readonly redact: (text: string) => string;
 }
 
@@ -445,6 +450,11 @@ export class Supervisor {
     projectPolicy: Grant | string,
     replay?: { records: JournalRecord[] },
   ): Promise<RunResult> {
+    const known = [...(this.opts.credentialSeeds ?? []), ...Array.from(this.runs.values(), state => state.capability.token),
+      ...Array.from(this.childCredentialsByRun.values(), credential => credential.token)];
+    const checked = createRedactor({secrets: known}).admitArgs(request.args ?? null);
+    if (checked.kind !== "admitted") throw controlError("credential-bearing-input", "credential-bearing-input", "supply credential-free args");
+    request = { ...request, args: structuredClone(checked.value) };
     let runId: string;
     let dir: string;
     if (request.runId !== undefined) {
@@ -565,7 +575,27 @@ export class Supervisor {
       });
     }
 
-    const journal = new Journal(journalPath, undefined, release);
+    // Mint the parent-bound child credential at dispatch time and inject it into
+    // the worker environment only (never into the script). A worker that starts a
+    // child run presents it at the child-creation endpoint (section 9.4).
+    const childCredential = mintChildCredential(runId, resolvedGrant);
+    this.credentials.registerChildCredential(childCredential);
+    this.childCredentialsByRun.set(runId, childCredential);
+    const workerEnv = {
+      AFW_CHILD_CREDENTIAL: childCredential.token,
+      AFW_PARENT_RUN_ID: runId,
+    };
+    // The run's secrets, redacted from every diagnostic/log the run surfaces: the run
+    // capability token, the parent-bound child-credential token, and the scoped
+    // worker-env values (which carry that credential). No capability token may leak
+    // into a workflow diagnostic or into a value the workflow catches and logs.
+    const runSecrets = [capability.token, childCredential.token, ...Object.values(workerEnv)];
+    const redact = (text: string): string => redactSecrets(text, runSecrets);
+
+    const redactor = createRedactor({ secrets: [...(this.opts.credentialSeeds ?? []), capability.token, childCredential.token] });
+    const input = redactor.admitArgs(request.args ?? null);
+    if (input.kind !== "admitted") throw controlError("credential-bearing-input", "credential-bearing-input", "supply credential-free args");
+    const journal = new Journal(journalPath, undefined, release, redactor);
     if (!sameRun) {
       const runOpen: JournalRecord = {
         kind: "run-open",
@@ -610,23 +640,6 @@ export class Supervisor {
       blockedOps: [],
     };
 
-    // Mint the parent-bound child credential at dispatch time and inject it into
-    // the worker environment only (never into the script). A worker that starts a
-    // child run presents it at the child-creation endpoint (section 9.4).
-    const childCredential = mintChildCredential(runId, resolvedGrant);
-    this.credentials.registerChildCredential(childCredential);
-    this.childCredentialsByRun.set(runId, childCredential);
-    const workerEnv = {
-      AFW_CHILD_CREDENTIAL: childCredential.token,
-      AFW_PARENT_RUN_ID: runId,
-    };
-    // The run's secrets, redacted from every diagnostic/log the run surfaces: the run
-    // capability token, the parent-bound child-credential token, and the scoped
-    // worker-env values (which carry that credential). No capability token may leak
-    // into a workflow diagnostic or into a value the workflow catches and logs.
-    const runSecrets = [capability.token, childCredential.token, ...Object.values(workerEnv)];
-    const redact = (text: string): string => redactSecrets(text, runSecrets);
-
     const state: RunState = {
       runId,
       capability,
@@ -639,6 +652,7 @@ export class Supervisor {
       boundaryReceipts,
       worktree,
       observed,
+      redactor,
       redact,
     };
     this.runs.set(runId, state);
@@ -693,7 +707,13 @@ export class Supervisor {
     let runRefusal: ControlError | undefined;
     let diverged = !replay; // a fresh run is always "live"
 
+    // The legacy in-process script has no authenticated token meter. Expose
+    // only its agent-count admission until the run-tree owner supplies a ledger.
     const host: SandboxHost = {
+      redactor,
+      admit(call) {
+        if (call.callIndex >= PER_TREE_AGENT_CAP) throw new Error("agent-cap-exceeded");
+      },
       redactDiagnostic: redact,
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
         if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
@@ -1114,7 +1134,9 @@ export class Supervisor {
     }
 
     if (settlement.outcome === "value") {
-      let value: unknown = settlement.value ?? null;
+      const evidence = state.redactor.project(settlement.value ?? null, "journal");
+      if (evidence.kind !== "admitted") throw controlError("projection-failed", "Unsafe worker evidence", "inspect the step");
+      let value: unknown = evidence.value;
       // A boolean `false` schema is a real schema (admits no value); presence is
       // tested with `!== undefined`, so `false` never silently disables validation.
       if (schema !== undefined) {

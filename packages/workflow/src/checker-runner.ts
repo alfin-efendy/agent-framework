@@ -12,18 +12,29 @@
 // inject a double; `ProcessCheckerRunner` is the production, process-backed path.
 
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import * as os from "node:os";
+import { execFile } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { runScratch } from "./candidate-tree.ts";
 import * as path from "node:path";
 import type { CheckerIdentity } from "./contracts/commit-service.ts";
 
 /** What the trusted side runs the checker against. */
+export interface ImmutableCandidateView {
+  readonly paths: readonly string[];
+  /** Each read returns a copy of the immutable Git blob, including link text for symlinks. */
+  read(name: string): Uint8Array;
+}
 export interface CheckerInvocation {
+  readonly runId: string;
+  readonly deadlineAt: number;
+  readonly permittedPaths: readonly string[];
+  readonly payloadJson: string;
+  readonly fullDiff: Uint8Array;
   /** The pinned checker identity (id, revision, digest) from the approved assignment. */
   readonly checker: CheckerIdentity;
   /** A read-only materialisation of the immutable candidate tree. */
-  readonly artifactView: string;
+  readonly artifactView: ImmutableCandidateView;
+  readonly baseView: ImmutableCandidateView;
   /** The verified payload value captured for this operation. */
   readonly payload: unknown;
   /** The complete base-to-candidate diff digest the receipt binds. */
@@ -64,75 +75,86 @@ export function unverifiedResult(evidence: unknown): CheckerResult {
 export interface CheckerResolution {
   /** The absolute path to the trusted checker program for this id, or undefined when absent. */
   readonly command: string | undefined;
+  readonly artifact?: string;
 }
 
 export interface ProcessCheckerOptions {
   /** Map a pinned checker id to its trusted executable; a miss is `unverified`. */
   readonly resolve: (checker: CheckerIdentity) => CheckerResolution;
-  /** The interpreter the checker is launched with (defaults to the current runtime). */
+  /** The trusted Node runtime implementing the read-only permission arguments (defaults to node on PATH). */
   readonly interpreter?: string;
+  readonly timeoutMs?: number;
 }
 
-interface CheckerReport {
-  readonly outcome: unknown;
-  readonly evidenceLevel: unknown;
-  readonly revision: unknown;
-  readonly digest: unknown;
+function safeName(name: string): boolean {
+  return !/[\\:\0]/.test(name) && name.split("/").every(part => part !== "" && part !== "." && part !== "..");
 }
 
-/**
- * The production checker runner. It resolves the pinned checker, verifies the
- * on-disk program's bytes against the pinned digest (so an unpinned or substituted
- * checker is `unverified`), writes the trusted input to a temporary file, and runs
- * `<interp> <check> --input <json> --artifact <view>` with the candidate view as
- * the working directory. The parsed report is the checked evidence; its digest is
- * computed here. The process never trusts a worker-supplied outcome or digest.
- */
+/** Run the pinned, standalone JavaScript checker with filesystem reads restricted to its snapshot. */
 export class ProcessCheckerRunner implements CheckerRunner {
-  private readonly interpreter: string;
-  constructor(private readonly options: ProcessCheckerOptions) {
-    this.interpreter = options.interpreter ?? process.execPath;
-  }
+  constructor(private readonly options: ProcessCheckerOptions) {}
 
-  async run(invocation: CheckerInvocation): Promise<CheckerResult> {
-    const { checker, artifactView, payload, fullDiffDigest } = invocation;
-    const resolution = this.options.resolve(checker);
-    const command = resolution.command;
-    if (!command || !existsSync(command)) {
-      return unverifiedResult({ reason: "missing-checker", checker });
-    }
-    // Pinned checker: the trusted program's bytes must match the approved digest.
-    const programDigest = "sha-256:" + createHash("sha256").update(readFileSync(command)).digest("hex");
-    if (programDigest !== checker.digest) {
-      return unverifiedResult({ reason: "checker-digest-mismatch", checker, observed: programDigest });
-    }
-
-    const scratch = mkdtempSync(path.join(os.tmpdir(), "afw-checker-"));
-    const inputFile = path.join(scratch, "input.json");
+  async run(inv: CheckerInvocation): Promise<CheckerResult> {
+    const { checker, artifactView } = inv;
+    const { command, artifact = inv.permittedPaths.length === 1 ? inv.permittedPaths[0] : undefined } = this.options.resolve(checker);
+    if (!command) return unverifiedResult({ reason: "missing-checker" });
+    let program: Buffer;
     try {
-      writeFileSync(inputFile, JSON.stringify({ payload, fullDiffDigest, checker }), "utf8");
-      let stdout = "";
-      let exitCode = 0;
-      try {
-        stdout = execFileSync(this.interpreter, [command, "--input", inputFile, "--artifact", artifactView], {
-          cwd: artifactView, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-        });
-      } catch (error) {
-        const status = (error as { status?: unknown }).status;
-        const captured = (error as { stdout?: unknown }).stdout;
-        stdout = typeof captured === "string" ? captured : Buffer.isBuffer(captured) ? captured.toString("utf8") : "";
-        exitCode = typeof status === "number" ? status : 1;
+      program = readFileSync(command);
+    } catch {
+      return unverifiedResult({ reason: "missing-checker" });
+    }
+    if ("sha-256:" + createHash("sha256").update(program).digest("hex") !== checker.digest) {
+      return unverifiedResult({ reason: "checker-digest-mismatch" });
+    }
+    if (!artifact || !safeName(artifact) || !inv.permittedPaths.includes(artifact)) {
+      return unverifiedResult({ reason: "missing-approved-artifact" });
+    }
+    const removed = !artifactView.paths.includes(artifact);
+    if (removed && !inv.baseView.paths.includes(artifact)) return unverifiedResult({ reason: "missing-approved-artifact" });
+    const scratch = runScratch(inv.runId, "checker-");
+    try {
+      const view = path.join(scratch, "tree");
+      mkdirSync(view);
+      for (const name of artifactView.paths) {
+        if (!safeName(name)) return unverifiedResult({ reason: "unsupported-artifact-name" });
+        const file = path.join(view, name);
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, artifactView.read(name), { flag: "wx" });
       }
-      let report: CheckerReport | undefined;
+      const checkerFile = path.join(scratch, "checker.mjs");
+      const input = path.join(scratch, "input.json");
+      const diff = path.join(scratch, "diff-v1");
+      const artifactPath = removed ? path.join(scratch, "removed-artifact") : path.join(view, artifact);
+      const artifactBytes = (removed ? inv.baseView : artifactView).read(artifact);
+      if (removed) writeFileSync(artifactPath, artifactBytes);
+      writeFileSync(checkerFile, program);
+      writeFileSync(input, inv.payloadJson);
+      writeFileSync(diff, inv.fullDiff);
+      const timeout = Math.min(this.options.timeoutMs ?? 30_000, inv.deadlineAt - Date.now(), 30_000);
+      if (!(timeout > 0)) return failResult(1, { reason: "checker-deadline" });
+      const args = ["--permission", "--allow-fs-read=" + scratch, checkerFile, "--input", input, "--artifact", artifactPath];
+      const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, AFW_CHECKER_DIFF_V1: diff };
+      const execution = await new Promise<{ stdout: string; exitCode: number; killed: boolean }>(resolve => {
+        execFile(this.options.interpreter ?? "node", args, {
+          env, cwd: view, windowsHide: true, timeout, killSignal: "SIGKILL", maxBuffer: 256 * 1024, encoding: "utf8",
+        }, (error, stdout) => resolve({ stdout, exitCode: error ? typeof error.code === "number" ? error.code : 1 : 0,
+          killed: !!error?.killed }));
+      });
+      if (execution.killed) return failResult(execution.exitCode, { reason: "checker-deadline" });
+      let report;
       try {
-        report = JSON.parse(stdout.trim()) as CheckerReport;
+        report = JSON.parse(execution.stdout);
       } catch {
-        return failResult(exitCode || 1, { reason: "unparseable-checker-report", stdout });
+        return failResult(execution.exitCode, { reason: "invalid-checker-report" });
       }
-      const evidence = { report, exitCode };
-      const verified = exitCode === 0 && report.outcome === "pass" && report.evidenceLevel === "verified" &&
-        report.revision === checker.revision;
-      return verified ? passResult(evidence) : failResult(exitCode, evidence);
+      const artifactDigest = "sha-256:" + createHash("sha256").update(artifactBytes).digest("hex");
+      if (!report || typeof report !== "object" || !["pass", "fail"].includes(report.outcome) ||
+          report.evidenceLevel !== "verified" || report.revision !== checker.revision || report.digest !== artifactDigest) {
+        return failResult(execution.exitCode, { reason: "invalid-checker-report" });
+      }
+      const evidence = { report, exitCode: execution.exitCode };
+      return execution.exitCode === 0 && report.outcome === "pass" ? passResult(evidence) : failResult(execution.exitCode, evidence);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

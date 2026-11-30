@@ -20,38 +20,79 @@ function runId(value: string): string {
   return value;
 }
 
+interface Membership { readonly treeId: string; readonly parent?: string }
+
+export interface TopologySnapshot {
+  readonly identity: string;
+  readonly runs: readonly { id: string; treeId: string; parent?: string }[];
+  readonly abortedTrees: readonly string[];
+}
+
 export class RunTopology {
-  private readonly trees = new Map<string, string>();
+  private readonly trees = new Map<string, Membership>();
   private readonly aborted = new Set<string>();
 
   constructor(readonly identity: string) {
     if (!identity.trim()) throw new Error("Missing budget identity");
   }
 
+  private bind(id: string, membership: Membership): this {
+    const prior = this.trees.get(runId(id));
+    if (prior && (prior.parent !== membership.parent || prior.treeId !== membership.treeId)) {
+      throw new Error("Run already belongs to another parent or tree");
+    }
+    this.trees.set(id, membership);
+    return this;
+  }
+
+  snapshot(): TopologySnapshot {
+    return { identity: this.identity, runs: [...this.trees].map(([id, binding]) => ({ id, ...binding })),
+      abortedTrees: [...this.aborted] };
+  }
+
+  static restore(snapshot: TopologySnapshot): RunTopology {
+    const topology = new RunTopology(snapshot.identity);
+    const trees = new Set<string>();
+    for (const run of snapshot.runs) {
+      if (run.parent !== undefined) continue;
+      topology.register(run.id, { treeId: run.treeId });
+      trees.add(run.treeId);
+    }
+    for (const run of snapshot.runs) {
+      if (run.parent === undefined) continue;
+      topology.child(run.id, run.parent);
+      if (topology.resolveRun(run.id).treeId !== run.treeId) throw new Error("Child tree differs from parent");
+    }
+    for (const tree of snapshot.abortedTrees) {
+      if (!trees.has(tree)) throw new Error("Unknown aborted tree");
+      topology.aborted.add(tree);
+    }
+    return topology;
+  }
+
   /** Register a root run; its run-tree id defaults to the run id. */
   register(id: string, options: { treeId?: string } = {}): this {
-    this.trees.set(runId(id), options.treeId ? runId(options.treeId) : runId(id));
-    return this;
+    return this.bind(id, { treeId: runId(options.treeId ?? id) });
   }
 
   /** Register a child run sharing its parent's run tree (one nesting level). */
   child(id: string, parent: string): this {
-    const treeId = this.trees.get(runId(parent));
-    if (!treeId) throw new Error("Unknown parent run");
-    this.trees.set(runId(id), treeId);
-    return this;
+    const membership = this.trees.get(runId(parent));
+    if (!membership) throw new Error("Unknown parent run");
+    if (membership.parent !== undefined) throw new Error("Child nesting exceeds one level");
+    return this.bind(id, { treeId: membership.treeId, parent });
   }
 
   /** Stop the run tree a run belongs to; its queued and new work is refused `aborted`. */
   abort(id: string): this {
-    const treeId = this.trees.get(runId(id));
+    const treeId = this.trees.get(runId(id))?.treeId;
     if (!treeId) throw new Error("Unknown run");
     this.aborted.add(treeId);
     return this;
   }
 
   readonly resolveRun = (id: string): RunResolution => {
-    const treeId = this.trees.get(runId(id));
+    const treeId = this.trees.get(runId(id))?.treeId;
     if (!treeId) throw new Error("Unknown run");
     return { identity: this.identity, treeId, aborted: this.aborted.has(treeId) };
   };

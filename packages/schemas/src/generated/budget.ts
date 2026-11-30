@@ -92,6 +92,7 @@ reason: ("budget-exhausted" | "telemetry-incomplete" | "telemetry-unknown" | "ca
 treeId: string
 runId: string
 opId: string
+route?: string
 outputTokenCap?: number
 }
 
@@ -110,6 +111,7 @@ opId?: string
 export interface CachedToLive {
 kind: "cached-to-live"
 order: Order
+generation?: string
 }
 export interface Reservation {
 kind: "reservation"
@@ -117,6 +119,7 @@ order: Order
 treeId: string
 runId: string
 opId: string
+route?: string
 amount: (number | null)
 }
 export interface Release {

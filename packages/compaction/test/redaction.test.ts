@@ -179,14 +179,64 @@ describe("projection failure yields a typed error or an authorized reference, ne
   });
 
   it("returns an opaque reference when escrow authorizes one", () => {
-    const redactor = createRedactor({
-      secrets: [freshSecret()],
-      escrow: () => ({ handle: "escrowed-1" }),
-    });
-    const evidence = { get boom(): string { throw new Error("getter throws"); } };
-    const out = redactor.project(evidence, "model-delivery");
-    expect(out.kind).toBe("reference");
-    if (out.kind !== "reference") return;
-    expect(out.handle.handle).toBe("escrowed-1");
+    const seed = freshSecret();
+    let allowed = true;
+    const store = bindCompactionStore(createInMemoryCaptureStorage(), producer, { capabilityId: "owner" }, { allowsRead: () => allowed });
+    const stored = store.capture(new TextEncoder().encode(SAFE_MARKER));
+    const redactor = createRedactor({ secrets: [seed], escrow: handle => store.open(handle) });
+    const evidence = { get boom(): string { throw new Error(seed); } };
+    expect(redactor.project(evidence, "model-delivery")).toMatchObject({ kind: "error" });
+    expect(redactor.project(evidence, "model-delivery", { handle: "absent" })).toMatchObject({ kind: "error" });
+    const out = redactor.project(evidence, "model-delivery", stored.handle);
+    expect(out).toEqual({ kind: "reference", handle: stored.handle });
+    const unsafe = store.capture(new TextEncoder().encode(seed));
+    expect(redactor.project(evidence, "model-delivery", unsafe.handle)).toMatchObject({ kind: "error" });
+    allowed = false;
+    expect(redactor.project(evidence, "model-delivery", stored.handle)).toMatchObject({ kind: "error" });
   });
+});
+
+it("rechecks replacement bytes and never escrows uninspected evidence", () => {
+  const seed = freshSecret();
+  const escrowArgs: unknown[][] = [];
+  const redactor = createRedactor({ secrets: [seed], placeholder: seed,
+    escrow: (...args) => { escrowArgs.push(args); throw new Error(seed); } });
+  const handle = { handle: "already-stored" };
+  expect(redactor.resolve(handle, { open: () => new TextEncoder().encode(seed) })).toMatchObject({ kind: "error" });
+  expect(redactor.project(seed, "host-chat", handle)).toMatchObject({ kind: "error" });
+  expect(escrowArgs).toHaveLength(1);
+  expect(JSON.stringify(escrowArgs)).not.toContain(seed);
+  const unsafe = { get value(): never { throw new Error(seed); } };
+  for (const input of [unsafe, { args: Uint8Array.of(65) }, new Proxy({}, { ownKeys() { throw new Error(seed); } }), { value: () => seed }]) {
+    const out = redactor.admitArgs(input);
+    expect(out).toMatchObject({ kind: "error", error: { code: "credential-bearing-input" } });
+    expect(JSON.stringify(out)).not.toContain(seed);
+  }
+});
+
+it("buffers one logical delivery across fragments before releasing recipient bytes", async () => {
+  const seed = freshSecret();
+  const redactor = createRedactor({ secrets: [seed] });
+  const bytes = new TextEncoder().encode(SAFE_MARKER + seed);
+  for (const sink of ["model-delivery", "cross-model-review", "host-chat"] as const) {
+    const received: Uint8Array[] = [];
+    const recipient = (part: Uint8Array) => { received.push(part); };
+    await redactor.deliver([bytes], sink, recipient);
+    await redactor.deliver([bytes.subarray(0, bytes.length - 3), bytes.subarray(-3)], sink, recipient);
+    expect(received.map(serialize)).toEqual([SAFE_MARKER + "[redacted]", SAFE_MARKER + "[redacted]"]);
+  }
+});
+
+it("delivers only admitted bytes after a transform fails and when replay opens the raw handle", async () => {
+  const seed = freshSecret();
+  const redactor = createRedactor({ secrets: [seed] });
+  const store = bindCompactionStore(createInMemoryCaptureStorage(), producer, { capabilityId: "owner" }, { allowsRead: () => true });
+  const admission = captureAdmitted(store, redactor, new TextEncoder().encode(SAFE_MARKER + seed));
+  if (admission.kind !== "admitted") throw Error("expected capture");
+  const fallback = store.compact(admission.value, { projector(bytes) { bytes.fill(0); throw Error(seed); } });
+  const received: string[] = [];
+  for (const bytes of [fallback.bytes, store.open(fallback.handle)]) {
+    await redactor.deliver([bytes], "host-chat", part => { received.push(new TextDecoder().decode(part)); });
+  }
+  expect(received).toEqual([SAFE_MARKER + "[redacted]", SAFE_MARKER + "[redacted]"]);
 });

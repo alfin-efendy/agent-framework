@@ -37,4 +37,4 @@ export type {
   CaptureStorageOptions,
   StorageEvent,
 } from "./raw-first.ts";
-export { bindCompactionStore, createInMemoryCaptureStorage, captureAdmitted } from "./raw-first.ts";
+export { bindCompactionStore, createInMemoryCaptureStorage, createDurableCaptureStorage, captureAdmitted } from "./raw-first.ts";

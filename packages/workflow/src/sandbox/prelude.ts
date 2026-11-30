@@ -12,12 +12,9 @@
 //      `pipeline()` (an independent, non-barrier staged map), `workflow()` (a child
 //      workflow, one nesting level), `budget` and `log()`.
 //
-// The host installs the callbacks (`__afw_agent_host`, `__afw_log_host`,
-// `__afw_budget_spent`, `__afw_budget_remaining`, `__afw_workflow_host`) and the
-// run constants (`__afw_phases`, `__afw_max_group_items`, `__afw_nesting_depth`,
-// `__afw_max_nesting_depth`, and `budget.total`) ONLY AFTER the module body has
-// been evaluated, so top-level code and `meta` cannot reach an effect; `args` is
-// the verbatim input value.
+// The host supplies admitted args and frozen metadata before module evaluation.
+// Dispatch, group events, budget reads and log delivery become available when
+// the module finishes evaluating and the entrypoint is ready to run.
 
 export const SANDBOX_PRELUDE = `
 (function () {
@@ -70,147 +67,150 @@ export const SANDBOX_PRELUDE = `
     globalThis.performance = { now: ban("performance.now()", "it reads the ambient clock.") };
   }
 
-  // --- Phase context ----------------------------------------------------------
-  // A group's declared phase applies to its member calls that do not set their
-  // own (spec 4.3). It is tracked on a stack that is pushed for the synchronous
-  // invocation of each member, where member agent() calls read it.
-  var phaseStack = [];
-  var ambientPhase = function () {
-    return phaseStack.length ? phaseStack[phaseStack.length - 1] : undefined;
-  };
-  var ensurePhase = function (phase) {
-    if (phase === undefined) return;
-    var phases = globalThis.__afw_phases;
-    if (!Array.isArray(phases) || phases.indexOf(phase) === -1) {
-      throw new Error(
-        "phase '" + phase + "' is not declared in meta.phases; declare it or omit the phase option."
-      );
+  // Keep a member frame while its synchronous work runs and re-enter that
+  // frame for its queued continuations. Grouped user async functions are lowered
+  // by the compiler so their awaits use these same promise continuations.
+  var frame = { path: "", phase: undefined, group: undefined };
+  function within(next, callback, self, args) {
+    var previous = frame;
+    frame = next;
+    try { return callback.apply(self, args); } finally { frame = previous; }
+  }
+  var nativeThen = Promise.prototype.then;
+  function bound(callback, current) {
+    if (typeof callback !== "function") return callback;
+    return function () { return within(current, callback, this, arguments); };
+  }
+  Object.defineProperty(Promise.prototype, "then", { value: function (fulfilled, rejected) {
+    return nativeThen.call(this, bound(fulfilled, frame), bound(rejected, frame));
+  }, configurable: false, writable: false });
+
+  function declared(phase) {
+    if (phase !== undefined && (!Array.isArray(__afw_phases) || __afw_phases.indexOf(phase) < 0)) {
+      throw new Error("phase is not declared in meta.phases");
     }
+    return phase;
+  }
+  var counts = new Map();
+  function position(site) {
+    var path = frame.path + site;
+    var occurrence = counts.get(path) || 0;
+    counts.set(path, occurrence + 1);
+    return {callSite:path, occurrence:occurrence, group:frame.group};
+  }
+  function member(parent, kind, index, stage, phase) {
+    var group = stage === undefined ? {kind:kind,index:index} : {kind:kind,index:index,stage:stage};
+    var path = parent.callSite + "." + parent.occurrence + "." + index + "." + (stage === undefined ? "" : stage) + ".";
+    return {path:path, phase:phase, group:group};
+  }
+  function report(parent, current, outcome) {
+    if (typeof __afw_group_host !== "undefined") {
+      __afw_group_host({callSite:parent.callSite,occurrence:parent.occurrence,group:current.group}, outcome);
+    }
+  }
+
+  // Read own data descriptors, never getters or toJSON. Copy the exact admitted
+  // structure before handing it to a host callback that uses QuickJS dump.
+  function copyData(value, seen, depth) {
+    if (value === null || typeof value === "string" || typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value))) return value;
+    if (typeof value !== "object" || depth > 256 || seen.has(value)) throw new Error("invalid data");
+    var array = Array.isArray(value);
+    var proto = Object.getPrototypeOf(value);
+    if (!array && proto !== Object.prototype && proto !== null) throw new Error("invalid data");
+    seen.add(value);
+    var result = array ? [] : Object.create(null);
+    var keys = Reflect.ownKeys(value);
+    if (array && keys.length !== value.length + 1) throw new Error("invalid data");
+    for (var key of keys) {
+      if (array && key === "length") continue;
+      var descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (typeof key !== "string" || !descriptor.enumerable || !("value" in descriptor) ||
+          (array && String(Number(key) >>> 0) !== key)) throw new Error("invalid data");
+      Object.defineProperty(result, key, {value:copyData(descriptor.value,seen,depth+1), enumerable:true});
+    }
+    seen.delete(value);
+    return result;
+  }
+
+  globalThis.__afw_read_data = function (receiver, key) {
+    if (receiver === null || (typeof receiver !== "object" && typeof receiver !== "string")) {
+      throw new Error("Indexed receiver must be script data");
+    }
+    var descriptor = Object.getOwnPropertyDescriptor(receiver, key);
+    if (!descriptor) return undefined;
+    if (!("value" in descriptor) || typeof descriptor.value === "function") throw new Error("Indexed value must be data");
+    return descriptor.value;
   };
 
-  // --- agent() ---------------------------------------------------------------
-  globalThis.agent = function (prompt, opts) {
-    var o = (opts && typeof opts === "object") ? opts : {};
-    var phase = (o.phase !== undefined) ? o.phase : ambientPhase();
-    if (phase !== undefined) {
-      ensurePhase(phase);
-      if (o.phase === undefined) {
-        var merged = {};
-        for (var k in o) { if (Object.prototype.hasOwnProperty.call(o, k)) merged[k] = o[k]; }
-        merged.phase = phase;
-        o = merged;
-      }
-    }
-    // The host callback is installed only after evaluation, so a top-level call
-    // throws here before any effect.
-    return __afw_agent_host(prompt, o);
-  };
+  function agent(site, prompt, opts) {
+    var options = {};
+    try { if (opts !== undefined) options = copyData(opts,new Set(),0); }
+    catch (_) { throw new Error("invalid output schema or options: expected JSON data"); }
+    var phase = declared(options.phase === undefined ? frame.phase : options.phase);
+    if (phase !== undefined && options.phase === undefined) options = Object.assign({}, options, {phase:phase});
+    return __afw_agent_host(prompt, options, position(site));
+  }
 
-  // --- parallel() ------------------------------------------------------------
-  // A barrier over zero-argument thunks. Result slots fill in INPUT order
-  // regardless of settlement order, and the barrier NEVER rejects: a thunk that
-  // throws synchronously, or returns a rejecting promise, resolves that slot to
-  // null (agent() already resolves null on a terminal failure).
-  globalThis.parallel = function (fns, opts) {
-    if (!Array.isArray(fns)) {
-      throw new Error("parallel(fns) expects an array of thunks.");
-    }
-    var limit = globalThis.__afw_max_group_items;
-    if (typeof limit === "number" && fns.length > limit) {
-      throw new Error(
-        "parallel() accepts at most " + limit + " items, received " + fns.length + "."
-      );
-    }
-    var groupPhase = (opts && typeof opts === "object") ? opts.phase : undefined;
-    ensurePhase(groupPhase);
-    var calls = fns.map(function (f) {
-      if (typeof f !== "function") {
-        throw new Error("parallel(fns): every element must be a zero-argument function.");
-      }
-      phaseStack.push(groupPhase);
-      var p;
-      try {
-        p = Promise.resolve(f());
-      } catch (e) {
-        p = Promise.resolve(null);
-      }
-      phaseStack.pop();
-      return p.then(function (v) { return v; }, function () { return null; });
-    });
-    return Promise.all(calls);
-  };
-
-  // --- pipeline() ------------------------------------------------------------
-  // A staged map that is NOT a barrier: each item flows through the stages
-  // independently (stage overlap), so an item that finishes early never waits on
-  // a slow sibling. Each stage is called (prev, original, index). A stage that
-  // throws skips only that item's remaining stages, leaving a TYPED per-item
-  // error marker (distinct from null). A stage that returns an ordinary null
-  // passes that null through to the next stage.
-  globalThis.pipeline = function (items, stages, opts) {
-    if (!Array.isArray(items)) {
-      throw new Error("pipeline(items, stages) expects items to be an array.");
-    }
-    if (!Array.isArray(stages)) {
-      throw new Error("pipeline(items, stages) expects stages to be an array of functions.");
-    }
-    var limit = globalThis.__afw_max_group_items;
-    if (typeof limit === "number" && items.length > limit) {
-      throw new Error(
-        "pipeline() accepts at most " + limit + " items, received " + items.length + "."
-      );
-    }
-    var groupPhase = (opts && typeof opts === "object") ? opts.phase : undefined;
-    ensurePhase(groupPhase);
-    var results = items.map(function (item, index) {
-      return (async function () {
-        var prev = item;
-        for (var s = 0; s < stages.length; s++) {
-          var stage = stages[s];
-          if (typeof stage !== "function") {
-            throw new Error("pipeline(items, stages): every stage must be a function.");
-          }
-          phaseStack.push(groupPhase);
-          var pending;
-          try {
-            pending = stage(prev, item, index);
-          } catch (e) {
-            phaseStack.pop();
-            return { __afwPipelineError: true, item: index, stage: s, message: String(e && e.message ? e.message : e) };
-          }
-          phaseStack.pop();
-          try {
-            prev = await Promise.resolve(pending);
-          } catch (e2) {
-            return { __afwPipelineError: true, item: index, stage: s, message: String(e2 && e2.message ? e2.message : e2) };
-          }
+  function checkItems(items) {
+    if (!Array.isArray(items)) throw new Error("A group requires an array");
+    if (items.length > __afw_max_group_items) throw new Error("A group accepts at most " + __afw_max_group_items + " items");
+  }
+  function parallel(site, fns, opts) {
+    checkItems(fns);
+    var phase = declared(opts && opts.phase !== undefined ? opts.phase : frame.phase);
+    var parent = position(site);
+    return Promise.all(fns.map(function (f, index) {
+      var current = member(parent,"parallel",index,undefined,phase);
+      var pending;
+      try { pending = within(current, f, undefined, []); }
+      catch (error) { report(parent,current,"failed"); return null; }
+      return Promise.resolve(pending).then(function(value) {
+        report(parent,current,value === null ? "null" : "value"); return value;
+      },function(){ report(parent,current,"failed"); return null; });
+    }));
+  }
+  function pipeline(site, items, stages, opts) {
+    checkItems(items);
+    if (!Array.isArray(stages)) throw new Error("A pipeline requires an array of stages");
+    var phase = declared(opts && opts.phase !== undefined ? opts.phase : frame.phase);
+    var parent = position(site);
+    return Promise.all(items.map(async function(item,index) {
+      var previous = item;
+      for (var stage=0; stage<stages.length; stage++) {
+        var current = member(parent,"pipeline",index,stage,phase);
+        try { previous = await within(current,stages[stage],undefined,[previous,item,index]); }
+        catch (error) {
+          report(parent,current,"failed");
+          return {__afwPipelineError:true,item:index,stage:stage,message:String(error && error.message || error)};
         }
-        return prev;
-      })();
-    });
-    return Promise.all(results);
-  };
-
-  // --- workflow() ------------------------------------------------------------
-  // Invoke a CHILD workflow. One nesting level only: a child that calls
-  // workflow() is rejected, and the authenticated child-creation routes cannot
-  // reset the depth (enforced by the host supplying the depth).
-  globalThis.workflow = function (script, wargs, wopts) {
-    var depth = globalThis.__afw_nesting_depth || 0;
-    var max = globalThis.__afw_max_nesting_depth;
-    if (typeof max === "number" && depth >= max) {
-      throw new Error(
-        "workflow() allows only one nesting level; a child workflow cannot invoke workflow() (spec 4.1)."
-      );
+        report(parent,current,previous === null ? "null" : "value");
+      }
+      return previous;
+    }));
+  }
+  function workflow(site, script, args, opts) {
+    if (__afw_nesting_depth >= __afw_max_nesting_depth) throw new Error("workflow() allows only one nesting level");
+    var data;
+    try { data = copyData(args === undefined ? null : args,new Set(),0); }
+    catch (_) { throw new Error("credential-bearing-input"); }
+    return __afw_workflow_host(script,data,opts || {},position(site));
+  }
+  var operations = {agent:agent,workflow:workflow,parallel:parallel,pipeline:pipeline};
+  globalThis.__afw_site = function (name,site) { return operations[name].bind(undefined,site); };
+  globalThis.__afw_freeze_meta = function freeze(value) {
+    if (value !== null && typeof value === "object") {
+      for (var key of Object.keys(value)) freeze(value[key]);
+      Object.freeze(value);
     }
-    return __afw_workflow_host(script, wargs, (wopts && typeof wopts === "object") ? wopts : {});
+    return value;
   };
 
   // --- budget ----------------------------------------------------------------
   // budget.total is set by the host after evaluation. spent()/remaining() are
   // ordered observations recorded by the host ledger.
   globalThis.budget = {
-    total: null,
+    get total() { return __afw_budget_total(); },
     spent: function () { return __afw_budget_spent(); },
     remaining: function () { return __afw_budget_remaining(); },
   };

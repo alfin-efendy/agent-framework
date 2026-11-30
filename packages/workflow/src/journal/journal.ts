@@ -10,13 +10,16 @@ import {
   readFileSync,
   writeSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
+import { createRedactor, type Redactor } from "@afw/compaction";
 import { validate, formatErrors } from "@afw/schemas";
 import type { JournalRecord } from "@afw/schemas";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { JournalReader, JournalWriter } from "../contracts/journal-writer.ts";
 import type { CommitReceipt, CommitService, PublishOutcome } from "../contracts/commit-service.ts";
-import { promoteCandidate } from "./verified-object.ts";
+import { assignedRefTip, promoteCandidate } from "./verified-object.ts";
+import { recoverWrittenEffect, type AttemptBinding, type EffectRecovery } from "./replay.ts";
 import { ownsRunLock, tryAcquireRunLock } from "../supervisor/run-lock.ts";
 import { checkSequence } from "./sequence.ts";
 import { dispatchInputDigest } from "./input-digest.ts";
@@ -38,14 +41,48 @@ export class InjectedFault extends Error {
 /** An append-only JSONL journal for one run, with durable (fsync'd) appends. */
 export class Journal implements JournalWriter, JournalReader, Pick<CommitService, "publish"> {
   static readonly inputDigest = dispatchInputDigest;
+  private static readonly activeDecisions = new WeakMap<() => void, Journal>();
   readonly path: string;
   private settleFlushes = 0;
   private faultAfterSettleFlush: number | undefined;
   private holdAtSettleFlush: number | undefined;
   private onHold: (() => void) | undefined;
 
-  constructor(path: string, private readonly repository?: string, private readonly lockOwner?: () => void) {
+  constructor(path: string, private readonly repository?: string, private readonly lockOwner?: () => void,
+    private readonly redactor: Redactor = createRedactor()) {
     this.path = path;
+  }
+
+  /** Keep the same ownership transaction across asynchronous capture, checking and recovery. */
+  async withOwner<T>(work: (owned: Journal) => Promise<T>): Promise<T> {
+    const dir = dirname(this.path);
+    const existing = this.lockOwner;
+    if (existing && !ownsRunLock(existing, dir)) throw new Error("Invalid journal owner");
+    const owner = existing ?? tryAcquireRunLock(dir);
+    if (!owner) throw new Error("The run journal has a live owner");
+    const active = Journal.activeDecisions.get(owner);
+    if (active === this) return work(this);
+    if (active) throw new Error("The run owner is making another decision");
+    const scoped = new Journal(this.path, this.repository, owner, this.redactor);
+    Journal.activeDecisions.set(owner, scoped);
+    try {
+      return await work(scoped);
+    } finally {
+      Journal.activeDecisions.delete(owner);
+      if (!existing) owner();
+    }
+  }
+
+  admitInput<T>(input: T): T {
+    const admission = this.redactor.admitArgs(input);
+    if (admission.kind === "error") throw new Error(admission.error.code);
+    return admission.value;
+  }
+
+  projectEvidence<T>(value: T): T {
+    const safe = this.redactor.project(value, "journal");
+    if (safe.kind !== "admitted") throw new Error("projection-failed");
+    return safe.value;
   }
 
   /** The original replay engine cannot authorize tagged effects or interpret new call identities. */
@@ -57,7 +94,12 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
 
   private underLock<T>(work: () => T): T {
     const dir = dirname(this.path);
-    if (ownsRunLock(this.lockOwner, dir)) return work();
+    if (this.lockOwner) {
+      if (!ownsRunLock(this.lockOwner, dir)) throw new Error("Invalid journal owner");
+      const active = Journal.activeDecisions.get(this.lockOwner);
+      if (active && active !== this) throw new Error("The run owner is making another decision");
+      return work();
+    }
     const release = tryAcquireRunLock(dir);
     if (!release) throw new Error("The run journal has a live owner");
     try {
@@ -98,10 +140,24 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
 
   append(input: unknown): void {
     // Invalid values must not silently turn into missing properties or null on disk.
-    const line = JSON.stringify(input);
-    const parsed: unknown = JSON.parse(line);
-    if (!isDeepStrictEqual(input, parsed)) throw new Error("Journal input is not losslessly representable as JSON");
-    const record = validated(parsed);
+    const safe = this.projectEvidence(input);
+    const record = validated(safe);
+    if (record.kind === "run-open") this.admitInput((input as typeof record).args);
+    // Rebind evidence digests only when the incoming digest proves the original evidence.
+    // Keep sequence validation authoritative for all other identities and malformed digests.
+    const digest = (v: unknown) => "sha-256:" + createHash("sha256").update(JSON.stringify(v)).digest("hex");
+    if (record.kind === "verification-denied" || (record.kind === "receipt" && "checkerOutcome" in record)) {
+      const original = input as typeof record;
+      const before = "checkerOutcome" in original ? original.checkerOutcome : original;
+      const after = "checkerOutcome" in record ? record.checkerOutcome : record;
+      if (!isDeepStrictEqual(before.evidence, after.evidence)) {
+        if (before.evidenceDigest !== digest(before.evidence)) throw new Error("Invalid incoming evidence digest");
+        after.evidenceDigest = digest(after.evidence);
+      }
+    }
+    const line = JSON.stringify(record);
+    if (!isDeepStrictEqual(record, JSON.parse(line))) throw new Error("Journal input is not losslessly representable as JSON");
+    this.admitInput(line);
     this.underLock(() => {
       const records = this.readRows();
       records.push(record);
@@ -126,17 +182,64 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
           checkSequence(rows, repository);
         } else {
           rows.push(row);
-          checkSequence(rows, repository, row, true);
-          const dispatch = rows.find(record => record.kind === "dispatch" && "attemptId" in record && record.attemptId === attemptId);
-          if (!dispatch || !("deadlineAt" in dispatch) || Date.now() >= dispatch.deadlineAt) throw new Error("Publication deadline expired");
-          promoteCandidate(repository, receipt);
-          this.flush(row, JSON.stringify(row) + "\n");
+          const applied = assignedRefTip(repository, branch) === candidateId;
+          checkSequence(rows, repository, row, !applied);
+          const line = this.admitInput(JSON.stringify(row));
+          if (!applied) {
+            const dispatch = rows.find(record => record.kind === "dispatch" && "attemptId" in record && record.attemptId === attemptId);
+            if (!dispatch || !("deadlineAt" in dispatch) || Date.now() >= dispatch.deadlineAt) throw new Error("Publication deadline expired");
+            promoteCandidate(repository, receipt);
+          }
+          this.flush(row, line + "\n");
         }
         return { published: true, publication };
       });
     } catch (error) {
       return { published: false, reason: error instanceof Error ? error.message : "Could not publish the verified candidate" };
     }
+  }
+
+  /** Take over a writer using the repository-validated prefix under the original run lock.
+   * A tool-rung success also requires its accepted submission receipt from trusted storage. */
+  async recoverWrittenEffect(binding: AttemptBinding): Promise<EffectRecovery> {
+    const repository = this.repository;
+    if (!repository) return { action: "block", reason: "A trusted repository is required" };
+    return this.withOwner(async owned => {
+      const rows = owned.readAll();
+      const refTip = (branch: string) => assignedRefTip(repository, branch);
+      let decision = recoverWrittenEffect(rows, binding, { refTip });
+      if (decision.action === "block" || decision.action === "verify") return decision;
+      const mine = (row: JournalRecord) => "attemptId" in row && row.attemptId === binding.attemptId;
+      const dispatch = rows.find(row => mine(row) && row.kind === "dispatch");
+      const candidate = rows.find(row => mine(row) && row.kind === "candidate");
+      if (dispatch?.kind !== "dispatch" || !("format" in dispatch) || candidate?.kind !== "candidate") {
+        return { action: "block", reason: "Missing writer checkpoint" };
+      }
+      const settled = rows.some(row => mine(row) && row.kind === "settle");
+      const toolReceipt = candidate.payload.resultToolReceipt;
+      if (!settled && dispatch.outputSource === "result-tool" && (toolReceipt?.attemptId !== binding.attemptId ||
+          toolReceipt.outputDigest !== candidate.payload.digest.slice(8))) {
+        return { action: "block", reason: "Missing accepted submission receipt" };
+      }
+      if (decision.action !== "done") {
+        const published = await owned.publish(decision.receipt);
+        if (!published.published) return { action: "block", reason: published.reason };
+        decision = recoverWrittenEffect(owned.readAll(), binding, { refTip });
+        if (decision.action !== "done") return decision;
+      }
+      const ids = { format: "afw-journal/phase-1", runId: binding.runId, opId: binding.opId, attemptId: binding.attemptId };
+      if (!rows.some(row => mine(row) && row.kind === "reconcile" && row.resolution === "done")) {
+        owned.append({ ...ids, kind: "reconcile", resolution: "done", receipt: decision.receipt,
+          publication: decision.publication, ...(decision.backendHandle ? { backendHandle: decision.backendHandle } : {}) });
+      }
+      if (!settled) {
+        owned.append({ ...ids, kind: "settle", outputSource: dispatch.outputSource, value: candidate.payload.value,
+          sideEffect: "written", commit: decision.publication.candidateId, branch: decision.publication.branch,
+          usage: {}, settlementOrder: rows.filter(row => row.kind === "settle").length,
+          ...(dispatch.outputSource === "result-tool" ? { resultToolReceipt: toolReceipt } : {}) });
+      }
+      return decision;
+    });
   }
 
   private flush(record: JournalRecord, line: string): void {
@@ -163,6 +266,7 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
         `injected fault after ${this.settleFlushes} settle flush(es), before writing a ${record.kind} record`,
       );
     }
+    this.admitInput(line);
     const created = !existsSync(this.path);
     const fd = openSync(this.path, "a");
     try {

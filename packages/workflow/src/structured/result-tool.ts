@@ -88,16 +88,17 @@ function snapshot(value: unknown): unknown {
  * tool with no receipt, which the ladder treats as a failure.
  */
 export class ResultToolSession {
-  readonly binding: AttemptBinding;
+  readonly #binding: AttemptBinding;
+  get binding(): AttemptBinding { return this.#binding; }
   private readonly authorSchema: unknown;
-  private acceptedReceipt: ResultToolReceipt | undefined;
-  private acceptedBytes: string | undefined;
+  #acceptedReceipt: ResultToolReceipt | undefined;
+  #acceptedBytes: string | undefined;
   private invalid: Extract<SubmitResult, { accepted: false }> | undefined;
 
   constructor(binding: AttemptBinding, authorSchema: unknown) {
     this.authorSchema = structuredClone(authorSchema);
     assertAuthorSchemaValid(this.authorSchema);
-    this.binding = Object.freeze({ ...binding });
+    this.#binding = Object.freeze({ ...binding });
   }
 
   /** Mount a callable handler on the existing worker endpoint. */
@@ -135,12 +136,12 @@ export class ResultToolSession {
 
   /** The persisted receipt once a submission has been accepted. */
   receipt(): ResultToolReceipt | undefined {
-    return this.acceptedReceipt;
+    return this.#acceptedReceipt;
   }
 
   /** The accepted inner result once a submission has been accepted. */
   result(): unknown {
-    return this.acceptedBytes === undefined ? undefined : JSON.parse(this.acceptedBytes);
+    return this.#acceptedBytes === undefined ? undefined : JSON.parse(this.#acceptedBytes);
   }
 
   invalidSubmission() {
@@ -153,7 +154,7 @@ export class ResultToolSession {
    * validates the inner result and binds the receipt to the accepted JSON bytes.
    */
   submit(envelope: ResultEnvelope): SubmitResult {
-    if (this.acceptedReceipt !== undefined) {
+    if (this.#acceptedReceipt !== undefined) {
       return {
         accepted: false,
         reason: "a submission was already accepted for this attempt; the second submission is rejected",
@@ -164,24 +165,24 @@ export class ResultToolSession {
       envelope.stepId !== this.binding.stepId ||
       envelope.attemptId !== this.binding.attemptId
     ) {
-      return {
-        accepted: false,
+      return this.invalid = Object.freeze({
+        accepted: false as const,
         reason:
           `submission binding (${envelope.runId}/${envelope.stepId}/${envelope.attemptId}) ` +
           `does not match the current attempt (${this.binding.runId}/${this.binding.stepId}/${this.binding.attemptId}); ` +
           "a superseded or stale attempt is rejected",
-      };
+      });
     }
     try {
       const validated = validateAgainstAuthorSchema(this.authorSchema, snapshot(envelope.result));
       if (!validated.ok) throw new Error(validated.error);
       const bytes = JSON.stringify(validated.value);
-      this.acceptedReceipt = Object.freeze({
+      this.#acceptedReceipt = Object.freeze({
         attemptId: this.binding.attemptId,
         outputDigest: createHash("sha256").update(bytes).digest("hex"),
       });
-      this.acceptedBytes = bytes;
-      return { accepted: true, result: this.result(), receipt: this.acceptedReceipt };
+      this.#acceptedBytes = bytes;
+      return { accepted: true, result: this.result(), receipt: this.#acceptedReceipt };
     } catch (error) {
       this.invalid = Object.freeze({ accepted: false, code: "result-invalid", reason: (error as Error).message });
       return this.invalid;
@@ -193,7 +194,7 @@ export class ResultToolSession {
  * Settle the run/step/attempt-scoped **result-tool** rung (spec 3.2, 7.5) into the
  * transport-agnostic `RungSettlement`. The driver drives its own wire — the
  * non-consuming `tools/list` callability probe, then either the brokered mount's
- * accepted submission or a direct reply envelope — and hands the result here. This
+ * accepted submission or a direct reply envelope — and settles the bound session here. This
  * core makes the section 3.2 decision and NEVER downgrades to text:
  *   - the tool is not callable (the LIVE probe is authoritative, so a contradictory
  *     `session/new` advertisement cannot rescue it) → failure `result-tool-absent`;
@@ -210,8 +211,8 @@ export class ResultToolSession {
 export function settleResultToolRung(input: {
   /** Whether the live callability probe found the tool. */
   readonly callable: boolean;
-  /** The submission outcome, or `undefined` when no submission arrived. */
-  readonly submission: SubmitResult | undefined;
+  readonly session: ResultToolSession;
+  readonly expected: AttemptBinding;
   /** The native/ACP session id, when the transport exposes one. */
   readonly nativeSessionId?: string;
 }): RungSettlement {
@@ -231,7 +232,22 @@ export function settleResultToolRung(input: {
       input.nativeSessionId,
     );
   }
-  if (input.submission === undefined) {
+  const { session, expected } = input;
+  const receipt = session.receipt();
+  const result = session.result();
+  if (!isDeepStrictEqual(expected, session.binding) || (receipt && (receipt.attemptId !== expected.attemptId ||
+      receipt.outputDigest !== createHash("sha256").update(JSON.stringify(result)).digest("hex")))) {
+    return rungFailure(source, makeErrorEnvelope({ code: "result-tool-binding-mismatch", message: "Result belongs to another attempt",
+      remediation: "Settle with the current run, step and attempt", retriable: false }), input.nativeSessionId);
+  }
+  if (receipt) {
+    return {
+      outcome: "value", outputSource: source, value: result, resultToolReceipt: receipt,
+      ...(input.nativeSessionId ? { nativeSessionId: input.nativeSessionId } : {}),
+    };
+  }
+  const rejected = session.invalidSubmission();
+  if (!rejected) {
     return rungFailure(
       source,
       makeErrorEnvelope({
@@ -245,23 +261,14 @@ export function settleResultToolRung(input: {
       input.nativeSessionId,
     );
   }
-  if (!input.submission.accepted) {
-    return rungFailure(
-      source,
-      makeErrorEnvelope({
-        code: input.submission.code ?? "result-tool-rejected-submission",
-        message: `the result-tool submission was rejected: ${input.submission.reason}`,
-        remediation: "submit exactly once with the current attempt's binding",
-        retriable: true,
-      }),
-      input.nativeSessionId,
-    );
-  }
-  return {
-    outcome: "value",
-    outputSource: source,
-    value: input.submission.result,
-    resultToolReceipt: input.submission.receipt,
-    ...(input.nativeSessionId ? { nativeSessionId: input.nativeSessionId } : {}),
-  };
+  return rungFailure(
+    source,
+    makeErrorEnvelope({
+      code: rejected.code ?? "result-tool-rejected-submission",
+      message: `the result-tool submission was rejected: ${rejected.reason}`,
+      remediation: "submit exactly once with the current attempt's binding",
+      retriable: true,
+    }),
+    input.nativeSessionId,
+  );
 }

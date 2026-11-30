@@ -10,7 +10,10 @@
 //     broad vs a narrowed read of the same handle differ by the read authority.
 
 import { describe, expect, it } from "bun:test";
-import { createInMemoryCaptureStorage, bindCompactionStore } from "../src/index.ts";
+import { mkdtempSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
+import { createDurableCaptureStorage, createInMemoryCaptureStorage, bindCompactionStore } from "../src/index.ts";
 import type {
   CaptureBinding, RunCapability, RawBytes, StorageEvent, Projector,
 } from "../src/index.ts";
@@ -105,9 +108,10 @@ describe("failures and exit codes are kept in full (spec 13.2 / house style)", (
     const storage = createInMemoryCaptureStorage();
     const raw = new TextEncoder().encode(`error: command failed\n${"detail ".repeat(1000)}`);
     const capture = storage.capture(raw, producer);
-    const projection = storage.compact(capture, { keepInFull: true, exitCode: 17 });
+    const projection = storage.compact(capture, { exitCode: 17 });
     expect(projection.compacted).toBe(false);
     expect(projection.bytes).toEqual(raw); // failure output preserved in full
+    expect(storage.compact(capture, { keepInFull: true }).bytes).toEqual(raw);
     expect(projection.exitCode).toBe(17); // exit code preserved
   });
 
@@ -152,4 +156,36 @@ describe("a broad vs a narrowed read of the same handle (spec 13.1)", () => {
     const store = bindCompactionStore(storage, producer, capability, { allowsRead: () => true });
     expect(() => store.open(foreign.handle)).toThrow("denied");
   });
+});
+
+it("isolates storage and fallback bytes from callers and a throwing projector", () => {
+  const storage = createInMemoryCaptureStorage({ newHandle: () => "one" });
+  const input = Buffer.from("ABC");
+  const capture = storage.capture(input, producer);
+  input[0] = 70;
+  capture.raw[1] = 70;
+  storage.open(capture.handle)[2] = 70;
+  const projection = storage.compact(capture, { projector: raw => { raw.fill(70); throw Error(); } });
+  expect(new TextDecoder().decode(projection.bytes)).toBe("ABC");
+  expect(() => storage.capture(input, producer)).toThrow();
+  expect(new TextDecoder().decode(storage.open(capture.handle))).toBe("ABC");
+});
+
+it("reopens capture bytes and provenance before and after the projection is delivered", () => {
+  const suites = join(resolveWorkRoot().workRoot, "suites");
+  mkdirSync(suites, { recursive: true });
+  const dir = mkdtempSync(join(suites, "captures-"));
+  const options = { newHandle: () => "immutable" };
+  const first = createDurableCaptureStorage(dir, options);
+  const captured = first.capture(Buffer.from("first"), producer);
+  first.close();
+  const resumed = createDurableCaptureStorage(dir, options);
+  const projected = resumed.compact(captured, { projector: () => Buffer.from("1") });
+  expect(new TextDecoder().decode(projected.bytes)).toBe("1");
+  expect(() => resumed.capture(Buffer.from("second"), { ...producer, runId: "other" })).toThrow();
+  resumed.close();
+  const published = createDurableCaptureStorage(dir);
+  expect(published.producer(captured.handle)).toEqual(producer);
+  expect(new TextDecoder().decode(published.open(projected.handle))).toBe("first");
+  published.close();
 });

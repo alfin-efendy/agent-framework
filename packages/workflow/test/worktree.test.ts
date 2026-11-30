@@ -8,7 +8,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { freshWorkRoot, suitesRoot, syntheticPath } from "./helpers.ts";
 import { WorktreeManager, RecordingGitRunner, RealGitRunner } from "../src/index.ts";
@@ -163,7 +163,7 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
 
     // A clean worktree has no changed paths and is trivially confined.
     expect(await manager.changedPaths(checkout)).toEqual([]);
-    expect((await manager.assertSettlementConfined(checkout)).confined).toBe(true);
+    expect((await manager.assertSettlementConfined(checkout)).confined).toBe(false);
 
     // A new and a renamed file are both reported, as absolute paths under the worktree.
     writeFileSync(path.join(checkout, "created.txt"), "new\n", "utf8");
@@ -175,7 +175,15 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     expect(relative).toContain("RENAMED.md");
     for (const abs of changed) expect(path.isAbsolute(abs)).toBe(true);
 
-    const settlement = await manager.assertSettlementConfined(checkout);
+    const peer = path.join(repoDir, "peer.txt");
+    writeFileSync(peer, "initial");
+    const before = readFileSync(peer);
+    const monitor = { observedWrites: async () => readFileSync(peer).equals(before) ? changed : [...changed, peer] };
+    writeFileSync(peer, "peer change");
+    const observed = await manager.assertSettlementConfined(checkout, monitor);
+    expect(observed.confined).toBe(false);
+    expect(observed.offending).toContain(peer);
+    const settlement = await manager.assertSettlementConfined(checkout, { observedWrites: async () => changed });
     expect(settlement.confined).toBe(true);
     expect(settlement.offending).toEqual([]);
   }, 30_000);

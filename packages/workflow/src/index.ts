@@ -56,22 +56,24 @@ export type {
   SandboxOptions,
   SandboxRunResult,
   AgentCall,
+  WorkflowCall,
   AgentReply,
 } from "./sandbox/engine.ts";
 export { SANDBOX_PRELUDE } from "./sandbox/prelude.ts";
 
 // Structured output.
 export {
+  selectRung, settleText, settleNativeTerminal, runRepairRung, hasAuthorSchema, repairAttemptId, extractJsonValue,
   parseStreamJson,
   decodeNativeTerminal,
   decodeNativeStructuredOutput,
   decodeNativeResultText,
 } from "./structured/native.ts";
-export type { StreamEvent, NativeDecode } from "./structured/native.ts";
+export type { StreamEvent, NativeDecode, RungSelection, RungSettlement, StructuredOutputRung } from "./structured/native.ts";
 export {
   RESULT_TOOL_NAME,
   ResultToolSession,
-  envelopeSchema,
+  envelopeSchema, settleResultToolRung,
 } from "./structured/result-tool.ts";
 export type {
   ResultToolDescriptor,
@@ -147,7 +149,7 @@ export type {
 
 // Worktree.
 export { WorktreeManager, RecordingGitRunner } from "./worktree.ts";
-export type { GitRunner, GitResult, CreateWorktreeOptions, CreatedWorktree } from "./worktree.ts";
+export type { CheckoutWriteObserver, GitRunner, GitResult, CreateWorktreeOptions, CreatedWorktree } from "./worktree.ts";
 
 // Progress.
 export { renderDurableProgressCard, renderProgressCard } from "./progress.ts";
@@ -230,14 +232,14 @@ export type {
   AdmissionDecision,
   AdmissionRefusal,
   BudgetMode,
-  BudgetObservation, BudgetOperation, AdmissionOptions, AdmissionStore, SourceReading,
+  BudgetObservation, BudgetOperation, CapOverrun, AdmissionOptions, AdmissionStore, SourceReading,
   CommitService,
   WriterVerification,
   OperationAssignment,
   PermittedChange,
   ChangeKind,
   CheckerIdentity,
-  CandidateCapture,
+  CandidateCapture, CaptureOutcome, WriterCompletion, WriterFenceWitness, WriterFenceSource,
   VerificationVerdict,
   CommitReceipt,
   CheckerEvidence, ValidatedPayload, PublishedCandidate,
@@ -245,6 +247,7 @@ export type {
   MergeRequest,
   MergeOutcome,
   IpcPresentation, IpcAuthority, IpcRequestChannel, IpcRequestContext,
+  AddressableIpcTransport,
   IpcClientTransport,
   IpcServerTransport,
   IpcRequest,
@@ -276,21 +279,20 @@ export {
   workflowCompatibleLedger,
   RunTopology,
   MemoryAdmissionStore,
-  sourceReading,
-  trustedSourceAdapter,
   BudgetRefusalError,
 } from "./budget/index.ts";
 export type {
   BudgetReport,
   LedgerConfig,
+  WorkflowLedgerConfig,
   MemoryAdmissionStoreInit,
-  SourceReadingOptions,
+  ObservedTurnFeed,
 } from "./budget/index.ts";
 
 // IPC: the authenticated same-user local control channel + run-registry wiring.
 export {
   FrameDecoder,
-  localPeer,
+  attachRegisteredRun,
   localUser,
   serveFramedRequest,
   createInProcessServer,
@@ -316,7 +318,7 @@ export {
 } from "./checker-runner.ts";
 export type {
   CheckerRunner,
-  CheckerInvocation,
+  CheckerInvocation, ImmutableCandidateView,
   CheckerResult,
   CheckerResolution,
   ProcessCheckerOptions,
@@ -345,6 +347,7 @@ export type {
   CurrentCall,
   ReusedCall,
   ReplayPlan,
+  BudgetReplayOwner,
   EffectRecovery,
   RecoveryContext,
 } from "./journal/replay.ts";

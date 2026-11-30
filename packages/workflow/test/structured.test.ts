@@ -9,6 +9,8 @@
 
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { evidenceDigest, loadFixture, type CapabilityRecord, type ProbeReport } from "@afw/schemas";
 import {
   parseStreamJson,
   decodeNativeTerminal,
@@ -30,9 +32,6 @@ import {
   Supervisor,
   type DispatchRequest,
 } from "../src/index.ts";
-// The transport-agnostic rung mechanics and settlement cores (spec 3.2/7.5). They
-// are not yet re-exported through the wave-owned barrel, so they are imported from
-// their modules directly (W2-STR owns these two source files).
 import {
   selectRung,
   hasAuthorSchema,
@@ -41,8 +40,8 @@ import {
   repairAttemptId,
   extractJsonValue,
   runRepairRung,
-} from "../src/structured/native.ts";
-import { settleResultToolRung } from "../src/structured/result-tool.ts";
+  settleResultToolRung,
+} from "@afw/workflow";
 import { makeHarness, workspaceWriteGrant } from "./helpers.ts";
 
 function dispatchRequest(over: Partial<DispatchRequest> = {}): DispatchRequest {
@@ -349,25 +348,41 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
 // with the section-3.2/9.7 honesty invariants proven by construction.
 
 describe("rung selection from observed capability (spec 3.2)", () => {
-  test("a schema-less call always selects plain text, on any observed rung (F2)", () => {
-    expect(selectRung("native", false)).toBe("text");
-    expect(selectRung("tool", false)).toBe("text");
-    expect(selectRung("repair", false)).toBe("text");
-  });
+  function selection(rung: CapabilityRecord["structuredOutput"], state: "observed" | "unsupported" | "untested") {
+    const record = loadFixture("capability-record", "good") as CapabilityRecord;
+    const report = loadFixture("probe-report", "good") as Extract<ProbeReport, { outcome: "exercised" }>;
+    record.structuredOutput = rung;
+    record.states.structuredOutput = state;
+    const failureOutcome = "No matching terminal result";
+    if (state === "observed") {
+      const witness = { witness: "Validated the terminal submission", failureOutcome };
+      record.witnesses = { ...record.witnesses, structuredOutput: witness };
+      report.dimensions.structuredOutput = { state, value: rung, controls: ["output-control"], ...witness };
+      report.receipts.push({ ...report.receipts[0]!, id: "output-control", action: "accepted-" + rung, outcome: "pass" });
+    } else report.dimensions.structuredOutput = state === "untested" ? { state, failureOutcome } :
+      { state, failureOutcome, prerequisite: "Structured output unavailable" };
+    const { evidenceDigest: _old, ...payload } = report;
+    report.evidenceDigest = evidenceDigest(payload);
+    record.probeReportRef!.digest = report.evidenceDigest;
+    return { record, report };
+  }
 
-  test("a schema-bearing call maps the observed rung to its output source", () => {
-    expect(selectRung("native", true)).toBe("native");
-    expect(selectRung("tool", true)).toBe("result-tool");
-    expect(selectRung("repair", true)).toBe("repair");
-  });
-
-  test("a boolean schema is a real schema; only an absent schema is schema-less (F2)", () => {
-    expect(hasAuthorSchema(undefined)).toBe(false);
-    expect(hasAuthorSchema(false)).toBe(true); // `false` admits no value, but it is a schema
-    expect(hasAuthorSchema(true)).toBe(true);
-    expect(hasAuthorSchema({ type: "object" })).toBe(true);
-    // An explicit boolean schema still selects the structured path, never text.
-    expect(selectRung("tool", hasAuthorSchema(false))).toBe("result-tool");
+  test("only an observed structured route reaches the recording transport on a schema-bearing call", async () => {
+    const transport = new ScriptedClaudeTransport(() => ({ stdout: "", code: 0 }));
+    const prompt = async (route: ReturnType<typeof selection>, schema?: boolean) => {
+      const source = selectRung(route, hasAuthorSchema(schema));
+      await transport.run([], dispatchRequest());
+      return source;
+    };
+    for (const state of ["unsupported", "untested"] as const) {
+      await expect(prompt(selection("native", state), true)).rejects.toThrow();
+    }
+    expect(transport.calls).toHaveLength(0);
+    for (const [rung, expected] of [["tool", "result-tool"], ["native", "native"], ["repair", "repair"]] as const) {
+      expect(await prompt(selection(rung, "observed"), false)).toBe(expected);
+    }
+    expect(await prompt(selection("tool", "untested"))).toBe("text");
+    expect(transport.calls).toHaveLength(4);
   });
 });
 
@@ -405,6 +420,12 @@ describe("plain-text settlement (spec 3.2, F2)", () => {
 describe("native rung settlement (spec 3.2)", () => {
   const schema = { type: "object", properties: { lines: { type: "number" } }, required: ["lines"], additionalProperties: false };
 
+  test("rejects a terminal result from a different session for either call shape", () => {
+    const events = [{ type: "system", session_id: "A" }, { type: "result", session_id: "B", subtype: "success",
+      result: "ready", structured_output: { lines: 3 } }];
+    for (const shape of [undefined, schema]) expect(settleNativeTerminal(events, shape).outcome).toBe("failure");
+  });
+
   test("a valid structured result settles native with a value and NO result-tool receipt", () => {
     const stream = JSON.stringify({ type: "result", subtype: "success", structured_output: { lines: 3 }, session_id: "s1" });
     const s = settleNativeTerminal(parseStreamJson(stream), schema);
@@ -426,10 +447,10 @@ describe("native rung settlement (spec 3.2)", () => {
   });
 
   test("a non-conforming structured result fails host validation (F46 invalid-structured)", () => {
-    const stream = JSON.stringify({ type: "result", subtype: "success", structured_output: { lines: "not-a-number" } });
+    const stream = JSON.stringify({ type: "result", subtype: "success", structured_output: {} });
     const s = settleNativeTerminal(parseStreamJson(stream), schema);
     expect(s.outcome).toBe("failure");
-    if (s.outcome === "failure") expect(s.failure.code).toBe("native-result-invalid");
+    if (s.outcome === "failure") expect(s.failure.code).toBe("result-invalid");
   });
 
   test("the host coerces a scalar string to the integer schema (F11)", () => {
@@ -447,18 +468,27 @@ describe("result-tool rung settlement (spec 3.2, 7.5; F2, F11, F46)", () => {
   test("an accepted submission settles result-tool with the value AND the receipt", () => {
     const session = new ResultToolSession(binding, schema);
     const submission = session.submit({ ...binding, result: { lines: 7 } });
-    const s = settleResultToolRung({ callable: true, submission, nativeSessionId: "acp-1" });
+    if (!submission.accepted) throw Error("expected acceptance");
+    (submission.result as { lines: number }).lines = 99;
+    const other = { ...binding, attemptId: "overlapping" };
+    const concurrent = new ResultToolSession(other, schema);
+    concurrent.submit({ ...other, result: { lines: 2 } });
+    for (const expected of [other, { ...binding, runId: "other" }, { ...binding, stepId: "other" }]) {
+      expect(settleResultToolRung({ callable: true, expected, session }).outcome).toBe("failure");
+    }
+    expect(settleResultToolRung({ callable: true, expected: other, session: concurrent })).toMatchObject({ value: { lines: 2 } });
+    const s = settleResultToolRung({ callable: true, expected: binding, session, nativeSessionId: "acp-1" });
     expect(s.outcome).toBe("value");
     if (s.outcome === "value" && s.outputSource === "result-tool") {
       expect(s.value).toEqual({ lines: 7 });
       expect(s.resultToolReceipt.attemptId).toBe("att-1");
-      expect(s.resultToolReceipt.outputDigest.length).toBe(64);
+      expect(s.resultToolReceipt.outputDigest).toBe(createHash("sha256").update('{"lines":7}').digest("hex"));
       expect(s.nativeSessionId).toBe("acp-1");
     }
   });
 
   test("an absent tool fails on the result-tool source — a missing receipt is NEVER a text success (F2)", () => {
-    const s = settleResultToolRung({ callable: false, submission: undefined });
+    const s = settleResultToolRung({ callable: false, session: new ResultToolSession(binding, schema), expected: binding });
     expect(s.outcome).toBe("failure");
     if (s.outcome === "failure") {
       expect(s.outputSource).toBe("result-tool"); // not "text"
@@ -467,7 +497,7 @@ describe("result-tool rung settlement (spec 3.2, 7.5; F2, F11, F46)", () => {
   });
 
   test("assistant text with no submission fails result-tool, never text (F2)", () => {
-    const s = settleResultToolRung({ callable: true, submission: undefined });
+    const s = settleResultToolRung({ callable: true, session: new ResultToolSession(binding, schema), expected: binding });
     expect(s.outcome).toBe("failure");
     if (s.outcome === "failure") {
       expect(s.outputSource).toBe("result-tool");
@@ -477,8 +507,8 @@ describe("result-tool rung settlement (spec 3.2, 7.5; F2, F11, F46)", () => {
 
   test("a stale/superseded submission is rejected (F3)", () => {
     const session = new ResultToolSession(binding, schema);
-    const stale = session.submit({ runId: "run-1", stepId: "call-0", attemptId: "att-OLD", result: { lines: 1 } });
-    const s = settleResultToolRung({ callable: true, submission: stale });
+    session.submit({ runId: "run-1", stepId: "call-0", attemptId: "att-OLD", result: { lines: 1 } });
+    const s = settleResultToolRung({ callable: true, session, expected: binding });
     expect(s.outcome).toBe("failure");
     if (s.outcome === "failure") expect(s.failure.code).toBe("result-tool-rejected-submission");
   });
@@ -486,8 +516,8 @@ describe("result-tool rung settlement (spec 3.2, 7.5; F2, F11, F46)", () => {
   test("an invalid inner result fails with result-invalid (F11 required case, F46)", () => {
     const requiredSchema = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"], additionalProperties: false };
     const session = new ResultToolSession(binding, requiredSchema);
-    const bad = session.submit({ ...binding, result: {} });
-    const s = settleResultToolRung({ callable: true, submission: bad });
+    session.submit({ ...binding, result: {} });
+    const s = settleResultToolRung({ callable: true, session, expected: binding });
     expect(s.outcome).toBe("failure");
     if (s.outcome === "failure") {
       expect(s.outputSource).toBe("result-tool");
@@ -503,6 +533,31 @@ describe("extract/validate/repair rung (spec 3.2, F3)", () => {
     expect(extractJsonValue('{"lines":1}')).toEqual({ lines: 1 });
     expect(extractJsonValue('here it is: {"lines":1} ok')).toEqual({ lines: 1 });
     expect(extractJsonValue("no json here")).toBeUndefined();
+  });
+
+  test("an empty expected and reported session refuses before prompting", async () => {
+    let prompts = 0;
+    const s = await runRepairRung({ sessionId: "", attemptId: "a", schema,
+      prompt: async () => { prompts++; return { sessionId: "", text: '{"lines":2}' }; } });
+    expect(s.outcome).toBe("failure");
+    expect(prompts).toBe(0);
+  });
+
+  test("both rungs persist the same terminal validation code", async () => {
+    const request = dispatchRequest({ schema: { type: "object", required: ["answer"] } });
+    const native = new ClaudeCliDriver(new ScriptedClaudeTransport(() => ({ code: 0,
+      stdout: JSON.stringify({ type: "result", subtype: "success", structured_output: {} }) })));
+    const repair = new AcpGenericDriver(new ScriptedAcpTransport({ reply: () => ({ kind: "text", text: "invalid" }) }), "repair");
+    for (const driver of [native, repair]) {
+      const harness = makeHarness("invalid-output");
+      const supervisor = new Supervisor({ workRoot: harness.workRoot, drivers: { worker: driver },
+        gitRunner: harness.gitRunner, hostOS: "linux" });
+      const result = await supervisor.run({ scriptId: "output", args: null, driverId: "worker",
+        script: `async function run() { return await agent('answer', { schema: ${JSON.stringify(request.schema)} }); }`,
+        callerGrant: workspaceWriteGrant() }, workspaceWriteGrant());
+      const rows = new Journal(path.join(harness.workRoot, "runs", result.runId, "journal.jsonl")).readAll();
+      expect(recordsOfKind(rows, "settle")).toMatchObject([{ failure: { code: "result-invalid" }}]);
+    }
   });
 
   test("a first valid reply settles repair with no retry", async () => {
@@ -530,7 +585,8 @@ describe("extract/validate/repair rung (spec 3.2, F3)", () => {
       attemptId: "a1",
       sessionId: "sess-1",
       schema,
-      prompt: async (id) => {
+      prompt: async (id, expectedSession) => {
+        expect(expectedSession).toBe("sess-1");
         calls.push(id);
         return id.endsWith("-repair")
           ? { sessionId: "sess-1", text: '{"lines": 2}' }
@@ -568,6 +624,6 @@ describe("extract/validate/repair rung (spec 3.2, F3)", () => {
       prompt: async () => ({ sessionId: "sess-1", text: "still not JSON" }),
     });
     expect(s.outcome).toBe("failure");
-    if (s.outcome === "failure") expect(s.outputSource).toBe("repair");
+    if (s.outcome === "failure") expect(s.failure.code).toBe("result-invalid");
   });
 });

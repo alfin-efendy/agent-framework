@@ -5,7 +5,7 @@ import { matchesBackendHandle } from "../contracts/backend-handle.ts";
 import { replayBudgetObservations } from "../contracts/budget-authority.ts";
 import { dispatchInputDigest } from "./input-digest.ts";
 import { enforcementMeetsAll, raisesAbove, type Grant } from "../permissions/grant.ts";
-import { inspectCandidate } from "./verified-object.ts";
+import { inspectCandidate, noChangeEvidenceDigest } from "./verified-object.ts";
 
 type Tagged = Extract<JournalRecord, { format: "afw-journal/phase-1" }>;
 type Row<K> = Extract<Tagged, { kind: K }>;
@@ -54,13 +54,20 @@ class Attempt {
     const assign = this.dispatch.assignment;
     switch (row.kind) {
       case "candidate":
-        requireBinding(assign && this.fenced && !this.candidate && !this.settled && !this.revoked, "candidate lacks an eligible fenced assignment");
+        requireBinding(assign && this.fenced && !this.inspected && !this.candidate && !this.settled && !this.revoked, "candidate lacks an eligible fenced assignment");
         requireBinding(assign.expectedBase === row.expectedBase && digest(row.payload.value) === row.payload.digest, "candidate inputs differ");
         requireBinding(this.validateOutput(row.payload.value), "captured payload fails the admitted output contract");
+        if (row.payload.resultToolReceipt) {
+          requireBinding(this.dispatch.outputSource === "result-tool" &&
+            row.payload.resultToolReceipt.attemptId === row.attemptId &&
+            row.payload.resultToolReceipt.outputDigest === row.payload.digest.slice(8), "captured tool receipt differs");
+        } else {
+          requireBinding(!appending || this.dispatch.outputSource !== "result-tool", "captured tool value lacks accepted receipt");
+        }
         this.candidate = row;
         break;
       case "verification-denied":
-        requireBinding(this.candidate?.candidateId === row.candidateId && !this.receipt && !this.denied &&
+        requireBinding(this.candidate?.candidateId === row.candidateId && !this.receipt && !this.denied && !this.revoked && !this.settled &&
           row.evidenceDigest === digest(row.evidence), "denial identifies a different candidate or evidence");
         this.denied = true;
         break;
@@ -78,7 +85,8 @@ class Attempt {
       case "publication":
         requireBinding(this.receipt && !this.revoked && !this.publication && !this.settled &&
           this.receipt.branch === row.branch && this.receipt.candidateId === row.candidateId, "publication lacks its exact passing receipt");
-        requireBinding(!appending || Date.now() < this.dispatch.deadlineAt, "publication deadline expired");
+        // publish checks the deadline at the fresh CAS. Appending an already-applied
+        // move is validated against its exact current tip and complete object below.
         this.publication = row;
         break;
       case "reconcile":
@@ -102,7 +110,7 @@ class Attempt {
             row.commit === this.publication.candidateId && isDeepStrictEqual(row.value, this.candidate?.payload.value), "settlement differs from publication");
         } else {
           requireBinding(!row.branch && !row.commit, "unpublished settlement carries ref evidence");
-          if (assign && "value" in row) requireBinding(this.fenced && !this.candidate, "writer has an unresolved candidate or process");
+          if (assign && "value" in row) requireBinding(this.fenced && this.inspected && !this.candidate, "writer lacks a fenced no-change inspection");
           if (this.revoked && assign && !this.inspected) requireBinding(row.sideEffect === "pending", "revoked writer is still pending inspection");
         }
         this.settled = true;
@@ -127,7 +135,9 @@ class Attempt {
         this.fenced = true;
         break;
       case "effect-disposition":
-        requireBinding(this.revoked && this.fenced && !this.inspected, "effect inspection requires a fenced revoked attempt");
+        requireBinding(this.fenced && !this.inspected &&
+          (this.revoked || (assign && row.effect === "none" && !this.candidate && !this.settled)),
+        "effect inspection requires a fenced eligible attempt");
         this.inspected = true;
         break;
     }
@@ -218,6 +228,10 @@ export function checkSequence(records: readonly JournalRecord[], repository?: st
       default: {
         const attempt = attempts.get(row.attemptId);
         requireBinding(attempt && attempt.dispatch.opId === row.opId, "record lacks its dispatched attempt");
+        if (row.kind === "effect-disposition" && !attempt.revoked) {
+          requireBinding(repository && attempt.dispatch.assignment &&
+            row.evidenceDigest === noChangeEvidenceDigest(repository, attempt.dispatch.assignment), "no-change evidence differs from the assigned tree");
+        }
         if (row.kind === "settle") {
           requireBinding(!pending.has(row.opId) && (!deniedGates.has(row.opId) || row.failure?.code === "approval-denied"), "operation lacks its human decision");
           requireBinding(row.settlementOrder === settlementOrder++, "settlements out of order");

@@ -1,3 +1,4 @@
+import type { Journal } from "../journal/journal.ts";
 import type { JournalRecord } from "@afw/schemas";
 
 type Tagged<K extends JournalRecord["kind"]> = Extract<JournalRecord, { kind: K; format: "afw-journal/phase-1" }>;
@@ -9,6 +10,29 @@ export type PermittedChange = OperationAssignment["permitted"][number];
 export type ChangeKind = PermittedChange["kinds"][number];
 export type CheckerIdentity = OperationAssignment["checker"];
 export type CandidateCapture = Readonly<Fields<"candidate">>;
+export interface WriterFenceWitness {
+  readonly runId: string;
+  readonly opId: string;
+  readonly attemptId: string;
+  readonly observation: "terminated" | "fenced";
+  readonly evidenceDigest: string;
+}
+
+/** Implemented by the trusted launcher in Wave 3. Missing observations keep capture pending. */
+export interface WriterFenceSource {
+  observe(assignment: OperationAssignment): WriterFenceWitness | undefined | Promise<WriterFenceWitness | undefined>;
+}
+
+export interface WriterCompletion {
+  readonly reportedEffect?: "written" | "none";
+  readonly usage?: Record<string, unknown>;
+  readonly nativeSessionId?: string;
+  readonly resultToolReceipt?: Extract<Tagged<"settle">, { outputSource: "result-tool"; value: unknown }>["resultToolReceipt"];
+}
+
+export type CaptureOutcome = CandidateCapture | { readonly state: "pending" | "unchanged" } |
+  { readonly state: "denied"; readonly reason: string };
+
 export type ValidatedPayload = CandidateCapture["payload"];
 export type CommitReceipt = Readonly<Fields<"receipt">>;
 export type CheckerEvidence = CommitReceipt["checkerOutcome"];
@@ -49,6 +73,7 @@ export interface WriterVerification {
   verify(
     assignment: OperationAssignment,
     candidate: CandidateCapture,
+    checkpoint: Journal,
   ): Promise<VerificationVerdict>;
 }
 
@@ -61,7 +86,7 @@ export interface CommitService {
   /** Step 1: persist and protect the pre-dispatch assignment. */
   bindAssignment(assignment: OperationAssignment): Promise<void>;
   /** Step 2: capture the immutable candidate from the final checkout delta. */
-  captureCandidate(assignment: OperationAssignment, payload: ValidatedPayload): Promise<CandidateCapture>;
+  captureCandidate(assignment: OperationAssignment, payload: ValidatedPayload, completion?: WriterCompletion): Promise<CaptureOutcome>;
   /** Step 3: verify the candidate (scope + pinned checker) and fsync a receipt on pass. */
   verifyCandidate(
     assignment: OperationAssignment,

@@ -5,7 +5,11 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { validate, type JournalRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
+import { createRedactor } from "@afw/compaction";
 import { Journal } from "../src/journal/journal.ts";
+import { recoverWrittenEffect } from "../src/journal/replay.ts";
+import { ResultToolSession } from "../src/structured/result-tool.ts";
+import { tryAcquireRunLock } from "../src/supervisor/run-lock.ts";
 import type { JournalReader, JournalWriter } from "../src/contracts/journal-writer.ts";
 import type { CandidateCapture, CommitReceipt, CommitService, OperationAssignment } from "../src/contracts/commit-service.ts";
 
@@ -50,6 +54,31 @@ function settlement(call: number, mode: string, outcome: Record<string, unknown>
 const failure = { code: "missing-result", message: "The worker exited before submission.", remediation: "Retry the operation.", retriable: true };
 
 describe("tagged durability contracts", () => {
+  test("two asynchronous decisions sharing the supervisor lock cannot interleave", async () => {
+    const dir = directory();
+    const file = join(dir, "journal.jsonl");
+    const owner = tryAcquireRunLock(dir)!;
+    const release = Promise.withResolvers<void>();
+    try {
+      const a = new Journal(file, undefined, owner);
+      const b = new Journal(file, undefined, owner);
+      const held = a.withOwner(async journal => { await release.promise; journal.append(header); });
+      try {
+        await expect(b.withOwner(async () => "competing")).rejects.toThrow();
+      } finally { release.resolve(); await held; }
+      expect<unknown>(await b.withOwner(async journal => journal.readAll())).toEqual([header]);
+    } finally { owner(); }
+  });
+
+  test("refuses credential-bearing run args before creating a journal", () => {
+    const seed = crypto.randomUUID();
+    const file = join(directory(), "journal.jsonl");
+    const journal = new Journal(file, undefined, undefined, createRedactor({ secrets: [seed] }));
+    const args = { input: seed };
+    expect(() => journal.append({ ...header, args, argsIdentity: digest(args) })).toThrow("credential-bearing-input");
+    expect(journal.readAll()).toEqual([]);
+  });
+
   test("round-trips a revised invocation, changed grant, text success, pre-submission failure and accepted result", () => {
     const file = join(directory(), "journal.jsonl");
     const writer: JournalWriter = new Journal(file);
@@ -202,7 +231,9 @@ describe("tagged durability contracts", () => {
       checkerOutcome: { outcome: "pass", exitCode: 0, evidence: "checked contents", evidenceDigest: digest("checked contents") } };
     const publication = { ...ids, branch: "assigned", candidateId };
     const done = { kind: "reconcile", format, ...ids, resolution: "done", receipt, publication };
-    const reopen = () => new Journal(file, repository);
+    const seed = crypto.randomUUID();
+    const redactor = createRedactor({ secrets: [seed] });
+    const reopen = () => new Journal(file, repository, undefined, redactor);
     reopen().append(header);
     reopen().append(dispatch(0, "text"));
     reopen().append(settlement(0, "text", { value: "hello" }));
@@ -216,7 +247,37 @@ describe("tagged durability contracts", () => {
     expect(validate("journal", { kind: "receipt", format, ...receipt, checkerOutcome: { ...receipt.checkerOutcome, outcome: "fail" } }).ok).toBe(false);
     expect(() => reopen().append({ kind: "receipt", format, ...receipt, scopeDigest: digest("other") })).toThrow();
     expect(() => reopen().append({ kind: "receipt", format, ...receipt, checkerOutcome: { ...receipt.checkerOutcome, evidence: "other" } })).toThrow();
-    reopen().append({ kind: "receipt", format, ...receipt });
+    const priorText = "checked " + seed;
+    const evidence = { evidence: priorText, evidenceDigest: digest(priorText) };
+    const denialFile = join(dir, "denied.jsonl");
+    writeFileSync(denialFile, readFileSync(file));
+    const denied = new Journal(denialFile, repository, undefined, redactor);
+    denied.append({ kind: "verification-denied", format, ...ids, candidateId, outcome: "checker-failed", ...evidence });
+    expect(readFileSync(denialFile, "utf8")).not.toContain(seed);
+    expect(denied.readAll().at(-1)).toMatchObject({ evidence: "checked [redacted]", evidenceDigest: digest("checked [redacted]") });
+    if (cut === "base") {
+      expect(recoverWrittenEffect(denied.readAll(), ids).action).toBe("block");
+      expect((await denied.recoverWrittenEffect(ids)).action).toBe("block");
+      expect(() => denied.append({ kind: "receipt", format, ...receipt })).toThrow();
+      const stopped = new Journal(join(dir, "stopped.jsonl"), repository);
+      writeFileSync(stopped.path, readFileSync(file));
+      stopped.append({ kind: "revocation", format, ...ids, cause: "stop" });
+      expect(() => stopped.append({ kind: "verification-denied", format, ...ids, candidateId,
+        outcome: "checker-failed", evidence: "cancelled", evidenceDigest: digest("cancelled") })).toThrow();
+    }
+
+    reopen().append({ kind: "receipt", format, ...receipt, checkerOutcome: { ...receipt.checkerOutcome, ...evidence } });
+    expect(readFileSync(file, "utf8")).not.toContain(seed);
+    Object.assign(receipt.checkerOutcome, { evidence: "checked [redacted]", evidenceDigest: digest("checked [redacted]") });
+    if (cut === "base") {
+      const revoked = new Journal(join(dir, "revoked.jsonl"), repository);
+      writeFileSync(revoked.path, readFileSync(file));
+      revoked.append({ kind: "revocation", format, ...ids, cause: "stop" });
+      expect(recoverWrittenEffect(revoked.readAll(), ids, { refTip: () => base }).action).toBe("block");
+      expect((await revoked.recoverWrittenEffect(ids)).action).toBe("block");
+      expect((await revoked.publish(receipt)).published).toBe(false);
+      expect(git("rev-parse", "assigned").toString().trim()).toBe(base);
+    }
     expect(() => reopen().append({ kind: "publication", format, ...publication })).toThrow();
     const expiredFile = join(dir, "expired.jsonl");
     const expired = reopen().readAll().map(row => {
@@ -228,7 +289,48 @@ describe("tagged durability contracts", () => {
     writeFileSync(expiredFile, expired.map(row => JSON.stringify(row)).join("\n") + "\n");
     expect((await new Journal(expiredFile, repository).publish(receipt)).published).toBe(false);
     expect(git("rev-parse", "assigned").toString().trim()).toBe(base);
-    if (cut === "already promoted") git("update-ref", "refs/heads/assigned", candidateId, base);
+    if (cut === "already promoted") {
+      git("update-ref", "refs/heads/assigned", candidateId, base);
+      const expiredJournal = () => new Journal(expiredFile, repository);
+      expect(recoverWrittenEffect(expiredJournal().readAll(), ids, { refTip: () => candidateId }).action).toBe("record-publication");
+      const recover = async () => {
+        const contenders = await Promise.allSettled([expiredJournal().recoverWrittenEffect(ids), expiredJournal().recoverWrittenEffect(ids)]);
+        expect(contenders.filter(r => r.status === "fulfilled" && r.value.action === "done")).toHaveLength(1);
+        expect(contenders.filter(r => r.status === "rejected")).toHaveLength(1);
+      };
+      await recover();
+      const finished = expiredJournal().readAll();
+      const afterReceipt = finished.findIndex(r => r.kind === "receipt") + 1;
+      expect(finished.slice(afterReceipt).map(r => r.kind)).toEqual(["publication", "reconcile", "settle"]);
+      // Both sides of each fsync in the already-applied takeover sequence.
+      for (let length = afterReceipt; length <= finished.length; length++) {
+        writeFileSync(expiredFile, finished.slice(0, length).map(row => JSON.stringify(row)).join("\n") + "\n");
+        await recover();
+        expect(expiredJournal().readAll()).toEqual(finished);
+        expect(git("rev-parse", "assigned").toString().trim()).toBe(candidateId);
+      }
+    }
+    if (cut === "base") {
+      const session = new ResultToolSession({ runId, stepId: ids.opId, attemptId: ids.attemptId }, true);
+      const accepted = session.submit({ ...session.binding, result: value });
+      if (!accepted.accepted) throw new Error(accepted.reason);
+      const tool = new Journal(join(dir, "accepted.jsonl"), repository);
+      const rows = reopen().readAll();
+      for (const row of rows.slice(0, 5)) tool.append(row);
+      tool.append(dispatch(2, "result-tool", { ...call, assignment, outputSource: "result-tool",
+        options: { schema: true }, worktree: { ...call.worktree, baseCommit: base } }));
+      tool.append(rows[6]);
+      expect(() => tool.append({ kind: "candidate", format, ...candidate })).toThrow();
+      expect(() => tool.append({ kind: "candidate", format, ...candidate, payload: {
+        ...payload, resultToolReceipt: { ...accepted.receipt, attemptId: "unrelated" },
+      } })).toThrow();
+      tool.append({ kind: "candidate", format, ...candidate, payload: { ...payload, resultToolReceipt: accepted.receipt } });
+      tool.append({ kind: "receipt", format, ...receipt });
+      expect((await tool.recoverWrittenEffect(ids)).action).toBe("done");
+      expect(tool.readAll().at(-1)).toMatchObject({ kind: "settle", outputSource: "result-tool", value,
+        resultToolReceipt: accepted.receipt });
+      git("update-ref", "refs/heads/assigned", base, candidateId);
+    }
     expect(() => reopen().append(done)).toThrow();
     const service: Pick<CommitService, "publish"> = reopen();
     const published = await service.publish(receipt);
@@ -242,5 +344,5 @@ describe("tagged durability contracts", () => {
       "writer-fenced", "candidate", "receipt", "publication", "reconcile", "settle"]);
     git("update-ref", "refs/heads/assigned", base, candidateId);
     expect(() => reopen().readAll()).toThrow();
-  });
+  }, 30000);
 });

@@ -30,8 +30,3 @@ export function localUser(): string {
     return "";
   }
 }
-
-/** The same-user local peer identity — the only peer a local transport authenticates. */
-export function localPeer(): IpcPeerIdentity {
-  return { sameUser: true, user: localUser() };
-}

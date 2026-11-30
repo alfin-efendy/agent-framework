@@ -26,9 +26,9 @@
 // computed key (for example an array index) remain available. An expression the
 // checker cannot classify before evaluating the module is rejected.
 //
-// TypeScript — one of the tools this framework drives — is used purely as a
-// parser here: the script is parsed as plain JavaScript and only its syntax tree
-// is inspected. No type information is used and nothing is emitted.
+// TypeScript parses the module as JavaScript. Only admitted code is prepared for
+// the guest, with module-token edits, lexical call sites, and promise-based
+// continuations for groups.
 
 import ts from "typescript";
 
@@ -36,6 +36,8 @@ import ts from "typescript";
 export interface PreflightResult {
   /** True when the script passed every preflight rule. */
   readonly ok: boolean;
+  readonly source?: string;
+  readonly meta?: unknown;
   /** A single, human-readable reason when `ok` is false. */
   readonly error?: string;
 }
@@ -123,9 +125,7 @@ const BANNED_GLOBALS: ReadonlyMap<string, string> = new Map([
 
 /** The rule for one ambient namespace/intrinsic that may appear as a member base. */
 interface AmbientRule {
-  /** Allowed static members, or "*" for any non-reflective member. */
-  readonly members: "*" | ReadonlySet<string>;
-  /** Members rejected even when `members` is "*" (e.g. `Math.random`). */
+  readonly members: ReadonlySet<string>;
   readonly banned?: ReadonlySet<string>;
   /** May appear as the callee of a call expression, e.g. `String(x)`. */
   readonly callable?: boolean;
@@ -149,24 +149,25 @@ const OBJECT_REFLECTIVE: ReadonlySet<string> = new Set([
   "constructor",
 ]);
 
-const ALL_ERRORS: AmbientRule = { members: "*", callable: true, constructable: true };
+const names = (list: string): ReadonlySet<string> => new Set(list.split(" "));
+const ALL_ERRORS: AmbientRule = { members: new Set(), callable: true, constructable: true };
 
 /** Ambient namespaces/intrinsics allowed as the base of a member access. */
 const AMBIENT: ReadonlyMap<string, AmbientRule> = new Map<string, AmbientRule>([
-  ["JSON", { members: "*" }],
-  ["Math", { members: "*", banned: new Set(["random"]) }],
-  ["Object", { members: "*", banned: OBJECT_REFLECTIVE, callable: true, constructable: true }],
-  ["Array", { members: "*", callable: true, constructable: true }],
-  ["Number", { members: "*", callable: true }],
-  ["String", { members: "*", callable: true }],
-  ["Boolean", { members: "*", callable: true }],
+  ["JSON", { members: names("parse stringify") }],
+  ["Math", { members: names("E LN10 LN2 LOG10E LOG2E PI SQRT1_2 SQRT2 abs acos acosh asin asinh atan atanh atan2 cbrt ceil clz32 cos cosh exp expm1 floor fround hypot imul log log1p log2 log10 max min pow round sign sin sinh sqrt tan tanh trunc"), banned: new Set(["random"]) }],
+  ["Object", { members: names("keys values entries fromEntries hasOwn is"), banned: OBJECT_REFLECTIVE, callable: true, constructable: true }],
+  ["Array", { members: names("isArray from of"), callable: true, constructable: true }],
+  ["Number", { members: names("isFinite isInteger isNaN isSafeInteger parseFloat parseInt MAX_SAFE_INTEGER MIN_SAFE_INTEGER EPSILON"), callable: true }],
+  ["String", { members: names("fromCharCode fromCodePoint raw"), callable: true }],
+  ["Boolean", { members: new Set(), callable: true }],
   ["Date", { members: new Set(["parse", "UTC"]), banned: new Set(["now"]), constructable: true, newNeedsArgs: true }],
   ["Promise", { members: new Set(["all", "allSettled", "resolve", "reject"]), banned: new Set(["race", "any"]) }],
-  ["RegExp", { members: "*", callable: true, constructable: true }],
-  ["Map", { members: "*", constructable: true }],
-  ["Set", { members: "*", constructable: true }],
-  ["WeakMap", { members: "*", constructable: true }],
-  ["WeakSet", { members: "*", constructable: true }],
+  ["RegExp", { members: new Set(), callable: true, constructable: true }],
+  ["Map", { members: new Set(), constructable: true }],
+  ["Set", { members: new Set(), constructable: true }],
+  ["WeakMap", { members: new Set(), constructable: true }],
+  ["WeakSet", { members: new Set(), constructable: true }],
   ["Error", ALL_ERRORS],
   ["TypeError", ALL_ERRORS],
   ["RangeError", ALL_ERRORS],
@@ -209,7 +210,28 @@ export function preflightScript(source: string): PreflightResult {
   };
 
   // --- Rule 1: `meta` must be a literal (checked at the module top level). ------
+  type Edit = { start: number; end: number; value: string };
+  const edits: Edit[] = [];
+  const replace = (node: ts.Node, value: string): void => { edits.push({ start: node.getStart(sf), end: node.end, value }); };
+  let meta: unknown;
+  let metaDeclaration: ts.Identifier | undefined;
   for (const stmt of sf.statements) {
+    // Strip only parsed module tokens. User strings and template contents are untouched.
+    if (ts.isExportAssignment(stmt)) {
+      for (const token of stmt.getChildren(sf)) {
+        if (token.kind === ts.SyntaxKind.ExportKeyword) replace(token, "globalThis.__afw_default =");
+        if (token.kind === ts.SyntaxKind.DefaultKeyword) replace(token, "");
+      }
+    } else if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier) {
+      replace(stmt, "");
+    } else if (ts.canHaveModifiers(stmt)) {
+      const mods = ts.getModifiers(stmt) ?? [];
+      const isDefault = mods.some(mod => mod.kind === ts.SyntaxKind.DefaultKeyword);
+      for (const mod of mods) {
+        if (mod.kind === ts.SyntaxKind.ExportKeyword) replace(mod, isDefault ? "globalThis.__afw_default =" : "");
+        if (mod.kind === ts.SyntaxKind.DefaultKeyword) replace(mod, "");
+      }
+    }
     if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === "meta") {
       fail("meta must be a pure data literal, not a function (spec 4.2).");
     } else if (ts.isClassDeclaration(stmt) && stmt.name?.text === "meta") {
@@ -217,11 +239,17 @@ export function preflightScript(source: string): PreflightResult {
     } else if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
         if (ts.isIdentifier(decl.name) && decl.name.text === "meta") {
-          if (decl.initializer === undefined || !isLiteralOfLiterals(decl.initializer)) {
+          if (metaDeclaration || !decl.initializer ||
+              !(ts.isObjectLiteralExpression(decl.initializer) || ts.isArrayLiteralExpression(decl.initializer)) ||
+              !isLiteralOfLiterals(decl.initializer)) {
             fail(
               "meta must be an object/array literal of literals (no call, member expression, " +
                 "getter, template concatenation or identifier reference) — spec 4.2.",
             );
+          } else {
+            metaDeclaration = decl.name;
+            meta = readLiteral(decl.initializer);
+            replace(decl.initializer, "__afw_meta_literal");
           }
         }
       }
@@ -230,7 +258,14 @@ export function preflightScript(source: string): PreflightResult {
   if (error !== undefined) return { ok: false, error };
 
   // --- Rule 2 + binding resolution: a scope-aware walk of the whole module. -----
-  const scopes: Set<string>[] = [];
+  // Scope entries retain initializers only where the classifier can prove their data shape.
+  const scopes: Scope[] = [];
+  const bindings = new Map<ts.Identifier, ts.Expression>();
+  const accesses: ts.ElementAccessExpression[] = [];
+  const inputRefs = new Set<ts.Identifier>();
+  const unstable = new Set<ts.Expression>();
+  let nextSite = 0;
+  let hasGroup = false;
 
   const resolves = (name: string): boolean => scopes.some((s) => s.has(name));
 
@@ -284,8 +319,11 @@ export function preflightScript(source: string): PreflightResult {
       if (ambient !== undefined) {
         if (ambient.banned?.has(member)) {
           fail(`${base.text}.${member} is banned in a workflow script (nondeterministic or unsafe) (spec 4.2).`);
-        } else if (ambient.members !== "*" && !ambient.members.has(member)) {
+        } else if (!ambient.members.has(member)) {
           fail(`${base.text}.${member} is not an allowlisted member (spec 4.2).`);
+        } else if (!/^[A-Z][A-Z0-9_]*$/.test(member) &&
+            !(ts.isCallExpression(pae.parent) && pae.parent.expression === pae)) {
+          fail("An ambient member function requires a direct call.");
         }
       }
     }
@@ -342,18 +380,44 @@ export function preflightScript(source: string): PreflightResult {
       fail("dynamic import() is not permitted in a workflow script (spec 4.2).");
       return;
     }
+    if (ts.isExportSpecifier(node) && node.name.text === "meta" && node.propertyName && node.propertyName.text !== "meta") {
+      fail("meta must be declared directly as an object/array literal (spec 4.2).");
+      return;
+    }
     if (ts.isWithStatement(node)) {
       fail("`with` statements are not permitted in a workflow script (spec 4.2).");
       return;
     }
 
     if (ts.isPropertyAccessExpression(node)) checkMember(node);
-    if (ts.isElementAccessExpression(node)) {
-      // A computed read requires a data receiver; the ambient case is reported
-      // via the base identifier's `computed-base` position.
-    }
+    if (ts.isElementAccessExpression(node)) accesses.push(node);
     if (ts.isNewExpression(node)) checkNew(node);
-    if (ts.isIdentifier(node)) checkRef(node.text, positionOf(node), node);
+    if (node.kind === ts.SyntaxKind.ThisKeyword) fail("The implicit receiver is unavailable in a workflow.");
+    if (ts.isIdentifier(node)) {
+      const position = positionOf(node);
+      checkRef(node.text, position, node);
+      if (node.text.startsWith("__afw_") || node.text === "__awaiter") fail("Reserved workflow binding.");
+      const binding = scopes.findLast(scope => scope.has(node.text));
+      const initial = binding?.get(node.text);
+      if (initial) {
+        bindings.set(node, initial);
+        if (ts.isBinaryExpression(node.parent) && node.parent.left === node &&
+            node.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+            node.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) unstable.add(initial);
+      }
+      if (!binding && node.text === "args") inputRefs.add(node);
+      if (node.text === "meta" && node !== metaDeclaration &&
+          (isDeclarationName(node) || (position !== "skip" && !isReadOnlyMetaUse(node)))) {
+        fail("meta must be a single immutable literal declaration (spec 4.2).");
+      }
+      if (!binding && position !== "skip" && ["agent", "workflow", "parallel", "pipeline"].includes(node.text)) {
+        if (position !== "callee") fail("A workflow operation requires a direct call site.");
+        else {
+          replace(node, `__afw_site("${node.text}", "site-${nextSite++}")`);
+          if (node.text === "parallel" || node.text === "pipeline") hasGroup = true;
+        }
+      }
+    }
 
     const pushed = enterScopes(node, scopes);
     ts.forEachChild(node, walk);
@@ -361,7 +425,39 @@ export function preflightScript(source: string): PreflightResult {
   };
 
   walk(sf);
-  return error === undefined ? { ok: true } : { ok: false, error };
+  for (const [ref, initial] of bindings) {
+    if (isMetaAlias(initial, bindings) && !isReadOnlyMetaUse(ref)) fail("Cannot modify a metadata alias.");
+    if (unstable.has(initial)) bindings.delete(ref);
+  }
+  for (const access of accesses) {
+    if (!isDataExpression(access.expression, bindings, inputRefs) || !isDataKey(access.argumentExpression, bindings)) {
+      fail("An indexed read requires a data receiver and a scalar data key.");
+      continue;
+    }
+    if (access.questionDotToken || !isReadOnlyIndexUse(access)) {
+      fail("Unsupported optional or mutating indexed expression.");
+      continue;
+    }
+    const start = access.expression.getStart(sf);
+    edits.push({start, end:start, value:"__afw_read_data("});
+    for (const token of access.getChildren(sf)) {
+      if (token.kind === ts.SyntaxKind.OpenBracketToken) replace(token, ",");
+      if (token.kind === ts.SyntaxKind.CloseBracketToken) replace(token, ")");
+    }
+  }
+  if (error !== undefined) return { ok: false, error };
+  let prepared = source;
+  for (const edit of edits.sort((left, right) => right.start - left.start)) {
+    prepared = prepared.slice(0, edit.start) + edit.value + prepared.slice(edit.end);
+  }
+  // Native await bypasses userland promise callbacks. Lower async functions to
+  // generators in grouped scripts so every resumed job uses the member's frame.
+  if (hasGroup) {
+    prepared = ts.transpileModule(prepared, {
+      compilerOptions: { target: ts.ScriptTarget.ES2016, module: ts.ModuleKind.None, alwaysStrict: true },
+    }).outputText;
+  }
+  return { ok: true, meta, source: prepared };
 }
 
 /** True when `node` is an object/array literal built only from literals. */
@@ -391,7 +487,7 @@ function isLiteralOfLiterals(node: ts.Expression): boolean {
   if (ts.isObjectLiteralExpression(node)) {
     return node.properties.every((prop) => {
       if (!ts.isPropertyAssignment(prop)) return false; // shorthand/spread/getter/setter/method
-      if (ts.isComputedPropertyName(prop.name)) return false; // a computed key is not a literal
+      if (ts.isComputedPropertyName(prop.name) || prop.name.getText().replace(/[\x22\x27]/g, "") === "__proto__") return false; // a computed key is not a literal
       return isLiteralOfLiterals(prop.initializer);
     });
   }
@@ -416,18 +512,20 @@ function isDeclarationName(id: ts.Identifier): boolean {
 }
 
 /** Push the scope(s) a node introduces and return how many were pushed. */
-function enterScopes(node: ts.Node, scopes: Set<string>[]): number {
+type Scope = Map<string, ts.Expression | undefined>;
+
+function enterScopes(node: ts.Node, scopes: Scope[]): number {
   if (ts.isSourceFile(node)) {
-    const scope = new Set<string>();
+    const scope: Scope = new Map();
     collectVarHoist(node, scope);
     collectBlockDeclarations(node, scope);
     scopes.push(scope);
     return 1;
   }
   if (isFunctionLike(node)) {
-    const scope = new Set<string>();
+    const scope: Scope = new Map();
     if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name) {
-      scope.add(node.name.text); // a named function expression's own name is in scope inside it
+      scope.set(node.name.text, undefined); // a named function expression's own name is in scope inside it
     }
     for (const param of node.parameters) collectBindingNames(param.name, scope);
     if (node.body !== undefined) collectVarHoist(node.body, scope);
@@ -442,7 +540,7 @@ function enterScopes(node: ts.Node, scopes: Set<string>[]): number {
     ts.isForOfStatement(node) ||
     ts.isCatchClause(node)
   ) {
-    const scope = new Set<string>();
+    const scope: Scope = new Map();
     collectBlockDeclarations(node, scope);
     scopes.push(scope);
     return 1;
@@ -464,14 +562,14 @@ function isFunctionLike(node: ts.Node): node is ts.FunctionLikeDeclaration {
 }
 
 /** Collect lexical declarations directly in a block-like node into `scope`. */
-function collectBlockDeclarations(node: ts.Node, scope: Set<string>): void {
+function collectBlockDeclarations(node: ts.Node, scope: Scope): void {
   const addFromStatement = (stmt: ts.Node): void => {
     if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) collectBindingNames(decl.name, scope);
+      for (const decl of stmt.declarationList.declarations) collectBindingNames(decl.name, scope, (stmt.declarationList.flags & ts.NodeFlags.Const) ? decl.initializer : undefined);
     } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      scope.add(stmt.name.text);
+      scope.set(stmt.name.text, undefined);
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
-      scope.add(stmt.name.text);
+      scope.set(stmt.name.text, undefined);
     }
   };
 
@@ -480,7 +578,7 @@ function collectBlockDeclarations(node: ts.Node, scope: Set<string>): void {
   } else if (ts.isCaseBlock(node)) {
     for (const clause of node.clauses) for (const stmt of clause.statements) addFromStatement(stmt);
   } else if (ts.isForStatement(node) && node.initializer && ts.isVariableDeclarationList(node.initializer)) {
-    for (const decl of node.initializer.declarations) collectBindingNames(decl.name, scope);
+    for (const decl of node.initializer.declarations) collectBindingNames(decl.name, scope, decl.initializer && ts.isNumericLiteral(decl.initializer) ? decl.initializer : undefined);
   } else if (
     (ts.isForInStatement(node) || ts.isForOfStatement(node)) &&
     ts.isVariableDeclarationList(node.initializer)
@@ -492,7 +590,7 @@ function collectBlockDeclarations(node: ts.Node, scope: Set<string>): void {
 }
 
 /** Collect `var`-hoisted and nested function-declaration names into a function scope. */
-function collectVarHoist(root: ts.Node, scope: Set<string>): void {
+function collectVarHoist(root: ts.Node, scope: Scope): void {
   const visit = (node: ts.Node): void => {
     if (node !== root && isFunctionLike(node)) return; // do not cross into a nested function
     if (ts.isVariableStatement(node)) {
@@ -502,7 +600,7 @@ function collectVarHoist(root: ts.Node, scope: Set<string>): void {
       const isVar = (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0;
       if (isVar) for (const decl of node.declarations) collectBindingNames(decl.name, scope);
     } else if (ts.isFunctionDeclaration(node) && node !== root && node.name) {
-      scope.add(node.name.text);
+      scope.set(node.name.text, undefined);
     }
     ts.forEachChild(node, visit);
   };
@@ -510,13 +608,92 @@ function collectVarHoist(root: ts.Node, scope: Set<string>): void {
 }
 
 /** Add every bound name in a binding name/pattern (including destructuring) to `scope`. */
-function collectBindingNames(name: ts.BindingName, scope: Set<string>): void {
+function collectBindingNames(name: ts.BindingName, scope: Scope, initializer?: ts.Expression): void {
   if (ts.isIdentifier(name)) {
-    scope.add(name.text);
+    scope.set(name.text, initializer);
     return;
   }
   for (const element of name.elements) {
     if (ts.isOmittedExpression(element)) continue;
     collectBindingNames(element.name, scope);
   }
+}
+
+function readLiteral(node: ts.Expression): unknown {
+  if (ts.isArrayLiteralExpression(node)) return node.elements.map(readLiteral);
+  if (ts.isObjectLiteralExpression(node)) {
+    return Object.fromEntries(node.properties.map(property => {
+      const {name, initializer} = property as ts.PropertyAssignment;
+      return [(name as ts.Identifier | ts.StringLiteral).text, readLiteral(initializer)];
+    }));
+  }
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isNumericLiteral(node)) return Number(node.text);
+  if (ts.isPrefixUnaryExpression(node)) return Number(readLiteral(node.operand)) * (node.operator === ts.SyntaxKind.MinusToken ? -1 : 1);
+  if (node.kind === ts.SyntaxKind.NullKeyword) return null;
+  return node.kind === ts.SyntaxKind.TrueKeyword;
+}
+
+function isReadOnlyMetaUse(id: ts.Identifier): boolean {
+  let expr: ts.Expression = id;
+  while ((ts.isPropertyAccessExpression(expr.parent) || ts.isElementAccessExpression(expr.parent) ||
+      ts.isParenthesizedExpression(expr.parent)) && expr.parent.expression === expr) expr = expr.parent;
+  const parent = expr.parent;
+  if (ts.isCallExpression(parent) && parent.expression === expr) return false;
+  if (ts.isBinaryExpression(parent) && parent.left === expr &&
+      parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return false;
+  return !ts.isPostfixUnaryExpression(parent) && !ts.isPrefixUnaryExpression(parent) && !ts.isDeleteExpression(parent);
+}
+
+function initializerOf(expr: ts.Expression, bindings: Map<ts.Identifier, ts.Expression>): ts.Expression {
+  const seen = new Set<ts.Expression>();
+  while (!seen.has(expr)) {
+    seen.add(expr);
+    if (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    else if (ts.isIdentifier(expr) && bindings.has(expr)) expr = bindings.get(expr)!;
+    else break;
+  }
+  return expr;
+}
+
+function isDataKey(expr: ts.Expression, bindings: Map<ts.Identifier, ts.Expression>): boolean {
+  const value = initializerOf(expr, bindings);
+  return ts.isNumericLiteral(value) || (ts.isStringLiteralLike(value) && !REFLECTIVE_MEMBERS.has(value.text));
+}
+
+function isDataExpression(
+  expr: ts.Expression, bindings: Map<ts.Identifier, ts.Expression>, inputRefs: Set<ts.Identifier>,
+  seen = new Set<ts.Expression>(),
+): boolean {
+  const value = initializerOf(expr, bindings);
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (ts.isIdentifier(value)) return inputRefs.has(value);
+  if (ts.isElementAccessExpression(value)) {
+    return isDataExpression(value.expression, bindings, inputRefs, seen) && isDataKey(value.argumentExpression, bindings);
+  }
+  return (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isStringLiteralLike(value)) &&
+    isLiteralOfLiterals(value);
+}
+
+function isReadOnlyIndexUse(access: ts.ElementAccessExpression): boolean {
+  const parent = access.parent;
+  if (ts.isBinaryExpression(parent) && parent.left === access &&
+      parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return false;
+  return !ts.isDeleteExpression(parent) && !ts.isPostfixUnaryExpression(parent) &&
+    !(ts.isPrefixUnaryExpression(parent) && (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken));
+}
+
+function isMetaAlias(initial: ts.Expression, bindings: Map<ts.Identifier, ts.Expression>): boolean {
+  let current = initial;
+  const seen = new Set<ts.Expression>();
+  while (!seen.has(current)) {
+    seen.add(current);
+    if (ts.isIdentifier(current) && current.text === "meta") return true;
+    if (ts.isParenthesizedExpression(current) || ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+      current = current.expression;
+    } else if (ts.isIdentifier(current) && bindings.has(current)) current = bindings.get(current)!;
+    else break;
+  }
+  return false;
 }

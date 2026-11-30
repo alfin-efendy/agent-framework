@@ -15,6 +15,11 @@ import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import type { WorktreeBinding } from "./drivers/types.ts";
 
+export interface CheckoutWriteObserver {
+  /** Wave 3 supplies complete write observations for the assigned checkout from its launcher boundary. */
+  observedWrites(checkout: string): Promise<readonly string[] | undefined>;
+}
+
 /** The result of running one git command. */
 export interface GitResult {
   readonly stdout: string;
@@ -243,13 +248,11 @@ export class WorktreeManager {
 
   /**
    * The absolute paths changed in the worktree against its index/HEAD, including
-   * untracked and renamed files (both sides). Phase 1 reads these at settlement so
-   * out-of-worktree writes are caught even if a lower layer failed open (spec
-   * section 7.1). Driven through the injected git seam to stay offline-testable.
+   * ignored, untracked and renamed files (both sides). Driven through the injected git seam to stay offline-testable.
    */
   async changedPaths(worktreePath: string): Promise<string[]> {
     const root = path.resolve(worktreePath);
-    const result = await this.git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreePath);
+    const result = await this.git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"], worktreePath);
     if (result.code !== 0) {
       throw new Error(`git status failed (code ${result.code}): ${result.stderr || result.stdout}`);
     }
@@ -270,13 +273,12 @@ export class WorktreeManager {
     return changed;
   }
 
-  /**
-   * Settlement-time confinement: confirm every change is under the worktree.
-   * Returns the offending out-of-worktree paths (empty when fully confined).
-   */
-  async assertSettlementConfined(worktreePath: string): Promise<{ confined: boolean; offending: string[] }> {
-    const offending = WorktreeManager.assertWritesConfined(worktreePath, await this.changedPaths(worktreePath));
-    return { confined: offending.length === 0, offending };
+  /** Git supplies a checkout inventory. Confinement also requires independent write observations. */
+  async assertSettlementConfined(worktreePath: string, observer?: CheckoutWriteObserver): Promise<{ confined: boolean; offending: string[] }> {
+    const inventory = await this.changedPaths(worktreePath);
+    const writes = await observer?.observedWrites(worktreePath);
+    const offending = WorktreeManager.assertWritesConfined(worktreePath, [...inventory, ...(writes ?? [])]);
+    return { confined: writes !== undefined && offending.length === 0, offending };
   }
 
   /**
@@ -285,7 +287,7 @@ export class WorktreeManager {
    */
   async isClean(worktreePath: string): Promise<boolean> {
     if (!pathPresent(worktreePath)) return false;
-    const result = await this.git.run(["status", "--porcelain", "--untracked-files=normal"], worktreePath);
+    const result = await this.git.run(["status", "--porcelain", "--untracked-files=normal", "--ignored"], worktreePath);
     if (result.code !== 0) {
       throw new Error(`git status failed (code ${result.code}): ${result.stderr || result.stdout}`);
     }

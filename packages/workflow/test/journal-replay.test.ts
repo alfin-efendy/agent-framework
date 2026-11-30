@@ -22,6 +22,7 @@ import {
   type RunRequest,
 } from "../src/index.ts";
 import type { JournalRecord } from "@afw/schemas";
+import { MemoryAdmissionStore, RunTopology, standaloneLedger } from "../src/budget/index.ts";
 import {
   logicalCallIdentity, childPath, effectIdentity, assignGroupPositions, orderBySequence,
 } from "../src/journal/identities.ts";
@@ -531,6 +532,35 @@ describe("strict-prefix replay plan (section 6.1)", () => {
     expect(plan.blockedOps).toEqual([]);
   });
 
+  test.each([
+    { calls: [current("B", DIGEST_B), current("A", DIGEST_A)] },
+    { calls: [current("insert", DIGEST_A), current("A", DIGEST_A), current("B", DIGEST_B)] },
+  ])("reordering or inserting a call invalidates the recorded first position", ({ calls }) => {
+    const plan = planReplay(records, calls);
+    expect(plan.reusable).toBeEmpty();
+    expect(plan.firstDivergenceCallIdentity).toBe("A");
+  });
+
+  test("an ambiguous replaced position blocks every published generation", () => {
+    const generations = ["initial", "replacement"].flatMap((generation, i) => {
+      const ids = { callIdentity: "A", attemptId: "attempt-" + generation, opId: "op-" + generation };
+      return [
+        { ...dispatchRow({ call: "A", inputDigest: DIGEST_A, order: i, writer: true }), ...ids },
+        { ...publicationRow("A", COMMIT(i ? "c" : "d")), ...ids },
+        { ...settleRow("A", i, generation, "written"), ...ids },
+      ] as JournalRecord[];
+    });
+    const plan = planReplay(generations, [current("A", DIGEST_A)]);
+    expect(plan.reusable).toBeEmpty();
+    expect(plan.blockedOps).toEqual(["op-initial", "op-replacement"]);
+    const repairs = structuredClone(generations);
+    for (const row of repairs) if ("opId" in row) row.opId = "shared-op";
+    const blocked = planReplay(repairs, [current("A", DIGEST_A)]).blockedPublications;
+    expect(blocked.map(publication => [publication.attemptId, publication.candidateId])).toEqual([
+      ["attempt-initial", COMMIT("d")], ["attempt-replacement", COMMIT("c")],
+    ]);
+  });
+
   test("a changed later position ends reuse there; the unchanged earlier reader is still reused", () => {
     const plan = planReplay(records, [current("A", DIGEST_A), current("B", "sha-256:" + "9".repeat(64))]);
     expect(plan.firstDivergenceCallIdentity).toBe("B");
@@ -580,21 +610,76 @@ describe("budget-observation replay ordering (section 6.4)", () => {
   const read = (order: number, metric: string, value: number): JournalRecord =>
     ({ kind: "budget-observation", format: "afw-journal/phase-1", observation: { kind: "read", order, metric, value } }) as unknown as JournalRecord;
 
+  function owner(records: JournalRecord[], current: CurrentCall[] = [], authorizeRead = () => true) {
+    const store = new MemoryAdmissionStore({ identity: "run-x", mode: "standalone", total: 100,
+      observations: budgetObservationsInOrder(records) });
+    return { generation: "resume", ownsRun: (id: string) => id === "run-x", current, authorizeRead,
+      ledger: standaloneLedger({ total: 100, topology: new RunTopology("run-x").register("run-x"), store }) };
+  }
+
   test("observations replay in recorded order and reproduce the ledger state", () => {
     const journal = budgetJournal([read(0, "spent", 0), read(1, "remaining", 100)]);
     expect(budgetObservationsInOrder(journal).map(o => o.order)).toEqual([0, 1]);
-    expect(replayBudget(journal)).toEqual({ spent: 0, reserved: 0, outstandingSources: [] });
+    const replay = replayBudget(journal, owner(journal));
+    expect([replay.spent(), replay.remaining()]).toEqual([0, 100]);
   });
 
   test("an out-of-order observation stream is rejected on replay", () => {
     const journal = budgetJournal([read(1, "remaining", 100), read(0, "spent", 0)]);
-    expect(() => replayBudget(journal)).toThrow();
+    expect(() => replayBudget(journal, owner([]))).toThrow(/order/);
   });
 
   test("a journal with no budget binding cannot be budget-replayed", () => {
     const journal: JournalRecord[] = [{ kind: "run-open", format: "afw-journal/phase-1", runId: "run-x", script: { id: "s", hash: DIGEST_A },
       args: {}, argsIdentity: DIGEST_A, callerGrant: {}, projectPolicy: {}, resolvedGrant: {}, runCapabilityDigest: "d" } as unknown as JournalRecord];
-    expect(() => replayBudget(journal)).toThrow(/budget ledger/);
+    expect(() => replayBudget(journal, owner([]))).toThrow(/budget ledger/);
+  });
+
+  test("settlement releases and faulted reads retain their order and obey the current receiver grant", () => {
+    const journal = budgetJournal([
+      dispatchRow({ call: "A", inputDigest: DIGEST_A, order: 0 }),
+      dispatchRow({ call: "B", inputDigest: DIGEST_B, order: 1 }),
+      settleRow("B", 0, "second result"),
+      { kind: "budget-observation", format: "afw-journal/phase-1",
+        observation: { kind: "telemetry-fault", order: 0, source: "host", faultId: "missing" } },
+      { kind: "budget-observation", format: "afw-journal/phase-1",
+        observation: { kind: "read", order: 1, metric: "remaining", fault: "telemetry-unknown" } },
+      settleRow("A", 1, "first result"),
+    ]);
+    let permitted = false;
+    const config = owner(journal, [current("A", DIGEST_A), current("B", DIGEST_B)], () => permitted);
+    const replay = replayBudget(journal, config);
+    expect(() => replay.releaseResult("at-B")).toThrow("grant-denied");
+    permitted = true;
+    expect(replay.releaseResult("at-B")?.value).toBe("second result");
+    expect(() => replay.remaining()).toThrow("telemetry-unknown");
+    expect(replay.releaseResult("at-A")?.value).toBe("first result");
+    expect(config.ledger.observations()).toHaveLength(2);
+  });
+
+  test("the reservation preceding an invalidated published writer cannot admit replacement work", () => {
+    const journal = budgetJournal([
+      { kind: "budget-observation", format: "afw-journal/phase-1",
+        observation: { kind: "reservation", order: 0, runId: "run-x", treeId: "run-x", opId: "op-W", amount: null } },
+      dispatchRow({ call: "W", inputDigest: DIGEST_A, order: 0, writer: true }),
+      publicationRow("W", COMMIT("d")), settleRow("W", 0, "original", "written"),
+    ]);
+    const config = owner(journal, [current("W", DIGEST_B)]);
+    const replay = replayBudget(journal, config);
+    expect(() => replay.requireAdmission({ runId: "run-x", opId: "op-W" })).toThrow(/resolution/);
+    expect(config.ledger.observations()).toHaveLength(1);
+  });
+
+  test("a changed budget read before a cached writer also strands that publication", () => {
+    const journal = budgetJournal([read(0, "remaining", 100),
+      dispatchRow({ call: "W", inputDigest: DIGEST_A, order: 0, writer: true }),
+      publicationRow("W", COMMIT("d")), settleRow("W", 0, "written value", "written")]);
+    const config = owner(journal, [current("W", DIGEST_A)]);
+    const replay = replayBudget(journal, config);
+    expect(() => replay.spent()).toThrow(/resolution/);
+    expect(() => replay.remaining()).toThrow(/resolution/);
+    expect(() => replay.releaseResult("at-W")).toThrow(/resolution/);
+    expect(config.ledger.observations()).toHaveLength(1);
   });
 });
 
@@ -638,9 +723,9 @@ describe("written-effect crash recovery decision (section 7.3, F41)", () => {
     expect(decision.action).toBe("done");
   });
 
-  test("a ref already at the receipted id, before the publication record, still promotes once (idempotent)", () => {
+  test("a ref already at the receipted id needs only the missing publication record", () => {
     const decision = recoverWrittenEffect([writerDispatch(), candidateRow(), receiptRow()], binding, { refTip: () => candidateId });
-    expect(decision.action).toBe("promote");
+    expect(decision.action).toBe("record-publication");
   });
 
   test("an unexpected tip, a ref advanced before a receipt, or an expired deadline blocks", () => {

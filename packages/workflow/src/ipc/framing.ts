@@ -6,7 +6,7 @@
 // arbitrary chunks, so `FrameDecoder` reassembles those chunks back into whole
 // frames before handing each to the one codec — no second framing is introduced.
 
-import { decodeIpcFrame, encodeIpcFrame } from "@afw/schemas";
+import { decodeIpcFrame, encodeIpcFrame, MAX_IPC_PAYLOAD_BYTES } from "@afw/schemas";
 import type { IpcFrame } from "@afw/schemas";
 
 export { decodeIpcFrame, encodeIpcFrame };
@@ -23,28 +23,39 @@ const LENGTH_PREFIX_BYTES = 4;
  * malformed envelope throws exactly as it would off a single buffer.
  */
 export class FrameDecoder {
-  #buffer = new Uint8Array(0);
+  #buffer = new Uint8Array(LENGTH_PREFIX_BYTES);
+  #offset = 0;
+  #readingBody = false;
 
   push(chunk: Uint8Array): IpcFrame[] {
-    if (chunk.length > 0) {
-      const merged = new Uint8Array(this.#buffer.length + chunk.length);
-      merged.set(this.#buffer);
-      merged.set(chunk, this.#buffer.length);
-      this.#buffer = merged;
-    }
     const frames: IpcFrame[] = [];
-    while (this.#buffer.length >= LENGTH_PREFIX_BYTES) {
-      const length = new DataView(this.#buffer.buffer, this.#buffer.byteOffset, LENGTH_PREFIX_BYTES).getUint32(0);
-      const total = LENGTH_PREFIX_BYTES + length;
-      if (this.#buffer.length < total) break;
-      frames.push(decodeIpcFrame(this.#buffer.slice(0, total)));
-      this.#buffer = this.#buffer.slice(total);
+    let cursor = 0;
+    while (cursor < chunk.length) {
+      const count = Math.min(chunk.length - cursor, this.#buffer.length - this.#offset);
+      this.#buffer.set(chunk.subarray(cursor, cursor + count), this.#offset);
+      this.#offset += count;
+      cursor += count;
+      if (this.#offset !== this.#buffer.length) continue;
+      if (this.#readingBody) {
+        frames.push(decodeIpcFrame(this.#buffer));
+        this.#buffer = new Uint8Array(LENGTH_PREFIX_BYTES);
+        this.#offset = 0;
+        this.#readingBody = false;
+      } else {
+        const length = new DataView(this.#buffer.buffer).getUint32(0);
+        if (!length || length > MAX_IPC_PAYLOAD_BYTES) throw new Error("invalid IPC frame length");
+        const frame = new Uint8Array(LENGTH_PREFIX_BYTES + length);
+        frame.set(this.#buffer);
+        this.#buffer = frame;
+        this.#readingBody = true;
+      }
     }
     return frames;
   }
 
-  /** Bytes of an incomplete trailing frame still awaiting their remainder. */
-  get pending(): number {
-    return this.#buffer.length;
+  finish(): void {
+    if (this.#offset) throw new Error("truncated IPC frame");
   }
+
+  get pending(): number { return this.#offset; }
 }

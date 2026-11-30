@@ -9,16 +9,12 @@
 //     output-token accounting a probe has observed; telemetry loss marks the whole
 //     turn incomplete until every source is reconciled.
 //
-// Both assemble the wave-1 `AdmissionOptions`: the shared turn/tree identity from
-// the `RunTopology`, an ordered single-owner store (the in-memory store by
-// default; a durable journal store is injected in W4), and the telemetry adapter
-// (the trusted runtime adapter by default; the host-usage adapter is injected in
-// W4). A seeded store replays a run's recorded budget prefix (fixtures F30, F44).
+// The supervisor injects its meter and the ordered store for the turn or standalone tree.
 
 import type { AdmissionStore, BudgetMode, SourceReading } from "../contracts/admission.ts";
 import { BudgetLedger } from "./ledger.ts";
 import { MemoryAdmissionStore } from "./store.ts";
-import { trustedSourceAdapter } from "./sources.ts";
+import type { ObservedTurnFeed } from "./sources.ts";
 import type { RunTopology } from "./topology.ts";
 
 export interface LedgerConfig {
@@ -33,14 +29,32 @@ export interface LedgerConfig {
 }
 
 export function standaloneLedger(config: LedgerConfig): BudgetLedger {
-  return build("standalone", config);
+  return build("standalone", config, config.authenticate ?? (() => {
+    throw new Error("A trusted usage adapter is required to charge usage");
+  }));
 }
 
-export function workflowCompatibleLedger(config: LedgerConfig): BudgetLedger {
-  return build("workflow-compatible", config);
+export interface WorkflowLedgerConfig extends Omit<LedgerConfig, "authenticate" | "store"> {
+  readonly feed: ObservedTurnFeed;
+  /** The shared turn owner supplies the same accounting store to every participating tree. */
+  readonly store: AdmissionStore;
 }
 
-function build(mode: BudgetMode, config: LedgerConfig): BudgetLedger {
+export function workflowCompatibleLedger(config: WorkflowLedgerConfig): BudgetLedger {
+  if (!config.store) throw new Error("The shared turn owner must supply its ledger store");
+  const feed = config.feed;
+  const turn = feed?.observeTurn();
+  if (!turn?.observationRef?.trim() || turn.identity !== config.topology.identity || typeof feed.authenticate !== "function") {
+    throw new Error("An observed active turn and its authenticated usage adapter are required");
+  }
+  return build("workflow-compatible", config, (evidence, identity) => {
+    const reading = feed.authenticate(evidence, identity);
+    if (reading.turnIdentity !== identity) throw new Error("Usage evidence belongs to a different turn");
+    return reading;
+  });
+}
+
+function build(mode: BudgetMode, config: LedgerConfig, authenticate: NonNullable<LedgerConfig["authenticate"]>): BudgetLedger {
   const identity = config.topology.identity;
   const store = config.store ?? new MemoryAdmissionStore({ identity, mode, total: config.total });
   return new BudgetLedger({
@@ -49,6 +63,6 @@ function build(mode: BudgetMode, config: LedgerConfig): BudgetLedger {
     total: config.total,
     store,
     resolveRun: config.topology.resolveRun,
-    authenticate: config.authenticate ?? trustedSourceAdapter(),
+    authenticate,
   });
 }

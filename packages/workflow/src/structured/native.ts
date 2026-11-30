@@ -25,7 +25,7 @@
 // lives alongside this module in `result-tool.ts`.
 
 import { makeErrorEnvelope, type ErrorEnvelope } from "@afw/mcp-kit";
-import type { CapabilityRecord } from "@afw/schemas";
+import { verifyCapabilityEvidence, type CapabilityRecord, type ProbeReport } from "@afw/schemas";
 import type { OutputSource, ResultToolReceipt } from "../drivers/types.ts";
 import { validateAgainstAuthorSchema } from "./author-schema.ts";
 
@@ -52,12 +52,12 @@ export function parseStreamJson(text: string): StreamEvent[] {
   return events;
 }
 
-function sessionIdOf(events: readonly StreamEvent[]): string | undefined {
-  for (const event of events) {
-    const id = event["session_id"];
-    if (typeof id === "string" && id.length > 0) return id;
-  }
-  return undefined;
+/** Null denotes inconsistent or empty session evidence. */
+function terminalSession(events: readonly StreamEvent[], terminal: StreamEvent): string | null | undefined {
+  const id = terminal["session_id"];
+  if (id !== undefined && (typeof id !== "string" || !id.trim())) return null;
+  if (events.some(event => event["session_id"] !== undefined && event["session_id"] !== id)) return null;
+  return id;
 }
 
 /** Find the final (terminal) `result` event in the stream. */
@@ -88,11 +88,12 @@ function isSuccessfulTerminal(terminal: StreamEvent): boolean {
  * decode failure on the native rung — the host never scrapes assistant text.
  */
 export function decodeNativeStructuredOutput(events: readonly StreamEvent[]): NativeDecode {
-  const sessionId = sessionIdOf(events);
   const terminal = terminalResult(events);
   if (!terminal) {
     return { ok: false, reason: "no terminal result event in the stream-json stream" };
   }
+  const sessionId = terminalSession(events, terminal);
+  if (sessionId === null) return { ok: false, reason: "inconsistent terminal session" };
   if (!isSuccessfulTerminal(terminal)) {
     return { ok: false, reason: "the terminal result event reported an error or non-success" };
   }
@@ -118,11 +119,12 @@ export function decodeNativeStructuredOutput(events: readonly StreamEvent[]): Na
  * (a schema-less call returns text, not a structured payload).
  */
 export function decodeNativeResultText(events: readonly StreamEvent[]): NativeDecode {
-  const sessionId = sessionIdOf(events);
   const terminal = terminalResult(events);
   if (!terminal) {
     return { ok: false, reason: "no terminal result event in the stream-json stream" };
   }
+  const sessionId = terminalSession(events, terminal);
+  if (sessionId === null) return { ok: false, reason: "inconsistent terminal session" };
   if (!isSuccessfulTerminal(terminal)) {
     return { ok: false, reason: "the terminal result event reported an error or non-success" };
   }
@@ -212,8 +214,17 @@ export function hasAuthorSchema(schema: unknown): boolean {
  * (`tool` → `result-tool`). It never substitutes `schema: true` for a schema-less
  * call.
  */
-export function selectRung(rung: StructuredOutputRung, hasSchema: boolean): OutputSource {
+export interface RungSelection {
+  readonly record: CapabilityRecord;
+  readonly report?: ProbeReport;
+}
+
+export function selectRung(selection: RungSelection, hasSchema: boolean): OutputSource {
   if (!hasSchema) return "text";
+  const { record, report } = selection;
+  if (!report || record.states.structuredOutput !== "observed") throw new Error("structured-output observation required");
+  verifyCapabilityEvidence(record, report);
+  const rung = record.structuredOutput;
   return rung === "tool" ? "result-tool" : rung;
 }
 
@@ -290,7 +301,7 @@ export function settleNativeTerminal(
     return rungFailure(
       "native",
       makeErrorEnvelope({
-        code: "native-result-invalid",
+        code: "result-invalid",
         message: `the native structured result failed host validation: ${validation.error}`,
         remediation: "tighten the prompt or schema so the result conforms",
         retriable: true,
@@ -365,7 +376,7 @@ export async function runRepairRung(input: {
   readonly attemptId: string;
   readonly sessionId: string;
   readonly schema?: Record<string, unknown> | boolean;
-  readonly prompt: (attemptId: string) => Promise<{ sessionId: string; text: string }>;
+  readonly prompt: (attemptId: string, expectedSession: string) => Promise<{ sessionId: string; text: string }>;
 }): Promise<RungSettlement> {
   const sessionChanged = (observed: string): RungSettlement =>
     rungFailure(
@@ -381,7 +392,8 @@ export async function runRepairRung(input: {
       input.sessionId,
     );
 
-  const first = await input.prompt(input.attemptId);
+  if (!input.sessionId.trim()) return sessionChanged("");
+  const first = await input.prompt(input.attemptId, input.sessionId);
   if (first.sessionId !== input.sessionId) return sessionChanged(first.sessionId);
   const firstValue = extractJsonValue(first.text);
   if (firstValue !== undefined) {
@@ -397,14 +409,14 @@ export async function runRepairRung(input: {
   }
 
   // One bounded same-session repair with a distinct attempt id.
-  const second = await input.prompt(repairAttemptId(input.attemptId));
+  const second = await input.prompt(repairAttemptId(input.attemptId), input.sessionId);
   if (second.sessionId !== input.sessionId) return sessionChanged(second.sessionId);
   const secondValue = extractJsonValue(second.text);
   if (secondValue === undefined) {
     return rungFailure(
       "repair",
       makeErrorEnvelope({
-        code: "repair-extract-failed",
+        code: "result-invalid",
         message: "no JSON value could be extracted from the assistant text after repair",
         remediation: "re-prompt asking for a strict JSON response",
         retriable: true,
