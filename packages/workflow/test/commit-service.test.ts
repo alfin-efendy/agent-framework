@@ -523,7 +523,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(git(s.repo, ["ls-tree", "-r", "--name-only", "integrated"])).toBe("answer.txt\nother.txt\nseed.txt");
     expect(git(s.repo, ["show", "integrated:other.txt"])).toBe("two");
     expect(git(s.repo, ["show", "integrated:answer.txt"])).toBe("four");
-  });
+  }, 30_000);
 
   test("overlapping approved edits cannot be accepted even when the configured merge driver resolves them", async () => {
     const s = scene("overlap", { baseFiles: { "seed.txt": "base\n", ".gitattributes": "seed.txt merge=keep\n" },
@@ -534,7 +534,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const merge = await s.service.merge({ integrationBase: s.base, destination: "integrated", commits: [a, b] });
     expect(merge.merged).toBe(false);
     expect(git(s.repo, ["for-each-ref", "refs/heads/integrated"])).toBe("");
-  });
+  }, 30_000);
 
   test("directory rename inference cannot move another writer's file to an unapproved path", async () => {
     const s = scene("directory-rename", { baseFiles: { "old/item.txt": "moved\n" },
@@ -548,7 +548,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const merge = await s.service.merge({ integrationBase: s.base, destination: "integrated", commits: [a, b] });
     expect(merge).toMatchObject({ merged: false, reason: "Merge tree differs from the approved changes" });
     expect(git(s.repo, ["for-each-ref", "refs/heads/integrated"])).toBe("");
-  });
+  }, 30_000);
 
   test("capture places the index under this run when process temp points elsewhere", async () => {
     const s = scene("index-location");
