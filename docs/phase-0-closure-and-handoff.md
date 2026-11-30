@@ -41,28 +41,41 @@ Each unsupported leg names its prerequisite. The gate reaches exit 0 only when A
 five pass, which requires the user-provided inputs and the deferred implementation
 below.
 
+The **OpenCode model-issued legs now pass genuinely** using OpenCode's free models
+(`opencode/*-free`, usable without a login): G-A `opencode-live-model-ping` (the
+free model issues the installed `proof_ping`; sentinel + sha-256 verified) and G-B
+`acp-live` (the shipping CLI's real ACP client transport drives `opencode acp` to an
+attempt-bound receipt). Both degrade to honest `unsupported` (`free-model-unreachable`)
+on provider quota or network loss. The gates still roll up to `unsupported` because of
+legs unrelated to OpenCode auth: the confined-worker legs of G-B/G-C/G-D/G-E (deferred
+OS confinement, below) and G-A's separate entrypoint leg, which reports
+`Unable to load skill proof` (a residual in the proof plugin's entrypoint load, not a
+credential or ACP blocker).
+
 ## Remaining steps to a full live pass (user-provided + deferred)
 
 These cannot be completed without inputs only the operator can supply, plus
 implementation the Phase-0 spec deliberately defers:
 
-1. OpenCode authentication (bring-your-own-key). Run `opencode auth login` (or point
-   OpenCode at a local-provider config) in the acceptance home. Without it, the G-A
-   OpenCode model-issued ping and the G-B ACP live rung stay `unsupported`.
+1. OpenCode model turns — RESOLVED. OpenCode's free models (`opencode/*-free`) run a
+   real turn without any login, so the G-A OpenCode ping and the G-B ACP live rung now
+   pass genuinely. No `opencode auth login` is required for these legs; a bring-your-own
+   key is still optional for a non-free model.
 2. A provisioned Windows low-privilege account for the restricted worker. Create a
    separate account (e.g. `afw-worker`), set `AFW_ACCEPTANCE_BOUNDARY=job-object:afw-worker`
    and provide `AFW_ACCEPTANCE_WORKER_PROBE` (a command that launches a worker under
    that account and Job Object, attempts an out-of-worktree write and a prohibited
    egress, and prints the observation as JSON). Without it, the confined-worker legs
    of G-B/G-C/G-D/G-E stay `unsupported`.
-3. Deferred implementation (a distinct next phase, built design-first, implemented
-   and independently reviewed — never a fake pass):
+3. Deferred implementation (carried into Phase 1 — the workflow runtime — built
+   design-first, implemented and independently reviewed, never a fake pass):
    - a real `ConfinementApplier` that OWNS process creation under the Job Object +
      restricted account + ACL writable-roots + default-deny egress, wired into the
-     native launcher (today the launcher refuses unconditionally, fail-closed);
-   - the real ACP transport in the shipping CLI to drive `opencode acp`.
-   Even fully implemented, these are only observable as passing once inputs (1) and
-   (2) are present, so the gate's exit code still depends on operator provisioning.
+     native launcher (today the launcher refuses unconditionally, fail-closed).
+   - the real ACP transport in the shipping CLI to drive `opencode acp` — DONE
+     (`packages/cli/src/acp-transport.ts`, `acp-result-server.ts`; commit `afde19b`).
+   The `ConfinementApplier` is only observable as passing once input (2) is present, so
+   the confined-worker legs' exit code still depends on operator provisioning.
 
 ## Repository
 
