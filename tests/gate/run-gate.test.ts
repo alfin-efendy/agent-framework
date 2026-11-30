@@ -15,7 +15,7 @@ import type { ReviewSource } from "./lib/review.ts";
 import { repoRoot } from "../../scripts/env-bootstrap.ts";
 import { GATE_IDS, fail, gateResult, pass, unsupported, type GateResult } from "../acceptance/lib/types.ts";
 import type { AcceptanceRun } from "../acceptance/run.ts";
-import type { GateReport } from "@afw/schemas";
+import type { Phase0GateReport } from "@afw/schemas";
 
 const ROOT = repoRoot();
 
@@ -106,7 +106,7 @@ describe("a synthetic all-pass run with an accepted review passes and emits a va
 
     const written = captured.get("gate-report.json");
     expect(written).toBeDefined();
-    const report = JSON.parse(written!) as GateReport;
+    const report = JSON.parse(written!) as Phase0GateReport;
     expect(report.checks).toHaveLength(5);
     expect(report.checks.every((c) => c.outcome === "pass")).toBe(true);
     expect(report.independentVerification.verdict).toBe("pass");

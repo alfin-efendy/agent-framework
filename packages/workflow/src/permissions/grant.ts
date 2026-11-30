@@ -9,11 +9,14 @@
 // above the most restrictive input, enable a network mode a more restrictive
 // input forbids, allow a tool any input denies, or drop a deny any input makes.
 
+import grantSchema from "../../../schemas/schemas/grant.schema.json";
+import type { Grant as ResolvedGrant } from "@afw/schemas";
+
 /** The three grant levels, ordered least to most privileged. */
-export type GrantLevel = "read-only" | "workspace-write" | "full";
+export type GrantLevel = ResolvedGrant["level"];
 
 /** The network restriction of a grant. */
-export type NetworkMode = "off" | "broker-only" | "on";
+export type NetworkMode = ResolvedGrant["network"];
 
 /** The tool allow/deny restriction of a grant. */
 export interface ToolRestriction {
@@ -29,19 +32,17 @@ export interface ToolRestriction {
  * denial cannot attest to OS-level enforcement; an `os-sandbox` minimum requires an
  * observed OS boundary on the selected route before dispatch.
  */
-export type EnforcementLevel = "none" | "tool-policy" | "os-sandbox";
+export type EnforcementLevel = NonNullable<EnforcementMinima[PermissionDimension]>;
 
 /** The permission dimensions an enforcement minimum is tracked per (spec 7.6). */
-export type PermissionDimension = "filesystem" | "tool" | "network";
+export type PermissionDimension = keyof EnforcementMinima;
 
 /**
  * The per-permission enforcement minima of a grant (spec 7.6). Each dimension's
  * value is the STRONGEST required minimum retained across the intersected inputs;
  * an absent dimension means `none` (no enforcement required beyond policy).
  */
-export type EnforcementMinima = {
-  readonly [K in PermissionDimension]?: EnforcementLevel;
-};
+export type EnforcementMinima = Readonly<NonNullable<ResolvedGrant["enforcement"]>>;
 
 /**
  * A grant: a level plus the tool and network restrictions of section 9.6, and the
@@ -57,11 +58,9 @@ export interface Grant {
 }
 
 /** The permission dimensions, in canonical order. */
-export const PERMISSION_DIMENSIONS: readonly PermissionDimension[] = [
-  "filesystem",
-  "network",
-  "tool",
-];
+export const PERMISSION_DIMENSIONS = Object.freeze(
+  Object.keys(grantSchema.properties.enforcement.properties).sort() as PermissionDimension[],
+);
 
 const LEVEL_RANK: Record<GrantLevel, number> = {
   "read-only": 0,
@@ -80,6 +79,18 @@ const ENFORCEMENT_RANK: Record<EnforcementLevel, number> = {
   "tool-policy": 1,
   "os-sandbox": 2,
 };
+
+/** Reject unknown permissions at every boundary, including unchecked JSON callers. */
+export function assertEnforcementMinima(value: unknown): asserts value is EnforcementMinima | undefined {
+  if (value === undefined) return;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid enforcement map");
+  for (const [dimension, minimum] of Object.entries(value)) {
+    if (!PERMISSION_DIMENSIONS.some(key => key === dimension) ||
+        typeof minimum !== "string" || !Object.hasOwn(ENFORCEMENT_RANK, minimum)) {
+      throw new Error(`Invalid enforcement minimum for ${dimension}`);
+    }
+  }
+}
 
 /** The STRONGER (higher-ranked) of two enforcement levels (spec 7.6). */
 export function strongestEnforcement(a: EnforcementLevel, b: EnforcementLevel): EnforcementLevel {
@@ -112,6 +123,7 @@ export function strongestRequiredEnforcement(
   const merged: { -readonly [K in PermissionDimension]?: EnforcementLevel } = {};
   let any = false;
   for (const minima of inputs) {
+    assertEnforcementMinima(minima);
     if (minima === undefined) continue;
     for (const dim of PERMISSION_DIMENSIONS) {
       const required = minima[dim];
@@ -134,6 +146,8 @@ export function enforcementMeetsAll(
   observed: EnforcementMinima | undefined,
   required: EnforcementMinima | undefined,
 ): boolean {
+  assertEnforcementMinima(required);
+  assertEnforcementMinima(observed);
   if (required === undefined) return true;
   for (const dim of PERMISSION_DIMENSIONS) {
     const need = required[dim];
@@ -216,7 +230,8 @@ export function intersectGrants(grants: readonly Grant[]): Grant {
   if (grants.length === 0) {
     throw new Error("intersectGrants requires at least one grant");
   }
-  return grants.reduce((acc, g) => intersectPair(acc, g));
+  const [first, ...rest] = grants;
+  return rest.reduce(intersectPair, intersectPair(first!, first!));
 }
 
 /**
@@ -232,18 +247,14 @@ export function intersectGrants(grants: readonly Grant[]): Grant {
 export function raisesAbove(candidate: Grant, ceiling: Grant): boolean {
   if (LEVEL_RANK[candidate.level] > LEVEL_RANK[ceiling.level]) return true;
   if (NETWORK_RANK[candidate.network] > NETWORK_RANK[ceiling.network]) return true;
-  const ceilingDeny = new Set(ceiling.tools.deny);
-  const ceilingAllow = new Set(ceiling.tools.allow);
-  // When the ceiling restricts tools to an explicit allow-list, a requested
-  // family must be within it; when the ceiling adds no explicit families, any
-  // explicitly requested family is above the parent's own allowance. Either way
-  // a family the ceiling denies is a raise.
-  const ceilingRestricts = ceiling.tools.allow.length > 0;
-  for (const allowed of candidate.tools.allow) {
-    if (ceilingDeny.has(allowed)) return true;
-    if (ceilingRestricts && !ceilingAllow.has(allowed)) return true;
-    if (!ceilingRestricts) return true;
+  const normalized = canonicalGrant(candidate);
+  const bound = canonicalGrant(ceiling);
+  for (const dimension of PERMISSION_DIMENSIONS) {
+    const requested = candidate.enforcement?.[dimension];
+    if (requested !== undefined && !enforcementAtLeast(requested, bound.enforcement[dimension])) return true;
   }
+  const ceilingAllow = new Set(bound.tools.allow);
+  if (normalized.tools.allow.some(tool => !ceilingAllow.has(tool))) return true;
   const candidateDeny = new Set(candidate.tools.deny);
   for (const denied of ceiling.tools.deny) {
     if (!candidateDeny.has(denied)) return true;
@@ -260,11 +271,8 @@ export function raisesAbove(candidate: Grant, ceiling: Grant): boolean {
 export function canonicalEnforcement(
   enforcement: EnforcementMinima | undefined,
 ): Record<PermissionDimension, EnforcementLevel> {
-  return {
-    filesystem: enforcement?.filesystem ?? "none",
-    network: enforcement?.network ?? "none",
-    tool: enforcement?.tool ?? "none",
-  };
+  assertEnforcementMinima(enforcement);
+  return Object.fromEntries(PERMISSION_DIMENSIONS.map(key => [key, enforcement?.[key] ?? "none"])) as Record<PermissionDimension, EnforcementLevel>;
 }
 
 /**
@@ -287,7 +295,7 @@ export function canonicalGrant(grant: Grant): CanonicalGrant {
     level: grant.level,
     network: grant.network,
     tools: {
-      allow: uniqueSorted(grant.tools.allow),
+      allow: uniqueSorted(grant.tools.allow.filter(tool => !grant.tools.deny.includes(tool))),
       deny: uniqueSorted(grant.tools.deny),
     },
     enforcement: canonicalEnforcement(grant.enforcement),

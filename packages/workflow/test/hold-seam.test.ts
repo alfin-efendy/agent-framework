@@ -39,10 +39,21 @@ function settle(opId: string, order: number): JournalRecord {
 
 class HoldSignal extends Error {}
 
+function openJournal(file: string): Journal {
+  const journal = new Journal(file);
+  const grant = { level: "read-only", network: "off", tools: { allow: [], deny: [] } };
+  journal.append({
+    kind: "run-open", runId: "held", script: { id: "script", hash: "original" },
+    args: {}, argsIdentity: "args", callerGrant: grant, projectPolicy: grant,
+    resolvedGrant: grant, runCapabilityDigest: "binding",
+  });
+  return journal;
+}
+
 describe("journal hold-at-fault crash-staging seam (review acceptance-r3 #1)", () => {
   test("hold mode reaches the hold point after the Nth settle flush, invokes onHold, and does NOT throw InjectedFault or append", () => {
     const journalPath = tmpJournal();
-    const journal = new Journal(journalPath);
+    const journal = openJournal(journalPath);
     let held = 0;
     journal.injectHoldAtSettleFlush(1, () => {
       held += 1;
@@ -72,7 +83,7 @@ describe("journal hold-at-fault crash-staging seam (review acceptance-r3 #1)", (
   });
 
   test("the normal throwing fault behaviour is untouched (no hold armed)", () => {
-    const journal = new Journal(tmpJournal());
+    const journal = openJournal(tmpJournal());
     journal.injectFaultAfterSettleFlush(1);
     journal.appendSync(settle("op-0", 0));
     expect(() => journal.appendSync(settle("op-1", 1))).toThrow(InjectedFault);

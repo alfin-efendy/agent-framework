@@ -3,25 +3,11 @@
 // Run `bun run generate` to regenerate; `bun run check:types` fails on drift.
 
 /**
- * The awaited approval gate or needs-input question with the evidence so far; present only while a call is suspended (section 9.2/9.3).
+ * Any JSON value.
  */
-export type PendingItem = {
-kind: ("approval-gate" | "needs-input")
-opId: string
-revision: string
-/**
- * The needs-input question shown to the user.
- */
-question?: string
-/**
- * The approval gate identity.
- */
-gateId?: string
-/**
- * The evidence gathered so far, a credential-free projection (section 13.1).
- */
-evidenceSoFar: string
-}
+export type JsonValue = (string | number | boolean | null | JsonValue[] | {
+[k: string]: JsonValue
+})
 
 /**
  * Validates the status card (section 9.8), rendered by the supervisor and retrieved through authenticated afw status.
@@ -43,8 +29,36 @@ budget: ({
 worktrees: string[]
 blockedCount: number
 plan?: Plan
-pendingItem?: PendingItem
-standaloneLedger?: StandaloneLedger
+/**
+ * The awaited approval gate or needs-input question with the evidence so far; present only while a call is suspended (section 9.2/9.3).
+ */
+pendingItem?: ({
+kind: "needs-input"
+opId: string
+revision: string
+evidenceSoFar: JsonValue
+question: string
+} | {
+kind: "approval-gate"
+opId: string
+revision: string
+evidenceSoFar: JsonValue
+gateId: string
+})
+/**
+ * The configured standalone ledger, so a configured standalone budget is shown rather than hidden as null (section 9.2).
+ */
+standaloneLedger?: ({
+mode: "standalone"
+total: number
+spent: number
+remaining: number
+} | {
+mode: "standalone"
+total: null
+spent: number
+remaining: null
+})
 }
 export interface Task {
 harness: string
@@ -69,19 +83,4 @@ name: string
 stagesRemaining: number
 state?: ("pending" | "active" | "done")
 }[]
-}
-/**
- * The configured standalone ledger, so a configured standalone budget is shown rather than hidden as null (section 9.2).
- */
-export interface StandaloneLedger {
-mode: "standalone"
-/**
- * The configured output-token target, or null for no target.
- */
-total: (number | null)
-spent: number
-/**
- * The remaining balance, or null when unbounded (no target).
- */
-remaining: (number | null)
 }

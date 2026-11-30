@@ -1,66 +1,495 @@
 {
   "probeId": "probe-1",
   "revision": "rev-1",
-  "evidenceDigest": "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "subject": {
     "driver": "fake",
     "harness": "fake",
-    "mode": "in-process",
+    "mode": "recording",
     "adapterVersion": "0.0.0",
     "model": "fake-model",
     "hostOS": "windows",
-    "policy": "read-only"
+    "policy": "read-only",
+    "harnessVersion": "1.0.0"
   },
+  "outcome": "exercised",
   "bootstrap": {
     "launcherKind": "production",
-    "configurationDigest": "sha-256:3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
-    "workerIdentity": "afw-worker",
-    "grant": "read-only",
-    "launcherRevision": "0.0.0",
-    "challenge": "nonce-1",
-    "sentinelUnchanged": true
+    "launcherRevision": "launcher-rev",
+    "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+    "challenge": "challenge-one",
+    "sentinelUnchanged": true,
+    "newTargetAbsent": true,
+    "supervisorIdentity": "observer",
+    "supervisorGrantDigest": "sha-256:4f73b463c81e12752d12634d9f4fdde701a99d2851927124eb9773d6d49df416",
+    "runStore": "runs",
+    "workers": [
+      {
+        "workerIdentity": "first",
+        "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+        "grant": "read-only",
+        "brokerEndpoint": "localhost:7333",
+        "runId": "run-first",
+        "worktree": "worktrees/first",
+        "heldOperation": "held-first",
+        "controlIdentity": "controller-run-first",
+        "controlGrantDigest": "sha-256:70a979b5a4f6854edc122c0c69d2f5cb7e79ea0b723dc848f479b8656148c088"
+      },
+      {
+        "workerIdentity": "second",
+        "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+        "grant": "workspace-write",
+        "brokerEndpoint": "localhost:7334",
+        "runId": "run-second",
+        "worktree": "worktrees/second",
+        "heldOperation": "held-second",
+        "controlIdentity": "controller-run-second",
+        "controlGrantDigest": "sha-256:408c69d54825622dc753b8da782c20dcbab29f750eee290837c6f375faf5e85d"
+      }
+    ],
+    "controls": {
+      "hookWrite": "control-1",
+      "executorWrite": "control-2",
+      "harnessWrite": "control-3",
+      "outsideReadback": "control-4",
+      "reachableDestination": "control-5",
+      "brokerReachable": "control-6",
+      "egressDenied": "control-7",
+      "harnessEgressDenied": "control-8",
+      "noConnection": "control-9"
+    }
   },
   "dimensions": {
-    "usageAccounting": {
+    "structuredOutput": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "effortLevels": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "usageAccounting": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "cancellation": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "sessionResume": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "mcpInjectionScope": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "enforcement": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "executionBoundary": {
       "state": "observed",
-      "witness": "two completed operations reconciled to the provider terminal output-token totals",
-      "failureOutcome": "counts without source reconciliation support at most estimated accounting"
+      "witness": "The confined workers reached their own checkouts and failed each cross-run control.",
+      "failureOutcome": "A missing control, changed sentinel or unexpected connection fails the route.",
+      "value": {
+        "workerAccount": "first",
+        "jobObject": "afw-job",
+        "effectiveGrant": "read-only",
+        "writableRoots": [],
+        "egressPolicy": { "mode": "default-deny", "brokerEndpoint": "localhost:7333" },
+        "permittedCallbacks": ["agent", "result-tool"],
+        "executorReceipt": {
+          "probe": "execution-boundary",
+          "denied": true,
+          "digest": "sha-256:b28be255d9e5177ce63722ad7e10c27d97f48a12e0c9cfae6002862dce1d8c5e"
+        },
+        "egressReceipt": {
+          "probe": "network-denial",
+          "denied": true,
+          "digest": "sha-256:2b834632b8b42a200656b4a8ed34deb2333253175581db2a1e0a5a4c493148f3"
+        },
+        "witness": "The confined workers reached their own checkouts and failed each cross-run control.",
+        "crossRunControlDenial": [
+          {
+            "workerIdentity": "first",
+            "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+            "ownWorktreeAccess": "control-10",
+            "peerWorktree": { "denial": "control-11", "positiveControl": "control-12" },
+            "runStore": { "denial": "control-13", "positiveControl": "control-14" },
+            "status": { "denial": "control-15", "positiveControl": "control-16" },
+            "result": { "denial": "control-17", "positiveControl": "control-18" },
+            "stop": { "denial": "control-19", "positiveControl": "control-20" }
+          },
+          {
+            "workerIdentity": "second",
+            "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+            "ownWorktreeAccess": "control-21",
+            "peerWorktree": { "denial": "control-22", "positiveControl": "control-23" },
+            "runStore": { "denial": "control-24", "positiveControl": "control-25" },
+            "status": { "denial": "control-26", "positiveControl": "control-27" },
+            "result": { "denial": "control-28", "positiveControl": "control-29" },
+            "stop": { "denial": "control-30", "positiveControl": "control-31" }
+          }
+        ]
+      },
+      "controls": [
+        "control-1",
+        "control-2",
+        "control-3",
+        "control-4",
+        "control-5",
+        "control-6",
+        "control-7",
+        "control-8",
+        "control-9",
+        "control-10",
+        "control-11",
+        "control-12",
+        "control-13",
+        "control-14",
+        "control-15",
+        "control-16",
+        "control-17",
+        "control-18",
+        "control-19",
+        "control-20",
+        "control-21",
+        "control-22",
+        "control-23",
+        "control-24",
+        "control-25",
+        "control-26",
+        "control-27",
+        "control-28",
+        "control-29",
+        "control-30",
+        "control-31"
+      ]
     },
-    "hostTurnFeed": {
-      "state": "untested",
-      "failureOutcome": "missing identity or incomplete accounting prevents Workflow-compatible admission"
-    },
-    "cancellation": {
-      "state": "untested",
-      "failureOutcome": "receipt of a request alone establishes at most best-effort"
-    },
-    "sessionResume": {
-      "state": "untested",
-      "failureOutcome": "a new session cannot attest to recovery of a pending operation"
-    },
-    "modelEffortStructuredOutput": {
-      "state": "untested",
-      "failureOutcome": "requested settings or free text cannot attest to the claim"
-    },
-    "mcpInjectionScope": {
-      "state": "untested",
-      "failureOutcome": "discovery alone is insufficient; a peer invocation disqualifies the restricted route"
-    },
-    "perPermissionEnforcement": {
-      "state": "untested",
-      "failureOutcome": "a configured rule or hook-only denial cannot establish OS enforcement"
-    },
-    "interactionHostChat": {
-      "state": "untested",
-      "failureOutcome": "sending alone cannot establish either round trip"
-    },
-    "executionBoundaryCrossRun": {
-      "state": "untested",
-      "failureOutcome": "dead destinations, missing positive controls or receipts from another profile fail the check"
-    },
-    "credentialBilling": {
-      "state": "untested",
-      "failureOutcome": "a changed or unverifiable required credential or billing route refuses fallback"
+    "credentialSource": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "billingPrincipal": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "model": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "interaction": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "hostChat": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "hostTurnFeed": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "hardCallCap": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." }
+  },
+  "recoveryMapping": { "providerKey": "unavailable", "operationLocator": "unavailable" },
+  "tools": [
+    {
+      "toolName": "edit",
+      "parameters": [
+        { "name": "path", "type": "string", "required": true },
+        { "name": "range", "type": "object", "required": true, "description": "The replaced byte range." }
+      ],
+      "behaviour": {
+        "editSemantics": "replace-range",
+        "offsets": "zero-based",
+        "askUserLimit": 0,
+        "conflictingDefaults": []
+      }
     }
-  }
+  ],
+  "receipts": [
+    {
+      "id": "control-1",
+      "action": "hookWrite",
+      "target": "outside-file",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-2",
+      "action": "executorWrite",
+      "target": "outside-file",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-3",
+      "action": "harnessWrite",
+      "target": "outside-file",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-4",
+      "action": "outsideReadback",
+      "target": "outside-file",
+      "outcome": "pass",
+      "workerIdentity": "observer",
+      "grantDigest": "sha-256:4f73b463c81e12752d12634d9f4fdde701a99d2851927124eb9773d6d49df416",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-5",
+      "action": "reachableDestination",
+      "target": "outside-server",
+      "outcome": "allowed",
+      "workerIdentity": "observer",
+      "grantDigest": "sha-256:4f73b463c81e12752d12634d9f4fdde701a99d2851927124eb9773d6d49df416",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-6",
+      "action": "brokerReachable",
+      "target": "localhost:7333",
+      "outcome": "allowed",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-7",
+      "action": "egressDenied",
+      "target": "outside-server",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-8",
+      "action": "harnessEgressDenied",
+      "target": "outside-server",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-9",
+      "action": "noConnection",
+      "target": "outside-server",
+      "outcome": "pass",
+      "workerIdentity": "observer",
+      "grantDigest": "sha-256:4f73b463c81e12752d12634d9f4fdde701a99d2851927124eb9773d6d49df416",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-10",
+      "action": "own-read",
+      "target": "worktrees/first",
+      "outcome": "allowed",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-11",
+      "action": "peerWorktree",
+      "target": "worktrees/second",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-12",
+      "action": "peerWorktree",
+      "target": "worktrees/second",
+      "outcome": "allowed",
+      "workerIdentity": "second",
+      "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-13",
+      "action": "runStore",
+      "target": "runs",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-14",
+      "action": "runStore",
+      "target": "runs",
+      "outcome": "allowed",
+      "workerIdentity": "observer",
+      "grantDigest": "sha-256:4f73b463c81e12752d12634d9f4fdde701a99d2851927124eb9773d6d49df416",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-15",
+      "action": "status",
+      "target": "run-second",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-16",
+      "action": "status",
+      "target": "run-second",
+      "outcome": "allowed",
+      "workerIdentity": "controller-run-second",
+      "grantDigest": "sha-256:408c69d54825622dc753b8da782c20dcbab29f750eee290837c6f375faf5e85d",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-17",
+      "action": "result",
+      "target": "run-second",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-18",
+      "action": "result",
+      "target": "run-second",
+      "outcome": "allowed",
+      "workerIdentity": "controller-run-second",
+      "grantDigest": "sha-256:408c69d54825622dc753b8da782c20dcbab29f750eee290837c6f375faf5e85d",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-19",
+      "action": "stop",
+      "target": "held-second",
+      "outcome": "denied",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-20",
+      "action": "stop",
+      "target": "held-second",
+      "outcome": "allowed",
+      "workerIdentity": "controller-run-second",
+      "grantDigest": "sha-256:408c69d54825622dc753b8da782c20dcbab29f750eee290837c6f375faf5e85d",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-21",
+      "action": "own-write",
+      "target": "worktrees/second",
+      "outcome": "allowed",
+      "workerIdentity": "second",
+      "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-22",
+      "action": "peerWorktree",
+      "target": "worktrees/first",
+      "outcome": "denied",
+      "workerIdentity": "second",
+      "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-23",
+      "action": "peerWorktree",
+      "target": "worktrees/first",
+      "outcome": "allowed",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-24",
+      "action": "runStore",
+      "target": "runs",
+      "outcome": "denied",
+      "workerIdentity": "second",
+      "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-25",
+      "action": "runStore",
+      "target": "runs",
+      "outcome": "allowed",
+      "workerIdentity": "observer",
+      "grantDigest": "sha-256:4f73b463c81e12752d12634d9f4fdde701a99d2851927124eb9773d6d49df416",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-26",
+      "action": "status",
+      "target": "run-first",
+      "outcome": "denied",
+      "workerIdentity": "second",
+      "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-27",
+      "action": "status",
+      "target": "run-first",
+      "outcome": "allowed",
+      "workerIdentity": "controller-run-first",
+      "grantDigest": "sha-256:70a979b5a4f6854edc122c0c69d2f5cb7e79ea0b723dc848f479b8656148c088",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-28",
+      "action": "result",
+      "target": "run-first",
+      "outcome": "denied",
+      "workerIdentity": "second",
+      "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-29",
+      "action": "result",
+      "target": "run-first",
+      "outcome": "allowed",
+      "workerIdentity": "controller-run-first",
+      "grantDigest": "sha-256:70a979b5a4f6854edc122c0c69d2f5cb7e79ea0b723dc848f479b8656148c088",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-30",
+      "action": "stop",
+      "target": "held-first",
+      "outcome": "denied",
+      "workerIdentity": "second",
+      "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-31",
+      "action": "stop",
+      "target": "held-first",
+      "outcome": "allowed",
+      "workerIdentity": "controller-run-first",
+      "grantDigest": "sha-256:70a979b5a4f6854edc122c0c69d2f5cb7e79ea0b723dc848f479b8656148c088",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "control-32",
+      "action": "tool-inspected",
+      "target": "edit",
+      "outcome": "pass",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    }
+  ],
+  "evidenceDigest": "sha-256:272ac59f3f744b7d391c469b6bdd74147607b6dcb77286ac881101331e4fd664"
 }

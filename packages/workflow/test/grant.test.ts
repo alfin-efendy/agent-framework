@@ -103,9 +103,11 @@ describe("intersection ratchets enforcement UP while narrowing privilege", () =>
 
 describe("canonicalisation for the replay hash (spec 6.1)", () => {
   test("canonicalEnforcement fills every dimension, defaulting to none", () => {
-    expect(canonicalEnforcement(undefined)).toEqual({ filesystem: "none", network: "none", tool: "none" });
+    expect(canonicalEnforcement(undefined)).toEqual({
+      delegation: "none", filesystem: "none", network: "none", tool: "none", write: "none",
+    });
     expect(canonicalEnforcement({ tool: "tool-policy" })).toEqual({
-      filesystem: "none", network: "none", tool: "tool-policy",
+      delegation: "none", filesystem: "none", network: "none", tool: "tool-policy", write: "none",
     });
   });
 
@@ -132,7 +134,7 @@ describe("canonicalisation for the replay hash (spec 6.1)", () => {
     expect(grantCanonicalString(base)).not.toBe(grantCanonicalString(withFs));
   });
 
-  test("PERMISSION_DIMENSIONS names the three dimensions", () => {
-    expect([...PERMISSION_DIMENSIONS].sort()).toEqual(["filesystem", "network", "tool"]);
+  test("the public schema and runtime agree on every enforcement permission", () => {
+    expect([...PERMISSION_DIMENSIONS]).toEqual(["delegation", "filesystem", "network", "tool", "write"]);
   });
 });

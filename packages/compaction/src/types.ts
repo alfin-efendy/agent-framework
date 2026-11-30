@@ -1,10 +1,11 @@
 // @afw/compaction — shared primitive types for the redaction boundary and the
 // raw-first contract (spec 13.1, 13.2).
 //
-// These are pure, minimal seams: no dependency on a generated schema type, so
-// this skeleton (W1-COMPACT) and the schema package (W1-SCHEMAS) do not collide.
+// Captures persist the same resolved grant used by admission and the journal.
 // The behaviour is filled in Wave 2 (W2-RDC); here we fix only the shapes that
 // Wave-2 write sites compose against.
+
+import type { Grant } from "@afw/schemas";
 
 /**
  * Admitted raw bytes: the credential-free bytes admitted to the runtime (spec
@@ -33,4 +34,15 @@ export interface RawHandle {
 export interface RunCapability {
   /** Opaque capability identifier; never a stored secret. */
   readonly capabilityId: string;
+}
+
+/** Immutable provenance persisted alongside the admitted bytes. */
+export interface CaptureBinding {
+  readonly runId: string;
+  readonly grant: Grant;
+}
+
+/** Receiver-owned access to the current grant. Re-evaluated on every read. */
+export interface ReadAuthority {
+  allowsRead(capability: RunCapability, producer: CaptureBinding): boolean;
 }

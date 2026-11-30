@@ -1,8 +1,6 @@
 // Author-schema well-formedness, host validation and portable-dialect adaptation
 // (spec 3.2, 4.3). The well-formedness check and validation are offline; the
-// adaptation is deterministic and lossy-but-safe (it may only weaken the
-// provider-side constraint, because the host re-validates against the ORIGINAL
-// author schema).
+// adaptation preserves all assertions or declines the native rung.
 
 import { describe, expect, test } from "bun:test";
 import {
@@ -36,60 +34,55 @@ describe("host validation is unchanged (regression, spec 3.2 / F11)", () => {
   });
 });
 
-describe("portable-dialect adaptation (spec 3.2, 4.3)", () => {
-  test("a boolean schema passes through with nothing dropped", () => {
-    expect(adaptToPortableDialect(true)).toEqual({ schema: true, dropped: [] });
+describe("isolated synchronous author validation", () => {
+  test("async validators fail preflight and cannot admit an invalid output", () => {
+    const schema = { $async: true, type: "integer" };
+    expect(checkAuthorSchemaWellFormed(schema).ok).toBe(false);
+    expect(validateAgainstAuthorSchema(schema, "invalid").ok).toBe(false);
   });
 
-  test("supported keywords are kept; unsupported keywords are dropped and reported", () => {
-    const authored = {
-      type: "object",
-      properties: {
-        name: { type: "string", minLength: 1 },
-        ref: { $ref: "#/$defs/thing" },
-      },
-      required: ["name"],
-      $defs: { thing: { type: "string" } },
-      unevaluatedProperties: false,
-    };
-    const { schema, dropped } = adaptToPortableDialect(authored);
-    const obj = schema as Record<string, unknown>;
-    expect(obj["type"]).toBe("object");
-    expect(obj["required"]).toEqual(["name"]);
-    expect(obj["$defs"]).toBeUndefined();
-    expect(obj["unevaluatedProperties"]).toBeUndefined();
-    const props = obj["properties"] as Record<string, unknown>;
-    expect(props["name"]).toEqual({ type: "string", minLength: 1 });
-    // The nested $ref is dropped and its path recorded.
-    expect(props["ref"]).toEqual({});
-    expect(dropped).toContain("/properties/ref/$ref");
-    expect(dropped).toContain("/$defs");
-    expect(dropped).toContain("/unevaluatedProperties");
+  test("each resource resolves references within its own authored document", () => {
+    for (const type of ["string", "integer", "string"]) {
+      const schema = { $id: "urn:afw:test", $defs: { local: { type } }, $ref: "#/$defs/local" };
+      expect(checkAuthorSchemaWellFormed(schema).ok).toBe(true);
+      expect(validateAgainstAuthorSchema(JSON.parse(JSON.stringify(schema)), "abc").ok).toBe(type === "string");
+    }
+  });
+});
+
+describe("portable-dialect adaptation", () => {
+  test("portable assertions remain equivalent after dropping unused resources", () => {
+    const author = { type: "object", properties: { value: { not: { const: 5 } } },
+      required: ["value"], additionalProperties: false, $defs: { unused: { type: "number" } } };
+    const result = adaptToPortableDialect(author);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected a portable schema");
+    expect(result.dropped).toEqual(["/$defs"]);
+    for (const value of [{ value: 4 }, { value: 5 }, { other: 7 }, null]) {
+      expect(validateAgainstAuthorSchema(result.schema, value).ok).toBe(validateAgainstAuthorSchema(author, value).ok);
+    }
+    expect(adaptToPortableDialect(false)).toEqual({ ok: true, schema: false, dropped: [] });
   });
 
-  test("it recurses into array combinators and items", () => {
-    const authored = {
-      type: "array",
-      items: { type: "object", properties: { a: { const: 1 } }, patternProperties: { "^x": { type: "number" } } },
-      anyOf: [{ type: "null" }, { if: {}, then: {} }],
-    };
-    const { schema, dropped } = adaptToPortableDialect(authored);
-    const obj = schema as Record<string, unknown>;
-    const items = obj["items"] as Record<string, unknown>;
-    expect(items["patternProperties"]).toBeUndefined();
-    expect(dropped).toContain("/items/patternProperties");
-    expect(dropped).toContain("/anyOf/1/if");
-    expect(dropped).toContain("/anyOf/1/then");
+  test("local references preserve both sides of not and oneOf", () => {
+    const ref = { $ref: "#/$defs/value" };
+    for (const expression of [{ not: ref }, { oneOf: [ref, { const: false }] }]) {
+      const original = { $defs: { value: { type: "number" } }, ...expression };
+      const native = adaptToPortableDialect(original);
+      if (!native.ok) throw new Error("expected a portable local definition");
+      for (const value of ["text", null, false, 7]) {
+        expect(validateAgainstAuthorSchema(native.schema, value).ok).toBe(validateAgainstAuthorSchema(original, value).ok);
+      }
+    }
   });
 
-  test("it is deterministic: same input, same adapted schema and same dropped order", () => {
-    const authored = { type: "object", properties: { a: { $ref: "#/a" } }, if: {}, $id: "x" };
-    const first = adaptToPortableDialect(authored);
-    const second = adaptToPortableDialect(authored);
-    expect(first).toEqual(second);
-  });
-
-  test("a non-object, non-boolean schema becomes an accept-all object, whole node dropped", () => {
-    expect(adaptToPortableDialect(42 as unknown)).toEqual({ schema: {}, dropped: ["/"] });
+  test("unrepresentable assertions yield no native schema", () => {
+    const original = { type: "object", patternProperties: { "^x": { type: "integer" } }, additionalProperties: false };
+    expect(validateAgainstAuthorSchema(original, { x: 5 }).ok).toBe(true);
+    const result = adaptToPortableDialect(original);
+    expect(result.ok).toBe(false);
+    expect("schema" in result).toBe(false);
+    expect(adaptToPortableDialect(original)).toEqual(result);
+    expect(adaptToPortableDialect(42).ok).toBe(false);
   });
 });

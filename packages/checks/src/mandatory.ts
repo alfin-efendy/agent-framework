@@ -27,6 +27,7 @@ export const MANDATORY_CHECK_IDS: readonly string[] = [
   "line-endings",
   "risk-scan",
   "build-drift",
+  "typecheck",
 ];
 
 /**

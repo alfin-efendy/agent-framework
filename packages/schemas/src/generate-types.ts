@@ -68,7 +68,7 @@ export async function generateOne(key: SchemaKey): Promise<string> {
     // rather than hand-copied into each schema.
     cwd: SCHEMAS_DIR + sep,
   });
-  return header(key) + body;
+  return header(key) + body.replace(/[ \t]+$/gm, "");
 }
 
 /** Generate every schema's type module, returning file name -> content. */

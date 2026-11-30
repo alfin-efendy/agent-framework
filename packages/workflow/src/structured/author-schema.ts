@@ -11,49 +11,7 @@
 //     validation cases of fixture F11 (coercible string, explicit null, absent
 //     property, refusal) without silently guessing.
 //
-// AJV ships inside `@afw/schemas`; this package resolves it **through** the
-// schemas package location (no committed absolute path), reusing the one engine
-// the whole tree validates with rather than vendoring a second copy.
-
-import { createRequire } from "node:module";
-
-type AjvInstance = {
-  compile: (schema: unknown) => ((data: unknown) => boolean) & {
-    errors?: { instancePath?: string; message?: string }[] | null;
-  };
-};
-type AjvCtor = new (opts: Record<string, unknown>) => AjvInstance;
-
-function loadAjv(): { Ajv2020: AjvCtor; addFormats: (ajv: AjvInstance) => void } {
-  const reqHere = createRequire(import.meta.url);
-  const schemasEntry = reqHere.resolve("@afw/schemas");
-  const reqFromSchemas = createRequire(schemasEntry);
-  const ajvMod = reqFromSchemas("ajv/dist/2020") as { default?: AjvCtor } & AjvCtor;
-  const formatsMod = reqFromSchemas("ajv-formats") as
-    | { default?: (ajv: AjvInstance) => void }
-    | ((ajv: AjvInstance) => void);
-  const Ajv2020 = (ajvMod.default ?? ajvMod) as AjvCtor;
-  const addFormats = ((formatsMod as { default?: unknown }).default ??
-    formatsMod) as (ajv: AjvInstance) => void;
-  return { Ajv2020, addFormats };
-}
-
-let ajvSingleton: AjvInstance | undefined;
-
-function ajv(): AjvInstance {
-  if (ajvSingleton === undefined) {
-    const { Ajv2020, addFormats } = loadAjv();
-    const instance = new Ajv2020({
-      strict: true,
-      strictRequired: false,
-      allErrors: true,
-      allowUnionTypes: true,
-    });
-    addFormats(instance);
-    ajvSingleton = instance;
-  }
-  return ajvSingleton;
-}
+import { compileAuthorValidator } from "@afw/schemas";
 
 /** Thrown when an author's output schema is not a valid schema (before dispatch). */
 export class InvalidAuthorSchemaError extends Error {
@@ -75,7 +33,7 @@ export function assertAuthorSchemaValid(schema: unknown): void {
     throw new InvalidAuthorSchemaError("a schema must be an object or a boolean");
   }
   try {
-    ajv().compile(schema);
+    compileAuthorValidator(schema);
   } catch (err) {
     throw new InvalidAuthorSchemaError((err as Error).message);
   }
@@ -130,9 +88,13 @@ export function validateAgainstAuthorSchema(
   value: unknown,
 ): AuthorValidationResult {
   const coerced = coerce(schema, value);
-  const validateFn = ajv().compile(schema);
-  const ok = validateFn(coerced) as boolean;
-  if (ok) return { ok: true, value: coerced };
+  let validateFn: ReturnType<typeof compileAuthorValidator>;
+  try {
+    validateFn = compileAuthorValidator(schema);
+  } catch (err) {
+    return { ok: false, value, error: (err as Error).message };
+  }
+  if (validateFn(coerced) === true) return { ok: true, value: coerced };
   const first = validateFn.errors?.[0];
   const error = first
     ? `${first.instancePath || "/"} ${first.message ?? "is invalid"}`
@@ -164,13 +126,8 @@ export function checkAuthorSchemaWellFormed(schema: unknown): WellFormedResult {
 
 // --- Portable-dialect adaptation (spec 3.2, 4.3) -------------------------------
 //
-// At the driver boundary the author's schema is adapted to a PORTABLE DIALECT — a
-// conservative JSON-Schema subset the harness native-schema flags accept — and
-// passed on the native flag. The adaptation is deliberately lossy-but-safe: it may
-// only WEAKEN the provider-side constraint by dropping keywords a harness may not
-// support, never tighten it, because the host still validates the decoded value
-// against the ORIGINAL author schema (`validateAgainstAuthorSchema`). Every dropped
-// keyword is reported so a driver/probe can record what it could not pass on.
+// A native schema is supplied only when the provider can express every assertion.
+// An unsupported native rung leaves the original schema available for host validation.
 
 /** Leaf keywords copied verbatim into the portable dialect. */
 const PORTABLE_LEAF_KEYWORDS: ReadonlySet<string> = new Set([
@@ -196,77 +153,54 @@ const PORTABLE_ARRAY_KEYWORDS: ReadonlySet<string> = new Set([
   "allOf", "anyOf", "oneOf", "prefixItems",
 ]);
 
-/** The outcome of adapting an author schema to the portable dialect. */
-export interface PortableSchemaResult {
-  /** The adapted schema safe to pass on a harness native-schema flag. */
-  readonly schema: Record<string, unknown> | boolean;
-  /**
-   * The JSON-pointer-style paths of keywords dropped as unsupported (e.g.
-   * `/properties/x/$ref`). Empty when nothing was dropped.
-   */
-  readonly dropped: readonly string[];
+/** An unavailable native dialect carries no schema that a caller could send by mistake. */
+export type PortableSchemaResult =
+  | { readonly ok: true; readonly schema: Record<string, unknown> | boolean; readonly dropped: readonly string[] }
+  | { readonly ok: false; readonly unsupported: readonly string[] };
+
+const ANNOTATIONS = new Set(["$comment", "$id", "$schema", "$defs", "readOnly", "writeOnly", "deprecated"]);
+
+function pointerPart(key: string): string {
+  return key.replaceAll("~", "~0").replaceAll("/", "~1");
 }
 
-function adaptNode(node: unknown, pointer: string, dropped: string[]): unknown {
-  // A boolean schema is portable as-is; a non-object/array leaf is copied verbatim.
-  if (typeof node === "boolean") return node;
-  if (typeof node !== "object" || node === null || Array.isArray(node)) return node;
-
-  const input = node as Record<string, unknown>;
-  const output: Record<string, unknown> = {};
-  for (const key of Object.keys(input)) {
-    const value = input[key];
-    const keyPointer = `${pointer}/${key}`;
-    if (PORTABLE_LEAF_KEYWORDS.has(key)) {
-      output[key] = value;
-    } else if (PORTABLE_MAP_KEYWORDS.has(key)) {
-      if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-        const mapIn = value as Record<string, unknown>;
-        const mapOut: Record<string, unknown> = {};
-        for (const prop of Object.keys(mapIn)) {
-          mapOut[prop] = adaptNode(mapIn[prop], `${keyPointer}/${prop}`, dropped);
-        }
-        output[key] = mapOut;
-      } else {
-        output[key] = value;
-      }
-    } else if (PORTABLE_ARRAY_KEYWORDS.has(key)) {
-      if (Array.isArray(value)) {
-        output[key] = value.map((entry, i) => adaptNode(entry, `${keyPointer}/${i}`, dropped));
-      } else {
-        output[key] = value;
-      }
-    } else if (PORTABLE_SUBSCHEMA_KEYWORDS.has(key)) {
-      if (Array.isArray(value)) {
-        // draft-07 tuple `items`: an array of subschemas.
-        output[key] = value.map((entry, i) => adaptNode(entry, `${keyPointer}/${i}`, dropped));
-      } else {
-        output[key] = adaptNode(value, keyPointer, dropped);
-      }
-    } else {
-      // An unsupported keyword ($ref, $defs, if/then/else, patternProperties, …):
-      // drop it and record the path. The host re-validates against the original.
-      dropped.push(keyPointer);
-    }
-  }
-  return output;
-}
-
-/**
- * Adapt an author's output schema to the portable dialect (spec 3.2, 4.3),
- * reporting every dropped keyword. Deterministic and offline: the same input
- * always yields the same adapted schema and the same ordered `dropped` list, so a
- * recording driver can assert exactly what was passed on the native flag.
- */
 export function adaptToPortableDialect(schema: unknown): PortableSchemaResult {
-  if (typeof schema === "boolean") return { schema, dropped: [] };
+  if (!checkAuthorSchemaWellFormed(schema).ok) return { ok: false, unsupported: ["/"] };
+  const unsupported: string[] = [];
   const dropped: string[] = [];
-  const adapted = adaptNode(schema, "", dropped);
-  if (typeof adapted === "object" && adapted !== null && !Array.isArray(adapted)) {
-    return { schema: adapted as Record<string, unknown>, dropped };
+  const root = schema as Record<string, unknown>;
+  // Inline direct local definitions only within the root resource. Nested resource
+  // IDs change the base URI. Recursive references need a reference-capable dialect.
+  function visit(node: Record<string, unknown> | boolean, path: string, allowLocalRef: boolean): Record<string, unknown> | boolean {
+    if (typeof node === "boolean") return node;
+    const inRoot = allowLocalRef && (!path || !Object.hasOwn(node, "$id"));
+    if (inRoot && Object.keys(node).length === 1 && typeof node.$ref === "string" &&
+        /^#\/\$defs\/[A-Za-z0-9_-]+$/.test(node.$ref)) {
+      const name = node.$ref.slice("#/$defs/".length);
+      const defs = root.$defs as Record<string, Record<string, unknown> | boolean> | undefined;
+      if (defs && Object.hasOwn(defs, name)) return visit(defs[name]!, path + "/$ref", false);
+    }
+    const out: Record<string, unknown> = Object.create(null);
+    for (const [key, value] of Object.entries(node)) {
+      const pointer = path + "/" + pointerPart(key);
+      if (PORTABLE_LEAF_KEYWORDS.has(key)) out[key] = value;
+      else if (PORTABLE_MAP_KEYWORDS.has(key)) {
+        out[key] = Object.fromEntries(Object.entries(value as Record<string, Record<string, unknown> | boolean>)
+          .map(([name, child]) => [name, visit(child, pointer + "/" + pointerPart(name), inRoot)]));
+      } else if (PORTABLE_ARRAY_KEYWORDS.has(key)) {
+        out[key] = (value as (Record<string, unknown> | boolean)[]).map((child, i) => visit(child, pointer + "/" + i, inRoot));
+      } else if (PORTABLE_SUBSCHEMA_KEYWORDS.has(key)) {
+        out[key] = visit(value as Record<string, unknown> | boolean, pointer, inRoot);
+      } else if (ANNOTATIONS.has(key)) {
+        // Used local definitions were inlined. Remaining references refuse the
+        // native adaptation, including those nested under negation or oneOf.
+        dropped.push(pointer);
+      } else {
+        unsupported.push(pointer);
+      }
+    }
+    return out;
   }
-  // A non-object, non-boolean author schema is not adaptable to an object dialect;
-  // surface it as an empty (accept-all) object so the native flag still receives a
-  // valid schema, and record that the whole node was dropped.
-  return { schema: {}, dropped: dropped.length > 0 ? dropped : ["/"] };
+  const adapted = visit(schema as Record<string, unknown> | boolean, "", true);
+  return unsupported.length ? { ok: false, unsupported } : { ok: true, schema: adapted, dropped };
 }

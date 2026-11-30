@@ -1,74 +1,69 @@
-// The cross-run admission-authority seam (spec 6.2–6.6).
-//
-// The budget ledger (W2-BUD) implements this; the cross-run owner keyed by the
-// shared turn identity is wired in W4-SUP. The admission unit is OUTPUT TOKENS
-// (spec 6.2). Admission is atomic across the whole run tree (and, in
-// Workflow-compatible mode, across sibling runs and the host via the shared turn
-// identity), so a fan-out cannot admit a 1,001st agent or start queued work after
-// the parent stops or the turn exhausts its budget (spec 6.6). PURE TypeScript —
-// no schema import.
+// Synchronous operations execute at the single admission owner for one shared turn
+// (or one standalone run tree). The owner serializes durable observations before
+// releasing admission, reads, and telemetry reconciliation to callers.
+import type { Budget } from "@afw/schemas";
 
-/** The two budget contracts fixed before the first dispatch (spec 6.2–6.3). */
-export type BudgetMode = "workflow-compatible" | "standalone";
+export type BudgetMode = Budget["mode"];
+export type BudgetObservation = Budget["observations"][number];
+export type AdmissionRefusal = Extract<BudgetObservation, { kind: "admission-refused" }>["reason"];
 
-/** The typed reason an admission is refused before any dispatch. */
-export type AdmissionRefusal =
-  /** `spent()` reached `total`; a further admitting call is refused (F25). */
-  | "budget-exhausted"
-  /** A per-call cap of zero, or one exceeding the available balance (F39). */
-  | "call-budget-refused"
-  /** Workflow-compatible turn is incomplete; reads and admission throw (F27). */
-  | "telemetry-incomplete"
-  /** Standalone accounting is `unknown`; fail-closed refusal (spec 6.3). */
-  | "telemetry-unknown"
-  /** The per-tree agent-count cap (1,000) is reached (F19, F21). */
-  | "agent-cap-exceeded"
-  /** The run tree aborted; queued work never starts (F21). */
-  | "aborted";
-
-/** A request to admit one `agent()` dispatch against the shared authority. */
-export interface AdmissionRequest {
-  /** The run the dispatch belongs to (the tree is resolved by the authority). */
+export interface BudgetOperation {
   readonly runId: string;
-  /** The logical operation id of the dispatch. */
   readonly opId: string;
-  /**
-   * The per-call output-token cap (spec 4.3 `budget`), when the call set one. A
-   * cap of zero, or one exceeding the available balance, is refused with
-   * `call-budget-refused` before dispatch.
-   */
+}
+
+export interface AdmissionRequest extends BudgetOperation {
   readonly outputTokenCap?: number;
 }
 
-/**
- * The outcome of an admission. On success a finite `reservation` is the output
- * tokens held against the balance until the call settles (converted to a debit as
- * actual usage arrives, spec 6.4); `null` means no cap applied (unlimited balance).
- */
 export type AdmissionDecision =
   | { readonly admitted: true; readonly reservation: number | null }
   | { readonly admitted: false; readonly reason: AdmissionRefusal };
 
-/**
- * The shared, atomic admission authority (spec 6.6). Reads (`spent`/`remaining`)
- * are the same ordered observations the journal records so replay reproduces a
- * branch on them (spec 6.4). A finite `remaining()` equals `total` less spent,
- * floored at zero and net of still-unspent reservations; with no target it is
- * `Infinity`.
- */
+export interface SourceReading {
+  readonly source: string;
+  readonly counter: number;
+  readonly evidenceRef: string;
+  /** Present only when the authenticated reading covers this outstanding fault. */
+  readonly faultId?: string;
+  /** Omitted only for the host stream. A worker stream belongs to one operation. */
+  readonly runId?: string;
+  readonly opId?: string;
+}
+
+type WithoutOrder<T> = T extends BudgetObservation ? Omit<T, "order"> : never;
+export type BudgetEvent = WithoutOrder<BudgetObservation>;
+
 export interface AdmissionAuthority {
-  /** The budget contract this authority enforces. */
   readonly mode: BudgetMode;
-  /** Atomically admit (and reserve for) one dispatch, or refuse it with a reason. */
+  /** Commits both the per-tree agent slot and the turn token hold in one record. */
   admit(req: AdmissionRequest): AdmissionDecision;
-  /** Reserve one slot against the per-tree agent cap; false when exhausted. */
-  reserveAgentSlot(runId: string): boolean;
-  /** Charge actual output-token usage once, converting any matching reservation. */
-  debit(opId: string, outputTokens: number): void;
-  /** Return an unused reservation at accounted settlement (spec 6.4). */
-  release(opId: string): void;
-  /** Accounted output tokens spent across the shared authority. */
+  /** The trusted telemetry adapter authenticates the source, turn and cumulative counter. */
+  debit(evidence: unknown): void;
+  faultSource(source: string): string;
+  /** Authenticates the missing counter and commits its delta and recovery in one record. */
+  reconcile(evidence: unknown): void;
+  /** Called after the worker's terminal usage is accounted, or after confirmed fencing. */
+  release(op: BudgetOperation): void;
   spent(): number;
-  /** Remaining output tokens: `total - spent` floored at zero, or `Infinity`. */
+  /** Script-visible balance, excluding spent only. Holds are deducted at admission. */
   remaining(): number;
+}
+
+/** Durable operations on a single named turn or standalone tree, owned by one receiver. */
+export interface AdmissionStore {
+  read(binding: Pick<AdmissionOptions, "identity" | "mode" | "total">): readonly BudgetObservation[];
+  /** Atomically require expected length and durably append, or throw with no write. */
+  append(identity: string, expectedLength: number, event: BudgetObservation): void;
+}
+
+export interface AdmissionOptions {
+  readonly identity: string;
+  readonly mode: BudgetMode;
+  readonly total: number | null;
+  readonly store: AdmissionStore;
+  /** Resolve the run's trusted membership and stop state at admission. */
+  resolveRun(runId: string): { identity: string; treeId: string; aborted: boolean };
+  /** Verify live evidence using the receiver's authenticated source adapter. */
+  authenticate(evidence: unknown, identity: string): SourceReading;
 }

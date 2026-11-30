@@ -2,6 +2,13 @@ import { Database, SQLiteError } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 
+const owners = new WeakMap<() => void, string>();
+
+/** Verify that the caller still holds this directory's live SQLite transaction. */
+export function ownsRunLock(release: (() => void) | undefined, dir: string): boolean {
+  return release !== undefined && owners.get(release) === path.resolve(dir);
+}
+
 /**
  * Hold SQLite's per-file writer lock until execution and finalization finish.
  * SQLite releases it on connection close or process death, even if the owner
@@ -15,7 +22,12 @@ export function tryAcquireRunLock(dir: string): (() => void) | undefined {
     database.exec("BEGIN IMMEDIATE");
     if (hasLegacyOwner(path.join(dir, "run.lock"))) return undefined;
     acquired = true;
-    return () => database.close();
+    const release = () => {
+      owners.delete(release);
+      database.close();
+    };
+    owners.set(release, path.resolve(dir));
+    return release;
   } catch (error) {
     if (error instanceof SQLiteError && error.code === "SQLITE_BUSY") return undefined;
     throw error;

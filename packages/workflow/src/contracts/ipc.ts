@@ -1,106 +1,113 @@
-// The authenticated local control-channel seams (spec 8.1).
-//
-// Clients (CLI, library) and the detached supervisor talk over an authenticated
-// local control channel restricted to the SAME OS user. The transport (W2-IPC)
-// implements these interfaces; the CLI/library are clients and the supervisor is
-// the server; none of them construct an in-process supervisor. Bearer material
-// (the run capability) travels only on the private reply/handoff channel and is
-// kept out of argv, shell text, MCP headers, model-visible content, journals and
-// logs (spec 8.1). PURE TypeScript — no schema import; the concrete message bodies
-// agree with the IPC message shapes published by W1-SCHEMAS by shape, not import.
+// Request-scoped authentication is supplied by the local transport. Frames only
+// contain public data. Private presentations and verified identities stay in-process.
+import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, isRunId } from "@afw/schemas";
+import type {
+  Grant, IpcCreationHandoff, IpcProgressNotification, IpcRequestEnvelope, IpcResponseEnvelope, ProgressCard, PrivateControlChannel,
+} from "@afw/schemas";
 
-/** A control-channel request: a correlation id, a method and opaque params. */
-export interface IpcRequest {
-  /** A correlation id unique on the connection. */
-  readonly id: string;
-  /** The control method name (e.g. `run`, `status`, `result`, `stop`, `resume`). */
-  readonly method: string;
-  /** The method params (opaque to the transport). */
-  readonly params?: unknown;
-}
+export type IpcRequest = IpcRequestEnvelope;
+export type IpcReply = IpcResponseEnvelope;
+export type IpcNotification = IpcProgressNotification;
+export type RunHandoff = IpcCreationHandoff;
 
-/** A control-channel reply correlated by `id`. */
-export type IpcReply =
-  | { readonly id: string; readonly ok: true; readonly result?: unknown }
-  | {
-      readonly id: string;
-      readonly ok: false;
-      readonly error: { readonly code: string; readonly message: string };
-    };
-
-/**
- * The authenticated peer identity the server derives from the OS, NEVER from a
- * request field (spec 7.6: a request field cannot designate a trusted route). A
- * connection whose peer is not the same OS user is refused.
- */
 export interface IpcPeerIdentity {
-  /** True only when the peer is the same OS user as the supervisor. */
   readonly sameUser: boolean;
-  /** The non-secret OS user label (for the registry/report, never a credential). */
   readonly user: string;
 }
+export interface IpcEndpointInfo { readonly address: string }
 
-/** Discovery metadata for reaching an endpoint (never bearer material, spec 8.1). */
-export interface IpcEndpointInfo {
-  /** The transport address a same-user client connects to (discovery only). */
-  readonly address: string;
+/** Out-of-band presentation to the authenticated peer on this one request. */
+export interface IpcPresentation {
+  readonly runCapability?: string;
+  readonly childCredential?: string;
+  readonly humanEvidence?: string;
+  readonly hostEvidence?: string;
+}
+export type IpcAuthority =
+  | { readonly kind: "creator"; readonly grant: Grant }
+  | { readonly kind: "child"; readonly parentRunId: string; readonly grant: Grant }
+  | { readonly kind: "owner"; readonly runId: string; readonly grant: Grant; readonly humanIdentity?: string };
+
+/** A descriptor pinned to this request's authenticated recipient. */
+export type { PrivateControlChannel };
+export interface IpcRequestChannel {
+  readonly peer: IpcPeerIdentity;
+  /** Authenticate the private presentation for this request and derive the receiver's ceiling. */
+  verify(request: IpcRequest): Promise<IpcAuthority | undefined>;
+  /** Attest an open, private descriptor. Refuse before invoking any creating handler if absent. */
+  prepareHandoff(): Promise<PrivateControlChannel | undefined>;
+  send(bytes: Uint8Array): Promise<void>;
 }
 
-/** The client side of the authenticated control channel. */
+export interface IpcRequestContext {
+  readonly peer: IpcPeerIdentity;
+  readonly authority: IpcAuthority;
+  readonly handoff?: PrivateControlChannel;
+  progress(card: ProgressCard): Promise<void>;
+}
+export type IpcRequestHandler = (message: IpcRequest, context: IpcRequestContext) => Promise<IpcReply>;
 export interface IpcClientTransport {
-  /** Connect to the endpoint; rejects if the same-user authentication fails. */
   connect(): Promise<void>;
-  /** Send one request and await its correlated reply. */
-  request(message: IpcRequest): Promise<IpcReply>;
-  /** Subscribe to server-pushed notifications (e.g. `result --wait` progress). */
-  onNotification(listener: (notification: IpcNotification) => void): void;
-  /** Close the connection. */
+  request(message: IpcRequest, presentation: IpcPresentation,
+    onProgress?: (notification: IpcNotification) => void): Promise<IpcReply>;
   close(): Promise<void>;
 }
-
-/** A server-pushed notification (progress for `workflow_result { wait }`, spec 8.3). */
-export interface IpcNotification {
-  /** The run the notification concerns. */
-  readonly runId: string;
-  /** The notification method (e.g. `progress`). */
-  readonly method: string;
-  /** The notification payload (opaque to the transport). */
-  readonly params?: unknown;
-}
-
-/** The handler a server registers for incoming requests. */
-export type IpcRequestHandler = (
-  message: IpcRequest,
-  peer: IpcPeerIdentity,
-) => Promise<IpcReply>;
-
-/** The server side of the authenticated control channel. */
 export interface IpcServerTransport {
-  /** Begin listening with the given handler; returns the discovery endpoint. */
   listen(handler: IpcRequestHandler): Promise<IpcEndpointInfo>;
-  /** Push a notification to the client(s) watching a run. */
-  notify(notification: IpcNotification): Promise<void>;
-  /** Stop listening and close all connections. */
   close(): Promise<void>;
 }
 
-/**
- * The run id + capability a creating surface receives at creation (spec 8.1).
- * `capability` is bearer material: it is delivered ONLY on the private control
- * channel and never reaches model-visible tool content, argv, shell or logs.
- */
-export interface RunHandoff {
-  readonly runId: string;
-  readonly capability: string;
-}
-
-/**
- * The private, authenticated reply channel that carries the run capability to the
- * creator and, on an inherited private pipe, to one explicitly chosen second
- * control client (spec 8.1). The channel is verified at creation; if private
- * authority cannot be delivered, creation is refused before dispatch.
- */
-export interface PrivateControlChannel {
-  /** Deliver the run id + capability to the authenticated creator. */
-  deliver(handoff: RunHandoff): Promise<void>;
+/** Execute one framed request on its authenticated request channel. */
+export async function receiveIpcRequest(
+  bytes: Uint8Array, channel: IpcRequestChannel, handler: IpcRequestHandler,
+): Promise<Uint8Array> {
+  const request = decodeIpcFrame(bytes);
+  if (!("op" in request)) throw new Error("expected a control request");
+  const fail = (code: string) => encodeIpcFrame({ protocol: IPC_PROTOCOL, id: request.id, ok: false,
+    error: { code, message: "control request refused", remediation: "present the required private authority", retriable: false } });
+  if (!channel.peer.sameUser) return fail("unauthorized");
+  const scope = await channel.verify(request);
+  const params = request.params as { runId?: unknown; parentRunId?: unknown; wait?: unknown } | null;
+  const creating = request.op === "run" || request.op === "create-child";
+  if (!scope) return fail("unauthorized");
+  if (request.op === "run" && scope.kind !== "creator") return fail("unauthorized");
+  if (request.op === "create-child" && (scope.kind !== "child" ||
+      (params?.parentRunId !== undefined && params.parentRunId !== scope.parentRunId))) return fail("unauthorized");
+  if (!creating && (scope.kind !== "owner" || !isRunId(params?.runId) || params.runId !== scope.runId)) return fail("unauthorized");
+  if ((request.op === "answer" || request.op === "approve") &&
+      (scope.kind !== "owner" || !scope.humanIdentity?.trim())) return fail("human-evidence-required");
+  const privateChannel = creating ? await channel.prepareHandoff() : undefined;
+  if (creating && !privateChannel) return fail("private-handoff-unavailable");
+  let active = true;
+  let handedOff: string | undefined;
+  let deliveryStarted = false;
+  const context: IpcRequestContext = {
+    peer: channel.peer, authority: scope,
+    ...(privateChannel && { handoff: {
+      async deliver(pair: RunHandoff) {
+        if (!active || deliveryStarted || !isRunId(pair.runId) || !pair.runCapability) throw new Error("invalid handoff");
+        deliveryStarted = true;
+        await privateChannel.deliver(pair);
+        handedOff = pair.runId;
+      },
+    } }),
+    async progress(card) {
+      if (!active || request.op !== "result" || params?.wait !== true || card.runId !== params.runId) {
+        throw new Error("progress outside the waiting request");
+      }
+      await channel.send(encodeIpcFrame({ protocol: IPC_PROTOCOL, id: request.id, kind: "progress", card }));
+    },
+  };
+  try {
+    const reply = await handler(request, context);
+    if (reply.id !== request.id) throw new Error("uncorrelated reply");
+    if (creating && reply.ok) {
+      const ack = reply.result;
+      if (!handedOff || !ack || typeof ack !== "object" || Object.keys(ack).length !== 1 ||
+          !("runId" in ack) || ack.runId !== handedOff) return fail("invalid-creation-ack");
+    }
+    return encodeIpcFrame(reply);
+  } finally {
+    active = false;
+  }
 }

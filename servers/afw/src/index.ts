@@ -68,6 +68,8 @@ export type {
   SupervisorHandlerRequest,
   SupervisorHandlerResult,
   SupervisorMcpHandler,
+  LegacySupervisorMcpRegistration,
+  LegacySupervisorMcpMountPoint,
   SupervisorMcpRegistration,
   SupervisorMcpMountPoint,
 } from "@afw/schemas";

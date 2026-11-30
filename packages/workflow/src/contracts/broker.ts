@@ -1,57 +1,80 @@
-// The per-worker MCP broker transport seam (spec 7.2, 7.5).
-//
-// Each concurrently confined worker reaches the outside world through exactly ONE
-// allow-listed loopback broker endpoint owned by the supervisor. The run-scoped
-// result tool and any brokered callback travel through THAT endpoint, never
-// through a fresh out-of-boundary loopback mount. This seam lets the result-tool
-// session (W2-STR) and the drivers (wave 3) compose against a broker the
-// execution boundary (W3-B) implements and the supervisor (W4-SUP) injects, with
-// no task importing another's concrete code. It is PURE TypeScript — no schema
-// import, no transport library.
+import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
+import type { AttemptBinding } from "../drivers/types.ts";
 
-/** The brokered callbacks a worker may make back through its endpoint (spec 7.2). */
-export type BrokeredCallbackKind = "agent" | "result-tool";
+export type BrokeredCallbackKind = "agent" | "question" | "result-tool";
 
-/**
- * An attempt-scoped MCP tool the broker mounts for one worker (spec 7.5). The
- * descriptor is opaque to the broker beyond its name and input schema; the
- * result-tool session (W2-STR) supplies the outer-envelope input schema that
- * keeps the inner `result` exactly the author's output schema.
- */
-export interface BrokeredToolDescriptor {
-  /** The tool name advertised to the worker. */
-  readonly name: string;
-  /** The tool input schema (the outer envelope wrapping the author's schema). */
-  readonly inputSchema: Record<string, unknown>;
+/** Resolved by the receiver from the private worker connection on every invocation. */
+export interface BrokerAuthority extends AttemptBinding {
+  readonly workerId: string;
+  readonly grant: Grant;
 }
 
-/** A mounted attempt-scoped tool: how to tear it down, and where it is reachable. */
-export interface BrokeredMount {
-  /** The broker endpoint the worker addresses (loopback host:port). */
-  readonly endpoint: string;
-  /** The tool name as advertised to the worker. */
+export interface BrokeredToolDescriptor {
   readonly name: string;
-  /** Tear the mount down; idempotent. Called at attempt settlement/cleanup. */
+  readonly kind: BrokeredCallbackKind;
+  readonly scope: AttemptBinding;
+  readonly inputSchema: Record<string, unknown>;
+  invoke(input: unknown, authority: BrokerAuthority): unknown | Promise<unknown>;
+}
+
+export interface BrokeredMount {
+  readonly endpoint: string;
+  readonly name: string;
   unmount(): Promise<void>;
 }
 
-/**
- * The per-worker MCP broker transport. One instance per worker: a worker reaches
- * only its own broker, and a peer or stale attempt invoking it is denied (spec
- * 7.2). The supervisor routes the attempt-scoped result tool through `mount`, so
- * the tool stays within the production network boundary (spec 7.5).
- */
 export interface McpBrokerTransport {
-  /** The single allow-listed loopback endpoint this worker's egress may reach. */
   readonly endpoint: string;
-  /** The worker this broker instance is bound to (never shared). */
   readonly workerId: string;
-  /** The brokered callbacks permitted for this worker. */
   permittedCallbacks(): readonly BrokeredCallbackKind[];
-  /**
-   * Mount an attempt-scoped MCP tool for this worker and return its handle. The
-   * mount is bound to the current attempt; a submission from a superseded attempt
-   * is rejected by the tool itself (W2-STR), and the broker denies any peer worker.
-   */
   mount(descriptor: BrokeredToolDescriptor): Promise<BrokeredMount>;
+}
+
+function sameAttempt(a: AttemptBinding, b: AttemptBinding) {
+  return a.runId === b.runId && a.stepId === b.stepId && a.attemptId === b.attemptId;
+}
+
+/** One receiver-owned dispatch table. The network adapter supplies its private
+ * connection object to invoke. A request body cannot supply caller identity. */
+export class WorkerBroker<Connection> implements McpBrokerTransport {
+  readonly workerId: string;
+  private readonly scope: AttemptBinding;
+  private readonly grant: string;
+  private readonly tools = new Map<string, BrokeredToolDescriptor>();
+  private readonly allowed: ReadonlySet<BrokeredCallbackKind>;
+  private closed = false;
+
+  constructor(readonly endpoint: string, owner: BrokerAuthority, callbacks: readonly BrokeredCallbackKind[],
+    private readonly authenticate: (connection: Connection) => BrokerAuthority | undefined) {
+    this.workerId = owner.workerId;
+    this.scope = { runId: owner.runId, stepId: owner.stepId, attemptId: owner.attemptId };
+    this.grant = grantCanonicalString(owner.grant);
+    this.allowed = new Set(callbacks);
+  }
+
+  permittedCallbacks() { return [...this.allowed]; }
+
+  async mount(descriptor: BrokeredToolDescriptor): Promise<BrokeredMount> {
+    if (this.closed || !sameAttempt(descriptor.scope, this.scope) || !this.allowed.has(descriptor.kind)
+      || !descriptor.name || this.tools.has(descriptor.name)) throw new Error("Broker mount denied");
+    const name = descriptor.name;
+    const mounted = { ...descriptor, invoke: descriptor.invoke.bind(descriptor) };
+    this.tools.set(name, mounted);
+    return { endpoint: this.endpoint, name, unmount: async () => {
+      if (this.tools.get(name) === mounted) this.tools.delete(name);
+    } };
+  }
+
+  async invoke(connection: Connection, name: string, input: unknown): Promise<unknown> {
+    const authority = this.authenticate(connection);
+    const tool = this.tools.get(name);
+    if (!tool || !authority || authority.workerId !== this.workerId || !sameAttempt(authority, this.scope)
+      || grantCanonicalString(authority.grant) !== this.grant) throw new Error("Broker invocation denied");
+    return tool.invoke(input, authority);
+  }
+
+  close() {
+    this.closed = true;
+    this.tools.clear();
+  }
 }

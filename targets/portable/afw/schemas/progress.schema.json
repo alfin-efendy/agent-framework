@@ -67,61 +67,58 @@
       "unevaluatedProperties": false
     },
     "pendingItem": {
-      "type": "object",
-      "required": ["kind", "opId", "revision", "evidenceSoFar"],
-      "properties": {
-        "kind": {
-          "type": "string",
-          "enum": ["approval-gate", "needs-input"]
-        },
-        "opId": { "type": "string", "minLength": 1 },
-        "revision": { "type": "string", "minLength": 1 },
-        "question": {
-          "type": "string",
-          "minLength": 1,
-          "description": "The needs-input question shown to the user."
-        },
-        "gateId": {
-          "type": "string",
-          "minLength": 1,
-          "description": "The approval gate identity."
-        },
-        "evidenceSoFar": {
-          "type": "string",
-          "minLength": 1,
-          "description": "The evidence gathered so far, a credential-free projection (section 13.1)."
-        }
-      },
-      "allOf": [
+      "oneOf": [
         {
-          "if": { "properties": { "kind": { "const": "needs-input" } }, "required": ["kind"] },
-          "then": { "required": ["question"], "properties": { "question": true } }
+          "type": "object",
+          "required": ["kind", "opId", "revision", "evidenceSoFar", "question"],
+          "properties": {
+            "kind": { "const": "needs-input" },
+            "opId": { "type": "string", "minLength": 1 },
+            "revision": { "type": "string", "minLength": 1 },
+            "evidenceSoFar": { "$ref": "approval.schema.json#/$defs/jsonValue" },
+            "question": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
         },
         {
-          "if": { "properties": { "kind": { "const": "approval-gate" } }, "required": ["kind"] },
-          "then": { "required": ["gateId"], "properties": { "gateId": true } }
+          "type": "object",
+          "required": ["kind", "opId", "revision", "evidenceSoFar", "gateId"],
+          "properties": {
+            "kind": { "const": "approval-gate" },
+            "opId": { "type": "string", "minLength": 1 },
+            "revision": { "type": "string", "minLength": 1 },
+            "evidenceSoFar": { "$ref": "approval.schema.json#/$defs/jsonValue" },
+            "gateId": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
         }
-      ],
-      "unevaluatedProperties": false
+      ]
     },
     "standaloneLedger": {
-      "type": "object",
-      "required": ["mode", "total", "spent", "remaining"],
-      "properties": {
-        "mode": { "const": "standalone" },
-        "total": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "The configured output-token target, or null for no target."
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["mode", "total", "spent", "remaining"],
+          "properties": {
+            "mode": { "const": "standalone" },
+            "total": { "type": "integer", "minimum": 0 },
+            "spent": { "type": "integer", "minimum": 0 },
+            "remaining": { "type": "integer", "minimum": 0 }
+          },
+          "unevaluatedProperties": false
         },
-        "spent": { "type": "integer", "minimum": 0 },
-        "remaining": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "The remaining balance, or null when unbounded (no target)."
+        {
+          "type": "object",
+          "required": ["mode", "total", "spent", "remaining"],
+          "properties": {
+            "mode": { "const": "standalone" },
+            "total": { "type": "null" },
+            "spent": { "type": "integer", "minimum": 0 },
+            "remaining": { "type": "null" }
+          },
+          "unevaluatedProperties": false
         }
-      },
-      "unevaluatedProperties": false
+      ]
     },
     "task": {
       "type": "object",

@@ -18,7 +18,7 @@ import {
   decodeNativeTerminal,
   parseStreamJson,
 } from "../structured/native.ts";
-import { validateAgainstAuthorSchema } from "../structured/author-schema.ts";
+import { adaptToPortableDialect, InvalidAuthorSchemaError, validateAgainstAuthorSchema } from "../structured/author-schema.ts";
 import type {
   AgentDriver,
   CancelResult,
@@ -56,7 +56,9 @@ export function buildClaudeArgs(req: DispatchRequest): string[] {
   // JSON Schema); `false` is a real schema that admits no value, distinct from an
   // absent schema, so presence is tested with `!== undefined`, never truthiness.
   if (req.schema !== undefined) {
-    args.push("--json-schema", JSON.stringify(req.schema));
+    const portable = adaptToPortableDialect(req.schema);
+    if (!portable.ok) throw new InvalidAuthorSchemaError("schema cannot be expressed by the native dialect");
+    args.push("--json-schema", JSON.stringify(portable.schema));
   }
   return args;
 }
@@ -82,7 +84,16 @@ export class ClaudeCliDriver implements AgentDriver {
   }
 
   async dispatch(req: DispatchRequest): Promise<Settlement> {
-    const args = buildClaudeArgs(req);
+    let args: string[];
+    try {
+      args = buildClaudeArgs(req);
+    } catch (err) {
+      if (!(err instanceof InvalidAuthorSchemaError)) throw err;
+      return this.failure(req, makeErrorEnvelope({
+        code: "unsupported-native-schema", message: err.message,
+        remediation: "select a route supporting the authored schema", retriable: false,
+      }));
+    }
     const { stdout, code } = await this.transport.run(args, req);
     if (code !== 0) {
       return this.failure(

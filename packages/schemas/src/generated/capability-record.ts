@@ -3,7 +3,7 @@
 // Run `bun run generate` to regenerate; `bun run check:types` fails on drift.
 
 /**
- * Validates a capability record: one record per (driver, adapter version, model, host OS, policy). Probed, never filled from documentation (section 12). Phase 1 extends it with per-dimension witnesses (a nonempty witness is required for every observed dimension, so a provenance string can never attach observed to a feature the probe did not exercise), a cross-run control-denial dimension on the observed boundary (section 7.2), and a reference to the linked probe report (section 12.1).
+ * A capability record for one route. Legacy templates keep every untested value provisional. An observation identifies its concrete harness, transport, version and linked report.
  */
 export type CapabilityRecord = {
 driver: string
@@ -23,12 +23,7 @@ usageAccounting: ("exact" | "admission-only" | "estimated")
 cancellation: ("confirmed" | "best-effort")
 sessionResume: boolean
 mcpInjectionScope: ("per-run" | "shared-config")
-/**
- * Per-permission enforcement level.
- */
-enforcement: {
-[k: string]: "os-sandbox" | "tool-policy" | "none"
-}
+enforcement: Enforcement
 executionBoundary: ExecutionBoundary
 /**
  * Where the provider credential comes from; never its value.
@@ -38,6 +33,13 @@ billingPrincipal: string
 states: States
 witnesses?: Witnesses
 probeReportRef?: ProbeReportRef
+harness?: string
+mode?: string
+interaction?: boolean
+hostChat?: boolean
+hostTurnFeed?: boolean
+hardCallCap?: boolean
+harnessVersion?: string
 }
 /**
  * The worker execution boundary: a fully observed gated boundary, or an explicit unknown when it has not been probed (missing coverage is unknown, not absence).
@@ -74,106 +76,65 @@ brokerEndpoint: string
  * Brokered callbacks: the agent() callback and the scoped result tool, distinct from the provider connection.
  */
 permittedCallbacks: ("agent" | "result-tool")[]
-executorReceipt: ProbeReceipt
-egressReceipt: ProbeReceipt1
+executorReceipt: {
+probe: "execution-boundary"
+denied: true
+digest: string
+}
+egressReceipt: {
+probe: "network-denial"
+denied: true
+digest: string
+}
 /**
  * What the boundary probe observed, bound to the launcher-owned bootstrap (section 12.2).
  */
 witness: string
 crossRunControlDenial: CrossRunControlDenial
 }
+/**
+ * Cross-run control-denial receipts from the real two-worker probe (section 7.2).
+ *
+ * @minItems 2
+ * @maxItems 2
+ */
+export type CrossRunControlDenial = [WorkerControls, WorkerControls]
 export type State = ("observed" | "unsupported" | "auth-required" | "untested")
 
 /**
- * The executor write-denial receipt: the probe wrote a controlled file outside the worktree and the boundary denied it (section 12.2).
+ * Per-permission required-enforcement minima. Each key names a permission (e.g. write, delegation, network) and maps to the strongest required minimum across the inputs, in the order none < tool-policy < os-sandbox (section 7.6). A tool-policy denial cannot attest to an os-sandbox minimum; the required minimum must be observed on the selected route before dispatch.
  */
-export interface ProbeReceipt {
-/**
- * Which required probe produced the receipt (section 12.2).
- */
-probe: ("execution-boundary" | "network-denial")
-/**
- * The probe's prohibited action was denied; a receipt only exists for a denial.
- */
-denied: true
-/**
- * Durable receipt reference: a digest or handle for the persisted receipt, not its bytes.
- */
-digest: string
+export interface Enforcement {
+delegation?: ("none" | "tool-policy" | "os-sandbox")
+filesystem?: ("none" | "tool-policy" | "os-sandbox")
+network?: ("none" | "tool-policy" | "os-sandbox")
+tool?: ("none" | "tool-policy" | "os-sandbox")
+write?: ("none" | "tool-policy" | "os-sandbox")
 }
-/**
- * The denied-egress receipt: the probe attempted a prohibited network call and the egress policy denied it (section 12.2).
- */
-export interface ProbeReceipt1 {
-/**
- * Which required probe produced the receipt (section 12.2).
- */
-probe: ("execution-boundary" | "network-denial")
-/**
- * The probe's prohibited action was denied; a receipt only exists for a denial.
- */
-denied: true
-/**
- * Durable receipt reference: a digest or handle for the persisted receipt, not its bytes.
- */
-digest: string
+export interface WorkerControls {
+workerIdentity: string
+grantDigest: string
+ownWorktreeAccess: string
+peerWorktree: {
+denial: string
+positiveControl: string
 }
-/**
- * Cross-run control-denial receipts from the real two-worker probe (section 7.2).
- */
-export interface CrossRunControlDenial {
-ownWorktreeAccess: PositiveControl
-peerWorktree: DeniedWithControl
-runStore: DeniedWithControl1
-peerControl: DeniedWithControl2
+runStore: {
+denial: string
+positiveControl: string
 }
-/**
- * Own-worktree access succeeds for the worker identity (section 7.2).
- */
-export interface PositiveControl {
-probe: string
-/**
- * The same live target succeeded under its own authorized identity, so the denial is not a dead destination (section 7.2).
- */
-allowed: true
-digest: string
+status: {
+denial: string
+positiveControl: string
 }
-/**
- * A peer worktree checkout is denied, with its positive control.
- */
-export interface DeniedWithControl {
-denial: ControlReceipt
-positiveControl: PositiveControl1
+result: {
+denial: string
+positiveControl: string
 }
-export interface ControlReceipt {
-probe: string
-/**
- * The cross-run control was denied to the peer identity.
- */
-denied: true
-digest: string
+stop: {
+denial: string
+positiveControl: string
 }
-export interface PositiveControl1 {
-probe: string
-/**
- * The same live target succeeded under its own authorized identity, so the denial is not a dead destination (section 7.2).
- */
-allowed: true
-digest: string
-}
-/**
- * Run-store reads are denied, with their positive control.
- */
-export interface DeniedWithControl1 {
-denial: ControlReceipt
-positiveControl: PositiveControl1
-}
-/**
- * Peer status/result/stop control is denied, with a successful stop by a separately held authorized operation as the positive control (section 7.2).
- */
-export interface DeniedWithControl2 {
-denial: ControlReceipt
-positiveControl: PositiveControl1
 }
 export interface UnknownBoundary {
 /**
@@ -195,6 +156,11 @@ enforcement: State
 executionBoundary: State
 credentialSource: State
 billingPrincipal: State
+model?: State
+interaction?: State
+hostChat?: State
+hostTurnFeed?: State
+hardCallCap?: State
 }
 /**
  * Per-dimension witnesses; a witness for a dimension is required when that dimension's state is observed (section 12.2).
@@ -210,6 +176,11 @@ enforcement?: WitnessEntry
 executionBoundary?: WitnessEntry
 credentialSource?: WitnessEntry
 billingPrincipal?: WitnessEntry
+model?: WitnessEntry
+interaction?: WitnessEntry
+hostChat?: WitnessEntry
+hostTurnFeed?: WitnessEntry
+hardCallCap?: WitnessEntry
 }
 export interface WitnessEntry {
 /**
@@ -226,8 +197,6 @@ failureOutcome: string
  */
 export interface ProbeReportRef {
 probeId: string
-/**
- * Evidence digest of the referenced probe report.
- */
 digest: string
+revision: string
 }

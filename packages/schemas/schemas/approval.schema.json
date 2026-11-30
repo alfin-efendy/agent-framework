@@ -4,16 +4,8 @@
   "description": "Validates an approval / needs-input record (section 9.3): either a persisted pending item (the awaited approval gate or the needs-input question, with its operation id, evidence and exact revision) or an authenticated human decision bound to the human, run, pending question/gate, operation and exact revision. Run capabilities and human evidence travel on their private control channels; this record carries only non-secret binding digests, never the capability bytes.",
   "type": "object",
   "required": ["kind"],
-  "properties": {
-    "kind": {
-      "type": "string",
-      "enum": ["pending", "decision"]
-    }
-  },
-  "oneOf": [
-    { "$ref": "#/$defs/pending" },
-    { "$ref": "#/$defs/decision" }
-  ],
+  "properties": { "kind": { "type": "string", "enum": ["pending", "decision"] } },
+  "oneOf": [{ "$ref": "#/$defs/pending" }, { "$ref": "#/$defs/decision" }],
   "unevaluatedProperties": false,
   "$defs": {
     "jsonValue": {
@@ -27,37 +19,7 @@
       ],
       "description": "Any JSON value."
     },
-    "target": {
-      "oneOf": [
-        {
-          "type": "object",
-          "required": ["kind", "question"],
-          "properties": {
-            "kind": { "const": "needs-input" },
-            "question": {
-              "type": "string",
-              "minLength": 1,
-              "description": "The question a worker submitted through its step-bound callback (section 9.3)."
-            }
-          },
-          "unevaluatedProperties": false
-        },
-        {
-          "type": "object",
-          "required": ["kind", "gateId"],
-          "properties": {
-            "kind": { "const": "approval-gate" },
-            "gateId": {
-              "type": "string",
-              "minLength": 1,
-              "description": "The policy approval gate identity that pauses only its gated work (section 9.3)."
-            }
-          },
-          "unevaluatedProperties": false
-        }
-      ],
-      "description": "The pending question (needs-input) or policy gate (approval-gate) the record is bound to."
-    },
+    "target": { "oneOf": [{ "$ref": "#/$defs/question" }, { "$ref": "#/$defs/gate" }] },
     "pending": {
       "type": "object",
       "required": ["kind", "runId", "opId", "revision", "target", "evidence"],
@@ -79,9 +41,37 @@
           "$ref": "#/$defs/jsonValue",
           "description": "The evidence so far, shown on the card (section 9.2)."
         }
-      }
+      },
+      "additionalProperties": false
     },
-    "decision": {
+    "decision": { "oneOf": [{ "$ref": "#/$defs/answer" }, { "$ref": "#/$defs/gateDecision" }] },
+    "question": {
+      "type": "object",
+      "required": ["kind", "question"],
+      "properties": {
+        "kind": { "const": "needs-input" },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The question a worker submitted through its step-bound callback (section 9.3)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "gate": {
+      "type": "object",
+      "required": ["kind", "gateId"],
+      "properties": {
+        "kind": { "const": "approval-gate" },
+        "gateId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The policy approval gate identity that pauses only its gated work (section 9.3)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "answer": {
       "type": "object",
       "required": [
         "kind",
@@ -91,15 +81,12 @@
         "revision",
         "humanIdentity",
         "runCapabilityDigest",
-        "target"
+        "target",
+        "answer"
       ],
       "properties": {
         "kind": { "const": "decision" },
-        "decision": {
-          "type": "string",
-          "enum": ["answer", "approve", "deny"],
-          "description": "answer resolves a needs-input question; approve/deny resolves an approval gate (a denied gate returns null with approval-denied)."
-        },
+        "decision": { "const": "answer" },
         "runId": { "type": "string", "minLength": 1 },
         "opId": { "type": "string", "minLength": 1 },
         "revision": {
@@ -117,25 +104,40 @@
           "minLength": 1,
           "description": "Digest binding the decision to the run capability; not the capability bytes (section 8.1)."
         },
-        "target": { "$ref": "#/$defs/target" },
+        "target": { "$ref": "#/$defs/question" },
         "answer": {
           "$ref": "#/$defs/jsonValue",
           "description": "The answer value; required when decision is answer, and the answered call returns this validated value once (section 9.3)."
         }
       },
-      "allOf": [
-        {
-          "if": {
-            "properties": { "decision": { "const": "answer" } },
-            "required": ["decision"]
-          },
-          "then": {
-            "required": ["answer"],
-            "properties": { "answer": true },
-            "description": "An answer decision carries the resulting value."
-          }
-        }
-      ]
+      "additionalProperties": false
+    },
+    "gateDecision": {
+      "type": "object",
+      "required": ["kind", "decision", "runId", "opId", "revision", "humanIdentity", "runCapabilityDigest", "target"],
+      "properties": {
+        "kind": { "const": "decision" },
+        "decision": { "type": "string", "enum": ["approve", "deny"] },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The exact revision the decision is bound to; a stale revision leaves the gate pending (section 9.3)."
+        },
+        "humanIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The separate trusted interactive human identity bound to this connection; a nonhuman attempt leaves the gate pending (section 9.3)."
+        },
+        "runCapabilityDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest binding the decision to the run capability; not the capability bytes (section 8.1)."
+        },
+        "target": { "$ref": "#/$defs/gate" }
+      },
+      "additionalProperties": false
     }
   }
 }

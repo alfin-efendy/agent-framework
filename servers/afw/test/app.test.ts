@@ -21,7 +21,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Implementation } from "@modelcontextprotocol/sdk/types.js";
 import { validate } from "@afw/schemas";
 import { assertOutcome, isErrorEnvelope, sha256, ContractRegistry, type Outcome } from "@afw/mcp-kit";
-import type { SupervisorMcpRegistration } from "@afw/schemas";
+import type { LegacySupervisorMcpRegistration } from "@afw/schemas";
 import {
   createAfwServer,
   AfwServer,
@@ -405,7 +405,7 @@ describe("the supervisor handlers mount exactly and route scoped caller evidence
     const app = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
     const partial = {
       handlers: { workflow_run: registration.handlers.workflow_run },
-    } as unknown as SupervisorMcpRegistration;
+    } as unknown as LegacySupervisorMcpRegistration;
     expect(() => app.mount(partial)).toThrow(/workflow_status/);
     // No half-mount: the handler is not installed and is not callable.
     expect(app.hasHandler("workflow_run")).toBe(false);
@@ -422,7 +422,7 @@ describe("the supervisor handlers mount exactly and route scoped caller evidence
     const app = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
     const extra = {
       handlers: { ...registration.handlers, workflow_extra: registration.handlers.workflow_run },
-    } as unknown as SupervisorMcpRegistration;
+    } as unknown as LegacySupervisorMcpRegistration;
     expect(() => app.mount(extra)).toThrow(/exactly/);
     expect(app.hasHandler("workflow_run")).toBe(false);
   });
@@ -435,7 +435,7 @@ describe("the supervisor handlers mount exactly and route scoped caller evidence
         workflow_run: { ...registration.handlers.workflow_run, inputSchema: undefined },
         workflow_status: registration.handlers.workflow_status,
       },
-    } as unknown as SupervisorMcpRegistration;
+    } as unknown as LegacySupervisorMcpRegistration;
     expect(() => app.mount(broken)).toThrow(/input schema/);
     expect(app.hasHandler("workflow_run")).toBe(false);
   });
@@ -444,7 +444,7 @@ describe("the supervisor handlers mount exactly and route scoped caller evidence
     const trivialSchema = { type: "object", properties: {}, additionalProperties: false };
     const riskyRegistration = (
       runInvoke: () => Promise<{ outcome: Outcome }>,
-    ): SupervisorMcpRegistration =>
+    ): LegacySupervisorMcpRegistration =>
       ({
         handlers: {
           workflow_run: {
@@ -466,7 +466,7 @@ describe("the supervisor handlers mount exactly and route scoped caller evidence
             },
           },
         },
-      }) as unknown as SupervisorMcpRegistration;
+      }) as unknown as LegacySupervisorMcpRegistration;
 
     // A handler that returns a failure with a blank remediation (bypassing the kit
     // builders) must not be serialized as-is.

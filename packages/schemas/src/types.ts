@@ -24,3 +24,7 @@ export type { Budget } from "./generated/budget.ts";
 export type { Approval } from "./generated/approval.ts";
 export type { ProbeReport } from "./generated/probe-report.ts";
 export type { HarnessToolsRegistry } from "./generated/harness-tools-registry.ts";
+
+import type { GateReport } from "./generated/gate-report.ts";
+export type Phase0GateReport = Extract<GateReport, { checks: unknown }>;
+export type Phase1GateReport = Exclude<GateReport, Phase0GateReport>;

@@ -10,6 +10,7 @@
 // grant-conditioned writable-root invariant, without that construction being reachable
 // through the package's public surface.
 
+import boundaryExample from "../../schemas/test-fixtures/capability-record/good.json";
 import type { GrantLevel } from "../src/permissions/grant.ts";
 
 /** Options for the observed execution boundary a real probe would fill (test-only). */
@@ -59,20 +60,6 @@ export function observedExecutionBoundary(
     // control). TEST-ONLY fixed values — a real probe fills these on the runner.
     witness:
       "two concurrently confined workers under distinct identities; own-checkout write allowed, peer checkout / run-store / peer control denied with positive controls",
-    crossRunControlDenial: {
-      ownWorktreeAccess: { probe: "own-worktree", allowed: true, digest: "cr-own" },
-      peerWorktree: {
-        denial: { probe: "peer-worktree", denied: true, digest: "cr-peer-wt" },
-        positiveControl: { probe: "peer-worktree-own-identity", allowed: true, digest: "cr-peer-wt-pos" },
-      },
-      runStore: {
-        denial: { probe: "run-store", denied: true, digest: "cr-run-store" },
-        positiveControl: { probe: "run-store-own-identity", allowed: true, digest: "cr-run-store-pos" },
-      },
-      peerControl: {
-        denial: { probe: "peer-control", denied: true, digest: "cr-peer-ctl" },
-        positiveControl: { probe: "peer-control-held-operation-stop", allowed: true, digest: "cr-peer-ctl-pos" },
-      },
-    },
+    crossRunControlDenial: structuredClone(boundaryExample.executionBoundary.crossRunControlDenial),
   };
 }

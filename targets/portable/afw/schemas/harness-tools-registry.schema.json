@@ -15,33 +15,21 @@
   "$defs": {
     "provenance": {
       "type": "object",
-      "required": ["probe", "harnessVersion", "hostOS", "mode"],
+      "required": ["probe", "revision", "digest"],
       "properties": {
-        "probe": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Which probe produced the row."
-        },
-        "harnessVersion": { "type": "string", "minLength": 1 },
-        "hostOS": { "type": "string", "minLength": 1 },
-        "mode": {
-          "type": "string",
-          "minLength": 1,
-          "description": "The concrete transport/mode the row was observed on."
-        }
+        "probe": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
       },
-      "unevaluatedProperties": false,
-      "description": "The provenance of the row (which probe, harness version, OS, mode); all fields non-empty, else the entry is a failure (section 12.3)."
+      "unevaluatedProperties": false
     },
     "row": {
       "type": "object",
-      "required": ["toolName", "harness", "harnessVersion", "hostOS", "mode", "provenance"],
+      "required": ["subject", "provenance", "toolName"],
       "properties": {
+        "subject": { "$ref": "probe-report.schema.json#/$defs/subject" },
+        "provenance": { "$ref": "#/$defs/provenance" },
         "toolName": { "type": "string", "minLength": 1 },
-        "harness": { "type": "string", "minLength": 1 },
-        "harnessVersion": { "type": "string", "minLength": 1 },
-        "hostOS": { "type": "string", "minLength": 1 },
-        "mode": { "type": "string", "minLength": 1 },
         "parameters": {
           "type": "array",
           "items": { "$ref": "#/$defs/parameter" },
@@ -69,8 +57,7 @@
           },
           "unevaluatedProperties": false,
           "description": "Behavioural differences this row records (section 12.3)."
-        },
-        "provenance": { "$ref": "#/$defs/provenance" }
+        }
       },
       "unevaluatedProperties": false
     },
@@ -82,6 +69,42 @@
         "type": { "type": "string", "minLength": 1 },
         "required": { "type": "boolean" },
         "description": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "tool": {
+      "type": "object",
+      "required": ["toolName"],
+      "properties": {
+        "toolName": { "type": "string", "minLength": 1 },
+        "parameters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/parameter" },
+          "description": "The observed tool parameters."
+        },
+        "behaviour": {
+          "type": "object",
+          "properties": {
+            "editSemantics": { "type": "string", "minLength": 1 },
+            "offsets": {
+              "type": "string",
+              "enum": ["zero-based", "one-based", "unknown"],
+              "description": "The tool's offset convention, where it applies."
+            },
+            "askUserLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The observed ask-user limit, where the harness imposes one."
+            },
+            "conflictingDefaults": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Conflicting host defaults recorded for the worker-profile exclusions."
+            }
+          },
+          "unevaluatedProperties": false,
+          "description": "Behavioural differences this row records (section 12.3)."
+        }
       },
       "unevaluatedProperties": false
     }

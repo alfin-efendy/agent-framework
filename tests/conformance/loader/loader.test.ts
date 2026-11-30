@@ -40,14 +40,12 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Cli } from "@afw/cli";
-import { FakeDriver, RecordingGitRunner, workspaceWriteGrant, claudeCliTemplate, acpGenericTemplate, codexExecTemplate } from "@afw/workflow";
-import { validate, formatErrors } from "@afw/schemas";
+import { FakeDriver, RecordingGitRunner, workspaceWriteGrant } from "@afw/workflow";
 import {
   PLUGIN_SOURCE_DIR,
   TARGETS_DIR,
   hostOSLabel,
   suiteDir,
-  writeFilledCapabilityRecord,
   writeLoaderReport,
   type HostOutcome,
 } from "./_loader.ts";
@@ -131,40 +129,6 @@ describe("loader conformance proves the spec 5.2 loader contract from the real h
         evidence: {},
       }));
     }
-
-    // Fill the loader-observable capability records under the ACTUAL host OS, each
-    // state set only from evidence for that field (the committed templates are not
-    // edited; a copy is written). The os-sandbox `enforcement` boundary and the
-    // execution boundary stay untested — a host hook denial does not establish them;
-    // the installed-hook observation is kept in the report, not folded into a state.
-    const os = hostOSLabel();
-    const v = (id: string, instance: unknown) => validate(id as never, instance);
-    const fe = (e: unknown) => formatErrors(e as never);
-    writeFilledCapabilityRecord({
-      template: claudeCliTemplate(os) as unknown as Record<string, unknown>,
-      driver: "claude-cli",
-      mcpObserved: outcomes.claude.mcpReachable,
-      hostAbsent: outcomes.claude.status === "unsupported",
-      validate: v,
-      formatErrors: fe,
-    });
-    writeFilledCapabilityRecord({
-      template: acpGenericTemplate(os) as unknown as Record<string, unknown>,
-      driver: "acp-generic",
-      mcpObserved: outcomes.opencode.mcpReachable,
-      hostAbsent: outcomes.opencode.status === "unsupported",
-      validate: v,
-      formatErrors: fe,
-    });
-    // Codex is captured as a capability-record fixture only (off the gate critical path).
-    writeFilledCapabilityRecord({
-      template: codexExecTemplate(os) as unknown as Record<string, unknown>,
-      driver: "codex-exec",
-      mcpObserved: false,
-      hostAbsent: false,
-      validate: v,
-      formatErrors: fe,
-    });
 
     // Write the per-host report FIRST, preserving every status and reason — before
     // any gate assertion runs, so the honest record exists even when the gate fails.

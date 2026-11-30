@@ -10,7 +10,7 @@
 // exported from this file; there is no transpiled artifact to go stale.
 
 // Shared primitive seams (spec 13.1/13.2).
-export type { RawBytes, RawHandle, RunCapability } from "./types.ts";
+export type { RawBytes, RawHandle, RunCapability, CaptureBinding, ReadAuthority } from "./types.ts";
 
 // The honest `unimplemented` marker every stub throws.
 export { UnimplementedError, unimplemented } from "./unimplemented.ts";
@@ -18,6 +18,8 @@ export { UnimplementedError, unimplemented } from "./unimplemented.ts";
 // The credential-redaction boundary (spec 13.1).
 export type {
   Redactor,
+  ArgumentAdmission,
+  AuthorizedRawReader,
   RedactionOutcome,
   RedactionError,
   RedactionErrorCode,
@@ -26,5 +28,5 @@ export type {
 export { unimplementedRedactor } from "./redactor.ts";
 
 // The raw-first compaction contract (spec 13.2).
-export type { Capture, Projection, CompactionStore } from "./raw-first.ts";
-export { unimplementedCompactionStore } from "./raw-first.ts";
+export type { Capture, Projection, CompactionStore, CaptureStorage } from "./raw-first.ts";
+export { bindCompactionStore, unimplementedCompactionStore } from "./raw-first.ts";

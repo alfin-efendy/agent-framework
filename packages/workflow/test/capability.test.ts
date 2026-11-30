@@ -24,6 +24,9 @@ import { observedExecutionBoundary } from "./_observed-boundary.ts";
 // its linked probe report. These are the fields a real probe would fill; mirror
 // the shape of packages/schemas/test-fixtures/capability-record/good.json.
 const OBSERVED_BOUNDARY_TOP_LEVEL = {
+  harness: "test-route",
+  harnessVersion: "1.0.0",
+  mode: "recording",
   witnesses: {
     executionBoundary: {
       witness:
@@ -34,6 +37,7 @@ const OBSERVED_BOUNDARY_TOP_LEVEL = {
   },
   probeReportRef: {
     probeId: "probe-1",
+    revision: "rev-1",
     digest: "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   },
 };
@@ -77,8 +81,8 @@ describe("capability record templates", () => {
       writableRoots: [],
       brokerEndpoint: "127.0.0.1:52001",
       permittedCallbacks: ["agent", "result-tool"],
-      executorReceiptDigest: "d1",
-      egressReceiptDigest: "d2",
+      executorReceiptDigest: "sha-256:" + "1".repeat(64),
+      egressReceiptDigest: "sha-256:" + "2".repeat(64),
     });
     const writeGrant = observedExecutionBoundary({
       workerAccount: "afw-worker",
@@ -87,21 +91,21 @@ describe("capability record templates", () => {
       writableRoots: ["/afw/work/worktrees/run-1/main"],
       brokerEndpoint: "127.0.0.1:52001",
       permittedCallbacks: ["agent", "result-tool"],
-      executorReceiptDigest: "d1",
-      egressReceiptDigest: "d2",
+      executorReceiptDigest: "sha-256:" + "1".repeat(64),
+      egressReceiptDigest: "sha-256:" + "2".repeat(64),
     });
     // Each embeds in a full observed record and validates.
     const base = { ...claudeCliTemplate() };
     const roRecord = {
       ...base,
       executionBoundary: readOnly,
-      states: { ...base.states, executionBoundary: "observed" },
+      states: { ...base.states, executionBoundary: "observed", model: "untested", hardCallCap: "untested", interaction: "untested", hostChat: "untested", hostTurnFeed: "untested" },
       ...OBSERVED_BOUNDARY_TOP_LEVEL,
     };
     const wRecord = {
       ...base,
       executionBoundary: writeGrant,
-      states: { ...base.states, executionBoundary: "observed" },
+      states: { ...base.states, executionBoundary: "observed", model: "untested", hardCallCap: "untested", interaction: "untested", hostChat: "untested", hostTurnFeed: "untested" },
       ...OBSERVED_BOUNDARY_TOP_LEVEL,
     };
     expect(validate("capability-record", roRecord).ok).toBe(true);
@@ -121,10 +125,10 @@ describe("capability record templates", () => {
         writableRoots: ["/afw/work/worktrees/run-1/main"], // illegal under read-only
         brokerEndpoint: "127.0.0.1:52001",
         permittedCallbacks: ["agent"],
-        executorReceiptDigest: "d1",
-        egressReceiptDigest: "d2",
+        executorReceiptDigest: "sha-256:" + "1".repeat(64),
+        egressReceiptDigest: "sha-256:" + "2".repeat(64),
       }),
-      states: { ...base.states, executionBoundary: "observed" },
+      states: { ...base.states, executionBoundary: "observed", model: "untested", hardCallCap: "untested", interaction: "untested", hostChat: "untested", hostTurnFeed: "untested" },
       // Everything else is valid, so the only fault is the writable root under
       // a read-only grant (the invariant this test pins).
       ...OBSERVED_BOUNDARY_TOP_LEVEL,

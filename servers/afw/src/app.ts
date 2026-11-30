@@ -49,8 +49,8 @@ import {
 import type {
   SupervisorHandlerName,
   SupervisorMcpHandler,
-  SupervisorMcpMountPoint,
-  SupervisorMcpRegistration,
+  LegacySupervisorMcpMountPoint,
+  LegacySupervisorMcpRegistration,
 } from "@afw/schemas";
 import { PROOF_CONTRACTS, PROOF_PING_SENTINEL, proofCatalogContract } from "./tools.ts";
 import { catalogOutcome } from "./catalog.ts";
@@ -143,11 +143,11 @@ function isValidOutcome(outcome: unknown): outcome is Outcome {
 /**
  * The fixture server. One instance owns a kit contract registry (the three proof
  * tools), the mounted supervisor handlers, the header recorder and one MCP
- * `Server`. It is a `SupervisorMcpMountPoint`: the runtime calls `mount` with its
+ * `Server`. It is a `LegacySupervisorMcpMountPoint`: the runtime calls `mount` with its
  * registration before the server is connected, and the mounted handlers then
  * appear in the tool list and route through the same dispatch.
  */
-export class AfwServer implements SupervisorMcpMountPoint {
+export class AfwServer implements LegacySupervisorMcpMountPoint {
   private readonly registry = new ContractRegistry();
   private readonly mounted = new Map<SupervisorHandlerName, MountedEntry>();
   private readonly validator = new AjvJsonSchemaValidator();
@@ -180,7 +180,7 @@ export class AfwServer implements SupervisorMcpMountPoint {
   }
 
   /** A typed mount point handle for the runtime to mount its handlers through. */
-  mountPoint(): SupervisorMcpMountPoint {
+  mountPoint(): LegacySupervisorMcpMountPoint {
     return { mount: (registration) => this.mount(registration) };
   }
 
@@ -194,10 +194,11 @@ export class AfwServer implements SupervisorMcpMountPoint {
    * rejected mount leaves the prior tool list and dispatch behavior intact and no
    * half-mounted handler is ever callable. Mounting is only allowed before connect.
    */
-  mount(registration: SupervisorMcpRegistration): void {
+  mount(registration: LegacySupervisorMcpRegistration): void {
     if (this.connected) {
       throw new Error("supervisor handlers must be mounted before the server is connected");
     }
+    if (Object.hasOwn(registration, "childRunCreation")) throw new Error("legacy mount accepts only the child-creation and status pair");
     const handlers = (registration as { handlers?: unknown }).handlers;
     if (!handlers || typeof handlers !== "object" || Array.isArray(handlers)) {
       throw new Error("registration.handlers must be an object of supervisor handlers");
@@ -220,6 +221,9 @@ export class AfwServer implements SupervisorMcpMountPoint {
       }
       if (handler.name !== name) {
         throw new Error(`handler for "${name}" declares a mismatched name "${handler.name}"`);
+      }
+      if (handler.creationScope !== undefined && (name !== "workflow_run" || handler.creationScope !== "child")) {
+        throw new Error("legacy run creation is child-only");
       }
       if (typeof handler.title !== "string" || handler.title.trim().length === 0) {
         throw new Error(`handler "${name}" must carry a non-empty title`);

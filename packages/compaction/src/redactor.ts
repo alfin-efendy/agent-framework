@@ -10,7 +10,7 @@
 // W1-COMPACT publishes only the interface and an honest stub; W2-RDC fills it.
 
 import { unimplemented } from "./unimplemented.ts";
-import type { RawBytes, RawHandle, RunCapability } from "./types.ts";
+import type { RawBytes, RawHandle } from "./types.ts";
 
 /**
  * The framework-owned sinks a redaction is bound for (spec 13.1 enumerates them).
@@ -62,6 +62,15 @@ export type RedactionOutcome<T> =
   | { readonly kind: "reference"; readonly handle: RawHandle }
   | { readonly kind: "error"; readonly error: RedactionError };
 
+export type ArgumentAdmission<T> =
+  | { readonly kind: "admitted"; readonly value: T }
+  | { readonly kind: "error"; readonly error: { readonly code: "credential-bearing-input"; readonly message: string } };
+
+/** An authenticated read accessor, supplied only by receiver-side composition. */
+export interface AuthorizedRawReader {
+  open(handle: RawHandle): RawBytes;
+}
+
 /**
  * The credential-redaction boundary (spec 13.1). Pure interface: a concrete
  * redactor is injected at composition (W4-INT) and every framework-owned write
@@ -74,7 +83,7 @@ export interface Redactor {
    * refuse the whole input with `credential-bearing-input` (spec 13.1, F9). The
    * verbatim-input contract means the only success is an unchanged value.
    */
-  admitArgs<T>(input: T): RedactionOutcome<T>;
+  admitArgs<T>(input: T): ArgumentAdmission<T>;
 
   /**
    * Build and independently check the credential-free projection of evidence
@@ -90,7 +99,7 @@ export interface Redactor {
    * it fails with `capability-required`; the bytes returned are still only the
    * inspected (credential-free) projection.
    */
-  resolve(reference: RawHandle, capability: RunCapability): RedactionOutcome<RawBytes>;
+  resolve(reference: RawHandle, reader: AuthorizedRawReader): RedactionOutcome<RawBytes>;
 }
 
 /**
@@ -98,13 +107,13 @@ export interface Redactor {
  * replaces it with the real boundary; composition (W4-INT) injects that one.
  */
 export const unimplementedRedactor: Redactor = {
-  admitArgs<T>(_input: T): RedactionOutcome<T> {
+  admitArgs<T>(_input: T): ArgumentAdmission<T> {
     return unimplemented("Redactor.admitArgs");
   },
   project<T>(_evidence: T, _sink: RedactionSink): RedactionOutcome<T> {
     return unimplemented("Redactor.project");
   },
-  resolve(_reference: RawHandle, _capability: RunCapability): RedactionOutcome<RawBytes> {
+  resolve(_reference: RawHandle, _reader: AuthorizedRawReader): RedactionOutcome<RawBytes> {
     return unimplemented("Redactor.resolve");
   },
 };

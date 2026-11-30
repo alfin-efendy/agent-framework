@@ -141,8 +141,9 @@ per the standing escalation rule. No wave fakes a leg to pass its gate (section 
     budget write records without importing the concrete journal), the cross-run `AdmissionAuthority`
     interface, the `Redactor` interface (so every write site calls redaction against an interface),
     the IPC client/server transport interfaces, and the on-disk run-registry format + reader.
-    All are pure TypeScript with no import of generated schema types, so W1-CONTRACTS and
-    W1-SCHEMAS run in parallel.
+    Driver declarations have only type dependencies. Persisted and transmitted values use the
+    generated schema types or the shared IPC codec. Wave-1 integration compiles both packages
+    together and validates their producers against the public readers.
   - *Grant algebra and author-schema validation* — published by **W1-CONTRACTS**
     (`src/permissions/grant.ts`, `src/structured/author-schema.ts`): grant type, canonicalisation
     (for the replay hash), intersection, and the strongest-required enforcement minima
@@ -220,11 +221,10 @@ disjoint paths.
   side-effect, recovery-mapping fields, dispatch-guard preserved), 7.6 (grant algebra +
   enforcement minima), the `author-schema`/portable-dialect utility (3.2/4.3), and the seam list
   in section 1 above.
-- **Deliverable:** the seams/utilities compile and type-check as self-contained TypeScript (no
-  import of generated schema types); barrels export them.
+- **Deliverable:** the barrels export the TypeScript seams. The driver interface has no runtime
+  imports. Its capability, error and durable evidence types come from the schema package.
 - **Acceptance:** `bun test packages/workflow/test/contracts.test.ts packages/workflow/test/grant.test.ts packages/workflow/test/author-schema.test.ts && bun ci`.
-- **Depends on:** W1-MANIFEST (and consumes W1-SCHEMAS only where types coincide; verified to
-  agree at the wave-1 gate — no code import).
+- **Depends on:** W1-MANIFEST and the W1-SCHEMAS wire contracts at integration.
 
 ### W1-COMPACT `compaction-skeleton`
 - **Goal:** stand up `@afw/compaction` with its public surface, the `Redactor` interface and the

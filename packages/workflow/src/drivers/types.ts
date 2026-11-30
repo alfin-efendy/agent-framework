@@ -6,13 +6,14 @@
 // returns a `Settlement`, and the supervisor host-validates the structured
 // result against the author's schema before caching it (section 9.7).
 
+// Driver declarations have no runtime dependencies. Schema-owned envelopes and
+// capability records use type-only imports so producers share their exact wire types.
 import type { ErrorEnvelope } from "@afw/schemas";
 import type { Grant } from "../permissions/grant.ts";
 import type { ConfinementSpawn } from "../execution-boundary.ts";
 import type {
-  DispatchContext,
-  RecoveryMapping,
-} from "../contracts/index.ts";
+  DispatchContext, OperationLookup, OperationLookupResult,
+} from "../contracts/backend-handle.ts";
 
 /**
  * The accepted output source of a settlement (spec 3.1/3.2). `text` is a
@@ -174,13 +175,7 @@ export interface Settlement {
   readonly outputSource: OutputSource;
   /** The result-tool receipt, required when `outputSource` is `result-tool`. */
   readonly resultToolReceipt?: ResultToolReceipt;
-  /**
-   * The recovery mapping this route demonstrated (spec 3.1): the outbound
-   * idempotency-key field and the inbound operation locator + lookup, each
-   * `"unavailable"` when the route did not prove it. Advisory for the route report;
-   * absent when the driver reports nothing.
-   */
-  readonly recovery?: RecoveryMapping;
+
   /** The raw driver payload, retained for diagnostics. */
   readonly raw: unknown;
 }
@@ -249,6 +244,8 @@ export interface AgentDriver {
    * unchanged (see `launch`).
    */
   dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement>;
+  /** Resolve the original acceptance on the recorded route without submitting another operation. */
+  lookupOperation?(request: OperationLookup): Promise<OperationLookupResult>;
   /** Request cancellation of an in-flight operation. */
   cancel(opId: string): Promise<CancelResult>;
 }

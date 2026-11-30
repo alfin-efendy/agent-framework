@@ -178,9 +178,165 @@
         },
         "inventory": {
           "type": "array",
-          "minItems": 1,
+          "minItems": 21,
           "items": { "$ref": "#/$defs/inventoryItem" },
-          "description": "The emitter/validator inventory carried forward from Phase-0, with per-item implementation/offline-validation/live-provisioning status (section 16.3)."
+          "description": "The emitter/validator inventory carried forward from Phase-0, with per-item implementation/offline-validation/live-provisioning status (section 16.3).",
+          "maxItems": 21,
+          "allOf": [
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "portable" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "opencode" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "hermes" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "hermes-loader" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "hermes-validator" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "hermes-install-scanner" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "antigravity" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "antigravity-loader" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "antigravity-validator" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "pi" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "pi-loader" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "pi-validator" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "codex-native-hook" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "codex-native" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "codex-portable-install" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "cursor-portable-install" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "cursor-generic-acp" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": { "name": { "const": "copilot-cli-portable-install" } },
+                "required": ["name"]
+              },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "gemini" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "kimi" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            },
+            {
+              "contains": { "type": "object", "properties": { "name": { "const": "skills" } }, "required": ["name"] },
+              "minContains": 1,
+              "maxContains": 1
+            }
+          ]
         },
         "gate1Evidence": {
           "type": "object",
@@ -197,6 +353,91 @@
           "description": "Whether the aggregate exit is unsupported (exit 3) for an honestly withheld leg with a named prerequisite (section 15)."
         }
       },
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "gates": {
+                "type": "array",
+                "contains": {
+                  "type": "object",
+                  "properties": { "id": { "const": "GATE-1" }, "outcome": { "const": "pass" } },
+                  "required": ["id", "outcome"]
+                }
+              }
+            },
+            "required": ["gates"]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "gate1Evidence": {
+                "type": "object",
+                "properties": {
+                  "windows": {
+                    "type": "object",
+                    "properties": {
+                      "allPassed": { "const": true },
+                      "resultCount": { "const": 49 },
+                      "artifact": {
+                        "type": "object",
+                        "properties": {
+                          "results": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "outcome": { "const": "pass" },
+                                "selfTest": {
+                                  "type": "object",
+                                  "properties": { "acceptedGood": { "const": true }, "rejectedBad": { "const": true } }
+                                }
+                              }
+                            },
+                            "minItems": 49,
+                            "maxItems": 49
+                          }
+                        },
+                        "required": ["results"]
+                      }
+                    }
+                  },
+                  "linux": {
+                    "type": "object",
+                    "properties": {
+                      "allPassed": { "const": true },
+                      "resultCount": { "const": 49 },
+                      "artifact": {
+                        "type": "object",
+                        "properties": {
+                          "results": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "outcome": { "const": "pass" },
+                                "selfTest": {
+                                  "type": "object",
+                                  "properties": { "acceptedGood": { "const": true }, "rejectedBad": { "const": true } }
+                                }
+                              }
+                            },
+                            "minItems": 49,
+                            "maxItems": 49
+                          }
+                        },
+                        "required": ["results"]
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "required": ["gate1Evidence"]
+          }
+        }
+      ],
       "description": "The Phase-1 report shape."
     },
     "phase0Check": {
@@ -278,28 +519,77 @@
       "type": "object",
       "required": ["name", "implemented", "offlineValidated", "liveProvisioning"],
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
+        "name": {
+          "type": "string",
+          "enum": [
+            "portable",
+            "opencode",
+            "hermes",
+            "hermes-loader",
+            "hermes-validator",
+            "hermes-install-scanner",
+            "antigravity",
+            "antigravity-loader",
+            "antigravity-validator",
+            "pi",
+            "pi-loader",
+            "pi-validator",
+            "codex-native-hook",
+            "codex-native",
+            "codex-portable-install",
+            "cursor-portable-install",
+            "cursor-generic-acp",
+            "copilot-cli-portable-install",
+            "gemini",
+            "kimi",
+            "skills"
+          ]
+        },
         "implemented": { "type": "boolean" },
         "offlineValidated": { "type": "boolean" },
-        "liveProvisioning": {
-          "type": "string",
-          "enum": ["provisioned", "unprovisioned", "deferred", "not-applicable"]
-        }
+        "liveProvisioning": { "type": "string", "enum": ["provisioned", "unprovisioned", "deferred", "not-applicable"] }
       },
       "unevaluatedProperties": false
     },
     "fixtureEvidence": {
       "type": "object",
-      "required": ["revision", "evidenceDigest", "resultCount", "allPassed"],
+      "required": ["revision", "evidenceDigest", "resultCount", "allPassed", "artifact"],
       "properties": {
         "revision": { "type": "string", "minLength": 1 },
-        "evidenceDigest": { "type": "string", "minLength": 1 },
+        "evidenceDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
         "resultCount": {
           "type": "integer",
           "minimum": 0,
           "description": "The number of fixture results (exactly one per id)."
         },
-        "allPassed": { "type": "boolean" }
+        "allPassed": { "type": "boolean" },
+        "artifact": {
+          "type": "object",
+          "required": ["revision", "platform", "results"],
+          "properties": {
+            "revision": { "type": "string", "minLength": 1 },
+            "platform": { "type": "string", "enum": ["windows", "linux"] },
+            "results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["id", "outcome", "selfTest"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "outcome": { "type": "string", "enum": ["pass", "fail", "skipped"] },
+                  "selfTest": {
+                    "type": "object",
+                    "required": ["acceptedGood", "rejectedBad"],
+                    "properties": { "acceptedGood": { "type": "boolean" }, "rejectedBad": { "type": "boolean" } },
+                    "unevaluatedProperties": false
+                  }
+                },
+                "unevaluatedProperties": false
+              }
+            }
+          },
+          "unevaluatedProperties": false
+        }
       },
       "unevaluatedProperties": false
     }

@@ -2,10 +2,6 @@
   "rows": [
     {
       "toolName": "edit",
-      "harness": "fake",
-      "harnessVersion": "0.0.0",
-      "hostOS": "windows",
-      "mode": "in-process",
       "parameters": [
         { "name": "path", "type": "string", "required": true },
         { "name": "range", "type": "object", "required": true, "description": "The replaced byte range." }
@@ -16,11 +12,20 @@
         "askUserLimit": 0,
         "conflictingDefaults": []
       },
-      "provenance": {
-        "probe": "harness-tools",
-        "harnessVersion": "0.0.0",
+      "subject": {
+        "driver": "fake",
+        "harness": "fake",
+        "mode": "recording",
+        "adapterVersion": "0.0.0",
+        "model": "fake-model",
         "hostOS": "windows",
-        "mode": "in-process"
+        "policy": "read-only",
+        "harnessVersion": "1.0.0"
+      },
+      "provenance": {
+        "probe": "probe-1",
+        "revision": "rev-1",
+        "digest": "sha-256:272ac59f3f744b7d391c469b6bdd74147607b6dcb77286ac881101331e4fd664"
       }
     }
   ]

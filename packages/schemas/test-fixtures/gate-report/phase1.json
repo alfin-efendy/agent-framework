@@ -1,0 +1,244 @@
+{
+  "revision": "r1",
+  "evidenceDigest": "sha-256:18f3e1aedf47cdf41d197e47053c6aead3f604909a202e02147e7df76ebe6de4",
+  "host": "windows-local",
+  "workRoot": "<AFW_WORK_ROOT>",
+  "pins": { "claude": "pinned", "opencode": "pinned" },
+  "independentVerification": {
+    "reviewerModelFamily": "family-reviewer",
+    "observedReviewerIdentity": "reviewer-build-01",
+    "producerIdentity": "producer-build-01",
+    "verdict": "pass",
+    "boundRevision": "r1",
+    "boundEvidenceDigest": "sha-256:18f3e1aedf47cdf41d197e47053c6aead3f604909a202e02147e7df76ebe6de4"
+  },
+  "phase": "phase-1",
+  "gates": [
+    { "id": "GATE-1", "outcome": "pass", "evidenceLevel": "local-verified" },
+    { "id": "GATE-2", "outcome": "pass", "evidenceLevel": "local-verified" },
+    { "id": "GATE-3", "outcome": "pass", "evidenceLevel": "local-verified" }
+  ],
+  "drivers": {
+    "claude-cli": { "delivered": true, "probe": { "state": "observed" } },
+    "codex-exec": { "delivered": true, "probe": { "state": "observed" } },
+    "agy-cli": { "delivered": true, "probe": { "state": "observed" } },
+    "opencode": { "delivered": true, "probe": { "state": "observed" } },
+    "pi-rpc": { "delivered": true, "probe": { "state": "observed" } },
+    "hermes": { "delivered": true, "probe": { "state": "observed" } },
+    "copilot": { "delivered": true, "probe": { "state": "observed" } },
+    "acp-generic": { "delivered": true, "probe": { "state": "observed" } }
+  },
+  "inventory": [
+    { "name": "portable", "implemented": true, "offlineValidated": true, "liveProvisioning": "provisioned" },
+    { "name": "opencode", "implemented": true, "offlineValidated": true, "liveProvisioning": "provisioned" },
+    { "name": "hermes", "implemented": true, "offlineValidated": true, "liveProvisioning": "provisioned" },
+    {
+      "name": "hermes-loader",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "hermes-validator",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "hermes-install-scanner",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "antigravity",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "antigravity-loader",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "antigravity-validator",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    { "name": "pi", "implemented": true, "offlineValidated": true, "liveProvisioning": "provisioned" },
+    { "name": "pi-loader", "implemented": true, "offlineValidated": true, "liveProvisioning": "provisioned" },
+    {
+      "name": "pi-validator",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "codex-native-hook",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "codex-native",
+      "implemented": false,
+      "offlineValidated": false,
+      "liveProvisioning": "deferred"
+    },
+    {
+      "name": "codex-portable-install",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "cursor-portable-install",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "cursor-generic-acp",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "copilot-cli-portable-install",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    { "name": "gemini", "implemented": false, "offlineValidated": false, "liveProvisioning": "deferred" },
+    { "name": "kimi", "implemented": false, "offlineValidated": false, "liveProvisioning": "deferred" },
+    { "name": "skills", "implemented": false, "offlineValidated": false, "liveProvisioning": "deferred" }
+  ],
+  "gate1Evidence": {
+    "windows": {
+      "revision": "r1",
+      "evidenceDigest": "sha-256:11c88fc6e67ea9ab94c134ce4ec8d1c0fbbd19138bb46b673894f4e87103bdbd",
+      "resultCount": 49,
+      "allPassed": true,
+      "artifact": {
+        "platform": "windows",
+        "revision": "r1",
+        "results": [
+          { "id": "F1", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F2", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F3", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F4", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F5", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F6", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F7", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F8", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F9", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F10", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F11", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F12", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F13", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F14", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F15", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F16", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F17", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F18", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F19", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F20", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F21", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F22", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F23", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F24", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F25", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F26", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F27", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F28", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F29", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F30", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F31", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F32", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F33", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F34", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F35", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F36", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F37", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F38", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F39", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F40", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F41", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F42", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F43", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F44", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F45", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F46", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F47", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F48", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F49", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } }
+        ]
+      }
+    },
+    "linux": {
+      "revision": "r1",
+      "evidenceDigest": "sha-256:ea1a820f9eb7d5c8ce3a1b1ec5417eade771ca43457ac6ecd00cba331ea75c5e",
+      "resultCount": 49,
+      "allPassed": true,
+      "artifact": {
+        "platform": "linux",
+        "revision": "r1",
+        "results": [
+          { "id": "F1", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F2", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F3", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F4", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F5", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F6", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F7", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F8", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F9", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F10", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F11", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F12", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F13", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F14", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F15", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F16", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F17", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F18", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F19", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F20", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F21", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F22", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F23", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F24", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F25", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F26", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F27", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F28", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F29", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F30", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F31", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F32", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F33", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F34", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F35", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F36", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F37", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F38", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F39", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F40", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F41", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F42", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F43", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F44", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F45", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F46", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F47", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F48", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } },
+          { "id": "F49", "outcome": "pass", "selfTest": { "acceptedGood": true, "rejectedBad": true } }
+        ]
+      }
+    }
+  },
+  "aggregateUnsupported": false
+}

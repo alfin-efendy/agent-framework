@@ -15,7 +15,7 @@
 // W1-COMPACT publishes only the contract types and an honest stub; W2-RDC fills it.
 
 import { unimplemented } from "./unimplemented.ts";
-import type { RawBytes, RawHandle, RunCapability } from "./types.ts";
+import type { RawBytes, RawHandle, CaptureBinding, ReadAuthority, RunCapability } from "./types.ts";
 
 /**
  * The atomic raw-first capture (spec 13.2): the admitted raw bytes together with
@@ -24,6 +24,7 @@ import type { RawBytes, RawHandle, RunCapability } from "./types.ts";
  * including any failure output and exit code.
  */
 export interface Capture {
+  readonly producer: CaptureBinding;
   /** Capability-bound handle to the complete recoverable original. */
   readonly handle: RawHandle;
   /** The admitted (credential-free) raw bytes, retained in full. */
@@ -70,7 +71,7 @@ export interface CompactionStore {
    * Retrieve the complete recoverable original for a handle, bound to the run
    * capability (spec 13.1/13.2). A lookup without the run capability is refused.
    */
-  open(handle: RawHandle, capability: RunCapability): RawBytes;
+  open(handle: RawHandle): RawBytes;
 }
 
 /**
@@ -84,7 +85,38 @@ export const unimplementedCompactionStore: CompactionStore = {
   compact(_capture: Capture): Projection {
     return unimplemented("CompactionStore.compact");
   },
-  open(_handle: RawHandle, _capability: RunCapability): RawBytes {
+  open(_handle: RawHandle): RawBytes {
     return unimplemented("CompactionStore.open");
   },
 };
+
+/** Trusted storage adapter. A handle permanently identifies a single producing binding. */
+export interface CaptureStorage extends Omit<CompactionStore, "capture"> {
+  capture(raw: RawBytes, producer: CaptureBinding): Capture;
+  producer(handle: RawHandle): CaptureBinding | undefined;
+}
+
+/** Bind at the authenticated receiver, before handing a store to a write or read site. */
+export function bindCompactionStore(
+  storage: CaptureStorage, producer: CaptureBinding, capability: RunCapability, authority: ReadAuthority,
+): CompactionStore {
+  const origin = structuredClone(producer);
+  function authorize(handle: RawHandle): CaptureBinding {
+    const stored = storage.producer(handle);
+    if (!stored || stored.runId !== origin.runId || !authority.allowsRead(capability, stored)) {
+      throw new Error("raw handle access denied");
+    }
+    return stored;
+  }
+  return {
+    capture(raw) { return storage.capture(raw, structuredClone(origin)); },
+    compact(capture) {
+      const stored = authorize(capture.handle);
+      return storage.compact({ producer: stored, handle: capture.handle, raw: storage.open(capture.handle) });
+    },
+    open(handle) {
+      authorize(handle);
+      return storage.open(handle);
+    },
+  };
+}

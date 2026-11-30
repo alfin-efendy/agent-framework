@@ -23,7 +23,7 @@ export const MAX_NESTING_DEPTH = 1;
  * enforces it atomically across the tree so a fan-out cannot admit a 1,001st
  * agent (spec 6.6, fixtures F19, F21).
  */
-export const PER_TREE_AGENT_CAP = 1000;
+export { PER_TREE_AGENT_CAP } from "@afw/schemas";
 
 /**
  * The maximum number of **pure** (no-`agent()`) items/thunks a single

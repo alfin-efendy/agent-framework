@@ -7,47 +7,22 @@
 // resolved grant, never substitute a different policy or raise it.
 
 import { readFileSync } from "node:fs";
-import { parseYaml } from "@afw/schemas";
-import type { Grant, GrantLevel, NetworkMode } from "./grant.ts";
+import { formatErrors, parseYaml, validate } from "@afw/schemas";
+import type { Grant } from "./grant.ts";
 
-const LEVELS: readonly GrantLevel[] = ["read-only", "workspace-write", "full"];
-const NETWORK_MODES: readonly NetworkMode[] = ["off", "broker-only", "on"];
-
-function asStringArray(value: unknown, field: string): string[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
-    throw new Error(`afw.policy.yaml: ${field} must be an array of strings`);
-  }
-  return value as string[];
+function mapping(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Parse an already-read policy document into a validated `Grant`. */
+/** Fill only omitted shorthand fields, then validate the complete policy as a grant. */
 export function parseProjectPolicy(doc: unknown): Grant {
-  if (typeof doc !== "object" || doc === null) {
-    throw new Error("afw.policy.yaml must be a mapping with a grant");
-  }
-  const record = doc as Record<string, unknown>;
-  const level = record["level"];
-  if (typeof level !== "string" || !LEVELS.includes(level as GrantLevel)) {
-    throw new Error(
-      `afw.policy.yaml: level must be one of ${LEVELS.join(", ")}`,
-    );
-  }
-  const network = record["network"] ?? "broker-only";
-  if (typeof network !== "string" || !NETWORK_MODES.includes(network as NetworkMode)) {
-    throw new Error(
-      `afw.policy.yaml: network must be one of ${NETWORK_MODES.join(", ")}`,
-    );
-  }
-  const toolsRaw = (record["tools"] ?? {}) as Record<string, unknown>;
-  return {
-    level: level as GrantLevel,
-    tools: {
-      allow: asStringArray(toolsRaw["allow"], "tools.allow"),
-      deny: asStringArray(toolsRaw["deny"], "tools.deny"),
-    },
-    network: network as NetworkMode,
-  };
+  if (!mapping(doc)) throw new Error("afw.policy.yaml must be a grant mapping");
+  const tools = Object.hasOwn(doc, "tools") ? doc.tools : {};
+  if (!mapping(tools)) throw new Error("afw.policy.yaml tools must be a mapping");
+  const grant: unknown = { network: "broker-only", ...doc, tools: { allow: [], deny: [], ...tools } };
+  const result = validate("grant", grant);
+  if (!result.ok) throw new Error("Invalid grant in afw.policy.yaml: " + formatErrors(result.errors));
+  return grant as Grant;
 }
 
 /**

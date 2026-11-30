@@ -12,11 +12,9 @@ export interface HarnessToolsRegistry {
 rows: Row[]
 }
 export interface Row {
+subject: Subject
+provenance: Provenance
 toolName: string
-harness: string
-harnessVersion: string
-hostOS: string
-mode: string
 /**
  * The observed tool parameters.
  */
@@ -39,26 +37,25 @@ askUserLimit?: number
  */
 conflictingDefaults?: string[]
 }
-provenance: Provenance
+}
+export interface Subject {
+driver: string
+harness: string
+mode: string
+adapterVersion: string
+model: string
+hostOS: string
+policy: string
+harnessVersion: string
+}
+export interface Provenance {
+probe: string
+revision: string
+digest: string
 }
 export interface Parameter {
 name: string
 type: string
 required?: boolean
 description?: string
-}
-/**
- * The provenance of the row (which probe, harness version, OS, mode); all fields non-empty, else the entry is a failure (section 12.3).
- */
-export interface Provenance {
-/**
- * Which probe produced the row.
- */
-probe: string
-harnessVersion: string
-hostOS: string
-/**
- * The concrete transport/mode the row was observed on.
- */
-mode: string
 }

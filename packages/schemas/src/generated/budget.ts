@@ -38,8 +38,12 @@ sources?: Source[]
  * Ordered budget observations (section 6.4): script-visible reads, pre-dispatch admission refusals, the cached-to-live transition, reservations, releases, debits and telemetry faults, all ordered against settlements and sibling usage so replay reproduces the branch with zero double charges.
  */
 observations: Observation[]
+/**
+ * Sources still missing an authenticated reconciliation.
+ */
+outstandingSources: string[]
 }
-export type Observation = (ReadObservation | AdmissionRefused | CachedToLive | Reservation | Release | Debit | TelemetryFault)
+export type Observation = (ReadObservation | AdmissionRefused | CachedToLive | Reservation | Release | Debit | TelemetryFault | TelemetryRecovered)
 export type ReadObservation = ({
 kind: "read"
 order: Order
@@ -72,11 +76,24 @@ fault?: never
 unbounded: unknown
 value?: never
 fault?: never
+metric?: "remaining"
 } | {
 fault: unknown
 value?: never
 unbounded?: never
 })
+export type AdmissionRefused = {
+kind: "admission-refused"
+order: Order
+/**
+ * A pre-dispatch admission throw has a refusal observation but no dispatch/settle (sections 6.3, 6.4, 4.3).
+ */
+reason: ("budget-exhausted" | "telemetry-incomplete" | "telemetry-unknown" | "call-budget-refused" | "aborted" | "agent-cap-exceeded")
+treeId: string
+runId: string
+opId: string
+outputTokenCap?: number
+}
 
 export interface Source {
 sourceId: string
@@ -84,14 +101,8 @@ sourceId: string
  * The last authenticated cumulative counter for this source; readings at or below it charge zero (section 6.4).
  */
 lastCounter: number
-}
-export interface AdmissionRefused {
-kind: "admission-refused"
-order: Order
-/**
- * A pre-dispatch admission throw has a refusal observation but no dispatch/settle (sections 6.3, 6.4, 4.3).
- */
-reason: ("budget-exhausted" | "telemetry-incomplete" | "telemetry-unknown" | "call-budget-refused")
+runId?: string
+opId?: string
 }
 /**
  * The transition from cached to live accounting; replay applies the live ledger only to new work after it (section 6.4).
@@ -103,30 +114,43 @@ order: Order
 export interface Reservation {
 kind: "reservation"
 order: Order
-amount: number
-source?: string
+treeId: string
+runId: string
+opId: string
+amount: (number | null)
 }
 export interface Release {
 kind: "release"
 order: Order
+treeId: string
+runId: string
+opId: string
 amount: number
-source?: string
 }
 export interface Debit {
 kind: "debit"
 order: Order
-amount: number
-/**
- * The usage source; a matching reservation converts to a debit without counting twice (section 6.4).
- */
 source: string
+counter: number
+amount: number
+evidenceRef: string
+runId?: string
+opId?: string
 }
 export interface TelemetryFault {
 kind: "telemetry-fault"
 order: Order
-/**
- * A recorded thrown observation for telemetry loss; an incomplete turn takes precedence over any numeric read or admission decision (section 6.3).
- */
-scope: ("turn" | "source")
-detail?: string
+source: string
+faultId: string
+}
+export interface TelemetryRecovered {
+kind: "telemetry-recovered"
+order: Order
+source: string
+counter: number
+amount: number
+evidenceRef: string
+runId?: string
+opId?: string
+faultId: string
 }

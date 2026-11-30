@@ -19,13 +19,18 @@
 //     submission) is rejected.
 
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { assertAuthorSchemaValid, validateAgainstAuthorSchema } from "./author-schema.ts";
 import type { AttemptBinding, ResultToolReceipt } from "../drivers/types.ts";
+import type { BrokeredMount, McpBrokerTransport } from "../contracts/broker.ts";
 
 /** The canonical name of the injected one-shot result tool. */
 export const RESULT_TOOL_NAME = "afw_submit_result";
 
 /** The descriptor injected into the ACP `session/new` request's `mcpServers`. */
 export interface ResultToolDescriptor {
+  /** The worker's existing allow-listed endpoint when injected through a broker. */
+  readonly endpoint?: string;
   /** The MCP server/tool name. */
   readonly name: string;
   /** The injection scope: always per this one run/step/attempt. */
@@ -60,11 +65,15 @@ export interface ResultEnvelope {
 /** The outcome of a submission. */
 export type SubmitResult =
   | { readonly accepted: true; readonly result: unknown; readonly receipt: ResultToolReceipt }
-  | { readonly accepted: false; readonly reason: string };
+  | { readonly accepted: false; readonly reason: string; readonly code?: "result-invalid" };
 
-/** SHA-256 hex over the canonical JSON of the submitted result. */
-function outputDigest(result: unknown): string {
-  return createHash("sha256").update(JSON.stringify(result ?? null), "utf8").digest("hex");
+/** Reject lossy conversions (undefined, NaN, non-JSON objects) before accepting a payload. */
+function snapshot(value: unknown): unknown {
+  const bytes = JSON.stringify(value);
+  if (bytes === undefined) throw new Error("Missing JSON payload");
+  const copy: unknown = JSON.parse(bytes);
+  if (!isDeepStrictEqual(value, copy)) throw new Error("Payload does not round-trip as JSON");
+  return copy;
 }
 
 /**
@@ -80,11 +89,27 @@ export class ResultToolSession {
   readonly binding: AttemptBinding;
   private readonly authorSchema: unknown;
   private acceptedReceipt: ResultToolReceipt | undefined;
-  private acceptedResult: unknown;
+  private acceptedBytes: string | undefined;
+  private invalid: Extract<SubmitResult, { accepted: false }> | undefined;
 
   constructor(binding: AttemptBinding, authorSchema: unknown) {
-    this.binding = binding;
-    this.authorSchema = authorSchema;
+    this.authorSchema = structuredClone(authorSchema);
+    assertAuthorSchemaValid(this.authorSchema);
+    this.binding = Object.freeze({ ...binding });
+  }
+
+  /** Mount a callable handler on the existing worker endpoint. */
+  mount(broker: McpBrokerTransport): Promise<BrokeredMount> {
+    return broker.mount({
+      ...this.descriptor(), kind: "result-tool",
+      invoke: (input) => {
+        if (typeof input !== "object" || input === null || Array.isArray(input) ||
+            !Object.hasOwn(input, "result") || Object.keys(input).length !== 4) {
+          return { accepted: false, reason: "Invalid result envelope" };
+        }
+        return this.submit(input as ResultEnvelope);
+      },
+    });
   }
 
   /** The descriptor to inject into the ACP `session/new` request's `mcpServers`. */
@@ -92,7 +117,7 @@ export class ResultToolSession {
     return {
       name: RESULT_TOOL_NAME,
       scope: this.binding,
-      inputSchema: envelopeSchema(this.authorSchema),
+      inputSchema: envelopeSchema(structuredClone(this.authorSchema)),
     };
   }
 
@@ -113,14 +138,17 @@ export class ResultToolSession {
 
   /** The accepted inner result once a submission has been accepted. */
   result(): unknown {
-    return this.acceptedResult;
+    return this.acceptedBytes === undefined ? undefined : JSON.parse(this.acceptedBytes);
+  }
+
+  invalidSubmission() {
+    return this.invalid;
   }
 
   /**
    * Submit the outer envelope. Accepts only when the binding matches this
    * attempt and nothing has been accepted yet; otherwise rejects. On accept it
-   * persists a receipt over the inner result bytes and returns the inner result
-   * for the host to validate against the author's schema.
+   * validates the inner result and binds the receipt to the accepted JSON bytes.
    */
   submit(envelope: ResultEnvelope): SubmitResult {
     if (this.acceptedReceipt !== undefined) {
@@ -142,12 +170,19 @@ export class ResultToolSession {
           "a superseded or stale attempt is rejected",
       };
     }
-    const receipt: ResultToolReceipt = {
-      attemptId: this.binding.attemptId,
-      outputDigest: outputDigest(envelope.result),
-    };
-    this.acceptedReceipt = receipt;
-    this.acceptedResult = envelope.result;
-    return { accepted: true, result: envelope.result, receipt };
+    try {
+      const validated = validateAgainstAuthorSchema(this.authorSchema, snapshot(envelope.result));
+      if (!validated.ok) throw new Error(validated.error);
+      const bytes = JSON.stringify(validated.value);
+      this.acceptedReceipt = Object.freeze({
+        attemptId: this.binding.attemptId,
+        outputDigest: createHash("sha256").update(bytes).digest("hex"),
+      });
+      this.acceptedBytes = bytes;
+      return { accepted: true, result: this.result(), receipt: this.acceptedReceipt };
+    } catch (error) {
+      this.invalid = Object.freeze({ accepted: false, code: "result-invalid", reason: (error as Error).message });
+      return this.invalid;
+    }
   }
 }

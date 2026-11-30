@@ -150,8 +150,8 @@ export { WorktreeManager, RecordingGitRunner } from "./worktree.ts";
 export type { GitRunner, GitResult, CreateWorktreeOptions, CreatedWorktree } from "./worktree.ts";
 
 // Progress.
-export { renderProgressCard } from "./progress.ts";
-export type { ProgressInput, ProgressTaskInput, ProgressAction } from "./progress.ts";
+export { renderDurableProgressCard, renderProgressCard } from "./progress.ts";
+export type { DurableProgressState, ProgressInput, ProgressTaskInput, ProgressAction } from "./progress.ts";
 
 // Credentials.
 export {
@@ -193,16 +193,17 @@ export { createSupervisorRegistration } from "./supervisor/mcp-handlers.ts";
 export { WorkflowRuntime, run } from "./library.ts";
 export type { RunHandle, LibraryRunOptions } from "./library.ts";
 
-// Runtime contracts — the pure seams every later wave composes against
-// (W1-CONTRACTS). PURE TypeScript with no generated-schema import; the concrete
-// implementations land in later waves and are injected at the composition root.
+// Runtime contracts and their validating adapters.
 export {
+  receiveIpcRequest,
+  RunRegistry,
   MAX_NESTING_DEPTH,
   PER_TREE_AGENT_CAP,
   MAX_GROUP_ITEMS,
   RECOVERY_UNAVAILABLE,
   hasOperationRecovery,
   hasProviderKey,
+  matchesBackendHandle,
   RUN_REGISTRY_DIRNAME,
   RUN_REGISTRY_ENTRY_FILENAME,
   GC_PROTECTED_LIFECYCLES,
@@ -213,12 +214,14 @@ export {
 export type {
   BackendHandle,
   BackendHandleKind,
+  OperationBinding, DispatchRecovery, OperationLookup, OperationLookupResult,
   RecoveryMapping,
   DispatchContext,
   McpBrokerTransport,
   BrokeredCallbackKind,
   BrokeredToolDescriptor,
   BrokeredMount,
+  BrokerAuthority,
   JournalWriter,
   JournalReader,
   JournalEntry,
@@ -227,6 +230,7 @@ export type {
   AdmissionDecision,
   AdmissionRefusal,
   BudgetMode,
+  BudgetObservation, BudgetOperation, AdmissionOptions, AdmissionStore, SourceReading,
   CommitService,
   WriterVerification,
   OperationAssignment,
@@ -236,9 +240,11 @@ export type {
   CandidateCapture,
   VerificationVerdict,
   CommitReceipt,
+  CheckerEvidence, ValidatedPayload, PublishedCandidate,
   PublishOutcome,
   MergeRequest,
   MergeOutcome,
+  IpcPresentation, IpcAuthority, IpcRequestChannel, IpcRequestContext,
   IpcClientTransport,
   IpcServerTransport,
   IpcRequest,
@@ -257,3 +263,6 @@ export type {
 
 // Real, process-backed transports (production; not exercised by offline tests).
 export { RealGitRunner, RealClaudeTransport, TransportBoundaryError } from "./transports.ts";
+
+export { WorkerBroker, JournalAdmissionStore, SharedAdmissionAuthority, replayBudgetObservations } from "./contracts/index.ts";
+export { prepareOperationRecovery, lookupRecordedOperation, readOperationLookup } from "./drivers/operation-recovery.ts";

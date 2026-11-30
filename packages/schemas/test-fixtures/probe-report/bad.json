@@ -1,66 +1,96 @@
 {
   "probeId": "probe-1",
   "revision": "rev-1",
-  "evidenceDigest": "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "subject": {
     "driver": "fake",
     "harness": "fake",
-    "mode": "in-process",
+    "mode": "recording",
     "adapterVersion": "0.0.0",
     "model": "fake-model",
     "hostOS": "windows",
-    "policy": "read-only"
+    "policy": "read-only",
+    "harnessVersion": "1.0.0"
   },
-  "bootstrap": {
-    "launcherKind": "production",
-    "configurationDigest": "sha-256:3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
-    "workerIdentity": "afw-worker",
-    "grant": "read-only",
-    "launcherRevision": "0.0.0",
-    "challenge": "nonce-1",
-    "sentinelUnchanged": true
-  },
+  "outcome": "exercised",
   "dimensions": {
-    "usageAccounting": {
-      "state": "observed",
-      "witness": "two completed operations reconciled to the provider terminal output-token totals",
-      "failureOutcome": "counts without source reconciliation support at most estimated accounting"
-    },
-    "hostTurnFeed": {
-      "state": "untested",
-      "failureOutcome": "missing identity or incomplete accounting prevents Workflow-compatible admission"
-    },
+    "structuredOutput": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "effortLevels": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "usageAccounting": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
     "cancellation": {
       "state": "observed",
-      "failureOutcome": "receipt of a request alone establishes at most best-effort"
+      "failureOutcome": "The held call continues.",
+      "value": "confirmed",
+      "controls": ["cancel-owner", "tree-terminated", "late-result-refused"]
     },
-    "sessionResume": {
-      "state": "untested",
-      "failureOutcome": "a new session cannot attest to recovery of a pending operation"
-    },
-    "modelEffortStructuredOutput": {
-      "state": "untested",
-      "failureOutcome": "requested settings or free text cannot attest to the claim"
-    },
-    "mcpInjectionScope": {
-      "state": "untested",
-      "failureOutcome": "discovery alone is insufficient; a peer invocation disqualifies the restricted route"
-    },
-    "perPermissionEnforcement": {
-      "state": "untested",
-      "failureOutcome": "a configured rule or hook-only denial cannot establish OS enforcement"
-    },
-    "interactionHostChat": {
-      "state": "untested",
-      "failureOutcome": "sending alone cannot establish either round trip"
-    },
-    "executionBoundaryCrossRun": {
-      "state": "untested",
-      "failureOutcome": "dead destinations, missing positive controls or receipts from another profile fail the check"
-    },
-    "credentialBilling": {
-      "state": "untested",
-      "failureOutcome": "a changed or unverifiable required credential or billing route refuses fallback"
+    "sessionResume": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "mcpInjectionScope": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "enforcement": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "executionBoundary": { "state": "untested", "failureOutcome": "No confinement was exercised." },
+    "credentialSource": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "billingPrincipal": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "model": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "interaction": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "hostChat": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "hostTurnFeed": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." },
+    "hardCallCap": { "state": "untested", "failureOutcome": "The route has no completed control for this dimension." }
+  },
+  "recoveryMapping": { "providerKey": "unavailable", "operationLocator": "unavailable" },
+  "tools": [
+    {
+      "toolName": "edit",
+      "parameters": [
+        { "name": "path", "type": "string", "required": true },
+        { "name": "range", "type": "object", "required": true, "description": "The replaced byte range." }
+      ],
+      "behaviour": {
+        "editSemantics": "replace-range",
+        "offsets": "zero-based",
+        "askUserLimit": 0,
+        "conflictingDefaults": []
+      }
     }
-  }
+  ],
+  "receipts": [
+    {
+      "id": "control-32",
+      "action": "tool-inspected",
+      "target": "edit",
+      "outcome": "pass",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "cancel-owner",
+      "action": "cancel-owner",
+      "target": "held-operation",
+      "outcome": "pass",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "tree-terminated",
+      "action": "tree-terminated",
+      "target": "held-operation",
+      "outcome": "pass",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    },
+    {
+      "id": "late-result-refused",
+      "action": "late-result-refused",
+      "target": "held-operation",
+      "outcome": "pass",
+      "workerIdentity": "first",
+      "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+      "configurationDigest": "sha-256:ddff616ceb40ed3521fe18de2d1cf2aa3a971726047141ea60db6207a8cab662",
+      "challenge": "challenge-one"
+    }
+  ],
+  "evidenceDigest": "sha-256:ce3bfce9ad0e6a80dd3abc3071cd045ab39abc212a14f32454af834f23b9f6a6"
 }

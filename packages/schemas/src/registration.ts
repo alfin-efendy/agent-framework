@@ -24,7 +24,9 @@
 // result `outcome` is the generated `Outcome` type validated against
 // `outcome.schema.json` (and, for a failure, the kit error envelope).
 
-import type { Outcome, ProgressCard } from "./types.ts";
+import { compileAuthorValidator } from "./author-validator.ts";
+import type { PrivateControlChannel } from "./ipc.ts";
+import type { Grant, Outcome, ProgressCard } from "./types.ts";
 
 /** The canonical names of the five always-on workflow tools exposed over MCP. */
 export type SupervisorHandlerName =
@@ -75,6 +77,12 @@ export interface SupervisorHandlerRequest {
    * model-visible tool content (section 8.1).
    */
   readonly callerEvidence?: string;
+  /** Supplied by the authenticated receiver after verifying the private descriptor. */
+  readonly creation?: {
+    readonly scope: "top-level" | "child";
+    readonly grant: Grant;
+    readonly privateReply: PrivateControlChannel;
+  };
   /**
    * The progress sink, supplied by the mount only to a handler whose
    * `emitsProgress` is true (`workflow_result { wait }`). Calling it streams a
@@ -129,44 +137,65 @@ export interface SupervisorMcpHandler {
   ) => Promise<SupervisorHandlerResult>;
 }
 
-/**
- * The set of supervisor MCP handlers the workflow runtime publishes for a
- * server to mount. The always-on family is the five tools of section 8.3.
- * `workflow_run` and `workflow_status` exist from the minimal Phase-0 route and
- * are always present; `workflow_result`, `workflow_stop`, `workflow_guide` and
- * the distinct `childRunCreation` handler are completed in Phase 1 wave 4
- * (W4-SUP / W4-MCP). They are typed optional so the minimal pre-wave-4 route
- * type-checks, but the mount (W4-MCP) asserts the COMPLETE family — all five
- * tools plus the two-name `childRunCreation` — is present at runtime before it
- * exposes the workflow tools, so a short set is rejected there, never silently
- * mounted. `handlers.workflow_run` is the top-level run-creation handler;
- * `childRunCreation` is the distinct child-only creation handler. `@afw/workflow`
- * returns this; `@afw/server` consumes it.
- */
-export interface SupervisorMcpRegistration {
-  readonly handlers: {
-    readonly workflow_run: SupervisorMcpHandler;
-    readonly workflow_status: SupervisorMcpHandler;
-    readonly workflow_result?: SupervisorMcpHandler;
-    readonly workflow_stop?: SupervisorMcpHandler;
-    readonly workflow_guide?: SupervisorMcpHandler;
-  };
-  /**
-   * The child-only run-creation handler, distinct from the top-level
-   * `handlers.workflow_run`. A worker presents its parent-bound child credential
-   * here; this route cannot reset the nesting depth (sections 6.6, 8.3). Added in
-   * wave 4 (optional until then); the mount asserts its presence at runtime.
-   */
-  readonly childRunCreation?: SupervisorMcpHandler;
+/** The fixture server mounts the original child-creation and status pair. */
+export interface LegacySupervisorMcpRegistration {
+  readonly handlers: Readonly<Record<"workflow_run" | "workflow_status", SupervisorMcpHandler>>;
+  readonly childRunCreation?: never;
 }
 
-/**
- * A mount point implemented by the fixture server. The server calls `mount`
- * with the runtime's registration to expose the workflow family over MCP, so
- * the MCP route and the CLI route reach the same supervisor with the same
- * authority checks. The returned handle exposes the progress channel used to
- * relay a waiting handler's notifications to its client.
- */
+export interface LegacySupervisorMcpMountPoint {
+  mount(registration: LegacySupervisorMcpRegistration): void;
+}
+
+const FAMILY = ["workflow_run", "workflow_status", "workflow_result", "workflow_stop", "workflow_guide"] as const;
+
+/** The complete control family and the separately routed child endpoint. */
+export interface SupervisorMcpRegistration {
+  readonly handlers: Readonly<Record<SupervisorHandlerName, SupervisorMcpHandler>>;
+  readonly childRunCreation: SupervisorMcpHandler;
+}
+
 export interface SupervisorMcpMountPoint {
   mount(registration: SupervisorMcpRegistration): void;
+}
+
+/** Validate a whole family before allowing its owner to publish either route. */
+export function createSupervisorMcpMountPoint(
+  publish: (registration: SupervisorMcpRegistration) => void,
+): SupervisorMcpMountPoint {
+  return {
+    mount(registration) {
+      const family = registration?.handlers;
+      if (!family || Object.keys(family).length !== FAMILY.length) throw new Error("incomplete supervisor family");
+      function check(handler: SupervisorMcpHandler, name: SupervisorHandlerName, scope?: "top-level" | "child") {
+        if (!handler || handler.name !== name || typeof handler.invoke !== "function" ||
+            typeof handler.title !== "string" || !handler.title.trim() ||
+            typeof handler.description !== "string" || !handler.description.trim() ||
+            handler.creationScope !== scope || Boolean(handler.emitsProgress) !== (name === "workflow_result") ||
+            (handler.emitsProgress !== undefined && typeof handler.emitsProgress !== "boolean") ||
+            typeof handler.inputSchema !== "object" || handler.inputSchema === null || Array.isArray(handler.inputSchema)) {
+          throw new Error("invalid supervisor handler " + name);
+        }
+        const inputSchema = structuredClone(handler.inputSchema);
+        const validateArgs = compileAuthorValidator(inputSchema);
+        const invoke = handler.invoke;
+        return Object.freeze({ ...handler, inputSchema, async invoke(request: SupervisorHandlerRequest) {
+          if (request.name !== name || validateArgs(request.args) !== true) throw new Error("invalid supervisor request");
+          if (scope && (request.creation?.scope !== scope || typeof request.creation.privateReply?.deliver !== "function")) {
+            throw new Error("authenticated private creation route required");
+          }
+          if (name === "workflow_result" && (request.args as { wait?: unknown } | null)?.wait === true &&
+              typeof request.onProgress !== "function") throw new Error("waiting client has no progress channel");
+          return invoke(request);
+        } });
+      }
+      const prepared = Object.fromEntries(FAMILY.map(name => {
+        if (!Object.hasOwn(family, name)) throw new Error("missing supervisor handler " + name);
+        return [name, check(family[name], name, name === "workflow_run" ? "top-level" : undefined)];
+      })) as Record<SupervisorHandlerName, SupervisorMcpHandler>;
+      const childRunCreation = check(registration.childRunCreation, "workflow_run", "child");
+      if (registration.childRunCreation.invoke === family.workflow_run.invoke) throw new Error("child creation requires a distinct handler");
+      publish(Object.freeze({ handlers: Object.freeze(prepared), childRunCreation }));
+    },
+  };
 }

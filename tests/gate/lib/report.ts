@@ -14,12 +14,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { validate, formatErrors, type GateReport } from "@afw/schemas";
+import { validate, formatErrors, type GateReport, type Phase0GateReport } from "@afw/schemas";
 import { GATE_IDS } from "../../acceptance/lib/types.ts";
 import type { GateResult } from "../../acceptance/lib/types.ts";
 
 /** One element of the gate-report `checks` tuple. */
-export type GateCheck = GateReport["checks"][number];
+export type GateCheck = Phase0GateReport["checks"][number];
 
 /** The independent-verification record carried in the report. */
 export type IndependentVerification = GateReport["independentVerification"];
@@ -185,7 +185,7 @@ export interface AssembleParams {
  * from the same ordered evidence, so it always matches `computeEvidenceDigest` over
  * the identical inputs. `workRoot` defaults to the non-machine-specific placeholder.
  */
-export function assembleGateReport(p: AssembleParams): GateReport {
+export function assembleGateReport(p: AssembleParams): Phase0GateReport {
   if (p.checks.length !== 5) {
     throw new Error(`gate-report requires exactly 5 checks, got ${p.checks.length}`);
   }

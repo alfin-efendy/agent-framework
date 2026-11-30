@@ -15,6 +15,7 @@
 //   - The on-disk run registry supplies discovery metadata only; a public
 //     client cannot recover an owner capability from a run id.
 
+import { validate } from "./validate.ts";
 import type { ErrorEnvelope, ProgressCard } from "./types.ts";
 
 /** The IPC wire protocol tag; every envelope carries it so a mismatched peer is refused. */
@@ -29,15 +30,8 @@ export type IpcProtocol = typeof IPC_PROTOCOL;
  * child-only path (section 8.3). `resume` (revised-script selection) is
  * CLI-only (section 6.1).
  */
-export type IpcOperationName =
-  | "run"
-  | "create-child"
-  | "status"
-  | "result"
-  | "stop"
-  | "resume"
-  | "answer"
-  | "approve";
+const OPERATIONS = ["run", "create-child", "status", "result", "stop", "resume", "answer", "approve"] as const;
+export type IpcOperationName = typeof OPERATIONS[number];
 
 /**
  * A request envelope sent from a client to the detached supervisor. `params`
@@ -59,14 +53,13 @@ export interface IpcRequestEnvelope<TParams = unknown> {
  * A response envelope. `ok` is true with a `result`, or false with the kit
  * `error` envelope; exactly one is present.
  */
-export interface IpcResponseEnvelope<TResult = unknown> {
+export type IpcResponseEnvelope<TResult = unknown> = {
   readonly protocol: IpcProtocol;
-  /** Echoes the request `id`. */
   readonly id: string;
-  readonly ok: boolean;
-  readonly result?: TResult;
-  readonly error?: ErrorEnvelope;
-}
+} & (
+  | { readonly ok: true; readonly result: TResult; readonly error?: never }
+  | { readonly ok: false; readonly error: ErrorEnvelope; readonly result?: never }
+);
 
 /**
  * A progress notification streamed to a waiting `result` request (the `{ wait }`
@@ -99,27 +92,98 @@ export interface IpcCreationHandoff {
   readonly runCapability: string;
 }
 
-/** The lifecycle status a run registry entry reports. */
-export type RunRegistryStatus =
-  | "running"
-  | "paused"
-  | "awaiting-reconciliation"
-  | "settled"
-  | "failed";
+export interface PrivateControlChannel {
+  deliver(handoff: IpcCreationHandoff): Promise<void>;
+}
 
-/**
- * One on-disk run registry entry under `<work root>/runs/<run id>/` (section
- * 8.1). Discovery metadata only: it names where to reach the supervisor and the
- * run's lifecycle status, and carries no capability or bearer material.
- */
+const LIFECYCLES = ["created", "running", "paused", "awaiting-input", "awaiting-reconciliation",
+  "completed", "failed", "cancelled"] as const;
+export type RunRegistryStatus = typeof LIFECYCLES[number];
+
 export interface RunRegistryEntry {
   readonly runId: string;
   readonly entrypoint: string;
-  readonly status: RunRegistryStatus;
-  /** Creation timestamp (ISO-8601). */
+  readonly lifecycle: RunRegistryStatus;
   readonly createdAt: string;
-  /** The same-user control endpoint to reach the owning supervisor. */
-  readonly controlEndpoint: string;
-  /** The owning supervisor process id, where the platform exposes it. */
+  readonly updatedAt: string;
+  readonly controlAddress: string;
   readonly supervisorPid?: number;
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+function keys(value: Record<string, unknown>, required: string[], optional: string[] = []): boolean {
+  return required.every(k => Object.hasOwn(value, k)) &&
+    Object.keys(value).every(k => required.includes(k) || optional.includes(k));
+}
+
+/** One portable directory component on both supported platforms. */
+export function isRunId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id.length <= 255 &&
+    !/[^A-Za-z0-9_.-]/.test(id) && !id.endsWith(".") &&
+    !/^(?:CON|NUL|PRN|AUX|COM[0-9]|LPT[0-9])(?:\.|$)/i.test(id);
+}
+
+function timestamp(value: unknown): value is string {
+  return nonempty(value) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value) &&
+    Number.isFinite(Date.parse(value));
+}
+
+/** Reject unknown fields, unknown lifecycles and a directory/record identity mismatch. */
+export function parseRegistryEntry(text: string, expectedRunId?: string): RunRegistryEntry {
+  const v: unknown = JSON.parse(text);
+  if (!object(v) || !keys(v, ["runId", "entrypoint", "lifecycle", "createdAt", "updatedAt", "controlAddress"], ["supervisorPid"]) ||
+      !isRunId(v.runId) || (expectedRunId !== undefined && v.runId !== expectedRunId) ||
+      !nonempty(v.entrypoint) || !nonempty(v.controlAddress) || !LIFECYCLES.some(s => s === v.lifecycle) ||
+      !timestamp(v.createdAt) || !timestamp(v.updatedAt) || Date.parse(v.updatedAt) < Date.parse(v.createdAt) ||
+      ("supervisorPid" in v && !(typeof v.supervisorPid === "number" && Number.isSafeInteger(v.supervisorPid) && v.supervisorPid > 0))) {
+    throw new Error("invalid run registry entry");
+  }
+  return v as unknown as RunRegistryEntry;
+}
+export function serializeRegistryEntry(entry: RunRegistryEntry): string {
+  const text = JSON.stringify(entry);
+  parseRegistryEntry(text);
+  return text;
+}
+
+export type IpcFrame = IpcRequestEnvelope | IpcResponseEnvelope | IpcProgressNotification;
+
+function checkedFrame(v: unknown): IpcFrame {
+  if (!object(v) || v.protocol !== IPC_PROTOCOL || !nonempty(v.id)) throw new Error("invalid IPC header");
+  if (keys(v, ["protocol", "id", "op", "params"], ["callerEvidenceDigest"]) &&
+      OPERATIONS.some(op => op === v.op) && (!("callerEvidenceDigest" in v) ||
+        (typeof v.callerEvidenceDigest === "string" && /^sha-256:[0-9a-f]{64}$/.test(v.callerEvidenceDigest)))) {
+    return v as unknown as IpcRequestEnvelope;
+  }
+  if (v.ok === true && keys(v, ["protocol", "id", "ok", "result"])) return v as unknown as IpcResponseEnvelope;
+  if (v.ok === false && keys(v, ["protocol", "id", "ok", "error"]) && validate("error-envelope", v.error).ok) {
+    return v as unknown as IpcResponseEnvelope;
+  }
+  if (v.kind === "progress" && keys(v, ["protocol", "id", "kind", "card"]) && validate("progress", v.card).ok) {
+    return v as unknown as IpcProgressNotification;
+  }
+  throw new Error("invalid IPC envelope");
+}
+
+/** Big-endian payload length followed by exactly one UTF-8 JSON envelope. */
+export function encodeIpcFrame(frame: IpcFrame): Uint8Array {
+  const json = JSON.stringify(frame);
+  checkedFrame(JSON.parse(json));
+  const body = new TextEncoder().encode(json);
+  const bytes = new Uint8Array(4 + body.length);
+  new DataView(bytes.buffer).setUint32(0, body.length);
+  bytes.set(body, 4);
+  return bytes;
+}
+export function decodeIpcFrame(bytes: Uint8Array): IpcFrame {
+  if (bytes.length < 4 || new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) !== bytes.length - 4) {
+    throw new Error("invalid IPC frame length");
+  }
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(4));
+  return checkedFrame(JSON.parse(text));
 }

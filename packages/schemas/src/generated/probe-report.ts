@@ -2,99 +2,596 @@
 // by src/generate-types.ts. Do not edit by hand.
 // Run `bun run generate` to regenerate; `bun run check:types` fails on drift.
 
-export type DimensionEntry = {
-state: State
 /**
- * What the probe observed; required when state is observed (section 12.2).
+ * One concrete route and revision. A successful probe records independently exercised values and the controls supporting them. Unavailable routes and failed controls retain their causes.
  */
-witness?: string
-/**
- * The weaker observation or failed control that would not establish the claimed value (section 12.2).
- */
-failureOutcome: string
-/**
- * Bound denial/control receipts, where the dimension requires them.
- */
-receipts?: Receipt[]
-}
-export type State = ("observed" | "unsupported" | "auth-required" | "untested")
-
-/**
- * Validates the linked probe report (sections 12.1-12.2) a capability record references. Evidence is keyed by a concrete (driver, harness, mode/transport, version, model, OS, policy) tuple so an observed route never certifies an arbitrary peer and a fallback mode is a distinct row. Each dimension carries a witness (what the probe observed) and a failure outcome, so a nonempty provenance string can never attach observed to a feature the probe did not exercise.
- */
-export interface ProbeReport {
+export type ProbeReport = ({
 probeId: string
-/**
- * The revision the probe was bound to.
- */
 revision: string
-/**
- * Digest over the probe evidence this report attests.
- */
 evidenceDigest: string
 subject: Subject
-bootstrap: Bootstrap
+outcome: "exercised"
 dimensions: Dimensions
+recoveryMapping: RecoveryMapping
+/**
+ * @minItems 1
+ */
+tools: [Tool, ...(Tool)[]]
+receipts: Receipt[]
+bootstrap?: Bootstrap
+callCapTrial?: {
+requested: number
+attempted: number
+providerOutputTokens: number
 }
+/**
+ * @minItems 2
+ * @maxItems 2
+ */
+injectionWorkers?: [{
+workerIdentity: string
+grantDigest: string
+brokerEndpoint: string
+attempt: string
+staleAttempt: string
+tool: string
+}, {
+workerIdentity: string
+grantDigest: string
+brokerEndpoint: string
+attempt: string
+staleAttempt: string
+tool: string
+}]
+/**
+ * @minItems 2
+ */
+accountingTrials?: [{
+sourceId: string
+operationId: string
+providerTotal: number
+/**
+ * @minItems 1
+ */
+readings: [number, ...(number)[]]
+reconciled: number
+}, {
+sourceId: string
+operationId: string
+providerTotal: number
+/**
+ * @minItems 1
+ */
+readings: [number, ...(number)[]]
+reconciled: number
+}, ...({
+sourceId: string
+operationId: string
+providerTotal: number
+/**
+ * @minItems 1
+ */
+readings: [number, ...(number)[]]
+reconciled: number
+})[]]
+} | {
+probeId: string
+revision: string
+evidenceDigest: string
+subject: Subject
+outcome: "unavailable"
+prerequisite: Prerequisite
+} | {
+probeId: string
+revision: string
+evidenceDigest: string
+subject: Subject
+outcome: "failed"
+failedControl: Receipt1
+reason: string
+})
+export type Unobserved = ({
+state: "untested"
+failureOutcome: string
+} | {
+state: ("auth-required" | "unsupported")
+failureOutcome: string
+prerequisite: string
+})
+export type EffortLevels = string[]
+export type ObservedBoundary = {
+/**
+ * The separate low-privilege local account the worker runs under.
+ */
+workerAccount: string
+/**
+ * The restricted Windows Job Object the worker is spawned into.
+ */
+jobObject: string
+/**
+ * The effective grant the boundary was observed under; it decides whether any root is writable.
+ */
+effectiveGrant: ("read-only" | "workspace-write" | "full")
+/**
+ * Grant-conditioned writable roots: none under read-only, exactly the bound worktree under a write-enabling grant.
+ */
+writableRoots: string[]
+egressPolicy: {
+/**
+ * Default-deny outbound.
+ */
+mode: "default-deny"
+/**
+ * The single allow-listed loopback broker endpoint (localhost/127.0.0.1/[::1] plus a port) holding the authenticated provider connection.
+ */
+brokerEndpoint: string
+}
+/**
+ * Brokered callbacks: the agent() callback and the scoped result tool, distinct from the provider connection.
+ */
+permittedCallbacks: ("agent" | "result-tool")[]
+executorReceipt: {
+probe: "execution-boundary"
+denied: true
+digest: string
+}
+egressReceipt: {
+probe: "network-denial"
+denied: true
+digest: string
+}
+/**
+ * What the boundary probe observed, bound to the launcher-owned bootstrap (section 12.2).
+ */
+witness: string
+crossRunControlDenial: CrossRunControlDenial
+}
+/**
+ * Cross-run control-denial receipts from the real two-worker probe (section 7.2).
+ *
+ * @minItems 2
+ * @maxItems 2
+ */
+export type CrossRunControlDenial = [WorkerControls, WorkerControls]
+export type Receipt = {
+id: string
+action: string
+workerIdentity: string
+grantDigest: string
+target: string
+outcome: ("allowed" | "denied" | "pass" | "fail")
+configurationDigest: string
+challenge: string
+lookupTrial?: {
+field: string
+wireMethod: string
+lookup: string
+beforeDisconnect: string
+afterReconnect: string
+acceptedOperations: number
+repeatedKey: boolean
+}
+brokerEndpoint?: string
+attemptId?: string
+}
+export type Receipt1 = {
+id: string
+action: string
+workerIdentity: string
+grantDigest: string
+target: string
+outcome: ("allowed" | "denied" | "pass" | "fail")
+configurationDigest: string
+challenge: string
+lookupTrial?: {
+field: string
+wireMethod: string
+lookup: string
+beforeDisconnect: string
+afterReconnect: string
+acceptedOperations: number
+repeatedKey: boolean
+}
+brokerEndpoint?: string
+attemptId?: string
+}
+
 export interface Subject {
 driver: string
 harness: string
-/**
- * The concrete transport/mode (e.g. a native stream, an ACP peer or a fallback); a fallback mode is a distinct row (section 12.1).
- */
 mode: string
 adapterVersion: string
 model: string
 hostOS: string
 policy: string
+harnessVersion: string
+}
+export interface Dimensions {
+structuredOutput: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: ("native" | "tool" | "repair")
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+effortLevels: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: EffortLevels
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+usageAccounting: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: ("exact" | "admission-only" | "estimated")
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+cancellation: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: ("confirmed" | "best-effort")
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+sessionResume: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: boolean
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+mcpInjectionScope: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: ("per-run" | "shared-config")
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+enforcement: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: Enforcement
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+executionBoundary: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: ObservedBoundary
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+credentialSource: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+/**
+ * Where the provider credential comes from; never its value.
+ */
+value: string
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+billingPrincipal: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: string
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+model: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: string
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+interaction: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: boolean
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+hostChat: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: boolean
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+hostTurnFeed: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: boolean
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+hardCallCap: (Unobserved | {
+state: "observed"
+/**
+ * What the probe observed for this dimension.
+ */
+witness: string
+/**
+ * The weaker observation or failed control that would not establish the claimed value (section 12.2).
+ */
+failureOutcome: string
+value: boolean
+/**
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+})
+}
+/**
+ * Per-permission required-enforcement minima. Each key names a permission (e.g. write, delegation, network) and maps to the strongest required minimum across the inputs, in the order none < tool-policy < os-sandbox (section 7.6). A tool-policy denial cannot attest to an os-sandbox minimum; the required minimum must be observed on the selected route before dispatch.
+ */
+export interface Enforcement {
+delegation?: ("none" | "tool-policy" | "os-sandbox")
+filesystem?: ("none" | "tool-policy" | "os-sandbox")
+network?: ("none" | "tool-policy" | "os-sandbox")
+tool?: ("none" | "tool-policy" | "os-sandbox")
+write?: ("none" | "tool-policy" | "os-sandbox")
+}
+export interface WorkerControls {
+workerIdentity: string
+grantDigest: string
+ownWorktreeAccess: string
+peerWorktree: {
+denial: string
+positiveControl: string
+}
+runStore: {
+denial: string
+positiveControl: string
+}
+status: {
+denial: string
+positiveControl: string
+}
+result: {
+denial: string
+positiveControl: string
+}
+stop: {
+denial: string
+positiveControl: string
+}
+}
+export interface RecoveryMapping {
+providerKey: ("unavailable" | {
+field: string
+lookup: string
+wireMethod: string
+deduplicated: true
+uniqueAcceptance: true
+evidenceRef: string
+})
+operationLocator: ("unavailable" | {
+kind: ("session" | "thread")
+scope: "session"
+field: string
+wireMethod: string
+lookup: string
+uniqueAcceptance: false
+evidenceRef: string
+} | {
+kind: ("turn" | "operation")
+scope: "operation"
+field: string
+wireMethod: string
+lookup: string
+uniqueAcceptance: true
+evidenceRef: string
+})
+}
+export interface Tool {
+toolName: string
+/**
+ * The observed tool parameters.
+ */
+parameters?: Parameter[]
+/**
+ * Behavioural differences this row records (section 12.3).
+ */
+behaviour?: {
+editSemantics?: string
+/**
+ * The tool's offset convention, where it applies.
+ */
+offsets?: ("zero-based" | "one-based" | "unknown")
+/**
+ * The observed ask-user limit, where the harness imposes one.
+ */
+askUserLimit?: number
+/**
+ * Conflicting host defaults recorded for the worker-profile exclusions.
+ */
+conflictingDefaults?: string[]
+}
+}
+export interface Parameter {
+name: string
+type: string
+required?: boolean
+description?: string
 }
 export interface Bootstrap {
-/**
- * The launcher the probe was confined from at process creation; a test-double launcher fails the probe on a provisioned runner (section 12.2).
- */
-launcherKind: ("production" | "test-double")
-/**
- * The effective configuration digest the receipts are bound to; a changed descriptor requires fresh matching evidence (section 12.2).
- */
-configurationDigest: string
-workerIdentity: string
-/**
- * The grant level the bootstrap was bound to.
- */
-grant: ("read-only" | "workspace-write" | "full")
+launcherKind: "production"
 launcherRevision: string
-/**
- * The fresh challenge the receipts are bound to.
- */
+configurationDigest: string
 challenge: string
+sentinelUnchanged: true
+newTargetAbsent: true
 /**
- * The privileged observer confirmed the outside sentinel's bytes are unchanged and a new target is absent after each attempt (section 12.2).
+ * @minItems 2
+ * @maxItems 2
  */
-sentinelUnchanged: boolean
+workers: [{
+workerIdentity: string
+grantDigest: string
+grant: ("read-only" | "workspace-write" | "full")
+worktree: string
+brokerEndpoint: string
+runId: string
+heldOperation: string
+controlIdentity: string
+controlGrantDigest: string
+}, {
+workerIdentity: string
+grantDigest: string
+grant: ("read-only" | "workspace-write" | "full")
+worktree: string
+brokerEndpoint: string
+runId: string
+heldOperation: string
+controlIdentity: string
+controlGrantDigest: string
+}]
+controls: {
+hookWrite: string
+executorWrite: string
+harnessWrite: string
+outsideReadback: string
+reachableDestination: string
+brokerReachable: string
+egressDenied: string
+harnessEgressDenied: string
+noConnection: string
 }
-/**
- * One entry per dimension of the section 12.2 evidence table; every dimension is present so missing coverage is explicit, not absent.
- */
-export interface Dimensions {
-usageAccounting: DimensionEntry
-hostTurnFeed: DimensionEntry
-cancellation: DimensionEntry
-sessionResume: DimensionEntry
-modelEffortStructuredOutput: DimensionEntry
-mcpInjectionScope: DimensionEntry
-perPermissionEnforcement: DimensionEntry
-interactionHostChat: DimensionEntry
-executionBoundaryCrossRun: DimensionEntry
-credentialBilling: DimensionEntry
+supervisorIdentity: string
+supervisorGrantDigest: string
+runStore: string
 }
-export interface Receipt {
-probe: string
-/**
- * The probe's prohibited action was denied; a receipt only exists for a denial (section 12.2).
- */
-denied: true
-/**
- * Durable receipt reference bound to its effective configuration, not its bytes.
- */
-digest: string
+export interface Prerequisite {
+state: ("unsupported" | "auth-required")
+reason: string
 }

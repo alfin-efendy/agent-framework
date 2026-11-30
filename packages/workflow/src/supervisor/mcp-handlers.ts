@@ -21,7 +21,7 @@ import type { JsonValue } from "@afw/mcp-kit";
 import type {
   SupervisorHandlerRequest,
   SupervisorHandlerResult,
-  SupervisorMcpRegistration,
+  LegacySupervisorMcpRegistration,
 } from "@afw/schemas";
 import type { Grant } from "../permissions/grant.ts";
 import { ControlError, type RunRequest, type Supervisor } from "./supervisor.ts";
@@ -64,11 +64,12 @@ const STATUS_INPUT_SCHEMA = {
 export function createSupervisorRegistration(
   supervisor: Supervisor,
   projectPolicy: Grant | string,
-): SupervisorMcpRegistration {
+): LegacySupervisorMcpRegistration {
   return {
     handlers: {
       workflow_run: {
         name: "workflow_run",
+        creationScope: "child",
         title: "Start a child workflow run",
         description:
           "Start a parent-bound child workflow run. The worker must present its " +

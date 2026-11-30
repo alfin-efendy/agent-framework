@@ -25,6 +25,9 @@ export {
   type SchemaKey,
 } from "./registry.ts";
 
+export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
+export { verifyCapabilityEvidence, verifyHarnessToolsEvidence, evidenceDigest } from "./evidence.ts";
+export { compileAuthorValidator } from "./author-validator.ts";
 export { validate, formatErrors, type ValidationResult } from "./validate.ts";
 
 export { loadYaml, parseYaml } from "./load-yaml.ts";
@@ -39,7 +42,10 @@ export {
   type SelfTestEntry,
 } from "./self-test.ts";
 
+export { createSupervisorMcpMountPoint } from "./registration.ts";
 export type {
+  LegacySupervisorMcpRegistration,
+  LegacySupervisorMcpMountPoint,
   SupervisorHandlerName,
   SupervisorHandlerRequest,
   SupervisorHandlerResult,
@@ -52,8 +58,9 @@ export type {
 
 // The IPC control-channel message shapes and the on-disk run-registry format
 // (spec section 8.1), shared by the detached supervisor and its clients.
-export { IPC_PROTOCOL } from "./ipc.ts";
+export { IPC_PROTOCOL, encodeIpcFrame, decodeIpcFrame, parseRegistryEntry, serializeRegistryEntry, isRunId } from "./ipc.ts";
 export type {
+  IpcFrame,
   IpcProtocol,
   IpcOperationName,
   IpcRequestEnvelope,
@@ -61,6 +68,7 @@ export type {
   IpcProgressNotification,
   IpcCreationAck,
   IpcCreationHandoff,
+  PrivateControlChannel,
   RunRegistryStatus,
   RunRegistryEntry,
 } from "./ipc.ts";
@@ -80,6 +88,8 @@ export type {
   McpManifest,
   ProgressCard,
   GateReport,
+  Phase0GateReport,
+  Phase1GateReport,
   ErrorEnvelope,
   Outcome,
   Grant,

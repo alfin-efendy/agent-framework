@@ -33,19 +33,19 @@ describe("the published key -> filename mapping", () => {
   test("is exactly the twenty schemas of spec section 4 and section 13.3", () => {
     expect(SCHEMA_KEYS.length).toBe(20);
     expect(new Set(SCHEMA_KEYS).size).toBe(20);
-    expect(SCHEMA_FILES).toEqual(EXPECTED);
+    expect(EXPECTED).toEqual(SCHEMA_FILES);
   });
 
   test("maps the six authored formats to <key>.afw.schema.json", () => {
     for (const key of AFW_SUFFIX_KEYS) {
-      expect(SCHEMA_FILES[key as keyof typeof SCHEMA_FILES]).toBe(`${key}.afw.schema.json`);
+      expect<string>(SCHEMA_FILES[key as keyof typeof SCHEMA_FILES]).toBe(`${key}.afw.schema.json`);
     }
   });
 
   test("maps the remaining runtime schemas to <key>.schema.json", () => {
     for (const key of SCHEMA_KEYS) {
       if (AFW_SUFFIX_KEYS.includes(key)) continue;
-      expect(SCHEMA_FILES[key]).toBe(`${key}.schema.json`);
+      expect<string>(SCHEMA_FILES[key]).toBe(`${key}.schema.json`);
     }
   });
 

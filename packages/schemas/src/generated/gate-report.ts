@@ -68,6 +68,53 @@ evidenceLevel: ("local-verified" | "remote-verified")
  */
 reason?: string
 })
+/**
+ * The Phase-1 report shape.
+ */
+export type Phase1 = {
+/**
+ * The Phase-1 discriminator.
+ */
+phase: "phase-1"
+/**
+ * Exactly one result per gate GATE-1..GATE-3 (section 15).
+ *
+ * @minItems 3
+ * @maxItems 3
+ */
+gates: [Phase1Gate, Phase1Gate, Phase1Gate]
+/**
+ * The driver inventory: the eight delivery/probe outcomes, each separating the shipped launch path (a deliverable) from the live probe outcome (section 16.3).
+ */
+drivers: {
+"claude-cli": DriverOutcome
+"codex-exec": DriverOutcome
+"agy-cli": DriverOutcome
+opencode: DriverOutcome
+"pi-rpc": DriverOutcome
+hermes: DriverOutcome
+copilot: DriverOutcome
+"acp-generic": DriverOutcome
+}
+/**
+ * The emitter/validator inventory carried forward from Phase-0, with per-item implementation/offline-validation/live-provisioning status (section 16.3).
+ *
+ * @minItems 21
+ * @maxItems 21
+ */
+inventory: [InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem, InventoryItem]
+/**
+ * Revision-bound GATE-1 fixture evidence for both platforms; the gate runner rejects a report whose two revisions differ (section 15).
+ */
+gate1Evidence: {
+windows: FixtureEvidence
+linux: FixtureEvidence
+}
+/**
+ * Whether the aggregate exit is unsupported (exit 3) for an honestly withheld leg with a named prerequisite (section 15).
+ */
+aggregateUnsupported: boolean
+}
 export type Phase1Gate = ({
 id: ("GATE-1" | "GATE-2" | "GATE-3")
 outcome: ("pass" | "fail" | "unsupported")
@@ -134,57 +181,11 @@ deferred: string[]
 }
 /**
  * Exactly one result per gate G-A..G-E in a Phase-0 report.
- * 
+ *
  * @minItems 5
  * @maxItems 5
  */
 checks: [Phase0Check, Phase0Check, Phase0Check, Phase0Check, Phase0Check]
-}
-/**
- * The Phase-1 report shape.
- */
-export interface Phase1 {
-/**
- * The Phase-1 discriminator.
- */
-phase: "phase-1"
-/**
- * Exactly one result per gate GATE-1..GATE-3 (section 15).
- * 
- * @minItems 3
- * @maxItems 3
- */
-gates: [Phase1Gate, Phase1Gate, Phase1Gate]
-/**
- * The driver inventory: the eight delivery/probe outcomes, each separating the shipped launch path (a deliverable) from the live probe outcome (section 16.3).
- */
-drivers: {
-"claude-cli": DriverOutcome
-"codex-exec": DriverOutcome
-"agy-cli": DriverOutcome
-opencode: DriverOutcome
-"pi-rpc": DriverOutcome
-hermes: DriverOutcome
-copilot: DriverOutcome
-"acp-generic": DriverOutcome
-}
-/**
- * The emitter/validator inventory carried forward from Phase-0, with per-item implementation/offline-validation/live-provisioning status (section 16.3).
- * 
- * @minItems 1
- */
-inventory: [InventoryItem, ...(InventoryItem)[]]
-/**
- * Revision-bound GATE-1 fixture evidence for both platforms; the gate runner rejects a report whose two revisions differ (section 15).
- */
-gate1Evidence: {
-windows: FixtureEvidence
-linux: FixtureEvidence
-}
-/**
- * Whether the aggregate exit is unsupported (exit 3) for an honestly withheld leg with a named prerequisite (section 15).
- */
-aggregateUnsupported: boolean
 }
 export interface DriverOutcome {
 /**
@@ -200,7 +201,7 @@ reason?: string
 }
 }
 export interface InventoryItem {
-name: string
+name: ("portable" | "opencode" | "hermes" | "hermes-loader" | "hermes-validator" | "hermes-install-scanner" | "antigravity" | "antigravity-loader" | "antigravity-validator" | "pi" | "pi-loader" | "pi-validator" | "codex-native-hook" | "codex-native" | "codex-portable-install" | "cursor-portable-install" | "cursor-generic-acp" | "copilot-cli-portable-install" | "gemini" | "kimi" | "skills")
 implemented: boolean
 offlineValidated: boolean
 liveProvisioning: ("provisioned" | "unprovisioned" | "deferred" | "not-applicable")
@@ -213,4 +214,16 @@ evidenceDigest: string
  */
 resultCount: number
 allPassed: boolean
+artifact: {
+revision: string
+platform: ("windows" | "linux")
+results: {
+id: string
+outcome: ("pass" | "fail" | "skipped")
+selfTest: {
+acceptedGood: boolean
+rejectedBad: boolean
+}
+}[]
+}
 }

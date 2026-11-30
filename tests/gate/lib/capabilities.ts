@@ -1,6 +1,5 @@
 // Combine the capability records written by the probe, the loader suite (T9) and
-// the acceptance suite (T11) into ONE merged set keyed by (driver, version, OS,
-// policy) (spec section 16; plan task T12).
+// the acceptance suite (T11) into a merged set keyed by the concrete route.
 //
 // The shipped `@afw/workflow` capability-record TEMPLATES stay immutable: this
 // module reads them read-only (never mutates them) and overlays filled records onto
@@ -9,12 +8,12 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
-import { validate } from "@afw/schemas";
+import { validate, verifyCapabilityEvidence } from "@afw/schemas";
 import type { CapabilityRecord } from "@afw/schemas";
 
 /** One merged entry: a filled capability record plus where it came from. */
 export interface MergedEntry {
-  /** The composite key: driver \u0000 version \u0000 OS \u0000 policy. */
+  /** JSON tuple identifying the driver, installed harness, mode, versions, model, OS and policy. */
   readonly key: string;
   readonly driver: string;
   readonly version: string;
@@ -28,14 +27,9 @@ export interface MergedEntry {
   readonly observedCount: number;
 }
 
-/** The merge key: (driver, version, OS, policy). */
-export function capabilityKey(r: {
-  driver: string;
-  adapterVersion: string;
-  hostOS: string;
-  policy: string;
-}): string {
-  return [r.driver, r.adapterVersion, r.hostOS, r.policy].join("\u0000");
+/** A route includes its actual harness and mode. Legacy templates have neither. */
+export function capabilityKey(r: Pick<CapabilityRecord, "driver" | "harness" | "harnessVersion" | "mode" | "adapterVersion" | "model" | "hostOS" | "policy">): string {
+  return JSON.stringify([r.driver, r.harness ?? null, r.harnessVersion ?? null, r.mode ?? null, r.adapterVersion, r.model, r.hostOS, r.policy]);
 }
 
 /** Count the `observed` states of a record (a richer record wins on a key clash). */
@@ -72,10 +66,10 @@ export function findCapabilityRecordFiles(dir: string): string[] {
 
 /**
  * Merge every valid capability record found under `searchDirs` into one set keyed by
- * (driver, version, OS, policy). On a key clash the record with more `observed`
+ * the complete route tuple. On a key clash the record with more `observed`
  * states wins (ties: the later source), so a richer, more-observed record is never
  * displaced by a sparser one. Malformed or schema-invalid records are skipped. The
- * result is deterministic in the search order given.
+ * merge rejects missing or mismatched linked reports.
  */
 export function mergeCapabilityRecords(searchDirs: readonly string[]): Map<string, MergedEntry> {
   const merged = new Map<string, MergedEntry>();
@@ -88,6 +82,12 @@ export function mergeCapabilityRecords(searchDirs: readonly string[]): Map<strin
         continue;
       }
       if (!validate("capability-record", record).ok) continue;
+      if (record.probeReportRef) {
+        const reportPath = file.replace(/\.capability\.json$/, ".probe-report.json");
+        // The reference selects the content, never a filesystem path from the record.
+        const report = JSON.parse(readFileSync(reportPath, "utf8")) as unknown;
+        verifyCapabilityEvidence(record, report);
+      }
       const key = capabilityKey(record);
       const entry: MergedEntry = {
         key,
@@ -109,7 +109,7 @@ export function mergeCapabilityRecords(searchDirs: readonly string[]): Map<strin
 /**
  * Overlay the merged records onto the shipped templates WITHOUT mutating the
  * templates. Each template is deep-copied (templates are read-only), keyed by
- * (driver, version, OS, policy); a filled record for the same key replaces the copy.
+ * its route tuple; a filled record for the same key replaces the copy.
  * The returned set is a plain object keyed by the composite key.
  */
 export function capabilitySetWithTemplates(

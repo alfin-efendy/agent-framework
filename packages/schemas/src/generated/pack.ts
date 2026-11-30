@@ -13,7 +13,7 @@ id: HostLegalName
 title: string
 /**
  * Logical ids of the playbooks in this pack, each pack/playbook.
- * 
+ *
  * @minItems 1
  */
 playbooks: [LogicalId, ...(LogicalId)[]]

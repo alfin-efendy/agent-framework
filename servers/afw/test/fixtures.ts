@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { evidenceOutcome, makeErrorEnvelope, failureOutcome, sha256 } from "@afw/mcp-kit";
-import type { SupervisorHandlerRequest, SupervisorMcpRegistration } from "@afw/schemas";
+import type { SupervisorHandlerRequest, LegacySupervisorMcpRegistration } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 
 /** Absolute path to this package's committed fixtures. */
@@ -84,7 +84,7 @@ export function packagedServerFixture(): {
  * dependency of `@afw/server`, so the contract is proven here with this double.
  */
 export function fakeRegistration(): {
-  registration: SupervisorMcpRegistration;
+  registration: LegacySupervisorMcpRegistration;
   calls: string[];
   receivedEvidence: string[];
 } {
@@ -102,7 +102,7 @@ export function fakeRegistration(): {
       }),
     );
 
-  const registration: SupervisorMcpRegistration = {
+  const registration: LegacySupervisorMcpRegistration = {
     handlers: {
       workflow_run: {
         name: "workflow_run",

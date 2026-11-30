@@ -190,14 +190,20 @@ describe("normative runtime fixtures (fake driver): good AND bad reference per f
       j4: { kind: "value" as const, value: 4, delayMs: 15 },
     };
     const script = "async function run(){ return await parallel([()=>agent('j0'),()=>agent('j1'),()=>agent('j2'),()=>agent('j3'),()=>agent('j4')]); }";
-    const span = (r: Ref) => {
-      const started = r.result.timings.map((t) => t.startedAt).sort((a, b) => a - b);
-      return started[started.length - 1]! - started[0]!;
+    // Dispatch is journalled after acquiring the slot, and settlement before
+    // releasing it. Count outstanding calls independently of filesystem latency.
+    const guarantee = (r: Ref) => {
+      let outstanding = 0;
+      let peak = 0;
+      for (const row of r.records) {
+        if (row.kind === "dispatch") peak = Math.max(peak, ++outstanding);
+        if (row.kind === "settle") outstanding--;
+      }
+      return r.harness.driver.dispatchCount() === 5 && peak === 2 && outstanding === 0;
     };
-    const guarantee = (r: Ref) => r.harness.driver.dispatchCount() === 5 && span(r) > 10;
     const good = await run("f10-good", script, { responses }, null, { maxConcurrency: 2 });
     // Bad reference: with a cap >= the fan-out, every call starts at once, so the
-    // queueing-visible guarantee fails (proving the span check is meaningful).
+    // two-slot limit is observably exceeded.
     const bad = await run("f10-bad", script, { responses }, null, { maxConcurrency: 5 });
     expect(guarantee(good)).toBe(true);
     expect(guarantee(bad)).toBe(false);

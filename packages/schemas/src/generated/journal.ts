@@ -3,11 +3,11 @@
 // Run `bun run generate` to regenerate; `bun run check:types` fails on drift.
 
 /**
- * Validates one runs/<id>/journal.jsonl record. The closed Phase-0 record variants (run-open, dispatch, settle, reconcile and the reserved scaffold kinds) are preserved and round-trip unchanged. Phase 1 adds records discriminated by a Phase-1 format tag (sections 6.1, 13.3): grant-bearing dispatches, early key/handle checkpoints, candidate/receipt/ref publication, revocation, ordered budget observations and pending/resolved human decisions. A local reconcile: done requires the verified commit and publication receipt, with a provider handle optional.
+ * One durable workflow record. The run-open selects the legacy or tagged format for the complete journal.
  */
 export type JournalRecord = ({
-kind: ("run-open" | "dispatch" | "settle" | "reconcile" | "scaffold-base" | "scaffold-text" | "handle-checkpoint" | "candidate" | "receipt" | "publication" | "revocation" | "budget-observation" | "human-decision")
-} & (RunOpen | Dispatch | Settle | Reconcile | ScaffoldBase | ScaffoldText | HandleCheckpoint | Candidate | Receipt | Publication | Revocation | BudgetObservation | HumanDecision))
+kind: ("run-open" | "dispatch" | "settle" | "reconcile" | "scaffold-base" | "scaffold-text" | "replay-invocation" | "handle-checkpoint" | "candidate" | "receipt" | "verification-denied" | "publication" | "revocation" | "cancellation-request" | "writer-fenced" | "effect-disposition" | "budget-observation" | "human-decision")
+} & (RunOpen | Dispatch | Settle | Reconcile | ScaffoldBase | ScaffoldText | RunOpen1 | Dispatch1 | ReplayInvocation | ReconcileDone | ReconcileBlocked | HandleCheckpoint | Candidate | Receipt | Denial | Publication | Revocation | CancellationRequest | WriterFenced | EffectDisposition | BudgetObservation | HumanDecision))
 /**
  * Any JSON value (object, array, string, number, boolean or null).
  */
@@ -15,48 +15,8 @@ export type JsonValue = (string | number | boolean | null | JsonValue[] | {
 [k: string]: JsonValue
 })
 export type GrantLevel = ("read-only" | "workspace-write" | "full")
-export type Dispatch = {
-kind: "dispatch"
-opId: string
-/**
- * Logical call identity: position in the call structure.
- */
-callIdentity: string
-driver: string
-driverVersion: string
-model: string
-effort: string
-prompt: string
-/**
- * Resolved dispatch options (explicit empty object when none apply).
- */
-options: {
-
-}
-/**
- * Resolved attachments (explicit empty array when none).
- */
-attachments: string[]
-worktree: {
-path: string
-baseCommit: string
-/**
- * Recorded worktree ownership, written before dispatch (section 9.6).
- */
-owner: string
-}
-format?: Format
-resolvedGrant?: Grant3
-/**
- * The effect identity bound to the operation, distinct from the structural call identity (section 13.3).
- */
-effectIdentity?: string
-}
-/**
- * The Phase-1 format tag that discriminates each new record and binds it to the run-open format (section 13.3).
- */
-export type Format = "afw-journal/phase-1"
-export type Settle = ({
+export type Settle = (LegacySettle | TextSuccess | StructuredSuccess | ToolSuccess | Failure1)
+export type LegacySettle = ({
 kind: "settle"
 opId: string
 /**
@@ -82,14 +42,109 @@ outputSource: ("native" | "result-tool" | "repair")
  */
 settlementOrder: number
 resultToolReceipt?: ResultToolReceipt
-} & Settle1)
-export type Settle1 = ({
+} & LegacySettle1)
+export type LegacySettle1 = ({
 value: unknown
 failure?: never
 } | {
 value?: never
 failure: unknown
 })
+export type TextSuccess = {
+failure?: never
+resultToolReceipt?: never
+kind: "settle"
+format: Format
+runId: string
+opId: string
+attemptId: string
+outputSource: "text"
+/**
+ * Settlement order visible to the script.
+ */
+settlementOrder: number
+usage: {
+
+}
+sideEffect: ("none" | "written" | "denied" | "pending")
+value: string
+nativeSessionId?: string
+branch?: string
+commit?: string
+}
+/**
+ * The Phase-1 format tag that discriminates each new record and binds it to the run-open format (section 13.3).
+ */
+export type Format = "afw-journal/phase-1"
+export type StructuredSuccess = {
+failure?: never
+resultToolReceipt?: never
+kind: "settle"
+format: Format
+runId: string
+opId: string
+attemptId: string
+outputSource: ("native" | "repair")
+/**
+ * Settlement order visible to the script.
+ */
+settlementOrder: number
+usage: {
+
+}
+sideEffect: ("none" | "written" | "denied" | "pending")
+value: JsonValue
+nativeSessionId?: string
+branch?: string
+commit?: string
+}
+export type ToolSuccess = {
+failure?: never
+kind: "settle"
+format: Format
+runId: string
+opId: string
+attemptId: string
+outputSource: "result-tool"
+/**
+ * Settlement order visible to the script.
+ */
+settlementOrder: number
+usage: {
+
+}
+sideEffect: ("none" | "written" | "denied" | "pending")
+value: JsonValue
+resultToolReceipt: {
+attemptId: string
+outputDigest: string
+}
+nativeSessionId?: string
+branch?: string
+commit?: string
+}
+export type Failure1 = {
+value?: never
+resultToolReceipt?: never
+kind: "settle"
+format: Format
+runId: string
+opId: string
+attemptId: string
+outputSource: ("native" | "result-tool" | "repair" | "text")
+/**
+ * Settlement order visible to the script.
+ */
+settlementOrder: number
+usage: {
+
+}
+sideEffect: ("none" | "written" | "denied" | "pending")
+failure: ErrorEnvelope1
+nativeSessionId?: string
+branch?: string
+commit?: string
+}
 export type Reconcile = {
 kind: "reconcile"
 opId: string
@@ -99,7 +154,7 @@ opId: string
 resolution: ("done" | "blocked")
 receipt?: DurableReceipt
 /**
- * The durable provider handle, where the route has one; optional for a local checkout-only reconcile, whose local receipt and publication are sufficient evidence (sections 7.3, 13.3).
+ * The durable provider handle required by a legacy completed reconciliation.
  */
 backendHandle?: string
 /**
@@ -107,52 +162,37 @@ backendHandle?: string
  */
 reason?: string
 }
-/**
- * An early key/handle checkpoint: at least one of a durable backend handle or a pre-assigned provider key (sections 3.1, 13.3).
- */
-export type HandleCheckpoint = (HandleCheckpoint1 & {
-kind: "handle-checkpoint"
-format: Format
-opId: string
-/**
- * A durable backend handle checkpointed as soon as it exists, before settlement (section 3.1).
- */
-backendHandle?: string
-/**
- * A pre-assigned, supported provider idempotency key persisted before dispatch (section 3.1).
- */
-providerKey?: string
-})
-export type HandleCheckpoint1 = ({
-backendHandle: unknown
-} | {
-providerKey: unknown
-})
-export type Receipt = {
+export type Receipt = (CommitReceiptFields & {
 kind: "receipt"
 format: Format
-opId: string
-candidateId: string
-expectedBase: string
+})
+export type Publication = (PublishedCandidateFields & {
+kind: "publication"
+format: Format
+})
+export type ReadObservation = ({
+kind: "read"
 /**
- * Digest of the operation-specific permitted change set (section 7.3 step 3).
+ * Position in the ordered observation sequence visible to the script (section 6.4).
  */
-scopeDigest: string
+order: number
 /**
- * Digest of the full base-to-candidate diff checked against the permitted paths and kinds (section 7.4).
+ * The script-visible read: spent() or remaining().
  */
-fullDiffDigest: string
-payloadDigest: string
-checkerReceipt?: CheckerReceipt
+metric: ("spent" | "remaining")
 /**
- * Pass issues the receipt used for promotion; fail retains a denial with its evidence and quarantines the candidate (section 7.3).
+ * The exact value read.
  */
-outcome: ("pass" | "fail")
-}
+value?: number
 /**
- * A single budget observation body mirroring budget.schema.json's observation kinds (section 6.4).
+ * For remaining() with no target: the balance is unbounded (Infinity).
  */
-export type ObservationBody = ((({
+unbounded?: true
+/**
+ * A typed fault instead of a value (section 6.3).
+ */
+fault?: ("telemetry-unknown" | "telemetry-incomplete")
+} & ({
 value: unknown
 unbounded?: never
 fault?: never
@@ -160,57 +200,39 @@ fault?: never
 unbounded: unknown
 value?: never
 fault?: never
+metric?: "remaining"
 } | {
 fault: unknown
 value?: never
 unbounded?: never
-}) & {
-type: "read"
-metric: ("spent" | "remaining")
-value?: number
-unbounded?: true
-fault?: ("telemetry-unknown" | "telemetry-incomplete")
-}) | {
-type: "admission-refused"
-reason: ("budget-exhausted" | "telemetry-incomplete" | "telemetry-unknown" | "call-budget-refused")
-} | {
-type: "cached-to-live"
-} | {
-type: ("reservation" | "release" | "debit")
-amount: number
-source?: string
-} | {
-type: "telemetry-fault"
-scope: ("turn" | "source")
-detail?: string
-})
-export type HumanDecision = {
-kind: "human-decision"
-format: Format
+}))
+export type AdmissionRefused = {
+kind: "admission-refused"
+/**
+ * Position in the ordered observation sequence visible to the script (section 6.4).
+ */
+order: number
+/**
+ * A pre-dispatch admission throw has a refusal observation but no dispatch/settle (sections 6.3, 6.4, 4.3).
+ */
+reason: ("budget-exhausted" | "telemetry-incomplete" | "telemetry-unknown" | "call-budget-refused" | "aborted" | "agent-cap-exceeded")
+treeId: string
+runId: string
 opId: string
-/**
- * A persisted pending item, or a resolved decision journaled under the run lock before answering or releasing (section 9.3).
- */
-state: ("pending" | "resolved")
-/**
- * The exact revision the decision is bound to (section 9.3).
- */
-revision: string
-target: {
-kind: ("needs-input" | "approval-gate")
-question?: string
-gateId?: string
+outputTokenCap?: number
 }
-decision?: ("answer" | "approve" | "deny")
 /**
- * The trusted interactive human identity bound to the decision (section 9.3).
+ * Validates an approval / needs-input record (section 9.3): either a persisted pending item (the awaited approval gate or the needs-input question, with its operation id, evidence and exact revision) or an authenticated human decision bound to the human, run, pending question/gate, operation and exact revision. Run capabilities and human evidence travel on their private control channels; this record carries only non-secret binding digests, never the capability bytes.
  */
-humanIdentity?: string
+export type Approval = ((Pending | (Answer | GateDecision)) & {
+kind: ("pending" | "decision")
+})
 /**
- * Digest binding the decision to the run capability, not the capability bytes.
+ * Any JSON value.
  */
-runCapabilityDigest?: string
-}
+export type JsonValue1 = (string | number | boolean | null | JsonValue1[] | {
+[k: string]: JsonValue1
+})
 
 export interface RunOpen {
 kind: "run-open"
@@ -306,25 +328,36 @@ deny: string[]
  */
 network: ("off" | "broker-only" | "on")
 }
+export interface Dispatch {
+kind: "dispatch"
+opId: string
 /**
- * The full receiver-derived effective grant hashed into the input identity; required on a Phase-1 (format-tagged) grant-bearing dispatch (sections 6.1, 13.3).
+ * Logical call identity: position in the call structure.
  */
-export interface Grant3 {
-level: GrantLevel
-tools: {
+callIdentity: string
+driver: string
+driverVersion: string
+model: string
+effort: string
+prompt: string
 /**
- * Allowed tool families (explicit empty array when none are added).
+ * Resolved dispatch options (explicit empty object when none apply).
  */
-allow: string[]
-/**
- * Denied tool families (explicit empty array when none are removed).
- */
-deny: string[]
+options: {
+
 }
 /**
- * Network restriction of the grant (section 9.6).
+ * Resolved attachments (explicit empty array when none).
  */
-network: ("off" | "broker-only" | "on")
+attachments: string[]
+worktree: {
+path: string
+baseCommit: string
+/**
+ * Recorded worktree ownership, written before dispatch (section 9.6).
+ */
+owner: string
+}
 }
 /**
  * The canonical error envelope for a failure settlement (no separate copy).
@@ -356,6 +389,24 @@ attemptId: string
  * SHA-256 over the accepted output bytes.
  */
 outputDigest: string
+}
+/**
+ * The MCP kit error envelope (section 6). Every failure returned by a kit-built server uses it.
+ */
+export interface ErrorEnvelope1 {
+code: string
+message: string
+/**
+ * Required: a concrete action the caller can take.
+ */
+remediation: string
+retriable: boolean
+/**
+ * Optional structured details.
+ */
+details?: {
+[k: string]: unknown
+}
 }
 /**
  * The complete durable receipt; present and complete for done, omitted or insufficient for blocked.
@@ -391,63 +442,497 @@ id: string
 digest: string
 }[]
 }
+export interface RunOpen1 {
+budget?: BudgetBinding
+kind: "run-open"
+runId: string
+script: {
+id: string
+hash: string
+}
+/**
+ * Any JSON value (object, array, string, number, boolean or null).
+ */
+args: (string | number | boolean | null | JsonValue[] | {
+[k: string]: JsonValue
+})
+argsIdentity: string
+callerGrant: Grant3
+projectPolicy: Grant3
+resolvedGrant: Grant3
+/**
+ * Digest of the minted run capability; cannot be derived from the run id.
+ */
+runCapabilityDigest: string
+/**
+ * For a child run: the parent run id bound to the child credential (required together with childCredentialDigest).
+ */
+parentRunId?: string
+/**
+ * For a child run: digest of the supervisor-issued, parent-bound child credential (required together with parentRunId).
+ */
+childCredentialDigest?: string
+format: Format
+}
+export interface BudgetBinding {
+/**
+ * The budget contract fixed before the first dispatch (section 6.2).
+ */
+mode: ("workflow-compatible" | "standalone")
+/**
+ * The output-token target, or null for no target (then remaining() is unbounded).
+ */
+total: (number | null)
+identity: string
+}
+/**
+ * Validates a resolved grant (section 7.6): a level plus the tool allow/deny, the network mode, and the per-permission required-enforcement minima. A grant is never a bare level; the enforcement field is the Phase-1 addition that binds each permission to the strongest required minimum (none < tool-policy < os-sandbox) observed on the selected route.
+ */
+export interface Grant3 {
+/**
+ * The least-privileged level after intersecting caller ceiling, project policy, requested and any parent/step restrictions.
+ */
+level: ("read-only" | "workspace-write" | "full")
+tools: {
+/**
+ * Intersected tool allows (explicit empty array when none are added).
+ */
+allow: string[]
+/**
+ * Unioned tool denies (explicit empty array when none are removed).
+ */
+deny: string[]
+}
+/**
+ * The least-privileged network mode of the grant (section 7.6).
+ */
+network: ("off" | "broker-only" | "on")
+/**
+ * Per-permission required-enforcement minima. Each key names a permission (e.g. write, delegation, network) and maps to the strongest required minimum across the inputs, in the order none < tool-policy < os-sandbox (section 7.6). A tool-policy denial cannot attest to an os-sandbox minimum; the required minimum must be observed on the selected route before dispatch.
+ */
+enforcement?: {
+delegation?: ("none" | "tool-policy" | "os-sandbox")
+filesystem?: ("none" | "tool-policy" | "os-sandbox")
+network?: ("none" | "tool-policy" | "os-sandbox")
+tool?: ("none" | "tool-policy" | "os-sandbox")
+write?: ("none" | "tool-policy" | "os-sandbox")
+}
+}
+export interface Dispatch1 {
+kind: "dispatch"
+opId: string
+/**
+ * Logical call identity: position in the call structure.
+ */
+callIdentity: string
+driver: string
+route: string
+driverVersion: string
+model: string
+effort: string
+prompt: string
+/**
+ * Resolved options, including the original author schema for every structured output mode.
+ */
+options: {
+schema?: (boolean | {
+[k: string]: unknown
+})
+[k: string]: unknown
+}
+/**
+ * Resolved attachments (explicit empty array when none).
+ */
+attachments: string[]
+worktree: {
+path: string
+baseCommit: string
+/**
+ * Recorded worktree ownership, written before dispatch (section 9.6).
+ */
+owner: string
+}
+format: Format
+runId: string
+attemptId: string
+deadlineAt: number
+admissionOrder: number
+inputDigest: string
+resolvedGrant: Grant3
+effectIdentity: string
+outputSource: ("native" | "result-tool" | "repair" | "text")
+assignment?: Assignment
+recovery?: {
+mapping: RecoveryMapping
+probeId: string
+reportDigest: string
+route: string
+requestKey?: string
+}
+}
+export interface Assignment {
+runId: string
+opId: string
+attemptId: string
+branch: string
+expectedBase: string
+permitted: PermittedChange[]
+checker: Checker
+inputDigest: string
+deadlineAt: number
+}
+export interface PermittedChange {
+path: string
+/**
+ * @minItems 1
+ */
+kinds: [("add" | "modify" | "delete" | "rename" | "mode" | "symlink"), ...(("add" | "modify" | "delete" | "rename" | "mode" | "symlink"))[]]
+}
+export interface Checker {
+id: string
+revision: number
+digest: string
+}
+export interface RecoveryMapping {
+providerKey: ("unavailable" | {
+field: string
+lookup: string
+wireMethod: string
+deduplicated: true
+uniqueAcceptance: true
+evidenceRef: string
+})
+operationLocator: ("unavailable" | {
+kind: ("session" | "thread")
+scope: "session"
+field: string
+wireMethod: string
+lookup: string
+uniqueAcceptance: false
+evidenceRef: string
+} | {
+kind: ("turn" | "operation")
+scope: "operation"
+field: string
+wireMethod: string
+lookup: string
+uniqueAcceptance: true
+evidenceRef: string
+})
+}
+export interface ReplayInvocation {
+kind: "replay-invocation"
+format: Format
+runId: string
+previousScriptDigest: string
+scriptDigest: string
+argsIdentity: string
+}
+export interface ReconcileDone {
+reason?: never
+kind: "reconcile"
+format: Format
+runId: string
+opId: string
+attemptId: string
+resolution: "done"
+receipt: CommitReceipt
+publication: PublishedCandidate
+backendHandle?: BackendHandle
+}
+export interface CommitReceipt {
+runId: string
+opId: string
+attemptId: string
+branch: string
+candidateId: string
+tree: string
+expectedBase: string
+scopeDigest: string
+fullDiffDigest: string
+payloadDigest: string
+checker: Checker
+checkerOutcome: {
+outcome: "pass"
+exitCode: 0
+evidence: JsonValue
+evidenceDigest: string
+}
+}
+export interface PublishedCandidate {
+runId: string
+opId: string
+attemptId: string
+branch: string
+candidateId: string
+}
+export interface BackendHandle {
+kind: ("session" | "thread" | "turn" | "operation")
+value: string
+wireMethod: string
+field: string
+lookup: string
+}
+export interface ReconcileBlocked {
+receipt?: never
+backendHandle?: never
+kind: "reconcile"
+format: Format
+runId: string
+opId: string
+attemptId: string
+resolution: "blocked"
+reason: string
+}
+export interface HandleCheckpoint {
+kind: "handle-checkpoint"
+format: Format
+runId: string
+opId: string
+attemptId: string
+backendHandle: BackendHandle
+}
 export interface Candidate {
 kind: "candidate"
 format: Format
+runId: string
 opId: string
-/**
- * The immutable single-parent candidate commit id held under the private quarantine reference (section 7.3 step 2).
- */
+attemptId: string
 candidateId: string
-/**
- * The expected base the candidate's single parent is bound to.
- */
-baseCommit: string
-/**
- * Digest of the validated payload durably bound to this operation.
- */
-payloadDigest: string
+tree: string
+expectedBase: string
+fullDiffDigest: string
+payload: Payload
 }
-/**
- * The ref publication record fsynced before cache publication or acknowledgement (section 7.3 step 4).
- */
-export interface Publication {
-kind: "publication"
-format: Format
+export interface Payload {
+value: JsonValue
+digest: string
+}
+export interface CommitReceiptFields {
+runId: string
 opId: string
+attemptId: string
 branch: string
-/**
- * The receipt's exact commit id the assigned ref was compare-and-swapped to (section 7.3 step 4).
- */
-commit: string
-/**
- * The candidate id the publication corresponds to; equals the published commit.
- */
+candidateId: string
+tree: string
+expectedBase: string
+scopeDigest: string
+fullDiffDigest: string
+payloadDigest: string
+checker: Checker
+checkerOutcome: {
+outcome: "pass"
+exitCode: 0
+evidence: JsonValue
+evidenceDigest: string
+}
+}
+export interface Denial {
+kind: "verification-denied"
+format: Format
+runId: string
+opId: string
+attemptId: string
+candidateId: string
+outcome: ("scope-denied" | "checker-failed" | "unverified")
+evidence: JsonValue
+evidenceDigest: string
+}
+export interface PublishedCandidateFields {
+runId: string
+opId: string
+attemptId: string
+branch: string
 candidateId: string
 }
 export interface Revocation {
 kind: "revocation"
 format: Format
+runId: string
 opId: string
-/**
- * Why the attempt's callbacks, result acceptance and promotion eligibility were revoked and fsynced before returning null (sections 6.6, 4.3).
- */
+attemptId: string
 cause: ("timeout" | "stop" | "superseded")
 reason?: string
 }
-/**
- * An ordered usage/read/refusal/recovery budget observation recorded for replay (section 6.4).
- */
+export interface CancellationRequest {
+kind: "cancellation-request"
+format: Format
+runId: string
+opId: string
+attemptId: string
+driver: string
+}
+export interface WriterFenced {
+kind: "writer-fenced"
+format: Format
+runId: string
+opId: string
+attemptId: string
+observation: ("terminated" | "fenced")
+evidenceDigest: string
+}
+export interface EffectDisposition {
+kind: "effect-disposition"
+format: Format
+runId: string
+opId: string
+attemptId: string
+effect: ("denied" | "none")
+evidenceDigest: string
+}
 export interface BudgetObservation {
 kind: "budget-observation"
 format: Format
+observation: (ReadObservation | AdmissionRefused | CachedToLive | Reservation | Release | Debit | TelemetryFault | TelemetryRecovered)
+opId?: string
+}
 /**
- * Position in the ordered budget-observation sequence, ordered against settlements and sibling usage (section 6.4).
+ * The transition from cached to live accounting; replay applies the live ledger only to new work after it (section 6.4).
+ */
+export interface CachedToLive {
+kind: "cached-to-live"
+/**
+ * Position in the ordered observation sequence visible to the script (section 6.4).
  */
 order: number
+}
+export interface Reservation {
+kind: "reservation"
 /**
- * The operation the observation is associated with, where one applies (a refused call has an observation but no dispatch/settle).
+ * Position in the ordered observation sequence visible to the script (section 6.4).
  */
+order: number
+treeId: string
+runId: string
+opId: string
+amount: (number | null)
+}
+export interface Release {
+kind: "release"
+/**
+ * Position in the ordered observation sequence visible to the script (section 6.4).
+ */
+order: number
+treeId: string
+runId: string
+opId: string
+amount: number
+}
+export interface Debit {
+kind: "debit"
+/**
+ * Position in the ordered observation sequence visible to the script (section 6.4).
+ */
+order: number
+source: string
+counter: number
+amount: number
+evidenceRef: string
+runId?: string
 opId?: string
-observation: ObservationBody
+}
+export interface TelemetryFault {
+kind: "telemetry-fault"
+/**
+ * Position in the ordered observation sequence visible to the script (section 6.4).
+ */
+order: number
+source: string
+faultId: string
+}
+export interface TelemetryRecovered {
+kind: "telemetry-recovered"
+/**
+ * Position in the ordered observation sequence visible to the script (section 6.4).
+ */
+order: number
+source: string
+counter: number
+amount: number
+evidenceRef: string
+runId?: string
+opId?: string
+faultId: string
+}
+export interface HumanDecision {
+kind: "human-decision"
+format: Format
+approval: Approval
+}
+export interface Pending {
+kind: "pending"
+runId: string
+/**
+ * The suspended operation id; repeat delivery of a recorded decision cannot start it twice (section 9.3).
+ */
+opId: string
+/**
+ * The exact revision the pending item was raised under (section 6.1).
+ */
+revision: string
+target: (Question | Gate)
+/**
+ * The evidence so far, shown on the card (section 9.2).
+ */
+evidence: (string | number | boolean | null | JsonValue1[] | {
+[k: string]: JsonValue1
+})
+}
+export interface Question {
+kind: "needs-input"
+/**
+ * The question a worker submitted through its step-bound callback (section 9.3).
+ */
+question: string
+}
+export interface Gate {
+kind: "approval-gate"
+/**
+ * The policy approval gate identity that pauses only its gated work (section 9.3).
+ */
+gateId: string
+}
+export interface Answer {
+kind: "decision"
+decision: "answer"
+runId: string
+opId: string
+/**
+ * The exact revision the decision is bound to; a stale revision leaves the gate pending (section 9.3).
+ */
+revision: string
+/**
+ * The separate trusted interactive human identity bound to this connection; a nonhuman attempt leaves the gate pending (section 9.3).
+ */
+humanIdentity: string
+/**
+ * Digest binding the decision to the run capability; not the capability bytes (section 8.1).
+ */
+runCapabilityDigest: string
+target: Question
+/**
+ * Any JSON value.
+ */
+answer: (string | number | boolean | null | JsonValue1[] | {
+[k: string]: JsonValue1
+})
+}
+export interface GateDecision {
+kind: "decision"
+decision: ("approve" | "deny")
+runId: string
+opId: string
+/**
+ * The exact revision the decision is bound to; a stale revision leaves the gate pending (section 9.3).
+ */
+revision: string
+/**
+ * The separate trusted interactive human identity bound to this connection; a nonhuman attempt leaves the gate pending (section 9.3).
+ */
+humanIdentity: string
+/**
+ * Digest binding the decision to the run capability; not the capability bytes (section 8.1).
+ */
+runCapabilityDigest: string
+target: Gate
 }

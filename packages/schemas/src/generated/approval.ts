@@ -8,56 +8,14 @@
 export type Approval = ({
 kind: ("pending" | "decision")
 } & (Pending | Decision))
-/**
- * The pending question (needs-input) or policy gate (approval-gate) the record is bound to.
- */
-export type Target = ({
-kind: "needs-input"
-/**
- * The question a worker submitted through its step-bound callback (section 9.3).
- */
-question: string
-} | {
-kind: "approval-gate"
-/**
- * The policy approval gate identity that pauses only its gated work (section 9.3).
- */
-gateId: string
-})
+export type Target = (Question | Gate)
 /**
  * Any JSON value.
  */
 export type JsonValue = (string | number | boolean | null | JsonValue[] | {
 [k: string]: JsonValue
 })
-export type Decision = {
-kind: "decision"
-/**
- * answer resolves a needs-input question; approve/deny resolves an approval gate (a denied gate returns null with approval-denied).
- */
-decision: ("answer" | "approve" | "deny")
-runId: string
-opId: string
-/**
- * The exact revision the decision is bound to; a stale revision leaves the gate pending (section 9.3).
- */
-revision: string
-/**
- * The separate trusted interactive human identity bound to this connection; a nonhuman attempt leaves the gate pending (section 9.3).
- */
-humanIdentity: string
-/**
- * Digest binding the decision to the run capability; not the capability bytes (section 8.1).
- */
-runCapabilityDigest: string
-target: Target
-/**
- * Any JSON value.
- */
-answer?: (string | number | boolean | null | JsonValue[] | {
-[k: string]: JsonValue
-})
-}
+export type Decision = (Answer | GateDecision)
 
 export interface Pending {
 kind: "pending"
@@ -77,4 +35,62 @@ target: Target
 evidence: (string | number | boolean | null | JsonValue[] | {
 [k: string]: JsonValue
 })
+}
+export interface Question {
+kind: "needs-input"
+/**
+ * The question a worker submitted through its step-bound callback (section 9.3).
+ */
+question: string
+}
+export interface Gate {
+kind: "approval-gate"
+/**
+ * The policy approval gate identity that pauses only its gated work (section 9.3).
+ */
+gateId: string
+}
+export interface Answer {
+kind: "decision"
+decision: "answer"
+runId: string
+opId: string
+/**
+ * The exact revision the decision is bound to; a stale revision leaves the gate pending (section 9.3).
+ */
+revision: string
+/**
+ * The separate trusted interactive human identity bound to this connection; a nonhuman attempt leaves the gate pending (section 9.3).
+ */
+humanIdentity: string
+/**
+ * Digest binding the decision to the run capability; not the capability bytes (section 8.1).
+ */
+runCapabilityDigest: string
+target: Question
+/**
+ * Any JSON value.
+ */
+answer: (string | number | boolean | null | JsonValue[] | {
+[k: string]: JsonValue
+})
+}
+export interface GateDecision {
+kind: "decision"
+decision: ("approve" | "deny")
+runId: string
+opId: string
+/**
+ * The exact revision the decision is bound to; a stale revision leaves the gate pending (section 9.3).
+ */
+revision: string
+/**
+ * The separate trusted interactive human identity bound to this connection; a nonhuman attempt leaves the gate pending (section 9.3).
+ */
+humanIdentity: string
+/**
+ * Digest binding the decision to the run capability; not the capability bytes (section 8.1).
+ */
+runCapabilityDigest: string
+target: Gate
 }

@@ -1,91 +1,117 @@
-// The on-disk run-registry format and reader seam (spec 8.1).
-//
-// Run state lives at `<work root>/runs/<run id>/`. Clients discover runs through
-// this registry and then talk to the supervisor over authenticated IPC; the
-// registry supplies DISCOVERY METADATA ONLY and never any bearer material (a
-// public client cannot recover an owner capability from a run id, spec 8.1). The
-// transport/registry primitives (W2-IPC) implement these interfaces; `afw gc`
-// (W4-CLI) reads the lifecycle to avoid collecting an active run. The path helpers
-// derive everything from a passed `workRoot`, so no machine-specific absolute path
-// is ever embedded (AGENTS.md). PURE TypeScript apart from `node:path`.
-
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import * as path from "node:path";
+import { isRunId, parseRegistryEntry, serializeRegistryEntry } from "@afw/schemas";
+import type { RunRegistryEntry, RunRegistryStatus } from "@afw/schemas";
+import { tryAcquireRunLock } from "../supervisor/run-lock.ts";
 
-/** The directory under the work root that holds every run's state (spec 8.1). */
+export type { RunRegistryEntry };
+export type RunLifecycle = RunRegistryStatus;
 export const RUN_REGISTRY_DIRNAME = "runs";
-
-/** The registry entry file name inside a run directory (discovery metadata only). */
 export const RUN_REGISTRY_ENTRY_FILENAME = "registry.json";
+export const GC_PROTECTED_LIFECYCLES = ["created", "running", "paused", "awaiting-input", "awaiting-reconciliation"] as const;
 
-/**
- * A run's lifecycle state, as the registry records it for discovery and for the
- * `gc` eligibility re-check (spec 10: never collect a running, paused or
- * awaiting-reconciliation run).
- */
-export type RunLifecycle =
-  | "created"
-  | "running"
-  | "paused"
-  | "awaiting-input"
-  | "awaiting-reconciliation"
-  | "completed"
-  | "failed"
-  | "cancelled";
-
-/**
- * One on-disk registry entry: discovery metadata only. It carries the control
- * address a same-user client connects to, but DELIBERATELY no capability, token or
- * other bearer material (spec 8.1).
- */
-export interface RunRegistryEntry {
-  readonly runId: string;
-  /** The entrypoint the run was created for (for the progress card and `watch`). */
-  readonly entrypoint: string;
-  /** The current lifecycle state. */
-  readonly lifecycle: RunLifecycle;
-  /** The IPC discovery address for reaching the owning supervisor. */
-  readonly controlAddress: string;
-  /** Creation and last-update timestamps (ISO-8601; written by the supervisor). */
-  readonly createdAt: string;
-  readonly updatedAt: string;
+/** Unknown future lifecycles also stay protected. */
+export function isGcProtected(lifecycle: unknown): boolean {
+  return lifecycle !== "completed" && lifecycle !== "failed" && lifecycle !== "cancelled";
 }
 
-/** The lifecycle states at which `afw gc` must never collect a run (spec 10). */
-export const GC_PROTECTED_LIFECYCLES: readonly RunLifecycle[] = [
-  "created",
-  "running",
-  "paused",
-  "awaiting-input",
-  "awaiting-reconciliation",
-];
-
-/** True when a run in this lifecycle state is protected from `gc` (spec 10). */
-export function isGcProtected(lifecycle: RunLifecycle): boolean {
-  return GC_PROTECTED_LIFECYCLES.includes(lifecycle);
+function child(parent: string, segment: string): string {
+  const location = path.resolve(parent, segment);
+  if (path.relative(parent, location) !== segment) throw new Error("invalid run registry path");
+  const stat = lstatSync(location, { throwIfNoEntry: false });
+  if (stat && (stat.isSymbolicLink() || path.relative(location, realpathSync(location)) !== "")) {
+    throw new Error("redirected run registry path");
+  }
+  return location;
 }
 
-/** The directory holding one run's state: `<work root>/runs/<run id>/`. */
+export function registryRoot(workRoot: string): string {
+  const absolute = path.resolve(workRoot);
+  const root = lstatSync(absolute, { throwIfNoEntry: false }) ? realpathSync(absolute) : absolute;
+  return child(root, RUN_REGISTRY_DIRNAME);
+}
 export function runDir(workRoot: string, runId: string): string {
-  return path.join(workRoot, RUN_REGISTRY_DIRNAME, runId);
+  if (!isRunId(runId)) throw new Error("invalid run id: expected one portable directory component");
+  return child(registryRoot(workRoot), runId);
 }
-
-/** The absolute path of one run's registry entry file. */
 export function runRegistryEntryPath(workRoot: string, runId: string): string {
-  return path.join(runDir(workRoot, runId), RUN_REGISTRY_ENTRY_FILENAME);
+  return child(runDir(workRoot, runId), RUN_REGISTRY_ENTRY_FILENAME);
 }
 
-/** The read seam over the on-disk run registry (discovery metadata only). */
 export interface RunRegistryReader {
-  /** List every discoverable run, most-recent first is not guaranteed. */
   list(): Promise<readonly RunRegistryEntry[]>;
-  /** Read one run's entry, or `undefined` when it is absent. */
   get(runId: string): Promise<RunRegistryEntry | undefined>;
 }
-
-/** The write seam over the on-disk run registry (the supervisor owns writes). */
 export interface RunRegistryWriter {
-  /** Create or replace a run's entry (durably). */
   put(entry: RunRegistryEntry): Promise<void>;
-  /** Remove a run's entry (used by `gc` after a re-checked eligibility, spec 10). */
-  remove(runId: string): Promise<void>;
+  removeIfTerminal(runId: string): Promise<boolean>;
+}
+
+/** Discovery metadata. Every replacement and final collection decision holds the run lock. */
+export class RunRegistry implements RunRegistryReader, RunRegistryWriter {
+  constructor(private readonly workRoot: string) {}
+
+  async get(id: string): Promise<RunRegistryEntry | undefined> {
+    const file = runRegistryEntryPath(this.workRoot, id);
+    try {
+      return parseRegistryEntry(readFileSync(file, "utf8"), id);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw err;
+    }
+  }
+
+  async list(): Promise<RunRegistryEntry[]> {
+    const root = registryRoot(this.workRoot);
+    if (!lstatSync(root, { throwIfNoEntry: false })) return [];
+    const entries: RunRegistryEntry[] = [];
+    for (const dir of readdirSync(root, { withFileTypes: true })) {
+      if (!dir.isDirectory() || !isRunId(dir.name)) continue;
+      const entry = await this.get(dir.name);
+      if (entry) entries.push(entry);
+    }
+    return entries;
+  }
+
+  async put(entry: RunRegistryEntry): Promise<void> {
+    const body = serializeRegistryEntry(entry);
+    const dir = runDir(this.workRoot, entry.runId);
+    mkdirSync(dir, { recursive: true });
+    const release = tryAcquireRunLock(dir);
+    if (!release) throw new Error("run registry is busy");
+    try {
+      const file = runRegistryEntryPath(this.workRoot, entry.runId);
+      const temp = file + "." + randomUUID() + ".tmp";
+      const fd = openSync(temp, "wx", 0o600);
+      try {
+        try {
+          writeFileSync(fd, body);
+          fsyncSync(fd);
+        } finally { closeSync(fd); }
+        renameSync(temp, file);
+        if (process.platform !== "win32") {
+          const directory = openSync(dir, "r");
+          try { fsyncSync(directory); } finally { closeSync(directory); }
+        }
+      } catch (err) {
+        if (lstatSync(temp, { throwIfNoEntry: false })) unlinkSync(temp);
+        throw err;
+      }
+    } finally { release(); }
+  }
+
+  async removeIfTerminal(id: string): Promise<boolean> {
+    const dir = runDir(this.workRoot, id);
+    if (!lstatSync(dir, { throwIfNoEntry: false })) return false;
+    const release = tryAcquireRunLock(dir);
+    if (!release) return false;
+    try {
+      const current = await this.get(id);
+      if (!current || isGcProtected(current.lifecycle)) return false;
+      unlinkSync(runRegistryEntryPath(this.workRoot, id));
+      return true;
+    } finally { release(); }
+  }
 }

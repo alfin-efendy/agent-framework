@@ -128,7 +128,7 @@ describe("the portable hook: one PreToolUse command over one shared implementati
     const pre = (hooksConfig["hooks"] as Record<string, unknown[]>)["PreToolUse"];
     expect(Array.isArray(pre)).toBe(true);
     expect(pre).toHaveLength(1);
-    const command = String(((pre![0] as { hooks: { command: string }[] }).hooks[0]).command);
+    const command = String(((pre![0] as { hooks: { command: string }[] }).hooks[0])?.command);
     expect(command).toContain("hooks/deny-outside-worktree.mjs");
     const hookFile = join(PORTABLE, "hooks", "deny-outside-worktree.mjs");
     expect(existsSync(hookFile) && statSync(hookFile).isFile()).toBe(true);

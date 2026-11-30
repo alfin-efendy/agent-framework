@@ -280,8 +280,9 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
       expect(receipt.outcome).toBe("fail");
       expect(receipt.evidenceLevel).toBe("failed");
       expect(receipt.digest).toBe(expectedDigest);
-      // The receipt validates as a journal checkerReceipt.
-      expect(isValidCheckerReceipt(receipt)).toBe(true);
+      // Preserve the failure for inspection. It cannot authorize completed work.
+      expect(validReconciliation(receipt, "blocked")).toBe(true);
+      expect(validReconciliation(receipt, "done")).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -336,7 +337,7 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
       const run = runChecker(["--input", input, "--artifact", artifact]);
       expect(run.status).toBe(0);
       const receipt = JSON.parse(run.stdout);
-      expect(isValidCheckerReceipt(receipt)).toBe(true);
+      expect(validReconciliation(receipt, "done")).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -352,11 +353,12 @@ function writeTmpJson(dir: string, name: string, value: unknown): string {
 
 /** A reconcile-done journal record embeds the checker receipt; validating it
  *  proves the receipt shape matches the runtime's expected contract. */
-function isValidCheckerReceipt(receipt: unknown): boolean {
+function validReconciliation(receipt: unknown, resolution: "blocked" | "done"): boolean {
   const record = {
     kind: "reconcile",
     opId: "op-1",
-    resolution: "done",
+    resolution,
+    ...(resolution === "blocked" && { reason: "checker failed" }),
     receipt: { branch: "afw/run-1", commit: "c1", checkerReceipt: receipt },
     backendHandle: "handle-1",
   };

@@ -1,12 +1,5 @@
-// The pure runtime seams every later wave composes against (spec section 1 of the
-// Phase-1 plan: "Pure runtime seams", published by W1-CONTRACTS).
-//
-// Everything re-exported here is PURE TypeScript with NO import of the generated
-// `@afw/schemas` types, so this task and W1-SCHEMAS build in parallel without
-// importing each other. Where a seam's shape must agree with a schema (the journal
-// record, the grant, the commit receipt, the IPC messages), it is defined
-// independently and the wave-1 gate checks agreement. The concrete implementations
-// land in later waves and are injected at the composition root (W4-INT).
+// Runtime contracts shared at the package boundary. Wire-facing declarations
+// reuse the canonical schema package. OS transports are supplied at composition.
 
 // Fixed limits (sandbox / budget / scheduler agree on these).
 export { MAX_NESTING_DEPTH, PER_TREE_AGENT_CAP, MAX_GROUP_ITEMS } from "./limits.ts";
@@ -16,10 +9,12 @@ export {
   RECOVERY_UNAVAILABLE,
   hasOperationRecovery,
   hasProviderKey,
+  matchesBackendHandle,
 } from "./backend-handle.ts";
 export type {
   BackendHandle,
   BackendHandleKind,
+  OperationBinding, DispatchRecovery, OperationLookup, OperationLookupResult,
   RecoveryMapping,
   DispatchContext,
 } from "./backend-handle.ts";
@@ -30,6 +25,7 @@ export type {
   BrokeredCallbackKind,
   BrokeredToolDescriptor,
   BrokeredMount,
+  BrokerAuthority,
 } from "./broker.ts";
 
 // The journal-writer/reader seam.
@@ -42,6 +38,7 @@ export type {
   AdmissionDecision,
   AdmissionRefusal,
   BudgetMode,
+  BudgetObservation, BudgetOperation, AdmissionOptions, AdmissionStore, SourceReading,
 } from "./admission.ts";
 
 // The supervisor-owned commit service and writer verification.
@@ -55,6 +52,7 @@ export type {
   CandidateCapture,
   VerificationVerdict,
   CommitReceipt,
+  CheckerEvidence, ValidatedPayload, PublishedCandidate,
   PublishOutcome,
   MergeRequest,
   MergeOutcome,
@@ -64,7 +62,9 @@ export type {
 // (spec §13.1); wave-2 write sites import it directly from there.
 
 // The authenticated local control channel (IPC).
+export { receiveIpcRequest } from "./ipc.ts";
 export type {
+  IpcPresentation, IpcAuthority, IpcRequestChannel, IpcRequestContext,
   IpcClientTransport,
   IpcServerTransport,
   IpcRequest,
@@ -79,6 +79,7 @@ export type {
 
 // The on-disk run registry.
 export {
+  RunRegistry,
   RUN_REGISTRY_DIRNAME,
   RUN_REGISTRY_ENTRY_FILENAME,
   GC_PROTECTED_LIFECYCLES,
@@ -92,3 +93,6 @@ export type {
   RunRegistryReader,
   RunRegistryWriter,
 } from "./run-registry.ts";
+
+export { WorkerBroker } from "./broker.ts";
+export { JournalAdmissionStore, SharedAdmissionAuthority, replayBudgetObservations } from "./budget-authority.ts";

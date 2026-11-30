@@ -31,6 +31,8 @@
 // (the test double in unit tests; the real Job Object boundary on the Windows
 // acceptance runner, task T11).
 
+import { isRunId } from "@afw/schemas";
+import { registryRoot, runDir } from "../contracts/run-registry.ts";
 import {
   closeSync,
   existsSync,
@@ -46,6 +48,7 @@ import * as os from "node:os";
 import { createHash } from "node:crypto";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import type { ErrorEnvelope, JournalRecord } from "@afw/schemas";
+import { isDeepStrictEqual } from "node:util";
 import {
   runSandbox,
   type AgentCall,
@@ -358,7 +361,7 @@ export class Supervisor {
   constructor(opts: SupervisorOptions) {
     this.opts = opts;
     this.worktrees = new WorktreeManager(opts.gitRunner);
-    mkdirSync(path.join(opts.workRoot, "runs"), { recursive: true });
+    mkdirSync(registryRoot(opts.workRoot), { recursive: true });
     mkdirSync(path.join(opts.workRoot, "worktrees"), { recursive: true });
   }
 
@@ -383,7 +386,7 @@ export class Supervisor {
 
   /** Allocate a collision-safe run id by scanning durable state and claiming a dir. */
   private allocateRunDir(): { runId: string; dir: string } {
-    const runsRoot = path.join(this.opts.workRoot, "runs");
+    const runsRoot = registryRoot(this.opts.workRoot);
     mkdirSync(runsRoot, { recursive: true });
     let maxIndex = 0;
     try {
@@ -396,7 +399,7 @@ export class Supervisor {
     }
     for (let attempt = 0; attempt < 10_000; attempt++) {
       const runId = `run-${String(maxIndex + 1 + attempt).padStart(4, "0")}`;
-      const dir = path.join(runsRoot, runId);
+      const dir = runDir(this.opts.workRoot, runId);
       try {
         // Exclusive create: two concurrent supervisors cannot claim the same id.
         mkdirSync(dir, { recursive: false });
@@ -420,16 +423,16 @@ export class Supervisor {
   }
 
   private capabilityPath(runId: string): string {
-    return path.join(this.opts.workRoot, "runs", runId, "capability.json");
+    return path.join(runDir(this.opts.workRoot, runId), "capability.json");
   }
   private ownerTokenPath(runId: string): string {
-    return path.join(this.opts.workRoot, "runs", runId, "control", "owner.token");
+    return path.join(runDir(this.opts.workRoot, runId), "control", "owner.token");
   }
   private requestPath(runId: string): string {
-    return path.join(this.opts.workRoot, "runs", runId, "request.json");
+    return path.join(runDir(this.opts.workRoot, runId), "request.json");
   }
   private receiptPath(runId: string, opId: string): string {
-    return path.join(this.opts.workRoot, "runs", runId, "receipts", `${opId}.json`);
+    return path.join(runDir(this.opts.workRoot, runId), "receipts", `${opId}.json`);
   }
 
   /**
@@ -444,12 +447,12 @@ export class Supervisor {
   ): Promise<RunResult> {
     let runId: string;
     let dir: string;
-    if (request.runId) {
+    if (request.runId !== undefined) {
       runId = request.runId;
-      if (runId === "." || runId === ".." || /[\\/:\x00]/.test(runId)) {
+      if (!isRunId(runId)) {
         throw controlError("invalid-run-id", "the run id must be a single path component", "provide a local run id");
       }
-      dir = path.join(this.opts.workRoot, "runs", runId);
+      dir = runDir(this.opts.workRoot, runId);
       mkdirSync(dir, { recursive: true });
     } else {
       ({ runId, dir } = this.allocateRunDir());
@@ -459,7 +462,7 @@ export class Supervisor {
       if (existsSync(this.requestPath(runId))) {
         throw controlError("run-exists", "the run already exists", "resume the existing run or use a fresh run id");
       }
-      return await this.execute(runId, dir, request, projectPolicy, replay, false);
+      return await this.execute(runId, dir, request, projectPolicy, replay, false, release);
     } finally {
       release();
     }
@@ -477,9 +480,12 @@ export class Supervisor {
 
   private async execute(
     runId: string, dir: string, request: RunRequest, projectPolicy: Grant | string,
-    replay: { records: JournalRecord[] } | undefined, sameRun: boolean,
+    replay: { records: JournalRecord[] } | undefined, sameRun: boolean, release: () => void,
   ): Promise<RunResult> {
     const journalPath = path.join(dir, "journal.jsonl");
+    if (replay) {
+      Journal.validateLegacyReplay(replay.records);
+    }
 
     const policyGrant = this.resolveProjectPolicy(projectPolicy);
     const requested = request.requestedGrant ?? request.callerGrant;
@@ -559,8 +565,8 @@ export class Supervisor {
       });
     }
 
-    const journal = new Journal(journalPath);
-    if (!replay) {
+    const journal = new Journal(journalPath, undefined, release);
+    if (!sameRun) {
       const runOpen: JournalRecord = {
         kind: "run-open",
         runId,
@@ -1287,7 +1293,7 @@ export class Supervisor {
         blocked.add(opId);
         continue;
       }
-      const snapshotPath = path.join(this.opts.workRoot, "runs", runId, "reconciled", opId + ".json");
+      const snapshotPath = path.join(runDir(this.opts.workRoot, runId), "reconciled", opId + ".json");
       const snapshot = prior ? readJsonIfPresent<{ receipt: PersistedOpReceipt; position: number }>(snapshotPath) : undefined;
       const receipt = prior ? snapshot?.receipt : readJsonIfPresent<PersistedOpReceipt>(this.receiptPath(runId, opId));
       const expected = { opId, callIdentity: dispatch.callIdentity, branch: assigned.branch };
@@ -1297,7 +1303,10 @@ export class Supervisor {
       const schemaValid = receipt && Object.hasOwn(receipt, "value") &&
         (schema === undefined || validateAgainstAuthorSchema(schema, receipt.value).ok);
       const matchesSnapshot = !prior || (snapshot && snapshot.position === order.get(opId) &&
-        prior.reason === "Verified snapshot sha256 " + sha256(JSON.stringify(snapshot)));
+        prior.reason === "Verified snapshot sha256 " + sha256(JSON.stringify(snapshot)) &&
+        prior.backendHandle === snapshot.receipt.backendHandle && isDeepStrictEqual(prior.receipt, {
+          branch: snapshot.receipt.branch, commit: snapshot.receipt.commit, checkerReceipt: snapshot.receipt.checkerReceipt,
+        }));
       const matchesSettle = !normal || ((normal.branch === receipt?.branch || normal.branch === "refs/heads/" + receipt?.branch) &&
         normal.commit === receipt?.commit &&
         JSON.stringify(normal.value) === JSON.stringify(receipt?.value));
@@ -1355,7 +1364,7 @@ export class Supervisor {
         "present the run capability delivered at run creation",
       );
     }
-    const dir = path.join(this.opts.workRoot, "runs", runId);
+    const dir = runDir(this.opts.workRoot, runId);
     const persisted = readJsonIfPresent<PersistedRequest>(this.requestPath(runId));
     if (!persisted) {
       throw controlError(
@@ -1367,7 +1376,7 @@ export class Supervisor {
     const release = this.lock(runId, dir);
     try {
       const journalPath = path.join(dir, "journal.jsonl");
-      const records = new Journal(journalPath).readAll();
+      const records = new Journal(journalPath, undefined, release).readAll();
       const request: RunRequest = {
         script: persisted.script,
         scriptId: persisted.scriptId,
@@ -1383,7 +1392,7 @@ export class Supervisor {
         ...(persisted.childCredentialDigest ? { childCredentialDigest: persisted.childCredentialDigest } : {}),
         runId,
       };
-      return await this.execute(runId, dir, request, projectPolicy, { records }, true);
+      return await this.execute(runId, dir, request, projectPolicy, { records }, true, release);
     } finally {
       release();
     }
@@ -1405,7 +1414,7 @@ export class Supervisor {
     if (state) return this.renderObserved(state);
 
     // A fresh supervisor instance: render from durable state (the persisted report).
-    const report = readJsonIfPresent<DurableReport>(path.join(this.opts.workRoot, "runs", runId, "report.json"));
+    const report = readJsonIfPresent<DurableReport>(path.join(runDir(this.opts.workRoot, runId), "report.json"));
     if (!report) {
       throw controlError(
         "unknown-run",

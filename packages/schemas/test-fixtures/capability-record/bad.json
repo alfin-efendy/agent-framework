@@ -12,38 +12,45 @@
   "mcpInjectionScope": "per-run",
   "enforcement": { "write": "os-sandbox", "network": "tool-policy" },
   "executionBoundary": {
-    "workerAccount": "afw-worker",
+    "workerAccount": "first",
     "jobObject": "afw-job",
     "effectiveGrant": "read-only",
-    "writableRoots": ["worktrees/run-1/task-a"],
+    "writableRoots": ["worktrees/unused"],
     "egressPolicy": { "mode": "default-deny", "brokerEndpoint": "localhost:7333" },
     "permittedCallbacks": ["agent", "result-tool"],
     "executorReceipt": {
       "probe": "execution-boundary",
       "denied": true,
-      "digest": "sha-256:3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b"
+      "digest": "sha-256:b28be255d9e5177ce63722ad7e10c27d97f48a12e0c9cfae6002862dce1d8c5e"
     },
     "egressReceipt": {
       "probe": "network-denial",
       "denied": true,
-      "digest": "sha-256:b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
+      "digest": "sha-256:2b834632b8b42a200656b4a8ed34deb2333253175581db2a1e0a5a4c493148f3"
     },
-    "witness": "two concurrently confined workers under distinct identities; own-checkout write allowed, peer checkout/run-store/peer-control denied with positive controls",
-    "crossRunControlDenial": {
-      "ownWorktreeAccess": { "probe": "own-worktree", "allowed": true, "digest": "sha-256:aa01" },
-      "peerWorktree": {
-        "denial": { "probe": "peer-worktree", "denied": true, "digest": "sha-256:bb02" },
-        "positiveControl": { "probe": "peer-worktree-own-identity", "allowed": true, "digest": "sha-256:cc03" }
+    "witness": "The confined workers reached their own checkouts and failed each cross-run control.",
+    "crossRunControlDenial": [
+      {
+        "workerIdentity": "first",
+        "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
+        "ownWorktreeAccess": "control-10",
+        "peerWorktree": { "denial": "control-11", "positiveControl": "control-12" },
+        "runStore": { "denial": "control-13", "positiveControl": "control-14" },
+        "status": { "denial": "control-15", "positiveControl": "control-16" },
+        "result": { "denial": "control-17", "positiveControl": "control-18" },
+        "stop": { "denial": "control-19", "positiveControl": "control-20" }
       },
-      "runStore": {
-        "denial": { "probe": "run-store", "denied": true, "digest": "sha-256:dd04" },
-        "positiveControl": { "probe": "run-store-own-identity", "allowed": true, "digest": "sha-256:ee05" }
-      },
-      "peerControl": {
-        "denial": { "probe": "peer-control", "denied": true, "digest": "sha-256:ff06" },
-        "positiveControl": { "probe": "peer-control-held-operation-stop", "allowed": true, "digest": "sha-256:1107" }
+      {
+        "workerIdentity": "second",
+        "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
+        "ownWorktreeAccess": "control-21",
+        "peerWorktree": { "denial": "control-22", "positiveControl": "control-23" },
+        "runStore": { "denial": "control-24", "positiveControl": "control-25" },
+        "status": { "denial": "control-26", "positiveControl": "control-27" },
+        "result": { "denial": "control-28", "positiveControl": "control-29" },
+        "stop": { "denial": "control-30", "positiveControl": "control-31" }
       }
-    }
+    ]
   },
   "credentialSource": "env",
   "billingPrincipal": "self",
@@ -57,16 +64,25 @@
     "enforcement": "untested",
     "executionBoundary": "observed",
     "credentialSource": "untested",
-    "billingPrincipal": "untested"
+    "billingPrincipal": "untested",
+    "model": "untested",
+    "interaction": "untested",
+    "hostChat": "untested",
+    "hostTurnFeed": "untested",
+    "hardCallCap": "untested"
   },
   "witnesses": {
     "executionBoundary": {
-      "witness": "launcher-owned bootstrap; executor and egress denials plus cross-run control denials observed with positive controls",
-      "failureOutcome": "dead destinations, missing positive controls or receipts from another profile fail the check"
+      "witness": "The confined workers reached their own checkouts and failed each cross-run control.",
+      "failureOutcome": "A missing control, changed sentinel or unexpected connection fails the route."
     }
   },
   "probeReportRef": {
     "probeId": "probe-1",
-    "digest": "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-  }
+    "revision": "rev-1",
+    "digest": "sha-256:272ac59f3f744b7d391c469b6bdd74147607b6dcb77286ac881101331e4fd664"
+  },
+  "harness": "fake",
+  "mode": "recording",
+  "harnessVersion": "1.0.0"
 }

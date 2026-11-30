@@ -10,6 +10,7 @@
 // never `-B`) and simulates the tree, keeping the unit offline. The real
 // `git`-backed runner is the one used on the Windows acceptance runner (T11).
 
+import { isRunId } from "@afw/schemas";
 import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import type { WorktreeBinding } from "./drivers/types.ts";
@@ -77,7 +78,7 @@ function pathPresent(location: string): boolean {
 }
 
 function worktreeLocation(opts: CreateWorktreeOptions): { checkout: string; branch: string } {
-  assertSingleComponent(opts.runId, "runId");
+  if (!isRunId(opts.runId)) throw new Error("runId must be a single path component");
   assertSingleComponent(opts.task, "task");
   const root = path.resolve(opts.worktreesRoot);
   const canonicalRoot = realpathSync(root);

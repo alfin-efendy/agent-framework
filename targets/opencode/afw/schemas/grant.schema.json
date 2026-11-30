@@ -1,9 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Grant",
+  "$defs": { "minimum": { "type": "string", "enum": ["none", "tool-policy", "os-sandbox"] } },
   "description": "Validates a resolved grant (section 7.6): a level plus the tool allow/deny, the network mode, and the per-permission required-enforcement minima. A grant is never a bare level; the enforcement field is the Phase-1 addition that binds each permission to the strongest required minimum (none < tool-policy < os-sandbox) observed on the selected route.",
   "type": "object",
-  "required": ["level", "tools", "network", "enforcement"],
+  "required": ["level", "tools", "network"],
   "properties": {
     "level": {
       "type": "string",
@@ -35,10 +36,14 @@
     "enforcement": {
       "type": "object",
       "minProperties": 1,
-      "additionalProperties": {
-        "type": "string",
-        "enum": ["none", "tool-policy", "os-sandbox"]
+      "properties": {
+        "delegation": { "$ref": "#/$defs/minimum" },
+        "filesystem": { "$ref": "#/$defs/minimum" },
+        "network": { "$ref": "#/$defs/minimum" },
+        "tool": { "$ref": "#/$defs/minimum" },
+        "write": { "$ref": "#/$defs/minimum" }
       },
+      "additionalProperties": false,
       "description": "Per-permission required-enforcement minima. Each key names a permission (e.g. write, delegation, network) and maps to the strongest required minimum across the inputs, in the order none < tool-policy < os-sandbox (section 7.6). A tool-policy denial cannot attest to an os-sandbox minimum; the required minimum must be observed on the selected route before dispatch."
     }
   },

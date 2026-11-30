@@ -16,6 +16,7 @@ import * as instructionContract from "./checks/instruction-contract.ts";
 import * as forbiddenNames from "./checks/forbidden-names.ts";
 import * as lineEndings from "./checks/line-endings.ts";
 import * as riskScan from "./checks/risk-scan.ts";
+import * as typecheck from "./checks/typecheck.ts";
 import * as buildDrift from "./checks/build-drift.ts";
 
 function asCheck(mod: {
@@ -44,6 +45,7 @@ export const CHECKS: Check[] = [
   asCheck(lineEndings),
   asCheck(riskScan),
   asCheck(buildDrift),
+  asCheck(typecheck),
 ];
 
 /** Canonical check ids, in order. */

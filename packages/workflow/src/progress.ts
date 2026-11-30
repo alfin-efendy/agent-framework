@@ -10,7 +10,7 @@
 // names.
 
 import { validate, formatErrors } from "@afw/schemas";
-import type { ProgressCard } from "@afw/schemas";
+import type { Approval, Budget, ProgressCard } from "@afw/schemas";
 
 export type { ProgressCard };
 
@@ -43,6 +43,9 @@ export interface ProgressInput {
   readonly budget: Record<string, unknown> | null;
   readonly worktrees: readonly string[];
   readonly blockedCount: number;
+  readonly plan?: ProgressCard["plan"];
+  readonly pendingItem?: ProgressCard["pendingItem"];
+  readonly standaloneLedger?: ProgressCard["standaloneLedger"];
 }
 
 /**
@@ -51,6 +54,13 @@ export interface ProgressInput {
  * to a caller.
  */
 export function renderProgressCard(input: ProgressInput): ProgressCard {
+  const ledger = input.standaloneLedger;
+  if (ledger !== undefined) {
+    const balance = ledger.total === null ? null : Math.max(0, ledger.total - ledger.spent);
+    if (ledger.remaining !== balance) {
+      throw new Error("standalone ledger remaining does not match its total and spent");
+    }
+  }
   const card: ProgressCard = {
     runId: input.runId,
     entrypoint: input.entrypoint,
@@ -66,10 +76,55 @@ export function renderProgressCard(input: ProgressInput): ProgressCard {
     budget: input.budget,
     worktrees: [...input.worktrees],
     blockedCount: input.blockedCount,
+    ...(ledger === undefined ? {} : { standaloneLedger: { ...ledger } }),
+    ...(input.pendingItem === undefined ? {} : { pendingItem: { ...input.pendingItem } }),
+    ...(input.plan === undefined ? {} : { plan: structuredClone(input.plan) }),
   };
   const result = validate("progress", card);
   if (!result.ok) {
     throw new Error(`refusing to return an invalid progress card: ${formatErrors(result.errors)}`);
   }
   return card;
+}
+
+/** The snapshot of durable state selected by the supervisor for this status request. */
+export interface DurableProgressState {
+  readonly runId: string;
+  readonly pending?: Approval;
+  readonly ledger?: Budget;
+}
+
+export function renderDurableProgressCard(
+  input: Omit<ProgressInput, "pendingItem" | "standaloneLedger" | "budget">,
+  snapshot: DurableProgressState,
+): ProgressCard {
+  if (snapshot.runId !== input.runId) throw new Error("progress snapshot belongs to a different run");
+  const { pending, ledger } = snapshot;
+  let pendingItem: ProgressCard["pendingItem"];
+  if (pending !== undefined) {
+    const checked = validate("approval", pending);
+    if (!checked.ok) throw new Error(formatErrors(checked.errors));
+    if (pending.kind !== "pending" || pending.runId !== input.runId) {
+      throw new Error("progress requires a pending item from this run");
+    }
+    pendingItem = {
+      ...pending.target, opId: pending.opId, revision: pending.revision, evidenceSoFar: structuredClone(pending.evidence),
+    };
+  }
+
+  let budget: ProgressInput["budget"] = null;
+  let standaloneLedger: ProgressCard["standaloneLedger"];
+  if (ledger !== undefined) {
+    const checked = validate("budget", ledger);
+    if (!checked.ok) throw new Error(formatErrors(checked.errors));
+    const balance = ledger.total === null
+      ? { total: null, spent: ledger.spent, remaining: null }
+      : { total: ledger.total, spent: ledger.spent, remaining: Math.max(0, ledger.total - ledger.spent) };
+    budget = { mode: ledger.mode, ...balance, reserved: ledger.reserved };
+    if (ledger.outstandingSources.length) {
+      budget["fault"] = ledger.mode === "standalone" ? "telemetry-unknown" : "telemetry-incomplete";
+    }
+    if (ledger.mode === "standalone") standaloneLedger = { mode: "standalone", ...balance };
+  }
+  return renderProgressCard({ ...input, budget, pendingItem, standaloneLedger });
 }

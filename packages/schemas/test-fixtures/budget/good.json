@@ -5,16 +5,21 @@
   "spent": 120,
   "reserved": 40,
   "turnIdentity": "turn-1",
-  "sources": [
-    { "sourceId": "host", "lastCounter": 80 },
-    { "sourceId": "worker-a", "lastCounter": 40 }
-  ],
+  "outstandingSources": [],
+  "sources": [{"sourceId": "host", "lastCounter": 80}, {"sourceId": "worker", "lastCounter": 40, "runId": "run", "opId": "task"}],
   "observations": [
-    { "kind": "read", "order": 0, "metric": "spent", "value": 120 },
-    { "kind": "read", "order": 1, "metric": "remaining", "value": 880 },
-    { "kind": "reservation", "order": 2, "amount": 40, "source": "worker-b" },
-    { "kind": "debit", "order": 3, "amount": 40, "source": "worker-b" },
-    { "kind": "cached-to-live", "order": 4 },
-    { "kind": "admission-refused", "order": 5, "reason": "budget-exhausted" }
+    {"kind": "debit", "order": 0, "source": "host", "counter": 80, "amount": 80, "evidenceRef": "host-reading"},
+    {"kind": "reservation", "order": 1, "treeId": "tree", "runId": "run", "opId": "task", "amount": 80},
+    {
+      "kind": "debit",
+      "order": 2,
+      "source": "worker",
+      "runId": "run",
+      "opId": "task",
+      "counter": 40,
+      "amount": 40,
+      "evidenceRef": "worker-reading"
+    },
+    {"kind": "read", "order": 3, "metric": "remaining", "value": 880}
   ]
 }

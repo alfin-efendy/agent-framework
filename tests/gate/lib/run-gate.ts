@@ -13,7 +13,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import type { CapabilityRecord, GateReport } from "@afw/schemas";
+import type { CapabilityRecord, Phase0GateReport } from "@afw/schemas";
 import { capabilityTemplates } from "@afw/workflow";
 import { GATE_IDS } from "../../acceptance/lib/types.ts";
 import type { GateId, GateResult, Outcome } from "../../acceptance/lib/types.ts";
@@ -68,7 +68,7 @@ export interface GateExecution {
   /** The per-gate report lines + the independent-verification line. */
   readonly lines: string[];
   /** The assembled report (present when a structurally valid handoff was supplied). */
-  readonly report?: GateReport;
+  readonly report?: Phase0GateReport;
   /** Whether `gate-report.json` was written (only on an accepted, schema-valid sign-off). */
   readonly reportWritten: boolean;
   /** The review decision (accepted only for an independent, fresh, pass review). */
@@ -164,7 +164,7 @@ export async function executeGate(deps: GateDeps): Promise<GateExecution> {
 
   // 5. Assemble + schema-validate the report when a structurally valid handoff exists;
   //    refuse to emit an invalid report (fail closed).
-  let report: GateReport | undefined;
+  let report: Phase0GateReport | undefined;
   let reportValid = false;
   let schemaError = "";
   if (reviewDecision.record) {
@@ -227,7 +227,7 @@ export async function executeGate(deps: GateDeps): Promise<GateExecution> {
         outPath,
         `${JSON.stringify(
           {
-            keyedBy: ["driver", "version", "os", "policy"],
+            keyedBy: ["driver", "harness", "harnessVersion", "mode", "adapterVersion", "model", "hostOS", "policy"],
             totalKeys: Object.keys(set).length,
             filledFromSuites: merged.size,
             set,

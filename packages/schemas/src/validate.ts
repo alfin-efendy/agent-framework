@@ -11,8 +11,11 @@
 //   - `catalog`: entries are keyed by the `id`/`revision` pair, so two entries
 //     that share that pair are rejected as an ambiguous lookup key (section 4).
 
-import Ajv2020 from "ajv/dist/2020";
-import addFormats from "ajv-formats";
+import { createHash } from "node:crypto";
+import { budgetStateError } from "./budget-state.ts";
+import { gate1EvidenceError, routeEvidenceError } from "./evidence.ts";
+import type { JournalRecord } from "./types.ts";
+import { compileAuthorValidator } from "./author-validator.ts";
 import type { ErrorObject } from "ajv";
 import { assertSchemaKey, getValidator, type SchemaKey } from "./registry.ts";
 
@@ -50,15 +53,8 @@ function embeddedSchemaError(
   // invalid keyword value is rejected, but without the required-in-properties
   // style lint, which would reject a legitimate author contract that requires a
   // field it validates elsewhere.
-  const ajv = new Ajv2020({
-    strict: true,
-    strictRequired: false,
-    allErrors: true,
-    allowUnionTypes: true,
-  });
-  addFormats(ajv);
   try {
-    ajv.compile(schema as object | boolean);
+    compileAuthorValidator(schema);
     return undefined;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -126,6 +122,35 @@ export function validate(schemaId: SchemaKey, instance: unknown): ValidationResu
     extra = playbookContractErrors(instance);
   } else if (key === "catalog") {
     extra = catalogUniquenessErrors(instance);
+  }
+  if (key === "probe-report" || key === "gate-report") {
+    const error = key === "probe-report" ? routeEvidenceError(instance) : gate1EvidenceError(instance);
+    if (error) extra.push(syntheticError("evidenceBinding", "", error));
+  }
+  if (key === "budget") {
+    const error = budgetStateError(instance);
+    if (error) extra.push(syntheticError("budgetState", "", error));
+  }
+  if (key === "journal") {
+    const row = instance as JournalRecord;
+    if ("format" in row && row.kind === "dispatch" && "schema" in row.options) {
+      const error = embeddedSchemaError("options/schema", row.options.schema);
+      if (error) extra.push(error);
+    }
+    if ("format" in row && row.kind === "settle" && row.resultToolReceipt) {
+      const receipt = row.resultToolReceipt;
+      if (row.attemptId !== receipt.attemptId || ("value" in row &&
+          receipt.outputDigest !== createHash("sha256").update(JSON.stringify(row.value)).digest("hex"))) {
+        extra.push(syntheticError("receiptBinding", "/resultToolReceipt", "receipt differs from the accepted attempt or output"));
+      }
+    }
+    if ("format" in row && row.kind === "reconcile" && row.resolution === "done") {
+      const { receipt, publication } = row;
+      if ((["runId", "opId", "attemptId"] as const).some(key =>
+        row[key] !== receipt[key] || row[key] !== publication[key]) || publication.branch !== receipt.branch || publication.candidateId !== receipt.candidateId) {
+        extra.push(syntheticError("publicationBinding", "/publication", "publication and receipt must identify the same assigned candidate and attempt"));
+      }
+    }
   }
   return { ok: extra.length === 0, errors: extra };
 }

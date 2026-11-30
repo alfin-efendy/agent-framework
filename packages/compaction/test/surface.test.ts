@@ -12,6 +12,7 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+  bindCompactionStore,
   UnimplementedError,
   unimplemented,
   unimplementedRedactor,
@@ -26,6 +27,7 @@ import type {
   RedactionError,
   RedactionErrorCode,
   RedactionSink,
+  CaptureBinding,
   Capture,
   Projection,
   CompactionStore,
@@ -74,9 +76,9 @@ describe("@afw/compaction public surface", () => {
 
 describe("@afw/compaction stubs throw `unimplemented` (honest, not a fake pass)", () => {
   const handle: RawHandle = { handle: "h-0" };
-  const capability: RunCapability = { capabilityId: "cap-0" };
   const raw: RawBytes = new Uint8Array([1, 2, 3]);
-  const capture: Capture = { handle, raw };
+  const producer: CaptureBinding = { runId: "r", grant: { level: "workspace-write", network: "off", tools: { allow: ["read"], deny: [] } } };
+  const capture: Capture = { producer, handle, raw };
 
   it("the unimplemented() helper throws the marker", () => {
     expectUnimplemented(() => unimplemented("probe"));
@@ -86,13 +88,13 @@ describe("@afw/compaction stubs throw `unimplemented` (honest, not a fake pass)"
     expectUnimplemented(() => unimplementedRedactor.admitArgs({ safe: true }));
     const sink: RedactionSink = "journal";
     expectUnimplemented(() => unimplementedRedactor.project("evidence", sink));
-    expectUnimplemented(() => unimplementedRedactor.resolve(handle, capability));
+    expectUnimplemented(() => unimplementedRedactor.resolve(handle, unimplementedCompactionStore));
   });
 
   it("every CompactionStore method throws", () => {
     expectUnimplemented(() => unimplementedCompactionStore.capture(raw));
     expectUnimplemented(() => unimplementedCompactionStore.compact(capture));
-    expectUnimplemented(() => unimplementedCompactionStore.open(handle, capability));
+    expectUnimplemented(() => unimplementedCompactionStore.open(handle));
   });
 });
 
@@ -132,4 +134,27 @@ describe("@afw/compaction contract shapes are usable by composing code", () => {
     expect(r).toBe(unimplementedRedactor);
     expect(s).toBe(unimplementedCompactionStore);
   });
+});
+
+it("the bound store checks the current read authority against durable provenance on each lookup", () => {
+  const capability: RunCapability = { capabilityId: "c" };
+  const producer: CaptureBinding = { runId: "r", grant: { level: "workspace-write", network: "off", tools: { allow: ["read"], deny: [] } } };
+  const raw = Uint8Array.of(3);
+  const handle = { handle: "h" };
+  let stored: Capture | undefined;
+  let current = "workspace-write";
+  const store = bindCompactionStore({
+    capture(raw, producer) { return stored = { raw, producer, handle }; },
+    producer: id => id.handle === handle.handle ? stored?.producer : undefined,
+    open: () => raw,
+    compact: unimplementedCompactionStore.compact,
+  }, producer, capability, {
+    allowsRead: (presented, origin) => presented === capability && origin.runId === producer.runId && origin.grant.level === current,
+  });
+  const captured = store.capture(raw);
+  expect(captured.producer).toEqual(producer);
+  expect(store.open(handle)).toEqual(raw);
+  current = "read-only";
+  expect(() => store.open(handle)).toThrow("denied");
+  expect(() => store.compact(captured)).toThrow("denied");
 });

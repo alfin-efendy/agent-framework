@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { acpGenericTemplate, capabilityTemplates, claudeCliTemplate } from "@afw/workflow";
-import type { CapabilityRecord } from "@afw/schemas";
+import { loadFixture, type CapabilityRecord } from "@afw/schemas";
 import {
   capabilityKey,
   capabilitySetWithTemplates,
@@ -31,27 +31,12 @@ function writeRecord(dir: string, name: string, record: CapabilityRecord): void 
   writeFileSync(path.join(dir, `${name}.capability.json`), `${JSON.stringify(record, null, 2)}\n`, "utf8");
 }
 
-/** A richer copy of a template with two `observed` states (same merge key). */
-function observedCopy(base: CapabilityRecord): CapabilityRecord {
-  const rich = structuredClone(base);
-  rich.states = { ...rich.states, enforcement: "observed", structuredOutput: "observed" };
-  // Phase-1 capability-record (§12.2): an observed dimension must carry its
-  // witness, or the record fails validation and mergeCapabilityRecords skips it.
-  // This is a merge-precedence unit fixture, so the witnesses are declared as
-  // such — the point is only that this record has more observed states than the
-  // sparse one, so it wins on a key clash.
-  rich.witnesses = {
-    ...(rich.witnesses ?? {}),
-    enforcement: {
-      witness: "merge-precedence unit fixture: enforcement observed to make this the richer record on a key clash",
-      failureOutcome: "a sparser record with fewer observed states does not displace it",
-    },
-    structuredOutput: {
-      witness: "merge-precedence unit fixture: structuredOutput observed to make this the richer record on a key clash",
-      failureOutcome: "a sparser record with fewer observed states does not displace it",
-    },
-  };
-  return rich;
+/** Put the complete, linked example through the same files the gate reads. */
+function writeObserved(dir: string, name: string): CapabilityRecord {
+  const record = loadFixture("capability-record", "good") as CapabilityRecord;
+  writeRecord(dir, name, record);
+  writeFileSync(path.join(dir, name + ".probe-report.json"), JSON.stringify(loadFixture("probe-report", "good")));
+  return record;
 }
 
 afterAll(() => {
@@ -81,20 +66,34 @@ describe("mergeCapabilityRecords keys by (driver, version, OS, policy)", () => {
     expect(merged.has(capabilityKey(acpGenericTemplate("windows", "default")))).toBe(true);
     expect(merged.has(capabilityKey(strictPolicy))).toBe(true);
 
-    // The key is exactly driver/version/OS/policy, in order.
+    // Unlinked templates carry null harness and mode sections in the route key.
     const entry = merged.get(capabilityKey(claudeCliTemplate("windows", "default")))!;
     expect([entry.driver, entry.version, entry.os, entry.policy]).toEqual(["claude-cli", "0.0.0", "windows", "phase-0"]);
-    expect(entry.key).toBe(["claude-cli", "0.0.0", "windows", "phase-0"].join("\u0000"));
+    expect(JSON.parse(entry.key)).toEqual(["claude-cli", null, null, null, "0.0.0", "default", "windows", "phase-0"]);
   });
 
   test("on a key clash the more-observed record wins (either file order)", () => {
     const dir = tempBase("clash");
-    writeRecord(dir, "a-sparse", claudeCliTemplate("windows", "default"));
-    writeRecord(dir, "z-rich", observedCopy(claudeCliTemplate("windows", "default")));
-    const merged = mergeCapabilityRecords([dir]);
-    const entry = merged.get(capabilityKey(claudeCliTemplate("windows", "default")))!;
-    expect(entry.observedCount).toBe(2);
-    expect(entry.record.states.enforcement).toBe("observed");
+    const rich = writeObserved(dir, "a-rich");
+    const { probeReportRef, witnesses, ...template } = rich;
+    const sparse: CapabilityRecord = {
+      ...template,
+      executionBoundary: { state: "untested" },
+      states: { ...rich.states, executionBoundary: "untested" },
+    };
+    writeRecord(dir, "z-sparse", sparse);
+    const entry = mergeCapabilityRecords([dir]).get(capabilityKey(rich))!;
+    expect(entry.observedCount).toBe(1);
+    expect(entry.record.states.executionBoundary).toBe("observed");
+  });
+
+  test("a missing or mismatched probe artifact is rejected on disk", () => {
+    const dir = tempBase("link");
+    const record = writeObserved(dir, "wrong-mode");
+    writeRecord(dir, "wrong-mode", { ...record, mode: "fallback" });
+    expect(() => mergeCapabilityRecords([dir])).toThrow("subject mismatch");
+    rmSync(path.join(dir, "wrong-mode.probe-report.json"));
+    expect(() => mergeCapabilityRecords([dir])).toThrow();
   });
 
   test("records are collected across several source directories", () => {
@@ -111,13 +110,13 @@ describe("the shipped @afw/workflow templates stay immutable", () => {
   test("overlaying merged records never mutates the templates", () => {
     const before = JSON.stringify(capabilityTemplates());
     const dir = tempBase("immutable");
-    writeRecord(dir, "claude-cli", observedCopy(claudeCliTemplate("windows", "default")));
+    const observed = writeObserved(dir, "linked");
     const merged = mergeCapabilityRecords([dir]);
 
     const set = capabilitySetWithTemplates(capabilityTemplates(), merged);
-    // The merged, observed record overrides the template-derived default for its key.
-    const key = capabilityKey(claudeCliTemplate("windows", "default"));
-    expect(set[key]?.states.enforcement).toBe("observed");
+    // The complete linked record and the legacy templates retain their own route keys.
+    const key = capabilityKey(observed);
+    expect(set[key]?.states.executionBoundary).toBe("observed");
     // The sparse acp template default is still present (read-only overlay).
     expect(set[capabilityKey(acpGenericTemplate("windows", "default"))]).toBeDefined();
 

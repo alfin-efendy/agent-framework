@@ -104,7 +104,7 @@ export class AcpGenericDriver implements AgentDriver {
     return acpGenericTemplate(ctx.hostOS, ctx.model);
   }
 
-  async dispatch(req: DispatchRequest): Promise<Settlement> {
+  async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     const binding: AttemptBinding = {
       runId: req.runId,
       stepId: req.stepId,
@@ -114,12 +114,15 @@ export class AcpGenericDriver implements AgentDriver {
 
     // Session injection: the one-shot result tool travels in the `session/new`
     // request's mcpServers, scoped to this run/step/attempt.
-    const { sessionId } = await this.transport.sessionNew(session.descriptor(), req);
-
-    if (this.mode === "tool") {
-      return this.dispatchTool(req, session, sessionId);
+    const mount = ctx?.broker && this.mode === "tool" ? await session.mount(ctx.broker) : undefined;
+    try {
+      const descriptor = { ...session.descriptor(), ...(mount ? { endpoint: mount.endpoint } : {}) };
+      const { sessionId } = await this.transport.sessionNew(descriptor, req);
+      if (this.mode === "tool") return await this.dispatchTool(req, session, sessionId, !!mount);
+      return await this.dispatchRepair(req, sessionId);
+    } finally {
+      await mount?.unmount();
     }
-    return this.dispatchRepair(req, sessionId);
   }
 
   /** The result-tool rung with the authoritative non-consuming callability probe. */
@@ -127,6 +130,7 @@ export class AcpGenericDriver implements AgentDriver {
     req: DispatchRequest,
     session: ResultToolSession,
     sessionId: string,
+    brokered: boolean,
   ): Promise<Settlement> {
     // Non-consuming callability probe: the LIVE `tools/list` is authoritative. A
     // contradictory `session/new` advertisement does not rescue an absent tool;
@@ -145,12 +149,16 @@ export class AcpGenericDriver implements AgentDriver {
             "ensure the result tool is injected in session/new and callable before the prompt",
           retriable: true,
         }),
-        "result-tool",
+        "result-tool", !brokered,
       );
     }
 
     const reply = await this.transport.prompt(sessionId, req);
-    if (reply.kind !== "result-tool") {
+    const receipt = session.receipt();
+    const submission = brokered
+      ? (receipt ? { accepted: true as const, receipt, result: session.result() } : session.invalidSubmission())
+      : (reply.kind === "result-tool" ? session.submit(reply.envelope) : undefined);
+    if (!submission) {
       // Assistant text (even if it looks like valid JSON) arriving without the
       // required result-tool submission must fail — text is never accepted in
       // place of the tool submission on the tool rung.
@@ -164,30 +172,26 @@ export class AcpGenericDriver implements AgentDriver {
           remediation: "have the agent call the result tool with the outer envelope",
           retriable: true,
         }),
-        "result-tool",
+        "result-tool", !brokered,
       );
     }
-    const submission = session.submit(reply.envelope);
+
     if (!submission.accepted) {
       return this.failure(
         req,
         makeErrorEnvelope({
-          code: "result-tool-rejected-submission",
+          code: submission.code ?? "result-tool-rejected-submission",
           message: `the result-tool submission was rejected: ${submission.reason}`,
           remediation: "submit exactly once with the current attempt's binding",
           retriable: true,
         }),
-        "result-tool",
+        "result-tool", !brokered,
       );
-    }
-    const validated = this.hostValidate(req, submission.result);
-    if (!validated.ok) {
-      return this.failure(req, validated.failure, "result-tool", submission.receipt);
     }
     return {
       opId: req.opId,
       outcome: "value",
-      value: validated.value,
+      value: submission.result,
       usage: { driver: "acp-generic" },
       sideEffect: "none",
       outputSource: "result-tool",
@@ -298,7 +302,7 @@ export class AcpGenericDriver implements AgentDriver {
     req: DispatchRequest,
     failure: ErrorEnvelope,
     outputSource: "result-tool" | "repair",
-    receipt?: ResultToolReceipt,
+    legacyFailureReceipt = false,
   ): Settlement {
     return {
       opId: req.opId,
@@ -311,8 +315,8 @@ export class AcpGenericDriver implements AgentDriver {
       // result-tool, success OR failure; attach an accepted-submission receipt
       // when one exists, else an attempt-bound failed-attempt receipt. A repair
       // failure needs none.
-      ...(outputSource === "result-tool"
-        ? { resultToolReceipt: receipt ?? failedAttemptReceipt(req.attemptId, failure) }
+      ...(legacyFailureReceipt
+        ? { resultToolReceipt: failedAttemptReceipt(req.attemptId, failure) }
         : {}),
       raw: { driver: "acp-generic", failure: true },
     };

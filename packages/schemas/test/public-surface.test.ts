@@ -134,11 +134,14 @@ describe("the typed registration/mounting contract is usable", () => {
     const registration = fullRegistration();
 
     let mounted: SupervisorMcpRegistration | undefined;
-    const mountPoint: SupervisorMcpMountPoint = {
-      mount(reg) {
-        mounted = reg;
-      },
-    };
+    const mountPoint: SupervisorMcpMountPoint = pkg.createSupervisorMcpMountPoint(reg => { mounted = reg; });
+    const short = { handlers: { workflow_run: registration.handlers.workflow_run, workflow_status: registration.handlers.workflow_status } };
+    expect(() => mountPoint.mount(short as SupervisorMcpRegistration)).toThrow();
+    expect(() => mountPoint.mount({ ...registration, childRunCreation: registration.handlers.workflow_run })).toThrow();
+    expect(() => mountPoint.mount({ ...registration, handlers: {
+      ...registration.handlers, workflow_result: { ...registration.handlers.workflow_result, emitsProgress: false },
+    } })).toThrow();
+    expect(mounted).toBeUndefined();
     mountPoint.mount(registration);
 
     expect(mounted).toBeDefined();
@@ -159,6 +162,11 @@ describe("the typed registration/mounting contract is usable", () => {
     });
     expect(statusResult.outcome).toMatchObject({ kind: "evidence" });
 
+    await expect(mounted!.handlers.workflow_run.invoke({ name: "workflow_run", args: {} })).rejects.toThrow("private creation");
+    await expect(mounted!.childRunCreation.invoke({ name: "workflow_run", args: {}, creation: {
+      scope: "top-level", privateReply: { async deliver() {} },
+      grant: { level: "read-only", network: "off", tools: { allow: [], deny: [] } },
+    } })).rejects.toThrow("private creation");
     const notes: SupervisorProgressNotification[] = [];
     const resultResult = await mounted!.handlers.workflow_result.invoke({
       name: "workflow_result",
@@ -167,7 +175,7 @@ describe("the typed registration/mounting contract is usable", () => {
     });
     expect(resultResult.outcome).toMatchObject({ kind: "evidence" });
     expect(notes.length).toBe(1);
-    expect(notes[0].card.runId).toBe("run-1");
+    expect(notes[0]?.card.runId).toBe("run-1");
   });
 });
 
@@ -180,7 +188,7 @@ describe("the IPC control-channel message shapes are usable", () => {
       id: "corr-1",
       op: "run",
       params: { script: "s.ts" },
-      callerEvidenceDigest: "sha-256:cap",
+      callerEvidenceDigest: "sha-256:" + "a".repeat(64),
     };
     const response: IpcResponseEnvelope<{ runId: string }> = {
       protocol: pkg.IPC_PROTOCOL,
@@ -220,14 +228,15 @@ describe("the IPC control-channel message shapes are usable", () => {
     const entry: RunRegistryEntry = {
       runId: "run-1",
       entrypoint: "proof",
-      status: "running",
+      lifecycle: "running",
+      updatedAt: "2026-01-01T00:00:00.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
-      controlEndpoint: "same-user-control",
+      controlAddress: "same-user-control",
     };
     // The registry carries discovery metadata only; it has no capability field.
     expect("runCapability" in entry).toBe(false);
     expect(handoff.runCapability).toBe("cap-opaque");
-    expect(entry.status).toBe("running");
+    expect(entry.lifecycle).toBe("running");
   });
 });
 

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { validate, formatErrors } from "../src/validate.ts";
 import { loadFixture } from "../src/self-test.ts";
+import type { CapabilityRecord } from "../src/generated/capability-record.ts";
+import phase1Example from "../test-fixtures/gate-report/phase1.json";
 import type { SchemaKey } from "../src/registry.ts";
 
 // A single intended fault for each schema's known-bad fixture: a specific
@@ -56,79 +58,15 @@ describe("each known-bad fixture fails for its intended single reason", () => {
 
 // ---- Capability record: effective grant, loopback endpoint, probe receipts ----
 
-function crossRunControlDenial() {
-  return {
-    ownWorktreeAccess: { probe: "own-worktree", allowed: true, digest: "sha-256:a0" },
-    peerWorktree: {
-      denial: { probe: "peer-worktree", denied: true, digest: "sha-256:b0" },
-      positiveControl: { probe: "peer-worktree-own", allowed: true, digest: "sha-256:c0" },
-    },
-    runStore: {
-      denial: { probe: "run-store", denied: true, digest: "sha-256:d0" },
-      positiveControl: { probe: "run-store-own", allowed: true, digest: "sha-256:e0" },
-    },
-    peerControl: {
-      denial: { probe: "peer-control", denied: true, digest: "sha-256:f0" },
-      positiveControl: { probe: "peer-control-stop", allowed: true, digest: "sha-256:11" },
-    },
-  };
-}
-
 function readOnlyBoundary() {
-  return {
-    workerAccount: "afw-worker",
-    jobObject: "afw-job",
-    effectiveGrant: "read-only",
-    writableRoots: [],
-    egressPolicy: { mode: "default-deny", brokerEndpoint: "localhost:7333" },
-    permittedCallbacks: ["agent", "result-tool"],
-    executorReceipt: { probe: "execution-boundary", denied: true, digest: "sha-256:aa" },
-    egressReceipt: { probe: "network-denial", denied: true, digest: "sha-256:bb" },
-    witness: "cross-run two-worker probe observed all denials with positive controls",
-    crossRunControlDenial: crossRunControlDenial(),
-  };
+  const { executionBoundary } = loadFixture("capability-record", "good") as CapabilityRecord;
+  if ("state" in executionBoundary) throw new Error("fixture requires an observed boundary");
+  return executionBoundary;
 }
 
 function capabilityRecordWith(boundary: unknown, boundaryState = "observed") {
-  return {
-    driver: "fake",
-    adapterVersion: "0.0.0",
-    model: "fake-model",
-    hostOS: "windows",
-    policy: "read-only",
-    structuredOutput: "native",
-    effortLevels: ["low"],
-    usageAccounting: "estimated",
-    cancellation: "best-effort",
-    sessionResume: false,
-    mcpInjectionScope: "per-run",
-    enforcement: { write: "os-sandbox" },
-    executionBoundary: boundary,
-    credentialSource: "env",
-    billingPrincipal: "self",
-    states: {
-      structuredOutput: "untested",
-      effortLevels: "untested",
-      usageAccounting: "untested",
-      cancellation: "untested",
-      sessionResume: "untested",
-      mcpInjectionScope: "untested",
-      enforcement: "untested",
-      executionBoundary: boundaryState,
-      credentialSource: "untested",
-      billingPrincipal: "untested",
-    },
-    witnesses: {
-      executionBoundary: {
-        witness: "launcher-owned bootstrap; denials observed with positive controls",
-        failureOutcome: "a test-double launcher or a dead destination fails the check",
-      },
-    },
-    probeReportRef: {
-      probeId: "probe-1",
-      digest: "sha-256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-    },
-  };
+  const record = loadFixture("capability-record", "good") as CapabilityRecord;
+  return { ...record, states: { ...record.states, executionBoundary: boundaryState }, executionBoundary: boundary };
 }
 
 describe("capability-record: execution boundary contract", () => {
@@ -321,14 +259,11 @@ describe("journal: crash reconciliation", () => {
     commit: "c1",
     checkerReceipt: { outcome: "pass", evidenceLevel: "verified", revision: 1, digest: "sha-256:r" },
   };
-  test("done requires the verified commit and publication receipt; the provider handle is optional", () => {
-    // A local checkout-only reconcile: done needs the durable receipt but no
-    // provider handle (spec 13.3: provider handle optional; local receipt and
-    // publication are sufficient evidence).
+  test("legacy done requires its backend handle and checked receipt", () => {
     expect(validate("journal", { kind: "reconcile", opId: "op-1", resolution: "done" }).ok).toBe(false);
     expect(
       validate("journal", { kind: "reconcile", opId: "op-1", resolution: "done", receipt }).ok,
-    ).toBe(true);
+    ).toBe(false);
     expect(
       validate("journal", {
         kind: "reconcile",
@@ -530,7 +465,7 @@ describe("capability-record: observed dimensions require a witness", () => {
 
   test("a cross-run denial missing its positive control is rejected", () => {
     const b = readOnlyBoundary();
-    delete (b.crossRunControlDenial.peerWorktree as Record<string, unknown>).positiveControl;
+    delete (b.crossRunControlDenial[0].peerWorktree as Record<string, unknown>).positiveControl;
     expect(validate("capability-record", capabilityRecordWith(b)).ok).toBe(false);
   });
 
@@ -588,6 +523,7 @@ describe("budget: modes and ordered observations", () => {
       total: 1000,
       spent: 0,
       reserved: 0,
+      outstandingSources: [],
       observations: [],
       ...extra,
     };
@@ -608,9 +544,9 @@ describe("budget: modes and ordered observations", () => {
     expect(validate("budget", both).ok).toBe(false);
   });
   test("a refusal observation needs no dispatch but names its reason", () => {
-    const refused = budget({ observations: [{ kind: "admission-refused", order: 0, reason: "call-budget-refused" }] });
+    const refused = budget({ observations: [{ kind: "admission-refused", order: 0, treeId: "tree", runId: "r", opId: "op", outputTokenCap: 0, reason: "call-budget-refused" }] });
     expect(validate("budget", refused).ok).toBe(true);
-    const bad = budget({ observations: [{ kind: "admission-refused", order: 0, reason: "nonsense" }] });
+    const bad = budget({ observations: [{ kind: "admission-refused", order: 0, treeId: "tree", runId: "r", opId: "op", reason: "nonsense" }] });
     expect(validate("budget", bad).ok).toBe(false);
   });
 });
@@ -663,13 +599,12 @@ describe("probe-report: observed dimensions carry a witness", () => {
   test("the good fixture validates and every dimension is present", () => {
     const good = loadFixture("probe-report", "good") as { dimensions: Record<string, unknown> };
     expect(validate("probe-report", good).ok).toBe(true);
-    expect(Object.keys(good.dimensions).length).toBe(10);
+    expect(Object.keys(good.dimensions).length).toBe(15);
   });
-  test("a test-double launcher kind is still structurally valid but recorded, not observed", () => {
+  test("a test-double launcher cannot certify an observed production boundary", () => {
     const good = loadFixture("probe-report", "good") as Record<string, unknown>;
     (good.bootstrap as Record<string, unknown>).launcherKind = "test-double";
-    // The schema records the launcher kind; the gate runner rejects a test-double on a provisioned runner.
-    expect(validate("probe-report", good).ok).toBe(true);
+    expect(validate("probe-report", good).ok).toBe(false);
   });
 });
 
@@ -688,49 +623,8 @@ describe("harness-tools-registry: provenance", () => {
 
 // ---- Gate report: the phase-discriminated union ----
 
-function phase1GateReport(extra: Record<string, unknown> = {}) {
-  const driver = { delivered: true, probe: { state: "observed" } };
-  return {
-    revision: "r1",
-    evidenceDigest: "d1",
-    host: "windows-runner",
-    workRoot: "<AFW_WORK_ROOT>",
-    pins: {},
-    phase: "phase-1",
-    gates: [
-      { id: "GATE-1", outcome: "pass", evidenceLevel: "local-verified" },
-      { id: "GATE-2", outcome: "pass", evidenceLevel: "local-verified" },
-      { id: "GATE-3", outcome: "unsupported", evidenceLevel: "local-verified", reason: "OS confinement prerequisite not provisioned" },
-    ],
-    drivers: {
-      "claude-cli": driver,
-      "codex-exec": driver,
-      "agy-cli": { delivered: true, probe: { state: "auth-required", reason: "consumer login; API key or eligible Enterprise required" } },
-      opencode: driver,
-      "pi-rpc": driver,
-      hermes: driver,
-      copilot: driver,
-      "acp-generic": driver,
-    },
-    inventory: [
-      { name: "portable", implemented: true, offlineValidated: true, liveProvisioning: "provisioned" },
-      { name: "codex-native", implemented: true, offlineValidated: true, liveProvisioning: "deferred" },
-    ],
-    gate1Evidence: {
-      windows: { revision: "r1", evidenceDigest: "d-win", resultCount: 49, allPassed: true },
-      linux: { revision: "r1", evidenceDigest: "d-lin", resultCount: 49, allPassed: true },
-    },
-    aggregateUnsupported: true,
-    independentVerification: {
-      reviewerModelFamily: "family-reviewer",
-      observedReviewerIdentity: "reviewer-1",
-      producerIdentity: "producer-1",
-      verdict: "pass",
-      boundRevision: "r1",
-      boundEvidenceDigest: "d1",
-    },
-    ...extra,
-  };
+function phase1GateReport() {
+  return structuredClone(phase1Example);
 }
 
 describe("gate-report: phase-discriminated union", () => {
@@ -758,97 +652,5 @@ describe("gate-report: phase-discriminated union", () => {
   test("a report that is neither shape (Phase-0 checks plus a Phase-1 phase) is rejected", () => {
     const hybrid = { ...gateReport(), phase: "phase-1" };
     expect(validate("gate-report", hybrid).ok).toBe(false);
-  });
-});
-
-// ---- Journal: Phase-1 record set (format-tagged) + Phase-0 round-trip ----
-
-const F = "afw-journal/phase-1";
-
-describe("journal: Phase-1 record set", () => {
-  test("a Phase-0 settle still round-trips unchanged", () => {
-    expect(
-      validate("journal", { kind: "settle", opId: "op-1", value: { lines: 1 }, usage: {}, sideEffect: "none", outputSource: "native", settlementOrder: 0 }).ok,
-    ).toBe(true);
-  });
-
-  test("a format-tagged dispatch must be grant-bearing", () => {
-    const base = {
-      kind: "dispatch",
-      opId: "op-1",
-      callIdentity: "0",
-      driver: "fake",
-      driverVersion: "0.0.0",
-      model: "fake-model",
-      effort: "low",
-      prompt: "count",
-      options: {},
-      attachments: [],
-      worktree: { path: "wt", baseCommit: "c0", owner: "afw-worker" },
-      format: F,
-    };
-    expect(validate("journal", base).ok).toBe(false);
-    const withGrant = { ...base, resolvedGrant: grant(), effectIdentity: "eff-0" };
-    expect(validate("journal", withGrant).ok).toBe(true);
-  });
-
-  test("a handle checkpoint needs at least a handle or a provider key", () => {
-    expect(validate("journal", { kind: "handle-checkpoint", format: F, opId: "op-1" }).ok).toBe(false);
-    expect(validate("journal", { kind: "handle-checkpoint", format: F, opId: "op-1", backendHandle: "h1" }).ok).toBe(true);
-    expect(validate("journal", { kind: "handle-checkpoint", format: F, opId: "op-1", providerKey: "k1" }).ok).toBe(true);
-  });
-
-  test("a passing receipt carries the checker receipt; a failing one need not", () => {
-    const base = {
-      kind: "receipt",
-      format: F,
-      opId: "op-1",
-      candidateId: "cand-1",
-      expectedBase: "c0",
-      scopeDigest: "sha-256:scope",
-      fullDiffDigest: "sha-256:diff",
-      payloadDigest: "sha-256:payload",
-    };
-    expect(validate("journal", { ...base, outcome: "pass" }).ok).toBe(false);
-    expect(
-      validate("journal", {
-        ...base,
-        outcome: "pass",
-        checkerReceipt: { outcome: "pass", evidenceLevel: "verified", revision: 1, digest: "sha-256:r" },
-      }).ok,
-    ).toBe(true);
-    expect(validate("journal", { ...base, outcome: "fail" }).ok).toBe(true);
-  });
-
-  test("candidate, publication and revocation records validate", () => {
-    expect(validate("journal", { kind: "candidate", format: F, opId: "op-1", candidateId: "cand-1", baseCommit: "c0", payloadDigest: "sha-256:p" }).ok).toBe(true);
-    expect(validate("journal", { kind: "publication", format: F, opId: "op-1", branch: "afw/run-1", commit: "c1", candidateId: "c1" }).ok).toBe(true);
-    expect(validate("journal", { kind: "revocation", format: F, opId: "op-1", cause: "timeout" }).ok).toBe(true);
-    expect(validate("journal", { kind: "revocation", format: F, opId: "op-1", cause: "exploded" }).ok).toBe(false);
-  });
-
-  test("a budget observation records an ordered read with a value or fault", () => {
-    expect(
-      validate("journal", { kind: "budget-observation", format: F, order: 0, observation: { type: "read", metric: "spent", value: 10 } }).ok,
-    ).toBe(true);
-    expect(
-      validate("journal", { kind: "budget-observation", format: F, order: 1, observation: { type: "admission-refused", reason: "budget-exhausted" } }).ok,
-    ).toBe(true);
-    expect(
-      validate("journal", { kind: "budget-observation", format: F, order: 2, observation: { type: "read", metric: "spent", value: 1, fault: "telemetry-unknown" } }).ok,
-    ).toBe(false);
-  });
-
-  test("a resolved human decision binds the human and run capability", () => {
-    const pending = { kind: "human-decision", format: F, opId: "op-1", state: "pending", revision: "rev-1", target: { kind: "needs-input", question: "which branch?" } };
-    expect(validate("journal", pending).ok).toBe(true);
-    const resolvedMissing = { ...pending, state: "resolved", decision: "answer" };
-    expect(validate("journal", resolvedMissing).ok).toBe(false);
-    const resolved = { ...pending, state: "resolved", decision: "answer", humanIdentity: "human-1", runCapabilityDigest: "sha-256:cap" };
-    expect(validate("journal", resolved).ok).toBe(true);
-  });
-
-  test("a Phase-1 record without its format tag is rejected", () => {
-    expect(validate("journal", { kind: "candidate", opId: "op-1", candidateId: "cand-1", baseCommit: "c0", payloadDigest: "sha-256:p" }).ok).toBe(false);
   });
 });
