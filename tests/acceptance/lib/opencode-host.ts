@@ -4,8 +4,10 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { validate } from "@afw/schemas";
-import { AcpGenericDriver, readOnlyGrant, type DispatchRequest } from "@afw/workflow";
-import { AcpError, OpenCodeAcpTransport, type AcpHost, type AcpObservation } from "../../../packages/cli/src/acp-transport.ts";
+import { createRedactor } from "../../../packages/compaction/src/index.ts";
+import { serveResultTool,ProbeAcpTransport } from "./acp-probe-receiver.ts";
+import { ResultToolSession, readOnlyGrant, settleResultToolRung, type AcpResultMount, type DispatchRequest } from "@afw/workflow";
+import { AcpError, type AcpHost, type AcpObservation } from "../../../packages/cli/src/acp-transport.ts";
 import { baseChildEnv, isolatedHomeEnv, spawnCollect } from "../../conformance/loader/_loader.ts";
 import { isOpencodePing } from "../../conformance/loader/provider.ts";
 import { freshDir, writeJson } from "./env.ts";
@@ -171,6 +173,32 @@ function openProbeHost(cwd: string, env: Record<string, string>): AcpHost {
   } };
 }
 
+/** Probe an unobserved peer directly, before any workflow capability is issued. */
+async function probeFreeAcp(transport:ProbeAcpTransport,req:DispatchRequest,home:string){
+  const binding={runId:req.runId,stepId:req.stepId,attemptId:req.attemptId};
+  const session=new ResultToolSession(binding,req.schema!);
+  const receiver=serveResultTool(session.descriptor(),home);
+  const descriptor:AcpResultMount={...session.descriptor(),endpoint:receiver.mount.url,
+    wasListed:()=>receiver.listed,accepted:()=>receiver.accepted};
+  let sessionId:string|undefined;
+  try {
+    sessionId=(await transport.sessionNew(descriptor,req,"result-tool")).sessionId;
+    const applied=await transport.setConfigOption(sessionId,{model:req.model,effort:req.effort});
+    if(!applied.applied) throw new AcpError("session/set_config_option","setting-unsupported","The requested model and effort could not be confirmed.");
+    const callable=session.probeCallable(await transport.toolsList(sessionId));
+    if(callable) {
+      receiver.beginPrompt();
+      const inspector=createRedactor();
+      const reply=await transport.prompt(sessionId,req,{inspect:payload=>{
+        if(inspector.admitArgs(payload).kind!=="admitted") throw new Error("Uninspectable probe prompt.");
+      }});
+      if(reply.sessionId!==sessionId || receiver.rejected) throw new Error("Invalid probe exchange.");
+      if(receiver.accepted) session.submit(receiver.accepted.envelope);
+    }
+    return {settlement:settleResultToolRung({callable,session,expected:binding,nativeSessionId:sessionId}),receiverReceipt:receiver.accepted?.receiptPath};
+  } finally { if(sessionId) transport.closeSession(sessionId); receiver.close(); }
+}
+
 export async function freeAcpLeg(present: boolean): Promise<Leg> {
   if (!present) return unsupported(ACP, "Free-model ACP requires OpenCode.", "OpenCode is absent.");
   let context = "OpenCode free-model discovery";
@@ -181,7 +209,7 @@ export async function freeAcpLeg(present: boolean): Promise<Leg> {
     configure(host);
     const cwd = join(host.home, "worktree");
     mkdirSync(cwd);
-    const transport = new OpenCodeAcpTransport(host.home, () => openProbeHost(cwd, { ...host.env, PWD: cwd }), e => observations.push(e));
+    const transport = new ProbeAcpTransport(host.home, () => openProbeHost(cwd, { ...host.env, PWD: cwd }), e => observations.push(e));
     const lines = randomInt(1, 10000);
     const req: DispatchRequest = {
       runId: randomUUID(), stepId: "count", attemptId: randomUUID(), opId: "count", callIdentity: "count",
@@ -190,12 +218,14 @@ export async function freeAcpLeg(present: boolean): Promise<Leg> {
       grant: readOnlyGrant(), worktree: { path: cwd, baseCommit: "", owner: "acceptance" },
       interaction: "autonomous", timeoutMs: OPEN_CODE_TIMEOUT, attachments: [], options: {},
     };
-    const settlement = await new AcpGenericDriver(transport).dispatch(req);
+    const {settlement,receiverReceipt} = await probeFreeAcp(transport,req,host.home);
     if (settlement.outcome !== "value") return fail(ACP, `Free model ${host.model}: ${settlement.failure?.code} after ${observations.map(e => e.stage).join(" → ")}.`);
     const last = observations.at(-1);
     if (observations.map(e => e.stage).join(",") !== "session/new,tools/list,session/prompt,receipt" ||
-        !last?.receiptPath || last.sessionId !== settlement.nativeSessionId) throw new Error("Incomplete ACP exchange.");
-    const receipt = JSON.parse(readFileSync(last.receiptPath, "utf8"));
+        !last?.receiptPath || !receiverReceipt || last.sessionId !== settlement.nativeSessionId) throw new Error("Incomplete ACP exchange.");
+    const receipt = JSON.parse(readFileSync(receiverReceipt, "utf8"));
+    const matched = JSON.parse(readFileSync(last.receiptPath,"utf8"));
+    if(matched.outputDigest!==receipt.outputDigest || matched.attemptId!==receipt.attemptId) throw new Error("Broker acceptance and terminal evidence disagree.");
     const digest = hash(JSON.stringify({ lines }));
     if (settlement.outputSource !== "result-tool" || (settlement.value as { lines?: number })?.lines !== lines ||
         receipt.runId !== req.runId || receipt.stepId !== req.stepId || receipt.attemptId !== req.attemptId || receipt.outputDigest !== digest ||
@@ -206,7 +236,7 @@ export async function freeAcpLeg(present: boolean): Promise<Leg> {
   } catch (error) {
     if (observations.length) context += " (" + observations.map(e => e.stage).join(" → ") + ")";
     if (error instanceof AcpError) {
-      if (error.kind === "unsupported-mcp-transport") return unsupported(ACP, context, `${context}: ${error.message}`);
+      if (error.kind === "unsupported-mcp-transport" || error.kind === "setting-unsupported") return unsupported(ACP, context, `${context}: ${error.message}`);
       if (error.kind === "model-unavailable" || (error.method === "session/prompt" &&
           (providerUnavailable(error.kind, error.message) || error.kind === "timeout"))) {
         return liveError(ACP, new FreeModelUnavailable(error.message), context);

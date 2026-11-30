@@ -20,6 +20,8 @@ export interface BrokeredToolDescriptor {
 export interface BrokeredMount {
   readonly endpoint: string;
   readonly name: string;
+  wasListed?(): boolean;
+  waitListed?(signal: AbortSignal): Promise<boolean>;
   unmount(): Promise<void>;
 }
 
@@ -41,6 +43,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   private readonly scope: AttemptBinding;
   private readonly grant: string;
   private readonly tools = new Map<string, BrokeredToolDescriptor>();
+  private readonly discovery = new Map<string, { listed:boolean; notify(value:boolean):void }>();
   private readonly allowed: ReadonlySet<BrokeredCallbackKind>;
   private closed = false;
 
@@ -60,21 +63,62 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
     const name = descriptor.name;
     const mounted = { ...descriptor, invoke: descriptor.invoke.bind(descriptor) };
     this.tools.set(name, mounted);
-    return { endpoint: this.endpoint, name, unmount: async () => {
-      if (this.tools.get(name) === mounted) this.tools.delete(name);
-    } };
+    const waiters = new Set<(listed:boolean)=>void>();
+    const discovery = { listed:false, notify(value:boolean) {
+      this.listed = value;
+      for (const resolve of waiters) resolve(value);
+    }};
+    this.discovery.set(name, discovery);
+    return {
+      endpoint:this.endpoint, name,
+      wasListed:()=>discovery.listed,
+      waitListed:async (signal) => {
+        if (this.discovery.get(name) !== discovery || signal.aborted) return false;
+        if (discovery.listed) return true;
+        return new Promise<boolean>(resolve => {
+          const abort = () => finish(false);
+          const finish = (value:boolean) => {
+            signal.removeEventListener("abort",abort);
+            waiters.delete(finish);
+            resolve(value);
+          };
+          waiters.add(finish);
+          signal.addEventListener("abort",abort,{ once:true });
+        });
+      },
+      unmount:async () => {
+        if (this.tools.get(name) !== mounted) return;
+        this.tools.delete(name);
+        this.discovery.delete(name);
+        discovery.notify(false);
+      },
+    };
+  }
+
+  private authority(connection:Connection):BrokerAuthority {
+    const authority = this.authenticate(connection);
+    if (this.closed || !authority || authority.workerId !== this.workerId || !sameAttempt(authority,this.scope)
+      || grantCanonicalString(authority.grant) !== this.grant) throw new Error("Broker invocation denied");
+    return authority;
+  }
+
+  list(connection:Connection) {
+    this.authority(connection);
+    for (const discovery of this.discovery.values()) discovery.notify(true);
+    return [...this.tools.values()].map(({name,inputSchema}) => ({name,inputSchema:structuredClone(inputSchema)}));
   }
 
   async invoke(connection: Connection, name: string, input: unknown): Promise<unknown> {
-    const authority = this.authenticate(connection);
+    const authority = this.authority(connection);
     const tool = this.tools.get(name);
-    if (!tool || !authority || authority.workerId !== this.workerId || !sameAttempt(authority, this.scope)
-      || grantCanonicalString(authority.grant) !== this.grant) throw new Error("Broker invocation denied");
+    if (!tool) throw new Error("Broker invocation denied");
     return tool.invoke(input, authority);
   }
 
   close() {
     this.closed = true;
     this.tools.clear();
+    for (const discovery of this.discovery.values()) discovery.notify(false);
+    this.discovery.clear();
   }
 }

@@ -24,6 +24,8 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
+import { observeIssuedFence } from "./boundary/os-launcher.ts";
+import { grantCanonicalString } from "./permissions/grant.ts";
 import { captureTree, expectedMergeTree, gitBytes } from "./candidate-tree.ts";
 import { compileAuthorValidator, type JournalRecord } from "@afw/schemas";
 import type {
@@ -156,12 +158,16 @@ export class SupervisorCommitService implements CommitService {
       const admitted = { ...payload, value, digest: digest(value) };
       const valid = dispatch.outputSource === "text" ? typeof value === "string" : compileAuthorValidator(dispatch.options.schema)(value);
       if (!valid) throw new Error("Payload fails its admitted output contract");
-      if (!mine.some(row => row.kind === "writer-fenced")) {
-        const witness = await this.launcher?.observe(structuredClone(assignment));
-        if (!witness || witness.runId !== assignment.runId || witness.opId !== assignment.opId ||
-            witness.attemptId !== assignment.attemptId) return { state: "pending" };
-        journal.append({ ...binding, kind: "writer-fenced", observation: witness.observation, evidenceDigest: witness.evidenceDigest });
+      const previousFence = mine.find(row => row.kind === "writer-fenced");
+      const witness = await observeIssuedFence(this.launcher, structuredClone(assignment), dispatch.worktree.path,
+        grantCanonicalString(dispatch.resolvedGrant));
+      if (!witness || witness.runId !== assignment.runId || witness.opId !== assignment.opId ||
+          witness.attemptId !== assignment.attemptId || !/^sha-256:[0-9a-f]{64}$/.test(witness.evidenceDigest) ||
+          (witness.observation !== "terminated" && witness.observation !== "fenced") ||
+          (previousFence && (previousFence.evidenceDigest !== witness.evidenceDigest || previousFence.observation !== witness.observation))) {
+        return { state: "pending" };
       }
+      if (!previousFence) journal.append({ ...binding, kind: "writer-fenced", observation: witness.observation, evidenceDigest: witness.evidenceDigest });
       refAtBase();
       const ref = quarantineRef(assignment);
       if (git(this.repository, ["show-ref", "--verify", "--hash", ref]).code === 0) {

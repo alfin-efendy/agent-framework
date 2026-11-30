@@ -1,0 +1,103 @@
+import { NativeWireError } from "./native-driver.ts";
+import { makeErrorEnvelope } from "@afw/mcp-kit";
+import type { BrokeredMount } from "../contracts/broker.ts";
+import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } from "../structured/result-tool.ts";
+import { dispatchRung, deliveryFailure, verifiedSettings } from "./dispatch-policy.ts";
+import type { CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
+
+export interface ToolReply {
+  readonly text: string;
+  readonly sessionId?: string;
+  readonly reportedChanges?: readonly string[];
+}
+
+/** A single connection owns discovery and the eventual turn. Opening it cannot send a prompt. */
+export interface WorkerToolConnection {
+  discover(mount: BrokeredMount): Promise<boolean>;
+  prompt(): Promise<ToolReply>;
+  close(): Promise<void>;
+}
+
+export interface ToolProcessTransport {
+  readonly launch?: "os-process" | "scripted";
+  readonly available?: boolean;
+  readonly routeIdentity?: RouteIdentity | undefined;
+  connect(args: readonly string[], descriptor: ResultToolDescriptor | undefined, req: DispatchRequest,
+    ctx: DriverContext, signal: AbortSignal): Promise<WorkerToolConnection>;
+}
+
+export function toolFailure(driver: string, route: string, req: DispatchRequest, code: string, message: string): Settlement {
+  return {
+    opId: req.opId, usage: { driver, route }, raw: {}, outcome: "failure", sideEffect: "none",
+    outputSource: req.schema === undefined ? "text" : "result-tool",
+    failure: makeErrorEnvelope({ code, message, remediation: "Verify the selected worker route and its prerequisites.", retriable: false })
+  };
+}
+
+export class ToolProcessOperations {
+  private readonly active = new Map<string, AbortController>();
+
+  async run(driver: { id: string; version: string }, mode: string, transport: ToolProcessTransport,
+    args: readonly string[], req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    const fail = (code: string, message: string) => toolFailure(driver.id, mode, req, code, message);
+    let source;
+    try { source = dispatchRung(driver, mode, req, ctx); }
+    catch { return fail("structured-output-unobserved", "GATE-2 evidence for this worker route is required."); }
+    if (source !== "text" && source !== "result-tool") return fail("structured-output-unobserved", "This transport requires the tool rung.");
+    if (!ctx || !verifiedSettings(driver, mode, req, ctx)) return fail("setting-unsupported", "The selected model and effort have no matching wire observation.");
+    const unsafe = deliveryFailure(req, ctx, args);
+    if (unsafe) return fail(unsafe.code, unsafe.message);
+    if (source === "result-tool" && !ctx.broker) return fail("result-tool-absent", "An authenticated worker broker is required before tool discovery.");
+    if (this.active.has(req.opId)) return fail("operation-active", "A turn with this operation identity is already active.");
+    const controller = new AbortController();
+    const deadline = AbortSignal.timeout(req.timeoutMs);
+    const signal = AbortSignal.any([controller.signal, deadline, ...(ctx.signal ? [ctx.signal] : [])]);
+    this.active.set(req.opId, controller);
+    let mount: BrokeredMount | undefined;
+    let connection: WorkerToolConnection | undefined;
+    let prompted = false;
+    try {
+      const binding = { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId };
+      const session = source === "result-tool" ? new ResultToolSession(binding, req.schema) : undefined;
+      if (session && ctx.broker) mount = await session.mount(ctx.broker, () => prompted && !signal.aborted);
+      const descriptor = session && mount ? { ...session.descriptor(), endpoint: mount.endpoint } : undefined;
+      if (descriptor && deliveryFailure(req, ctx, descriptor)) return fail("credential-bearing-input", "The mounted tool descriptor failed delivery inspection.");
+      signal.throwIfAborted();
+      connection = await transport.connect(args, descriptor, req, ctx, signal);
+      if (mount && (!await connection.discover(mount) || !mount.wasListed?.())) {
+        return fail("result-tool-absent", "The worker did not discover the result tool on its own authenticated connection.");
+      }
+      signal.throwIfAborted();
+      prompted = true;
+      const reply = await connection.prompt();
+      signal.throwIfAborted();
+      const base = {
+        opId: req.opId, raw: {}, usage: { driver: driver.id, route: mode },
+        sideEffect: req.grant.level === "read-only" && !reply.reportedChanges?.length ? "none" as const : "pending" as const,
+        ...(reply.reportedChanges?.length ? { reportedChanges: reply.reportedChanges } : {}),
+        ...(reply.sessionId ? { nativeSessionId: reply.sessionId } : {})
+      };
+      if (session) return { ...base, ...settleResultToolRung({ callable: true, session, expected: binding }) };
+      if (typeof reply.text !== "string") throw new Error("Invalid text terminal");
+      return { ...base, outcome: "value", value: reply.text, outputSource: "text" };
+    } catch (error) {
+      if (error instanceof Error && error.name === "TransportBoundaryError") throw error;
+      const result = signal.aborted ? fail("operation-cancelled", "The worker turn was cancelled.") :
+        error instanceof NativeWireError && error.code === "setting-receipt-conflict" ?
+          fail(error.code, "The worker reported settings that differ from the admitted model or effort.") :
+          error instanceof NativeWireError && error.code === "credential-bearing-input" ?
+            fail(error.code, "The assembled worker request failed credential inspection.") :
+            fail("native-decode-failed", "The worker connection failed before a valid terminal settlement.");
+      return { ...result, sideEffect: prompted && req.grant.level !== "read-only" ? "pending" : "none" };
+    } finally {
+      try { await connection?.close(); }
+      finally { try { await mount?.unmount(); } finally { this.active.delete(req.opId); } }
+    }
+  }
+
+  async cancel(opId: string): Promise<CancelResult> {
+    const operation = this.active.get(opId);
+    operation?.abort();
+    return { opId, cancelled: operation ? "best-effort" : "unknown" };
+  }
+}

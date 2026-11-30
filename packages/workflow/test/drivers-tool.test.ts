@@ -1,36 +1,18 @@
-// The two remaining result-tool drivers: `pi-rpc` and `copilot` (spec 3.2 rows 5, 7;
-// 3.1). Both run the run/step/attempt-scoped result tool injected over native MCP,
-// settle plain text for a schema-less call, apply the wire model/effort controls,
-// refuse an unconfirmable setting before any prompt, and defer honestly where a
-// route (Pi ACP) is unavailable. Everything here is offline and deterministic over a
-// scripted/recording transport, with no model call (contributes to F2, F3, F24, F41).
-
-import { describe, expect, test } from "bun:test";
-import { validate, type CapabilityRecord } from "@afw/schemas";
+import { AcpGenericDriver } from "../src/drivers/acp-generic.ts";
+import { RecordingAcpTransport } from "./support/acp-transports.ts";
+import { authorizedFallback } from "../src/drivers/dispatch-policy.ts";
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { createRedactor } from "@afw/compaction";
+import { validate } from "@afw/schemas";
 import { WorkerBroker, type BrokerAuthority } from "../src/contracts/broker.ts";
-import { readOnlyGrant } from "../src/permissions/grant.ts";
-import { RESULT_TOOL_NAME } from "../src/structured/result-tool.ts";
-import type {
-  AgentDriver,
-  CancelResult,
-  DispatchRequest,
-  DriverContext,
-  Settlement,
-} from "../src/drivers/types.ts";
-import {
-  PiRpcDriver,
-  ScriptedPiTransport,
-  buildPiArgs,
-  piAcpUnsupported,
-  piRpcTemplate,
-  PI_ACP_UNSUPPORTED_REASON,
-} from "../src/drivers/pi-rpc.ts";
-import {
-  CopilotDriver,
-  ScriptedCopilotTransport,
-  buildCopilotArgs,
-  copilotTemplate,
-} from "../src/drivers/copilot.ts";
+import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
+import { ResultToolSession, RESULT_TOOL_NAME } from "../src/structured/result-tool.ts";
+import { CopilotDriver } from "../src/drivers/copilot.ts";
+import { PiRpcDriver, piAcpUnsupported } from "../src/drivers/pi-rpc.ts";
+import type { DispatchRequest, Settlement } from "../src/drivers/types.ts";
+import type { ToolProcessTransport, ToolReply } from "../src/drivers/tool-process.ts";
+import { routeContext } from "./support/route-evidence.ts";
 
 const binding = { runId: "run-1", stepId: "call-0", attemptId: "op-1-a1" };
 
@@ -54,291 +36,210 @@ function dispatchRequest(over: Partial<DispatchRequest> = {}): DispatchRequest {
   };
 }
 
-const ctx: DriverContext = { hostOS: "windows", workRoot: "/afw/work", policy: "phase-1", model: "default" };
-const INT_SCHEMA = { type: "object", properties: { files: { type: "integer" } }, required: ["files"], additionalProperties: false };
-const acceptedEnvelope = (req: DispatchRequest) => ({
-  kind: "result-tool" as const,
-  envelope: { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId, result: { files: 3 } },
-  sessionId: "sess-1",
-});
 
-/** A per-worker broker fixture mirroring the real receiver-owned dispatch table. */
-function brokerFixture() {
+const piMode = "pi --mode rpc";
+const copilotMode = "copilot -p --output-format json";
+
+function peerFor(driver: "copilot" | "pi-rpc", request: DispatchRequest, mode: "rpc" | "json" = "rpc") {
+  const owner: BrokerAuthority = {
+    runId: request.runId, stepId: request.stepId, attemptId: request.attemptId,
+    workerId: "peer", grant: request.grant
+  };
   const connection = {};
-  const owner: BrokerAuthority = { ...binding, workerId: "worker-1", grant: readOnlyGrant() };
-  const peers = new Map<object, BrokerAuthority>([[connection, owner]]);
-  const broker = new WorkerBroker(
-    "127.0.0.1:52050",
-    owner,
-    ["agent", "result-tool", "question"],
-    (peer) => peers.get(peer as object),
-  );
-  return { broker, connection };
+  const broker = new WorkerBroker("127.0.0.1:52050", owner, ["result-tool"], peer => peer === connection ? owner : undefined);
+  const route = driver === "copilot" ? copilotMode : "pi --mode " + mode;
+  const context = { ...routeContext(driver, route, "tool", request.model, request.effort), broker };
+  const prompts: string[] = [];
+  const argv: string[][] = [];
+  const peer = {
+    toolVisible: true,
+    reply: async (): Promise<ToolReply> => ({ text: "answer" }),
+    submit: (input: unknown) => broker.invoke(connection, RESULT_TOOL_NAME, input),
+  };
+  const transport: ToolProcessTransport & { mode: typeof mode } = {
+    launch: "scripted", mode, routeIdentity: { peer: route, credentialSource: "worker-home", billingPrincipal: "provider" },
+    async connect(args, descriptor, req) {
+      argv.push([...args]);
+      return {
+        discover: async () => !!descriptor && descriptor.endpoint === broker.endpoint && peer.toolVisible &&
+          broker.list(connection).some(tool => tool.name === descriptor.name),
+        prompt: async () => { prompts.push(req.prompt); return peer.reply(); },
+        close: async () => { },
+      };
+    },
+  };
+  return { context, peer, transport, prompts, argv, driver: driver === "copilot" ? new CopilotDriver(transport) : new PiRpcDriver(transport) };
 }
 
-/** A tiny stub `AgentDriver` to prove the Copilot `--acp` fallback delegates to it. */
-class StubFallbackDriver implements AgentDriver {
-  readonly id = "acp-generic";
-  readonly version = "0.0.0";
-  readonly launch = "in-process" as const;
-  dispatched = 0;
-  async capability(): Promise<CapabilityRecord> {
-    return copilotTemplate();
-  }
-  async dispatch(req: DispatchRequest): Promise<Settlement> {
-    this.dispatched += 1;
-    return {
-      opId: req.opId,
-      outcome: "value",
-      value: { files: 9 },
-      usage: { driver: "acp-generic", route: "copilot --acp" },
-      sideEffect: "none",
-      outputSource: "result-tool",
-      resultToolReceipt: { attemptId: req.attemptId, outputDigest: "deadbeef" },
-      raw: { fallback: true },
+for (const id of ["pi-rpc", "copilot"] as const) {
+  test(id + " discovers the scoped tool, rejects a duplicate, and retains the first digest", async () => {
+    const req = dispatchRequest({ schema: true });
+    const { driver, peer, context, prompts, argv } = peerFor(id, req);
+    let second;
+    peer.reply = async () => {
+      expect(await peer.submit({ ...binding, result: 7 })).toMatchObject({ accepted: true });
+      second = await peer.submit({ ...binding, result: 9 });
+      return { text: "other assistant text" };
     };
-  }
-  async cancel(opId: string): Promise<CancelResult> {
-    return { opId, cancelled: "best-effort" };
-  }
+    const result = await driver.dispatch(req, context);
+    expect(second).toMatchObject({ accepted: false });
+    expect(result.value).toBe(7);
+    expect(result.resultToolReceipt?.outputDigest).toBe(createHash("sha256").update("7").digest("hex"));
+    expect(prompts).toEqual([req.prompt]);
+    expect(argv[0]).toContain(req.model);
+    expect(argv[0]).toContain(req.effort);
+    expect(result.outputSource).toBe("result-tool");
+    expect(validate("capability-record", await driver.capability(context)).ok).toBe(true);
+  });
+
+  test(id + " distinguishes false schema and schema-less settlement", async () => {
+    for (const req of [dispatchRequest({ schema: false }), dispatchRequest()]) {
+      const { driver, peer, context } = peerFor(id, req);
+      peer.reply = async () => {
+        if (req.schema === false) expect(await peer.submit({ ...binding, result: "answer" })).toMatchObject({ accepted: false });
+        return { text: "answer" };
+      };
+      const result = await driver.dispatch(req, context);
+      expect(result.outputSource).toBe(req.schema === false ? "result-tool" : "text");
+      if (req.schema === false) expect(result.failure?.code).toBe("result-invalid");
+      else expect(result.value).toBe("answer");
+      expect(result.resultToolReceipt).toBeUndefined();
+    }
+  });
+
+  test(id + " refuses missing discovery, stale binding and a direct envelope", async () => {
+    const req = dispatchRequest({ schema: true });
+    for (const failure of ["result-tool-absent", "result-tool-rejected-submission", "result-tool-missing-submission"]) {
+      const { driver, peer, context, prompts } = peerFor(id, req);
+      peer.toolVisible = failure !== "result-tool-absent";
+      peer.reply = async () => {
+        if (failure === "result-tool-rejected-submission") await peer.submit({ ...binding, attemptId: "stale", result: 1 });
+        return { text: "assistant", envelope: { ...binding, result: 1 } };
+      };
+      const result = await driver.dispatch(req, context);
+      expect(result.failure?.code).toBe(failure);
+      expect(result.resultToolReceipt).toBeUndefined();
+      expect(prompts.length).toBe(failure === "result-tool-absent" ? 0 : 1);
+    }
+  });
 }
 
-describe("pi-rpc driver", () => {
-  test("argv carries --mode, --model and --thinking (section 3.2 wire controls)", () => {
-    expect(buildPiArgs(dispatchRequest({ model: "m-x", effort: "high" }), "rpc")).toEqual([
-      "--mode", "rpc", "--model", "m-x", "--thinking", "high",
-    ]);
-    expect(buildPiArgs(dispatchRequest(), "json")[1]).toBe("json");
-  });
-
-  test("result-tool rung: accepts one submission, returns the value + receipt, injects the tool", async () => {
-    const transport = new ScriptedPiTransport({ reply: acceptedEnvelope });
-    const driver = new PiRpcDriver(transport);
-    const settlement = await driver.dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("value");
-    expect(settlement.value).toEqual({ files: 3 });
-    expect(settlement.outputSource).toBe("result-tool");
-    expect(settlement.resultToolReceipt?.attemptId).toBe(binding.attemptId);
-    expect(settlement.nativeSessionId).toBe("sess-1");
-    // One callability probe, one prompt, the result tool injected on the run.
-    expect(transport.probes.length).toBe(1);
-    expect(transport.calls.length).toBe(1);
-    expect(transport.calls[0]!.injected).toBe(true);
-    expect(transport.calls[0]!.args).toEqual(["--mode", "rpc", "--model", "default", "--thinking", "medium"]);
-  });
-
-  test("result-tool rung over the per-worker broker: the agent submits through the broker", async () => {
-    const { broker, connection } = brokerFixture();
-    // A broker-aware reply: the agent calls the injected native-MCP result tool
-    // through the per-worker broker during `run`, exactly as the real wire does.
-    const brokered = new ScriptedPiTransport({
-      reply: async (req) => {
-        await broker.invoke(connection, RESULT_TOOL_NAME, {
-          runId: req.runId, stepId: req.stepId, attemptId: req.attemptId, result: { files: 3 },
-        });
-        return { kind: "text", text: "submitted via broker", sessionId: "sess-b" };
-      },
-    });
-    const driver = new PiRpcDriver(brokered);
-    const settlement = await driver.dispatch(dispatchRequest({ schema: INT_SCHEMA }), { ...ctx, broker });
-    expect(settlement.outcome).toBe("value");
-    expect(settlement.value).toEqual({ files: 3 });
-    expect(settlement.outputSource).toBe("result-tool");
-    expect(settlement.resultToolReceipt?.attemptId).toBe(binding.attemptId);
-  });
-
-  test("tool absent (authoritative live probe): fails result-tool-absent with ZERO prompts", async () => {
-    const transport = new ScriptedPiTransport({ toolPresent: false, reply: acceptedEnvelope });
-    const driver = new PiRpcDriver(transport);
-    const settlement = await driver.dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("result-tool-absent");
-    expect(transport.probes.length).toBe(1);
-    expect(transport.calls.length).toBe(0); // the prompt is never sent
-  });
-
-  test("assistant text on a schema call never passes as a text success (missing submission fails)", async () => {
-    const transport = new ScriptedPiTransport({ reply: () => ({ kind: "text", text: '{"files":3}' }) });
-    const driver = new PiRpcDriver(transport);
-    const settlement = await driver.dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("result-tool-missing-submission");
-    expect(settlement.outputSource).toBe("result-tool");
-  });
-
-  test("a stale/second submission is rejected, never cached", async () => {
-    const transport = new ScriptedPiTransport({
-      reply: (req) => ({
-        kind: "result-tool",
-        envelope: { runId: req.runId, stepId: req.stepId, attemptId: "another-attempt", result: { files: 3 } },
-      }),
-    });
-    const settlement = await new PiRpcDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("result-tool-rejected-submission");
-    expect(settlement.value).toBeUndefined();
-  });
-
-  test("an invalid inner result fails result-invalid", async () => {
-    const transport = new ScriptedPiTransport({
-      reply: (req) => ({
-        kind: "result-tool",
-        envelope: { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId, result: { files: "not-an-int" } },
-      }),
-    });
-    const settlement = await new PiRpcDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("result-invalid");
-  });
-
-  test("schema-less call settles as plain text: no schema flag, no injection, no receipt (F2)", async () => {
-    const transport = new ScriptedPiTransport({ reply: () => ({ kind: "text", text: "ready", sessionId: "sess-t" }) });
-    const settlement = await new PiRpcDriver(transport).dispatch(dispatchRequest());
-    expect(settlement.outcome).toBe("value");
-    expect(settlement.value).toBe("ready");
-    expect(settlement.outputSource).toBe("text");
-    expect(settlement.resultToolReceipt).toBeUndefined();
-    expect(settlement.nativeSessionId).toBe("sess-t");
-    expect(transport.probes.length).toBe(0); // no callability probe for a schema-less call
-    expect(transport.calls[0]!.injected).toBe(false); // the result tool is not injected
-  });
-
-  test("an unconfirmable effort is refused with setting-unsupported before any prompt (F24)", async () => {
-    const transport = new ScriptedPiTransport({ acceptedEfforts: ["low", "medium"], reply: acceptedEnvelope });
-    const driver = new PiRpcDriver(transport);
-    const settlement = await driver.dispatch(dispatchRequest({ schema: INT_SCHEMA, effort: "high" }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("setting-unsupported");
-    expect(transport.probes.length).toBe(0);
-    expect(transport.calls.length).toBe(0); // zero prompts on refusal
-  });
-
-  test("the named --mode json fallback runs when the rpc primary is unreachable", async () => {
-    const primary = new ScriptedPiTransport({ mode: "rpc", available: false, reply: acceptedEnvelope });
-    const fallback = new ScriptedPiTransport({ mode: "json", reply: acceptedEnvelope });
-    const settlement = await new PiRpcDriver(primary, fallback).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("value");
-    expect(primary.calls.length).toBe(0);
-    expect(fallback.calls.length).toBe(1);
-    expect(fallback.calls[0]!.args[1]).toBe("json");
-    expect((settlement.usage as { route: string }).route).toBe("pi --mode json");
-  });
-
-  test("route-unavailable when neither the rpc route nor its fallback is reachable", async () => {
-    const primary = new ScriptedPiTransport({ mode: "rpc", available: false, reply: acceptedEnvelope });
-    const fallback = new ScriptedPiTransport({ mode: "json", available: false, reply: acceptedEnvelope });
-    const settlement = await new PiRpcDriver(primary, fallback).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("route-unavailable");
-  });
-
-  test("Pi ACP is honestly unsupported with its exact prerequisite, never faked", async () => {
-    const envelope = piAcpUnsupported();
-    expect(envelope.code).toBe("unsupported");
-    expect(envelope.retriable).toBe(false);
-    expect(envelope.message).toContain("configured and probed");
-    expect(PI_ACP_UNSUPPORTED_REASON).toContain("Windows");
-    const settlement = new PiRpcDriver(new ScriptedPiTransport({ reply: acceptedEnvelope }))
-      .dispatchAcp(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("unsupported");
-    expect(settlement.failure?.message).toBe(PI_ACP_UNSUPPORTED_REASON);
-  });
-
-  test("capability() is a valid record: structured output tool, every state untested", async () => {
-    const record = await new PiRpcDriver(new ScriptedPiTransport({ reply: acceptedEnvelope })).capability(ctx);
-    expect(validate("capability-record", record).ok).toBe(true);
-    expect(record.driver).toBe("pi-rpc");
-    expect(record.structuredOutput).toBe("tool");
-    expect(piRpcTemplate().structuredOutput).toBe("tool");
-    for (const state of Object.values(record.states)) expect(state).toBe("untested");
-    expect(record.executionBoundary).toEqual({ state: "untested" });
-  });
+test("an unavailable scripted Copilot primary cannot admit a different OS fallback", async () => {
+  const req = dispatchRequest();
+  const { transport, context } = peerFor("copilot", req);
+  let dispatched = 0;
+  const fallback = {
+    id: "acp-generic", version: "0.0.0", launch: "os-process" as const,
+    async capability() { throw new Error("Unreachable"); }, async dispatch(): Promise<Settlement> { dispatched++; throw new Error("Unreachable"); },
+    async cancel(opId: string) { return { opId, cancelled: "unknown" as const }; }
+  };
+  const driver = new CopilotDriver({ ...transport, available: false }, fallback);
+  const result = await driver.dispatch(req, context);
+  expect(dispatched).toBe(0);
+  expect(driver.launch).toBe("os-process");
+  expect(result.outcome).toBe("failure");
 });
 
-describe("copilot driver", () => {
-  test("argv carries -p, --output-format json, --model and --effort (section 3.2)", () => {
-    expect(buildCopilotArgs(dispatchRequest({ prompt: "p", model: "m-y", effort: "low" }))).toEqual([
-      "-p", "p", "--output-format", "json", "--model", "m-y", "--effort", "low",
-    ]);
-  });
+test("the selected Pi JSON fallback enforces owner, attempt, grant and final delivery", async () => {
+  const req = dispatchRequest();
+  const { transport, context, prompts } = peerFor("pi-rpc", req, "json");
+  const driver = new PiRpcDriver({ ...transport, mode: "rpc", available: false }, transport);
+  const auth = { ...binding, opId: req.opId, launch: "in-process" as const, grant: req.grant, ...transport.routeIdentity! };
+  for (const changed of [{ attemptId: "other" }, { peer: piMode }, { grant: workspaceWriteGrant() }, { billingPrincipal: "other" }, { credentialSource: "other" }]) {
+    expect((await driver.dispatch(req, { ...context, fallbackAuthorization: { ...auth, ...changed } })).outcome).toBe("failure");
+  }
+  for (const unresolved of [{ credentialSource: "unverified" }, { billingPrincipal: "unknown" }]) {
+    const missing = { ...transport.routeIdentity!, ...unresolved };
+    const route = new PiRpcDriver({ ...transport, mode: "rpc", available: false }, { ...transport, routeIdentity: missing });
+    expect((await route.dispatch(req, { ...context, fallbackAuthorization: { ...auth, ...missing } })).outcome).toBe("failure");
+  }
+  const seed = crypto.randomUUID();
+  expect((await driver.dispatch({ ...req, prompt: seed }, {
+    ...context, fallbackAuthorization: auth,
+    redactor: createRedactor({ secrets: [seed] })
+  })).failure?.code).toBe("credential-bearing-input");
+  expect(prompts).toHaveLength(0);
+  expect((await driver.dispatch(req, { ...context, fallbackAuthorization: auth })).value).toBe("answer");
+  expect(prompts).toEqual([req.prompt]);
+});
 
-  test("result-tool rung: accepts one submission and returns the value + receipt", async () => {
-    const transport = new ScriptedCopilotTransport({ reply: acceptedEnvelope });
-    const settlement = await new CopilotDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("value");
-    expect(settlement.value).toEqual({ files: 3 });
-    expect(settlement.outputSource).toBe("result-tool");
-    expect(settlement.resultToolReceipt?.attemptId).toBe(binding.attemptId);
-    expect(transport.calls[0]!.injected).toBe(true);
-    expect(transport.calls[0]!.args).toContain("--output-format");
-  });
+test("tool admission requires a broker, exact mode and confirmed settings", async () => {
+  const req = dispatchRequest({ schema: true });
+  const { driver, prompts, context } = peerFor("pi-rpc", req);
+  const { broker, ...withoutBroker } = context;
+  expect((await driver.dispatch(req, withoutBroker)).failure?.code).toBe("result-tool-absent");
+  expect((await driver.dispatch(req)).failure?.code).toBe("structured-output-unobserved");
+  expect((await driver.dispatch(req, { ...routeContext("pi-rpc", "pi --mode json", "tool"), broker })).failure?.code).toBe("structured-output-unobserved");
+  expect((await driver.dispatch({ ...req, effort: "high" }, context)).failure?.code).toBe("setting-unsupported");
+  expect(prompts).toHaveLength(0);
+  expect(piAcpUnsupported().code).toBe("unsupported");
+});
 
-  test("result-tool rung over the per-worker broker", async () => {
-    const { broker, connection } = brokerFixture();
-    const transport = new ScriptedCopilotTransport({
-      reply: async (req) => {
-        await broker.invoke(connection, RESULT_TOOL_NAME, {
-          runId: req.runId, stepId: req.stepId, attemptId: req.attemptId, result: { files: 3 },
-        });
-        return { kind: "text", text: "submitted via broker" };
-      },
-    });
-    const settlement = await new CopilotDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }), { ...ctx, broker });
-    expect(settlement.outcome).toBe("value");
-    expect(settlement.value).toEqual({ files: 3 });
-    expect(settlement.resultToolReceipt?.attemptId).toBe(binding.attemptId);
-  });
+test("seeded credentials in prompt, schema or settings are refused before connecting", async () => {
+  const seed = crypto.randomUUID();
+  for (const req of [dispatchRequest({ prompt: seed }), dispatchRequest({ schema: { description: seed } }), dispatchRequest({ options: { name: seed } })]) {
+    const { driver, context, argv } = peerFor("copilot", req);
+    const result = await driver.dispatch(req, { ...context, redactor: createRedactor({ secrets: [seed] }) });
+    expect(result.failure?.code).toBe("credential-bearing-input");
+    expect(JSON.stringify(result)).not.toContain(seed);
+    expect(argv).toHaveLength(0);
+  }
+});
 
-  test("tool absent: fails result-tool-absent with ZERO prompts", async () => {
-    const transport = new ScriptedCopilotTransport({ toolPresent: false, reply: acceptedEnvelope });
-    const settlement = await new CopilotDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.failure?.code).toBe("result-tool-absent");
-    expect(transport.calls.length).toBe(0);
-  });
+test("a closed envelope is required even if the binding and result match", () => {
+  const session = new ResultToolSession(binding, true);
+  expect(session.submit({ ...binding, result: 1, extra: "unexpected" }).accepted).toBe(false);
+  expect(session.receipt()).toBeUndefined();
+});
 
-  test("assistant text on a schema call never passes as a text success", async () => {
-    const transport = new ScriptedCopilotTransport({ reply: () => ({ kind: "text", text: '{"files":3}' }) });
-    const settlement = await new CopilotDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.failure?.code).toBe("result-tool-missing-submission");
+test("a descriptor claiming confinement cannot authorize the selected OS fallback", () => {
+  const req = dispatchRequest({
+    confinement: {
+      osEnforced: true, account: "worker", jobObject: "job", breakaway: "disabled",
+      writableRoots: [], egress: { mode: "default-deny", allow: ["127.0.0.1:3411"] }
+    }
   });
+  const routeIdentity = { peer: "copilot --acp", credentialSource: "worker-home", billingPrincipal: "provider" };
+  const owner = { launch: "os-process" as const, routeIdentity };
+  expect(authorizedFallback(owner, routeIdentity.peer, req, {
+    ...routeContext("acp-generic", routeIdentity.peer, "tool"), fallbackAuthorization: {
+      ...binding, opId: req.opId, grant: req.grant, launch: owner.launch, ...routeIdentity
+    }
+  })).toBe(false);
+});
 
-  test("schema-less call settles as plain text (no injection, no receipt)", async () => {
-    const transport = new ScriptedCopilotTransport({ reply: () => ({ kind: "text", text: "ready" }) });
-    const settlement = await new CopilotDriver(transport).dispatch(dispatchRequest());
-    expect(settlement.value).toBe("ready");
-    expect(settlement.outputSource).toBe("text");
-    expect(settlement.resultToolReceipt).toBeUndefined();
-    expect(transport.calls[0]!.injected).toBe(false);
-  });
-
-  test("an unconfirmable effort is refused with setting-unsupported before any prompt", async () => {
-    const transport = new ScriptedCopilotTransport({ acceptedEfforts: ["low"], reply: acceptedEnvelope });
-    const settlement = await new CopilotDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA, effort: "high" }));
-    expect(settlement.failure?.code).toBe("setting-unsupported");
-    expect(transport.calls.length).toBe(0);
-  });
-
-  test("the named --acp fallback delegates to the injected acp-generic driver", async () => {
-    const primary = new ScriptedCopilotTransport({ available: false, reply: acceptedEnvelope });
-    const fallback = new StubFallbackDriver();
-    const settlement = await new CopilotDriver(primary, fallback).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(fallback.dispatched).toBe(1);
-    expect(settlement.value).toEqual({ files: 9 });
-    expect(primary.calls.length).toBe(0);
-  });
-
-  test("route-unavailable when the JSON route is down and no --acp fallback is configured", async () => {
-    const primary = new ScriptedCopilotTransport({ available: false, reply: acceptedEnvelope });
-    const settlement = await new CopilotDriver(primary).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.failure?.code).toBe("route-unavailable");
-  });
-
-  test("capability() is a valid record: structured output tool, every state untested", async () => {
-    const record = await new CopilotDriver(new ScriptedCopilotTransport({ reply: acceptedEnvelope })).capability(ctx);
-    expect(validate("capability-record", record).ok).toBe(true);
-    expect(record.driver).toBe("copilot");
-    expect(record.structuredOutput).toBe("tool");
-    for (const state of Object.values(record.states)) expect(state).toBe("untested");
-  });
+test("Copilot routes a held prompt and its cancellation to the authorized ACP session", async () => {
+  const req = dispatchRequest();
+  const peer = "copilot --acp";
+  const accepted = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const stops: string[] = [];
+  const prompts: string[] = [];
+  const transport = new class extends RecordingAcpTransport {
+    readonly routeIdentity = { peer, credentialSource: "worker-home", billingPrincipal: "provider" };
+    override async prompt(sessionId: string, request: DispatchRequest) {
+      prompts.push(request.prompt);
+      accepted.resolve();
+      await stopped.promise;
+      return { kind: "text" as const, sessionId, turnId: "late", text: "late reply" };
+    }
+    async cancel(session: string) { stops.push(session); stopped.resolve(); }
+  }({ route: peer, sessionId: "authorized-session" });
+  const original = peerFor("copilot", req);
+  const owner = new AcpGenericDriver(transport, "tool", { peer });
+  const route = new CopilotDriver({ ...original.transport, available: false }, owner);
+  const context = {
+    ...routeContext(owner.id, peer, "tool"), fallbackAuthorization: {
+      ...binding, opId: req.opId, grant: req.grant, launch: "in-process" as const, ...transport.routeIdentity
+    }
+  };
+  expect((await route.dispatch(req, { ...context, fallbackAuthorization: { ...context.fallbackAuthorization, peer: "another-peer" } })).outcome).toBe("failure");
+  expect(prompts).toHaveLength(0);
+  const settlement = route.dispatch(req, context);
+  await accepted.promise;
+  expect((await route.cancel(req.opId)).cancelled).toBe("best-effort");
+  expect((await settlement).outcome).toBe("failure");
+  expect(stops).toEqual(["authorized-session"]);
+  expect(prompts).toEqual([req.prompt]);
+  expect(original.prompts).toHaveLength(0);
 });

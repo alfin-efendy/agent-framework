@@ -102,16 +102,12 @@ export class ResultToolSession {
   }
 
   /** Mount a callable handler on the existing worker endpoint. */
-  mount(broker: McpBrokerTransport): Promise<BrokeredMount> {
+  mount(broker: McpBrokerTransport, accepting?: () => boolean): Promise<BrokeredMount> {
     return broker.mount({
       ...this.descriptor(), kind: "result-tool",
-      invoke: (input) => {
-        if (typeof input !== "object" || input === null || Array.isArray(input) ||
-            !Object.hasOwn(input, "result") || Object.keys(input).length !== 4) {
-          return { accepted: false, reason: "Invalid result envelope" };
-        }
-        return this.submit(input as ResultEnvelope);
-      },
+      invoke: (input) => accepting && !accepting()
+        ? { accepted:false, reason:"The turn is not accepting submissions." }
+        : this.submit(input),
     });
   }
 
@@ -153,13 +149,19 @@ export class ResultToolSession {
    * attempt and nothing has been accepted yet; otherwise rejects. On accept it
    * validates the inner result and binds the receipt to the accepted JSON bytes.
    */
-  submit(envelope: ResultEnvelope): SubmitResult {
+  submit(input: unknown): SubmitResult {
     if (this.#acceptedReceipt !== undefined) {
       return {
         accepted: false,
         reason: "a submission was already accepted for this attempt; the second submission is rejected",
       };
     }
+    if (typeof input !== "object" || input === null || Array.isArray(input) ||
+        Reflect.ownKeys(input).length !== 4 ||
+        !["runId", "stepId", "attemptId", "result"].every(key => Object.hasOwn(input, key))) {
+      return this.invalid = Object.freeze({ accepted: false, reason: "Invalid result envelope" });
+    }
+    const envelope = input as ResultEnvelope;
     if (
       envelope.runId !== this.binding.runId ||
       envelope.stepId !== this.binding.stepId ||
@@ -167,10 +169,7 @@ export class ResultToolSession {
     ) {
       return this.invalid = Object.freeze({
         accepted: false as const,
-        reason:
-          `submission binding (${envelope.runId}/${envelope.stepId}/${envelope.attemptId}) ` +
-          `does not match the current attempt (${this.binding.runId}/${this.binding.stepId}/${this.binding.attemptId}); ` +
-          "a superseded or stale attempt is rejected",
+        reason: "A superseded or stale attempt is rejected",
       });
     }
     try {
@@ -192,9 +191,8 @@ export class ResultToolSession {
 
 /**
  * Settle the run/step/attempt-scoped **result-tool** rung (spec 3.2, 7.5) into the
- * transport-agnostic `RungSettlement`. The driver drives its own wire — the
- * non-consuming `tools/list` callability probe, then either the brokered mount's
- * accepted submission or a direct reply envelope — and settles the bound session here. This
+ * transport-agnostic `RungSettlement`. The driver checks discovery on the assigned
+ * broker, then settles the submission accepted by the bound worker session. This
  * core makes the section 3.2 decision and NEVER downgrades to text:
  *   - the tool is not callable (the LIVE probe is authoritative, so a contradictory
  *     `session/new` advertisement cannot rescue it) → failure `result-tool-absent`;

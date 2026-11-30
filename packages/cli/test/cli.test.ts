@@ -6,6 +6,8 @@
 // not start, authenticated by the same-user persisted run capability; a confined
 // worker routes `afw run` through the child-creation endpoint.
 
+import { FakeDriver } from "../../workflow/src/drivers/fake.ts";
+import { RecordingGitRunner } from "../../workflow/test/support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdtempSync, writeFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
@@ -14,8 +16,6 @@ import * as path from "node:path";
 import {
   ControlError,
   digestToken,
-  FakeDriver,
-  RecordingGitRunner,
   workspaceWriteGrant,
   readOnlyGrant,
   type Grant,

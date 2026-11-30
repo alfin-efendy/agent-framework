@@ -16,11 +16,13 @@
 //      edited so the real source and the committed targets are never touched),
 //      proving the check actually detects drift rather than always passing.
 
+import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { Cli } from "@afw/cli";
-import { FakeDriver, RecordingGitRunner, workspaceWriteGrant } from "@afw/workflow";
+import { workspaceWriteGrant } from "@afw/workflow";
 import { PLUGIN_SOURCE_DIR, TARGETS_DIR, suiteDir } from "./helpers.ts";
 
 /**

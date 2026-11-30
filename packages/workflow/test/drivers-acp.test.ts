@@ -20,21 +20,18 @@
 //     standalone/HTTP fallbacks, Hermes's named one-shot fallback, and `acp-generic`
 //     to a named peer.
 
+import type { AuthorizedOpenCodeSession } from "../src/drivers/named-route.ts";
+import type { OperationLookup } from "../src/contracts/backend-handle.ts";
+import { NamedRouteOperations } from "../src/drivers/named-route.ts";
+import { routeContext } from "./support/route-evidence.ts";
+import { createRedactor } from "@afw/compaction";
 import { describe, expect, test } from "bun:test";
-import {
-  readOnlyGrant,
-  workspaceWriteGrant,
-  type DispatchRequest,
-  type DriverContext,
-  type Grant,
-} from "../src/index.ts";
+import { readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
+import type { DispatchRequest, DriverContext } from "../src/drivers/types.ts";
 import {
   AcpDriverBase,
   AcpGenericDriver,
   AcpPermissionBroker,
-  RecordingAcpPermissionTransport,
-  RecordingAcpTransport,
-  ScriptedAcpTransport,
   acpGenericTemplate,
   type AcpPermissionOption,
   type AcpPermissionRequest,
@@ -42,15 +39,23 @@ import {
 import {
   OPENCODE_ROUTES,
   OpenCodeDriver,
-  RecordingOpenCodeTransport,
   opencodeTemplate,
 } from "../src/drivers/opencode.ts";
 import {
   HERMES_ROUTES,
   HermesDriver,
-  RecordingHermesTransport,
   hermesTemplate,
 } from "../src/drivers/hermes.ts";
+
+import { acpContext, RecordingAcpPermissionTransport, RecordingAcpTransport, ScriptedAcpTransport, RecordingHermesTransport, RecordingOpenCodeTransport } from "./support/acp-transports.ts";
+
+class HttpPeerDriver extends OpenCodeDriver {
+  protected override readonly named: NamedRouteOperations;
+  constructor(httpSession: AuthorizedOpenCodeSession) {
+    super(undefined, { route: "opencode-http" });
+    this.named = new NamedRouteOperations({ httpSession, launcher: { async open() { throw new Error("HTTP must not launch a CLI"); } } });
+  }
+}
 
 const SCHEMA = {
   type: "object",
@@ -80,7 +85,7 @@ function dispatchRequest(over: Partial<DispatchRequest> = {}): DispatchRequest {
 }
 
 function driverContext(over: Partial<DriverContext> = {}): DriverContext {
-  return { hostOS: "windows", workRoot: "/afw/work", policy: "phase-0", model: "default", ...over };
+  return { redactor: createRedactor(), hostOS: "windows", workRoot: "/afw/work", policy: "phase-0", model: "default", ...over };
 }
 
 function resultToolReply(req: DispatchRequest, result: unknown) {
@@ -99,7 +104,7 @@ function fakeClock() {
 describe("plain-text settlement — the schema-less fix (spec 3.2, F2)", () => {
   test("a schema-less call settles as text with NO result tool injected and no receipt", async () => {
     const transport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: "hello world" }) });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest());
+    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest(), driverContext());
     expect(settlement.outcome).toBe("value");
     expect(settlement.outputSource).toBe("text");
     expect(settlement.value).toBe("hello world");
@@ -112,7 +117,7 @@ describe("plain-text settlement — the schema-less fix (spec 3.2, F2)", () => {
 
   test("a schema-bearing call takes the result-tool rung and carries a receipt", async () => {
     const transport = new RecordingAcpTransport({ reply: (req) => resultToolReply(req, { lines: 3 }) });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema: SCHEMA }));
+    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema: SCHEMA }), acpContext(transport, dispatchRequest({ schema: SCHEMA }), "tool"));
     expect(settlement.outcome).toBe("value");
     expect(settlement.outputSource).toBe("result-tool");
     expect(settlement.value).toEqual({ lines: 3 });
@@ -123,20 +128,20 @@ describe("plain-text settlement — the schema-less fix (spec 3.2, F2)", () => {
 });
 
 describe("result-tool rung through the driver (spec 3.2, 7.5; F2)", () => {
-  test("an absent tool fails on the result-tool source before any prompt, with a journalable receipt", async () => {
+  test("an absent tool fails on the result-tool source before any prompt, without an acceptance receipt", async () => {
     const transport = new RecordingAcpTransport({ toolAvailable: false, reply: () => ({ kind: "text", text: "{}" }) });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema: SCHEMA }));
+    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema: SCHEMA }), acpContext(transport, dispatchRequest({ schema: SCHEMA }), "tool"));
     expect(settlement.outcome).toBe("failure");
     expect(settlement.outputSource).toBe("result-tool");
     expect(settlement.failure?.code).toBe("result-tool-absent");
     // A non-brokered result-tool failure stays journalable (the source requires a receipt).
-    expect(settlement.resultToolReceipt).toBeDefined();
+    expect(settlement.resultToolReceipt).toBeUndefined();
     expect(transport.prompts).toBe(0); // no prompt before an absent tool
   });
 
   test("assistant text with no submission fails result-tool, never text", async () => {
     const transport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: '{"lines": 9}' }) });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema: SCHEMA }));
+    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema: SCHEMA }), acpContext(transport, dispatchRequest({ schema: SCHEMA }), "tool"));
     expect(settlement.outcome).toBe("failure");
     expect(settlement.outputSource).toBe("result-tool");
     expect(settlement.failure?.code).toBe("result-tool-missing-submission");
@@ -151,7 +156,7 @@ describe("extract/validate/repair rung through the driver (spec 3.2, F3)", () =>
           ? { kind: "text", text: '{"lines": 2}' }
           : { kind: "text", text: "sorry, not JSON yet" },
     });
-    const settlement = await new AcpGenericDriver(transport, "repair").dispatch(dispatchRequest({ schema: SCHEMA }));
+    const settlement = await new AcpGenericDriver(transport, "repair").dispatch(dispatchRequest({ schema: SCHEMA }), acpContext(transport, dispatchRequest({ schema: SCHEMA }), "repair"));
     expect(settlement.outcome).toBe("value");
     expect(settlement.outputSource).toBe("repair");
     expect(settlement.value).toEqual({ lines: 2 });
@@ -161,25 +166,12 @@ describe("extract/validate/repair rung through the driver (spec 3.2, F3)", () =>
 });
 
 describe("model and effort on the wire (spec 3.2, F24)", () => {
-  test("OpenCode standalone confirms the requested pair and records the provider/model#variant control", async () => {
-    const transport = new RecordingOpenCodeTransport({
-      route: "opencode-standalone",
-      offer: { models: ["gpt"], efforts: ["high"] },
-      reply: () => ({ kind: "text", text: "ok" }),
-    });
-    const driver = new OpenCodeDriver(transport, { route: "opencode-standalone" });
-    const settlement = await driver.dispatch(dispatchRequest({ model: "gpt", effort: "high" }));
-    expect(settlement.outcome).toBe("value");
-    expect(transport.prompts).toBe(1); // one prompt on success
-    expect(transport.wireControls).toEqual(["opencode-standalone gpt#high"]);
-  });
-
   test("an unavailable effort throws setting-unsupported before prompting (zero prompts)", async () => {
     const transport = new RecordingOpenCodeTransport({
       route: "opencode-acp",
       offer: { models: ["gpt"], efforts: ["low"] }, // "high" is not advertised
     });
-    const settlement = await new OpenCodeDriver(transport).dispatch(dispatchRequest({ model: "gpt", effort: "high" }));
+    const settlement = await new OpenCodeDriver(transport).dispatch(dispatchRequest({ model: "gpt", effort: "high" }), driverContext());
     expect(settlement.outcome).toBe("failure");
     expect(settlement.failure?.code).toBe("setting-unsupported");
     expect(transport.prompts).toBe(0); // refused before any prompt
@@ -191,24 +183,12 @@ describe("model and effort on the wire (spec 3.2, F24)", () => {
       route: "opencode-acp",
       confirm: () => ({ applied: true, model: "other", effort: "high" }), // not the requested pair
     });
-    const settlement = await new OpenCodeDriver(transport).dispatch(dispatchRequest({ model: "gpt", effort: "high" }));
+    const settlement = await new OpenCodeDriver(transport).dispatch(dispatchRequest({ model: "gpt", effort: "high" }), driverContext());
     expect(settlement.failure?.code).toBe("setting-unsupported");
     expect(transport.prompts).toBe(0);
   });
 
-  test("Hermes one-shot applies -m/--reasoning and confirms before prompting", async () => {
-    const transport = new RecordingHermesTransport({
-      route: "hermes-oneshot",
-      offer: { models: ["sonnet"], efforts: ["high"] },
-      reply: () => ({ kind: "text", text: "ok" }),
-    });
-    const settlement = await new HermesDriver(transport, { route: "hermes-oneshot" }).dispatch(
-      dispatchRequest({ model: "sonnet", effort: "high" }),
-    );
-    expect(settlement.outcome).toBe("value");
-    expect(transport.prompts).toBe(1);
-    expect(transport.wireControls).toEqual(["hermes-oneshot -m sonnet --reasoning high"]);
-  });
+
 });
 
 describe("the ACP permission-request broker (spec 7.6)", () => {
@@ -232,6 +212,7 @@ describe("the ACP permission-request broker (spec 7.6)", () => {
   function broker(grant: Grant, clock = fakeClock(), perRequestMs?: number) {
     const b = new AcpPermissionBroker({
       grant,
+      worktree: dispatchRequest().worktree.path,
       attempt,
       stepDeadlineAtMs: 60_000,
       now: clock.now,
@@ -305,7 +286,7 @@ describe("the recording ACP permission transport (spec 7.6)", () => {
     const clock = fakeClock();
     const transport = new RecordingAcpPermissionTransport({ now: clock.now, advance: clock.advance });
     const driver = new AcpGenericDriver(transport, "tool", { now: clock.now, permissionDeadlineMs: 1_000 });
-    const settlement = await driver.dispatch(dispatchRequest({ grant: workspaceWriteGrant(), timeoutMs: 60_000 }));
+    const settlement = await driver.dispatch(dispatchRequest({ grant: workspaceWriteGrant(), timeoutMs: 60_000 }), driverContext());
     expect(settlement.outcome).toBe("value"); // the turn settles as text
 
     const decisionFor = (id: string) => transport.decisions.find((d) => d.requestId === id)!.decision;
@@ -318,6 +299,8 @@ describe("the recording ACP permission transport (spec 7.6)", () => {
     // The held request times out independently.
     expect(decisionFor("perm-held")).toMatchObject({ decision: "timeout", code: "permission-timeout" });
     // Exactly one intended write executed; the denied/timed-out requests executed nothing.
+    expect(settlement.reportedChanges).toEqual(["src/out.txt"]);
+    expect(settlement.sideEffect).toBe("pending");
     expect(transport.executedWrites).toEqual(["src/out.txt"]);
     // Zero pending requests after cleanup.
     expect(transport.pendingAfterCleanup).toBe(0);
@@ -327,7 +310,7 @@ describe("the recording ACP permission transport (spec 7.6)", () => {
     const clock = fakeClock();
     const transport = new RecordingAcpPermissionTransport({ now: clock.now, advance: clock.advance });
     const driver = new AcpGenericDriver(transport, "tool", { now: clock.now, permissionDeadlineMs: 1_000 });
-    await driver.dispatch(dispatchRequest({ grant: readOnlyGrant(), timeoutMs: 60_000 }));
+    await driver.dispatch(dispatchRequest({ grant: readOnlyGrant(), timeoutMs: 60_000 }), driverContext());
     const decisionFor = (id: string) => transport.decisions.find((d) => d.requestId === id)!.decision;
     expect(decisionFor("perm-write")).toMatchObject({ decision: "deny", code: "permission-denied" });
     expect(transport.executedWrites).toEqual([]);
@@ -385,9 +368,307 @@ describe("named routes and capability templates (spec 3.2 rows 4/6/8)", () => {
     expect(new AcpGenericDriver(new RecordingAcpTransport(), "tool").launch).toBe("in-process");
     expect(new ScriptedAcpTransport({ reply: () => ({ kind: "text", text: "x" }) }).launch).toBe("scripted");
     const realLike = new AcpGenericDriver(
-      { async sessionNew() { return { sessionId: "s", reportedTools: [] }; }, async toolsList() { return []; }, async prompt() { return { kind: "text", text: "x" }; } },
+      { async sessionNew() { return { sessionId: "s", reportedTools: [] }; }, async toolsList() { return []; }, async prompt() { return { kind: "text", text: "x", sessionId: "s", turnId: "1" }; } },
       "tool",
     );
     expect(realLike.launch).toBe("os-process"); // an omitted launch kind is treated as a real launch
   });
+});
+
+describe("dispatch authorization and session ownership", () => {
+  test("missing route evidence refuses a structured prompt", async () => {
+    const transport = new RecordingAcpTransport({ reply: r => resultToolReply(r, true) });
+    const result = await new AcpGenericDriver(transport).dispatch(dispatchRequest({ schema: true }));
+    expect(result.outcome).toBe("failure");
+    expect(transport.prompts).toBe(0);
+  });
+
+  test("omitted negotiation refuses before prompting", async () => {
+    const transport = new RecordingAcpTransport();
+    Object.defineProperty(transport, "setConfigOption", { value: undefined });
+    const result = await new AcpGenericDriver(transport).dispatch(dispatchRequest(), driverContext());
+    expect(result.failure?.code).toBe("setting-unsupported");
+    expect(transport.prompts).toBe(0);
+  });
+
+  test.each([1, 2])("repair rejects substitution on reply %i", async turn => {
+    const transport = new RecordingAcpTransport();
+    let calls = 0;
+    transport.prompt = async sessionId => ({
+      kind: "text", text: ++calls === turn ? '{"lines":2}' : "bad",
+      sessionId: calls === turn ? "replacement" : sessionId, turnId: String(calls),
+    });
+    const result = await new AcpGenericDriver(transport, "repair").dispatch(dispatchRequest({ schema: SCHEMA }), acpContext(transport, dispatchRequest(), "repair"));
+    expect(result.failure?.code).toBe("repair-session-changed");
+    expect(calls).toBe(turn);
+  });
+
+  test("selected HTTP route rejects an ACP transport before dispatch", async () => {
+    const transport = new RecordingOpenCodeTransport({ route: "opencode-acp" });
+    const result = await new OpenCodeDriver(transport, { route: "opencode-http" }).dispatch(dispatchRequest(), driverContext());
+    expect(result.outcome).toBe("failure");
+    expect(transport.events).toEqual([]);
+  });
+
+  test("the free route reports its context policy and credential and billing categories", async () => {
+    const driver = new OpenCodeDriver(new RecordingOpenCodeTransport(), { route: "opencode-free-model" });
+    const record = await driver.capability(driverContext({ policy: "phase-1" }));
+    expect(record.policy).toBe("phase-1");
+    expect(record.mode).toBe("opencode-free-model");
+    expect(record.credentialSource).toContain("no login");
+    expect(record.billingPrincipal).toContain("free");
+  });
+
+  test("workspace and broker grants constrain the target", () => {
+    const b = new AcpPermissionBroker({
+      grant: workspaceWriteGrant(), worktree: dispatchRequest().worktree.path,
+      endpoint: "http://127.0.0.1:1234/", attempt: dispatchRequest(), stepDeadlineAtMs: Date.now() + 1000
+    });
+    b.bindSession("s");
+    for (const [action, target] of [["write", "../other"], ["network", "https://example.invalid"]] as const) {
+      b.open(action);
+      const decision = b.resolve({
+        requestId: action, sessionId: "s", attempt: dispatchRequest(), action, target,
+        options: [{ optionId: "yes", kind: "allow-once", grant: workspaceWriteGrant() }]
+      });
+      expect(decision.decision).toBe("deny");
+    }
+  });
+
+  test("session/new checkpoints before an interrupted prompt and cancellation reaches the owner", async () => {
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>(r => { entered = r });
+    const held = new Promise<void>(r => { release = r });
+    const transport = new RecordingAcpTransport();
+    const cancelled: string[] = [];
+    Object.assign(transport, { cancel: async (sessionId: string) => { cancelled.push(sessionId); release(); } });
+    transport.prompt = async sessionId => { entered(); await held; return { kind: "text", text: "late", sessionId, turnId: "one" } };
+    const handles: unknown[] = [];
+    const driver = new AcpGenericDriver(transport);
+    const result = driver.dispatch(dispatchRequest(), driverContext({ onBackendHandle: h => handles.push(h) }));
+    await waiting;
+    try {
+      expect(handles).toMatchObject([{ kind: "session", value: "acp-recording-1" }]);
+      await driver.cancel("op-1");
+      expect(cancelled).toEqual(["acp-recording-1"]);
+    } finally { release(); }
+    expect((await result).outcome).toBe("failure");
+  });
+});
+
+test("authenticated broker refuses result submission during session setup", async () => {
+  const req = dispatchRequest({ schema: true });
+  const transport = new RecordingAcpTransport();
+  const open = transport.sessionNew.bind(transport);
+  let early: unknown;
+  transport.sessionNew = async (descriptor, r) => {
+    const { submitTool } = await import("./support/acp-transports.ts");
+    if (descriptor?.endpoint) early = await submitTool(descriptor.endpoint, resultToolReply(r, true).envelope);
+    return open(descriptor, r);
+  };
+  const result = await new AcpGenericDriver(transport).dispatch(req, acpContext(transport, req, "tool"));
+  expect(early).toMatchObject({ accepted: false });
+  expect(result.failure?.code).toBe("result-tool-missing-submission");
+});
+
+describe("named route delivery", () => {
+  test.each([
+    ["opencode-standalone", "provider/demo", "opencode", ["run", "--standalone", "--format", "json", "--model", "provider/demo#high"]],
+    ["opencode-free-model", "opencode/demo-free", "opencode", ["run", "--standalone", "--format", "json", "--model", "opencode/demo-free#high"]],
+    ["hermes-oneshot", "provider/demo", "hermes", ["chat", "-q", "do it", "--oneshot", "--format", "stream-json", "-m", "demo", "--provider", "provider", "--reasoning", "high"]],
+  ] as const)("%s sends its concrete argv to the confined creator", async (route, model, command, expected) => {
+    const calls: unknown[] = [];
+    const inputs: string[] = [];
+    const launcher = {
+      async open(_req: DispatchRequest, cmd: string, argv: readonly string[]) {
+        calls.push([cmd, ...argv]);
+        const frames = command === "hermes" ? [{ type: "result", session_id: "named", result: "done", is_error: false, model: "demo", provider: "provider", reasoning: "high" }] :
+          [{ type: "text", sessionID: "named", part: { text: "done" } }, { type: "step_finish", sessionID: "named", part: { reason: "stop" } }];
+        return {
+          stdout: (async function*() { yield new TextEncoder().encode(frames.map(f => JSON.stringify(f)).join("\n") + "\n") })(),
+          stdin: { async write(bytes: Uint8Array) { inputs.push(new TextDecoder().decode(bytes)); }, async end() { } },
+          exited: Promise.resolve(0), async cancel() { }
+        };
+      }
+    };
+    class ProbeHermes extends HermesDriver { protected override readonly named = new NamedRouteOperations({ launcher }); }
+    class ProbeOpenCode extends OpenCodeDriver { protected override readonly named = new NamedRouteOperations({ launcher }); }
+    const driver = route === "hermes-oneshot" ? new ProbeHermes(undefined, { route }) : new ProbeOpenCode(undefined, { route });
+    const req = dispatchRequest({ model, effort: "high" });
+    const result = await driver.dispatch(req, routeContext(driver.id, route, "tool", model, "high"));
+    expect(calls).toEqual([[command, ...expected]]);
+    expect(inputs.join("")).toBe(command === "hermes" ? "" : "do it");
+    expect(result.value).toBe("done");
+  });
+
+  test("HTTP binds the authenticated session, provider/model and variant on the actual request", async () => {
+    const req = dispatchRequest({ model: "provider/demo", effort: "high" });
+    const bodies: unknown[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const body = await request.json() as { model?: { providerID?: string; modelID?: string }; variant?: string; parts?: { text?: string }[] };
+        bodies.push([path, request.method, body]);
+        if (path !== "/session/original/message" || request.method !== "POST" ||
+            body.model?.providerID !== "provider" || body.model?.modelID !== "demo" || body.variant !== "high" ||
+            body.parts?.[0]?.text !== "do it") return new Response(null, { status: 422 });
+        return Response.json({ info: { id: "message", sessionID: "original", role: "assistant",
+          modelID: body.model.modelID, providerID: body.model.providerID, variant: body.variant, finish: "stop" },
+          parts: [{ type: "tool", tool: "edit", state: { status: "completed", input: { filePath: "notes.txt" } } }, { type: "text", text: "done" }] });
+      },
+    });
+    try {
+      const driver = new HttpPeerDriver({ sessionId: "original",
+        binding: { runId: req.runId, opId: req.opId, attemptId: req.attemptId }, grant: req.grant,
+        request: (path, options) => fetch(new URL(path, server.url), options),
+      });
+      const ctx = routeContext(driver.id, "opencode-http", "tool", req.model, req.effort);
+      const settled = await driver.dispatch(req, ctx);
+      expect(settled.value).toBe("done");
+      expect(settled.reportedChanges).toEqual(["notes.txt"]);
+      expect(settled.sideEffect).toBe("pending");
+      expect((await driver.dispatch({ ...req, attemptId: "different" }, ctx)).outcome).toBe("failure");
+      expect(bodies).toHaveLength(1);
+    } finally { await server.stop(true); }
+  });
+});
+
+test("the production driver rejects a tool-only observation for a repair request", async () => {
+  const req = dispatchRequest({ schema: true });
+  const transport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: "1" }) });
+  const ctx = acpContext(transport, req, "tool");
+  const result = await new AcpGenericDriver(transport, "repair").dispatch(req, ctx);
+  expect(result.failure?.code).toBe("structured-output-unverified");
+  expect(transport.events).toEqual([]);
+});
+
+test("structured evidence from another peer cannot open a session", async () => {
+  const req = dispatchRequest({ schema: true });
+  const transport = new RecordingAcpTransport();
+  const ctx = acpContext(transport, req, "tool", "acp-generic", "other-peer");
+  const result = await new AcpGenericDriver(transport).dispatch(req, ctx);
+  expect(result.failure?.code).toBe("structured-output-unverified");
+  expect(transport.events).toEqual([]);
+});
+
+test("a scripted direct envelope has no authority without the assigned worker broker", async () => {
+  const req = dispatchRequest({ schema: true });
+  const transport = new RecordingAcpTransport({ reply: r => resultToolReply(r, true) });
+  const ctx = routeContext("acp-generic", "acp-peer", "tool", req.model, req.effort);
+  const result = await new AcpGenericDriver(transport).dispatch(req, ctx);
+  expect(result.failure?.code).toBe("result-tool-absent");
+  expect(result.resultToolReceipt).toBeUndefined();
+  expect(transport.events).toEqual([]);
+});
+
+test("the final repair message is inspected before delivery", async () => {
+  const req = dispatchRequest({ schema: true });
+  const transport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: "bad" }) });
+  const ctx = acpContext(transport, req, "repair");
+  const redactor = createRedactor({ secrets: ["corrected JSON value"] });
+  const result = await new AcpGenericDriver(transport, "repair").dispatch(req, { ...ctx, redactor });
+  expect(result.outcome).toBe("failure");
+  expect(transport.prompts).toBe(1);
+});
+
+test("an HTTP tool mount missing authenticated discovery cannot send the provider a message", async () => {
+  const req = dispatchRequest({ model: "provider/demo", schema: true });
+  let requests = 0;
+  const httpSession = {
+    sessionId: "original", binding: { runId: req.runId, opId: req.opId, attemptId: req.attemptId }, grant: req.grant,
+    async installResultTool() { }, async request() { requests++; return Response.json({}); }
+  };
+  const transport = new RecordingAcpTransport();
+  const ctx = acpContext(transport, req, "tool", "opencode", "opencode-http");
+  const result = await new HttpPeerDriver(httpSession).dispatch(req, ctx);
+  expect(result.failure?.code).toBe("result-tool-absent");
+  expect(requests).toBe(0);
+});
+
+test("shipping HTTP refuses a scoped requester without an established worker", async () => {
+  const req = dispatchRequest({ model: "provider/demo" });
+  let requests = 0;
+  const httpSession = { sessionId: "s", binding: req, grant: req.grant, async request() { requests++; return Response.json({}); } };
+  const driver = new OpenCodeDriver(undefined, { route: "opencode-http", httpSession });
+  const result = await driver.dispatch(req, routeContext("opencode", "opencode-http", "tool", req.model));
+  expect(result.failure?.code).toBe("launcher-unconfined-refused");
+  expect(requests).toBe(0);
+});
+
+test("a sensitive ACP session id cannot reach the checkpoint callback", async () => {
+  const req = dispatchRequest();
+  const transport = new RecordingAcpTransport({ sessionId: "private-session-marker" });
+  const handles: unknown[] = [];
+  const redactor = createRedactor({ secrets: ["private-session-marker"] });
+  const settlement = await new AcpGenericDriver(transport).dispatch(req, driverContext({ redactor, onBackendHandle: h => handles.push(h) }));
+  expect(settlement.outcome).toBe("failure");
+  expect(handles).toEqual([]);
+  expect(transport.prompts).toBe(0);
+  expect(JSON.stringify(settlement)).not.toContain("private-session-marker");
+});
+
+test("HTTP lookup reads only the accepted message on its authorized session", async () => {
+  const req = dispatchRequest({ model: "provider/demo" });
+  const reads: string[] = [];
+  const replies = new Map([["/session/live/message/m", { info: { role: "assistant", id: "m", sessionID: "live", finish: "stop" } }]]);
+  const peer = {
+    sessionId: "live", binding: req, grant: req.grant, async acceptedMessageId() { return "m"; },
+    async request(path: string, init: RequestInit) {
+      expect(init.method).toBe("GET"); reads.push(path);
+      const message = replies.get(path); return message ? Response.json(message) : new Response(null, { status: 404 });
+    }
+  };
+  const driver = new HttpPeerDriver(peer);
+  const mapping = {
+    kind: "turn", scope: "operation", uniqueAcceptance: true, field: "info.id", wireMethod: "POST /session/:id/message",
+    lookup: "GET /session/:id/message/:messageID", evidenceRef: "lookup"
+  } as const;
+  const query: OperationLookup = {
+    ...req, driver: driver.id, driverVersion: driver.version, recovery: {
+      route: "opencode-http", probeId: "probe",
+      reportDigest: "sha-256:1", mapping: { providerKey: "unavailable", operationLocator: mapping }
+    },
+    handles: [{ kind: "session", value: "live", wireMethod: mapping.wireMethod, field: "sessionID", lookup: "GET /session/:id" },
+    { ...mapping, value: "m" }]
+  };
+  expect(await driver.lookupOperation?.(query)).toEqual({ status: "unique", state: "settled", acceptanceId: "m" });
+  expect(await driver.lookupOperation?.({ ...query, handles: [query.handles[0]!, { ...query.handles[1]!, value: "unrelated" }] })).toEqual({ status: "ambiguous" });
+  expect(await driver.lookupOperation?.({ ...query, attemptId: "another" })).toEqual({ status: "ambiguous" });
+  expect(reads).toEqual(["/session/live/message/m"]);
+  replies.clear();
+  expect(await driver.lookupOperation?.(query)).toEqual({ status: "missing" });
+});
+
+test("HTTP cancellation reaches the owning session's abort endpoint while its message is held", async () => {
+  const req = dispatchRequest({ model: "provider/demo" });
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(r => enter = r), held = new Promise<void>(r => release = r);
+  const requests: string[] = [];
+  const session = {
+    sessionId: "live", binding: req, grant: req.grant, async request(path: string, options: RequestInit) {
+      requests.push(String(options.method) + " " + path);
+      if (path.endsWith("/abort")) { release(); return Response.json(true); }
+      enter(); await held; return Response.json({});
+    }
+  };
+  const driver = new HttpPeerDriver(session);
+  const work = driver.dispatch(req, routeContext(driver.id, "opencode-http", "tool", req.model));
+  await entered;
+  try {
+    expect((await driver.cancel(req.opId)).cancelled).toBe("best-effort");
+    expect(requests).toEqual(["POST /session/live/message", "POST /session/live/abort"]);
+  } finally { release(); }
+  expect((await work).failure?.code).toBe("operation-cancelled");
+});
+
+test("an unsupported setting does not echo the peer's private advertised values", async () => {
+  const secret = "ineligible-private-setting";
+  const req = dispatchRequest();
+  const transport = new RecordingAcpTransport({ offer: { models: [secret], efforts: [] } });
+  const result = await new AcpGenericDriver(transport).dispatch(req, driverContext({ redactor: createRedactor({ secrets: [secret] }) }));
+  expect(result.failure?.code).toBe("setting-unsupported");
+  expect(JSON.stringify(result)).not.toContain(secret);
+  expect(transport.prompts).toBe(0);
 });

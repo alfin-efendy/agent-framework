@@ -6,12 +6,13 @@
 // worktrees (a dirty worktree is never force-removed). The real `git`-backed
 // runner is also the one used on the Windows acceptance runner (T11).
 
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { freshWorkRoot, suitesRoot, syntheticPath } from "./helpers.ts";
-import { WorktreeManager, RecordingGitRunner, RealGitRunner } from "../src/index.ts";
+import { WorktreeManager, RealGitRunner } from "../src/index.ts";
 
 function gitAvailable(): boolean {
   try {

@@ -3,12 +3,12 @@
 // The reference copies replace the private checkout path and capability digest.
 // Both copies retain the dispatched base commit and complete effect receipt.
 
+import { FakeDriver } from "../../packages/workflow/src/drivers/fake.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { JournalRecord } from "@afw/schemas";
 import {
-  FakeDriver,
   Journal,
   Supervisor,
   workspaceWriteGrant,

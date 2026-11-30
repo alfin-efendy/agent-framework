@@ -6,17 +6,19 @@
 // counting scripted transports: each leg dispatches exactly once, and the
 // journaled accepted output source is correct on each (native / result-tool).
 
+import { offlineAcp, offlineClaude } from "./support/offline-drivers.ts";
+import { ScriptedClaudeTransport } from "./support/native.ts";
+import { ScriptedAcpTransport } from "./support/acp-transports.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { freshWorkRoot } from "./helpers.ts";
 import {
   Supervisor,
   ClaudeCliDriver,
-  ScriptedClaudeTransport,
   AcpGenericDriver,
-  ScriptedAcpTransport,
-  RecordingGitRunner,
   Journal,
   recordsOfKind,
+  readOnlyGrant,
   workspaceWriteGrant,
 } from "../src/index.ts";
 import * as path from "node:path";
@@ -51,8 +53,8 @@ describe("one run, both G-B legs (per-call driver resolution)", () => {
     const supervisor = new Supervisor({
       workRoot,
       drivers: {
-        "claude-cli": new ClaudeCliDriver(nativeTransport),
-        "acp-generic": new AcpGenericDriver(acpTransport, "tool"),
+        "claude-cli": offlineClaude(nativeTransport),
+        "acp-generic": offlineAcp(acpTransport, "tool"),
       },
       gitRunner: new RecordingGitRunner("c".repeat(40)),
       hostOS: "linux",
@@ -64,13 +66,13 @@ describe("one run, both G-B legs (per-call driver resolution)", () => {
         scriptId: "read-only-cross-driver",
         args: null,
         driverId: "claude-cli", // run default; the ACP leg selects acp-generic per call
-        callerGrant: workspaceWriteGrant(),
+        callerGrant: readOnlyGrant(),
         profiles: {
           "native-reader": { driverId: "claude-cli" },
           "acp-reader": { driverId: "acp-generic" },
         },
       },
-      workspaceWriteGrant(),
+      readOnlyGrant(),
     );
 
     expect(result.status).toBe("completed");
@@ -95,4 +97,14 @@ describe("one run, both G-B legs (per-call driver resolution)", () => {
     expect(sourceOf("claude-cli")).toBe("native");
     expect(sourceOf("acp-generic")).toBe("result-tool");
   });
+});
+
+test("the public supervisor refuses a writable Wave 3 driver before dispatch", async () => {
+  const transport = new ScriptedClaudeTransport(() => ({stdout:JSON.stringify({type:"result",result:"done"}),code:0}));
+  const supervisor = new Supervisor({workRoot:freshWorkRoot("wave3-writer"),drivers:{worker:offlineClaude(transport)},
+    gitRunner:new RecordingGitRunner(),hostOS:"windows"});
+  const grant = workspaceWriteGrant();
+  await expect(supervisor.run({scriptId:"writer",script:"export default async function(){return await agent('write')}",
+    args:null,driverId:"worker",callerGrant:grant},grant)).rejects.toThrow("fenced capture");
+  expect(transport.calls).toHaveLength(0);
 });

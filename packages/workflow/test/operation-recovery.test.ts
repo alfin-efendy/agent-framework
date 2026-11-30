@@ -94,3 +94,37 @@ test("key-only, operation-handle-only and combined routes recover the original a
     }
   }
 });
+
+test("an early thread checkpoint survives restart without authorizing a unique turn", async () => {
+  const original = route({providerKey:"unavailable", operationLocator:{...locator,kind:"turn",field:"turn.id",wireMethod:"turn/start",lookup:"thread/read"}});
+  const {report,record}=original;
+  Object.assign(report.subject,{driver:"codex-exec",mode:"app-server"});
+  Object.assign(record,report.subject);
+  const {evidenceDigest:old,...payload}=report;
+  report.evidenceDigest=evidenceDigest(payload);
+  record.probeReportRef!.digest=report.evidenceDigest;
+  const file=join(mkdtempSync(join(resolveWorkRoot().workRoot,"early-thread-")),"journal.jsonl");
+  const origin=new Journal(file);
+  const grant={level:"read-only" as const,network:"off" as const,tools:{allow:[],deny:[]}};
+  const format="afw-journal/phase-1" as const;
+  const binding={runId:"run",opId:"operation",attemptId:"attempt"};
+  const argsIdentity=evidenceDigest({});
+  origin.append({kind:"run-open",format,runId:"run",args:{},argsIdentity,script:{id:"entry",hash:evidenceDigest("entry")},
+    callerGrant:grant,projectPolicy:grant,resolvedGrant:grant,runCapabilityDigest:evidenceDigest("creator")});
+  let lookups=0;
+  const driver={id:record.driver,version:record.adapterVersion,async lookupOperation(){lookups++;return {status:"missing" as const};}};
+  const plan=prepareOperationRecovery(driver,record,report,{subject:report.subject,revision:report.revision},argsIdentity,
+    {kind:"dispatch",format,...binding,driver:driver.id,driverVersion:driver.version,route:"app-server",model:record.model,
+    admissionOrder:0,deadlineAt:Date.now()+60000,callIdentity:"call",effectIdentity:"effect",effort:"low",prompt:"Inspect",
+    outputSource:"text",options:{},attachments:[],resolvedGrant:grant,worktree:{path:"checkout",baseCommit:"b".repeat(40),owner:"run"}},origin);
+  const handle={kind:"thread" as const,value:"started",wireMethod:"codex app-server",field:"thread.id",lookup:"thread/read"};
+  expect(()=>plan.onBackendHandle({...handle,wireMethod:"unrelated"})).toThrow();
+  plan.onBackendHandle(handle);
+  const recovered=()=>readOperationLookup(new Journal(file).readAll(),binding);
+  expect(recovered().handles).toEqual([handle]);
+  expect(await lookupRecordedOperation(driver,"app-server",recovered())).toEqual({status:"ambiguous"});
+  expect(lookups).toBe(0);
+  plan.onBackendHandle({kind:"turn",field:"turn.id",wireMethod:"turn/start",lookup:"thread/read",value:"accepted"});
+  expect(await lookupRecordedOperation(driver,"app-server",recovered())).toEqual({status:"missing"});
+  expect(lookups).toBe(1);
+});

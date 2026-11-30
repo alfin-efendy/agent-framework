@@ -14,6 +14,8 @@
 // (native text-not-scraped, result-tool absent / stale / text-without-submission)
 // are genuinely exercised, not asserted vacuously.
 
+import { offlineAcp, offlineClaude } from "../../../packages/workflow/test/support/offline-drivers.ts";
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
@@ -22,11 +24,10 @@ import {
   AcpGenericDriver,
   ClaudeCliDriver,
   Journal,
-  RecordingGitRunner,
   Supervisor,
   recordsOfKind,
   validateAgainstAuthorSchema,
-  workspaceWriteGrant,
+  readOnlyGrant,
 } from "@afw/workflow";
 import type { DispatchRequest, RunResult } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
@@ -78,13 +79,13 @@ async function runClaude(
   const transport = new SubprocessClaudeTransport(opts.scriptPath ? { scriptPath: opts.scriptPath } : {});
   const supervisor = new Supervisor({
     workRoot,
-    drivers: { "claude-cli": new ClaudeCliDriver(transport) },
+    drivers: { "claude-cli": offlineClaude(transport) },
     gitRunner: new RecordingGitRunner("c".repeat(40)),
     hostOS: process.platform === "win32" ? "windows" : "linux",
   });
   const result = await supervisor.run(
-    { script, scriptId: label, args: null, driverId: "claude-cli", callerGrant: workspaceWriteGrant() },
-    workspaceWriteGrant(),
+    { script, scriptId: label, args: null, driverId: "claude-cli", callerGrant: readOnlyGrant() },
+    readOnlyGrant(),
   );
   return { result, records: journalOf(workRoot, result.runId), transport };
 }
@@ -106,13 +107,13 @@ async function runAcp(
   });
   const supervisor = new Supervisor({
     workRoot,
-    drivers: { "acp-generic": new AcpGenericDriver(transport, "tool") },
+    drivers: { "acp-generic": offlineAcp(transport, "tool") },
     gitRunner: new RecordingGitRunner("c".repeat(40)),
     hostOS: process.platform === "win32" ? "windows" : "linux",
   });
   const result = await supervisor.run(
-    { script, scriptId: label, args: null, driverId: "acp-generic", callerGrant: workspaceWriteGrant() },
-    workspaceWriteGrant(),
+    { script, scriptId: label, args: null, driverId: "acp-generic", callerGrant: readOnlyGrant() },
+    readOnlyGrant(),
   );
   return { result, records: journalOf(workRoot, result.runId), transport };
 }

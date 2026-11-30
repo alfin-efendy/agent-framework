@@ -1,11 +1,11 @@
+import { FakeDriver } from "../src/drivers/fake.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
+import { TestDoubleBoundary } from "./_boundary-doubles.ts";
 import { closeSync, existsSync, fsyncSync, openSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
   ControlError,
-  FakeDriver,
-  RecordingGitRunner,
   Supervisor,
-  TestDoubleBoundary,
   workspaceWriteGrant,
 } from "../src/index.ts";
 

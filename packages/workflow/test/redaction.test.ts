@@ -7,14 +7,14 @@
 // diagnostic — which the workflow can catch and return — must have it redacted
 // before it reaches the guest.
 
+import { FakeDriver } from "../src/drivers/fake.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import {
-  FakeDriver,
   Journal,
-  RecordingGitRunner,
   Supervisor,
   TransportBoundaryError,
   recordsOfKind,

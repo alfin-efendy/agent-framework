@@ -161,6 +161,9 @@ function isUnder(root: string, candidate: string): boolean {
  * what the real boundary is specified to enforce.
  */
 export const BoundaryPolicy = {
+  authorizeRead(config: BoundaryConfig, target: string): { allowed: boolean } {
+    return { allowed: isUnder(config.worktreePath, target) };
+  },
   /** The grant-conditioned writable roots: none under read-only, else the worktree. */
   writableRoots(config: BoundaryConfig): string[] {
     return grantAllowsWrite(config.grant.level)
@@ -386,7 +389,7 @@ export class WindowsJobObjectBoundary implements WorkerExecutionBoundary {
  * default-deny except the broker. It also captures the two probe receipts a
  * real probe would persist.
  */
-export class TestDoubleBoundary implements WorkerExecutionBoundary {
+export class InProcessPolicyBoundary implements WorkerExecutionBoundary {
   readonly id = "test-double";
   /**
    * The double is NOT a verified OS confinement. The supervisor refuses a REAL

@@ -9,22 +9,19 @@
 //
 // The driver composes the shared `AcpDriverBase`: the run-scoped result tool, the
 // pre-prompt model/effort negotiation, the ACP permission-request broker (spec 7.6)
-// and the plain-text settlement for a schema-less call. This file co-locates the
-// driver's capability template and a route-aware recording transport.
+// and the plain-text settlement for a schema-less call. Named alternatives use the
+// concrete wire owner in named-route.ts.
 
 import type { CapabilityRecord } from "@afw/schemas";
 import {
   AcpDriverBase,
-  RecordingAcpTransport,
   acpCapabilityTemplate,
-  type AcpConfigResult,
-  type AcpConfigWant,
   type AcpDriverOptions,
   type AcpRoute,
   type AcpStructuredMode,
   type AcpTransport,
 } from "./acp-generic.ts";
-import type { DispatchRequest, DriverContext } from "./types.ts";
+import type { DriverContext } from "./types.ts";
 
 /** The named OpenCode routes (primary first), per the authoritative section 3.2 table. */
 export type OpenCodeRouteName =
@@ -82,13 +79,13 @@ export class OpenCodeDriver extends AcpDriverBase {
   /** The named route this instance drives. */
   readonly route: OpenCodeRouteName;
 
-  constructor(transport: AcpTransport, opts: OpenCodeDriverOptions = {}) {
+  constructor(transport?: AcpTransport, opts: OpenCodeDriverOptions = {}) {
     super(transport, opts.mode ?? "tool", opts);
     this.route = opts.route ?? "opencode-acp";
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {
-    return opencodeTemplate(ctx.hostOS, ctx.model);
+    return this.template(ctx, this.selectedRoute());
   }
 
   routes(): readonly AcpRoute[] {
@@ -96,37 +93,7 @@ export class OpenCodeDriver extends AcpDriverBase {
   }
 
   /** The route descriptor this instance drives. */
-  selectedRoute(): AcpRoute {
+  override selectedRoute(): AcpRoute {
     return OPENCODE_ROUTES.find((route) => route.name === this.route)!;
   }
 }
-
-/**
- * A recording OpenCode transport co-located with the driver. It records the
- * route-specific model/effort wire control: the standalone/free-model CLI routes
- * encode the pair as `provider/model#variant`, while the ACP/HTTP routes apply it
- * through `session/set_config_option`.
- */
-export class RecordingOpenCodeTransport extends RecordingAcpTransport {
-  private readonly routeName: OpenCodeRouteName;
-
-  constructor(
-    opts: ConstructorParameters<typeof RecordingAcpTransport>[0] & { readonly route?: OpenCodeRouteName } = {},
-  ) {
-    super(opts);
-    this.routeName = opts.route ?? "opencode-acp";
-  }
-
-  protected override formatControl(
-    applied: { readonly model: string; readonly effort: string },
-    req: DispatchRequest,
-  ): string {
-    if (this.routeName === "opencode-standalone" || this.routeName === "opencode-free-model") {
-      // The standalone/free-model CLI encodes the pair as provider/model#variant.
-      return `${this.routeName} ${req.model}#${applied.effort}`;
-    }
-    return `${this.routeName} session/set_config_option model=${applied.model} effort=${applied.effort}`;
-  }
-}
-
-export type { AcpConfigResult, AcpConfigWant };

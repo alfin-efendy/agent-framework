@@ -3,16 +3,16 @@
 // fake driver records a dispatch counter for the replay lane, and the claude-cli
 // argv builder passes the native print/stream/schema flags.
 
+import { FakeDriver } from "../src/drivers/fake.ts";
+import { ScriptedClaudeTransport } from "./support/native.ts";
+import { ScriptedAcpTransport } from "./support/acp-transports.ts";
 import { describe, expect, test } from "bun:test";
 import { validate } from "@afw/schemas";
 import { mkdtempSync } from "node:fs";
 import * as path from "node:path";
 import {
-  FakeDriver,
   ClaudeCliDriver,
-  ScriptedClaudeTransport,
   AcpGenericDriver,
-  ScriptedAcpTransport,
   buildClaudeArgs,
   readOnlyGrant,
   type DispatchRequest,

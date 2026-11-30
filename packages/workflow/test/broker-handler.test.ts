@@ -1,3 +1,4 @@
+import { routeContext } from "./support/route-evidence.ts";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -49,21 +50,23 @@ test("broker invokes its owning session, supplies the receiver grant, and revoke
 test("ACP uses the mounted broker receipt and removes the tool at settlement", async () => {
   const { broker, connection } = fixture();
   const driver = new AcpGenericDriver({
-    launch: "scripted",
+    launch: "scripted", route:"acp-peer",
     async sessionNew(descriptor) {
+      if (!descriptor) throw new Error("Missing injection");
       expect(descriptor.endpoint).toBe(broker.endpoint);
       return { sessionId: "session", reportedTools: [descriptor.name] };
     },
-    async toolsList() { return [RESULT_TOOL_NAME]; },
-    async prompt() {
+    async toolsList() { return broker.list(connection).map(tool => tool.name); },
+    async setConfigOption(_session, want) { return { applied:true, ...want }; },
+    async prompt(sessionId) {
       await broker.invoke(connection, RESULT_TOOL_NAME, { ...scope, result: "7" });
-      return { kind: "text", text: "finished" };
+      return { kind: "text", text: "finished", sessionId, turnId:"accepted-turn" };
     },
   });
   const settlement = await driver.dispatch({ ...scope, opId: "op", callIdentity: "call", prompt: "count", model: "fixture", effort: "low",
     schema: { type: "integer" }, grant: owner.grant, worktree: { path: "checkout", baseCommit: "base", owner: owner.workerId },
     interaction: "autonomous", timeoutMs: 1000, attachments: [], options: {} },
-  { broker, workRoot: "fixture", hostOS: "fixture", policy: "read-only", model: "fixture" });
+  { ...routeContext("acp-generic","acp-peer","tool","fixture","low"), broker });
   expect(settlement).toMatchObject({ outcome: "value", value: 7, resultToolReceipt: { attemptId: scope.attemptId } });
   const base = join(resolveWorkRoot().workRoot, "suites");
   mkdirSync(base, { recursive: true });

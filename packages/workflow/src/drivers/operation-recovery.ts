@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { verifyCapabilityEvidence, type JournalRecord } from "@afw/schemas";
 import {
-  hasOperationRecovery, hasProviderKey, matchesBackendHandle, type BackendHandle, type DispatchRecovery,
+  hasOperationRecovery, hasProviderKey, matchesBackendHandle, permitsCheckpoint, type BackendHandle, type DispatchRecovery,
   type OperationBinding, type OperationLookup, type OperationLookupResult,
 } from "../contracts/backend-handle.ts";
 import type { JournalWriter } from "../contracts/journal-writer.ts";
@@ -47,7 +47,7 @@ export function prepareOperationRecovery(
   return {
     requestKey: recovery.requestKey,
     onBackendHandle(handle: BackendHandle) {
-      if (!matchesBackendHandle(mapping, handle)) throw new Error("Backend handle differs from the selected route");
+      if (!permitsCheckpoint(driver.id, dispatch.route, mapping, handle)) throw new Error("Backend handle differs from the selected route");
       writer.append({ kind: "handle-checkpoint", format: dispatch.format, ...binding, backendHandle: handle });
     },
   };
@@ -73,9 +73,9 @@ export async function lookupRecordedOperation(
     throw new Error("Operation lookup route differs from the original dispatch");
   }
   const { mapping, requestKey } = operation.recovery;
-  if (operation.handles.some(handle => !matchesBackendHandle(mapping, handle))) throw new Error("Unbound backend handle");
+  if (operation.handles.some(handle => !permitsCheckpoint(driver.id, route, mapping, handle))) throw new Error("Unbound backend handle");
   const byKey = Boolean(requestKey && hasProviderKey(mapping));
-  const byHandle = hasOperationRecovery(mapping) && operation.handles.length > 0;
+  const byHandle = hasOperationRecovery(mapping) && operation.handles.some(handle => matchesBackendHandle(mapping, handle));
   if ((!byKey && !byHandle) || !driver.lookupOperation) return { status: "ambiguous" };
   const result = await driver.lookupOperation(operation);
   if (result.status === "unique" && !result.acceptanceId.trim()) throw new Error("Missing provider acceptance identity");

@@ -41,6 +41,32 @@ export interface OperationBinding {
   readonly attemptId: string;
 }
 
+/** Initial session events can be checkpointed while operation recovery remains unavailable. */
+export function permitsCheckpoint(driver: string, mode: string, mapping: RecoveryMapping, handle: BackendHandle): boolean {
+  if (matchesBackendHandle(mapping, handle)) return true;
+  if (!handle.value.trim()) return false;
+  const initial = [
+    ["claude-cli", "stream-json", "session", "claude -p --output-format stream-json", "session_id", "claude --resume <session>"],
+    ["agy-cli", "stream-json", "session", "agy --input-format stream-json --output-format stream-json", "conversation_id", "agy --conversation <session>"],
+    ["codex-exec", "exec", "thread", "codex exec --json", "thread_id", "thread/read"],
+    ["codex-exec", "app-server", "thread", "codex app-server", "thread.id", "thread/read"],
+    ["pi-rpc", "pi --mode rpc", "session", "get_state", "data.sessionId", "unavailable"],
+    ["pi-rpc", "pi --mode json", "session", "pi --mode json", "id", "unavailable"],
+    ["copilot", "copilot -p --output-format json", "session", "session.start", "data.sessionId", "unavailable"],
+    ["opencode", "opencode-acp", "session", "session/new", "sessionId", "session/load"],
+    ["hermes", "hermes-acp", "session", "session/new", "sessionId", "session/load"],
+    ["codex-exec", "app-server", "turn", "turn/start", "turn.id", "thread/read"],
+    ["opencode", "opencode-standalone", "session", "opencode run", "sessionID", "unavailable"],
+    ["opencode", "opencode-free-model", "session", "opencode run", "sessionID", "unavailable"],
+    ["hermes", "hermes-oneshot", "session", "hermes chat", "session_id", "unavailable"],
+    ["opencode", "opencode-http", "session", "POST /session/:id/message", "sessionID", "GET /session/:id"],
+    ["opencode", "opencode-http", "turn", "POST /session/:id/message", "info.id", "GET /session/:id/message/:messageID"],
+    ["acp-generic", mode, "session", "session/new", "sessionId", "session/load"],
+  ];
+  return initial.some(([id, route, kind, wire, field, lookup]) => driver === id && mode === route &&
+    handle.kind === kind && handle.wireMethod === wire && handle.field === field && handle.lookup === lookup);
+}
+
 /** Stored with the dispatch before the provider can accept any operation. */
 export type DispatchRecovery = NonNullable<
   Extract<JournalRecord, { kind: "dispatch"; format: "afw-journal/phase-1" }>["recovery"]

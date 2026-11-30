@@ -194,7 +194,25 @@ export interface CancelResult {
  * MCP broker (result-tool-through-broker, spec 7.2/7.5) and the abort signal. Those
  * are optional on the seam so the three Phase-0 drivers still satisfy the interface.
  */
+export interface RouteIdentity {
+  readonly peer: string;
+  readonly credentialSource: string;
+  readonly billingPrincipal: string;
+}
+
+export interface FallbackAuthorization extends RouteIdentity, AttemptBinding {
+  readonly opId: string;
+  readonly launch: "in-process" | "os-process";
+  readonly grant: Grant;
+}
+
 export interface DriverContext extends DispatchContext {
+  readonly harness?: string;
+  readonly harnessVersion?: string;
+  readonly probeRevision?: string;
+  readonly observed?: import("../structured/native.ts").RungSelection;
+  readonly redactor?: import("@afw/compaction").Redactor;
+  readonly fallbackAuthorization?: FallbackAuthorization;
   /** The host operating system label (e.g. `windows`, `linux`). */
   readonly hostOS: string;
   /** The work-root path the run state resolves under. */
@@ -214,6 +232,9 @@ import type { CapabilityRecord } from "@afw/schemas";
  * `cancel()` requests cancellation of an in-flight operation.
  */
 export interface AgentDriver {
+  readonly requiresFencedCapture?: boolean;
+  preflight?(req: DispatchRequest, ctx?: DriverContext): ErrorEnvelope | undefined;
+  readonly routeIdentity?: RouteIdentity | undefined;
   /** `claude-cli` | `acp-generic` | `fake`. */
   readonly id: string;
   /** The adapter version, recorded in the dispatch journal. */

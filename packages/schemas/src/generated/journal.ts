@@ -379,7 +379,7 @@ details?: {
 }
 }
 /**
- * The attempt-bound result-tool receipt; required when outputSource is result-tool (section 9.7).
+ * The attempt-bound receipt required on result-tool success. Historical failure receipts remain readable.
  */
 export interface ResultToolReceipt {
 /**

@@ -5,16 +5,15 @@
 // subdirectory, with the `fake` driver and — in the companion fake-harness
 // suite — the fake harness command-line programs. No model call, no network.
 
+import { FakeDriver, type FakeDriverConfig } from "../../../packages/workflow/src/drivers/fake.ts";
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import * as path from "node:path";
 import {
-  FakeDriver,
   Journal,
-  RecordingGitRunner,
   Supervisor,
   recordsOfKind,
   workspaceWriteGrant,
-  type FakeDriverConfig,
   type RunResult,
   type SupervisorOptions,
 } from "@afw/workflow";

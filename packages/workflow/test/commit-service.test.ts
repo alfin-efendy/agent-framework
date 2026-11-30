@@ -11,7 +11,7 @@
 //   F49 — the receipt is derived by the trusted side from the captured delta, never
 //         from the worker's claim, and the verified commit is the only thing merged.
 
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,6 +21,9 @@ import { createRedactor } from "@afw/compaction";
 import { recoverWrittenEffect } from "../src/journal/replay.ts";
 import { Journal } from "../src/journal/journal.ts";
 import { SupervisorCommitService } from "../src/commit-service.ts";
+import { fixtureFenceBinding } from "./_boundary-doubles.ts";
+
+import * as launcherBoundary from "../src/boundary/os-launcher.ts";
 import { TrustedWriterVerification } from "../src/writer-verification.ts";
 import { ProcessCheckerRunner, passResult, failResult, type CheckerInvocation, type CheckerResult, type CheckerRunner } from "../src/checker-runner.ts";
 import { logicalCallIdentity, effectIdentity } from "../src/journal/identities.ts";
@@ -28,6 +31,29 @@ import type { JournalRecord } from "@afw/schemas";
 import type { CandidateCapture, CommitReceipt, OperationAssignment } from "../src/contracts/commit-service.ts";
 
 type Dispatch = Extract<JournalRecord, { kind: "dispatch"; format: string }>;
+
+// Only sources created by this fixture drive positive capture cases. Calls with
+// any other source still pass through the production issuer check.
+const fixtureSources = new WeakSet<NonNullable<ConstructorParameters<typeof SupervisorCommitService>[3]>>();
+const genuineObservation = launcherBoundary.observeIssuedFence;
+let restoreObserver: (() => void) | undefined;
+afterEach(() => { restoreObserver?.(); restoreObserver = undefined; });
+class FixtureCommitService extends SupervisorCommitService {
+  constructor(...args: ConstructorParameters<typeof SupervisorCommitService>) {
+    super(...args);
+    const source = args[3];
+    if (!source) return;
+    fixtureSources.add(source);
+    if (!restoreObserver) {
+      const observer = spyOn(launcherBoundary, "observeIssuedFence").mockImplementation(async (worker, assignment, checkout, boundGrant) => {
+        if (!worker || !fixtureSources.has(worker)) return genuineObservation(worker, assignment, checkout, boundGrant);
+        const witness = await worker.observe(assignment);
+        return witness && { ...witness, bindingDigest: digest(assignment) };
+      });
+      restoreObserver = () => observer.mockRestore();
+    }
+  }
+}
 
 function gitAvailable(): boolean {
   try { execFileSync("git", ["--version"], { stdio: "ignore" }); return true; } catch { return false; }
@@ -142,7 +168,7 @@ function scene(label: string, options: {
   journal.append(dispatch);
 
   const checker = options.checker ?? new StubChecker(() => passResult({ checked: "answer.txt" }));
-  const service = new SupervisorCommitService(journal, repo, new TrustedWriterVerification(repo, checker), options.held ? undefined : {
+  const service = new FixtureCommitService(journal, repo, new TrustedWriterVerification(repo, checker), options.held ? undefined : {
     observe: (a) => ({ runId: a.runId, opId: a.opId, attemptId: a.attemptId, observation: "terminated", evidenceDigest: digest(["fixture-exit", a.attemptId]) }),
   });
   return { repo, base, checkout, journal, service, assignment, dispatch, payload, checker };
@@ -340,7 +366,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
       writeFileSync(path.join(s.checkout, "answer.txt"), "last worker write");
       exited = true;
     });
-    const supervisor = new SupervisorCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), {
+    const supervisor = new FixtureCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), {
       observe: a => exited ? { runId: a.runId, opId: a.opId, attemptId: a.attemptId,
         observation: "terminated", evidenceDigest: digest(["fixture-exit", a.attemptId]) } : undefined,
     });
@@ -404,7 +430,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const s = scene("retained-scope");
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const supervisor = new SupervisorCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), {
+    const supervisor = new FixtureCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), {
       observe: async a => {
         started.resolve();
         await release.promise;
@@ -446,7 +472,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
 
   test("a witness for a different attempt leaves the checkout pending", async () => {
     const s = scene("wrong-witness");
-    const wrong = new SupervisorCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), {
+    const wrong = new FixtureCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), {
       observe: a => ({ runId: a.runId, opId: a.opId, attemptId: a.attemptId + "-peer", observation: "terminated", evidenceDigest: digest("peer exit") }),
     });
     expect(await wrong.captureCandidate(s.assignment, s.payload)).toEqual({ state: "pending" });
@@ -494,7 +520,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
         const records = reader.readAll();
         const decision = recoverWrittenEffect(records, s.assignment, { refTip: () => git(s.repo, ["rev-parse", "assigned"]) });
         if (decision.action === "block") return;
-        const service = new SupervisorCommitService(reader, s.repo, new TrustedWriterVerification(s.repo, checker));
+        const service = new FixtureCommitService(reader, s.repo, new TrustedWriterVerification(s.repo, checker));
         if (decision.action === "verify") {
           const verdict = await service.verifyCandidate(s.assignment, decision.candidate);
           if (verdict.verdict !== "pass") throw new Error("expected receipt");
@@ -612,4 +638,35 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
       evidence: { reason: kind === "null" ? "invalid-checker-report" : "checker-deadline" } });
     expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
   });
+});
+
+test.skipIf(!HAVE_GIT)("a stale job or missing fence evidence leaves capture pending before a checkout read", async () => {
+  const { LauncherFenceSource } = await import("../src/boundary/fence-witness.ts");
+  const s = scene("stale-job", { held: true });
+  const owner = "job-for-this-attempt";
+  for (const [job, evidence] of [[owner, ""], ["other-job", "terminated tree"]] as const) {
+    const source = new LauncherFenceSource({ provisioning: "offline-observer",
+      observe: () => ({ jobObject: job, challenge: "current-generation", assignment: s.assignment, observation: "terminated", evidence }),
+    }, fixtureFenceBinding(s.assignment, owner), () => { throw new Error("unexpected lease release"); });
+    const service = new SupervisorCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), source);
+    expect(await service.captureCandidate(s.assignment, s.payload)).toEqual({ state: "pending" });
+  }
+  expect(s.journal.readAll().some(row => row.kind === "writer-fenced" || row.kind === "candidate")).toBe(false);
+});
+
+
+test.skipIf(!HAVE_GIT)("same operation ids cannot admit an unissued fence from a different checkout, grant, inputs or job incarnation", async () => {
+  const s = scene("foreign-incarnation", { held: true });
+  const sameIds = { runId: s.assignment.runId, opId: s.assignment.opId, attemptId: s.assignment.attemptId };
+  const other = { ...s.assignment, inputDigest: digest("peer inputs") };
+  for (const previous of [false, true]) {
+    const source = { observe: () => ({ ...sameIds, observation: "terminated" as const,
+      assignmentDigest: digest(other), checkout: s.checkout + "-peer", grantCanonical: "read-only",
+      jobObject: "retired-job", challenge: "retired-challenge", evidenceDigest: digest("old worker exited") }) };
+    if (previous) s.journal.append({ ...sameIds, format: FORMAT, kind: "writer-fenced", observation: "terminated",
+      evidenceDigest: digest("old worker exited") });
+    const service = new SupervisorCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), source);
+    expect(await service.captureCandidate(s.assignment, s.payload)).toEqual({ state: "pending" });
+    expect(s.journal.readAll().some(row => row.kind === "candidate")).toBe(false);
+  }
 });

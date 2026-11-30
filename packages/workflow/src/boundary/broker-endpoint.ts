@@ -1,118 +1,98 @@
-// Per-worker MCP broker endpoint (spec section 7.2/7.5).
-//
-// The authenticated provider connection and the `agent()` / result-tool callbacks
-// are brokered **per worker**, never shared: each concurrent worker gets its own
-// broker instance on its own allow-listed loopback endpoint. The broker itself is
-// the wave-1 `WorkerBroker` (one receiver-owned dispatch table whose identity is
-// resolved from the private connection, never from a request body); this module
-// allocates the distinct per-worker endpoint and wraps one `WorkerBroker` per
-// worker so a peer connection can never mount or invoke on another worker's broker.
+import { WorkerBroker, type BrokerAuthority, type BrokeredCallbackKind, type BrokeredToolDescriptor } from "../contracts/broker.ts";
+import { grantCanonicalString } from "../permissions/grant.ts";
 
-import { WorkerBroker } from "../contracts/broker.ts";
-import type {
-  BrokerAuthority,
-  BrokeredCallbackKind,
-  BrokeredToolDescriptor,
-  BrokeredMount,
-} from "../contracts/broker.ts";
-
-/** The loopback-endpoint shape the execution boundary allow-lists for egress. */
-const LOOPBACK_ENDPOINT = /^(127\.0\.0\.1|localhost|\[::1\]):(0|[1-9][0-9]{0,4})$/;
-
-/**
- * Allocate a distinct loopback broker endpoint for the worker at `index`. Each
- * concurrent worker reaches a different port, so the single default-deny egress
- * allow-list entry of one worker never names another worker's broker.
- */
-export function allocateBrokerEndpoint(index: number, basePort = 52001): string {
-  if (!Number.isInteger(index) || index < 0) {
-    throw new Error(`worker index must be a non-negative integer, got ${index}`);
-  }
-  const port = basePort + index;
-  if (port > 65535) {
-    throw new Error(`broker port ${port} is out of range for worker index ${index}`);
-  }
-  const endpoint = `127.0.0.1:${port}`;
-  if (!LOOPBACK_ENDPOINT.test(endpoint)) {
-    throw new Error(`allocated endpoint ${endpoint} is not an allow-listed loopback endpoint`);
-  }
-  return endpoint;
-}
-
-/** The configuration for one worker's broker endpoint. */
 export interface PerWorkerBrokerConfig {
-  /** The distinct allow-listed loopback endpoint this worker's broker listens on. */
-  readonly endpoint: string;
-  /** The owner authority (worker id, attempt binding, effective grant). */
   readonly authority: BrokerAuthority;
-  /** The brokered callbacks this worker may use (`agent`, `question`, `result-tool`). */
   readonly callbacks: readonly BrokeredCallbackKind[];
 }
+/** The connection's actual remote address is supplied by the listener. Resolving
+ * its OS principal to the assigned worker is the runner backend's responsibility. */
+export interface BrokerPeer { readonly address: string; readonly port: number }
+const leases = new WeakMap<object, { owner: BrokerAuthority; endpoint: string; claimed: boolean; closed: boolean; stop(): void }>();
 
-/**
- * One worker's broker instance on its own endpoint. The `authenticate` callback
- * maps a private connection to a `BrokerAuthority`; the wrapped `WorkerBroker`
- * then denies any mount or invocation whose resolved authority is not this exact
- * worker/attempt/grant — so a peer connection routed here is rejected.
- */
 export class PerWorkerBrokerEndpoint<Connection> {
   readonly endpoint: string;
   readonly workerId: string;
   readonly broker: WorkerBroker<Connection>;
 
-  constructor(
-    config: PerWorkerBrokerConfig,
-    authenticate: (connection: Connection) => BrokerAuthority | undefined,
-  ) {
-    if (!LOOPBACK_ENDPOINT.test(config.endpoint)) {
-      throw new Error(`broker endpoint ${config.endpoint} is not an allow-listed loopback endpoint`);
-    }
-    this.endpoint = config.endpoint;
-    this.workerId = config.authority.workerId;
-    this.broker = new WorkerBroker<Connection>(
-      config.endpoint,
-      config.authority,
-      config.callbacks,
-      authenticate,
-    );
+  constructor(config: PerWorkerBrokerConfig, authenticate: (connection: Connection) => BrokerAuthority | undefined,
+    networkConnection?: (peer: BrokerPeer) => Connection | undefined) {
+    const owner = structuredClone(config.authority);
+    this.workerId = owner.workerId;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0, maxRequestBodySize: 1024 * 1024,
+      fetch: async (request, listener) => {
+        const remote = listener.requestIP(request);
+        const connection = remote && networkConnection?.({ address: remote.address, port: remote.port });
+        const auth = connection == null ? undefined : authenticate(connection);
+        if (!auth || !sameOwner(owner, auth) || connection == null || request.headers.get("host") !== this.endpoint ||
+            request.headers.has("origin") || new URL(request.url).pathname !== "/") return new Response(null, { status: 403 });
+        if (request.method !== "POST") return new Response(null, { status: 405 });
+        const frame = await request.json().catch(() => undefined) as {
+          jsonrpc?: unknown; method?: unknown; id?: unknown; params?: { name?: unknown; arguments?: unknown };
+        } | undefined;
+        if (!frame || frame.jsonrpc !== "2.0" || typeof frame.method !== "string") return new Response(null, { status: 400 });
+        if (frame.id === undefined) return new Response(null, { status: 202 });
+        if (typeof frame.id !== "string" && typeof frame.id !== "number") return new Response(null, { status: 400 });
+        const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: frame.id, result });
+        const error = (code: number, message: string) => Response.json({ jsonrpc: "2.0", id: frame.id, error: { code, message } });
+        switch (frame.method) {
+          case "initialize": return reply({ protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "afw", version: "1" } });
+          case "ping": return reply({});
+          case "tools/list": return reply({ tools: this.broker.list(connection) });
+          case "tools/call": {
+            try {
+              if (typeof frame.params?.name !== "string") return error(-32602, "Missing broker tool name");
+              const result = await this.invoke(connection, frame.params.name, frame.params.arguments);
+              return reply({ content: [{ type: "text", text: JSON.stringify(result) ?? "" }] });
+            } catch { return error(-32602, "Broker invocation denied"); }
+          }
+          default: return error(-32601, "Unknown broker method");
+        }
+      },
+    });
+    this.endpoint = server.url.host;
+    this.broker = new WorkerBroker(this.endpoint, owner, config.callbacks, authenticate);
+    leases.set(this, { owner, endpoint: server.url.host, claimed: false, closed: false, stop: () => {
+      this.broker.close();
+      void server.stop(true);
+    } });
   }
-
-  /** Mount an attempt-scoped brokered tool on this worker's broker only. */
-  mount(descriptor: BrokeredToolDescriptor): Promise<BrokeredMount> {
-    return this.broker.mount(descriptor);
-  }
-
-  /** Invoke a mounted tool, authenticating the caller from its private connection. */
-  invoke(connection: Connection, name: string, input: unknown): Promise<unknown> {
-    return this.broker.invoke(connection, name, input);
-  }
-
-  /** Tear the broker down; no further mounts or invocations are accepted. */
+  permittedCallbacks() { return this.broker.permittedCallbacks(); }
+  mount(descriptor: BrokeredToolDescriptor) { return this.broker.mount(descriptor); }
+  invoke(connection: Connection, name: string, input: unknown) { return this.broker.invoke(connection, name, input); }
   close(): void {
-    this.broker.close();
+    const lease = leases.get(this)!;
+    if (lease.closed) return;
+    if (lease.claimed) throw new Error("The confined worker owns this broker lease");
+    if (!lease.closed) { lease.closed = true; lease.stop(); }
   }
 }
-
-/**
- * Allocate one broker endpoint per concurrent worker. The endpoints are distinct,
- * so each worker's default-deny egress allow-list names only its own broker.
- */
-export function allocatePerWorkerBrokers<Connection>(
-  workers: readonly {
-    readonly authority: BrokerAuthority;
-    readonly callbacks: readonly BrokeredCallbackKind[];
-    readonly authenticate: (connection: Connection) => BrokerAuthority | undefined;
-  }[],
-  basePort = 52001,
-): PerWorkerBrokerEndpoint<Connection>[] {
-  return workers.map((worker, index) =>
-    new PerWorkerBrokerEndpoint<Connection>(
-      {
-        endpoint: allocateBrokerEndpoint(index, basePort),
-        authority: worker.authority,
-        callbacks: worker.callbacks,
-      },
-      worker.authenticate,
-    ),
-  );
+function sameOwner(a: BrokerAuthority, b: BrokerAuthority): boolean {
+  return a.workerId === b.workerId && a.runId === b.runId && a.stepId === b.stepId && a.attemptId === b.attemptId &&
+    grantCanonicalString(a.grant) === grantCanonicalString(b.grant);
+}
+export interface BrokerLease { readonly endpoint: string }
+/** Transfer an actual listening socket to this launch until the worker is fenced. */
+export function claimWorkerBroker(broker: BrokerLease | undefined, owner: BrokerAuthority, expected: string): () => void {
+  const lease = broker && leases.get(broker);
+  if (!lease || lease.closed || lease.claimed || broker?.endpoint !== expected || lease.endpoint !== expected ||
+      !/^127\.0\.0\.1:[1-9][0-9]*$/.test(expected) || !sameOwner(lease.owner, owner)) {
+    throw new Error("A live loopback broker listener owned by this exact attempt is required");
+  }
+  lease.claimed = true;
+  return () => { if (!lease.closed) { lease.stop(); lease.closed = true; } };
+}
+export function allocatePerWorkerBrokers<Connection>(workers: readonly (PerWorkerBrokerConfig & {
+  authenticate(connection: Connection): BrokerAuthority | undefined;
+  networkConnection?(peer: BrokerPeer): Connection | undefined;
+})[]) {
+  const brokers: PerWorkerBrokerEndpoint<Connection>[] = [];
+  try {
+    for (const worker of workers) brokers.push(new PerWorkerBrokerEndpoint(worker, worker.authenticate, worker.networkConnection));
+    return brokers;
+  } catch (err) {
+    for (const broker of brokers) broker.close();
+    throw err;
+  }
 }

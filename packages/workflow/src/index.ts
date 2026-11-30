@@ -6,24 +6,17 @@
 // supervisor and its MCP handlers, parent-bound child credentials, and the
 // library entrypoint.
 
-// Drivers (the eight production drivers + the in-process `fake`, each with its
-// scripted/recording transport and `buildXArgs`). RESULT_TOOL_NAME is sourced from
-// the structured block below, so it is NOT re-exported here.
+// Production driver contracts and adapters.
 export {
-  FakeDriver,
   ClaudeCliDriver,
-  ScriptedClaudeTransport,
-  RecordingClaudeTransport,
   buildClaudeArgs,
   CLAUDE_WIRE_METHOD,
   CLAUDE_SESSION_LOOKUP,
   CodexExecDriver,
-  RecordingCodexTransport,
   buildCodexArgs,
   CODEX_WIRE_METHOD,
   CODEX_THREAD_LOOKUP,
   AgyCliDriver,
-  RecordingAgyTransport,
   buildAgyArgs,
   agyAuthRequired,
   AGY_WIRE_METHOD,
@@ -32,22 +25,15 @@ export {
   AcpDriverBase,
   AcpGenericDriver,
   AcpPermissionBroker,
-  ScriptedAcpTransport,
-  RecordingAcpTransport,
-  RecordingAcpPermissionTransport,
   OpenCodeDriver,
-  RecordingOpenCodeTransport,
   OPENCODE_ROUTES,
   HermesDriver,
-  RecordingHermesTransport,
   HERMES_ROUTES,
   PiRpcDriver,
-  ScriptedPiTransport,
   buildPiArgs,
   piAcpUnsupported,
   PI_ACP_UNSUPPORTED_REASON,
   CopilotDriver,
-  ScriptedCopilotTransport,
   buildCopilotArgs,
 } from "./drivers/index.ts";
 export type {
@@ -64,8 +50,6 @@ export type {
   ResultToolReceipt,
   CheckerReceipt,
   WorktreeBinding,
-  FakeDriverConfig,
-  FakeResponse,
   ClaudeTransport,
   ClaudeReply,
   CodexTransport,
@@ -75,6 +59,7 @@ export type {
   AgyReply,
   AgyAuth,
   AcpTransport,
+  AcpResultMount,
   AcpPromptReply,
   AcpStructuredMode,
   AcpRoute,
@@ -88,8 +73,6 @@ export type {
   AcpPermissionRequest,
   PermissionDecision,
   AcpPermissionBrokerOptions,
-  RecordingAcpTransportOptions,
-  RecordingAcpPermissionOptions,
   OpenCodeRouteName,
   OpenCodeDriverOptions,
   HermesRouteName,
@@ -202,7 +185,6 @@ export { parseProjectPolicy, readProjectPolicy } from "./permissions/policy.ts";
 export {
   BoundaryPolicy,
   WindowsJobObjectBoundary,
-  TestDoubleBoundary,
   BoundaryUnavailableError,
 } from "./execution-boundary.ts";
 export type {
@@ -224,7 +206,7 @@ export type {
 export * from "./boundary/index.ts";
 
 // Worktree.
-export { WorktreeManager, RecordingGitRunner } from "./worktree.ts";
+export { WorktreeManager } from "./worktree.ts";
 export type { CheckoutWriteObserver, GitRunner, GitResult, CreateWorktreeOptions, CreatedWorktree } from "./worktree.ts";
 
 // Progress.
@@ -427,3 +409,6 @@ export type {
   EffectRecovery,
   RecoveryContext,
 } from "./journal/replay.ts";
+
+export { RealPiTransport, RealCopilotTransport } from "./drivers/tool-wire.ts";
+export { RealAgyTransport, RealCodexTransport } from "./drivers/native-wire.ts";

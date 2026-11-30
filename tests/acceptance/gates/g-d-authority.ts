@@ -11,6 +11,8 @@
 // missing receiver connection. The hook and executor policy checks use the
 // accepted children's worktrees. OS-confined execution is deferred in Phase 0.
 
+import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
@@ -18,9 +20,7 @@ import * as path from "node:path";
 import { Cli } from "@afw/cli";
 import { AfwServer } from "@afw/server";
 import {
-  FakeDriver,
   Journal,
-  RecordingGitRunner,
   createSupervisorRegistration,
   digestToken,
   readOnlyGrant,

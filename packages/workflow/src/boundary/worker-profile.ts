@@ -15,6 +15,8 @@
 //     until per-worker browser isolation and an in-boundary-only control endpoint
 //     are implemented and probed; until then a browser capability is `unsupported`.
 
+import { mkdirSync } from "node:fs";
+import * as path from "node:path";
 import { createHash } from "node:crypto";
 
 /** The exact prerequisite that keeps browser control unsupported in Phase 1. */
@@ -25,6 +27,7 @@ export const BROWSER_CONTROL_PREREQUISITE =
 
 /** The inherited harness configuration a worker would otherwise start from. */
 export interface InheritedConfiguration {
+  readonly revisions?: Readonly<Record<string, string>>;
   readonly mcpServers?: readonly string[];
   readonly hooks?: readonly string[];
   readonly permissions?: Record<string, unknown>;
@@ -109,25 +112,25 @@ export function verifyWorkerProfile(
 
   const strippedMcpServers = [...(inherited.mcpServers ?? [])];
   for (const server of strippedMcpServers) {
-    exclusions.push(excl(server, "mcp-server", undefined, "inherited MCP server stripped at the launch boundary"));
+    exclusions.push(excl(server, "mcp-server", inherited.revisions?.[server], "inherited MCP server stripped at the launch boundary"));
   }
 
   const strippedHooks = [...(inherited.hooks ?? [])];
   for (const hook of strippedHooks) {
-    exclusions.push(excl(hook, "hook", undefined, "inherited hook registration stripped at the launch boundary"));
+    exclusions.push(excl(hook, "hook", inherited.revisions?.[hook], "inherited hook registration stripped at the launch boundary"));
   }
 
   for (const compressor of inherited.compressors ?? []) {
-    exclusions.push(excl(compressor, "compressor", undefined, "external compressor excluded (Phase-2 certification required to re-enable)"));
+    exclusions.push(excl(compressor, "compressor", inherited.revisions?.[compressor], "external compressor excluded (Phase-2 certification required to re-enable)"));
   }
   for (const plugin of inherited.tersePlugins ?? []) {
-    exclusions.push(excl(plugin, "terse-plugin", undefined, "terse-style plugin excluded (Phase-2 certification required to re-enable)"));
+    exclusions.push(excl(plugin, "terse-plugin", inherited.revisions?.[plugin], "terse-style plugin excluded (Phase-2 certification required to re-enable)"));
   }
   for (const plugin of inherited.plugins ?? []) {
-    exclusions.push(excl(plugin, "plugin", undefined, "ordinary plugin excluded from the Phase-1 worker (even one registering no hook)"));
+    exclusions.push(excl(plugin, "plugin", inherited.revisions?.[plugin], "ordinary plugin excluded from the Phase-1 worker (even one registering no hook)"));
   }
   for (const hook of inherited.rewritingHooks ?? []) {
-    exclusions.push(excl(hook, "rewriting-hook", undefined, "command-rewriting hook excluded (no certified efficiency profile in Phase 1)"));
+    exclusions.push(excl(hook, "rewriting-hook", inherited.revisions?.[hook], "command-rewriting hook excluded (no certified efficiency profile in Phase 1)"));
     // A command-rewriting hook in a worker's configuration is a policy violation
     // unless a certified efficiency profile contains it (certification is Phase 2).
     policyViolations.push({
@@ -152,4 +155,27 @@ export function verifyWorkerProfile(
     policyViolations,
     browserControl: { state: "unsupported", prerequisite: BROWSER_CONTROL_PREREQUISITE },
   };
+}
+
+export interface LaunchProfile extends VerifiedWorkerProfile {
+  readonly directory: string;
+  readonly environment: Readonly<Record<string, string> & { HOME: string }>;
+}
+
+/** Create a fresh home. The confined creator supplies only these harness config
+ * locations and separately provisions the admitted credential route. */
+export function createWorkerProfile(directory: string, workerId: string, challenge: string,
+  inherited: InheritedConfiguration): LaunchProfile {
+  mkdirSync(path.dirname(directory), { recursive: true });
+  mkdirSync(directory, { mode: 0o700 });
+  const homes = {
+    HOME: directory, USERPROFILE: directory, APPDATA: path.join(directory, "roaming"),
+    LOCALAPPDATA: path.join(directory, "local"), XDG_CONFIG_HOME: path.join(directory, "config"),
+    XDG_DATA_HOME: path.join(directory, "data"), XDG_STATE_HOME: path.join(directory, "state"),
+    CLAUDE_CONFIG_DIR: path.join(directory, "claude"), CODEX_HOME: path.join(directory, "codex"),
+    PI_CODING_AGENT_DIR: path.join(directory, "pi"), COPILOT_HOME: path.join(directory, "copilot"),
+    HERMES_HOME: path.join(directory, "hermes"),
+  };
+  for (const dir of new Set(Object.values(homes))) if (dir !== directory) mkdirSync(dir, { mode: 0o700 });
+  return { ...verifyWorkerProfile(workerId, inherited, { sessionSeed: challenge }), directory, environment: Object.freeze(homes) };
 }

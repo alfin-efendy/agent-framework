@@ -8,17 +8,16 @@
 // receipt before acknowledgement, so resume reconciles from DISK with no
 // re-dispatch, interrupted on either side of persistence.
 
+import { FakeDriver, type FakeResponse } from "../src/drivers/fake.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { makeHarness, workspaceWriteGrant, effectHarness, writtenResponse, loadCheckedBlob } from "./helpers.ts";
 import {
-  FakeDriver,
   Journal,
-  RecordingGitRunner,
   Supervisor,
   recordsOfKind,
-  type FakeResponse,
   type RunRequest,
 } from "../src/index.ts";
 import type { JournalRecord } from "@afw/schemas";

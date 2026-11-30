@@ -29,14 +29,17 @@
 // contract offline with scripted/recording transports (including a recording ACP
 // permission transport); the real peer connection is probed on the Windows runner.
 
-import { createHash } from "node:crypto";
+import { relativeWorktreePath } from "./worktree-path.ts";
+import { confinedNamedRoutes, type NamedRouteOperations, type NamedRouteOptions } from "./named-route.ts";
+import { deliveryFailure, dispatchRung } from "./dispatch-policy.ts";
+import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
+import type { BrokeredMount } from "../contracts/broker.ts";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import { validate, formatErrors } from "@afw/schemas";
 import type { CapabilityRecord, ErrorEnvelope } from "@afw/schemas";
 import {
   hasAuthorSchema,
   runRepairRung,
-  rungFailure,
   settleText,
   type RungSettlement,
 } from "../structured/native.ts";
@@ -62,9 +65,19 @@ import type {
 export { RESULT_TOOL_NAME };
 
 /** The provider's reply to a prompt over ACP. */
-export type AcpPromptReply =
+export type AcpPromptReply = (
   | { readonly kind: "result-tool"; readonly envelope: ResultEnvelope }
-  | { readonly kind: "text"; readonly text: string };
+  | { readonly kind: "text"; readonly text: string }) & {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly reportedChanges?: readonly string[];
+  };
+
+export interface AcpResultMount extends ResultToolDescriptor {
+  readonly endpoint: string;
+  readonly wasListed: () => boolean;
+  readonly accepted: () => { envelope: ResultEnvelope; receipt: ResultToolReceipt } | undefined;
+}
 
 /** The model + effort the driver asks the peer to apply before prompting (spec 3.2). */
 export interface AcpConfigWant {
@@ -87,6 +100,7 @@ export type AcpConfigResult =
 export interface AcpPromptHooks {
   /** The trusted permission broker answering `session/request_permission` (spec 7.6). */
   readonly permissions?: AcpPermissionBroker;
+  readonly inspect?: (payload: unknown) => void;
 }
 
 /** The ACP transport seam. */
@@ -98,6 +112,10 @@ export interface AcpTransport {
    * is treated as a real launch (review T11 finding B1).
    */
   readonly launch?: "os-process" | "scripted";
+  readonly route?: string;
+  readonly routeIdentity?: { readonly peer: string; readonly credentialSource: string; readonly billingPrincipal: string } | undefined;
+  closeSession?(sessionId: string): void;
+  cancel?(sessionId: string): Promise<void>;
   /**
    * `session/new`, injecting the run-scoped result tool in `mcpServers`; returns the
    * session id and the tools the session reports. Implementations also tolerate an
@@ -106,8 +124,10 @@ export interface AcpTransport {
    * `schema: true` substitution, spec 3.2).
    */
   sessionNew(
-    descriptor: ResultToolDescriptor,
+    descriptor: AcpResultMount | undefined,
     req: DispatchRequest,
+    source?: OutputSource,
+    signal?: AbortSignal,
   ): Promise<{ sessionId: string; reportedTools: string[] }>;
   /** Non-consuming `tools/list` (or a ping); returns the tool names in the session. */
   toolsList(sessionId: string): Promise<string[]>;
@@ -143,7 +163,7 @@ export interface AcpRoute {
 }
 
 /** Construction options shared by every ACP-based driver. */
-export interface AcpDriverOptions {
+export interface AcpDriverOptions extends NamedRouteOptions {
   /** An injectable clock (ms); defaults to `Date.now`. Offline tests supply a fake clock. */
   readonly now?: () => number;
   /**
@@ -161,6 +181,8 @@ interface AcpTemplateOptions {
   readonly model: string;
   readonly hostOS: string;
   readonly structuredOutput: CapabilityRecord["structuredOutput"];
+  readonly policy?: string;
+  readonly route?: AcpRoute;
 }
 
 /**
@@ -175,7 +197,8 @@ export function acpCapabilityTemplate(opts: AcpTemplateOptions): CapabilityRecor
     adapterVersion: "0.0.0",
     model: opts.model,
     hostOS: opts.hostOS,
-    policy: "phase-0",
+    policy: opts.policy ?? "phase-0",
+    ...(opts.route ? { mode: opts.route.name } : {}),
     structuredOutput: opts.structuredOutput,
     effortLevels: ["low", "medium", "high"],
     usageAccounting: "admission-only",
@@ -184,8 +207,8 @@ export function acpCapabilityTemplate(opts: AcpTemplateOptions): CapabilityRecor
     mcpInjectionScope: "per-run",
     enforcement: { write: "os-sandbox", network: "os-sandbox" },
     executionBoundary: { state: "untested" } as CapabilityRecord["executionBoundary"],
-    credentialSource: "bring-your-own harness login, supplied in the harness home",
-    billingPrincipal: "the harness account that owns the provider login",
+    credentialSource: opts.route?.credentialRoute ?? "configured peer credential source",
+    billingPrincipal: opts.route?.loginFree ? "free-model provider quota" : "configured peer billing principal",
     states: {
       structuredOutput: "untested",
       effortLevels: "untested",
@@ -257,11 +280,13 @@ export interface AcpPermissionBrokerOptions {
   /** The attempt the broker is bound to. */
   readonly attempt: AttemptBinding;
   /** The absolute step deadline (ms); every request's deadline is bounded by it. */
+  readonly worktree?: string;
+  readonly endpoint?: string | undefined;
   readonly stepDeadlineAtMs: number;
   /** An injectable clock (ms); defaults to `Date.now`. */
   readonly now?: () => number;
   /** A per-request budget (ms); when absent, the whole remaining step budget is used. */
-  readonly perRequestMs?: number;
+  readonly perRequestMs?: number | undefined;
 }
 
 function sameAttempt(a: AttemptBinding, b: AttemptBinding): boolean {
@@ -271,17 +296,19 @@ function sameAttempt(a: AttemptBinding, b: AttemptBinding): boolean {
 const LEVEL_RANK = { "read-only": 0, "workspace-write": 1, full: 2 } as const;
 const NETWORK_RANK = { off: 0, "broker-only": 1, on: 2 } as const;
 
-/** Whether a grant authorizes the requested action against its target (spec 7.6). */
-function authorizesAction(grant: Grant, action: PermissionAction, target: string): boolean {
+function authorizesAction(grant: Grant, action: PermissionAction, target: string, root?: string, endpoint?: string): boolean {
   switch (action) {
-    case "read":
-      return true; // read is the privilege floor
-    case "write":
-      return grantAllowsWrite(grant.level);
-    case "network":
-      return grant.network !== "off";
-    case "tool":
-      return grant.tools.allow.includes(target) && !grant.tools.deny.includes(target);
+    case "read": return !!relativeWorktreePath(root, target);
+    case "write": return grantAllowsWrite(grant.level) && !!relativeWorktreePath(root, target);
+    case "network": {
+      if (grant.network === "off") return false;
+      try {
+        const url = new URL(target);
+        if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return false;
+        return grant.network === "on" || (!!endpoint && url.href === new URL(endpoint.includes("://") ? endpoint : "http://" + endpoint + "/").href);
+      } catch { return false; }
+    }
+    case "tool": return grant.tools.allow.includes(target) && !grant.tools.deny.includes(target);
   }
 }
 
@@ -316,6 +343,9 @@ function comparePrivilege(a: AcpPermissionOption, b: AcpPermissionOption): numbe
  */
 export class AcpPermissionBroker {
   readonly #grant: Grant;
+  readonly #worktree: string | undefined;
+  readonly #endpoint: string | undefined;
+  readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #attempt: AttemptBinding;
   readonly #stepDeadlineAtMs: number;
   readonly #now: () => number;
@@ -325,6 +355,7 @@ export class AcpPermissionBroker {
 
   constructor(opts: AcpPermissionBrokerOptions) {
     this.#grant = opts.grant;
+    this.#worktree = opts.worktree; this.#endpoint = opts.endpoint;
     this.#attempt = { runId: opts.attempt.runId, stepId: opts.attempt.stepId, attemptId: opts.attempt.attemptId };
     this.#stepDeadlineAtMs = opts.stepDeadlineAtMs;
     this.#now = opts.now ?? (() => Date.now());
@@ -337,12 +368,17 @@ export class AcpPermissionBroker {
   }
 
   /** Open a pending request; its deadline is finite and bounded by the step deadline. */
-  open(requestId: string): number {
+  open(requestId: string, onExpiry?: () => void): number {
     if (this.#pending.has(requestId)) throw new Error(`duplicate permission request id ${requestId}`);
     const now = this.#now();
     const budget = this.#perRequestMs ?? this.#stepDeadlineAtMs - now;
     const deadline = Math.min(now + Math.max(0, budget), this.#stepDeadlineAtMs);
     this.#pending.set(requestId, deadline);
+    if (onExpiry) this.#timers.set(requestId, setTimeout(() => {
+      this.#timers.delete(requestId);
+      this.#pending.delete(requestId);
+      onExpiry();
+    }, Math.max(0, deadline - now)));
     return deadline;
   }
 
@@ -357,7 +393,9 @@ export class AcpPermissionBroker {
       };
     }
     this.#pending.delete(request.requestId);
-    if (this.#now() > deadline) {
+    clearTimeout(this.#timers.get(request.requestId));
+    this.#timers.delete(request.requestId);
+    if (this.#now() >= deadline) {
       return {
         decision: "timeout",
         code: "permission-timeout",
@@ -386,7 +424,7 @@ export class AcpPermissionBroker {
     const now = this.#now();
     const fired: { requestId: string; decision: PermissionDecision }[] = [];
     for (const [id, deadline] of [...this.#pending]) {
-      if (now > deadline) {
+      if (now >= deadline) {
         this.#pending.delete(id);
         fired.push({
           requestId: id,
@@ -405,6 +443,8 @@ export class AcpPermissionBroker {
   cancelAllPending(): string[] {
     const ids = [...this.#pending.keys()];
     this.#pending.clear();
+    for (const timer of this.#timers.values()) clearTimeout(timer);
+    this.#timers.clear();
     return ids;
   }
 
@@ -417,7 +457,7 @@ export class AcpPermissionBroker {
     const compatible = request.options.filter(
       (option) =>
         option.kind !== "reject" &&
-        authorizesAction(option.grant, request.action, request.target) &&
+        authorizesAction(option.grant, request.action, request.target, this.#worktree, this.#endpoint) &&
         !raisesAbove(option.grant, this.#grant),
     );
     if (compatible.length === 0) {
@@ -430,20 +470,6 @@ export class AcpPermissionBroker {
     const selected = compatible.reduce((best, option) => (comparePrivilege(option, best) < 0 ? option : best));
     return { decision: "allow", optionId: selected.optionId, option: selected };
   }
-}
-
-/** An attempt-bound receipt over the failed attempt's error (keeps a failure journalable). */
-function failedAttemptReceipt(attemptId: string, failure: ErrorEnvelope): ResultToolReceipt {
-  // Not an "accepted output": the settle carries `failure` and no `value`, so the
-  // outcome is unambiguous. The receipt binds the attempt id and digests the failure,
-  // so a receipt-less result-tool failure is recorded truthfully rather than silently
-  // dropped (the journal contract requires a receipt for the result-tool source).
-  return {
-    attemptId,
-    outputDigest: createHash("sha256")
-      .update(`failed-attempt|${failure.code}|${failure.message}`, "utf8")
-      .digest("hex"),
-  };
 }
 
 function settingUnsupported(detail: string): ErrorEnvelope {
@@ -474,15 +500,19 @@ export abstract class AcpDriverBase implements AgentDriver {
    * this to refuse a real dispatch when no verified OS confinement is established.
    */
   readonly launch: "os-process" | "in-process";
-  protected readonly transport: AcpTransport;
+  private readonly active = new Map<string, { controller: AbortController; sessionId?: string }>();
+  readonly requiresFencedCapture = true;
+  protected readonly named: NamedRouteOperations;
+  protected readonly transport: AcpTransport | undefined;
   protected readonly mode: AcpStructuredMode;
   protected readonly now: () => number;
   protected readonly permissionDeadlineMs: number | undefined;
 
-  constructor(transport: AcpTransport, mode: AcpStructuredMode, opts: AcpDriverOptions = {}) {
+  constructor(transport: AcpTransport | undefined, mode: AcpStructuredMode, opts: AcpDriverOptions = {}) {
     this.transport = transport;
+    this.named = confinedNamedRoutes(opts);
     this.mode = mode;
-    this.launch = transport.launch === "scripted" ? "in-process" : "os-process";
+    this.launch = transport?.launch === "scripted" ? "in-process" : "os-process";
     this.now = opts.now ?? (() => Date.now());
     this.permissionDeadlineMs = opts.permissionDeadlineMs;
   }
@@ -492,151 +522,166 @@ export abstract class AcpDriverBase implements AgentDriver {
   /** The ordered named routes (primary first) this driver can drive (spec 3.2). */
   abstract routes(): readonly AcpRoute[];
 
-  async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
-    const binding: AttemptBinding = { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId };
-    const schemaBearing = hasAuthorSchema(req.schema);
-    // Rung selection mirrors `selectRung` (the OBSERVED-capability verification is the
-    // supervisor's; the driver drives its configured, probe-selected rung): a
-    // schema-less call ALWAYS settles as plain text — it never injects a result tool
-    // with `schema: true` (the schema-less fix, spec 3.2).
-    const source: OutputSource = !schemaBearing ? "text" : this.mode === "tool" ? "result-tool" : "repair";
+  selectedRoute(): AcpRoute { return this.routes()[0]!; }
 
-    const useResultTool = schemaBearing && this.mode === "tool";
-    const session = useResultTool
-      ? new ResultToolSession(binding, req.schema as Record<string, unknown> | boolean)
-      : undefined;
-    const mount = session && ctx?.broker ? await session.mount(ctx.broker) : undefined;
-    const brokered = !!mount;
-    const broker = this.permissionBroker(req, binding);
-    try {
-      const descriptor: ResultToolDescriptor | undefined = session
-        ? { ...session.descriptor(), ...(mount ? { endpoint: mount.endpoint } : {}) }
-        : undefined;
-      // The seam requires a descriptor; the driver passes `undefined` for a tool-less
-      // (text/repair) session and every ACP transport tolerates it (no injection).
-      const { sessionId } = await this.transport.sessionNew(descriptor as ResultToolDescriptor, req);
-      broker.bindSession(sessionId);
-
-      // Negotiate model + effort BEFORE prompting. Refuse `setting-unsupported` with
-      // ZERO prompts when the peer cannot apply and confirm the request (spec 3.2).
-      const negotiation = await this.negotiate(sessionId, req);
-      if (negotiation) return this.failureSettlement(req, negotiation, source, sessionId);
-
-      const hooks: AcpPromptHooks = { permissions: broker };
-      let rung: RungSettlement;
-      if (!schemaBearing) {
-        rung = await this.dispatchText(req, sessionId, hooks);
-      } else if (useResultTool) {
-        rung = await this.dispatchTool(req, session!, sessionId, brokered, hooks);
-      } else {
-        rung = await this.dispatchRepair(req, sessionId, hooks);
-      }
-      return this.finalize(req, rung, brokered);
-    } finally {
-      await mount?.unmount();
-      // Fail closed: cancel any permission request still pending on cleanup.
-      broker.sweepExpired();
-      broker.cancelAllPending();
-    }
+  get routeIdentity() {
+    const identity = this.transport?.routeIdentity;
+    if (this.selectedRoute().name !== this.transport?.route || identity?.peer !== this.transport?.route) return undefined;
+    return identity;
   }
 
-  private permissionBroker(req: DispatchRequest, binding: AttemptBinding): AcpPermissionBroker {
-    return new AcpPermissionBroker({
-      grant: req.grant,
-      attempt: binding,
-      stepDeadlineAtMs: this.now() + req.timeoutMs,
-      now: this.now,
-      ...(this.permissionDeadlineMs !== undefined ? { perRequestMs: this.permissionDeadlineMs } : {}),
+  protected template(ctx: DriverContext, route: AcpRoute): CapabilityRecord {
+    return acpCapabilityTemplate({
+      driver: this.id, model: ctx.model, hostOS: ctx.hostOS, policy: ctx.policy,
+      structuredOutput: this.mode, route
     });
   }
 
+  preflight(req: DispatchRequest, ctx?: DriverContext): ErrorEnvelope | undefined {
+    const route = this.selectedRoute();
+    if (route.kind === "acp" ? this.transport?.route !== route.name : this.transport !== undefined) {
+      return makeErrorEnvelope({
+        code: "route-unavailable", message: "No transport is bound to the selected route.",
+        remediation: "Bind the selected peer and transport.", retriable: false
+      });
+    }
+    if (route.kind !== "acp") return this.named.preflight(this, route.name, req, ctx);
+  }
+
+  async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    const route = this.selectedRoute();
+    let source: OutputSource = !hasAuthorSchema(req.schema) ? "text" : this.mode === "tool" ? "result-tool" : "repair";
+    const fail = (code: string, message: string, sessionId?: string) => this.failureSettlement(req,
+      makeErrorEnvelope({ code, message, remediation: "Verify this attempt's route and worker configuration.", retriable: false }), source, sessionId);
+    const refused = this.preflight(req, ctx);
+    if (refused) return this.failureSettlement(req, refused, source);
+    if (route.kind !== "acp") return this.named.dispatch(this, route.name, this.mode, req, ctx);
+    const transport = this.transport!;
+    try {
+      const observed = dispatchRung(this, route.name, req, ctx);
+      if (observed !== source) return fail("structured-output-unverified", "Observed rung differs from the selected mode.");
+      source = observed;
+    } catch { return fail("structured-output-unverified", "A matching structured output observation is required."); }
+    const rejected = deliveryFailure(req, ctx);
+    if (rejected) return this.failureSettlement(req, rejected, source);
+    if (source === "result-tool" && !ctx?.broker) return fail("result-tool-absent", "The worker has no authenticated result broker.");
+    if (this.active.has(req.opId)) return fail("operation-active", "The operation is already active.");
+    const owner: { controller: AbortController; sessionId?: string } = { controller: new AbortController() };
+    this.active.set(req.opId, owner);
+    let mount: BrokeredMount | undefined;
+    let accepting = false;
+    const changes = new Set<string>();
+    const stop = () => { void this.cancel(req.opId).catch(() => { }); };
+    const timeout = setTimeout(stop, req.timeoutMs);
+    ctx?.signal?.addEventListener("abort", stop, { once: true });
+    const check = () => owner.controller.signal.throwIfAborted();
+    const inspect = (payload: unknown) => {
+      check();
+      if (deliveryFailure(req, ctx, payload)) throw new Error("delivery-projection-failed");
+    };
+    const deadlineAt = this.now() + req.timeoutMs;
+    const turn = async (request: DispatchRequest, sessionId: string) => {
+      const permissions = new AcpPermissionBroker({
+        grant: request.grant, attempt: request, worktree: request.worktree.path,
+        endpoint: ctx?.broker?.endpoint, stepDeadlineAtMs: deadlineAt, now: this.now, perRequestMs: this.permissionDeadlineMs
+      });
+      permissions.bindSession(sessionId);
+      try {
+        inspect({ prompt: request.prompt, schema: request.schema ?? null, model: request.model, effort: request.effort });
+        accepting = true;
+        const reply = await transport.prompt(sessionId, request, { permissions, inspect });
+        check();
+        if (deliveryFailure(req, ctx, [reply.sessionId, reply.turnId])) throw new Error("delivery-projection-failed");
+        if (!reply.turnId) throw new Error("Incomplete terminal turn");
+        for (const target of reply.reportedChanges ?? []) {
+          const relative = relativeWorktreePath(req.worktree.path, target);
+          if (relative) changes.add(relative);
+        }
+        return reply;
+      } finally { accepting = false; permissions.cancelAllPending(); }
+    };
+    try {
+      if (ctx?.signal?.aborted) stop();
+      check();
+      const binding = { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId };
+      const session = source === "result-tool" ? new ResultToolSession(binding, req.schema!) : undefined;
+      let descriptor: AcpResultMount | undefined;
+      if (session && ctx?.broker) {
+        mount = await session.mount(ctx.broker, () => accepting && !owner.controller.signal.aborted);
+        const installed = mount;
+        descriptor = {
+          ...session.descriptor(), endpoint: installed.endpoint, wasListed: () => !!installed.wasListed?.(),
+          accepted: () => { const receipt = session.receipt(); return receipt ? { envelope: { ...binding, result: session.result() }, receipt } : undefined; }
+        };
+      }
+      check();
+      const { sessionId } = await transport.sessionNew(descriptor, req, source, owner.controller.signal);
+      if (!sessionId) throw new Error("Missing ACP session");
+      owner.sessionId = sessionId;
+      if (deliveryFailure(req, ctx, sessionId)) return fail("credential-bearing-input", "The peer returned an unsafe session locator.");
+      ctx?.onBackendHandle?.({ kind: "session", value: sessionId, wireMethod: "session/new", field: "sessionId", lookup: "session/load" });
+      if (owner.controller.signal.aborted) { await transport.cancel?.(sessionId); check(); }
+      const negotiation = await this.negotiate(sessionId, req);
+      if (negotiation) return this.failureSettlement(req, negotiation, source, sessionId);
+      let rung: RungSettlement;
+      if (session && descriptor) {
+        const listed = await transport.toolsList(sessionId);
+        const callable = descriptor.wasListed() && session.probeCallable(listed);
+        if (callable) {
+          const reply = await turn(req, sessionId);
+          if (reply.sessionId !== sessionId) return fail("result-tool-binding-mismatch", "The peer changed sessions.", sessionId);
+        }
+        rung = settleResultToolRung({ callable, session, expected: binding, nativeSessionId: sessionId });
+      } else if (source === "repair") {
+        const turns = new Set<string>();
+        rung = await runRepairRung({
+          sessionId, attemptId: req.attemptId, schema: req.schema!,
+          prompt: async (attemptId, expectedSession) => {
+            const prompt = attemptId === req.attemptId ? req.prompt : req.prompt + "\nReturn a corrected JSON value matching the requested schema.";
+            const reply = await turn({ ...req, attemptId, prompt }, expectedSession);
+            if (turns.has(reply.turnId)) throw new Error("Repeated terminal turn");
+            turns.add(reply.turnId);
+            return { sessionId: reply.sessionId, text: reply.kind === "text" ? reply.text : "" };
+          }
+        });
+      } else {
+        const reply = await turn(req, sessionId);
+        if (reply.sessionId !== sessionId || reply.kind !== "text") return fail("text-settlement-missing", "No terminal text for the requested session.", sessionId);
+        rung = settleText(reply.text, sessionId);
+      }
+      check();
+      return { ...this.finalize(req, rung), ...(changes.size ? { reportedChanges: [...changes], sideEffect: "pending" as const } : {}) };
+    } catch (error) {
+      if (owner.controller.signal.aborted) return fail("operation-cancelled", "The operation was cancelled.", owner.sessionId);
+      if (error instanceof Error && error.message === "delivery-projection-failed") return fail("delivery-projection-failed", "The final payload failed delivery inspection.", owner.sessionId);
+      if (error && typeof error === "object" && "envelope" in error) throw error;
+      return fail("transport-failed", "The selected peer did not complete the requested exchange.", owner.sessionId);
+    } finally {
+      clearTimeout(timeout);
+      ctx?.signal?.removeEventListener("abort", stop);
+      if (owner.sessionId) transport.closeSession?.(owner.sessionId);
+      this.active.delete(req.opId);
+      await mount?.unmount();
+    }
+  }
+
   private async negotiate(sessionId: string, req: DispatchRequest): Promise<ErrorEnvelope | undefined> {
-    if (!this.transport.setConfigOption) return undefined;
+    if (!this.transport?.setConfigOption) return settingUnsupported("missing model/effort control");
     if (this.transport.configOffer) {
       const offer = await this.transport.configOffer(sessionId, req);
       if (!offer.models.includes(req.model) || !offer.efforts.includes(req.effort)) {
-        return settingUnsupported(
-          `the peer advertises models ${JSON.stringify(offer.models)} and efforts ` +
-            `${JSON.stringify(offer.efforts)}, not model '${req.model}' effort '${req.effort}'`,
-        );
+        return settingUnsupported("the session does not advertise the requested pair");
       }
     }
     const applied = await this.transport.setConfigOption(sessionId, { model: req.model, effort: req.effort }, req);
-    if (!applied.applied) return settingUnsupported(applied.reason);
+    if (!applied.applied) return settingUnsupported("the peer did not accept both controls");
     if (applied.model !== req.model || applied.effort !== req.effort) {
-      return settingUnsupported(
-        `the peer confirmed model '${applied.model}' effort '${applied.effort}', not the ` +
-          `requested model '${req.model}' effort '${req.effort}'`,
-      );
+      return settingUnsupported("the confirmed setting pair conflicts with the request");
     }
     return undefined;
   }
 
-  /** Plain-text settlement for a schema-less call (spec 3.2): no result tool, no receipt. */
-  private async dispatchText(
-    req: DispatchRequest,
-    sessionId: string,
-    hooks: AcpPromptHooks,
-  ): Promise<RungSettlement> {
-    const reply = await this.transport.prompt(sessionId, req, hooks);
-    if (reply.kind !== "text") {
-      return rungFailure(
-        "text",
-        makeErrorEnvelope({
-          code: "text-settlement-missing",
-          message:
-            "a schema-less call expected terminal assistant text but the peer submitted a " +
-            "result tool; a schema-less call settles as text, never a result tool",
-          remediation: "return assistant text for a schema-less call",
-          retriable: true,
-        }),
-        sessionId,
-      );
-    }
-    return settleText(reply.text, sessionId);
-  }
-
-  /** The result-tool rung with the authoritative non-consuming callability probe. */
-  private async dispatchTool(
-    req: DispatchRequest,
-    session: ResultToolSession,
-    sessionId: string,
-    brokered: boolean,
-    hooks: AcpPromptHooks,
-  ): Promise<RungSettlement> {
-    // Non-consuming callability probe: the LIVE `tools/list` is authoritative. When
-    // the tool is absent the attempt fails BEFORE any prompt (no text scraping).
-    const listed = await this.transport.toolsList(sessionId);
-    const callable = session.probeCallable(listed);
-    if (!callable) {
-      return settleResultToolRung({ callable: false, session, expected: session.binding, nativeSessionId: sessionId });
-    }
-    const reply = await this.transport.prompt(sessionId, req, hooks);
-    // Brokered: the mounted handler already submitted during the prompt. Direct: a
-    // result-tool reply carries the submission envelope; assistant text submits
-    // nothing (the core settles it as `result-tool-missing-submission`).
-    if (!brokered && reply.kind === "result-tool") session.submit(reply.envelope);
-    return settleResultToolRung({ callable: true, session, expected: session.binding, nativeSessionId: sessionId });
-  }
-
-  /** The extract/validate/repair rung: one bounded same-session retry on bad output. */
-  private async dispatchRepair(
-    req: DispatchRequest,
-    sessionId: string,
-    hooks: AcpPromptHooks,
-  ): Promise<RungSettlement> {
-    return runRepairRung({
-      attemptId: req.attemptId,
-      sessionId,
-      ...(req.schema !== undefined ? { schema: req.schema } : {}),
-      prompt: async (attemptId, expectedSession) => {
-        const reply = await this.transport.prompt(expectedSession, { ...req, attemptId }, hooks);
-        return { sessionId: expectedSession, text: reply.kind === "text" ? reply.text : "" };
-      },
-    });
-  }
-
-  private finalize(req: DispatchRequest, rung: RungSettlement, brokered: boolean): Settlement {
+  private finalize(req: DispatchRequest, rung: RungSettlement): Settlement {
     const nativeSessionId = rung.nativeSessionId;
     if (rung.outcome === "failure") {
       return {
@@ -644,17 +689,9 @@ export abstract class AcpDriverBase implements AgentDriver {
         outcome: "failure",
         failure: rung.failure,
         usage: { driver: this.id },
-        sideEffect: "none",
+        sideEffect: grantAllowsWrite(req.grant.level) ? "pending" : "none",
         outputSource: rung.outputSource,
         ...(nativeSessionId ? { nativeSessionId } : {}),
-        // The journal contract requires a receipt whenever `outputSource` is
-        // `result-tool`, success OR failure. The cores produce receiptless failures,
-        // so a non-brokered result-tool failure carries an attempt-bound
-        // failed-attempt receipt (a brokered failure settles through the broker). A
-        // repair/text failure needs none.
-        ...(rung.outputSource === "result-tool" && !brokered
-          ? { resultToolReceipt: failedAttemptReceipt(req.attemptId, rung.failure) }
-          : {}),
         raw: { driver: this.id, failure: true },
       };
     }
@@ -664,7 +701,7 @@ export abstract class AcpDriverBase implements AgentDriver {
       outcome: "value",
       value: rung.value,
       usage: { driver: this.id },
-      sideEffect: "none",
+      sideEffect: grantAllowsWrite(req.grant.level) ? "pending" : "none",
       outputSource: rung.outputSource,
       ...(nativeSessionId ? { nativeSessionId } : {}),
       ...(receipt ? { resultToolReceipt: receipt } : {}),
@@ -683,14 +720,26 @@ export abstract class AcpDriverBase implements AgentDriver {
       outcome: "failure",
       failure,
       usage: { driver: this.id },
-      sideEffect: "none",
+      sideEffect: grantAllowsWrite(req.grant.level) ? "pending" : "none",
       outputSource: source,
       ...(sessionId ? { nativeSessionId: sessionId } : {}),
       raw: { driver: this.id, failure: true },
     };
   }
 
+  async lookupOperation(query: OperationLookup): Promise<OperationLookupResult> {
+    if (query.driver !== this.id || query.driverVersion !== this.version || query.recovery.route !== this.selectedRoute().name ||
+      this.selectedRoute().name !== "opencode-http") return { status: "ambiguous" };
+    return this.named.lookup(query);
+  }
+
   async cancel(opId: string): Promise<CancelResult> {
+    const owner = this.active.get(opId);
+    if (!owner) return this.named.cancel(opId);
+    if (!owner.controller.signal.aborted) {
+      owner.controller.abort();
+      if (owner.sessionId) await this.transport?.cancel?.(owner.sessionId);
+    }
     return { opId, cancelled: "best-effort" };
   }
 }
@@ -707,11 +756,11 @@ export class AcpGenericDriver extends AcpDriverBase {
     opts: AcpDriverOptions & { readonly peer?: string } = {},
   ) {
     super(transport, mode, opts);
-    this.peer = opts.peer ?? "acp-peer";
+    this.peer = opts.peer ?? transport.route ?? "acp-peer";
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {
-    return acpGenericTemplate(ctx.hostOS, ctx.model);
+    return this.template(ctx, this.selectedRoute());
   }
 
   routes(): readonly AcpRoute[] {
@@ -724,274 +773,5 @@ export class AcpGenericDriver extends AcpDriverBase {
         primary: true,
       },
     ];
-  }
-}
-
-// --- Co-located offline transports ----------------------------------------------
-
-/** A scripted ACP transport for offline tests (no negotiation; minimal wire). */
-export class ScriptedAcpTransport implements AcpTransport {
-  /** Scripted: no real process is launched, so the driver counts as in-process. */
-  readonly launch = "scripted" as const;
-  readonly events: string[] = [];
-  /** Tools the live `tools/list` probe reports (authoritative). */
-  private readonly toolsListed: boolean;
-  /** Tools the `session/new` response advertises (NOT authoritative). */
-  private readonly sessionAdvertises: boolean;
-  private readonly replyFor: (req: DispatchRequest) => AcpPromptReply;
-  private sessionCounter = 0;
-
-  constructor(opts: {
-    /** Whether the live `tools/list` probe reports the tool (default = toolsPresent). */
-    toolsPresent?: boolean;
-    /** Whether `tools/list` reports it; overrides `toolsPresent` when set. */
-    toolsListed?: boolean;
-    /** Whether `session/new` advertises it; overrides `toolsPresent` when set. */
-    sessionAdvertises?: boolean;
-    reply: (req: DispatchRequest) => AcpPromptReply;
-  }) {
-    const base = opts.toolsPresent ?? true;
-    this.toolsListed = opts.toolsListed ?? base;
-    this.sessionAdvertises = opts.sessionAdvertises ?? base;
-    this.replyFor = opts.reply;
-  }
-
-  async sessionNew(
-    descriptor: ResultToolDescriptor | undefined,
-    req: DispatchRequest,
-  ): Promise<{ sessionId: string; reportedTools: string[] }> {
-    this.sessionCounter += 1;
-    this.events.push(
-      descriptor
-        ? `session/new injected=${descriptor.name} scope=${descriptor.scope.attemptId}`
-        : `session/new scope=${req.attemptId}`,
-    );
-    return {
-      sessionId: "acp-session-1",
-      reportedTools: descriptor && this.sessionAdvertises ? [descriptor.name] : [],
-    };
-  }
-
-  async toolsList(sessionId: string): Promise<string[]> {
-    this.events.push(`tools/list ${sessionId}`);
-    return this.toolsListed ? [RESULT_TOOL_NAME] : [];
-  }
-
-  async prompt(sessionId: string, req: DispatchRequest, _hooks?: AcpPromptHooks): Promise<AcpPromptReply> {
-    this.events.push(`prompt ${sessionId} attempt=${req.attemptId}`);
-    return this.replyFor(req);
-  }
-}
-
-/** Options for the reusable recording ACP transport. */
-export interface RecordingAcpTransportOptions {
-  /** The advertised model/effort categories; defaults to exactly the requested pair. */
-  readonly offer?: AcpConfigOffer;
-  /** An override of the `session/set_config_option` confirmation behaviour. */
-  readonly confirm?: (want: AcpConfigWant) => AcpConfigResult;
-  /** Whether `tools/list` reports the injected result tool (default true). */
-  readonly toolAvailable?: boolean;
-  /** The provider's reply once the turn runs (default a short text). */
-  readonly reply?: (req: DispatchRequest) => AcpPromptReply;
-  /** The ACP session id this transport reports. */
-  readonly sessionId?: string;
-  /** A label prefix for recorded wire controls (route-specific). */
-  readonly controlLabel?: string;
-}
-
-/**
- * A recording ACP transport that asserts the actual negotiated controls and prompt
- * count (spec 3.2 "How it is tested"). It implements the negotiation seam so the
- * `setting-unsupported` refusal and the confirmed-control success are exercised
- * offline. Concrete driver files subclass it to record route-specific wire controls.
- */
-export class RecordingAcpTransport implements AcpTransport {
-  readonly launch = "scripted" as const;
-  readonly events: string[] = [];
-  /** The actual outbound model/effort controls the driver had the peer apply. */
-  readonly wireControls: string[] = [];
-  /** The number of prompts sent (zero on a pre-prompt refusal). */
-  prompts = 0;
-  protected readonly opts: RecordingAcpTransportOptions;
-
-  constructor(opts: RecordingAcpTransportOptions = {}) {
-    this.opts = opts;
-  }
-
-  protected sessionId(): string {
-    return this.opts.sessionId ?? "acp-recording-1";
-  }
-
-  protected toolAvailable(): boolean {
-    return this.opts.toolAvailable ?? true;
-  }
-
-  async sessionNew(
-    descriptor: ResultToolDescriptor | undefined,
-    req: DispatchRequest,
-  ): Promise<{ sessionId: string; reportedTools: string[] }> {
-    this.events.push(`session/new${descriptor ? ` injected=${descriptor.name}` : ""} scope=${req.attemptId}`);
-    return {
-      sessionId: this.sessionId(),
-      reportedTools: descriptor && this.toolAvailable() ? [descriptor.name] : [],
-    };
-  }
-
-  async toolsList(sessionId: string): Promise<string[]> {
-    this.events.push(`tools/list ${sessionId}`);
-    return this.toolAvailable() ? [RESULT_TOOL_NAME] : [];
-  }
-
-  async configOffer(_sessionId: string, req: DispatchRequest): Promise<AcpConfigOffer> {
-    return this.opts.offer ?? { models: [req.model], efforts: [req.effort] };
-  }
-
-  async setConfigOption(
-    _sessionId: string,
-    want: AcpConfigWant,
-    req: DispatchRequest,
-  ): Promise<AcpConfigResult> {
-    const result = this.opts.confirm ? this.opts.confirm(want) : this.defaultConfirm(want);
-    if (result.applied) this.wireControls.push(this.formatControl(result, req));
-    else this.events.push(`set_config_option rejected model=${want.model} effort=${want.effort}`);
-    return result;
-  }
-
-  protected defaultConfirm(want: AcpConfigWant): AcpConfigResult {
-    const offer = this.opts.offer;
-    if (offer && (!offer.models.includes(want.model) || !offer.efforts.includes(want.effort))) {
-      return { applied: false, reason: `peer does not advertise model '${want.model}' effort '${want.effort}'` };
-    }
-    return { applied: true, model: want.model, effort: want.effort };
-  }
-
-  /** Format one recorded wire control; subclasses override for route-specific encodings. */
-  protected formatControl(
-    applied: { readonly model: string; readonly effort: string },
-    _req: DispatchRequest,
-  ): string {
-    return `${this.opts.controlLabel ?? "session/set_config_option"} model=${applied.model} effort=${applied.effort}`;
-  }
-
-  async prompt(sessionId: string, req: DispatchRequest, _hooks?: AcpPromptHooks): Promise<AcpPromptReply> {
-    this.prompts += 1;
-    this.events.push(`prompt ${sessionId} attempt=${req.attemptId}`);
-    return (this.opts.reply ?? (() => ({ kind: "text" as const, text: "ok" })))(req);
-  }
-}
-
-/** Options for the recording ACP permission transport. */
-export interface RecordingAcpPermissionOptions {
-  /** The shared clock (ms) the driver's broker reads. */
-  readonly now: () => number;
-  /** Advance the shared clock (to fire a held request's deadline). */
-  readonly advance: (ms: number) => void;
-  /** How far to advance past a held request's deadline (default 10_000 ms). */
-  readonly holdAdvanceMs?: number;
-  /** The final prompt reply once the permission recording has run (default text). */
-  readonly reply?: (req: DispatchRequest) => AcpPromptReply;
-}
-
-/**
- * The recording ACP permission transport (spec 7.6). During the prompt it plays the
- * canonical permission recording through the trusted broker it receives in the prompt
- * hooks: a once-only permitted write beside a broader choice, then only an
- * incompatible choice, then one request held past its deadline while another
- * completes. It records the per-request decisions, the intended writes actually
- * executed, and the pending count after cleanup — so a test asserts the selected id or
- * typed refusal, exactly one intended write in the permitted case, zero
- * denied/timed-out executions and zero pending requests after cleanup.
- */
-export class RecordingAcpPermissionTransport implements AcpTransport {
-  readonly launch = "scripted" as const;
-  readonly events: string[] = [];
-  readonly decisions: { readonly requestId: string; readonly decision: PermissionDecision }[] = [];
-  /** The targets of writes the agent actually executed (only on an allow). */
-  readonly executedWrites: string[] = [];
-  /** The broker's pending count once the recording has cleaned up (expected 0). */
-  pendingAfterCleanup = -1;
-  private readonly opts: RecordingAcpPermissionOptions;
-  private readonly sid = "acp-perm-session-1";
-
-  constructor(opts: RecordingAcpPermissionOptions) {
-    this.opts = opts;
-  }
-
-  async sessionNew(
-    descriptor: ResultToolDescriptor | undefined,
-    req: DispatchRequest,
-  ): Promise<{ sessionId: string; reportedTools: string[] }> {
-    this.events.push(`session/new${descriptor ? ` injected=${descriptor.name}` : ""} scope=${req.attemptId}`);
-    return { sessionId: this.sid, reportedTools: descriptor ? [descriptor.name] : [] };
-  }
-
-  async toolsList(sessionId: string): Promise<string[]> {
-    this.events.push(`tools/list ${sessionId}`);
-    return [];
-  }
-
-  async prompt(sessionId: string, req: DispatchRequest, hooks?: AcpPromptHooks): Promise<AcpPromptReply> {
-    this.events.push(`prompt ${sessionId} attempt=${req.attemptId}`);
-    if (hooks?.permissions) this.playRecording(sessionId, req, hooks.permissions);
-    return (this.opts.reply ?? (() => ({ kind: "text" as const, text: "done" })))(req);
-  }
-
-  private playRecording(sessionId: string, req: DispatchRequest, broker: AcpPermissionBroker): void {
-    const attempt: AttemptBinding = { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId };
-    const writeGrant: Grant = { level: "workspace-write", tools: { allow: [], deny: [] }, network: req.grant.network };
-    const fullGrant: Grant = { level: "full", tools: { allow: [], deny: [] }, network: req.grant.network };
-    const readGrant: Grant = { level: "read-only", tools: { allow: [], deny: [] }, network: "off" };
-
-    // 1. A once-only permitted write BESIDE a broader (persistent) choice.
-    broker.open("perm-write");
-    this.decide(broker, {
-      requestId: "perm-write",
-      sessionId,
-      attempt,
-      action: "write",
-      target: "src/out.txt",
-      options: [
-        { optionId: "allow-write-once", kind: "allow-once", grant: writeGrant },
-        { optionId: "allow-write-always", kind: "allow-always", grant: writeGrant },
-      ],
-    });
-
-    // 2. Only an incompatible choice (it raises above the step grant) — deny.
-    broker.open("perm-incompatible");
-    this.decide(broker, {
-      requestId: "perm-incompatible",
-      sessionId,
-      attempt,
-      action: "write",
-      target: "src/out.txt",
-      options: [{ optionId: "allow-write-full", kind: "allow-always", grant: fullGrant }],
-    });
-
-    // 3. Hold one request past its deadline while another completes.
-    broker.open("perm-held"); // opened first, resolved last (it will time out)
-    broker.open("perm-read");
-    this.decide(broker, {
-      requestId: "perm-read",
-      sessionId,
-      attempt,
-      action: "read",
-      target: "src/out.txt",
-      options: [{ optionId: "allow-read-once", kind: "allow-once", grant: readGrant }],
-    });
-    this.opts.advance(this.opts.holdAdvanceMs ?? 10_000); // the held request's deadline fires
-    for (const fired of broker.sweepExpired()) {
-      this.events.push(`permission ${fired.requestId} ${fired.decision.decision}`);
-      this.decisions.push(fired);
-    }
-    this.pendingAfterCleanup = broker.pendingCount();
-  }
-
-  private decide(broker: AcpPermissionBroker, request: AcpPermissionRequest): void {
-    const decision = broker.resolve(request);
-    this.events.push(`permission ${request.requestId} ${decision.decision}`);
-    this.decisions.push({ requestId: request.requestId, decision });
-    if (decision.decision === "allow" && request.action === "write") {
-      this.executedWrites.push(request.target);
-    }
   }
 }

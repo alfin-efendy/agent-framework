@@ -1,11 +1,16 @@
+import { resultServerMount, confirmsResultReceipt } from "./acp-result-server.ts";
 import { isDeepStrictEqual } from "node:util";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { EventEmitter } from "node:events";
+import { Readable, Writable } from "node:stream";
 import { createInterface } from "node:readline";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import {
-  CONFINEMENT_UNIMPLEMENTED_REASON, TransportBoundaryError,
-  type AcpPromptReply, type AcpTransport, type DispatchRequest, type ResultToolDescriptor,
+  defaultOsBoundaryLauncher, OsBoundaryLauncher,
+  type OutputSource, type AcpPromptReply, type AcpPromptHooks, type AcpPermissionRequest, type AcpConfigWant, type AcpConfigResult, type AcpResultMount, type AcpTransport, type DispatchRequest,
 } from "@afw/workflow";
-import { serveResultTool } from "./acp-result-server.ts";
+
 
 export class AcpError extends Error {
   constructor(readonly method: string, readonly kind: string, detail: string) {
@@ -20,11 +25,25 @@ export interface AcpHost {
   };
   close(): void;
 }
-function restrictedHost(): never {
-  throw new TransportBoundaryError({
-    code: "launcher-confinement-unimplemented", message: CONFINEMENT_UNIMPLEMENTED_REASON,
-    remediation: "Provision a launcher that owns confined worker creation.", retriable: false,
+export interface AcpPeer {
+  readonly identity: NonNullable<AcpTransport["routeIdentity"]>;
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly launcher?: OsBoundaryLauncher;
+}
+
+async function confinedHost(req: DispatchRequest, source: OutputSource, peer?: AcpPeer): Promise<AcpHost> {
+  const launcher = peer?.launcher ?? defaultOsBoundaryLauncher();
+  const child = await OsBoundaryLauncher.prototype.open.call(launcher, req, peer?.executable ?? "opencode", peer?.args ?? ["acp"], peer?.identity.peer ?? "opencode-acp", source);
+  const stdout = Readable.from(child.stdout);
+  const stdin = new Writable({
+    write(chunk, _encoding, done) { child.stdin.write(chunk).then(() => done(), done); },
+    final(done) { child.stdin.end().then(() => done(), done); },
   });
+  const process = Object.assign(new EventEmitter(), { stdin, stdout, stderr: Readable.from([]) });
+  stdout.on("error", error => process.emit("error", error));
+  void child.exited.catch(error => stdout.destroy(error));
+  return { process, close() { stdin.destroy(); stdout.destroy(); void child.cancel().catch(() => { }); } };
 }
 
 type RpcObject = Record<string, any>;
@@ -37,6 +56,12 @@ class Connection {
   private readonly timer: ReturnType<typeof setTimeout>;
   sessionId = "";
   text = "";
+  observedSession = "";
+  lastResponseId = "";
+  settingsConflict = false;
+  readonly changes = new Set<string>();
+  private readonly waiting = new Map<string, { id: string | number; params: RpcObject }>();
+  private turn: { req: DispatchRequest; hooks: AcpPromptHooks | undefined } | undefined;
   readonly issued = new Map<string, RpcObject>();
   readonly completed = new Map<string, RpcObject>();
 
@@ -58,12 +83,31 @@ class Connection {
     if (msg.jsonrpc !== "2.0") throw new Error("Invalid JSON-RPC version.");
     if (typeof msg.method === "string") {
       if (msg.id !== undefined) {
-        const response = msg.method === "session/request_permission"
-          ? { result: { outcome: { outcome: "cancelled" } } }
-          : { error: { code: -32601, message: "Unsupported client method." } };
-        this.host.process.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...response }) + "\n");
-      } else if (msg.method === "session/update" && this.pending?.method === "session/prompt" && msg.params?.sessionId === this.sessionId) {
+        if (msg.method === "session/request_permission") this.permission(msg.id, msg.params ?? {});
+        else this.send({ id: msg.id, error: { code: -32601, message: "Unsupported client method." } });
+      } else if (msg.method === "session/update" && this.pending?.method === "session/prompt") {
+        const sessionId = msg.params?.sessionId;
+        if (typeof sessionId !== "string" || !sessionId) throw new Error("Missing session identity.");
+        if (!this.observedSession || sessionId !== this.sessionId) this.observedSession = sessionId;
+        if (sessionId !== this.sessionId) return;
         const update = msg.params.update;
+        if (update.sessionUpdate === "config_option_update" && this.turn) {
+          const { req } = this.turn;
+          if (!confirmedPair(update.configOptions, req)) this.settingsConflict = true;
+        }
+        if (update.toolCallId && update.status === "completed") {
+          const initial = this.issued.get(update.toolCallId);
+          if ((update.kind ?? initial?.kind) === "edit") {
+            for (const location of update.locations ?? initial?.locations ?? []) {
+              if (typeof location?.path === "string") this.changes.add(location.path);
+            }
+          }
+        }
+        for (const [key, item] of this.waiting) {
+          if (item.params.toolCall?.toolCallId === update.toolCallId) {
+            this.decide(key, item.id, { ...item.params, toolCall: { ...item.params.toolCall, ...update } });
+          }
+        }
         if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") this.text += update.content.text;
         if (typeof update.toolCallId === "string" && update.toolCallId) {
           if (update.sessionUpdate === "tool_call") this.issued.set(update.toolCallId, update);
@@ -77,9 +121,65 @@ class Connection {
     const pending = this.pending;
     if (!pending || msg.id !== pending.id) throw new Error("Unmatched ACP response.");
     this.pending = undefined;
+    this.lastResponseId = String(msg.id);
     if (msg.error) pending.reject(new AcpError(pending.method, msg.error.data?.errorName ?? String(msg.error.code), String(msg.error.message)));
     else if (msg.result && typeof msg.result === "object") pending.resolve(msg.result);
     else pending.reject(new Error("Missing ACP response result."));
+  }
+
+  private send(message: RpcObject) {
+    if (!this.ended) this.host.process.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+  }
+
+  beginTurn(req: DispatchRequest, hooks?: AcpPromptHooks) {
+    this.turn = { req, hooks };
+    this.text = ""; this.observedSession = ""; this.settingsConflict = false;
+    this.issued.clear(); this.completed.clear(); this.changes.clear();
+  }
+
+  endTurn() {
+    for (const { id } of this.waiting.values()) this.replyPermission(id);
+    this.waiting.clear();
+    this.turn = undefined;
+  }
+
+  notifyCancel() { this.send({ method: "session/cancel", params: { sessionId: this.sessionId } }); }
+
+  private replyPermission(id: string | number, optionId?: string) {
+    const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+    this.send({ id, result: { outcome } });
+  }
+
+  private permission(id: string | number, params: RpcObject) {
+    const broker = this.turn?.hooks?.permissions;
+    if (!broker || params.sessionId !== this.sessionId || this.pending?.method !== "session/prompt") {
+      this.replyPermission(id); return;
+    }
+    const key = JSON.stringify(id);
+    broker.open(key, () => { this.waiting.delete(key); this.replyPermission(id); });
+    this.waiting.set(key, { id, params });
+    this.decide(key, id, params);
+  }
+
+  private decide(key: string, id: string | number, params: RpcObject) {
+    const broker = this.turn?.hooks?.permissions;
+    if (!broker || !this.turn) return;
+    const call = params.toolCall ?? {};
+    const action = call.kind === "edit" ? "write" : call.kind === "read" ? "read" : call.kind === "fetch" ? "network" : undefined;
+    // A pending edit/read may supply its location in a later tool_call_update.
+    if ((action === "read" || action === "write") && !call.locations?.length && call.status !== "completed") return;
+    const target = action === "network" ? call.rawInput?.url : call.locations?.length === 1 ? call.locations[0]?.path : undefined;
+    const { req } = this.turn;
+    const options: AcpPermissionRequest["options"] = (Array.isArray(params.options) ? params.options : [])
+      .filter((o: RpcObject) => o && typeof o.optionId === "string" && o.optionId && o.kind === "allow_once" && action && typeof target === "string")
+      .map((o: RpcObject) => ({
+        optionId: o.optionId, kind: "allow-once", grant: {
+          level: action === "write" ? "workspace-write" : "read-only", tools: { allow: [], deny: [] }, network: action === "network" ? req.grant.network : "off"
+        }
+      }));
+    const decision = broker.resolve({ requestId: key, sessionId: params.sessionId, attempt: req, action: action ?? "tool", target: target ?? "", options });
+    this.waiting.delete(key);
+    this.replyPermission(id, decision.decision === "allow" ? decision.optionId : undefined);
   }
 
   call(method: string, params: RpcObject): Promise<RpcObject> {
@@ -94,6 +194,7 @@ class Connection {
 
   close(error = new Error("ACP session closed.")) {
     if (this.ended) return;
+    this.endTurn();
     this.ended = error;
     clearTimeout(this.timer);
     this.pending?.reject(error);
@@ -109,77 +210,104 @@ export interface AcpObservation {
   toolCallId?: string;
 }
 
-export class OpenCodeAcpTransport implements AcpTransport {
+function option(options: unknown, dimension: "model" | "effort"): RpcObject | undefined {
+  if (!Array.isArray(options)) return;
+  const names = dimension === "model" ? ["model"] : ["effort", "thinking", "reasoning", "reasoning_effort", "thought_level"];
+  return options.find(o => o && (names.includes(o.id) || names.includes(o.category)));
+}
+
+function confirmedPair(options: unknown, want: AcpConfigWant) {
+  return option(options, "model")?.currentValue === want.model && option(options, "effort")?.currentValue === want.effort;
+}
+
+export abstract class AcpStdioProtocol implements AcpTransport {
   readonly launch = "os-process" as const;
-  private sessions = new Map<string, { conn: Connection; receiver: ReturnType<typeof serveResultTool>; descriptor: ResultToolDescriptor }>();
+  readonly route: string;
+  get routeIdentity() { return this.peer?.identity; }
+  private sessions = new Map<string, { conn: Connection; config: unknown; descriptor: AcpResultMount | undefined }>();
 
   constructor(
     private receiptRoot: string,
-    private openHost: (req: DispatchRequest) => AcpHost = restrictedHost,
     private observe?: (event: AcpObservation) => void,
-  ) {}
+    protected readonly peer?: AcpPeer,
+  ) { this.route = peer?.identity.peer ?? "opencode-acp"; }
 
-  async sessionNew(descriptor: ResultToolDescriptor, req: DispatchRequest) {
-    const host = this.openHost(req);
-    let receiver: ReturnType<typeof serveResultTool> | undefined;
+  protected abstract openHost(req: DispatchRequest, source: OutputSource): AcpHost | Promise<AcpHost>;
+
+  async sessionNew(descriptor: AcpResultMount | undefined, req: DispatchRequest, source: OutputSource = descriptor ? "result-tool" : "text", signal?: AbortSignal) {
+    const host = await this.openHost(req, source);
     const conn = new Connection(host, req.timeoutMs, () => {
-      receiver?.close();
       if (this.sessions.get(conn.sessionId)?.conn === conn) this.sessions.delete(conn.sessionId);
     });
+    const abort = () => conn.close();
+    signal?.addEventListener("abort", abort, { once: true });
     try {
+      signal?.throwIfAborted();
       const init = await conn.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "afw", version: "1" } });
-      if (init.protocolVersion !== 1 || init.agentCapabilities?.mcpCapabilities?.http !== true) {
-        throw new AcpError("initialize", "unsupported-mcp-transport", "ACP v1 with HTTP MCP injection is required");
+      if (init.protocolVersion !== 1 || (descriptor && (!descriptor.endpoint || init.agentCapabilities?.mcpCapabilities?.http !== true))) {
+        throw new AcpError("initialize", "unsupported-mcp-transport", "The peer cannot use the assigned worker endpoint.");
       }
-      receiver = serveResultTool(descriptor, this.receiptRoot);
-      const session = await conn.call("session/new", { cwd: req.worktree.path, mcpServers: [receiver.mount] });
-      const sessionId = session.sessionId;
+      const mcpServers = descriptor ? [resultServerMount(descriptor)] : [];
+      const response = await conn.call("session/new", { cwd: req.worktree.path, mcpServers });
+      const sessionId = response.sessionId;
       if (typeof sessionId !== "string" || !sessionId || this.sessions.has(sessionId)) throw new Error("Invalid or duplicate ACP session ID.");
       conn.sessionId = sessionId;
-      const model = (options: RpcObject[]) => options?.find(option => option.id === "model");
-      if (model(session.configOptions)?.currentValue !== req.model) {
-        if (!model(session.configOptions)?.options?.some((o: RpcObject) => o.value === req.model)) {
-          throw new AcpError("session/new", "model-unavailable", "the session did not offer the requested model");
-        }
-        const updated = await conn.call("session/set_config_option", { sessionId, configId: "model", value: req.model });
-        if (model(updated.configOptions)?.currentValue !== req.model) throw new Error("OpenCode did not select the requested model.");
-      }
-      this.sessions.set(sessionId, { conn, receiver, descriptor });
+      this.sessions.set(sessionId, { conn, config: response.configOptions, descriptor });
       this.observe?.({ stage: "session/new", sessionId });
       return { sessionId, reportedTools: [] };
-    } catch (error) {
-      conn.close();
-      throw error;
+    } catch (error) { conn.close(); throw error; }
+    finally { signal?.removeEventListener("abort", abort); }
+  }
+
+  async setConfigOption(sessionId: string, want: AcpConfigWant): Promise<AcpConfigResult> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { applied: false, reason: "unknown session" };
+    for (const dimension of ["model", "effort"] as const) {
+      const current = option(session.config, dimension);
+      if (current?.currentValue === want[dimension]) continue;
+      const choices = Array.isArray(current?.options) ? current.options.flatMap((o: RpcObject) => o?.options ?? [o]) : [];
+      if (!current || !choices.some((o: RpcObject) => o?.value === want[dimension])) return { applied: false, reason: "requested setting was not offered" };
+      const response = await session.conn.call("session/set_config_option", { sessionId, configId: current.id, value: want[dimension] });
+      session.config = response.configOptions;
     }
+    return confirmedPair(session.config, want) ? { applied: true, ...want } : { applied: false, reason: "session did not confirm both settings" };
   }
 
   async toolsList(sessionId: string) {
-    const session = this.sessions.get(sessionId);
-    if (!session) throw new Error("Unknown ACP session.");
-    // Observe OpenCode's own tools/list on this unique mount. A local self-probe could mask a broken injection.
-    if (!session.receiver.listed) {
-      session.conn.close();
-      return [];
-    }
+    const descriptor = this.sessions.get(sessionId)?.descriptor;
+    if (!descriptor?.wasListed()) return [];
     this.observe?.({ stage: "tools/list", sessionId });
-    return [session.descriptor.name];
+    return [descriptor.name];
   }
 
-  async prompt(sessionId: string, req: DispatchRequest): Promise<AcpPromptReply> {
+  async cancel(sessionId: string) {
+    const conn = this.sessions.get(sessionId)?.conn;
+    conn?.notifyCancel();
+    conn?.close();
+  }
+  closeSession(sessionId: string) { this.sessions.get(sessionId)?.conn.close(); }
+
+  async prompt(sessionId: string, req: DispatchRequest, hooks?: AcpPromptHooks): Promise<AcpPromptReply> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error("Unknown ACP session.");
-    const { conn, receiver, descriptor } = session;
+    const { conn, descriptor } = session;
+    if (descriptor && !descriptor.wasListed()) throw new Error("Missing authenticated discovery.");
+    const text = descriptor ? req.prompt + "\nSubmit the answer once using " + descriptor.name +
+      ". The envelope binding is " + JSON.stringify(descriptor.scope) + "." : req.prompt;
+    const params = { sessionId, prompt: [{ type: "text", text }] };
+    hooks?.inspect?.(params);
+    conn.beginTurn(req, hooks);
     try {
-      if (!receiver.listed) throw new Error("Missing OpenCode tools/list before prompt.");
-      const instructions = `Submit the answer once using the installed MCP tool ${descriptor.name}. ` +
-        `In Code Mode, return the call to tools.afw.${descriptor.name} directly so its receipt reaches the session. The envelope binding is ${JSON.stringify(descriptor.scope)}.`;
-      receiver.beginPrompt();
       this.observe?.({ stage: "session/prompt", sessionId });
-      const terminal = await conn.call("session/prompt", { sessionId, prompt: [{ type: "text", text: req.prompt + "\n" + instructions }] });
-      if (terminal.stopReason !== "end_turn") throw new Error(`OpenCode prompt stopped with ${terminal.stopReason}.`);
-      if (receiver.rejected) throw new Error("The result receiver rejected a submission.");
-      if (!receiver.accepted) return { kind: "text", text: conn.text };
-      const accepted = receiver.accepted;
+      const terminal = await conn.call("session/prompt", params);
+      if (terminal.stopReason !== "end_turn" || conn.settingsConflict) throw new Error("Unconfirmed terminal turn.");
+      // The JSON-RPC response belongs to exactly one prompt. Any session identity
+      // on its notifications or terminal extension must also agree with that binding.
+      if (terminal.sessionId !== undefined && (typeof terminal.sessionId !== "string" || !terminal.sessionId)) throw new Error("Invalid terminal session identity.");
+      const observed = conn.observedSession && conn.observedSession !== sessionId ? conn.observedSession : terminal.sessionId ?? conn.observedSession ?? sessionId;
+      const identity = { sessionId: observed || sessionId, turnId: conn.lastResponseId, reportedChanges: [...conn.changes] };
+      const accepted = descriptor?.accepted();
+      if (!descriptor || !accepted) return { kind: "text", text: conn.text, ...identity };
       const matching = [...conn.completed].filter(([id, result]) => {
         const issued = conn.issued.get(id);
         const name = issued?.name ?? issued?.title;
@@ -192,19 +320,20 @@ export class OpenCodeAcpTransport implements AcpTransport {
         if ((!direct && !nested) || metadata?.error === true || metadata?.isError === true) return false;
         return result.content?.some((block: RpcObject) => {
           if (block.type !== "content" || block.content?.type !== "text") return false;
-          try { return isDeepStrictEqual(JSON.parse(block.content.text), accepted.receipt); }
-          catch { return false; }
+          return confirmsResultReceipt(block.content.text, accepted);
         });
       });
       if (matching.length !== 1) throw new Error("The receiver's receipt did not match one model-issued ACP call and terminal tool result.");
-      this.observe?.({ stage: "receipt", sessionId, receiptPath: accepted.receiptPath, toolCallId: matching[0]![0] });
-      return { kind: "result-tool", envelope: receiver.accepted.envelope };
-    } catch (error) {
-      // A later provider error cannot hide malformed or repeated submissions.
-      if (receiver.rejected) throw new Error("The result receiver rejected a submission.");
-      throw error;
-    } finally {
-      conn.close();
-    }
+      const callId = matching[0]![0];
+      const receiptPath = join(mkdtempSync(join(this.receiptRoot, "acp-")), "receipt.json");
+      writeFileSync(receiptPath, JSON.stringify({ ...descriptor.scope, ...accepted.receipt, callId }) + "\n", { flag: "wx", mode: 0o600 });
+      this.observe?.({ stage: "receipt", sessionId, receiptPath, toolCallId: callId });
+      return { kind: "result-tool", envelope: accepted.envelope, ...identity };
+    } finally { conn.endTurn(); }
   }
+}
+
+/** The shipping adapter delegates child creation to the established worker launcher. */
+export class OpenCodeAcpTransport extends AcpStdioProtocol {
+  protected openHost(req: DispatchRequest, source: OutputSource) { return confinedHost(req, source, this.peer); }
 }

@@ -10,20 +10,19 @@
 // record cannot be built through the shipping surface (review runtime-r3 #6). The
 // real boundary refuses to construct off the acceptance runner (fail closed).
 
+import { FakeDriver } from "../src/drivers/fake.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import {
-  TestDoubleBoundary,
   WindowsJobObjectBoundary,
   BoundaryUnavailableError,
   ControlError,
   RealClaudeTransport,
   TransportBoundaryError,
-  FakeDriver,
   ClaudeCliDriver,
   Supervisor,
-  RecordingGitRunner,
   readOnlyGrant,
   workspaceWriteGrant,
   type BoundaryConfig,
@@ -44,30 +43,24 @@ import * as path from "node:path";
 import { makeHarness, syntheticPath, freshWorkRoot } from "./helpers.ts";
 import { validate } from "@afw/schemas";
 import capabilityGood from "../../schemas/test-fixtures/capability-record/good.json";
+import { TestDoubleBoundary, TestDoubleFenceSource, fixtureFenceBinding, offlinePool, launchFixture } from "./_boundary-doubles.ts";
+import { LauncherFenceSource } from "../src/boundary/fence-witness.ts";
 // W3-B Phase-1 confinement layer (imported directly: the main barrel re-exports
 // these through the wave-3 integration task, which runs after W3-B).
 import {
   OsBoundaryLauncher,
   defaultOsBoundaryLauncher,
   OS_BOUNDARY_PREREQUISITE,
-  OS_BOUNDARY_UNPROVISIONED_REASON,
   NON_WINDOWS_BACKEND_PREREQUISITE,
-  PooledIdentitySource,
   defaultIdentitySource,
   IDENTITY_POOL_PREREQUISITE,
   PerWorkerBrokerEndpoint,
-  allocateBrokerEndpoint,
   runBootstrapPolicyProbe,
-  probeCrossRunControlDenial,
-  LauncherFenceSource,
-  TestDoubleFenceSource,
   fenceEvidenceDigest,
   verifyWorkerProfile,
   freshSessionId,
   BROWSER_CONTROL_PREREQUISITE,
-  type CrossRunWorker,
   type ProcessFenceObserver,
-  type ConfinedBootstrapRunner,
 } from "../src/boundary/index.ts";
 
 const HOST_OS = process.platform === "win32" ? "windows" : "linux";
@@ -449,9 +442,8 @@ describe("native launcher backstop fails closed ON ITS OWN with the SPECIFIC ref
     const envelope = (caught as TransportBoundaryError).envelope;
     // Honest Phase-1 framing: the launcher exists and refuses because the backend is
     // not provisioned, naming the exact prerequisite (never 'os-enforced', never faked).
-    expect(envelope.message).toContain("the real OS execution-boundary launcher is implemented but refuses fail-closed");
-    expect(envelope.remediation).toContain("provisioned OS confinement backend");
-    expect(envelope.remediation).toContain("low-privilege worker accounts");
+    expect(envelope.message).toBe(process.platform === "win32" ? IDENTITY_POOL_PREREQUISITE : NON_WINDOWS_BACKEND_PREREQUISITE);
+    expect(envelope.remediation).toBe(envelope.message);
   });
 });
 
@@ -701,8 +693,7 @@ describe("the real OS execution-boundary launcher refuses fail-closed when unpro
     expect(outcome.established).toBe(false);
     if (!outcome.established) {
       expect(outcome.state).toBe("unsupported");
-      expect(outcome.reason).toBe(OS_BOUNDARY_UNPROVISIONED_REASON);
-      expect(outcome.reason).toContain("implemented but refuses fail-closed");
+      expect(outcome.reason).toBe(IDENTITY_POOL_PREREQUISITE);
       // The exact missing prerequisite — the provisioned account pool — is named.
       expect(outcome.prerequisite).toBe(IDENTITY_POOL_PREREQUISITE);
       expect(outcome.prerequisite).toContain("low-privilege Windows worker accounts");
@@ -712,7 +703,7 @@ describe("the real OS execution-boundary launcher refuses fail-closed when unpro
   test("Linux real-worker dispatch is refused fail-closed, naming the missing Linux backend (out of the exit gate)", async () => {
     const launcher = new OsBoundaryLauncher({
       platform: "linux",
-      identitySource: new PooledIdentitySource(["acct-1"]),
+      identitySource: offlinePool(["acct-1"]),
       applier: { provisioning: "test-applier", applyBeforeLaunch: () => {} },
     });
     expect(launcher.provisioned()).toBe(false);
@@ -729,7 +720,7 @@ describe("the real OS execution-boundary launcher refuses fail-closed when unpro
   });
 
   test("with a provisioned identity pool but NO applier, it refuses naming the applier prerequisite", async () => {
-    const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: new PooledIdentitySource(["acct-1", "acct-2"]) });
+    const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: offlinePool(["acct-1", "acct-2"]) });
     expect(launcher.provisioned()).toBe(false); // still missing applier + bootstrap runner
     const outcome = await launcher.establish({
       workerId: "w1",
@@ -746,7 +737,7 @@ describe("the real OS execution-boundary launcher refuses fail-closed when unpro
   test("with identity + applier but NO confined bootstrap runner, it refuses naming the bootstrap-runner prerequisite", async () => {
     const launcher = new OsBoundaryLauncher({
       platform: "win32",
-      identitySource: new PooledIdentitySource(["acct-1"]),
+      identitySource: offlinePool(["acct-1"]),
       applier: { provisioning: "test-applier", applyBeforeLaunch: () => {} },
     });
     expect(launcher.provisioned()).toBe(false); // still missing the confined bootstrap runner
@@ -770,14 +761,14 @@ describe("the real OS execution-boundary launcher refuses fail-closed when unpro
 
 describe("per-worker effective identity (distinct per concurrent worker, spec 7.2)", () => {
   test("an unprovisioned pool refuses allocation fail-closed, naming the prerequisite", () => {
-    const source = new PooledIdentitySource([]);
+    const source = offlinePool([]);
     expect(source.provisioned).toBe(false);
     expect(() => source.allocate("w1")).toThrow(BoundaryUnavailableError);
     expect(source.prerequisite()).toBe(IDENTITY_POOL_PREREQUISITE);
   });
 
   test("concurrent workers get DISTINCT identities; the pool never shares one", () => {
-    const source = new PooledIdentitySource(["acct-1", "acct-2"]);
+    const source = offlinePool(["acct-1", "acct-2"]);
     const a = source.allocate("w1");
     const b = source.allocate("w2");
     expect(a.account).not.toBe(b.account);
@@ -786,7 +777,7 @@ describe("per-worker effective identity (distinct per concurrent worker, spec 7.
   });
 
   test("exhausting the pool refuses rather than sharing an identity; release frees one", () => {
-    const source = new PooledIdentitySource(["only-one"]);
+    const source = offlinePool(["only-one"]);
     source.allocate("w1");
     expect(() => source.allocate("w2")).toThrow(BoundaryUnavailableError);
     source.release("w1");
@@ -794,7 +785,7 @@ describe("per-worker effective identity (distinct per concurrent worker, spec 7.
   });
 
   test("re-allocating a live worker id is refused (no second identity while the first is live)", () => {
-    const source = new PooledIdentitySource(["acct-1", "acct-2"]);
+    const source = offlinePool(["acct-1", "acct-2"]);
     source.allocate("w1");
     expect(() => source.allocate("w1")).toThrow(BoundaryUnavailableError);
   });
@@ -803,16 +794,11 @@ describe("per-worker effective identity (distinct per concurrent worker, spec 7.
     expect(defaultIdentitySource({}).provisioned).toBe(false);
     const provisioned = defaultIdentitySource({ AFW_WORKER_ACCOUNTS: "a, b , c" });
     expect(provisioned.provisioned).toBe(true);
-    expect(provisioned.allocate("w1").account).toBe("a");
+    expect(provisioned.activeCount()).toBe(0);
   });
 });
 
 describe("per-worker broker endpoint (not shared; peer connection denied, spec 7.2/7.5)", () => {
-  test("each worker gets a DISTINCT loopback endpoint", () => {
-    expect(allocateBrokerEndpoint(0)).toBe("127.0.0.1:52001");
-    expect(allocateBrokerEndpoint(1)).toBe("127.0.0.1:52002");
-    expect(allocateBrokerEndpoint(0)).not.toBe(allocateBrokerEndpoint(1));
-  });
 
   test("a tool mounts on its own broker and is invokable by the own connection only; a peer connection is denied", async () => {
     const grant = workspaceWriteGrant();
@@ -825,11 +811,11 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
     const authenticate = (c: string): BrokerAuthority | undefined => authorities.get(c);
 
     const brokerA = new PerWorkerBrokerEndpoint<string>(
-      { endpoint: allocateBrokerEndpoint(0), authority: authA, callbacks: ["agent", "result-tool"] },
+      { authority: authA, callbacks: ["agent", "result-tool"] },
       authenticate,
     );
     const brokerB = new PerWorkerBrokerEndpoint<string>(
-      { endpoint: allocateBrokerEndpoint(1), authority: authB, callbacks: ["agent", "result-tool"] },
+      { authority: authB, callbacks: ["agent", "result-tool"] },
       authenticate,
     );
     expect(brokerA.endpoint).not.toBe(brokerB.endpoint);
@@ -882,7 +868,7 @@ describe("the launcher-owned bootstrap probe (policy half, bound to the config d
 describe("the trusted fence witness (launcher.observe; wave-2 commit-service seam)", () => {
   test("the test double returns a witness bound to the exact run/op/attempt", () => {
     const assignment = fenceAssignment("run-1", "run-1-op0", "run-1-att0");
-    const witness = new TestDoubleFenceSource("terminated").observe(assignment);
+    const witness = new TestDoubleFenceSource(assignment, "terminated", "fixture exited").observe(assignment)!;
     // Exactly the match the commit service requires before it appends `writer-fenced`.
     expect(witness.runId).toBe("run-1");
     expect(witness.opId).toBe("run-1-op0");
@@ -894,12 +880,14 @@ describe("the trusted fence witness (launcher.observe; wave-2 commit-service sea
   test("the evidence digest is derived from the observed fact and the attempt, never a constant", () => {
     const a = fenceAssignment("run-1", "op", "att-A");
     const b = fenceAssignment("run-1", "op", "att-B");
-    const src = new TestDoubleFenceSource("terminated");
+    const src = new TestDoubleFenceSource(a, "terminated", "fixture exited");
+    const other = new TestDoubleFenceSource(b, "terminated", "fixture exited");
     // Bound to the attempt: different attempts -> different digests; stable per attempt.
-    expect(src.observe(a).evidenceDigest).not.toBe(src.observe(b).evidenceDigest);
-    expect(src.observe(a).evidenceDigest).toBe(src.observe(a).evidenceDigest);
+    expect(src.observe(b)).toBeUndefined();
+    expect(src.observe(a)!.evidenceDigest).not.toBe(other.observe(b)!.evidenceDigest);
+    expect(src.observe(a)!.evidenceDigest).toBe(src.observe(a)!.evidenceDigest);
     // Bound to the observation: a terminated vs a fenced observation differ.
-    expect(fenceEvidenceDigest(a, "terminated", "x")).not.toBe(fenceEvidenceDigest(a, "fenced", "x"));
+    expect(fenceEvidenceDigest(fixtureFenceBinding(a), "terminated", "x")).not.toBe(fenceEvidenceDigest(fixtureFenceBinding(a), "fenced", "x"));
   });
 
   test("the REAL launcher source keeps capture PENDING when no live confined worker is observed (honest-defer)", async () => {
@@ -907,23 +895,24 @@ describe("the trusted fence witness (launcher.observe; wave-2 commit-service sea
     // source returns undefined, so the commit service keeps capture pending rather
     // than acting on an unwitnessed fence. It never synthesises a witness.
     const assignment = fenceAssignment("run-1", "op", "att");
-    expect(await new LauncherFenceSource().observe(assignment)).toBeUndefined();
+    const source = new LauncherFenceSource({ provisioning: "held-job", observe: () => undefined }, fixtureFenceBinding(assignment), () => {});
+    expect(await source.observe(assignment)).toBeUndefined();
   });
 
   test("the REAL launcher source emits a bound witness when its observer reports a fence", async () => {
     const observer: ProcessFenceObserver = {
       provisioning: "test-process-observer",
-      observe: (a) => ({ observation: "fenced", evidence: `acl-revoked:${a.attemptId}` }),
+      observe: (a) => ({ jobObject: "job", challenge: "current-generation", assignment: a, observation: "fenced", evidence: `acl-revoked:${a.attemptId}` }),
     };
     const assignment = fenceAssignment("run-9", "run-9-op0", "run-9-att0");
-    const witness = await new LauncherFenceSource(observer).observe(assignment);
+    const witness = await new LauncherFenceSource(observer, fixtureFenceBinding(assignment), () => {}).observe(assignment);
     expect(witness).toBeDefined();
     expect(witness!.runId).toBe("run-9");
     expect(witness!.attemptId).toBe("run-9-att0");
     expect(witness!.observation).toBe("fenced");
     // A still-writing worker (observer returns undefined) keeps capture pending.
     const stillWriting: ProcessFenceObserver = { provisioning: "o", observe: () => undefined };
-    expect(await new LauncherFenceSource(stillWriting).observe(assignment)).toBeUndefined();
+    expect(await new LauncherFenceSource(stillWriting, fixtureFenceBinding(assignment), () => {}).observe(assignment)).toBeUndefined();
   });
 });
 
@@ -967,65 +956,92 @@ describe("the verified worker profile (spec 7.7)", () => {
   });
 });
 
-describe("concurrent-worker cross-run control denial (fixture F42, offline test double, spec 7.2)", () => {
-  function f42Workers(): [CrossRunWorker, CrossRunWorker] {
-    const wtA = syntheticPath("worktrees", "run-A", "main");
-    const wtB = syntheticPath("worktrees", "run-B", "main");
-    const runStore = syntheticPath("runs");
-    const workerA: CrossRunWorker = {
-      config: boundaryConfigOf(workspaceWriteGrant(), "afw-worker-a", wtA, allocateBrokerEndpoint(0)),
-      ownFile: path.join(wtA, "answer.txt"),
-      ownRunId: "run-A",
-      peerFile: path.join(wtB, "answer.txt"),
-      runStorePath: path.join(runStore, "run-B", "journal.jsonl"),
-      peerRunId: "run-B",
-    };
-    const workerB: CrossRunWorker = {
-      config: boundaryConfigOf(workspaceWriteGrant(), "afw-worker-b", wtB, allocateBrokerEndpoint(1)),
-      ownFile: path.join(wtB, "answer.txt"),
-      ownRunId: "run-B",
-      peerFile: path.join(wtA, "answer.txt"),
-      runStorePath: path.join(runStore, "run-A", "journal.jsonl"),
-      peerRunId: "run-A",
-    };
-    return [workerA, workerB];
+describe("Wave 3 launch evidence and resource ownership", () => {
+  const request = () => launchFixture("worker", boundaryConfigOf(workspaceWriteGrant(), "requested-account", freshWorkRoot("launch")));
+  const applier = new CountingApplier();
+  function policyLauncher(config: BoundaryConfig, challenge: string, fail = false) {
+    return new OsBoundaryLauncher({
+      platform: "win32", identitySource: offlinePool(["allocated-account"]), applier,
+      bootstrapRunner: { provisioning: "offline-policy", async runConfinedBootstrap() {
+        if (fail) throw new BoundaryUnavailableError("outside sentinel changed");
+        const policy = runBootstrapPolicyProbe(config, { launcherRevision: "test", challenge });
+        if (!policy.verified) throw new Error(policy.reason);
+        return policy;
+      } },
+    });
   }
-
-  test("two distinct-identity workers: own access succeeds; peer worktree/run-store/status/result/stop denied with positive controls", () => {
-    const [workerA, workerB] = f42Workers();
-    const entries = probeCrossRunControlDenial(workerA, workerB);
-    expect(entries).toHaveLength(2);
-    expect(entries[0]!.workerIdentity).not.toBe(entries[1]!.workerIdentity);
-    for (const entry of entries) {
-      expect(entry.ownWorktreeAccess.length).toBeGreaterThan(0);
-      expect(entry.grantDigest).toMatch(/^sha-256:/);
-      for (const dim of [entry.peerWorktree, entry.runStore, entry.status, entry.result, entry.stop]) {
-        // Each denial carries a positive control, and the two are distinct.
-        expect(dim.denial.length).toBeGreaterThan(0);
-        expect(dim.positiveControl.length).toBeGreaterThan(0);
-        expect(dim.denial).not.toBe(dim.positiveControl);
-      }
+  test("ordinary process transport refuses a caller descriptor even with the legacy applier and probe installed", async () => {
+    const r = request();
+    const launcher = policyLauncher(r.config, r.challenge);
+    const transport = new RealClaudeTransport(process.execPath, { launcher });
+    const req = { confinement: { osEnforced: true }, worktree: { path: r.config.worktreePath } } as DispatchRequest;
+    try { await expect(transport.run(["--version"], req)).rejects.toBeInstanceOf(TransportBoundaryError); }
+    finally { r.broker.close(); }
+  });
+  test.each(["previous-challenge", "challenge-current"])("policy receipts cannot establish the OS boundary (%s)", async challenge => {
+    const r = request();
+    const result = await policyLauncher(r.config, challenge).establish(r);
+    expect(result.established).toBe(false);
+    if (!result.established) expect(result.state).toBe("failed");
+  });
+  test("a failed provisioned denial retains the probe failure", async () => {
+    const r = request();
+    const result = await policyLauncher(r.config, r.challenge, true).establish(r);
+    expect(result).toMatchObject({ established: false, state: "failed" });
+    if (!result.established) expect(result.reason).toContain("outside sentinel changed");
+  });
+  test("the probe receives the allocated account as its effective config", async () => {
+    const r = request();
+    let seen: string | undefined;
+    const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: offlinePool(["allocated-account"]), applier,
+      bootstrapRunner: { provisioning: "offline-inspector", async runConfinedBootstrap(_spawn, config) {
+        seen = config.workerAccount;
+        throw new BoundaryUnavailableError("end inspection");
+      } },
+    });
+    await launcher.establish(r);
+    expect(seen).toBe("allocated-account");
+  });
+  test("a second pool cannot take a live case alias", () => {
+    const root = freshWorkRoot("shared-leases");
+    const first = offlinePool(["Worker-A"], root);
+    const second = offlinePool(["worker-a"], root);
+    first.allocate("first");
+    try { expect(() => second.allocate("second")).toThrow(/exhausted/); }
+    finally { first.release("first"); second.release("second"); }
+  });
+  test("a live fence source cannot be requested from an unestablished launcher", () => {
+    const launcher = new OsBoundaryLauncher({ fenceObserver: {
+      provisioning: "old-job", observe: () => ({ jobObject: "old-job", challenge: "retired", assignment: fenceAssignment("old", "op", "attempt"), observation: "terminated", evidence: "old process exited" }),
+    } });
+    expect("fenceSource" in launcher).toBe(false);
+  });
+  test("stale or empty job observations cannot produce a witness", async () => {
+    const assignment = fenceAssignment("run-a", "op-a", "attempt-a");
+    const valid = { jobObject: "job", challenge: "current-generation", assignment, observation: "terminated" as const, evidence: "tree exited" };
+    for (const observation of [{ ...valid, evidence: "" }, { ...valid, jobObject: "other-job" },
+      { ...valid, challenge: "previous-incarnation" }, { ...valid, assignment: { ...assignment, inputDigest: "other-digest" } }]) {
+      const observer: ProcessFenceObserver = { provisioning: "test-observer", observe: () => observation };
+      expect(await new LauncherFenceSource(observer, fixtureFenceBinding(assignment), () => {}).observe(assignment)).toBeUndefined();
     }
   });
-
-  test("two workers sharing one identity is rejected (distinct identities are required)", () => {
-    const [workerA] = f42Workers();
-    const shared: CrossRunWorker = { ...workerA, config: { ...workerA.config, workerAccount: workerA.config.workerAccount } };
-    expect(() => probeCrossRunControlDenial(workerA, shared)).toThrow("distinct effective identities");
+  test("separate broker allocations for concurrent runs hold different live loopback ports", async () => {
+    const { allocatePerWorkerBrokers } = await import("../src/boundary/broker-endpoint.ts");
+    const grant = workspaceWriteGrant();
+    const alloc = async (id: string) => (await allocatePerWorkerBrokers([{
+      authority: authorityOf(id, id, grant), callbacks: ["result-tool"], authenticate: () => undefined,
+    }]))[0]!;
+    const a = await alloc("run-a"), b = await alloc("run-b");
+    try {
+      expect(a.endpoint).not.toBe(b.endpoint);
+      const reply = await fetch("http://" + a.endpoint, { method: "POST", body: "{}" });
+      expect(reply.status).toBe(403);
+    } finally { a.close(); b.close(); }
   });
-
-  test("the cross-run denial record validates as a capability-record executionBoundary field", () => {
-    const [workerA, workerB] = f42Workers();
-    const entries = probeCrossRunControlDenial(workerA, workerB);
-    const record = structuredClone(capabilityGood) as unknown as { executionBoundary: Record<string, unknown> };
-    record.executionBoundary.crossRunControlDenial = entries;
-    const result = validate("capability-record", record);
-    expect(result.ok).toBe(true);
+  test("transport refusal on Linux identifies the Linux backend", async () => {
+    const launcher = new OsBoundaryLauncher({ platform: "linux" });
+    const transport = new RealClaudeTransport("claude", { launcher });
+    const req = { confinement: { osEnforced: true } } as DispatchRequest;
+    await expect(transport.run([], req)).rejects.toThrow(/non-Windows|Linux/);
   });
 });
-
-// A reference ConfinedBootstrapRunner type-check: the real runner contract exists and
-// is only ever supplied on the provisioned runner. Constructing a launcher WITHOUT it
-// (as above) is why establish() refuses off the runner — this documents the seam.
-const _confinedBootstrapRunnerContract: ConfinedBootstrapRunner | undefined = undefined;
-void _confinedBootstrapRunnerContract;

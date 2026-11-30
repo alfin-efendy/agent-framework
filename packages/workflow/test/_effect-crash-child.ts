@@ -1,6 +1,8 @@
+import { FakeDriver } from "../src/drivers/fake.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { FakeDriver, RecordingGitRunner, Supervisor } from "../src/index.ts";
+import { Supervisor } from "../src/index.ts";
 import { loadCheckedBlob, workspaceWriteGrant, writtenResponse } from "./helpers.ts";
 
 const [workRoot, runId, when, marker] = process.argv.slice(2);

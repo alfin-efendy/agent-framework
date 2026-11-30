@@ -36,6 +36,7 @@
 // pass). No confined worker is launched; the policy/adapter checks above stand in its
 // place and are labeled as such.
 
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { createServer, type Server as HttpServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -43,7 +44,6 @@ import * as path from "node:path";
 import {
   BoundaryPolicy,
   Journal,
-  RecordingGitRunner,
   Supervisor,
   recordsOfKind,
   workspaceWriteGrant,

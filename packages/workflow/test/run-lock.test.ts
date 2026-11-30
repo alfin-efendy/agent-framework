@@ -1,9 +1,10 @@
+import { FakeDriver } from "../src/drivers/fake.ts";
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ControlError, FakeDriver, Journal, Supervisor, recordsOfKind } from "../src/index.ts";
+import { ControlError, Journal, Supervisor, recordsOfKind } from "../src/index.ts";
 import { makeHarness, workspaceWriteGrant } from "./helpers.ts";
 
 const SCRIPT = "async function run() { return [await agent('one'), await agent('two')]; }";

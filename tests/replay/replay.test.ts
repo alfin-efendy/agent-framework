@@ -2,13 +2,13 @@
 // prefix at each fault. Same-run replay reads the origin's authoritative files
 // and retained Git objects in its own external work root.
 
+import { FakeDriver } from "../../packages/workflow/src/drivers/fake.ts";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import {
   ControlError,
-  FakeDriver,
   Journal,
   Supervisor,
   recordsOfKind,

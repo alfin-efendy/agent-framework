@@ -307,7 +307,7 @@
         "settlementOrder": { "type": "integer", "minimum": 0, "description": "Settlement order visible to the script." },
         "resultToolReceipt": {
           "$ref": "#/$defs/resultToolReceipt",
-          "description": "The attempt-bound result-tool receipt; required when outputSource is result-tool (section 9.7)."
+          "description": "The attempt-bound receipt required on result-tool success. Historical failure receipts remain readable."
         }
       },
       "oneOf": [
@@ -324,8 +324,12 @@
       ],
       "allOf": [
         {
-          "if": { "properties": { "outputSource": { "const": "result-tool" } }, "required": ["outputSource"] },
+          "if": { "properties": { "outputSource": { "const": "result-tool" }, "value": true }, "required": ["outputSource", "value"] },
           "then": { "properties": { "resultToolReceipt": true }, "required": ["resultToolReceipt"] }
+        },
+        {
+          "if": { "properties": { "outputSource": { "const": "text" } }, "required": ["outputSource"] },
+          "then": { "properties": { "value": { "type": "string" }, "resultToolReceipt": false } }
         },
         {
           "if": { "properties": { "sideEffect": { "const": "written" } }, "required": ["sideEffect"] },

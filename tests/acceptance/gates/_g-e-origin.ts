@@ -1,7 +1,8 @@
 // The acceptance parent kills this process while the supervisor holds a durable fault point.
+import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { FakeDriver, Supervisor, workspaceWriteGrant, type DispatchRequest } from "@afw/workflow";
+import { Supervisor, workspaceWriteGrant, type DispatchRequest } from "@afw/workflow";
 import { HermeticGitRunner } from "../lib/git.ts";
 import { commitCheckedArtifact } from "./_g-e-effect.ts";
 

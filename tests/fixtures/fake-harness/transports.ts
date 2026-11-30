@@ -11,6 +11,7 @@
 // Windows and Linux. The transports record every call so a fixture can assert the
 // exact argv / ACP steps a driver issued.
 
+import { listedTools, submitTool } from "../../../packages/workflow/test/support/acp-transports.ts";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as path from "node:path";
@@ -79,7 +80,7 @@ function childLaunchEnv(extra: Record<string, string>): Record<string, string> {
 function runCli(
   cliPath: string,
   args: readonly string[],
-  opts: { cwd?: string; env?: Record<string, string> } = {},
+  opts: { cwd?: string; env?: Record<string, string>; input?: string } = {},
 ): { stdout: string; stderr: string; code: number } {
   const result = spawnSync(process.execPath, [cliPath, ...args], {
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
@@ -87,6 +88,7 @@ function runCli(
     // run-scoped values only — never the whole parent `process.env` — so a secret in
     // the supervisor/parent environment does not reach the spawned child.
     env: childLaunchEnv(opts.env ?? {}),
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
     encoding: "utf8",
     windowsHide: true,
   });
@@ -123,7 +125,7 @@ export class SubprocessClaudeTransport implements ClaudeTransport {
       ...(req.workerEnv ?? {}),
       ...(this.scriptPath ? { AFW_FAKE_CLAUDE_SCRIPT: this.scriptPath } : {}),
     };
-    const { stdout, code } = runCli(this.cliPath, args, { cwd: req.worktree.path, env });
+    const { stdout, code } = runCli(this.cliPath, args, { cwd: req.worktree.path, env, input: req.prompt });
     return { stdout, code };
   }
 }
@@ -148,6 +150,7 @@ export type FakeAcpMode =
  * a caller-supplied directory under the external work root.
  */
 export class SubprocessAcpTransport implements AcpTransport {
+  readonly route = "acp-peer";
   // Declared `scripted`, the subprocess analog of the in-process ScriptedAcpTransport:
   // `sessionNew`/`toolsList`/`prompt` still spawn the deterministic fake `opencode acp`
   // stand-in (no model call, no network, no untrusted model-driven work), so this is not a
@@ -174,27 +177,33 @@ export class SubprocessAcpTransport implements AcpTransport {
   }
 
   async sessionNew(
-    descriptor: ResultToolDescriptor,
-    _req: DispatchRequest,
+    descriptor: ResultToolDescriptor | undefined,
+    request: DispatchRequest,
   ): Promise<{ sessionId: string; reportedTools: string[] }> {
     // Pass the ACTUAL injected descriptor to the peer so it installs the one-shot
     // result tool for this session+attempt — UNLESS this run models a broken
     // injection, in which case the descriptor is withheld and nothing is installed.
     const inject =
-      this.mode === "broken-injection"
+      !descriptor || this.mode === "broken-injection"
         ? {}
         : {
             AFW_FAKE_ACP_INJECT_TOOL: descriptor.name,
+            AFW_FAKE_ACP_ENDPOINT: descriptor.endpoint!,
             AFW_FAKE_ACP_INJECT_RUNID: descriptor.scope.runId,
             AFW_FAKE_ACP_INJECT_STEPID: descriptor.scope.stepId,
             AFW_FAKE_ACP_INJECT_ATTEMPTID: descriptor.scope.attemptId,
           };
     this.events.push(
-      `session/new injected=${this.mode === "broken-injection" ? "<none>" : descriptor.name} ` +
-        `attempt=${descriptor.scope.attemptId}`,
+      `session/new injected=${!descriptor || this.mode === "broken-injection" ? "<none>" : descriptor.name} ` +
+        `attempt=${request.attemptId}`,
     );
     const { stdout } = runCli(this.cliPath, ["session-new"], { env: this.env(inject) });
     return JSON.parse(stdout.trim()) as { sessionId: string; reportedTools: string[] };
+  }
+
+  async setConfigOption(sessionId:string,want:{model:string;effort:string}) {
+    const {stdout}=runCli(this.cliPath,["config",want.model,want.effort],{env:this.env({ AFW_FAKE_ACP_SESSION_ID:sessionId })});
+    return JSON.parse(stdout.trim()) as {applied:true;model:string;effort:string};
   }
 
   async toolsList(sessionId: string): Promise<string[]> {
@@ -202,8 +211,8 @@ export class SubprocessAcpTransport implements AcpTransport {
     const { stdout } = runCli(this.cliPath, ["tools-list"], {
       env: this.env({ AFW_FAKE_ACP_SESSION_ID: sessionId }),
     });
-    const parsed = JSON.parse(stdout.trim()) as { tools: string[] };
-    return parsed.tools;
+    const parsed = JSON.parse(stdout.trim()) as { tools: string[]; endpoint?:string };
+    return parsed.endpoint ? parsed.tools.filter(name => listedTools(parsed.endpoint!).includes(name)) : [];
   }
 
   async prompt(sessionId: string, req: DispatchRequest): Promise<AcpPromptReply> {
@@ -217,6 +226,8 @@ export class SubprocessAcpTransport implements AcpTransport {
       ...(this.result !== undefined ? { AFW_FAKE_ACP_RESULT: JSON.stringify(this.result) } : {}),
     });
     const { stdout } = runCli(this.cliPath, ["prompt"], { env });
-    return JSON.parse(stdout.trim()) as AcpPromptReply;
+    const reply = JSON.parse(stdout.trim()) as AcpPromptReply & {endpoint?:string};
+    if(reply.kind === "result-tool" && reply.endpoint) await submitTool(reply.endpoint,reply.envelope);
+    return reply;
   }
 }

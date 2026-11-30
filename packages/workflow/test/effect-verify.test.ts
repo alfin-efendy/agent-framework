@@ -1,13 +1,13 @@
 // Exercise the supervisor's written-effect verifier at settlement and resume
 // against real Git worktrees and retained commit objects.
 
+import { FakeDriver } from "../src/drivers/fake.ts";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import * as path from "node:path";
 import {
-  FakeDriver,
   Journal,
   RealGitRunner,
   Supervisor,

@@ -36,11 +36,13 @@
 // hosts to be `pass`, so `bun run gate:loader` exits non-zero whenever a mandatory
 // host is not proven live.
 
+import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Cli } from "@afw/cli";
-import { FakeDriver, RecordingGitRunner, workspaceWriteGrant } from "@afw/workflow";
+import { workspaceWriteGrant } from "@afw/workflow";
 import {
   PLUGIN_SOURCE_DIR,
   TARGETS_DIR,

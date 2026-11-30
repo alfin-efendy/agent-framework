@@ -8,11 +8,11 @@
 // offline with the `fake` driver and a git test double; this entry is the real
 // wiring the Windows acceptance runner exercises.
 
+import { FakeDriver } from "../../workflow/src/drivers/fake.ts";
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
-  FakeDriver,
   ClaudeCliDriver,
   AcpGenericDriver,
   RealGitRunner,

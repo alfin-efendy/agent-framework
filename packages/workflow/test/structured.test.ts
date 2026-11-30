@@ -7,6 +7,9 @@
 // validation, and the G-B failure conditions — including that a receipt-less
 // result-tool failure is represented truthfully and REACHES the journal.
 
+import { offlineAcp, offlineClaude } from "./support/offline-drivers.ts";
+import { ScriptedClaudeTransport } from "./support/native.ts";
+import { ScriptedAcpTransport } from "./support/acp-transports.ts";
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
@@ -23,9 +26,7 @@ import {
   validateAgainstAuthorSchema,
   InvalidAuthorSchemaError,
   ClaudeCliDriver,
-  ScriptedClaudeTransport,
   AcpGenericDriver,
-  ScriptedAcpTransport,
   Journal,
   recordsOfKind,
   readOnlyGrant,
@@ -197,7 +198,7 @@ describe("claude-cli driver (native rung, scripted transport)", () => {
       stdout: JSON.stringify({ type: "result", subtype: "success", structured_output: { lines: 5 }, session_id: "s9" }),
       code: 0,
     }));
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest({ schema }));
+    const settlement = await offlineClaude(transport).dispatch(dispatchRequest({ schema }));
     expect(settlement.outcome).toBe("value");
     expect(settlement.value).toEqual({ lines: 5 });
     expect(settlement.outputSource).toBe("native");
@@ -210,7 +211,7 @@ describe("claude-cli driver (native rung, scripted transport)", () => {
       stdout: JSON.stringify({ type: "result", subtype: "success", result: "a plain text answer", session_id: "s9" }),
       code: 0,
     }));
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest());
+    const settlement = await offlineClaude(transport).dispatch(dispatchRequest());
     expect(settlement.outcome).toBe("value");
     expect(settlement.value).toBe("a plain text answer");
     // A schema-less call settles as plain text (`outputSource: "text"`), never
@@ -225,7 +226,7 @@ describe("claude-cli driver (native rung, scripted transport)", () => {
       stdout: JSON.stringify({ type: "result", subtype: "success", structured_output: { lines: "oops-not-coercible-word" } }),
       code: 0,
     }));
-    const settlement = await new ClaudeCliDriver(transport).dispatch(
+    const settlement = await offlineClaude(transport).dispatch(
       dispatchRequest({ schema: { type: "object", properties: { lines: { type: "number" } }, required: ["lines"] } }),
     );
     expect(settlement.outcome).toBe("failure");
@@ -236,7 +237,7 @@ describe("claude-cli driver (native rung, scripted transport)", () => {
       stdout: JSON.stringify({ type: "result", subtype: "error", is_error: true, result: "I cannot comply" }),
       code: 0,
     }));
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest({ schema }));
+    const settlement = await offlineClaude(transport).dispatch(dispatchRequest({ schema }));
     expect(settlement.outcome).toBe("failure");
   });
 });
@@ -249,7 +250,7 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
       toolsPresent: true,
       reply: (req) => ({ kind: "result-tool", envelope: { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId, result: { lines: 4 } } }),
     });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema }));
+    const settlement = await offlineAcp(transport, "tool").dispatch(dispatchRequest({ schema }));
     expect(settlement.outcome).toBe("value");
     expect(settlement.value).toEqual({ lines: 4 });
     expect(settlement.outputSource).toBe("result-tool");
@@ -267,14 +268,14 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
       toolsListed: false, // ... but the live tools/list probe says it is absent
       reply: () => ({ kind: "text", text: "{}" }),
     });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema }));
+    const settlement = await offlineAcp(transport, "tool").dispatch(dispatchRequest({ schema }));
     expect(settlement.outcome).toBe("failure");
     expect(settlement.failure?.code).toBe("result-tool-absent");
   });
 
   test("fails when assistant text that looks like JSON arrives without a result-tool submission", async () => {
     const transport = new ScriptedAcpTransport({ toolsPresent: true, reply: () => ({ kind: "text", text: '{"lines": 9}' }) });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema }));
+    const settlement = await offlineAcp(transport, "tool").dispatch(dispatchRequest({ schema }));
     expect(settlement.outcome).toBe("failure");
     expect(settlement.failure?.code).toBe("result-tool-missing-submission");
   });
@@ -284,7 +285,7 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
       toolsPresent: true,
       reply: (req) => ({ kind: "result-tool", envelope: { runId: req.runId, stepId: req.stepId, attemptId: "stale-attempt", result: { lines: 1 } } }),
     });
-    const settlement = await new AcpGenericDriver(transport, "tool").dispatch(dispatchRequest({ schema }));
+    const settlement = await offlineAcp(transport, "tool").dispatch(dispatchRequest({ schema }));
     expect(settlement.outcome).toBe("failure");
     expect(settlement.failure?.code).toBe("result-tool-rejected-submission");
   });
@@ -295,7 +296,7 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
     // and prove the failure settle is written (as a failure, with the source's
     // required receipt), not dropped.
     const harness = makeHarness("acp-fail");
-    const acp = new AcpGenericDriver(
+    const acp = offlineAcp(
       new ScriptedAcpTransport({ toolsPresent: false, reply: () => ({ kind: "text", text: "{}" }) }),
       "tool",
     );
@@ -311,9 +312,9 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
         scriptId: "acp-fail",
         args: null,
         driverId: "acp",
-        callerGrant: workspaceWriteGrant(),
+        callerGrant: readOnlyGrant(),
       },
-      workspaceWriteGrant(),
+      readOnlyGrant(),
     );
     const records = new Journal(path.join(harness.workRoot, "runs", result.runId, "journal.jsonl")).readAll();
     const settles = recordsOfKind(records, "settle");
@@ -321,7 +322,7 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
     expect(settles[0]!.failure).toBeDefined();
     expect(settles[0]!.value).toBeUndefined();
     expect(settles[0]!.outputSource).toBe("result-tool");
-    expect(settles[0]!.resultToolReceipt).toBeDefined(); // present, so the record validates
+    expect(settles[0]!.resultToolReceipt).toBeUndefined();
   });
 
   test("the repair rung re-prompts once in the same session on bad output", async () => {
@@ -334,7 +335,7 @@ describe("acp-generic driver (result-tool rung, scripted transport)", () => {
           ? { kind: "text", text: '{"lines": 2}' }
           : { kind: "text", text: "sorry, not JSON yet" },
     });
-    const settlement = await new AcpGenericDriver(transport, "repair").dispatch(dispatchRequest({ schema }));
+    const settlement = await offlineAcp(transport, "repair").dispatch(dispatchRequest({ schema }));
     expect(settlement.outcome).toBe("value");
     expect(settlement.value).toEqual({ lines: 2 });
     expect(settlement.outputSource).toBe("repair");
@@ -548,16 +549,16 @@ describe("extract/validate/repair rung (spec 3.2, F3)", () => {
 
   test("both rungs persist the same terminal validation code", async () => {
     const request = dispatchRequest({ schema: { type: "object", required: ["answer"] } });
-    const native = new ClaudeCliDriver(new ScriptedClaudeTransport(() => ({ code: 0,
+    const native = offlineClaude(new ScriptedClaudeTransport(() => ({ code: 0,
       stdout: JSON.stringify({ type: "result", subtype: "success", structured_output: {} }) })));
-    const repair = new AcpGenericDriver(new ScriptedAcpTransport({ reply: () => ({ kind: "text", text: "invalid" }) }), "repair");
+    const repair = offlineAcp(new ScriptedAcpTransport({ reply: () => ({ kind: "text", text: "invalid" }) }), "repair");
     for (const driver of [native, repair]) {
       const harness = makeHarness("invalid-output");
       const supervisor = new Supervisor({ workRoot: harness.workRoot, drivers: { worker: driver },
         gitRunner: harness.gitRunner, hostOS: "linux" });
       const result = await supervisor.run({ scriptId: "output", args: null, driverId: "worker",
         script: `async function run() { return await agent('answer', { schema: ${JSON.stringify(request.schema)} }); }`,
-        callerGrant: workspaceWriteGrant() }, workspaceWriteGrant());
+        callerGrant: readOnlyGrant() }, readOnlyGrant());
       const rows = new Journal(path.join(harness.workRoot, "runs", result.runId, "journal.jsonl")).readAll();
       expect(recordsOfKind(rows, "settle")).toMatchObject([{ failure: { code: "result-invalid" }}]);
     }

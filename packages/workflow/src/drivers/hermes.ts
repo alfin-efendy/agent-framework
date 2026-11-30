@@ -8,20 +8,19 @@
 //
 // The driver composes the shared `AcpDriverBase`: the run-scoped result tool, the
 // pre-prompt model/effort negotiation, the ACP permission-request broker (spec 7.6)
-// and the plain-text settlement for a schema-less call. This file co-locates the
-// driver's capability template and a route-aware recording transport.
+// and the plain-text settlement for a schema-less call. Named alternatives use the
+// concrete wire owner in named-route.ts.
 
 import type { CapabilityRecord } from "@afw/schemas";
 import {
   AcpDriverBase,
-  RecordingAcpTransport,
   acpCapabilityTemplate,
   type AcpDriverOptions,
   type AcpRoute,
   type AcpStructuredMode,
   type AcpTransport,
 } from "./acp-generic.ts";
-import type { DispatchRequest, DriverContext } from "./types.ts";
+import type { DriverContext } from "./types.ts";
 
 /** The named Hermes routes (primary first), per the authoritative section 3.2 table. */
 export type HermesRouteName = "hermes-acp" | "hermes-oneshot";
@@ -62,13 +61,13 @@ export class HermesDriver extends AcpDriverBase {
   /** The named route this instance drives. */
   readonly route: HermesRouteName;
 
-  constructor(transport: AcpTransport, opts: HermesDriverOptions = {}) {
+  constructor(transport?: AcpTransport, opts: HermesDriverOptions = {}) {
     super(transport, opts.mode ?? "tool", opts);
     this.route = opts.route ?? "hermes-acp";
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {
-    return hermesTemplate(ctx.hostOS, ctx.model);
+    return this.template(ctx, this.selectedRoute());
   }
 
   routes(): readonly AcpRoute[] {
@@ -76,34 +75,7 @@ export class HermesDriver extends AcpDriverBase {
   }
 
   /** The route descriptor this instance drives. */
-  selectedRoute(): AcpRoute {
+  override selectedRoute(): AcpRoute {
     return HERMES_ROUTES.find((route) => route.name === this.route)!;
-  }
-}
-
-/**
- * A recording Hermes transport co-located with the driver. It records the
- * route-specific model/effort wire control: the one-shot CLI applies `-m`,
- * `--provider` and `--reasoning`, while the ACP route applies them through
- * `session/set_config_option`.
- */
-export class RecordingHermesTransport extends RecordingAcpTransport {
-  private readonly routeName: HermesRouteName;
-
-  constructor(
-    opts: ConstructorParameters<typeof RecordingAcpTransport>[0] & { readonly route?: HermesRouteName } = {},
-  ) {
-    super(opts);
-    this.routeName = opts.route ?? "hermes-acp";
-  }
-
-  protected override formatControl(
-    applied: { readonly model: string; readonly effort: string },
-    _req: DispatchRequest,
-  ): string {
-    if (this.routeName === "hermes-oneshot") {
-      return `hermes-oneshot -m ${applied.model} --reasoning ${applied.effort}`;
-    }
-    return `hermes-acp session/set_config_option model=${applied.model} effort=${applied.effort}`;
   }
 }

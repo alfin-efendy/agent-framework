@@ -1,8 +1,10 @@
 // Each contender authenticates and calls the public resume method in its own process.
+import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
+import { TestDoubleBoundary } from "../../../packages/workflow/test/_boundary-doubles.ts";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { ControlError, FakeDriver, Supervisor, TestDoubleBoundary, workspaceWriteGrant } from "@afw/workflow";
+import { ControlError, Supervisor, workspaceWriteGrant } from "@afw/workflow";
 import { HermeticGitRunner } from "../lib/git.ts";
 
 const [root, runId, role] = process.argv.slice(2);

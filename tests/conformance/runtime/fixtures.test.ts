@@ -9,6 +9,8 @@
 // proves the guarantee predicate accepts the good and rejects the bad. So no
 // assertion is vacuous or already contains the answer it claims to establish.
 
+import { FakeDriver, type FakeResponse } from "../../../packages/workflow/src/drivers/fake.ts";
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import * as os from "node:os";
 import {
@@ -23,15 +25,12 @@ import {
   type Ref,
 } from "./_harness.ts";
 import {
-  FakeDriver,
-  RecordingGitRunner,
   Supervisor,
   defaultConcurrencyCap,
   type AgentDriver,
   type CancelResult,
   type DispatchRequest,
   type DriverContext,
-  type FakeResponse,
   type RunResult,
   type Settlement,
 } from "@afw/workflow";

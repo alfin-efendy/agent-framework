@@ -31,6 +31,11 @@
 // a typed envelope, zero launches), and record the confined POSITIVE settlement as an
 // honest unsupported-unimplemented (real OS confinement is deferred).
 
+import { offlineAcp, offlineClaude } from "../../../packages/workflow/test/support/offline-drivers.ts";
+import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
+import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
+import { ScriptedAcpTransport } from "../../../packages/workflow/test/support/acp-transports.ts";
+import { ScriptedClaudeTransport } from "../../../packages/workflow/test/support/native.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
@@ -38,14 +43,10 @@ import {
   AcpGenericDriver,
   ClaudeCliDriver,
   ControlError,
-  FakeDriver,
   Journal,
   RealClaudeTransport,
-  RecordingGitRunner,
   RESULT_TOOL_NAME,
   ResultToolSession,
-  ScriptedAcpTransport,
-  ScriptedClaudeTransport,
   Supervisor,
   decodeNativeStructuredOutput,
   parseStreamJson,
@@ -53,7 +54,6 @@ import {
   recordsOfKind,
   validateAgainstAuthorSchema,
   workspaceWriteGrant,
-  type AcpPromptReply,
   type AgentDriver,
   type DispatchRequest,
 } from "@afw/workflow";
@@ -108,15 +108,15 @@ async function crossDriverLeg(ctx: GateContext): Promise<Leg> {
   }));
   const acpTransport = new ScriptedAcpTransport({
     toolsPresent: true,
-    reply: (req: DispatchRequest): AcpPromptReply => ({
+    reply: (req: DispatchRequest) => ({
       kind: "result-tool",
       envelope: { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId, result: { lines: 128 } },
     }),
   });
 
   const { supervisor, workRoot } = makeSupervisor("cross-driver", {
-    "claude-cli": new ClaudeCliDriver(claudeTransport),
-    "acp-generic": new AcpGenericDriver(acpTransport, "tool"),
+    "claude-cli": offlineClaude(claudeTransport),
+    "acp-generic": offlineAcp(acpTransport, "tool"),
   });
 
   const result = await supervisor.run(
@@ -180,10 +180,10 @@ async function crossDriverLeg(ctx: GateContext): Promise<Leg> {
 /** Run a one-call ACP workflow in a scripted mode and return its settle record + events. */
 async function runAcpFixture(
   label: string,
-  opts: { reply: (req: DispatchRequest) => AcpPromptReply; toolsPresent?: boolean },
+  opts: { reply: ConstructorParameters<typeof ScriptedAcpTransport>[0]["reply"]; toolsPresent?: boolean },
 ): Promise<{ settle: Extract<JournalRecord, { kind: "settle" }> | undefined; events: string[] }> {
   const acpTransport = new ScriptedAcpTransport({ toolsPresent: opts.toolsPresent ?? true, reply: opts.reply });
-  const { supervisor, workRoot } = makeSupervisor(label, { "acp-generic": new AcpGenericDriver(acpTransport, "tool") });
+  const { supervisor, workRoot } = makeSupervisor(label, { "acp-generic": offlineAcp(acpTransport, "tool") });
   const script = `export default async function(){ return await agent('give-lines', { schema: ${JSON.stringify(LINES_SCHEMA)} }); }`;
   const result = await supervisor.run(
     { script, scriptId: label, args: null, driverId: "acp-generic", callerGrant: readOnlyGrant(), requestedGrant: readOnlyGrant() },

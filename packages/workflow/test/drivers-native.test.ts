@@ -1,14 +1,15 @@
-// The three native-rung drivers: `claude-cli`, `codex-exec` and `agy-cli` (spec
-// section 3.2 rows 1-3, 3.1). Each decodes a native structured result from the
-// terminal settlement message, settles plain text for a schema-less call, selects
-// the rung from the observed capability BEFORE prompting, applies the wire
-// model/effort controls (the recording transport asserts the actual flags/model/
-// effort sent and confirmed), refuses an unconfirmable setting before any prompt,
-// checkpoints the durable backend handle and resolves the recorded operation.
-// Everything here is offline and deterministic over a scripted/recording transport,
-// with no model call (contributes to F2, F3, F7, F23, F24, F41 at the driver level).
-
 import { describe, expect, test } from "bun:test";
+import { createRedactor } from "@afw/compaction";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { AcpGenericDriver } from "../src/drivers/acp-generic.ts";
+import { RecordingAcpTransport } from "./support/acp-transports.ts";
+import { SubprocessClaudeTransport } from "../../../tests/fixtures/fake-harness/transports.ts";
+import { Journal } from "../src/journal/journal.ts";
+import { prepareOperationRecovery, readOperationLookup, lookupRecordedOperation } from "../src/drivers/operation-recovery.ts";
+import { ClaudeStreamProtocol, CodexProtocol, AgyStreamProtocol, RealClaudeTransport, RealCodexTransport, RealAgyTransport } from "../src/drivers/native-wire.ts";
+import { NativePeerLauncher } from "./support/native-launcher.ts";
+import { routeContext } from "./support/route-evidence.ts";
 import {
   evidenceDigest,
   loadFixture,
@@ -19,7 +20,7 @@ import {
 import { FakeDriver } from "../src/drivers/fake.ts";
 import { readOnlyGrant } from "../src/permissions/grant.ts";
 import type { RungSelection } from "../src/structured/native.ts";
-import type { DispatchRequest, DriverContext } from "../src/drivers/types.ts";
+import type { DispatchRequest } from "../src/drivers/types.ts";
 import {
   RECOVERY_UNAVAILABLE,
   type BackendHandle,
@@ -27,25 +28,20 @@ import {
 } from "../src/contracts/backend-handle.ts";
 import {
   ClaudeCliDriver,
-  RecordingClaudeTransport,
-  ScriptedClaudeTransport,
-  buildClaudeArgs,
   claudeCliTemplate,
 } from "../src/drivers/claude-cli.ts";
 import {
   CodexExecDriver,
-  RecordingCodexTransport,
   buildCodexArgs,
   codexExecTemplate,
 } from "../src/drivers/codex-exec.ts";
 import {
   AgyCliDriver,
-  RecordingAgyTransport,
-  agyAuthRequired,
   agyCliTemplate,
-  buildAgyArgs,
 } from "../src/drivers/agy-cli.ts";
 
+
+import { RecordingClaudeTransport, RecordingCodexTransport, RecordingAgyTransport } from "./support/native.ts";
 const INT_SCHEMA = {
   type: "object",
   properties: { lines: { type: "number" } },
@@ -53,7 +49,8 @@ const INT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-const ctx: DriverContext = { hostOS: "windows", workRoot: "/afw/work", policy: "phase-1", model: "m" };
+const ctx = routeContext("claude-cli", "stream-json", "native", "m");
+const { observed: _observed, ...unprobed } = ctx;
 
 function dispatchRequest(over: Partial<DispatchRequest> = {}): DispatchRequest {
   return {
@@ -124,287 +121,397 @@ function lookupFor(handles: readonly BackendHandle[]): OperationLookup {
   };
 }
 
-// --- claude-cli (native rung) --------------------------------------------------
-
-describe("claude-cli driver (native rung, recording transport)", () => {
-  test("a schema-less call settles as plain text, not native (F2)", async () => {
-    const transport = new RecordingClaudeTransport({
-      reply: () => ({ stdout: terminal({ result: "ready", session_id: "s1" }), code: 0 }),
-    });
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest());
-    expect(settlement.outcome).toBe("value");
-    expect(settlement.value).toBe("ready");
-    expect(settlement.outputSource).toBe("text");
-    expect(settlement.resultToolReceipt).toBeUndefined();
-    expect(transport.sentFlag("--json-schema")).toBe(false); // no schema flag for a schema-less call
-    expect(transport.calls.length).toBe(1);
-  });
-
-  test("a schema-bearing call decodes the terminal structured_output as native (F3)", async () => {
-    const transport = new RecordingClaudeTransport({
-      reply: () => ({ stdout: terminal({ structured_output: { lines: 5 }, session_id: "s1" }), code: 0 }),
-    });
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("value");
-    expect(settlement.value).toEqual({ lines: 5 });
-    expect(settlement.outputSource).toBe("native");
-    expect(settlement.resultToolReceipt).toBeUndefined();
-    expect(transport.sentFlag("--json-schema")).toBe(true);
-  });
-
-  test("a native result that fails host validation settles as a failure (F3)", async () => {
-    const transport = new RecordingClaudeTransport({
-      reply: () => ({ stdout: terminal({ structured_output: { lines: "not-a-number-word" } }), code: 0 }),
-    });
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("result-invalid");
-  });
-
-  test("the rung is selected from the observed capability BEFORE prompting (F2/F3)", async () => {
-    // An unobserved structured route refuses a schema-bearing dispatch with ZERO prompts.
-    for (const state of ["untested", "unsupported"] as const) {
-      const transport = new RecordingClaudeTransport({ reply: () => ({ stdout: "", code: 0 }) });
-      const settlement = await new ClaudeCliDriver(transport, { observed: selection("native", state) }).dispatch(
-        dispatchRequest({ schema: INT_SCHEMA }),
-      );
-      expect(settlement.outcome).toBe("failure");
-      expect(settlement.failure?.code).toBe("structured-output-unobserved");
-      expect(transport.calls.length).toBe(0); // selected before prompting
+describe("native dispatch review regressions", () => {
+  test("seeded credentials in final prompt or native schema never reach the wire", async () => {
+    const marker = "private-" + "fixture-marker";
+    for (const change of [{ prompt: marker }, {schema:{type:"string",enum:[marker]}}, {model: marker}]) {
+      const peer = new RecordingClaudeTransport({ reply: () => ({ stdout:terminal({result:"ok"}),code:0 }) });
+      const result = await new ClaudeCliDriver(peer).dispatch(dispatchRequest(change), {...ctx, redactor:createRedactor({secrets:[marker]})});
+      expect([result.outcome, peer.calls.length]).toEqual(["failure", 0]);
+      expect(JSON.stringify(result)).not.toContain(marker);
     }
-    // A non-native observed rung is refused: claude-cli serves only the native rung.
-    const toolRoute = new RecordingClaudeTransport({ reply: () => ({ stdout: "", code: 0 }) });
-    const refused = await new ClaudeCliDriver(toolRoute, { observed: selection("tool", "observed") }).dispatch(
-      dispatchRequest({ schema: INT_SCHEMA }),
-    );
-    expect(refused.failure?.code).toBe("route-rung-unexpected");
-    expect(toolRoute.calls.length).toBe(0);
-    // An observed native route reaches the transport and settles native.
-    const ok = new RecordingClaudeTransport({
-      reply: () => ({ stdout: terminal({ structured_output: { lines: 2 }, session_id: "s1" }), code: 0 }),
-    });
-    const settled = await new ClaudeCliDriver(ok, { observed: selection("native", "observed") }).dispatch(
-      dispatchRequest({ schema: INT_SCHEMA }),
-    );
-    expect(settled.outputSource).toBe("native");
-    expect(ok.calls.length).toBe(1);
   });
 
-  test("the recording transport asserts the actual model/effort flags sent (F7, F23, F24)", async () => {
-    const transport = new RecordingClaudeTransport({
-      reply: () => ({ stdout: terminal({ result: "ok", session_id: "s1" }), code: 0, accepted: { model: "m", effort: "medium" } }),
-    });
-    await new ClaudeCliDriver(transport).dispatch(dispatchRequest({ model: "m", effort: "medium" }));
-    expect(transport.sentFlag("--model", "m")).toBe(true);
-    expect(transport.sentFlag("--effort", "medium")).toBe(true);
-    expect(transport.calls.at(-1)?.model).toBe("m");
-    expect(transport.calls.at(-1)?.effort).toBe("medium");
+  test("the configured Codex schema names a file and app-server uses session messages", () => {
+    const path = "stage/attempt/output.json";
+    const req = dispatchRequest({schema: INT_SCHEMA});
+    const args = buildCodexArgs(req, "exec", path);
+    expect(args[args.indexOf("--output-schema") + 1]).toBe(path);
+    expect(buildCodexArgs(req, "app-server")).toEqual(["app-server"]);
   });
 
-  test("an unconfirmable effort is refused with setting-unsupported before any prompt (F24)", async () => {
-    const transport = new RecordingClaudeTransport({
-      acceptedEfforts: ["low", "medium"],
-      reply: () => ({ stdout: terminal({ result: "ok" }), code: 0 }),
-    });
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest({ effort: "high" }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("setting-unsupported");
-    expect(transport.calls.length).toBe(0); // zero prompts on refusal
-  });
-
-  test("a contradictory runtime receipt fails the attempt (F24)", async () => {
-    const transport = new RecordingClaudeTransport({
-      reply: () => ({ stdout: terminal({ result: "ok", session_id: "s1" }), code: 0, accepted: { model: "other-model" } }),
-    });
-    const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest({ model: "m" }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("setting-receipt-conflict");
-  });
-
-  test("emits the durable session handle after dispatch and resolves the recorded operation (F41)", async () => {
-    const transport = new RecordingClaudeTransport({
-      reply: () => ({ stdout: terminal({ result: "ready", session_id: "sess-F41" }), code: 0 }),
-      lookup: { status: "unique", acceptanceId: "accept-1", state: "pending" },
-    });
+  test("an interrupted turn checkpoints its initial handle and propagates cancellation", async () => {
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    let cancelled = false;
+    const peer = {
+      launch:"scripted" as const,
+      async run(_args:readonly string[], _req:DispatchRequest, hooks?: {onFrame(frame: unknown): void; signal:AbortSignal}) {
+        hooks?.onFrame({type:"system",subtype:"init",session_id:"live-one"});
+        hooks?.signal.addEventListener("abort", () => {cancelled=true;finish();});
+        started();
+        await held;
+        return {stdout:terminal({result:"late",session_id:"live-one"}),code:0};
+      },
+    };
     const handles: BackendHandle[] = [];
-    const driver = new ClaudeCliDriver(transport);
-    const settlement = await driver.dispatch(dispatchRequest(), { ...ctx, onBackendHandle: (h) => handles.push(h) });
-    expect(settlement.outcome).toBe("value");
-    expect(handles).toHaveLength(1);
-    expect(handles[0]).toMatchObject({ kind: "session", value: "sess-F41", field: "session_id", wireMethod: expect.any(String) });
-    expect(await driver.lookupOperation(lookupFor(handles))).toEqual({ status: "unique", acceptanceId: "accept-1", state: "pending" });
+    const driver = new ClaudeCliDriver(peer);
+    const result = driver.dispatch(dispatchRequest(), {...ctx,onBackendHandle:h=>handles.push(h)});
+    await ready;
+    const before = handles.map(h => h.value);
+    await driver.cancel("op-1");
+    finish();
+    const settled = await result;
+    expect([before, cancelled, settled.outcome]).toEqual([["live-one"],true,"failure"]);
   });
 
-  test("the named claude-agent-acp fallback runs when the stream route is unreachable", async () => {
+  test("unavailable recovery and an unrelated handle cannot identify an acceptance", async () => {
+    let lookups = 0;
+    const peer = Object.assign(new RecordingCodexTransport({reply:()=>({stdout:"",code:0})}),{
+      async lookup() { lookups++; return {status:"unique" as const,acceptanceId:"unrelated",state:"settled" as const}; }
+    });
+    const driver = new CodexExecDriver(peer);
+    const unrelated = {kind:"turn" as const,wireMethod:"turn/start",field:"turn.id",lookup:"thread/read",value:"other-turn"};
+    const query = lookupFor([unrelated]);
+    expect((await driver.lookupOperation({...query,driver:driver.id,recovery:{...query.recovery,route:"exec"}})).status).toBe("ambiguous");
+    expect(lookups).toBe(0);
+  });
+  test("an unverified primary cannot authorize another launch principal", async () => {
     const primary = new RecordingClaudeTransport({ available: false, reply: () => ({ stdout: "", code: 0 }) });
-    const fallback = new FakeDriver();
-    const settlement = await new ClaudeCliDriver(primary, { fallback }).dispatch(dispatchRequest({ prompt: "p" }));
-    expect(settlement.value).toBe("fake:p");
-    expect(primary.calls.length).toBe(0);
+    let sent = 0;
+    const fake = new FakeDriver();
+    const other = { id:"different", version:fake.version, launch:"os-process" as const, cancel:fake.cancel.bind(fake),
+      capability:fake.capability.bind(fake), dispatch:fake.dispatch.bind(fake) };
+    other.dispatch = async req => { sent++; return new FakeDriver().dispatch(req); };
+    const driver = new ClaudeCliDriver(primary, { fallback: other });
+    const result = await driver.dispatch(dispatchRequest(), ctx);
+    expect({ launch: driver.launch, sent, outcome: result.outcome }).toEqual({ launch: "os-process", sent: 0, outcome: "failure" });
   });
 
-  test("buildClaudeArgs carries the native print/stream/model/effort flags", () => {
-    const args = buildClaudeArgs(dispatchRequest({ schema: INT_SCHEMA }));
-    for (const flag of ["-p", "--output-format", "stream-json", "--verbose", "--json-schema", "--model", "--effort"]) {
-      expect(args).toContain(flag);
-    }
-    expect(buildClaudeArgs(dispatchRequest())).not.toContain("--json-schema");
+  test("consumer authentication holds on the unavailable Antigravity primary", async () => {
+    const primary = new RecordingAgyTransport({ available: false, auth: "consumer", reply: () => ({ stdout: "", code: 0 }) });
+    const result = await new AgyCliDriver(primary, { fallback: new FakeDriver() }).dispatch(dispatchRequest(), ctx);
+    expect(result.failure?.code).toBe("auth-required");
   });
 
-  test("capability() returns a valid native template with every state untested", async () => {
-    const record = await new ClaudeCliDriver(new ScriptedClaudeTransport(() => ({ stdout: "", code: 0 }))).capability(ctx);
-    expect(validate("capability-record", record).ok).toBe(true);
-    expect(record.driver).toBe("claude-cli");
-    expect(record.structuredOutput).toBe("native");
-    expect(record.states.structuredOutput).toBe("untested");
-    expect(claudeCliTemplate().states.executionBoundary).toBe("untested");
+  for (const bad of ["{", "null"]) {
+    test("malformed bytes settle on the selected source " + bad, async () => {
+      const transport = new RecordingClaudeTransport({ reply: () => ({ stdout: bad, code: 0 }) });
+      const result = await new ClaudeCliDriver(transport).dispatch(dispatchRequest(), ctx);
+      expect(result).toMatchObject({ outcome: "failure", outputSource: "text", failure: { code: "native-decode-failed" } });
+    });
+  }
+
+  for (const observed of [undefined, selection("native", "observed")]) {
+    test("a structured request requires exact observed subject before prompting " + String(!!observed), async () => {
+      const peer = new RecordingClaudeTransport({ reply: () => ({ stdout: terminal({ structured_output: 5 }), code: 0 }) });
+      const result = await new ClaudeCliDriver(peer, observed ? { observed } : {}).dispatch(dispatchRequest({ schema: true }), unprobed);
+      expect([peer.calls.length, result.failure?.code]).toEqual([0, "structured-output-unobserved"]);
+    });
+  }
+
+  test("missing one-shot settings cannot prompt", async () => {
+    const peer = new RecordingClaudeTransport({ reply: () => ({ stdout: terminal({ result: "ok" }), code: 0 }) });
+    const result = await new ClaudeCliDriver(peer).dispatch(dispatchRequest(), unprobed);
+    expect([peer.calls.length, result.failure?.code]).toEqual([0, "setting-unsupported"]);
+  });
+
+  test("an accepted model cannot mask contradictory stream evidence", async () => {
+    const peer = new RecordingClaudeTransport({ reply: () => ({ accepted: {model:"m"}, stdout: terminal({ model:"other", result:"ok" }), code:0 }) });
+    const result = await new ClaudeCliDriver(peer).dispatch(dispatchRequest(), ctx);
+    expect(result.failure?.code).toBe("setting-receipt-conflict");
+  });
+
+  test("Codex decodes the completed item closed by the successful turn", async () => {
+    const stdout = [{ type:"thread.started", thread_id:"thread-one" },{type:"turn.started"},{type:"item.completed",item:{type:"agent_message",id:"item-1",text:"ok"}},{type:"turn.completed",usage:{}}].map(x=>JSON.stringify(x)).join("\n");
+    const peer = new RecordingCodexTransport({ reply: () => ({ stdout, code: 0 }) });
+    expect((await new CodexExecDriver(peer).dispatch(dispatchRequest(), routeContext("codex-exec","exec","native","m"))).value).toBe("ok");
+  });
+
+  test("unknown writer effect stays pending through settlement", async () => {
+    const req = dispatchRequest();
+    const peer = new RecordingClaudeTransport({ reply: () => ({ stdout: terminal({ result:"ok" }), code:0 }) });
+    const result = await new ClaudeCliDriver(peer).dispatch({...req,grant:{...req.grant,level:"workspace-write"}},ctx);
+    expect(result.sideEffect).toBe("pending");
   });
 });
 
-// --- codex-exec (native rung) --------------------------------------------------
 
-describe("codex-exec driver (native rung, recording transport)", () => {
-  test("a schema-less call settles as plain text (F2)", async () => {
-    const transport = new RecordingCodexTransport({
-      reply: () => ({ stdout: terminal({ result: "ready", thread_id: "t1" }), code: 0 }),
-    });
-    const settlement = await new CodexExecDriver(transport).dispatch(dispatchRequest());
-    expect(settlement.value).toBe("ready");
-    expect(settlement.outputSource).toBe("text");
-    expect(settlement.nativeSessionId).toBe("t1"); // the thread is the native session
-    expect(transport.sentFlag("--output-schema")).toBe(false);
-  });
+const cases = [
+  { driver:"claude-cli", mode:"stream-json", make:(launcher:NativePeerLauncher) => new ClaudeCliDriver(new ClaudeStreamProtocol("claude",launcher)) },
+  { driver:"agy-cli", mode:"stream-json", make:(launcher:NativePeerLauncher) => new AgyCliDriver(new AgyStreamProtocol({launcher,auth:"api-key"})) },
+  { driver:"codex-exec", mode:"exec", make:(launcher:NativePeerLauncher) => new CodexExecDriver(new CodexProtocol({launcher})) },
+  { driver:"codex-exec", mode:"app-server", make:(launcher:NativePeerLauncher) => new CodexExecDriver(new CodexProtocol({launcher,mode:"app-server"})) },
+];
 
-  test("a schema-bearing call decodes the terminal structured_output as native (F3)", async () => {
-    const transport = new RecordingCodexTransport({
-      reply: () => ({ stdout: terminal({ structured_output: { lines: 7 }, thread_id: "t1" }), code: 0 }),
-    });
-    const settlement = await new CodexExecDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.value).toEqual({ lines: 7 });
-    expect(settlement.outputSource).toBe("native");
-    expect(transport.sentFlag("--output-schema")).toBe(true);
-  });
+for (const { driver, mode, make } of cases) {
+  describe(driver + " " + mode + " native wire", () => {
+    for (const schema of [undefined, true, false, INT_SCHEMA]) {
+      test("settles the terminal result for schema " + String(schema), async () => {
+        const peer = new NativePeerLauncher();
+        try {
+          const req = dispatchRequest({ ...(schema !== undefined ? {schema}:{}), worktree:{path:peer.dir,owner:"run-1",baseCommit:"b".repeat(40)} });
+          const handles: BackendHandle[] = [];
+          const result = await make(peer).dispatch(req,{...routeContext(driver,mode,"native","m"),onBackendHandle:h=>handles.push(h)});
+          expect(result.outputSource).toBe(schema === undefined ? "text" : "native");
+          expect(result.resultToolReceipt).toBeUndefined();
+          if (schema === false) expect(result.failure?.code).toBe("result-invalid");
+          else expect(result.value).toEqual(schema === undefined ? "ready" : {lines:3});
+          const requests = peer.requests();
+          const args = requests[0]!.args as string[];
+          expect(args).not.toContain(req.prompt);
+          if (mode === "app-server") {
+            expect(args).toEqual(["app-server"]);
+            const turn = requests.find(r => r.method === "turn/start")!.params;
+            expect(turn).toMatchObject({threadId:"thread-23",model:"m",effort:"medium",input:[{type:"text",text:req.prompt}]});
+            expect(Object.hasOwn(turn,"outputSchema")).toBe(schema !== undefined);
+            if (schema !== undefined) expect(turn.outputSchema).toEqual(schema);
+            expect(handles.map(h=>h.value)).toEqual(["thread-23","accepted-turn-7"]);
+          } else {
+            expect(requests[1]).toEqual(schema === undefined ? {prompt:req.prompt} : {prompt:req.prompt,schema});
+            const effortFlag = args.indexOf(mode === "exec" ? "-c" : "--effort");
+            expect(args[effortFlag+1]).toBe(mode === "exec" ? "model_reasoning_effort=medium" : "medium");
+            expect(args[args.indexOf(mode === "exec" ? "-m" : "--model")+1]).toBe("m");
+            expect(handles.length).toBe(1);
+            expect(peer.schemaFiles.length).toBe(mode === "exec" && schema !== undefined ? 1 : 0);
+          }
+        } finally { await peer.close(); }
+      });
+    }
 
-  test("model and effort travel as -m and -c model_reasoning_effort= (F7, F23, F24)", async () => {
-    const transport = new RecordingCodexTransport({
-      reply: () => ({ stdout: terminal({ result: "ok", thread_id: "t1" }), code: 0, accepted: { model: "m", effort: "medium" } }),
-    });
-    await new CodexExecDriver(transport).dispatch(dispatchRequest({ model: "m", effort: "medium" }));
-    expect(transport.sentFlag("-m", "m")).toBe(true);
-    expect(transport.sentToken("model_reasoning_effort=medium")).toBe(true);
+    for (const scenario of ["failed", ...(mode === "app-server" ? [] : ["invalid-utf8","truncated","null"]), ...(mode === "stream-json" ? ["absent"] : [])]) {
+      test("rejects the selected terminal on " + scenario, async () => {
+        const peer = new NativePeerLauncher(scenario);
+        try {
+          const result = await make(peer).dispatch(dispatchRequest({schema:true}),routeContext(driver,mode,"native","m"));
+          expect(result).toMatchObject({outcome:"failure",outputSource:"native",failure:{code:"native-decode-failed"}});
+        } finally { await peer.close(); }
+      });
+    }
   });
+}
 
-  test("an unconfirmable effort is refused with setting-unsupported before any prompt (F24)", async () => {
-    const transport = new RecordingCodexTransport({
-      acceptedEfforts: ["low", "medium"],
-      reply: () => ({ stdout: terminal({ result: "ok" }), code: 0 }),
-    });
-    const settlement = await new CodexExecDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA, effort: "high" }));
-    expect(settlement.failure?.code).toBe("setting-unsupported");
-    expect(transport.calls.length).toBe(0);
-  });
-
-  test("the app-server mode builds the app-server argv", () => {
-    const args = buildCodexArgs(dispatchRequest({ schema: INT_SCHEMA }), "app-server");
-    expect(args[0]).toBe("app-server");
-    expect(args).toContain("--output-schema");
-  });
-
-  test("emits the durable thread handle after dispatch and resolves the recorded operation (F41)", async () => {
-    const transport = new RecordingCodexTransport({
-      reply: () => ({ stdout: terminal({ result: "ready", thread_id: "thread-F41" }), code: 0 }),
-      lookup: { status: "unique", acceptanceId: "turn-1", state: "settled" },
-    });
-    const handles: BackendHandle[] = [];
-    const driver = new CodexExecDriver(transport);
-    await driver.dispatch(dispatchRequest(), { ...ctx, onBackendHandle: (h) => handles.push(h) });
-    expect(handles[0]).toMatchObject({ kind: "thread", value: "thread-F41", field: "thread_id" });
-    expect(await driver.lookupOperation(lookupFor(handles))).toEqual({ status: "unique", acceptanceId: "turn-1", state: "settled" });
-  });
-
-  test("capability() returns a valid native template (spec 3.1 corrects the Phase-0 tool template)", async () => {
-    const record = await new CodexExecDriver(new RecordingCodexTransport({ reply: () => ({ stdout: "", code: 0 }) })).capability(ctx);
-    expect(validate("capability-record", record).ok).toBe(true);
-    expect(record.driver).toBe("codex-exec");
-    expect(record.structuredOutput).toBe("native");
-    expect(codexExecTemplate().states.structuredOutput).toBe("untested");
-  });
+test("a resumed Codex thread must confirm effort before the peer receives turn/start",async () => {
+  const peer = new NativePeerLauncher("no-effort");
+  try {
+    const wire = new CodexProtocol({launcher:peer,mode:"app-server",resumeThread:async () => "thread-23"});
+    const result = await new CodexExecDriver(wire).dispatch(dispatchRequest(),routeContext("codex-exec","app-server","native","m"));
+    expect(result.failure?.code).toBe("setting-unsupported");
+    expect(peer.requests().map(row=>row.method).filter(Boolean)).toEqual(["initialize","initialized","thread/resume"]);
+  } finally { await peer.close(); }
 });
 
-// --- agy-cli (native rung, restricted auth) ------------------------------------
+test("an app-server disconnect before the thread reply retains the already-observed thread locator", async () => {
+  const peer = new NativePeerLauncher("disconnect-thread");
+  const handles: BackendHandle[] = [];
+  try {
+    const result = await cases[3]!.make(peer).dispatch(dispatchRequest(),{...routeContext("codex-exec","app-server","native","m"),onBackendHandle:h=>handles.push(h)});
+    expect(result.outcome).toBe("failure");
+    expect(handles.map(h=>h.value)).toEqual(["thread-23"]);
+    expect(peer.requests().filter(r=>r.method === "turn/start")).toEqual([]);
+  } finally { await peer.close(); }
+});
 
-describe("agy-cli driver (native rung, recording transport)", () => {
-  test("a schema-less call settles as plain text (F2)", async () => {
-    const transport = new RecordingAgyTransport({
-      reply: () => ({ stdout: terminal({ result: "ready", session_id: "s1" }), code: 0 }),
+test("an app-server transport lacking thread negotiation cannot receive a prompt", async () => {
+  const transport = new RecordingCodexTransport({mode:"app-server",reply:()=>({code:0,stdout:""})});
+  const driver = new CodexExecDriver(transport);
+  const result = await driver.dispatch(dispatchRequest(),routeContext(driver.id,"app-server","native","m"));
+  expect([transport.calls.length,result.failure?.code]).toEqual([0,"setting-unsupported"]);
+});
+
+test("the literal resumed-thread request is inspected before delivery", async () => {
+  const peer = new NativePeerLauncher();
+  const seed = "private-" + "resume-locator";
+  try {
+    const wire = new CodexProtocol({launcher:peer,mode:"app-server",resumeThread:async () => seed});
+    const driver = new CodexExecDriver(wire);
+    const result = await driver.dispatch(dispatchRequest(),{...routeContext(driver.id,"app-server","native","m"),redactor:createRedactor({secrets:[seed]})});
+    expect(result.failure?.code).toBe("credential-bearing-input");
+    expect(JSON.stringify(peer.requests())).not.toContain(seed);
+  } finally { await peer.close(); }
+});
+
+test("accepted turn survives interruption and reconnects without submitting work", async () => {
+  const peer = new NativePeerLauncher("hold");
+  const req = dispatchRequest({timeoutMs:4000});
+  const context = routeContext("codex-exec","app-server","native","m");
+  try {
+    const journalFile = join(peer.dir, "journal.jsonl");
+    const origin = new Journal(journalFile);
+    const format = "afw-journal/phase-1" as const;
+    const argsIdentity = evidenceDigest({});
+    const grant = { ...req.grant, tools:{allow:[...req.grant.tools.allow],deny:[...req.grant.tools.deny]} };
+    origin.append({kind:"run-open",format,runId:req.runId,args:{},argsIdentity,script:{id:"entry",hash:evidenceDigest("entry")},
+      callerGrant:grant,projectPolicy:grant,resolvedGrant:grant,runCapabilityDigest:evidenceDigest("creator")});
+    const record = context.observed!.record;
+    const report = context.observed!.report as Extract<ProbeReport,{outcome:"exercised"}>;
+    const locator = {kind:"turn",field:"turn.id",wireMethod:"turn/start",lookup:"thread/read",scope:"operation",uniqueAcceptance:true,evidenceRef:"lookup"} as const;
+    report.recoveryMapping = {providerKey:"unavailable",operationLocator:locator};
+    report.receipts.push({...report.receipts[0]!,id:locator.evidenceRef,action:"operationLocator",outcome:"pass",target:"turn.id",
+      lookupTrial:{field:locator.field,lookup:locator.lookup,wireMethod:locator.wireMethod,beforeDisconnect:"accepted-turn-7",afterReconnect:"accepted-turn-7",acceptedOperations:1,repeatedKey:false}});
+    const {evidenceDigest:previous,...payload} = report;
+    report.evidenceDigest=evidenceDigest(payload);
+    record.probeReportRef!.digest=report.evidenceDigest;
+    let checkpoint!: () => void;
+    const accepted = new Promise<void>(resolve=>{checkpoint=resolve;});
+    const driver = new CodexExecDriver(new CodexProtocol({launcher:peer,mode:"app-server"}));
+    const plan = prepareOperationRecovery(driver,record,report,{subject:report.subject,revision:report.revision},argsIdentity,{
+      kind:"dispatch",format,runId:req.runId,opId:req.opId,attemptId:req.attemptId,callIdentity:req.callIdentity,effectIdentity:"effect",
+      driver:driver.id,driverVersion:driver.version,route:"app-server",model:req.model,effort:req.effort,outputSource:"text",worktree:req.worktree,
+      resolvedGrant:grant,options:{},attachments:[],prompt:req.prompt,deadlineAt:Date.now()+4000,admissionOrder:0,
+    },origin);
+    const pending = driver.dispatch(req, {...context,onBackendHandle:h=>{plan.onBackendHandle(h); if (h.kind === "turn") checkpoint();}});
+    await Promise.race([accepted, pending.then(()=>{throw new Error("No accepted turn before settlement");})]);
+    const lookup = readOperationLookup(new Journal(journalFile).readAll(), req);
+    const handles = lookup.handles;
+    expect(handles.map(h=>h.value)).toEqual(["thread-23","accepted-turn-7"]);
+    expect((await driver.cancel(req.opId)).cancelled).toBe("best-effort");
+    expect((await pending).failure?.code).toBe("operation-cancelled");
+    expect(peer.cancelCalls).toBeGreaterThan(0);
+    const operation = handles[1]!;
+    const newDriver = new CodexExecDriver(new CodexProtocol({launcher:peer,mode:"app-server",
+      reconnect:async () => ({request:req,threadId:"thread-23",turnId:"accepted-turn-7"})}));
+    expect(await lookupRecordedOperation(newDriver,"app-server",lookup)).toEqual({status:"unique",state:"pending",acceptanceId:"accepted-turn-7"});
+    expect(await newDriver.lookupOperation({...lookup,attemptId:"different"})).toEqual({status:"ambiguous"});
+    expect(await newDriver.lookupOperation({...lookup,handles:[handles[0]!,{...operation,value:"another-turn"}]})).toEqual({status:"ambiguous"});
+    expect(await newDriver.lookupOperation({...lookup,handles:[{...handles[0]!,field:"unrelated"},operation]})).toEqual({status:"ambiguous"});
+    expect(peer.requests().filter(r=>r.method === "turn/start")).toHaveLength(1);
+    expect(peer.requests().filter(r=>r.method === "thread/read")).toHaveLength(1);
+  } finally { await peer.close(); }
+});
+
+test("Codex reports completed file-change paths while a writer awaits fenced capture",async () => {
+  const peer = new NativePeerLauncher("write");
+  try {
+    const req = dispatchRequest();
+    const result = await cases[2]!.make(peer).dispatch({...req,worktree:{...req.worktree,path:peer.dir},grant:{...req.grant,level:"workspace-write"}},routeContext("codex-exec","exec","native","m"));
+    expect(result).toMatchObject({sideEffect:"pending",reportedChanges:["notes.md"]});
+    expect(readFileSync(join(peer.dir,"notes.md"),"utf8")).toBe("worker change\n");
+  } finally { await peer.close(); }
+});
+
+for (const entry of cases.slice(0,2)) {
+  test(entry.driver + " compares the model in the native runtime message", async () => {
+    const peer = new NativePeerLauncher("model-conflict");
+    try {
+      const result = await entry.make(peer).dispatch(dispatchRequest(),routeContext(entry.driver,entry.mode,"native","m"));
+      expect(result.failure?.code).toBe("setting-receipt-conflict");
+    } finally { await peer.close(); }
+  });
+  for (const scenario of ["write","denied-write"]) {
+    test(entry.driver + " reports paths from completed tool calls for " + scenario, async () => {
+      const peer = new NativePeerLauncher(scenario);
+      try {
+        const req = dispatchRequest();
+        const result = await entry.make(peer).dispatch({...req,worktree:{...req.worktree,path:peer.dir},grant:{...req.grant,level:"workspace-write"}},
+          routeContext(entry.driver,entry.mode,"native","m"));
+        expect(result.sideEffect).toBe("pending");
+        expect(result.reportedChanges ?? []).toEqual(scenario === "write" ? ["notes.md"] : []);
+        if (scenario === "write") expect(readFileSync(join(peer.dir,"notes.md"),"utf8")).toBe("worker change\n");
+      } finally { await peer.close(); }
     });
-    const settlement = await new AgyCliDriver(transport).dispatch(dispatchRequest());
-    expect(settlement.value).toBe("ready");
-    expect(settlement.outputSource).toBe("text");
-    expect(transport.sentFlag("--json-schema")).toBe(false);
-  });
+  }
+}
 
-  test("a schema-bearing call decodes the terminal structured_output as native (F3)", async () => {
-    const transport = new RecordingAgyTransport({
-      reply: () => ({ stdout: terminal({ structured_output: { lines: 3 }, session_id: "s1" }), code: 0 }),
-    });
-    const settlement = await new AgyCliDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.value).toEqual({ lines: 3 });
-    expect(settlement.outputSource).toBe("native");
-    expect(transport.sentFlag("--json-schema")).toBe(true);
-    expect(transport.sentFlag("--model", "m")).toBe(true);
-    expect(transport.sentFlag("--effort", "medium")).toBe(true);
-  });
+test("a model reroute on the accepted app-server turn conflicts with the requested setting", async () => {
+  const peer = new NativePeerLauncher("rerouted");
+  try {
+    const result = await cases[3]!.make(peer).dispatch(dispatchRequest(), routeContext("codex-exec","app-server","native","m"));
+    expect(result.failure?.code).toBe("setting-receipt-conflict");
+  } finally { await peer.close(); }
+});
 
-  test("a consumer login is refused with auth-required before any prompt (spec 3.2 row 3)", async () => {
-    const transport = new RecordingAgyTransport({ auth: "consumer", reply: () => ({ stdout: terminal({ result: "ok" }), code: 0 }) });
-    const settlement = await new AgyCliDriver(transport).dispatch(dispatchRequest({ schema: INT_SCHEMA }));
-    expect(settlement.outcome).toBe("failure");
-    expect(settlement.failure?.code).toBe("auth-required");
-    expect(transport.calls.length).toBe(0); // zero prompts on an ineligible login
-    expect(agyAuthRequired().code).toBe("auth-required");
-  });
+test("admission exposes the named concrete fallback owner and binds its actual payload", async () => {
+  const identity = {peer:"claude-agent-acp",credentialSource:"isolated profile",billingPrincipal:"worker login"};
+  const payloads: string[] = [];
+  const transport = Object.assign(new RecordingAcpTransport({route:identity.peer,reply:req=>{
+    payloads.push(req.prompt); return {kind:"text",text:"accepted"};
+  }}),{routeIdentity:identity});
+  const fallback = new AcpGenericDriver(transport);
+  const primary = new RecordingClaudeTransport({available:false,reply:()=>({code:0,stdout:""})});
+  const driver = new ClaudeCliDriver(primary,{fallback});
+  expect(driver.id).toBe(fallback.id);
+  expect(driver.routeIdentity).toEqual(identity);
+  const req = dispatchRequest();
+  const authorization = { ...identity,runId:req.runId,opId:req.opId,attemptId:req.attemptId,stepId:req.stepId,
+    grant:req.grant,launch:"in-process" as const };
+  const selected = {...routeContext(fallback.id,identity.peer,"tool","m"), fallbackAuthorization:authorization };
+  expect(driver.preflight?.(req, { ...selected, fallbackAuthorization: { ...authorization, billingPrincipal:"different" } })?.code).toBe("route-unavailable");
+  expect(driver.requiresFencedCapture).toBe(true);
+  const marker = "scoped-" + "credential";
+  for (const refused of [
+    driver.dispatch(req,{...selected,fallbackAuthorization:{...authorization,billingPrincipal:"another account"}}),
+    driver.dispatch({...req,prompt:marker},{...selected,redactor:createRedactor({secrets:[marker]})}),
+  ]) expect((await refused).outcome).toBe("failure");
+  expect(payloads).toEqual([]);
+  expect((await driver.dispatch(req,selected)).value).toBe("accepted");
+  expect(payloads).toEqual([req.prompt]);
+});
 
-  test("an eligible api-key login proceeds (auth is recorded, never stored)", async () => {
-    const transport = new RecordingAgyTransport({ auth: "api-key", reply: () => ({ stdout: terminal({ result: "ready", session_id: "s1" }), code: 0 }) });
-    const settlement = await new AgyCliDriver(transport).dispatch(dispatchRequest());
-    expect(settlement.outcome).toBe("value");
-    expect(transport.calls.length).toBe(1);
-  });
+test("an eligible primary credential cannot authorize a consumer Antigravity fallback", async () => {
+  const req = dispatchRequest();
+  const identity = {peer:"agy acp",credentialSource:"consumer",billingPrincipal:"different category"};
+  const transport = Object.assign(new RecordingAcpTransport({route:identity.peer}),{routeIdentity:identity});
+  const driver = new AgyCliDriver(new RecordingAgyTransport({auth:"enterprise",available:false,reply:()=>({code:0,stdout:""})}),
+    {fallback:new AcpGenericDriver(transport)});
+  const result = await driver.dispatch(req,{...ctx,fallbackAuthorization:{...identity,...req,launch:"in-process"}});
+  expect([result.failure?.code, transport.prompts]).toEqual(["auth-required",0]);
+});
 
-  test("an unconfirmable effort is refused with setting-unsupported before any prompt (F24)", async () => {
-    const transport = new RecordingAgyTransport({ acceptedEfforts: ["low", "medium"], reply: () => ({ stdout: terminal({ result: "ok" }), code: 0 }) });
-    const settlement = await new AgyCliDriver(transport).dispatch(dispatchRequest({ effort: "high" }));
-    expect(settlement.failure?.code).toBe("setting-unsupported");
-    expect(transport.calls.length).toBe(0);
-  });
+test("the conformance Claude peer reads the actual prompt through stdin", async () => {
+  const peer = new NativePeerLauncher();
+  try {
+    const scripted = new SubprocessClaudeTransport();
+    const req = dispatchRequest();
+    const result = await new ClaudeCliDriver(scripted).dispatch({...req, worktree:{...req.worktree,path:peer.dir}},ctx);
+    expect(result.value).toBe("fake-claude:" + req.prompt);
+    expect(scripted.calls[0]?.args).not.toContain(req.prompt);
+  } finally { await peer.close(); }
+});
 
-  test("emits the durable session handle after dispatch and resolves the recorded operation (F41)", async () => {
-    const transport = new RecordingAgyTransport({
-      reply: () => ({ stdout: terminal({ result: "ready", session_id: "sess-F41" }), code: 0 }),
-      lookup: { status: "unique", acceptanceId: "accept-9", state: "pending" },
-    });
-    const handles: BackendHandle[] = [];
-    const driver = new AgyCliDriver(transport);
-    await driver.dispatch(dispatchRequest(), { ...ctx, onBackendHandle: (h) => handles.push(h) });
-    expect(handles[0]).toMatchObject({ kind: "session", value: "sess-F41", field: "session_id" });
-    expect(await driver.lookupOperation(lookupFor(handles))).toEqual({ status: "unique", acceptanceId: "accept-9", state: "pending" });
-  });
+test("a credential in a returned locator cannot enter durable checkpoints", async () => {
+  const secret = "scoped-" + "private-marker";
+  const handles: BackendHandle[] = [];
+  const peer = new RecordingClaudeTransport({reply:()=>({code:0,stdout:terminal({session_id:secret,result:"ok"})})});
+  const result = await new ClaudeCliDriver(peer).dispatch(dispatchRequest(),{
+    ...ctx, redactor:createRedactor({secrets:[secret]}),onBackendHandle:h=>handles.push(h)});
+  expect(handles).toEqual([]);
+  expect(result.outcome).toBe("failure");
+  expect(JSON.stringify(result)).not.toContain(secret);
+});
 
-  test("buildAgyArgs carries the native print/stream/model/effort flags", () => {
-    const args = buildAgyArgs(dispatchRequest({ schema: INT_SCHEMA }));
-    for (const flag of ["-p", "--output-format", "stream-json", "--json-schema", "--model", "--effort"]) {
-      expect(args).toContain(flag);
-    }
-    expect(buildAgyArgs(dispatchRequest())).not.toContain("--json-schema");
-  });
+test("a failed durable checkpoint cancels the live peer before its prompt", async () => {
+  const peer = new NativePeerLauncher();
+  try {
+    const driver = cases[3]!.make(peer);
+    const result = await driver.dispatch(dispatchRequest(),{...routeContext(driver.id,"app-server","native","m"),onBackendHandle(){
+      throw new Error("private journal detail");
+    }});
+    expect(result.failure?.code).toBe("backend-handle-checkpoint-failed");
+    expect(JSON.stringify(result)).not.toContain("private journal detail");
+    expect(peer.requests().filter(r=>r.method === "turn/start")).toHaveLength(0);
+    expect(peer.cancelCalls).toBe(1);
+  } finally { await peer.close(); }
+});
 
-  test("capability() returns a valid native template recording the restricted credential route", async () => {
-    const record = await new AgyCliDriver(new RecordingAgyTransport({ reply: () => ({ stdout: "", code: 0 }) })).capability(ctx);
-    expect(validate("capability-record", record).ok).toBe(true);
-    expect(record.driver).toBe("agy-cli");
+test("native capability templates leave all dimensions untested", async () => {
+  for (const template of [agyCliTemplate,claudeCliTemplate,codexExecTemplate]) {
+    const record = template("windows","m");
     expect(record.structuredOutput).toBe("native");
-    expect(record.credentialSource).toContain("auth-required");
-    expect(agyCliTemplate().states.structuredOutput).toBe("untested");
-  });
+    expect(validate("capability-record",record).ok).toBe(true);
+    expect(Object.values(record.states).every(s=>s === "untested")).toBe(true);
+  }
+});
+
+test("public process transports require the assignment-owning launcher", async () => {
+  const peer = new NativePeerLauncher();
+  try {
+    const forged = peer as unknown as import("../src/boundary/os-launcher.ts").OsBoundaryLauncher;
+    expect(() => new RealClaudeTransport("claude", { launcher: forged })).toThrow();
+    expect(() => new RealAgyTransport({ launcher: forged })).toThrow();
+    expect(() => new RealCodexTransport({ launcher: forged })).toThrow();
+    expect(peer.children.length).toBe(0);
+  } finally { await peer.close(); }
 });

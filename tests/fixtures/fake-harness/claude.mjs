@@ -18,14 +18,16 @@ import { readFileSync } from "node:fs";
 
 /** Parse the subset of the `claude -p` argv the native driver emits. */
 function parseArgs(argv) {
-  const out = { prompt: "", model: "", schema: undefined, outputFormat: "", verbose: false };
+  const out = { print: false, prompt: "", model: "", effort: "", schema: undefined, outputFormat: "", verbose: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "-p") out.prompt = argv[++i] ?? "";
+    if (a === "-p") out.print = true;
     else if (a === "--model") out.model = argv[++i] ?? "";
+    else if (a === "--effort") out.effort = argv[++i] ?? "";
     else if (a === "--json-schema") out.schema = argv[++i] ?? "";
     else if (a === "--output-format") out.outputFormat = argv[++i] ?? "";
     else if (a === "--verbose") out.verbose = true;
+    else process.exit(2);
   }
   return out;
 }
@@ -43,6 +45,7 @@ function loadScript() {
 }
 
 const args = parseArgs(process.argv.slice(2));
+args.prompt = readFileSync(0, "utf8");
 const hasSchema = args.schema !== undefined;
 const responses = loadScript();
 const scripted = Object.prototype.hasOwnProperty.call(responses, args.prompt)
@@ -61,7 +64,7 @@ const sessionId = scripted?.sessionId ?? "fake-claude-session-1";
 // (for example one that fell back to a plain-text print) is rejected here, so the
 // fixture proves the flags are really issued rather than assuming them.
 const schemaBearing = mode === "structured" || mode === "no-structured" || hasSchema;
-if (args.outputFormat !== "stream-json" || args.verbose !== true || (schemaBearing && !hasSchema)) {
+if (!args.print || !args.model || !args.effort || args.outputFormat !== "stream-json" || !args.verbose || (schemaBearing && !hasSchema)) {
   process.stderr.write(
     `fake claude: refusing a malformed invocation (output-format=${args.outputFormat || "<none>"}, ` +
       `verbose=${args.verbose}, json-schema=${hasSchema ? "present" : "absent"})\n`,
@@ -77,7 +80,7 @@ if (mode === "nonzero") {
 
 const lines = [];
 // A system init event (carries the session id) — matches the real stream shape.
-lines.push({ type: "system", subtype: "init", session_id: sessionId });
+lines.push({ type: "system", subtype: "init", session_id: sessionId, model: args.model, effort: args.effort });
 
 // The `no-structured` decoy: a SCHEMA-VALID JSON object placed in BOTH the
 // assistant message and the terminal `result` text, while `structured_output` is

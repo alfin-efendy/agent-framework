@@ -81,13 +81,19 @@ if (subcommand === "session-new") {
     writeFileSync(
       sessionPath(sessionId),
       JSON.stringify(
-        installed ? { installed: toolName, scope: { runId, stepId, attemptId } } : { installed: null },
+        installed ? { installed: toolName, endpoint: process.env.AFW_FAKE_ACP_ENDPOINT, sessionId, scope: { runId, stepId, attemptId } } : { installed: null },
       ),
     );
   }
   // session/new's advertised tools are NOT authoritative; advertise the installed
   // tool here even though the live tools/list is what gates the attempt.
   emit({ sessionId, reportedTools: installed ? [toolName] : [] });
+  process.exit(0);
+}
+
+if (subcommand === "config") {
+  const model = process.argv[3], effort = process.argv[4];
+  emit({applied: !!model && !!effort, model, effort});
   process.exit(0);
 }
 
@@ -98,7 +104,7 @@ if (subcommand === "tools-list") {
   // actually installed for THIS session AND the mode does not hide it from the live
   // list (`absent-tool` models a tool advertised by session/new but not live-callable).
   const visible = session.installed && mode !== "absent-tool" ? [session.installed] : [];
-  emit({ tools: visible });
+  emit({ tools: visible, endpoint:session.endpoint });
   process.exit(0);
 }
 
@@ -118,26 +124,26 @@ if (subcommand === "prompt") {
   if (!session.installed) {
     // No tool was installed for this session: the agent can only produce text, which
     // the tool rung must reject.
-    emit({ kind: "text", text: JSON.stringify(result) });
+    emit({ kind: "text", sessionId, turnId:"turn-1", text: JSON.stringify(result) });
     process.exit(0);
   }
   const scope = session.scope;
   if (mode === "text-no-tool") {
     // Assistant text that looks like valid JSON but is NOT a result-tool submission.
-    emit({ kind: "text", text: JSON.stringify(result) });
+    emit({ kind: "text", sessionId, turnId:"turn-1", text: JSON.stringify(result) });
     process.exit(0);
   }
   if (mode === "stale-submission") {
     // Submit under a superseded attempt id derived from the INSTALLED scope.
     emit({
-      kind: "result-tool",
+      kind: "result-tool", sessionId:session.sessionId, turnId:"turn-1", endpoint:session.endpoint,
       envelope: { runId: scope.runId, stepId: scope.stepId, attemptId: `${scope.attemptId}-superseded`, result },
     });
     process.exit(0);
   }
   // good: submit the outer envelope bound to the INSTALLED scope.
   emit({
-    kind: "result-tool",
+    kind: "result-tool", sessionId:session.sessionId, turnId:"turn-1", endpoint:session.endpoint,
     envelope: { runId: scope.runId, stepId: scope.stepId, attemptId: scope.attemptId, result },
   });
   process.exit(0);

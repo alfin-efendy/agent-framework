@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { compileAuthorValidator, type JournalRecord } from "@afw/schemas";
-import { matchesBackendHandle } from "../contracts/backend-handle.ts";
+import { permitsCheckpoint } from "../contracts/backend-handle.ts";
 import { replayBudgetObservations } from "../contracts/budget-authority.ts";
 import { dispatchInputDigest } from "./input-digest.ts";
 import { enforcementMeetsAll, raisesAbove, type Grant } from "../permissions/grant.ts";
@@ -117,7 +117,8 @@ class Attempt {
         break;
       case "handle-checkpoint":
         requireBinding(!this.revoked && !this.settled && this.dispatch.recovery &&
-          matchesBackendHandle(this.dispatch.recovery.mapping, row.backendHandle), "handle differs from the dispatched route mapping");
+          permitsCheckpoint(this.dispatch.driver, this.dispatch.route, this.dispatch.recovery.mapping, row.backendHandle),
+          "handle differs from the dispatched route mapping");
         requireBinding(!this.handles.some(h => h.kind === row.backendHandle.kind), "provider handle was already checkpointed");
         this.handles.push(row.backendHandle);
         break;

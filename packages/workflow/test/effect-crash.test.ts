@@ -1,10 +1,12 @@
+import { FakeDriver } from "../src/drivers/fake.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { JournalRecord } from "@afw/schemas";
-import { FakeDriver, RecordingGitRunner, Supervisor, recordsOfKind } from "../src/index.ts";
+import { Supervisor, recordsOfKind } from "../src/index.ts";
 import { freshWorkRoot, loadCheckedBlob, workspaceWriteGrant } from "./helpers.ts";
 
 const CHILD_SCRIPT = fileURLToPath(new URL("./_effect-crash-child.ts", import.meta.url));

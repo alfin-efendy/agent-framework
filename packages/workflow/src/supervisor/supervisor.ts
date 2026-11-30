@@ -85,11 +85,11 @@ import { verifyEffectReceipt, type VerifiedEffectReceipt } from "../effect-verif
 import { WorktreeManager, type CreatedWorktree, type CreateWorktreeOptions, type GitRunner } from "../worktree.ts";
 import { renderProgressCard, type ProgressCard, type ProgressAction } from "../progress.ts";
 import {
-  TestDoubleBoundary,
+  InProcessPolicyBoundary,
   type ProbeReceipt,
   type WorkerExecutionBoundary,
 } from "../execution-boundary.ts";
-import { CONFINEMENT_UNIMPLEMENTED_REASON } from "../capability.ts";
+import { CONFINED_CREATION_PREREQUISITE, NON_WINDOWS_BACKEND_PREREQUISITE } from "../boundary/os-launcher.ts";
 import { TransportBoundaryError } from "../transports.ts";
 import type {
   AgentDriver,
@@ -380,7 +380,7 @@ export class Supervisor {
 
   private makeBoundary(grant: Grant, worktreePath: string): WorkerExecutionBoundary {
     if (this.opts.boundaryFactory) return this.opts.boundaryFactory(grant, worktreePath);
-    return new TestDoubleBoundary({
+    return new InProcessPolicyBoundary({
       grant,
       worktreePath,
       brokerEndpoint: this.brokerEndpoint(),
@@ -755,13 +755,10 @@ export class Supervisor {
           const declared = launchKind ?? "<omitted>";
           const refusal = controlError(
             "execution-boundary-unavailable",
-            `driver "${driver.id}" requires a real (non-in-process) worker launch (launch: ${declared}) ` +
-              `for ${callIdentity}, but ${CONFINEMENT_UNIMPLEMENTED_REASON}; the restricted dispatch is ` +
-              "refused rather than launched unconfined. In Phase 0 NO boundary may admit a real worker — " +
-              "not even one that claims to be os-enforced — because real OS confinement is unimplemented, " +
-              'so only a driver that EXPLICITLY declares `launch: "in-process"` dispatches',
-            'declare launch:"in-process" for a genuine in-process driver, or wait for the Windows Job ' +
-              "Object + restricted-account launcher that owns process creation (spec section 9.6, task T11)",
+            `driver "${driver.id}" requires a real worker launch (launch: ${declared}) for ${callIdentity}.`,
+            process.platform === "win32" ?
+              "Wave 4 supervisor assignment requires " + CONFINED_CREATION_PREREQUISITE :
+              NON_WINDOWS_BACKEND_PREREQUISITE,
           );
           // Record the refusal so the run rejects fail-closed after the sandbox
           // unwinds, and throw now — BEFORE any journal write, semaphore acquire or
@@ -793,6 +790,40 @@ export class Supervisor {
         const schema = hasSchema
           ? (call.opts["schema"] as Record<string, unknown> | boolean)
           : undefined;
+
+        const req: DispatchRequest = {
+          opId,
+          callIdentity,
+          runId,
+          stepId: callIdentity,
+          attemptId: `${opId}-a1`,
+          prompt: call.prompt,
+          model: resolved.model.value,
+          effort: resolved.effort.value,
+          ...(schema !== undefined ? { schema } : {}),
+          grant: resolvedGrant,
+          worktree: { ...worktree, branch: assigned.branch },
+          interaction: request.interaction ?? "autonomous",
+          timeoutMs: 60_000,
+          attachments: [],
+          options: call.opts,
+          workerEnv,
+        };
+        if (driver.requiresFencedCapture && resolvedGrant.level !== "read-only") {
+          runRefusal = controlError("execution-boundary-unavailable", "A writer requires fenced capture and trusted checkout inspection before settlement.",
+            "Wave 4 must wire the commit service to the established worker and exact assignment.");
+          throw runRefusal;
+        }
+        const refusal = driver.preflight?.(req);
+        if (refusal) {
+          runRefusal = new ControlError(redactEnvelope(refusal, redact));
+          throw runRefusal;
+        }
+        if (state.redactor.admitArgs([req.prompt, req.model, req.effort, req.options, req.attachments]).kind !== "admitted") {
+          runRefusal = controlError("credential-bearing-input", "The resolved worker request failed credential inspection.",
+            "Supply credential-free worker inputs.");
+          throw runRefusal;
+        }
 
         // The replay inputs identity binds the FULL resolved execution identity:
         // prompt, model, effort, schema, options AND driver id/version and the
@@ -860,29 +891,6 @@ export class Supervisor {
           // Written BEFORE dispatch; a fault here stops the op reaching the driver.
           journal.appendSync(dispatchRecord);
 
-          const req: DispatchRequest = {
-            opId,
-            callIdentity,
-            runId,
-            stepId: callIdentity,
-            attemptId: `${opId}-a1`,
-            prompt: call.prompt,
-            model: resolved.model.value,
-            effort: resolved.effort.value,
-            ...(schema !== undefined ? { schema } : {}),
-            grant: resolvedGrant,
-            worktree: { ...worktree, branch: assigned.branch },
-            interaction: request.interaction ?? "autonomous",
-            timeoutMs: 60_000,
-            attachments: [],
-            options: call.opts,
-            workerEnv,
-            // No confinement descriptor travels to any driver in Phase 0: the gate
-            // above refuses EVERY non-in-process dispatch before reaching here, and an
-            // in-process driver performs no real launch to confine, so a descriptor is
-            // never created (nothing is os-enforced — review runtime-r3 #1 / #2). The
-            // transport backstop still fail-closes a direct caller with no descriptor.
-          };
           const settlement = await driver.dispatch(req);
           return await this.settle(state, settlement, schema, () => {
             settlementOrder.push(opId);

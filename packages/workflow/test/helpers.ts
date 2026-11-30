@@ -2,17 +2,16 @@
 // subdirectory (so parallel suites never collide), using the `fake` driver and
 // the git test double to stay offline and deterministic.
 
+import { FakeDriver, type FakeDriverConfig } from "../src/drivers/fake.ts";
+import { RecordingGitRunner } from "./support/git-runner.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-  FakeDriver,
-  RecordingGitRunner,
   Supervisor,
   workspaceWriteGrant,
   readOnlyGrant,
-  type FakeDriverConfig,
   type Grant,
   type SupervisorOptions,
 } from "../src/index.ts";

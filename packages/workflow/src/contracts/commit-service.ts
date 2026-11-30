@@ -18,6 +18,17 @@ export interface WriterFenceWitness {
   readonly evidenceDigest: string;
 }
 
+export interface FenceBinding {
+  readonly assignment: OperationAssignment;
+  readonly checkout: string;
+  readonly grantCanonical: string;
+  readonly jobObject: string;
+  readonly challenge: string;
+}
+export interface IssuedFenceWitness extends WriterFenceWitness {
+  readonly bindingDigest: string;
+}
+
 /** Implemented by the trusted launcher in Wave 3. Missing observations keep capture pending. */
 export interface WriterFenceSource {
   observe(assignment: OperationAssignment): WriterFenceWitness | undefined | Promise<WriterFenceWitness | undefined>;
