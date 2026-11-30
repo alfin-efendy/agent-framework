@@ -45,6 +45,13 @@
         "@afw/workflow": "workspace:*",
       },
     },
+    "packages/compaction": {
+      "name": "@afw/compaction",
+      "version": "0.0.0",
+      "dependencies": {
+        "@afw/schemas": "workspace:*",
+      },
+    },
     "packages/mcp-kit": {
       "name": "@afw/mcp-kit",
       "version": "0.0.0",
@@ -70,6 +77,7 @@
       "version": "0.0.0",
       "dependencies": {
         "@afw/build": "workspace:*",
+        "@afw/compaction": "workspace:*",
         "@afw/mcp-kit": "workspace:*",
         "@afw/schemas": "workspace:*",
         "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
@@ -153,6 +161,8 @@
     "@afw/checks": ["@afw/checks@workspace:packages/checks"],
 
     "@afw/cli": ["@afw/cli@workspace:packages/cli"],
+
+    "@afw/compaction": ["@afw/compaction@workspace:packages/compaction"],
 
     "@afw/mcp-kit": ["@afw/mcp-kit@workspace:packages/mcp-kit"],
 

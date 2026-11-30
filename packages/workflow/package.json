@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@afw/build": "workspace:*",
+    "@afw/compaction": "workspace:*",
     "@afw/mcp-kit": "workspace:*",
     "@afw/schemas": "workspace:*",
     "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
