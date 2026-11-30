@@ -123,8 +123,10 @@ describe("runtime fixture slice via fake harness CLIs — claude-cli (native ter
       "claude-good",
       `async function run(){ const a = await agent('hello'); const b = await agent('hi', { schema: ${JSON.stringify(TEXT_SCHEMA)} }); return { a, b }; }`,
     );
-    // The guarantee: a schema-less call returns terminal text; a schema-bearing
-    // call returns the validated structured object; the accepted source is native.
+    // The guarantee: a schema-less call returns terminal text with the accepted
+    // source `text` (the wave-3 behaviour: no schema flag, no result-tool receipt);
+    // a schema-bearing call returns the validated structured object with source
+    // `native` (the Claude Code native `--json-schema` terminal decode).
     const guarantee = (r: CliRef): boolean => {
       const s = settles(r.records);
       const text = s.find((x) => x.opId.endsWith("call-0"));
@@ -132,7 +134,7 @@ describe("runtime fixture slice via fake harness CLIs — claude-cli (native ter
       return (
         r.result.status === "completed" &&
         typeof text?.value === "string" &&
-        text?.outputSource === "native" &&
+        text?.outputSource === "text" &&
         structured?.value !== undefined &&
         typeof structured?.value === "object" &&
         structured?.outputSource === "native"

@@ -34,9 +34,9 @@ branch?: string
 commit?: string
 sideEffect: ("none" | "written" | "denied" | "pending")
 /**
- * The accepted structured-output source (section 9.7); recorded for every settle, success or failure.
+ * The accepted structured-output source (section 9.7); recorded for every settle, success or failure. `text` is the plain-text terminal settlement of a schema-less call (no schema flag, no result-tool receipt), which the legacy (Phase-0) supervisor records truthfully until the Phase-1 supervisor journal (W4-SUP) lands.
  */
-outputSource: ("native" | "result-tool" | "repair")
+outputSource: ("native" | "result-tool" | "repair" | "text")
 /**
  * Settlement order visible to the script.
  */

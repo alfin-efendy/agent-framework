@@ -6,14 +6,49 @@
 // supervisor and its MCP handlers, parent-bound child credentials, and the
 // library entrypoint.
 
-// Drivers.
+// Drivers (the eight production drivers + the in-process `fake`, each with its
+// scripted/recording transport and `buildXArgs`). RESULT_TOOL_NAME is sourced from
+// the structured block below, so it is NOT re-exported here.
 export {
   FakeDriver,
   ClaudeCliDriver,
   ScriptedClaudeTransport,
+  RecordingClaudeTransport,
   buildClaudeArgs,
+  CLAUDE_WIRE_METHOD,
+  CLAUDE_SESSION_LOOKUP,
+  CodexExecDriver,
+  RecordingCodexTransport,
+  buildCodexArgs,
+  CODEX_WIRE_METHOD,
+  CODEX_THREAD_LOOKUP,
+  AgyCliDriver,
+  RecordingAgyTransport,
+  buildAgyArgs,
+  agyAuthRequired,
+  AGY_WIRE_METHOD,
+  AGY_SESSION_LOOKUP,
+  AGY_CONSUMER_AUTH_REASON,
+  AcpDriverBase,
   AcpGenericDriver,
+  AcpPermissionBroker,
   ScriptedAcpTransport,
+  RecordingAcpTransport,
+  RecordingAcpPermissionTransport,
+  OpenCodeDriver,
+  RecordingOpenCodeTransport,
+  OPENCODE_ROUTES,
+  HermesDriver,
+  RecordingHermesTransport,
+  HERMES_ROUTES,
+  PiRpcDriver,
+  ScriptedPiTransport,
+  buildPiArgs,
+  piAcpUnsupported,
+  PI_ACP_UNSUPPORTED_REASON,
+  CopilotDriver,
+  ScriptedCopilotTransport,
+  buildCopilotArgs,
 } from "./drivers/index.ts";
 export type {
   AgentDriver,
@@ -32,16 +67,51 @@ export type {
   FakeDriverConfig,
   FakeResponse,
   ClaudeTransport,
+  ClaudeReply,
+  CodexTransport,
+  CodexReply,
+  CodexMode,
+  AgyTransport,
+  AgyReply,
+  AgyAuth,
   AcpTransport,
   AcpPromptReply,
   AcpStructuredMode,
+  AcpRoute,
+  AcpDriverOptions,
+  AcpConfigWant,
+  AcpConfigOffer,
+  AcpConfigResult,
+  AcpPromptHooks,
+  PermissionAction,
+  AcpPermissionOption,
+  AcpPermissionRequest,
+  PermissionDecision,
+  AcpPermissionBrokerOptions,
+  RecordingAcpTransportOptions,
+  RecordingAcpPermissionOptions,
+  OpenCodeRouteName,
+  OpenCodeDriverOptions,
+  HermesRouteName,
+  HermesDriverOptions,
+  PiTransport,
+  PiReply,
+  PiMode,
+  CopilotTransport,
+  CopilotReply,
 } from "./drivers/index.ts";
 
-// Capability records.
+// Capability records (every production template is aggregated in capability.ts —
+// the single place the barrel sources templates — plus the in-process `fake`).
 export {
   claudeCliTemplate,
-  acpGenericTemplate,
   codexExecTemplate,
+  agyCliTemplate,
+  acpGenericTemplate,
+  opencodeTemplate,
+  hermesTemplate,
+  piRpcTemplate,
+  copilotTemplate,
   fakeTemplate,
   capabilityTemplates,
   EXECUTION_BOUNDARY_DEFERRAL,
@@ -146,6 +216,12 @@ export type {
   ConfinementSpawn,
   ConfinementApplier,
 } from "./execution-boundary.ts";
+
+// The Phase-1 worker-confinement layer (W3-B): the real OS execution-boundary
+// launcher, per-worker effective identity, per-worker broker endpoint, the
+// launcher-owned bootstrap + cross-run control-denial probe, the trusted fence
+// witness, and the verified worker profile.
+export * from "./boundary/index.ts";
 
 // Worktree.
 export { WorktreeManager, RecordingGitRunner } from "./worktree.ts";

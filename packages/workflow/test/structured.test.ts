@@ -205,7 +205,7 @@ describe("claude-cli driver (native rung, scripted transport)", () => {
     expect(transport.calls[0]!.args).toContain("stream-json");
   });
 
-  test("decodes the terminal `result` text for a schema-less call (not the structured decoder)", async () => {
+  test("decodes the terminal `result` text for a schema-less call and settles it as text (F2)", async () => {
     const transport = new ScriptedClaudeTransport(() => ({
       stdout: JSON.stringify({ type: "result", subtype: "success", result: "a plain text answer", session_id: "s9" }),
       code: 0,
@@ -213,7 +213,10 @@ describe("claude-cli driver (native rung, scripted transport)", () => {
     const settlement = await new ClaudeCliDriver(transport).dispatch(dispatchRequest());
     expect(settlement.outcome).toBe("value");
     expect(settlement.value).toBe("a plain text answer");
-    expect(settlement.outputSource).toBe("native");
+    // A schema-less call settles as plain text (`outputSource: "text"`), never
+    // native — the W3-D1 native driver now composes the wave-2 settlement cores
+    // (spec 3.2 "Plain-text settlement"), so it carries no schema flag and no receipt.
+    expect(settlement.outputSource).toBe("text");
     expect(transport.calls[0]!.args).not.toContain("--json-schema");
   });
 

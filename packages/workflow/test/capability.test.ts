@@ -9,8 +9,13 @@ import { validate } from "@afw/schemas";
 import {
   capabilityTemplates,
   claudeCliTemplate,
-  acpGenericTemplate,
   codexExecTemplate,
+  agyCliTemplate,
+  acpGenericTemplate,
+  opencodeTemplate,
+  hermesTemplate,
+  piRpcTemplate,
+  copilotTemplate,
   fakeTemplate,
   EXECUTION_BOUNDARY_DEFERRAL,
 } from "../src/index.ts";
@@ -43,9 +48,18 @@ const OBSERVED_BOUNDARY_TOP_LEVEL = {
 };
 
 describe("capability record templates", () => {
-  test("claude-cli, acp-generic and codex-exec templates exist and validate", () => {
+  test("the eight production driver templates exist and validate", () => {
     const templates = capabilityTemplates();
-    expect(Object.keys(templates).sort()).toEqual(["acp-generic", "claude-cli", "codex-exec"]);
+    expect(Object.keys(templates).sort()).toEqual([
+      "acp-generic",
+      "agy-cli",
+      "claude-cli",
+      "codex-exec",
+      "copilot",
+      "hermes",
+      "opencode",
+      "pi-rpc",
+    ]);
     for (const record of Object.values(templates)) {
       expect(validate("capability-record", record).ok).toBe(true);
     }
@@ -68,8 +82,13 @@ describe("capability record templates", () => {
 
   test("structured-output rung matches the driver (native / tool / repair)", () => {
     expect(claudeCliTemplate().structuredOutput).toBe("native");
+    expect(codexExecTemplate().structuredOutput).toBe("native");
+    expect(agyCliTemplate().structuredOutput).toBe("native");
     expect(acpGenericTemplate().structuredOutput).toBe("tool");
-    expect(codexExecTemplate().structuredOutput).toBe("tool");
+    expect(opencodeTemplate().structuredOutput).toBe("tool");
+    expect(hermesTemplate().structuredOutput).toBe("tool");
+    expect(piRpcTemplate().structuredOutput).toBe("tool");
+    expect(copilotTemplate().structuredOutput).toBe("tool");
     expect(fakeTemplate().structuredOutput).toBe("repair");
   });
 

@@ -1,13 +1,14 @@
 // Capability records (spec section 9.2).
 //
-// One record per `(driver, adapter version, model, host OS, policy)`. Phase 0
-// ships record **templates** for `claude-cli`, `acp-generic` and `codex-exec`
-// with every `state` left **`untested`**: nothing is `observed` from
+// One record per `(driver, adapter version, model, host OS, policy)`. Each of the
+// eight production drivers ships its record **template** co-located in its own
+// driver file; this module (the wave-3 integration owner) IMPORTS and AGGREGATES
+// those templates into `capabilityTemplates()` and keeps the in-process `fake`
+// template. Every `state` is left **`untested`**: nothing is `observed` from
 // documentation (section 9.2). The real states — and the observed
 // `executionBoundary` with its probe receipts — are filled by the reproducible
-// capability probe on the designated Windows runner (the acceptance task T11),
-// never here. These templates are owned by this package and kept immutable
-// during the unit tests.
+// capability probe on the designated Windows runner (GATE-2), never here. These
+// templates are kept immutable during the unit tests.
 //
 // The observed-boundary RECORD SHAPE (the object a real launcher's probe would
 // fill) is NOT part of the shipping API: in Phase 0 no real launcher exists to
@@ -18,6 +19,31 @@
 
 import { validate, formatErrors } from "@afw/schemas";
 import type { CapabilityRecord } from "@afw/schemas";
+
+// The eight production driver templates are CO-LOCATED in their driver files (each
+// driver owns its own template). This module aggregates them (W3-INT) and keeps the
+// in-process `fake` template. There is exactly ONE definition/export of each.
+import { claudeCliTemplate } from "./drivers/claude-cli.ts";
+import { codexExecTemplate } from "./drivers/codex-exec.ts";
+import { agyCliTemplate } from "./drivers/agy-cli.ts";
+import { acpGenericTemplate } from "./drivers/acp-generic.ts";
+import { opencodeTemplate } from "./drivers/opencode.ts";
+import { hermesTemplate } from "./drivers/hermes.ts";
+import { piRpcTemplate } from "./drivers/pi-rpc.ts";
+import { copilotTemplate } from "./drivers/copilot.ts";
+
+// Re-export the co-located templates so the workflow barrel sources every template
+// from ONE place (this module), never duplicating a driver file's export.
+export {
+  claudeCliTemplate,
+  codexExecTemplate,
+  agyCliTemplate,
+  acpGenericTemplate,
+  opencodeTemplate,
+  hermesTemplate,
+  piRpcTemplate,
+  copilotTemplate,
+};
 
 /** Every capability `state` is `untested` until a probe observes it. */
 function untestedStates(): CapabilityRecord["states"] {
@@ -122,57 +148,6 @@ function template(opts: TemplateOptions): CapabilityRecord {
   return record;
 }
 
-/** The `claude-cli` capability record template (structured output: native). */
-export function claudeCliTemplate(
-  hostOS = "windows",
-  model = "default",
-): CapabilityRecord {
-  return template({
-    driver: "claude-cli",
-    adapterVersion: "0.0.0",
-    model,
-    hostOS,
-    policy: "phase-0",
-    structuredOutput: "native",
-    effortLevels: ["low", "medium", "high"],
-    mcpInjectionScope: "per-run",
-  });
-}
-
-/** The `acp-generic` capability record template (structured output: tool). */
-export function acpGenericTemplate(
-  hostOS = "windows",
-  model = "default",
-): CapabilityRecord {
-  return template({
-    driver: "acp-generic",
-    adapterVersion: "0.0.0",
-    model,
-    hostOS,
-    policy: "phase-0",
-    structuredOutput: "tool",
-    effortLevels: ["low", "medium", "high"],
-    mcpInjectionScope: "per-run",
-  });
-}
-
-/** The `codex-exec` capability record template (off the five-gate critical path). */
-export function codexExecTemplate(
-  hostOS = "windows",
-  model = "default",
-): CapabilityRecord {
-  return template({
-    driver: "codex-exec",
-    adapterVersion: "0.0.0",
-    model,
-    hostOS,
-    policy: "phase-0",
-    structuredOutput: "tool",
-    effortLevels: ["low", "medium", "high"],
-    mcpInjectionScope: "per-run",
-  });
-}
-
 /** The `fake` capability record template (in-process; deterministic). */
 export function fakeTemplate(
   hostOS = process.platform === "win32" ? "windows" : "linux",
@@ -190,11 +165,16 @@ export function fakeTemplate(
   });
 }
 
-/** The three shipped Phase 0 templates, keyed by driver id. */
+/** The eight shipped production driver templates, keyed by driver id. */
 export function capabilityTemplates(): Record<string, CapabilityRecord> {
   return {
     "claude-cli": claudeCliTemplate(),
-    "acp-generic": acpGenericTemplate(),
     "codex-exec": codexExecTemplate(),
+    "agy-cli": agyCliTemplate(),
+    "acp-generic": acpGenericTemplate(),
+    opencode: opencodeTemplate(),
+    hermes: hermesTemplate(),
+    "pi-rpc": piRpcTemplate(),
+    copilot: copilotTemplate(),
   };
 }

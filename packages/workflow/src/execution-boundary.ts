@@ -1,10 +1,10 @@
-// The Windows worker execution boundary (spec section 9.6).
+// The Windows worker execution boundary (spec sections 7.2, 7.7, 12.2, Decision 5).
 //
 // Confinement rests on a real OS boundary, not on the QuickJS sandbox (which
 // confines only the script) and not on a hook alone (a hook can fail open).
-// Phase 0 selects **one** topology: each gated worker is the harness CLI child
-// the supervisor spawns into a **restricted Windows Job Object under a separate
-// low-privilege local account**, with:
+// The framework selects **one** topology: each gated worker is the harness CLI
+// child the launcher spawns into a **restricted Windows Job Object under a
+// distinct per-worker low-privilege identity**, with:
 //   - **Grant-conditioned writable roots** — the bound worktree only under a
 //     write-enabling grant; **no writable root at all under a read-only grant**.
 //   - **Default-deny egress** except the supervisor's single allow-listed
@@ -14,26 +14,28 @@
 //   - **Brokered callbacks** — the `agent()` callback and the scoped result tool
 //     are brokered by the supervisor, not direct host access.
 //
-// This file defines the **abstraction**, a **real implementation**
-// (`WindowsJobObjectBoundary`) that assembles the Job Object / account / ACL /
-// egress parameters, and an in-process **test double** (`TestDoubleBoundary`)
-// that enforces the same policy logic deterministically. The unit tests exercise
-// the double; the real OS enforcement is proven by the acceptance task (T11) on
-// the designated Windows runner. The boundary is recorded in the capability
-// record (`executionBoundary`), left `untested` until that probe runs.
+// This file defines the **abstraction**, the policy both the real boundary and the
+// test double share (`BoundaryPolicy`), the descriptor-assembling
+// `WindowsJobObjectBoundary`, and an in-process **test double**
+// (`TestDoubleBoundary`) that enforces the same policy logic deterministically. The
+// real launcher that OWNS process creation — the per-worker low-privilege identity,
+// the per-worker broker, the launcher-owned bootstrap probe, the trusted fence
+// witness and the verified worker profile — lives in `./boundary/**` (W3-B).
 //
-// **Phase 0 honest deferral (review runtime-r3 #1, #6).** Real OS confinement is
-// UNIMPLEMENTED: the launcher that owns process creation under the restricted Job
-// Object + low-privilege account does not exist. Therefore NO boundary presents
-// `os-enforced` in Phase 0 — not even the real `WindowsJobObjectBoundary`, and not
-// with a (no-op/test) `ConfinementApplier` present. The supervisor refuses EVERY
-// non-in-process dispatch regardless of the boundary, so a boundary can never admit
-// a real worker. The observed `executionBoundary` capability record can ONLY be
-// built by a real launcher that issues receipts bound to driver/boundary/attempt/
-// endpoint; because no such launcher exists, the shipping boundary NEVER constructs
-// an observed record (there is no `describeObserved` on the shipping surface), and
-// the capability stays `untested`. The observed-record SHAPE and synthetic
-// observations live in the unit-test fixtures only.
+// **Phase-1 honest-defer (spec section 14, Decision 5).** The launcher is
+// IMPLEMENTED, but the real `os-enforced` observation requires a provisioned OS
+// confinement backend (a pool of distinct low-privilege Windows accounts, a
+// confinement applier and the confined bootstrap runner). Where that backend is
+// unprovisioned (this dev host), the launcher REFUSES fail-closed and reports
+// `unsupported` naming the exact prerequisite — it NEVER presents `os-enforced` and
+// NEVER fabricates a fence/write/egress witness from a constant. The os-enforced
+// observation is proven only on the designated Windows runner (GATE-2/GATE-3); Linux
+// real-worker dispatch is out of the exit gate and refused fail-closed. The unit
+// tests exercise the denial POLICY through the double and the honest refusal through
+// the real launcher. The observed `executionBoundary` capability record can ONLY be
+// built by the real launcher's receipts; off the runner the shipping boundary never
+// constructs one (no `describeObserved` on the shipping surface), so the capability
+// stays `untested`. The observed-record SHAPE lives in the unit-test fixtures only.
 
 import * as path from "node:path";
 import { createHash } from "node:crypto";
@@ -252,17 +254,21 @@ export interface WorkerExecutionBoundary {
   readonly id: string;
   /**
    * How this boundary confines a worker:
-   *   - `unprovisioned` — the real Windows boundary (it can verify the denial
-   *     POLICY but cannot confine a real launch, because the launcher that owns
-   *     process creation is unimplemented in Phase 0).
+   *   - `os-enforced`   — a real confined boundary established by the launcher
+   *     (`./boundary/os-launcher.ts`) only on a provisioned Windows runner, after
+   *     the applier confined the worker and the confined bootstrap issued receipts.
+   *     It is never reachable off the runner, so no instance presents it on this
+   *     host.
+   *   - `unprovisioned` — the descriptor-assembling Windows boundary: it verifies
+   *     the denial POLICY but cannot confine a real launch here, because the OS
+   *     confinement backend is unprovisioned (honest-defer, spec section 14).
    *   - `test-double`   — the in-process double used by unit tests; never launches
    *     a real worker.
-   * In Phase 0 NO boundary presents `os-enforced` (review runtime-r3 #1): real OS
-   * confinement is unimplemented, so the supervisor refuses EVERY non-in-process
-   * dispatch regardless of the boundary, and a boundary can never admit an
-   * unconfined worker.
+   * Off the provisioned runner NO boundary presents `os-enforced`: the launcher
+   * refuses fail-closed naming the exact missing prerequisite, so a boundary can
+   * never admit an unconfined worker (Decision 5).
    */
-  readonly confinement: "unprovisioned" | "test-double";
+  readonly confinement: "unprovisioned" | "os-enforced" | "test-double";
   /**
    * Establish the boundary before any restricted worker is launched, running the
    * two required denial probes and returning their receipts — or a fail-closed
