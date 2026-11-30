@@ -101,8 +101,8 @@ function systemDriveLetter(): string | undefined {
 
 /** The volume (drive letter) of an absolute Windows path, or undefined if none. */
 function windowsVolume(p: string): string | undefined {
-  const m = /^([A-Za-z]):[\\/]/.exec(p);
-  return m ? `${m[1].toUpperCase()}:` : undefined;
+  const letter = /^([A-Za-z]):[\\/]/.exec(p)?.[1];
+  return letter ? `${letter.toUpperCase()}:` : undefined;
 }
 
 /** Split an absolute path into its whole components (drive included on Windows). */

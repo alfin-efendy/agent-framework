@@ -8,9 +8,11 @@
 // into the resolver's import graph); the build no longer rewrites the bundle at all.
 
 import { join } from "node:path";
+import { writeFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { BuildError } from "../src/index.ts";
 import { assertBundleBannerFree, bundleFixtureServer } from "../src/source.ts";
+import { makeTempDir } from "./helpers.ts";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
 const SERVER_ENTRY = join(REPO_ROOT, "servers", "afw", "src", "server.ts");
@@ -64,6 +66,26 @@ describe("assertBundleBannerFree", () => {
 });
 
 describe("bundleFixtureServer (real build)", () => {
+  test("ignores operator environment and source-directory Bun config across builds", () => {
+    const { dir, dispose } = makeTempDir("bundler-inputs-");
+    const previous = process.env.NODE_ENV;
+    try {
+      const entry = join(dir, "entry.ts");
+      writeFileSync(entry, "console.log(AFW_CWD_PROBE, process.env.NODE_ENV);\n");
+      writeFileSync(join(dir, "bunfig.toml"), `[define]\nAFW_CWD_PROBE = '"source-directory"'\n`);
+      process.env.NODE_ENV = "operator-environment";
+      const first = bundleFixtureServer(dir, entry);
+      expect(first).toContain("AFW_CWD_PROBE");
+      expect(first).not.toContain("operator-environment");
+      process.env.NODE_ENV = "different-operator-environment";
+      expect(bundleFixtureServer(dir, entry)).toBe(first);
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+      dispose();
+    }
+  });
+
   test("produces a banner-free bundle with the real import.meta.main entry intact", () => {
     // A genuine `bun build` of the real fixture server over the repository. Because
     // the server inlines only the pure resolver, the produced bundle carries no

@@ -5,9 +5,9 @@
 // entrypoint skill, the packs and their playbooks, the shared hook source and the
 // MCP declaration so the emitters work from one typed model, never from disk.
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { dirname, join, normalize, relative } from "node:path";
+import { dirname, join, normalize, relative, resolve } from "node:path";
 import { loadYaml, validate } from "@afw/schemas";
 import type {
   HooksManifest,
@@ -17,6 +17,7 @@ import type {
   PluginManifest,
 } from "@afw/schemas";
 import { BuildError } from "./errors.ts";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { playbookResourceDir } from "./catalog.ts";
 import { toPosix } from "./fs-util.ts";
 import { assertConfinedRelative, assertSinglePathComponent, isConfinedRelative } from "./paths.ts";
@@ -334,18 +335,28 @@ export function assertBundleBannerFree(text: string, relEntry: string): void {
  * so the installed root can launch it with `bun <entry>` from a bare directory
  * with no repository, package manager or `node_modules` present. The bundle is
  * produced by the Bun bundler the build already runs under (`process.execPath`),
- * from the entry resolved relative to the repository root so no machine-specific
- * path is embedded, and is deterministic for a given toolchain and sources. The
+ * from an empty directory under the external work root. Bun's whitespace
+ * minifier omits cwd-relative module path comments, so relocating the repository
+ * or the build directory does not change the shipped bytes. The
  * server inlines only the PURE env-bootstrap resolver, so no inlined module writes
  * to stdout on launch; the build fails closed if the env-bootstrap CLI banner ever
  * reappears in the produced bundle (see `assertBundleBannerFree`).
  */
 export function bundleFixtureServer(repoRoot: string, entry: string): string {
   const relEntry = toPosix(relative(repoRoot, entry));
+  const tmp = join(resolveWorkRoot().workRoot, "tmp");
+  mkdirSync(tmp, { recursive: true });
+  const cwd = mkdtempSync(join(tmp, "afw-bundler-"));
   let out: Buffer;
   try {
-    out = execFileSync(process.execPath, ["build", relEntry, "--target=bun"], {
-      cwd: repoRoot,
+    out = execFileSync(process.execPath, [
+      "--no-env-file", "--no-install", "build", resolve(entry), "--target=bun", "--minify-whitespace",
+    ], {
+      cwd,
+      env: {
+        ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
+        TMPDIR: cwd, TEMP: cwd, TMP: cwd,
+      },
       maxBuffer: 64 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -354,6 +365,8 @@ export function bundleFixtureServer(repoRoot: string, entry: string): string {
       "server-bundle-failed",
       `could not bundle the fixture MCP server (${relEntry}): ${(err as Error).message}`,
     );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
   }
   const text = out.toString("utf8");
   if (text.length === 0) {
@@ -417,7 +430,11 @@ function packageServers(root: string, mcp: McpManifest): { assets: ServerAsset[]
     }
     return command === server.command ? server : { ...server, command };
   });
-  return { assets, mcp: { ...mcp, servers } };
+  const [first, ...rest] = servers;
+  if (first === undefined) {
+    throw new BuildError("source-invalid", "the MCP declaration requires at least one server");
+  }
+  return { assets, mcp: { ...mcp, servers: [first, ...rest] } };
 }
 
 /** Load and validate a plugin source tree rooted at `root`. */

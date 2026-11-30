@@ -78,7 +78,7 @@ const REQUIRED_FILES = [
 
 // Agreed root script commands (the exact command, not merely the key).
 const REQUIRED_SCRIPT_COMMANDS: Record<string, string> = {
-  "ci:tier0": "afw-checks all",
+  "ci:tier0": "bun packages/checks/src/cli.ts all",
   "ci:tier1": "bun test packages servers plugins tests/conformance",
   gate: "bun run scripts/gate.ts",
   "gate:install": "bun run tests/acceptance/run.ts --only G-A",

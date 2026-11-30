@@ -34,6 +34,12 @@ import type { ErrorEnvelope } from "@afw/schemas";
 /** The two control channels this CLI speaks on; any other value is refused. */
 export type CallerChannel = "trusted-control" | "child-worker";
 
+export const CONTROL_SETUP_GUIDANCE =
+  "Present the existing credential via AFW_CONTROL_CREDENTIAL. For first-time setup, run " +
+  (process.platform === "win32"
+    ? "$env:AFW_CONTROL_CREDENTIAL = (afw control-init)"
+    : 'export AFW_CONTROL_CREDENTIAL="$(afw control-init)"');
+
 /** Build a typed control refusal (the kit envelope, constructed without @afw/mcp-kit here). */
 function controlError(code: string, message: string, remediation: string): ControlError {
   const envelope: ErrorEnvelope = { code, message, remediation, retriable: false };
@@ -183,7 +189,7 @@ export class Cli {
       throw controlError(
         "control-unauthorized",
         "the receiver could not verify a control credential; the operation is refused",
-        "provision the receiver's control credential digest and present the matching credential",
+        CONTROL_SETUP_GUIDANCE,
       );
     }
     return "trusted-control";
@@ -267,7 +273,7 @@ export class Cli {
         return this.cmdProbe();
       default:
         this.writeErr(
-          `unknown command "${parsed.command}". Commands: build, run, status, resume, stop, probe:capabilities`,
+          `unknown command "${parsed.command}". Commands: build, control-init, run, status, resume, stop, probe:capabilities`,
         );
         return 2;
     }

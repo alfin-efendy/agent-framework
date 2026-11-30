@@ -15,7 +15,7 @@
     "bun": ">=1.4.0"
   },
   "scripts": {
-    "ci:tier0": "afw-checks all",
+    "ci:tier0": "bun packages/checks/src/cli.ts all",
     "ci:tier1": "bun test packages servers plugins tests/conformance",
     "gate": "bun run scripts/gate.ts",
     "gate:install": "bun run tests/acceptance/run.ts --only G-A",
