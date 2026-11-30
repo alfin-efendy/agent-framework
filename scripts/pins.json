@@ -4,7 +4,7 @@
     "bun": { "version": ">=1.4.0", "ci": "1.4.1", "note": "Runtime, package manager and test runner. `version` is the supported floor the workspace targets (engines field); `ci` is the exact version provisioned by setup-bun in both workflows and the one that wrote the committed bun.lock. The two are recorded separately so the floor and the pinned CI build do not drift." }
   },
   "dependencies": {
-    "typescript": { "version": "5.9.3", "note": "Type checking only (Bun runs TS directly); latest 5.x line for broad ecosystem compatibility." },
+    "typescript": { "version": "5.9.3", "note": "Workspace typecheck (ci:tier0) and the @afw/workflow sandbox preflight's AST parser; latest 5.x line for broad ecosystem compatibility." },
     "@types/node": { "version": "24.19.4", "note": "Node 24 LTS-line type definitions for node: APIs used in scripts and drivers." },
     "@types/bun": { "version": "1.4.5", "note": "Bun global and API type definitions, aligned with the Bun 1.4.x line." },
     "yaml": { "version": "2.9.1", "note": "YAML to JSON parsing for authored *.afw.yaml formats, the generator, the checks and the repo-shape check." },

@@ -1,0 +1,230 @@
+// W2-IPC — the authenticated same-user local control-channel transport and the
+// shared on-disk run registry (spec section 8.1). These suites drive the real
+// in-process transport pair end to end (client -> authenticated channel ->
+// handler -> reply/progress) and exercise the wave-1 registry contract the
+// daemon and clients share. Everything is offline and deterministic.
+
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import { join } from "node:path";
+import { encodeIpcFrame, IPC_PROTOCOL } from "@afw/schemas";
+import type { Grant, IpcRequestEnvelope, ProgressCard, RunRegistryEntry } from "@afw/schemas";
+import { createInProcessServer, FrameDecoder } from "../src/ipc/index.ts";
+import type { ServerAuthenticator } from "../src/ipc/index.ts";
+import type { IpcRequestHandler, RunHandoff } from "../src/contracts/ipc.ts";
+import { isGcProtected, RunRegistry, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
+import { CredentialRegistry, mintRunCapability } from "../src/supervisor/credentials.ts";
+
+const grant: Grant = { level: "read-only", tools: { allow: [], deny: [] }, network: "off" };
+
+function req(op: IpcRequestEnvelope["op"], id: string, params: object): IpcRequestEnvelope {
+  return { protocol: IPC_PROTOCOL, id, op, params };
+}
+
+function card(runId: string): ProgressCard {
+  return { runId, entrypoint: "proof", tasks: [], stagesRemaining: 0, budget: null, worktrees: [], blockedCount: 0 };
+}
+
+/** A supervisor-shaped authenticator: owner authority only for a presented, registered capability. */
+function authenticatorFor(credentials: CredentialRegistry): ServerAuthenticator {
+  return async (request, presentation) => {
+    if (request.op === "run") return { kind: "creator", grant };
+    const runId = (request.params as { runId?: unknown }).runId;
+    if (typeof runId !== "string" || !credentials.verifyRunCapability(runId, presentation.runCapability)) {
+      return undefined;
+    }
+    if (presentation.humanEvidence) return { kind: "owner", runId, grant, humanIdentity: presentation.humanEvidence };
+    return { kind: "owner", runId, grant };
+  };
+}
+
+/** A fresh private work-root subdirectory off the external work root (never in-tree). */
+function freshWorkRoot(label: string): string {
+  const base = process.env.AFW_WORK_ROOT ? join(process.env.AFW_WORK_ROOT, "suites") : join(os.tmpdir(), "afw-suites");
+  mkdirSync(base, { recursive: true });
+  return mkdtempSync(join(base, `ipc-${label}-`));
+}
+
+describe("authenticated same-user control channel (spec 8.1)", () => {
+  test("a same-user peer is authenticated; a foreign peer is refused before the handler runs", async () => {
+    const credentials = new CredentialRegistry();
+    const cap = mintRunCapability("r1");
+    credentials.registerRunCapability(cap);
+    let handled = 0;
+    const handler: IpcRequestHandler = async request => {
+      handled++;
+      return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: "running" };
+    };
+    const server = createInProcessServer({ authenticate: authenticatorFor(credentials) });
+    await server.listen(handler);
+
+    const client = server.openClient();
+    await client.connect();
+    const ok = await client.request(req("status", "a", { runId: "r1" }), { runCapability: cap.token });
+    expect(ok).toMatchObject({ ok: true, result: "running", id: "a" });
+
+    const foreign = server.openClient({ peer: { sameUser: false, user: "stranger" } });
+    await foreign.connect();
+    const denied = await foreign.request(req("status", "b", { runId: "r1" }), { runCapability: cap.token });
+    expect(denied).toMatchObject({ ok: false, error: { code: "unauthorized" } });
+    expect(handled).toBe(1); // the foreign peer never reached the handler
+
+    await client.close();
+    await foreign.close();
+    await server.close();
+  });
+
+  test("a waiting result streams id-correlated progress then its reply; concurrent waits never cross", async () => {
+    const credentials = new CredentialRegistry();
+    const runs = ["run-x", "run-y"] as const;
+    const caps = new Map(runs.map(id => [id, mintRunCapability(id)]));
+    for (const cap of caps.values()) credentials.registerRunCapability(cap);
+
+    // Both handlers must be in flight before either proceeds, proving true overlap.
+    let arrived = 0;
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    const handler: IpcRequestHandler = async (request, context) => {
+      if (context.authority.kind !== "owner") throw new Error("expected owner authority");
+      const runId = context.authority.runId;
+      if (++arrived === runs.length) open();
+      await gate;
+      await context.progress(card(runId));
+      await context.progress(card(runId));
+      return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: runId };
+    };
+    const server = createInProcessServer({ authenticate: authenticatorFor(credentials) });
+    await server.listen(handler);
+    const client = server.openClient();
+    await client.connect();
+
+    const results = await Promise.all(runs.map(async runId => {
+      const seen: string[] = [];
+      const reply = await client.request(
+        req("result", `wait-${runId}`, { runId, wait: true }),
+        { runCapability: caps.get(runId)!.token },
+        note => { expect(note.id).toBe(`wait-${runId}`); seen.push(note.card.runId); },
+      );
+      return { runId, reply, seen };
+    }));
+
+    for (const { runId, reply, seen } of results) {
+      expect(reply).toMatchObject({ ok: true, result: runId, id: `wait-${runId}` });
+      expect(seen).toEqual([runId, runId]); // only this run's progress, correlated by id
+    }
+    await client.close();
+    await server.close();
+  });
+
+  test("creation needs a private descriptor; a second client presents the transferred capability", async () => {
+    const credentials = new CredentialRegistry();
+    let created = 0;
+    const handler: IpcRequestHandler = async (request, context) => {
+      if (request.op === "run") {
+        created++;
+        const cap = mintRunCapability("new-run");
+        credentials.registerRunCapability(cap);
+        await context.handoff!.deliver({ runId: cap.runId, runCapability: cap.token });
+        return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: { runId: cap.runId } };
+      }
+      return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: "running" };
+    };
+    const server = createInProcessServer({ authenticate: authenticatorFor(credentials) });
+    await server.listen(handler);
+
+    // A creating client without a private control descriptor is refused before dispatch.
+    const noDescriptor = server.openClient();
+    await noDescriptor.connect();
+    const refused = await noDescriptor.request(req("run", "c0", {}), {});
+    expect(refused).toMatchObject({ ok: false, error: { code: "private-handoff-unavailable" } });
+    expect(created).toBe(0);
+
+    // The creating client receives the id+capability out of band on its private descriptor.
+    let handed: RunHandoff | undefined;
+    const creator = server.openClient({ privateDescriptor: async pair => { handed = pair; } });
+    await creator.connect();
+    const ack = await creator.request(req("run", "c1", {}), {});
+    expect(ack).toMatchObject({ ok: true, result: { runId: "new-run" } });
+    expect(created).toBe(1);
+    expect(handed).toEqual({ runId: "new-run", runCapability: expect.any(String) });
+    // Only the run id reaches the reply frame; the capability stays off the wire.
+    expect(new TextDecoder().decode(encodeIpcFrame(ack))).not.toContain(handed!.runCapability);
+
+    // A public client cannot recover the owner capability from the run id.
+    for (const [token, admitted] of [[undefined, false], ["00bad00", false], [handed!.runCapability, true]] as const) {
+      const reader = server.openClient();
+      await reader.connect();
+      const result = await reader.request(req("status", `s-${token}`, { runId: "new-run" }),
+        token ? { runCapability: token } : {});
+      expect(result.ok).toBe(admitted);
+      await reader.close();
+    }
+
+    // Even the capability holder cannot answer/approve without human evidence.
+    const owner = server.openClient();
+    await owner.connect();
+    const human = await owner.request(req("approve", "ap", { runId: "new-run" }), { runCapability: handed!.runCapability });
+    expect(human).toMatchObject({ ok: false, error: { code: "human-evidence-required" } });
+    await owner.close();
+    await creator.close();
+    await noDescriptor.close();
+    await server.close();
+  });
+});
+
+describe("the one framing (spec 8.1)", () => {
+  test("reassembles a frame split across stream chunks and preserves order", () => {
+    const decoder = new FrameDecoder();
+    const first = encodeIpcFrame(req("status", "a", { runId: "r" }));
+    const second = encodeIpcFrame({ protocol: IPC_PROTOCOL, id: "b", ok: true, result: "running" });
+
+    expect(decoder.push(first.subarray(0, 3))).toEqual([]); // a partial frame yields nothing yet
+    expect(decoder.pending).toBe(3);
+    const rest = new Uint8Array(first.length - 3 + second.length);
+    rest.set(first.subarray(3));
+    rest.set(second, first.length - 3);
+    const frames = decoder.push(rest);
+    expect(frames.map(frame => frame.id)).toEqual(["a", "b"]);
+    expect(decoder.pending).toBe(0);
+  });
+});
+
+describe("the shared on-disk run registry (spec 8.1, 10)", () => {
+  const entry: RunRegistryEntry = {
+    runId: "r", entrypoint: "proof", lifecycle: "completed", controlAddress: "local",
+    createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+  };
+
+  test("an unknown or malformed registry entry is ineligible for GC and survives on disk", async () => {
+    const root = freshWorkRoot("registry");
+    const registry = new RunRegistry(root);
+    await registry.put(entry);
+    const file = runRegistryEntryPath(root, "r");
+
+    for (const invalid of [JSON.stringify({ ...entry, lifecycle: "future-state" }),
+      JSON.stringify({ ...entry, surprise: "x" }), "{not json"]) {
+      writeFileSync(file, invalid);
+      await expect(registry.removeIfTerminal("r")).rejects.toThrow();
+      expect(existsSync(file)).toBe(true); // a corrupt row is never collected
+    }
+
+    expect(isGcProtected("future-state")).toBe(true); // an unknown lifecycle stays protected
+    expect(isGcProtected("completed")).toBe(false);
+
+    await registry.put({ ...entry, lifecycle: "completed" }); // a well-formed terminal row is collectable
+    expect(await registry.removeIfTerminal("r")).toBe(true);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  test("a traversal or nonportable run id is rejected before any filesystem access", async () => {
+    const root = freshWorkRoot("segments");
+    const registry = new RunRegistry(root);
+    for (const id of ["..", "../escape", "a/b", "a\\b", "foo/../bar", ".", ""]) {
+      expect(() => runDir(root, id)).toThrow();
+      await expect(registry.get(id)).rejects.toThrow();
+      await expect(registry.removeIfTerminal(id)).rejects.toThrow();
+    }
+    expect(existsSync(join(root, "runs"))).toBe(false);
+  });
+});

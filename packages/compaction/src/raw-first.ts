@@ -12,10 +12,13 @@
 //   - the capability-bound handle retrieves the complete recoverable original, and
 //     the compacted form is summary-first with that handle.
 //
-// W1-COMPACT publishes only the contract types and an honest stub; W2-RDC fills it.
+// The concrete store is the reference in-memory storage bound at the authenticated
+// receiver (`bindCompactionStore`); the real on-disk store wires in at composition
+// (W4-INT). Inputs are already credential-free admitted bytes — redaction happens
+// at the boundary in `redactor.ts` before capture (see `captureAdmitted`).
 
-import { unimplemented } from "./unimplemented.ts";
 import type { RawBytes, RawHandle, CaptureBinding, ReadAuthority, RunCapability } from "./types.ts";
+import type { Redactor, RedactionOutcome } from "./redactor.ts";
 
 /**
  * The atomic raw-first capture (spec 13.2): the admitted raw bytes together with
@@ -37,21 +40,41 @@ export interface Capture {
  * When no smaller form is produced the projection falls back to the raw.
  */
 export interface Projection {
-  /**
-   * The summary-first projected bytes. Invariant (enforced by the W2-RDC
-   * implementation): `bytes.byteLength <= capture.raw.byteLength`.
-   */
+  /** The summary-first projected bytes. Invariant: `bytes.byteLength <= raw.byteLength`. */
   readonly bytes: RawBytes;
   /** The capability-bound handle to the complete recoverable original. */
   readonly handle: RawHandle;
   /** True when a smaller transform was produced; false when it fell back to raw. */
   readonly compacted: boolean;
+  /** The result's exit code, preserved in full when the capture carried one. */
+  readonly exitCode?: number;
+}
+
+/**
+ * A pure summary-first transform over admitted raw bytes. It may shrink the raw;
+ * the store guarantees the raw-first invariants around it (fall back to raw when a
+ * transform throws or is not smaller; never emit more than the raw).
+ */
+export type Projector = (raw: RawBytes) => RawBytes;
+
+/** Per-call compaction options (spec 13.2). */
+export interface CompactOptions {
+  /** A custom summary-first projector for this call; default elides the middle. */
+  readonly projector?: Projector;
+  /**
+   * Keep the raw in full regardless of size (house style: failures and their
+   * output are never compacted). Set for a failed result.
+   */
+  readonly keepInFull?: boolean;
+  /** The result's exit code, preserved verbatim into the projection. */
+  readonly exitCode?: number;
 }
 
 /**
  * The raw-first compaction store (spec 13.2). Pure interface; the concrete store
- * is injected at composition (W4-INT). Inputs are already credential-free admitted
- * bytes (redaction happens at the boundary in `redactor.ts` before capture).
+ * is bound at the authenticated receiver. Inputs are already credential-free
+ * admitted bytes (redaction happens at the boundary in `redactor.ts` before
+ * capture).
  */
 export interface CompactionStore {
   /**
@@ -65,7 +88,7 @@ export interface CompactionStore {
    * Produce the summary-first projection of a capture. Falls back to the raw when
    * a transform fails or is not smaller; never emits more than the raw (spec 13.2).
    */
-  compact(capture: Capture): Projection;
+  compact(capture: Capture, options?: CompactOptions): Projection;
 
   /**
    * Retrieve the complete recoverable original for a handle, bound to the run
@@ -74,29 +97,126 @@ export interface CompactionStore {
   open(handle: RawHandle): RawBytes;
 }
 
-/**
- * Honest W1-COMPACT stub: every method throws `unimplemented`. Wave 2 (W2-RDC)
- * replaces it with the real raw-first capture; composition (W4-INT) injects it.
- */
-export const unimplementedCompactionStore: CompactionStore = {
-  capture(_raw: RawBytes): Capture {
-    return unimplemented("CompactionStore.capture");
-  },
-  compact(_capture: Capture): Projection {
-    return unimplemented("CompactionStore.compact");
-  },
-  open(_handle: RawHandle): RawBytes {
-    return unimplemented("CompactionStore.open");
-  },
-};
-
 /** Trusted storage adapter. A handle permanently identifies a single producing binding. */
 export interface CaptureStorage extends Omit<CompactionStore, "capture"> {
   capture(raw: RawBytes, producer: CaptureBinding): Capture;
   producer(handle: RawHandle): CaptureBinding | undefined;
 }
 
-/** Bind at the authenticated receiver, before handing a store to a write or read site. */
+/** One observable storage operation, in order, for the durability/ordering proof. */
+export interface StorageEvent {
+  readonly seq: number;
+  readonly op: "store" | "open" | "compact";
+  readonly handle: string;
+}
+
+/** How the reference in-memory storage is configured. */
+export interface CaptureStorageOptions {
+  /** Default summary-first projector (overridable per `compact` call). */
+  readonly projector?: Projector;
+  /** Handle minting; default is a monotonic `raw-<n>`. */
+  readonly newHandle?: () => string;
+  /** An append-only operation log; capture records `store` before any projection. */
+  readonly events?: StorageEvent[];
+}
+
+const DEFAULT_HEAD = 512;
+const DEFAULT_TAIL = 256;
+const projectorEncoder = new TextEncoder();
+
+/** Default summary-first projector: keep the head and tail, elide the middle. */
+function defaultProjector(raw: RawBytes): RawBytes {
+  const marker = projectorEncoder.encode(`\n...[${raw.byteLength} bytes elided; full output via handle]...\n`);
+  if (raw.byteLength <= DEFAULT_HEAD + DEFAULT_TAIL + marker.byteLength) return raw;
+  const head = raw.subarray(0, DEFAULT_HEAD);
+  const tail = raw.subarray(raw.byteLength - DEFAULT_TAIL);
+  const out = new Uint8Array(head.byteLength + marker.byteLength + tail.byteLength);
+  out.set(head, 0);
+  out.set(marker, head.byteLength);
+  out.set(tail, head.byteLength + marker.byteLength);
+  return out;
+}
+
+function buildProjection(bytes: RawBytes, handle: RawHandle, compacted: boolean, exitCode?: number): Projection {
+  return exitCode === undefined ? { bytes, handle, compacted } : { bytes, handle, compacted, exitCode };
+}
+
+/**
+ * Apply the raw-first invariants around a projector (spec 13.2): a failed result
+ * keeps the raw in full; a transform that throws or is not smaller falls back to
+ * the raw; the projection is never larger than the raw and always carries both the
+ * handle and the preserved exit code.
+ */
+function projectCapture(capture: Capture, fallbackProjector: Projector, options: CompactOptions = {}): Projection {
+  const raw = capture.raw;
+  const exitCode = options.exitCode;
+  if (options.keepInFull) return buildProjection(raw, capture.handle, false, exitCode);
+
+  const projector = options.projector ?? fallbackProjector;
+  let candidate: RawBytes;
+  try {
+    candidate = projector(raw);
+  } catch {
+    candidate = raw; // transform failed -> fall back to the raw
+  }
+  if (candidate.byteLength >= raw.byteLength) {
+    // not smaller (or larger) -> keep the raw; never emit more than the raw
+    return buildProjection(raw, capture.handle, false, exitCode);
+  }
+  return buildProjection(candidate, capture.handle, true, exitCode);
+}
+
+/**
+ * The reference raw-first storage (spec 13.2), offline and deterministic. Capture
+ * stores a stable copy and mints the handle in one operation and records a `store`
+ * event before any projection can be published; the real on-disk store wires in at
+ * composition (W4-INT). The trusted storage layer does not itself gate reads — the
+ * run-capability check lives at the receiver in {@link bindCompactionStore}.
+ */
+export function createInMemoryCaptureStorage(options: CaptureStorageOptions = {}): CaptureStorage {
+  const store = new Map<string, { raw: RawBytes; producer: CaptureBinding }>();
+  const fallbackProjector = options.projector ?? defaultProjector;
+  const events = options.events;
+  let seq = 0;
+  let counter = 0;
+  const newHandle = options.newHandle ?? (() => `raw-${(counter += 1)}`);
+
+  function record(op: StorageEvent["op"], handle: string): void {
+    if (events) events.push({ seq: (seq += 1), op, handle });
+  }
+
+  return {
+    capture(raw: RawBytes, producer: CaptureBinding): Capture {
+      // One operation: durable store + handle creation, before any projection.
+      const stored = raw.slice();
+      const handle: RawHandle = { handle: newHandle() };
+      store.set(handle.handle, { raw: stored, producer: structuredClone(producer) });
+      record("store", handle.handle);
+      return { producer: structuredClone(producer), handle, raw: stored };
+    },
+    open(handle: RawHandle): RawBytes {
+      const entry = store.get(handle.handle);
+      if (!entry) throw new Error("raw handle not found");
+      record("open", handle.handle);
+      return entry.raw.slice();
+    },
+    producer(handle: RawHandle): CaptureBinding | undefined {
+      const entry = store.get(handle.handle);
+      return entry ? structuredClone(entry.producer) : undefined;
+    },
+    compact(capture: Capture, compactOptions?: CompactOptions): Projection {
+      record("compact", capture.handle.handle);
+      return projectCapture(capture, fallbackProjector, compactOptions);
+    },
+  };
+}
+
+/**
+ * Bind at the authenticated receiver, before handing a store to a write or read
+ * site. Every lookup re-checks the current read authority against the capture's
+ * durable provenance (spec 13.1: "Every handle lookup is bound to the run
+ * capability"), so a narrowed grant refuses a handle a broad grant could read.
+ */
 export function bindCompactionStore(
   storage: CaptureStorage, producer: CaptureBinding, capability: RunCapability, authority: ReadAuthority,
 ): CompactionStore {
@@ -109,14 +229,30 @@ export function bindCompactionStore(
     return stored;
   }
   return {
-    capture(raw) { return storage.capture(raw, structuredClone(origin)); },
-    compact(capture) {
+    capture(raw) {
+      return storage.capture(raw, structuredClone(origin));
+    },
+    compact(capture, options) {
       const stored = authorize(capture.handle);
-      return storage.compact({ producer: stored, handle: capture.handle, raw: storage.open(capture.handle) });
+      return storage.compact({ producer: stored, handle: capture.handle, raw: storage.open(capture.handle) }, options);
     },
     open(handle) {
       authorize(handle);
       return storage.open(handle);
     },
   };
+}
+
+/**
+ * The raw-capture boundary (spec 13.1 + 13.2): redact the raw stream to its
+ * credential-free admitted bytes, then capture them. Capture happens only on a
+ * safe admission, so a credential never reaches storage. On a projection failure
+ * the outcome is a typed error or, where authorized, an opaque reference — never
+ * the raw secret.
+ */
+export function captureAdmitted(store: CompactionStore, redactor: Redactor, raw: RawBytes): RedactionOutcome<Capture> {
+  const admission = redactor.project(raw, "raw-capture");
+  if (admission.kind === "admitted") return { kind: "admitted", value: store.capture(admission.value) };
+  if (admission.kind === "reference") return { kind: "reference", handle: admission.handle };
+  return { kind: "error", error: admission.error };
 }

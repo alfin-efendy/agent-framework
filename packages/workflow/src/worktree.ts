@@ -242,6 +242,44 @@ export class WorktreeManager {
   }
 
   /**
+   * The absolute paths changed in the worktree against its index/HEAD, including
+   * untracked and renamed files (both sides). Phase 1 reads these at settlement so
+   * out-of-worktree writes are caught even if a lower layer failed open (spec
+   * section 7.1). Driven through the injected git seam to stay offline-testable.
+   */
+  async changedPaths(worktreePath: string): Promise<string[]> {
+    const root = path.resolve(worktreePath);
+    const result = await this.git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreePath);
+    if (result.code !== 0) {
+      throw new Error(`git status failed (code ${result.code}): ${result.stderr || result.stdout}`);
+    }
+    const fields = result.stdout.split("\0");
+    const changed: string[] = [];
+    for (let i = 0; i < fields.length; i++) {
+      const entry = fields[i];
+      if (!entry || entry.length < 4) continue;
+      const status = entry.slice(0, 2);
+      const relative = entry.slice(3);
+      // A rename or copy records the original path as the following NUL field.
+      if (status[0] === "R" || status[0] === "C" || status[1] === "R" || status[1] === "C") {
+        const original = fields[++i];
+        if (original) changed.push(path.resolve(root, original));
+      }
+      changed.push(path.resolve(root, relative));
+    }
+    return changed;
+  }
+
+  /**
+   * Settlement-time confinement: confirm every change is under the worktree.
+   * Returns the offending out-of-worktree paths (empty when fully confined).
+   */
+  async assertSettlementConfined(worktreePath: string): Promise<{ confined: boolean; offending: string[] }> {
+    const offending = WorktreeManager.assertWritesConfined(worktreePath, await this.changedPaths(worktreePath));
+    return { confined: offending.length === 0, offending };
+  }
+
+  /**
    * Report whether a worktree is clean (no untracked or modified paths). A dirty
    * worktree is never force-removed; its state is preserved for inspection.
    */

@@ -20,6 +20,9 @@ import {
   type DriverContext,
   type Settlement,
 } from "../src/index.ts";
+import { verifyCommitReceipt } from "../src/effect-verifier.ts";
+import { fullDiffDigestOf } from "../src/journal/verified-object.ts";
+import type { CommitReceipt } from "../src/contracts/commit-service.ts";
 import { freshWorkRoot } from "./helpers.ts";
 
 const HOST_OS = process.platform === "win32" ? "windows" : "linux";
@@ -336,5 +339,57 @@ describe("effect-receipt verification in a real Git repository", () => {
     expect(recordsOfKind(records, "settle").filter(record => Object.hasOwn(record, "value"))).toEqual([]);
     expect(existsSync(path.join(receiptDir, "run-ev-call-0.json"))).toBe(false);
     expect(existsSync(path.join(receiptDir, "run-ev-call-999.json"))).toBe(false);
+  }, 30_000);
+});
+
+// The trusted-side verification of a supervisor commit receipt (section 7.4): it
+// is derived entirely from the repository and the receipt, never from any
+// worker-supplied field. It closes the §7.1 gap the Phase-0 settlement path left.
+describe("trusted commit-receipt verification (section 7.4)", () => {
+  const digestOf = (value: unknown) => "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+  async function stageCandidate(label: string): Promise<{ repoDir: string; receipt: CommitReceipt; base: string; candidateId: string }> {
+    const workRoot = freshWorkRoot(label);
+    const repoDir = initRepo(workRoot);
+    const base = git(["rev-parse", "HEAD"], repoDir).stdout;
+    const checkout = path.join(workRoot, "assigned-checkout");
+    expect(git(["worktree", "add", "-b", "assigned", checkout, base], repoDir).code).toBe(0);
+    writeFileSync(path.join(checkout, "answer.txt"), "four\n");
+    expect(git(["add", "-A"], checkout).code).toBe(0);
+    expect(git(["commit", "-m", "candidate"], checkout).code).toBe(0);
+    const candidateId = git(["rev-parse", "assigned"], repoDir).stdout;
+    const tree = git(["rev-parse", "assigned^{tree}"], repoDir).stdout;
+    const evidence = { checked: "answer.txt" };
+    const receipt: CommitReceipt = {
+      runId: "run-ev", opId: "run-ev-op0", attemptId: "run-ev-at0", branch: "assigned", candidateId, tree, expectedBase: base,
+      scopeDigest: digestOf([{ path: "answer.txt", kinds: ["add"] }]), fullDiffDigest: fullDiffDigestOf(repoDir, base, candidateId),
+      payloadDigest: digestOf("four"), checker: { id: "check-answer", revision: 1, digest: digestOf("checker") },
+      checkerOutcome: { outcome: "pass", exitCode: 0, evidence, evidenceDigest: digestOf(evidence) },
+    };
+    return { repoDir, receipt, base, candidateId };
+  }
+
+  function git2() { return new RealGitRunner(); }
+
+  test("accepts a published receipt that matches the retained object and the current ref tip", async () => {
+    const { repoDir, receipt } = await stageCandidate("receipt-ok");
+    expect(await verifyCommitReceipt(git2(), repoDir, receipt, true)).toEqual({ ok: true });
+  }, 30_000);
+
+  test("rejects a tampered diff, tree, failing outcome, or evidence digest — each derived, not trusted", async () => {
+    const { repoDir, receipt } = await stageCandidate("receipt-tamper");
+    const check = async (bad: CommitReceipt) => (await verifyCommitReceipt(git2(), repoDir, bad, true)).ok;
+    expect(await check({ ...receipt, fullDiffDigest: digestOf("tampered") })).toBe(false);
+    expect(await check({ ...receipt, tree: "0".repeat(40) })).toBe(false);
+    expect(await check({ ...receipt, checkerOutcome: { ...receipt.checkerOutcome, outcome: "fail" as never } })).toBe(false);
+    expect(await check({ ...receipt, checkerOutcome: { ...receipt.checkerOutcome, evidenceDigest: digestOf("other") } })).toBe(false);
+  }, 30_000);
+
+  test("rejects a published receipt whose assigned ref no longer points at the candidate", async () => {
+    const { repoDir, receipt, base } = await stageCandidate("receipt-moved");
+    expect(git(["update-ref", "refs/heads/assigned", base, receipt.candidateId], repoDir).code).toBe(0);
+    expect((await verifyCommitReceipt(git2(), repoDir, receipt, true)).ok).toBe(false);
+    // Without the published tip requirement, the retained object still verifies.
+    expect(await verifyCommitReceipt(git2(), repoDir, receipt, false)).toEqual({ ok: true });
   }, 30_000);
 });

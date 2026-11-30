@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CheckerReceipt } from "./drivers/types.ts";
+import type { CommitReceipt } from "./contracts/commit-service.ts";
 import { isFullCommitId, type GitRunner } from "./worktree.ts";
 
 export interface EffectEvidence {
@@ -105,4 +106,66 @@ export async function verifyEffectReceipt(
       artifactPath,
     },
   };
+}
+
+function receiptDigest(value: unknown): string {
+  return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/** A trusted-side verification of a supervisor commit receipt (section 7.4). */
+export type CommitReceiptVerification =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Verify a supervisor-issued `CommitReceipt` entirely against the trusted
+ * repository and the receipt itself — never against any worker-supplied field
+ * (spec section 7.4, the §7.1 gap this closes). It confirms the candidate is a
+ * single-parent child of the expected base with the receipt's tree, that the full
+ * base-to-candidate diff matches the receipt's digest, that the receipt's checker
+ * evidence digest was derived from its own evidence, and — when `published` — that
+ * the assigned branch points at exactly the candidate. The checker outcome is read
+ * from the receipt the trusted side wrote; a worker never contributes to it.
+ */
+export async function verifyCommitReceipt(
+  git: GitRunner,
+  repoDir: string,
+  receipt: CommitReceipt,
+  published: boolean,
+): Promise<CommitReceiptVerification> {
+  if (!isFullCommitId(receipt.candidateId) || !isFullCommitId(receipt.expectedBase) || !isFullCommitId(receipt.tree)) {
+    return { ok: false, reason: "the receipt must use full object ids" };
+  }
+  if (receipt.checkerOutcome.outcome !== "pass" || receipt.checkerOutcome.exitCode !== 0) {
+    return { ok: false, reason: "only a passing, exit-zero checker outcome issues a receipt" };
+  }
+  if (receiptDigest(receipt.checkerOutcome.evidence) !== receipt.checkerOutcome.evidenceDigest) {
+    return { ok: false, reason: "the checker evidence digest was not derived from its evidence" };
+  }
+  try {
+    const identity = await git.run(["show", "-s", "--format=%T %P", receipt.candidateId, "--"], repoDir);
+    if (identity.code !== 0 || identity.stdout.trim() !== `${receipt.tree} ${receipt.expectedBase}`) {
+      return { ok: false, reason: "the candidate is not a single-parent child of the expected base with the receipt's tree" };
+    }
+    const diff = await git.run(
+      ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", receipt.expectedBase, receipt.candidateId, "--"],
+      repoDir,
+    );
+    if (diff.code !== 0 || !diff.stdoutBytes) {
+      return { ok: false, reason: "Git could not read the candidate diff as bytes" };
+    }
+    if ("sha-256:" + createHash("sha256").update(diff.stdoutBytes).digest("hex") !== receipt.fullDiffDigest) {
+      return { ok: false, reason: "the candidate diff differs from the receipt's full-diff digest" };
+    }
+    if (published) {
+      const ref = `refs/heads/${receipt.branch}`;
+      const tip = await git.run(["show-ref", "--hash", "--verify", ref], repoDir);
+      if (tip.code !== 0 || tip.stdout.trim() !== receipt.candidateId) {
+        return { ok: false, reason: "the assigned branch does not point at the verified candidate" };
+      }
+    }
+  } catch {
+    return { ok: false, reason: "Git verification could not complete" };
+  }
+  return { ok: true };
 }

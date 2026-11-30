@@ -154,6 +154,32 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     expect(await manager.remove(repoDir, checkout)).toBe(true);
   }, 30_000);
 
+  test("settlement-time confinement reads the actual changed paths and confirms containment", async () => {
+    const { repoDir } = initRepo();
+    const manager = new WorktreeManager(new RealGitRunner());
+    const worktreesRoot = mkdtempSync(path.join(suitesRoot(), "real-wt-"));
+    const created = await manager.create({ runId: "run-1", task: "main", repoDir, worktreesRoot, owner: "run-1" });
+    const checkout = created.binding.path;
+
+    // A clean worktree has no changed paths and is trivially confined.
+    expect(await manager.changedPaths(checkout)).toEqual([]);
+    expect((await manager.assertSettlementConfined(checkout)).confined).toBe(true);
+
+    // A new and a renamed file are both reported, as absolute paths under the worktree.
+    writeFileSync(path.join(checkout, "created.txt"), "new\n", "utf8");
+    execFileSync("git", ["mv", "README.md", "RENAMED.md"], { cwd: checkout, stdio: "ignore" });
+    execFileSync("git", ["add", "-A"], { cwd: checkout, stdio: "ignore" });
+    const changed = await manager.changedPaths(checkout);
+    const relative = changed.map((abs) => path.relative(checkout, abs).replaceAll("\\", "/")).sort();
+    expect(relative).toContain("created.txt");
+    expect(relative).toContain("RENAMED.md");
+    for (const abs of changed) expect(path.isAbsolute(abs)).toBe(true);
+
+    const settlement = await manager.assertSettlementConfined(checkout);
+    expect(settlement.confined).toBe(true);
+    expect(settlement.offending).toEqual([]);
+  }, 30_000);
+
   test("rejects an altered binding or a different checkout at the recorded path", async () => {
     const { repoDir } = initRepo();
     const manager = new WorktreeManager(new RealGitRunner());

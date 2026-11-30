@@ -8,34 +8,56 @@ function git(repository: string, ...args: string[]): Buffer {
   });
 }
 
-/** Idempotent recovery also handles a crash between update-ref and the JSONL fsync. */
-export function promoteCandidate(repository: string, receipt: CommitReceipt): void {
-  const ref = "refs/heads/" + receipt.branch;
-  git(repository, "check-ref-format", ref);
-  const tip = git(repository, "show-ref", "--verify", "--hash", ref).toString().trim();
-  if (tip !== receipt.candidateId) git(repository, "update-ref", ref, receipt.candidateId, receipt.expectedBase);
+/** The full base-to-candidate diff bytes (the exact bytes `fullDiffDigest` covers). */
+export function candidateFullDiff(repository: string, base: string, commit: string): Buffer {
+  return git(repository, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", base, commit, "--");
 }
 
-/** Verify immutable Git evidence and, for a published effect, the exact current tip. */
-export function inspectCandidate(
-  repository: string, assignment: OperationAssignment, candidate: CandidateCapture, receipted: boolean, published: boolean,
-): void {
-  const inspect = (...args: string[]) => git(repository, ...args);
+/** The digest over the full base-to-candidate diff bytes. */
+export function fullDiffDigestOf(repository: string, base: string, commit: string): string {
+  return "sha-256:" + createHash("sha256").update(candidateFullDiff(repository, base, commit)).digest("hex");
+}
+
+/**
+ * Verify the candidate's immutable identity: exactly one parent (the expected
+ * base), the recorded tree, and a full base-to-candidate diff that matches its
+ * checkpoint. Throws on any mismatch. (Scope is a separate, later check: a
+ * captured candidate may be integrity-sound yet out of its assigned scope.)
+ */
+export function checkCandidateIntegrity(repository: string, candidate: CandidateCapture): void {
   const { expectedBase: base, candidateId: commit } = candidate;
-  const identity = inspect("show", "-s", "--format=%T %P", commit, "--").toString().trim();
+  const identity = git(repository, "show", "-s", "--format=%T %P", commit, "--").toString().trim();
   if (identity !== candidate.tree + " " + base) throw new Error("Candidate tree or single parent differs");
-  const diff = inspect("diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", base, commit, "--");
-  if ("sha-256:" + createHash("sha256").update(diff).digest("hex") !== candidate.fullDiffDigest) {
+  if (fullDiffDigestOf(repository, base, commit) !== candidate.fullDiffDigest) {
     throw new Error("Candidate full diff differs from its checkpoint");
   }
-  // A captured but unchecked candidate may be out of scope. Only passing receipts authorize its diff.
-  if (!receipted) return;
-  const raw = inspect("diff", "--raw", "--no-abbrev", "-z", "--no-ext-diff", "--no-textconv", "--find-renames", base, commit, "--");
+}
+
+/** One change in the candidate diff that the assignment does not permit. */
+export interface ScopeViolation {
+  readonly path: string | undefined;
+  readonly kind: ChangeKind;
+}
+
+/**
+ * Return every change in the full base-to-candidate diff that the operation's
+ * permitted paths and kinds do not allow — both sides of renames, deletions, new
+ * files, modes and link types. An empty list means the whole candidate is in
+ * scope; any entry (an unexpected file included) denies the whole candidate
+ * (spec section 7.4). This does not throw for an out-of-scope change; it reports
+ * it. An unparseable raw-diff line still throws, as the diff is corrupt.
+ */
+export function scopeViolations(
+  repository: string, assignment: OperationAssignment, candidate: CandidateCapture,
+): ScopeViolation[] {
+  const { expectedBase: base, candidateId: commit } = candidate;
+  const raw = git(repository, "diff", "--raw", "--no-abbrev", "-z", "--no-ext-diff", "--no-textconv", "--find-renames", base, commit, "--");
   const fields = new TextDecoder("utf-8", { fatal: true }).decode(raw).split("\0");
   const permitted = new Map(assignment.permitted.map(p => [p.path, p.kinds]));
-  function check(path: string | undefined, kind: ChangeKind): void {
-    if (!path || !permitted.get(path)?.includes(kind)) throw new Error("Candidate changes exceed the assigned scope");
-  }
+  const violations: ScopeViolation[] = [];
+  const check = (path: string | undefined, kind: ChangeKind): void => {
+    if (!path || !permitted.get(path)?.includes(kind)) violations.push({ path, kind });
+  };
   for (let i = 0; i < fields.length - 1;) {
     const entry = /^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([ADMRT])\d*$/.exec(fields[i++]!);
     if (!entry) throw new Error("Unsupported Git change in candidate");
@@ -53,10 +75,40 @@ export function inspectCandidate(
     if (oldMode === "120000") check(oldPath, "symlink");
     if (newMode === "120000") check(newPath, "symlink");
   }
+  return violations;
+}
+
+/** The current tip of the assigned branch, or undefined when the ref is absent. */
+export function assignedRefTip(repository: string, branch: string): string | undefined {
+  const ref = "refs/heads/" + branch;
+  git(repository, "check-ref-format", ref);
+  try {
+    return git(repository, "show-ref", "--verify", "--hash", ref).toString().trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Idempotent recovery also handles a crash between update-ref and the JSONL fsync. */
+export function promoteCandidate(repository: string, receipt: CommitReceipt): void {
+  const ref = "refs/heads/" + receipt.branch;
+  git(repository, "check-ref-format", ref);
+  const tip = git(repository, "show-ref", "--verify", "--hash", ref).toString().trim();
+  if (tip !== receipt.candidateId) git(repository, "update-ref", ref, receipt.candidateId, receipt.expectedBase);
+}
+
+/** Verify immutable Git evidence and, for a published effect, the exact current tip. */
+export function inspectCandidate(
+  repository: string, assignment: OperationAssignment, candidate: CandidateCapture, receipted: boolean, published: boolean,
+): void {
+  checkCandidateIntegrity(repository, candidate);
+  // A captured but unchecked candidate may be out of scope. Only passing receipts authorize its diff.
+  if (!receipted) return;
+  if (scopeViolations(repository, assignment, candidate).length > 0) {
+    throw new Error("Candidate changes exceed the assigned scope");
+  }
   if (published) {
-    const ref = "refs/heads/" + assignment.branch;
-    inspect("check-ref-format", ref);
-    const tip = inspect("show-ref", "--verify", "--hash", ref).toString().trim();
-    if (tip !== commit) throw new Error("Assigned ref does not point to the verified candidate");
+    const tip = assignedRefTip(repository, assignment.branch);
+    if (tip !== candidate.candidateId) throw new Error("Assigned ref does not point to the verified candidate");
   }
 }

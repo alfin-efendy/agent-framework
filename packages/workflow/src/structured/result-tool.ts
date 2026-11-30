@@ -20,7 +20,9 @@
 
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { makeErrorEnvelope } from "@afw/mcp-kit";
 import { assertAuthorSchemaValid, validateAgainstAuthorSchema } from "./author-schema.ts";
+import { rungFailure, type RungSettlement } from "./native.ts";
 import type { AttemptBinding, ResultToolReceipt } from "../drivers/types.ts";
 import type { BrokeredMount, McpBrokerTransport } from "../contracts/broker.ts";
 
@@ -185,4 +187,81 @@ export class ResultToolSession {
       return this.invalid;
     }
   }
+}
+
+/**
+ * Settle the run/step/attempt-scoped **result-tool** rung (spec 3.2, 7.5) into the
+ * transport-agnostic `RungSettlement`. The driver drives its own wire — the
+ * non-consuming `tools/list` callability probe, then either the brokered mount's
+ * accepted submission or a direct reply envelope — and hands the result here. This
+ * core makes the section 3.2 decision and NEVER downgrades to text:
+ *   - the tool is not callable (the LIVE probe is authoritative, so a contradictory
+ *     `session/new` advertisement cannot rescue it) → failure `result-tool-absent`;
+ *   - no submission arrived (assistant text only, even text that looks like JSON) →
+ *     failure `result-tool-missing-submission`;
+ *   - the submission was rejected (a stale/superseded attempt, a second submission,
+ *     or an invalid inner result) → failure (`result-invalid` when the schema
+ *     rejected it, else `result-tool-rejected-submission`);
+ *   - the single matching submission was accepted → success carrying the value AND
+ *     the attempt-bound receipt.
+ * Every failure carries no receipt and no value: a missing required receipt is a
+ * failure on the `result-tool` source, never a text success.
+ */
+export function settleResultToolRung(input: {
+  /** Whether the live callability probe found the tool. */
+  readonly callable: boolean;
+  /** The submission outcome, or `undefined` when no submission arrived. */
+  readonly submission: SubmitResult | undefined;
+  /** The native/ACP session id, when the transport exposes one. */
+  readonly nativeSessionId?: string;
+}): RungSettlement {
+  const source = "result-tool" as const;
+  if (!input.callable) {
+    return rungFailure(
+      source,
+      makeErrorEnvelope({
+        code: "result-tool-absent",
+        message:
+          "the live callability probe did not find the run-scoped result tool, but the " +
+          "capability record requires it; the attempt fails rather than scraping text",
+        remediation:
+          "inject the result tool in session/new and confirm it is callable before the prompt",
+        retriable: true,
+      }),
+      input.nativeSessionId,
+    );
+  }
+  if (input.submission === undefined) {
+    return rungFailure(
+      source,
+      makeErrorEnvelope({
+        code: "result-tool-missing-submission",
+        message:
+          "the attempt produced no result-tool submission; text is never accepted in place " +
+          "of the tool submission on the tool rung",
+        remediation: "have the agent call the result tool with the outer envelope",
+        retriable: true,
+      }),
+      input.nativeSessionId,
+    );
+  }
+  if (!input.submission.accepted) {
+    return rungFailure(
+      source,
+      makeErrorEnvelope({
+        code: input.submission.code ?? "result-tool-rejected-submission",
+        message: `the result-tool submission was rejected: ${input.submission.reason}`,
+        remediation: "submit exactly once with the current attempt's binding",
+        retriable: true,
+      }),
+      input.nativeSessionId,
+    );
+  }
+  return {
+    outcome: "value",
+    outputSource: source,
+    value: input.submission.result,
+    resultToolReceipt: input.submission.receipt,
+    ...(input.nativeSessionId ? { nativeSessionId: input.nativeSessionId } : {}),
+  };
 }

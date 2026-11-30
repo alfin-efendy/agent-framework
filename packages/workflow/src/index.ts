@@ -266,3 +266,85 @@ export { RealGitRunner, RealClaudeTransport, TransportBoundaryError } from "./tr
 
 export { WorkerBroker, JournalAdmissionStore, SharedAdmissionAuthority, replayBudgetObservations } from "./contracts/index.ts";
 export { prepareOperationRecovery, lookupRecordedOperation, readOperationLookup } from "./drivers/operation-recovery.ts";
+
+// --- Wave 2 runtime core ------------------------------------------------------
+
+// Budget ledger: the two contracts, atomic tree/turn admission, ordered observations.
+export {
+  BudgetLedger,
+  standaloneLedger,
+  workflowCompatibleLedger,
+  RunTopology,
+  MemoryAdmissionStore,
+  sourceReading,
+  trustedSourceAdapter,
+  BudgetRefusalError,
+} from "./budget/index.ts";
+export type {
+  BudgetReport,
+  LedgerConfig,
+  MemoryAdmissionStoreInit,
+  SourceReadingOptions,
+} from "./budget/index.ts";
+
+// IPC: the authenticated same-user local control channel + run-registry wiring.
+export {
+  FrameDecoder,
+  localPeer,
+  localUser,
+  serveFramedRequest,
+  createInProcessServer,
+} from "./ipc/index.ts";
+export type {
+  IpcFrame,
+  ServerAuthenticator,
+  RequestLink,
+  InProcessServer,
+  InProcessServerConfig,
+  InProcessClientOptions,
+} from "./ipc/index.ts";
+
+// Supervisor-owned commit service + trusted-side writer verification.
+export { SupervisorCommitService } from "./commit-service.ts";
+export { TrustedWriterVerification } from "./writer-verification.ts";
+export {
+  ProcessCheckerRunner,
+  evidenceDigest,
+  passResult,
+  failResult,
+  unverifiedResult,
+} from "./checker-runner.ts";
+export type {
+  CheckerRunner,
+  CheckerInvocation,
+  CheckerResult,
+  CheckerResolution,
+  ProcessCheckerOptions,
+} from "./checker-runner.ts";
+
+// Journal logical identities + strict-prefix replay + crash recovery.
+export {
+  logicalCallIdentity,
+  childPath,
+  effectIdentity,
+  assignGroupPositions,
+  orderBySequence,
+} from "./journal/identities.ts";
+export type {
+  GroupPosition,
+  LogicalPosition,
+  SequenceEntry,
+} from "./journal/identities.ts";
+export {
+  planReplay,
+  budgetObservationsInOrder,
+  replayBudget,
+  recoverWrittenEffect,
+} from "./journal/replay.ts";
+export type {
+  CurrentCall,
+  ReusedCall,
+  ReplayPlan,
+  EffectRecovery,
+  RecoveryContext,
+} from "./journal/replay.ts";

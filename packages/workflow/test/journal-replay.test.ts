@@ -22,6 +22,13 @@ import {
   type RunRequest,
 } from "../src/index.ts";
 import type { JournalRecord } from "@afw/schemas";
+import {
+  logicalCallIdentity, childPath, effectIdentity, assignGroupPositions, orderBySequence,
+} from "../src/journal/identities.ts";
+import {
+  planReplay, budgetObservationsInOrder, replayBudget, recoverWrittenEffect,
+  type CurrentCall,
+} from "../src/journal/replay.ts";
 
 const HOST_OS = process.platform === "win32" ? "windows" : "linux";
 
@@ -429,5 +436,227 @@ describe("journal and strict-prefix replay", () => {
     const reconciles = recordsOfKind(journalOf(harness.workRoot, replay.runId), "reconcile");
     expect(reconciles.length).toBe(1);
     expect(reconciles[0]!.resolution).toBe("blocked");
+  });
+});
+
+// The standalone logical-identity and strict-prefix replay engine (spec section
+// 6.1), exercised as pure functions over hand-built tagged journals — no git, no
+// supervisor, so the reuse plan and the F41 crash-recovery decision are
+// deterministic and offline.
+
+describe("logical identities (section 6.1)", () => {
+  test("a call identity is deterministic and distinguishes positions, groups and occurrences", () => {
+    const a = logicalCallIdentity({ parentPath: "root", callSite: "0", occurrence: 0 });
+    expect(logicalCallIdentity({ parentPath: "root", callSite: "0", occurrence: 0 })).toBe(a);
+    expect(logicalCallIdentity({ parentPath: "root", callSite: "1", occurrence: 0 })).not.toBe(a);
+    expect(logicalCallIdentity({ parentPath: "root", callSite: "0", occurrence: 1 })).not.toBe(a);
+    const grouped = logicalCallIdentity({ parentPath: "root", callSite: "0", group: { kind: "parallel", index: 2 }, occurrence: 0 });
+    expect(grouped).not.toBe(a);
+    const pipeline = logicalCallIdentity({ parentPath: "root", callSite: "0", group: { kind: "pipeline", index: 1, stage: 3 }, occurrence: 0 });
+    expect(pipeline).toContain("pipeline:1:3");
+  });
+
+  test("a one-level child descent and the effect identity bind their position and generation", () => {
+    const parent = effectIdentity("run-1", { parentPath: "root", callSite: "0", occurrence: 0 }, 0);
+    const descent = childPath(parent, "0", 0);
+    const childId = logicalCallIdentity({ parentPath: descent, callSite: "0", occurrence: 0 });
+    expect(childId.startsWith("child-")).toBe(true);
+    // The descent is deterministic for the same parent, site and occurrence.
+    expect(childPath(parent, "0", 0)).toBe(descent);
+    expect(childPath(parent, "0", 1)).not.toBe(descent);
+    // A new authorization (a distinct generation) yields a distinct effect identity.
+    const gen0 = effectIdentity("run-1", { parentPath: "root", callSite: "0", occurrence: 0 }, 0);
+    const gen1 = effectIdentity("run-1", { parentPath: "root", callSite: "0", occurrence: 0 }, 1);
+    expect(gen0).not.toBe(gen1);
+  });
+
+  test("group positions are assigned in input order and a sequence rejects duplicate orders", () => {
+    expect(assignGroupPositions(3)).toEqual([0, 1, 2]);
+    expect(orderBySequence([{ callIdentity: "b", order: 1 }, { callIdentity: "a", order: 0 }]).map(e => e.callIdentity)).toEqual(["a", "b"]);
+    expect(() => orderBySequence([{ callIdentity: "a", order: 0 }, { callIdentity: "b", order: 0 }])).toThrow(/duplicate/);
+  });
+
+  test("a bad segment or occurrence is rejected", () => {
+    expect(() => logicalCallIdentity({ parentPath: "root", callSite: "a/b", occurrence: 0 })).toThrow();
+    expect(() => logicalCallIdentity({ parentPath: "root", callSite: "0", occurrence: -1 })).toThrow();
+  });
+});
+
+const DIGEST_A = "sha-256:" + "a".repeat(64);
+const DIGEST_B = "sha-256:" + "b".repeat(64);
+const COMMIT = (c: string) => c.repeat(40);
+
+function dispatchRow(opts: {
+  call: string; inputDigest: string; order: number; base?: string; driverVersion?: string; writer?: boolean;
+}): JournalRecord {
+  const opId = `op-${opts.call}`;
+  return {
+    kind: "dispatch", format: "afw-journal/phase-1", runId: "run-x", opId, attemptId: `at-${opts.call}`,
+    callIdentity: opts.call, effectIdentity: `eff-${opts.call}`, driver: "fake", driverVersion: opts.driverVersion ?? "1",
+    route: "local", model: "m", effort: "low", prompt: "p", options: {}, attachments: [],
+    worktree: { path: "w", owner: "run-x", baseCommit: opts.base ?? COMMIT("c") }, resolvedGrant: {},
+    outputSource: "text", deadlineAt: 0, admissionOrder: opts.order, inputDigest: opts.inputDigest,
+    ...(opts.writer ? { assignment: { branch: "assigned" } } : {}),
+  } as unknown as JournalRecord;
+}
+function settleRow(call: string, order: number, value: unknown, sideEffect = "none"): JournalRecord {
+  return {
+    kind: "settle", format: "afw-journal/phase-1", runId: "run-x", opId: `op-${call}`, attemptId: `at-${call}`,
+    outputSource: "text", settlementOrder: order, usage: {}, sideEffect, value,
+  } as unknown as JournalRecord;
+}
+function publicationRow(call: string, candidateId: string): JournalRecord {
+  return {
+    kind: "publication", format: "afw-journal/phase-1", runId: "run-x", opId: `op-${call}`, attemptId: `at-${call}`,
+    branch: "assigned", candidateId,
+  } as unknown as JournalRecord;
+}
+function current(call: string, inputDigest: string, base = COMMIT("c"), driverVersion = "1"): CurrentCall {
+  return { callIdentity: call, inputDigest, driver: "fake", driverVersion, worktreeBase: base };
+}
+
+describe("strict-prefix replay plan (section 6.1)", () => {
+  const records: JournalRecord[] = [
+    dispatchRow({ call: "A", inputDigest: DIGEST_A, order: 0 }),
+    settleRow("A", 0, "a"),
+    dispatchRow({ call: "B", inputDigest: DIGEST_B, order: 1 }),
+    settleRow("B", 1, "b"),
+  ];
+
+  test("identical inputs reuse the whole prefix in recorded settlement order", () => {
+    const plan = planReplay(records, [current("A", DIGEST_A), current("B", DIGEST_B)]);
+    expect(plan.firstDivergenceCallIdentity).toBeUndefined();
+    expect(plan.settlementOrder).toEqual(["A", "B"]);
+    expect(plan.reusable.map(r => r.value)).toEqual(["a", "b"]);
+    expect(plan.blockedOps).toEqual([]);
+  });
+
+  test("a changed later position ends reuse there; the unchanged earlier reader is still reused", () => {
+    const plan = planReplay(records, [current("A", DIGEST_A), current("B", "sha-256:" + "9".repeat(64))]);
+    expect(plan.firstDivergenceCallIdentity).toBe("B");
+    expect(plan.settlementOrder).toEqual(["A"]);
+  });
+
+  test("a changed driver version or worktree base ends reuse (never reuse another execution's result)", () => {
+    expect(planReplay(records, [current("A", DIGEST_A, COMMIT("c"), "9.9.9")]).firstDivergenceCallIdentity).toBe("A");
+    expect(planReplay(records, [current("A", DIGEST_A, COMMIT("f"))]).firstDivergenceCallIdentity).toBe("A");
+  });
+
+  test("a changed earlier position invalidates the whole suffix, and a committed writer in it blocks", () => {
+    const withWriter: JournalRecord[] = [
+      dispatchRow({ call: "A", inputDigest: DIGEST_A, order: 0 }),
+      settleRow("A", 0, "a"),
+      dispatchRow({ call: "B", inputDigest: DIGEST_B, order: 1, writer: true }),
+      settleRow("B", 1, "b", "written"),
+      publicationRow("B", COMMIT("d")),
+    ];
+    const plan = planReplay(withWriter, [current("A", "sha-256:" + "9".repeat(64)), current("B", DIGEST_B)]);
+    expect(plan.firstDivergenceCallIdentity).toBe("A");
+    expect(plan.reusable).toEqual([]);
+    expect(plan.blockedOps).toEqual(["op-B"]); // the committed writer in the invalidated suffix
+  });
+
+  test("results release in recorded settlement order, not call order", () => {
+    const outOfOrder: JournalRecord[] = [
+      dispatchRow({ call: "A", inputDigest: DIGEST_A, order: 0 }),
+      dispatchRow({ call: "B", inputDigest: DIGEST_B, order: 1 }),
+      settleRow("B", 0, "b"),
+      settleRow("A", 1, "a"),
+    ];
+    const plan = planReplay(outOfOrder, [current("A", DIGEST_A), current("B", DIGEST_B)]);
+    expect(plan.settlementOrder).toEqual(["B", "A"]);
+  });
+});
+
+describe("budget-observation replay ordering (section 6.4)", () => {
+  function budgetJournal(observations: JournalRecord[]): JournalRecord[] {
+    return [
+      { kind: "run-open", format: "afw-journal/phase-1", runId: "run-x", script: { id: "s", hash: DIGEST_A }, args: {},
+        argsIdentity: DIGEST_A, callerGrant: {}, projectPolicy: {}, resolvedGrant: {}, runCapabilityDigest: "d",
+        budget: { mode: "standalone", total: 100, identity: "run-x" } } as unknown as JournalRecord,
+      ...observations,
+    ];
+  }
+  const read = (order: number, metric: string, value: number): JournalRecord =>
+    ({ kind: "budget-observation", format: "afw-journal/phase-1", observation: { kind: "read", order, metric, value } }) as unknown as JournalRecord;
+
+  test("observations replay in recorded order and reproduce the ledger state", () => {
+    const journal = budgetJournal([read(0, "spent", 0), read(1, "remaining", 100)]);
+    expect(budgetObservationsInOrder(journal).map(o => o.order)).toEqual([0, 1]);
+    expect(replayBudget(journal)).toEqual({ spent: 0, reserved: 0, outstandingSources: [] });
+  });
+
+  test("an out-of-order observation stream is rejected on replay", () => {
+    const journal = budgetJournal([read(1, "remaining", 100), read(0, "spent", 0)]);
+    expect(() => replayBudget(journal)).toThrow();
+  });
+
+  test("a journal with no budget binding cannot be budget-replayed", () => {
+    const journal: JournalRecord[] = [{ kind: "run-open", format: "afw-journal/phase-1", runId: "run-x", script: { id: "s", hash: DIGEST_A },
+      args: {}, argsIdentity: DIGEST_A, callerGrant: {}, projectPolicy: {}, resolvedGrant: {}, runCapabilityDigest: "d" } as unknown as JournalRecord];
+    expect(() => replayBudget(journal)).toThrow(/budget ledger/);
+  });
+});
+
+describe("written-effect crash recovery decision (section 7.3, F41)", () => {
+  const base = COMMIT("c");
+  const candidateId = COMMIT("d");
+  const binding = { runId: "run-x", opId: "op-W", attemptId: "at-W" };
+  const deadline = Date.now() + 600_000;
+
+  function writerDispatch(deadlineAt = deadline): JournalRecord {
+    return {
+      kind: "dispatch", format: "afw-journal/phase-1", ...binding, callIdentity: "W", effectIdentity: "eff-W",
+      driver: "fake", driverVersion: "1", route: "local", model: "m", effort: "low", prompt: "p", options: {}, attachments: [],
+      worktree: { path: "w", owner: "run-x", baseCommit: base }, resolvedGrant: {}, outputSource: "text",
+      deadlineAt, admissionOrder: 0, inputDigest: DIGEST_A,
+      assignment: { ...binding, branch: "assigned", expectedBase: base, permitted: [], checker: { id: "c", revision: 1, digest: DIGEST_A }, inputDigest: DIGEST_A, deadlineAt },
+    } as unknown as JournalRecord;
+  }
+  const candidateRow = (): JournalRecord => ({ kind: "candidate", format: "afw-journal/phase-1", ...binding, candidateId, tree: COMMIT("e"), expectedBase: base, fullDiffDigest: DIGEST_A, payload: { value: "v", digest: DIGEST_A } }) as unknown as JournalRecord;
+  const receiptRow = (): JournalRecord => ({ kind: "receipt", format: "afw-journal/phase-1", ...binding, branch: "assigned", candidateId, tree: COMMIT("e"), expectedBase: base, scopeDigest: DIGEST_A, fullDiffDigest: DIGEST_A, payloadDigest: DIGEST_A, checker: { id: "c", revision: 1, digest: DIGEST_A }, checkerOutcome: { outcome: "pass", exitCode: 0, evidence: {}, evidenceDigest: DIGEST_A } }) as unknown as JournalRecord;
+  const publicationRecord = (): JournalRecord => ({ kind: "publication", format: "afw-journal/phase-1", ...binding, branch: "assigned", candidateId }) as unknown as JournalRecord;
+  const revocationRow = (): JournalRecord => ({ kind: "revocation", format: "afw-journal/phase-1", ...binding, cause: "timeout" }) as unknown as JournalRecord;
+
+  test("no trustworthy candidate blocks with zero promotions", () => {
+    expect(recoverWrittenEffect([writerDispatch()], binding).action).toBe("block");
+  });
+
+  test("a candidate without a passing receipt must be re-verified", () => {
+    const decision = recoverWrittenEffect([writerDispatch(), candidateRow()], binding, { refTip: () => base });
+    expect(decision.action).toBe("verify");
+  });
+
+  test("a durable passing receipt with the ref still at base permits one promotion", () => {
+    const decision = recoverWrittenEffect([writerDispatch(), candidateRow(), receiptRow()], binding, { refTip: () => base });
+    expect(decision.action).toBe("promote");
+    if (decision.action === "promote") expect(decision.receipt.candidateId).toBe(candidateId);
+  });
+
+  test("a durable receipt plus publication reconciles as done", () => {
+    const decision = recoverWrittenEffect([writerDispatch(), candidateRow(), receiptRow(), publicationRecord()], binding, { refTip: () => candidateId });
+    expect(decision.action).toBe("done");
+  });
+
+  test("a ref already at the receipted id, before the publication record, still promotes once (idempotent)", () => {
+    const decision = recoverWrittenEffect([writerDispatch(), candidateRow(), receiptRow()], binding, { refTip: () => candidateId });
+    expect(decision.action).toBe("promote");
+  });
+
+  test("an unexpected tip, a ref advanced before a receipt, or an expired deadline blocks", () => {
+    expect(recoverWrittenEffect([writerDispatch(), candidateRow(), receiptRow()], binding, { refTip: () => COMMIT("9") }).action).toBe("block");
+    expect(recoverWrittenEffect([writerDispatch(), candidateRow()], binding, { refTip: () => COMMIT("9") }).action).toBe("block");
+    expect(recoverWrittenEffect([writerDispatch(1), candidateRow(), receiptRow()], binding, { refTip: () => base, now: Date.now() }).action).toBe("block");
+  });
+
+  test("a revoked attempt without a passing receipt blocks", () => {
+    expect(recoverWrittenEffect([writerDispatch(), candidateRow(), revocationRow()], binding, { refTip: () => base }).action).toBe("block");
+  });
+
+  test("a done decision is impossible without both a receipt and a publication (F47/F48)", () => {
+    // candidate + publication but no receipt can never happen validly, and here never yields done.
+    expect(recoverWrittenEffect([writerDispatch(), candidateRow(), publicationRecord()], binding, { refTip: () => candidateId }).action).not.toBe("done");
+    // receipt but no publication never yields done either.
+    expect(recoverWrittenEffect([writerDispatch(), candidateRow(), receiptRow()], binding, { refTip: () => base }).action).not.toBe("done");
   });
 });
