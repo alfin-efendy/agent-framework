@@ -66,7 +66,7 @@ implementation the Phase-0 spec deliberately defers:
 
 ## Repository
 
-The repository is pushed to `github.com/alfin-efendy/agent-framework` (branch
-`main`). Its visibility is a setting only the operator can change; to publish it:
-`gh repo edit alfin-efendy/agent-framework --visibility public --accept-visibility-change-consequences`
-(or via the GitHub web UI).
+The repository is pushed to its configured GitHub remote (branch `main`). Its
+visibility is a setting only the operator can change; to publish it, run
+`gh repo edit <owner>/agent-framework --visibility public --accept-visibility-change-consequences`
+(substituting the configured remote owner) or use the GitHub web UI.
