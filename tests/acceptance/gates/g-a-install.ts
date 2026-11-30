@@ -20,7 +20,8 @@ import { connectCommittedServer } from "../lib/mcp.ts";
 import { runCommittedNode } from "../lib/exec.ts";
 import { gateResult, pass, fail, unsupported, type GateContext, type GateResult, type Leg } from "../lib/types.ts";
 import { driveClaude } from "../../conformance/loader/host-claude.ts";
-import { driveOpencode, type classifyModelPing } from "../../conformance/loader/host-opencode.ts";
+import { freePingLeg } from "../lib/opencode-host.ts";
+import { driveOpencode } from "../../conformance/loader/host-opencode.ts";
 import type { HostOutcome, LoaderFacts } from "../../conformance/loader/_loader.ts";
 
 const SUITE_ID = "g-a";
@@ -238,30 +239,9 @@ async function claudeLiveLegs(): Promise<Leg[]> {
   return legs;
 }
 
-/** Use the same live observations for the loader facts, model ping and skill lookup. */
-async function opencodeLiveLegs(): Promise<Leg[]> {
-  return opencodeLegs(await driveOpencode());
-}
-
+/** Loader facts and skill lookup share the scripted-offline drive. */
 export function opencodeLegs(outcome: HostOutcome): Leg[] {
   const legs = loaderFactLegs("opencode-live", outcome, ["precedence", "header", "reachability", "hook"]);
-  const reachability = outcome.evidence["reachability"] as { modelPing?: ReturnType<typeof classifyModelPing> } | undefined;
-  const ping = reachability?.modelPing;
-  const pingLeg = "opencode-live-model-ping";
-  if (outcome.status === "unsupported") {
-    legs.push(unsupported(pingLeg, "The host binary is unavailable for the ping drive.", outcome.reason));
-  } else if (outcome.status === "failed" || !ping) {
-    legs.push(fail(pingLeg, outcome.reason || "The drive did not produce a ping classification."));
-  } else if (ping.classification === "pass" && ping.advertised && ping.issued && ping.correlated === "valid" &&
-      ping.callID && ping.callID === ping.resultCallID) {
-    legs.push(pass(pingLeg, `The advertised ${ping.name} call ${ping.callID} returned verified structured ping evidence.`));
-  } else if (ping.classification === "unsupported" && ping.catalogObserved && ping.advertised === false &&
-      ping.issued === false && ping.correlated === "none") {
-    legs.push(unsupported(pingLeg, "The observed model catalogs contained no direct proof_ping tool and the provider issued no such call.",
-      "The headless OpenCode run did not expose the installed MCP ping to the model."));
-  } else {
-    legs.push(fail(pingLeg, `OpenCode ping evidence was incomplete or invalid (advertised=${ping.advertised}, issued=${ping.issued}, correlated=${ping.correlated}).`));
-  }
   const skill = outcome.evidence["entrypoint"] as { unavailable?: boolean; reason?: string } | undefined;
   if (outcome.status === "unsupported" || (outcome.status === "pass" && skill?.unavailable && skill.reason)) {
     legs.push(unsupported("opencode-live-entrypoint", "The installed proof entrypoint could not be invoked in this headless run.", skill?.reason || outcome.reason));
@@ -287,13 +267,13 @@ const gate = {
     legs.push(...(await claudeLiveLegs()));
 
     // OpenCode: precedence/header/reachability/hook proven LIVE offline (local
-    // provider), the model-issued ping recorded as the honest limitation, plus the
-    // shipped opencode server + checker proven OFFLINE.
-    const opencodeHome = path.join(suiteRoot(SUITE_ID), "homes", "opencode offline");
+    // provider). The free-model ping gets its own session with the installed plugin.
+    const opencodeHome = freshDir(SUITE_ID, "opencode install");
     const opencodeInstall = installTarget(path.join(ctx.repoRoot, "targets", "opencode", "afw"), opencodeHome);
     legs.push(checkerLeg("opencode", opencodeInstall));
     legs.push(await headerAndReachabilityLeg("opencode", "opencode", opencodeInstall));
-    legs.push(...(await opencodeLiveLegs()));
+    legs.push(...opencodeLegs(await driveOpencode()));
+    legs.push(await freePingLeg(opencodeInstall, ctx.probe.harness.opencode.present));
 
     return gateResult("G-A", gate.title, legs);
   },

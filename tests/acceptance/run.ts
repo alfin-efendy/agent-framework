@@ -190,11 +190,8 @@ export function report(run: AcceptanceRun): number {
   );
   if (counts.unsupported > 0 && counts.fail === 0 && !policyFailed) {
     lines.push(
-      "note: an `unsupported` gate is an HONEST, non-pass outcome — a missing/unauthenticated real harness on this " +
-        "host, or a confined-worker leg that is unsupported-unimplemented because real OS confinement is not " +
-        "implemented in Phase 0 (the Windows Job Object + restricted-account launcher that owns process creation is " +
-        "deferred). It is never a faked pass: no real confined worker is launched on any host. Offline policy / " +
-        "hook-adapter / schema / journal checks are proven and labeled as such.",
+      "note: OpenCode model-ping and acp-live use a networked free model. The loader and cross-driver fixtures run offline. " +
+        "The confined-worker legs remain unsupported-unimplemented until a real OS-confined launcher is provisioned.",
     );
   }
   process.stdout.write(lines.join("\n") + "\n");

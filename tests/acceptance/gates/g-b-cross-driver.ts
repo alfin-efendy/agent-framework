@@ -23,11 +23,8 @@
 // LIVE: the native rung runs LIVE through the REAL `claude` host over the local
 // scripted offline provider (no paid model, no cloud login) — its structured
 // output is host-validated against the author schema and the accepted source is
-// journaled. The ACP rung's MODEL-ISSUED result-tool submission needs a real OpenCode
-// model turn that calls the injected result tool, which OpenCode exposes only through
-// Code Mode after a headless run's tool catalog is built — genuinely not obtainable
-// offline — so the ACP live leg is recorded `unsupported` for that specific
-// limitation. The deterministic ACP WIRE contract is proven offline above.
+// journaled. The ACP host-protocol leg drives a real free model through the CLI
+// transport with a fresh result receiver under the external work root.
 //
 // The restricted-workflow legs prove, offline, that the public restricted route
 // REFUSES fail-closed (the real ClaudeCliDriver + RealClaudeTransport is refused with
@@ -38,7 +35,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import {
-  ACP_TRANSPORT_UNIMPLEMENTED_REASON,
   AcpGenericDriver,
   ClaudeCliDriver,
   ControlError,
@@ -62,6 +58,7 @@ import {
   type DispatchRequest,
 } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
+import { freeAcpLeg } from "../lib/opencode-host.ts";
 import { freshDir, suiteRoot } from "../lib/env.ts";
 import { structuredStream } from "../lib/native-stream.ts";
 import { startOfflineProvider } from "../lib/offline-provider.ts";
@@ -175,7 +172,7 @@ async function crossDriverLeg(ctx: GateContext): Promise<Leg> {
   }
   return pass(
     "cross-driver",
-    `one read-only run crossed claude-cli (source native, --json-schema issued) and acp-generic ` +
+    `one scripted-offline read-only run crossed claude-cli (source native, --json-schema issued) and acp-generic ` +
       `(session/new inject → tools/list → prompt; receipt attempt ${receipt!.attemptId}, digest ${receipt!.outputDigest.slice(0, 12)}…); host validated both ${JSON.stringify(value)}`,
   );
 }
@@ -426,35 +423,6 @@ async function restrictedWorkflowLegs(): Promise<Leg[]> {
   return [refusalLeg, settlementLeg];
 }
 
-/**
- * The ACP rung LIVE — reported as the ACTUAL transport deferral (review acceptance-r3
- * #10 acp rung). The real cause the live ACP rung cannot run is NOT merely OpenCode's
- * Code-Mode routing: the SHIPPING `afw` CLI ITSELF wires an UNIMPLEMENTED ACP transport
- * (every ACP method defers with the Runtime's shared `ACP_TRANSPORT_UNIMPLEMENTED_REASON`
- * / R11), so there is no live `opencode acp` transport to carry a model-issued result-
- * tool submission even where OpenCode is present. The leg is therefore `unsupported`
- * with THAT exact reason (R11), stated honestly — never a vague "unavailable", never a
- * faked pass. The deterministic ACP WIRE contract (session/new injection, the
- * non-consuming tools/list probe, the outer-envelope submission, the persisted receipt
- * and the absent/stale/duplicate/invalid failure modes) is proven OFFLINE above by the
- * cross-driver and fixtures legs; OpenCode's own Code-Mode limitation is noted as a
- * secondary cause for completeness.
- */
-function acpLiveLeg(ctx: GateContext): Leg {
-  const present = ctx.probe.harness.opencode.present;
-  return unsupported(
-    "acp-live",
-    "the LIVE ACP rung (a model-issued ACP result-tool submission over a real `opencode acp` session) cannot run: " +
-      "the shipping `afw` CLI wires an UNIMPLEMENTED ACP transport (every ACP method defers with the Runtime's shared " +
-      `ACP-transport-unimplemented reason), so no live ACP transport exists to carry it${present ? " even though OpenCode is present" : " (OpenCode is also absent on this host)"}. ` +
-      "Secondary cause: OpenCode routes external/injected MCP tools through Code Mode only after a headless run's tool " +
-      "catalog is built, so a model-issued submission is not obtainable in that run mode either. The deterministic ACP " +
-      "wire contract (session/new inject → tools/list probe → submission → receipt, and the absent/stale/duplicate/" +
-      "invalid failure modes) is proven OFFLINE above",
-    ACP_TRANSPORT_UNIMPLEMENTED_REASON,
-  );
-}
-
 const gate = {
   id: "G-B" as const,
   title: "read-only cross-driver workflow with a host-validated result",
@@ -466,7 +434,7 @@ const gate = {
     legs.push(await publicRouteRefusalLeg());
     legs.push(await nativeLiveLeg(ctx));
     legs.push(...(await restrictedWorkflowLegs()));
-    legs.push(acpLiveLeg(ctx));
+    legs.push(await freeAcpLeg(ctx.probe.harness.opencode.present));
     return gateResult("G-B", gate.title, legs);
   },
 };

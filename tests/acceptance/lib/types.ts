@@ -89,7 +89,7 @@ export interface GateContext {
   readonly probe: ProbeResult;
   /**
    * Whether the operator explicitly opted into spending a little real-model quota
-   * (`AFW_ACCEPTANCE_LIVE_MODELS=1`). A live model leg runs ONLY when this is true
+   * (`AFW_ACCEPTANCE_LIVE_MODELS=1`). A paid, restricted model leg runs ONLY when this is true
    * AND the restricted worker execution boundary is established; otherwise the live
    * leg is recorded `unsupported` (never a faked pass, never a weakened assertion).
    */

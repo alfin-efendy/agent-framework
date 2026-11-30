@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { classifyModelPing, parseOpencodeToolParts } from "../conformance/loader/host-opencode.ts";
 import { loadScriptedTurn } from "../conformance/loader/_loader.ts";
 import { startProvider, type RunningProvider } from "../conformance/loader/provider.ts";
+import { freePingEvidence, providerUnavailable } from "./lib/opencode-host.ts";
 import { opencodeLegs } from "./gates/g-a-install.ts";
 
 const tool = "afw_proof_ping";
@@ -73,11 +74,58 @@ test.each(["malformed", "omitted"] as const)("a %s tool catalog cannot establish
 const drives: ["pass" | "failed", string | undefined][] = [
   ["pass", undefined], ["failed", undefined], ["failed", "pass"], ["failed", "unsupported"],
 ];
-test.each(drives)("G-A requires successful observed drive, status %s / recorded ping %s", (status, classification) => {
+test.each(drives)("scripted loader status %s / ping %s cannot produce a free-model leg", (status, classification) => {
   const legs = opencodeLegs({
     host: "OpenCode", driver: "acp-generic", target: "opencode", status, reason: "no observation",
     facts: { precedence: false, reachability: false, header: false, hook: false }, mcpReachable: false,
     evidence: { reachability: { modelPing: { classification } } },
   });
-  expect(legs.find((leg) => leg.name === "opencode-live-model-ping")?.outcome).toBe("fail");
+  expect(legs.find((leg) => leg.name === "opencode-live-model-ping")).toBeUndefined();
+});
+
+describe("real-model Code Mode ping evidence", () => {
+  const model = "opencode/example-free";
+  const input = { code: "return await tools.afw.proof_ping({})" };
+  const part = { id: "model-call", messageID: "message", type: "tool", tool: "execute",
+    state: { status: "completed", input, output: JSON.stringify(evidence) } };
+  const event = { type: "tool_use", sessionID: "session", part };
+  const nested = { tool: "afw.proof_ping", status: "completed" };
+  const call = { type: "tool", id: part.id, name: part.tool,
+    state: { status: "completed", input, metadata: { toolCalls: [nested] } } };
+  const message = { id: part.messageID, sessionId: event.sessionID,
+    message: { model: { providerID: "opencode", id: "example-free" }, content: [call] } };
+
+  test("joins the selected model, session, tool call and successful nested invocation", () => {
+    expect(freePingEvidence(model, [event], [message]).outcome).toBe("pass");
+  });
+  test("a bracket-qualified direct call preserves the installed tool result", () => {
+    const input = { code: 'return await tools["afw"]["proof_ping"]({})' };
+    const bracketCall = { ...call, state: { ...call.state, input } };
+    const bracketPart = { ...part, state: { ...part.state, input } };
+    expect(freePingEvidence(model, [{ ...event, part: bracketPart }],
+      [{ ...message, message: { ...message.message, content: [bracketCall] } }]).outcome).toBe("pass");
+  });
+  test("rejects unrelated IDs, assistant text and a result supplied by another tool", () => {
+    expect(freePingEvidence(model, [event], [{ ...message, sessionId: "other" }]).outcome).toBe("fail");
+    expect(freePingEvidence(model, [{ ...event, part: { ...part, id: "unrelated" } }], [message]).outcome).toBe("fail");
+    expect(freePingEvidence(model, [{ ...event, type: "text" }], [message]).outcome).toBe("fail");
+    expect(freePingEvidence("opencode/other-free", [event], [message]).outcome).toBe("fail");
+    const otherTool = { ...call, state: { ...call.state, metadata: { toolCalls: [{ ...nested, tool: "other.proof_ping" }] } } };
+    expect(freePingEvidence(model, [event], [{ ...message, message: { ...message.message, content: [otherTool] } }]).outcome).toBe("fail");
+  });
+  test("rejects duplicate, failed, and incorrectly hashed terminal results", () => {
+    expect(freePingEvidence(model, [event, event], [message]).outcome).toBe("fail");
+    for (const state of [{ ...part.state, status: "error" }, { ...part.state, input: { code: "return fabricated" } }, { ...part.state, output: JSON.stringify({ ...evidence, hashes: [] }) }]) {
+      expect(freePingEvidence(model, [{ ...event, part: { ...part, state } }], [message]).outcome).toBe("fail");
+    }
+  });
+});
+
+test("free-provider availability recognizes quota and network failures while protocol and tool errors remain failures", () => {
+  expect(providerUnavailable("provider.free-limit", "Free usage limit reached.", 429)).toBe(true);
+  expect(providerUnavailable("provider.api", "Unable to connect")).toBe(true);
+  expect(providerUnavailable("provider.api", "Service Unavailable")).toBe(true);
+  expect(providerUnavailable("provider.api", "", 503)).toBe(true);
+  expect(providerUnavailable("-32601", "Unknown ACP method.")).toBe(false);
+  expect(providerUnavailable("tool.execution", "Unknown tool 'afw.proof_ping'.")).toBe(false);
 });

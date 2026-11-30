@@ -18,33 +18,11 @@ import {
   RealGitRunner,
   RealClaudeTransport,
   digestToken,
-  ACP_TRANSPORT_UNIMPLEMENTED_REASON,
-  type AcpTransport,
   type Grant,
 } from "@afw/workflow";
 import { bootstrapEnv, repoRoot } from "../../../scripts/env-bootstrap.ts";
 import { Cli, CONTROL_SETUP_GUIDANCE } from "./runner.ts";
-
-/**
- * The real ACP transport (to a live `opencode acp` session) is itself UNIMPLEMENTED in
- * the shipping entry (review acceptance-r3 #10): it is wired and proven only on the
- * designated Windows acceptance runner (T11). Off that runner the standalone entry has
- * no ACP transport, so every method is an EXPLICIT honest deferral carrying the one
- * shared reason constant (`ACP_TRANSPORT_UNIMPLEMENTED_REASON`), exactly like the
- * OS-confinement deferral — never a vague "unavailable". SUITES reflects this exact
- * cause in the acp-live unsupported leg.
- */
-const unimplementedAcpTransport: AcpTransport = {
-  async sessionNew() {
-    throw new Error(ACP_TRANSPORT_UNIMPLEMENTED_REASON);
-  },
-  async toolsList() {
-    throw new Error(ACP_TRANSPORT_UNIMPLEMENTED_REASON);
-  },
-  async prompt() {
-    throw new Error(ACP_TRANSPORT_UNIMPLEMENTED_REASON);
-  },
-};
+import { OpenCodeAcpTransport } from "./acp-transport.ts";
 
 /** Load the operator-provisioned verifier from trusted repository metadata. */
 function readControlCredentialDigest(verifier: string): string | undefined {
@@ -121,7 +99,7 @@ async function main(): Promise<void> {
     drivers: {
       fake: new FakeDriver(),
       "claude-cli": new ClaudeCliDriver(new RealClaudeTransport()),
-      "acp-generic": new AcpGenericDriver(unimplementedAcpTransport),
+      "acp-generic": new AcpGenericDriver(new OpenCodeAcpTransport(env.dirs.runs)),
     },
     gitRunner: new RealGitRunner(),
     defaultDriverId: "claude-cli",
