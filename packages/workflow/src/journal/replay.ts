@@ -10,12 +10,23 @@
 // unchanged readers and child calls. A previously committed writer in an
 // invalidated suffix blocks dependent work for explicit resolution. Matching
 // concurrent results are released in their recorded settlement order.
+//
+// The budget cursor is RUN-BOUND (spec 6.4, 6.6). A shared turn journal interleaves
+// the observations of sibling runs and children; the cursor for run R yields only the
+// observations attributed to R, in R's own recorded order, so another run's read or
+// admission can neither satisfy nor displace R's next event, however the runs' timers
+// interleaved. R's own history is a sequence of recorded executions: the original one,
+// then each resume's live suffix after its cached-to-live transition. The cursor skips
+// admissions of superseded ops and follows the path the latest resume took, so an
+// unchanged resume after a revision or an approved replacement replays its whole
+// prefix. Its admission matcher only MATCHES a recorded decision, reports what it
+// skipped, and reports any other request as an explicit miss for the caller.
 
 import type { JournalRecord } from "@afw/schemas";
 import { isDeepStrictEqual } from "node:util";
 import type { BudgetLedger } from "../budget/ledger.ts";
 import { BudgetRefusalError } from "../budget/errors.ts";
-import type { AdmissionRequest } from "../contracts/admission.ts";
+import type { AdmissionDecision, AdmissionRequest } from "../contracts/admission.ts";
 import { replayBudgetObservations } from "../contracts/budget-authority.ts";
 import type { CommitReceipt, PublishedCandidate } from "../contracts/commit-service.ts";
 
@@ -165,6 +176,68 @@ export function budgetObservationsInOrder(records: readonly JournalRecord[]): re
   return records.flatMap(row => isTagged(row) && row.kind === "budget-observation" ? [row.observation] : []);
 }
 
+type Observation = Row<"budget-observation">["observation"];
+
+/** How a tape's unbound (legacy) reads are attributed: to its opening run, or to no run. */
+export type UnboundReads = "opener" | "none";
+
+/**
+ * The run a read observation names, when its producer recorded one. The published
+ * observation schema does not yet carry the reading run, so every durable read today
+ * is a legacy (unbound) read and `budgetAttribution` decides its run conservatively.
+ */
+function recordedReader(event: Observation): string | undefined {
+  if (event.kind !== "read") return undefined;
+  const reader = (event as { readonly runId?: unknown }).runId;
+  return typeof reader === "string" && reader.trim() ? reader : undefined;
+}
+
+/**
+ * Attribute each budget observation to the run that recorded it (spec 6.4, 6.6). A
+ * reservation, refusal or release names its run; a worker debit or recovery names the
+ * run of its operation. A host-stream reading, a telemetry fault and a cached-to-live
+ * transition belong to the whole turn, not to any run. A read belongs to the run it
+ * names. A legacy tape names no reading run at all: with `unboundReads: "opener"` its
+ * unbound reads are attributed to the tape's opening run only, so they never satisfy a
+ * sibling's or a child's read; with `"none"` (a shared tape) they belong to no run.
+ * Once any read on the tape names its run, an unbound read is ambiguous and belongs to
+ * no run, so it can satisfy nobody's read.
+ */
+function budgetAttribution(records: readonly JournalRecord[], unboundReads: UnboundReads): (event: Observation) => string | undefined {
+  if (unboundReads !== "opener" && unboundReads !== "none") throw new Error("Unknown unbound-read attribution");
+  const header = records[0];
+  const opener = header?.kind === "run-open" && isTagged(header) ? header.runId : undefined;
+  const bindsReads = budgetObservationsInOrder(records).some(event => recordedReader(event) !== undefined);
+  const legacyReader = bindsReads || unboundReads === "none" ? undefined : opener;
+  return event => {
+    switch (event.kind) {
+      case "reservation":
+      case "admission-refused":
+      case "release":
+      case "debit":
+      case "telemetry-recovered":
+        return event.runId;
+      case "read":
+        return recordedReader(event) ?? legacyReader;
+      default:
+        return undefined;
+    }
+  };
+}
+
+/**
+ * The budget observations attributed to one run, in that run's recorded order (spec
+ * 6.4). Another run's reads, admissions, releases and debits are excluded, as are the
+ * turn-wide host readings, telemetry faults and cached-to-live transitions, so the
+ * sequence is independent of how sibling and child observations interleaved with it.
+ */
+export function budgetObservationsOf(records: readonly JournalRecord[], runId: string,
+  options: { readonly unboundReads?: UnboundReads } = {}): readonly Observation[] {
+  if (typeof runId !== "string" || !runId.trim()) throw new Error("Missing budget run identity");
+  const attribute = budgetAttribution(records, options.unboundReads ?? "opener");
+  return budgetObservationsInOrder(records).flatMap(event => attribute(event) === runId ? [structuredClone(event)] : []);
+}
+
 /** W4 supplies one owner across the run tree and the authoritative live turn ledger.
  * Its read decision must reflect the receiver's current grant, including for cached writers. */
 export interface BudgetReplayOwner {
@@ -172,23 +245,89 @@ export interface BudgetReplayOwner {
   readonly generation: string;
   readonly current: readonly CurrentCall[];
   /**
-   * The ops whose worker results the cached prefix reproduces. When the dispatch and
-   * settle records live in the SAME journal as the budget observations (the unified
-   * tagged journal of the offline tests), this is derived from the strict-prefix plan.
-   * The supervisor instead keeps its dispatch/settle records in the (legacy) run
-   * journal and the ordered budget observations in a separate tagged budget journal,
-   * so it supplies the cached op ids it resolved from its own replay cache; the budget
-   * cursor then reproduces each recorded reservation and read of a cached op in order
-   * and hands off to the live ledger at the first op past that cached prefix.
+   * The CURRENT op of each call whose worker result the cached prefix reproduces. When
+   * the dispatch and settle records live in the SAME journal as the budget observations
+   * (the unified tagged journal of the offline tests), this is derived from the
+   * strict-prefix plan. The supervisor instead keeps its dispatch/settle records in the
+   * (legacy) run journal and the ordered budget observations in a separate tagged budget
+   * journal, so it supplies the current op ids it resolved from its own replay cache.
+   * Only a reservation of one of these ops can be matched.
    */
   readonly cachedOps?: ReadonlySet<string>;
+  /**
+   * The bound run's ops that are no longer the current op of their call: an earlier
+   * generation after a revision, or a writer an approved replacement superseded. Their
+   * recorded reservations and refusals are SKIPPED, never matched and never treated as
+   * the end of the cached prefix. An op cannot be both cached and superseded.
+   */
+  readonly supersededOps?: ReadonlySet<string>;
+  /**
+   * The run this cursor replays. Defaults to the journal's opening run. Only the
+   * observations attributed to this run (see `budgetObservationsOf`) feed the cursor,
+   * and only this run's requests are matched; `ownsRun` must also hold for it. The
+   * journal's own dispatch, settle and publication records belong to its opening run,
+   * so cached results are released only to that run.
+   */
+  readonly runId?: string;
+  /** How unbound (legacy) reads are attributed; defaults to `"opener"`. Use `"none"` on a shared tape. */
+  readonly unboundReads?: UnboundReads;
+  /**
+   * Whether a cached-to-live transition was recorded by this run's own earlier resume.
+   * Defaults to: every transition belongs to the opening run, whose cursor is the only
+   * one that records them. Each such transition starts a later recorded execution.
+   */
+  ownsGeneration?(generation: string | undefined): boolean;
+  /** Authorizes the journal and the bound run; it may hold a whole run tree or turn. */
   ownsRun(runId: string): boolean;
   authorizeRead(call: Readonly<Omit<ReusedCall, "value">>): boolean;
 }
 
-type Observation = Row<"budget-observation">["observation"];
-type ReplayEvent = Extract<Observation, { kind: "read" | "admission-refused" | "reservation" }>
-  | { kind: "result"; call: ReusedCall };
+/** One tape entry a match passed over, and why it could not be the bound run's next event. */
+export interface BudgetSkip {
+  readonly order: number;
+  /**
+   * `superseded`: the bound run's admission for an op its run journal superseded.
+   * `foreign`: another run's read or admission. `unattributed`: an unbound read on a
+   * shared tape. `abandoned`: the bound run's entry on an earlier execution path that a
+   * later resume left at this point.
+   */
+  readonly reason: "superseded" | "foreign" | "unattributed" | "abandoned";
+}
+
+/**
+ * The outcome of matching one admission request against the bound run's recorded
+ * executions (spec 6.4). A match returns the RECORDED decision, an admission or a
+ * refusal, consumes that logical position and lists every entry it passed over. A miss
+ * records nothing, admits nothing and ends the cached prefix: `not-recorded` (no such
+ * entry at this position or at the start of any later recorded execution), `ambiguous`
+ * (more than one later execution starts with it) or `ended` (an earlier miss or the live
+ * handoff already ended the prefix). After a miss the caller admits live, under a
+ * distinct operation id, any call whose result it does not reuse.
+ */
+export type RecordedAdmission =
+  | { readonly kind: "match"; readonly decision: AdmissionDecision; readonly order: number; readonly skipped: readonly BudgetSkip[] }
+  | { readonly kind: "miss"; readonly reason: "not-recorded" | "ambiguous" | "ended" };
+
+type ScriptVisible = Extract<Observation, { kind: "read" | "admission-refused" | "reservation" }>;
+type ReplayEvent = ScriptVisible | { kind: "result"; call: ReusedCall };
+
+/** One entry of the bound run's recorded executions. */
+interface WalkEntry {
+  readonly event: ReplayEvent;
+  /** The shared turn order; absent for a cached result of the unified journal. */
+  readonly order?: number;
+  /** An admission of an op the run journal superseded: skipped, never matched. */
+  readonly superseded: boolean;
+}
+
+/** One script-visible tape entry, as the bound run sees it. */
+interface TapeEntry {
+  readonly order: number;
+  readonly owner: "own" | "foreign" | "unattributed";
+  readonly superseded: boolean;
+}
+
+type Position = { readonly execution: number; readonly index: number };
 
 export function replayBudget(records: readonly JournalRecord[], owner: BudgetReplayOwner) {
   const header = records[0];
@@ -203,67 +342,154 @@ export function replayBudget(records: readonly JournalRecord[], owner: BudgetRep
       ledger.total !== total || !isDeepStrictEqual(ledger.observations().slice(0, observations.length), observations)) {
     throw new Error("Replay requires the authoritative ledger containing this journal prefix");
   }
-  const plan = planReplay(records, owner.current);
-  const unreleasedPublications = new Set(records.flatMap(row =>
-    isTagged(row) && row.kind === "publication" ? [row.attemptId] : []));
-  const hits = new Map(plan.reusable.map(call => [call.attemptId, call]));
-  const cachedOps = owner.cachedOps ?? new Set(plan.reusable.map(call => call.opId));
-  const events: ReplayEvent[] = [];
+  const runId = owner.runId ?? header.runId;
+  if (typeof runId !== "string" || !runId.trim() || !owner.ownsRun(runId)) throw new Error("Run outside replay owner");
+  // The tagged journal's attempts (dispatch, settle, publication) belong to its opening run.
+  const opener = runId === header.runId;
+  const reusable = opener ? planReplay(records, owner.current).reusable : [];
+  const unreleasedPublications = new Set(opener ? records.flatMap(row =>
+    isTagged(row) && row.kind === "publication" ? [row.attemptId] : []) : []);
+  const hits = new Map(reusable.map(call => [call.attemptId, call]));
+  const cachedOps = owner.cachedOps ?? new Set(reusable.map(call => call.opId));
+  const supersededOps = owner.supersededOps ?? new Set<string>();
+  for (const op of supersededOps) if (cachedOps.has(op)) throw new Error("An operation cannot be both cached and superseded");
+  const attribute = budgetAttribution(records, owner.unboundReads ?? "opener");
+  const ownsGeneration = (generation: string | undefined) => owner.ownsGeneration ? owner.ownsGeneration(generation) : opener;
+
+  // The bound run's recorded executions: the original one, then each resumed
+  // execution's live suffix after its own cached-to-live transition. Run-bound: another
+  // run's read, reservation or refusal never enters them, so it can neither satisfy nor
+  // displace this run's next event. Its debits stay in the ledger exactly once and are
+  // reflected only through the values this run actually read.
+  const executions: WalkEntry[][] = [[]];
+  const tape: TapeEntry[] = [];
   for (const row of records) {
     if (!isTagged(row)) continue;
-    if (row.kind === "dispatch" && !hits.has(row.attemptId)) break;
-    if (row.kind === "settle") {
+    if (opener && row.kind === "dispatch" && !hits.has(row.attemptId)) break;
+    if (opener && row.kind === "settle") {
       const call = hits.get(row.attemptId);
-      if (call) events.push({ kind: "result", call: structuredClone(call) });
+      if (call) executions.at(-1)!.push({ event: { kind: "result", call: structuredClone(call) }, superseded: false });
     }
     if (row.kind !== "budget-observation") continue;
     const event = row.observation;
-    if (event.kind === "reservation" && owner.ownsRun(event.runId) && !cachedOps.has(event.opId)) break;
-    if (event.kind === "read" || ((event.kind === "admission-refused" || event.kind === "reservation") && owner.ownsRun(event.runId))) {
-      events.push(structuredClone(event));
+    if (event.kind === "cached-to-live") {
+      if (ownsGeneration(event.generation)) executions.push([]);
+      continue;
     }
+    if (event.kind !== "read" && event.kind !== "reservation" && event.kind !== "admission-refused") continue;
+    const recorder = attribute(event);
+    const superseded = event.kind !== "read" && recorder === runId && supersededOps.has(event.opId);
+    tape.push({ order: event.order, owner: recorder === runId ? "own" : recorder === undefined ? "unattributed" : "foreign", superseded });
+    if (recorder === runId) executions.at(-1)!.push({ event: structuredClone(event), order: event.order, superseded });
   }
-  let cursor = 0;
+
+  let at: Position = { execution: 0, index: 0 };
+  let lastOrder = -1;
   let live = false;
+  // A miss ends the cached prefix: no later request can match, every later read is live.
+  let ended = false;
+  const skipSuperseded = (execution: number, index: number): number => {
+    while (executions[execution]![index]?.superseded) index++;
+    return index;
+  };
+  /**
+   * Find the bound run's next event satisfying `matches`: at the current position (past
+   * any superseded admissions), or else at the start of exactly one later recorded
+   * execution, which is where an earlier resume left the path it replayed.
+   */
+  function locate(matches: (event: ReplayEvent) => boolean): Position | "not-recorded" | "ambiguous" | "ended" {
+    if (live || ended) return "ended";
+    const index = skipSuperseded(at.execution, at.index);
+    const here = executions[at.execution]![index];
+    if (here && matches(here.event)) return { execution: at.execution, index };
+    const later: Position[] = [];
+    for (let execution = at.execution + 1; execution < executions.length; execution++) {
+      const first = skipSuperseded(execution, 0);
+      const candidate = executions[execution]![first];
+      if (candidate && matches(candidate.event)) later.push({ execution, index: first });
+    }
+    return later.length === 1 ? later[0]! : later.length > 1 ? "ambiguous" : "not-recorded";
+  }
+  /** Consume the entry at `found`, reporting every script-visible tape entry passed over. */
+  function consume(found: Position): BudgetSkip[] {
+    const { order } = executions[found.execution]![found.index]!;
+    at = { execution: found.execution, index: found.index + 1 };
+    if (order === undefined) return [];
+    const skipped = tape.filter(entry => entry.order > lastOrder && entry.order < order).map((entry): BudgetSkip => ({
+      order: entry.order,
+      reason: entry.owner === "own" ? (entry.superseded ? "superseded" : "abandoned") : entry.owner,
+    }));
+    lastOrder = order;
+    return skipped;
+  }
   function handoff(): void {
     if (live) return;
-    cursor = events.length;
+    ended = true;
     if (unreleasedPublications.size) throw new Error("Invalidated published writers require explicit resolution");
     ledger.cachedToLive(owner.generation);
     live = true;
   }
   function read(metric: "spent" | "remaining"): number {
-    const event = events[cursor];
-    if (event?.kind === "read" && event.metric === metric) {
-      cursor++;
+    const found = locate(event => event.kind === "read" && event.metric === metric);
+    if (typeof found === "object") {
+      const event = executions[found.execution]![found.index]!.event as Extract<ScriptVisible, { kind: "read" }>;
+      consume(found);
       if ("fault" in event && event.fault) throw new Error(event.fault);
       return event.value ?? Infinity;
     }
     handoff();
     return ledger[metric]();
   }
+  /**
+   * Match a request against this run's next recorded admission decision: the same run,
+   * the same logical position (operation id), the same route and the same requested
+   * cap, for a current op (a reservation) or any op this run was refused for. It never
+   * consults or writes the ledger, so it can never admit anything.
+   */
+  function matchAdmission(req: AdmissionRequest): RecordedAdmission {
+    if (req.runId !== runId) throw new Error("Run outside replay owner");
+    const found = locate(event => {
+      if (event.kind !== "reservation" && event.kind !== "admission-refused") return false;
+      if (event.kind === "reservation" && !cachedOps.has(event.opId)) return false;
+      return event.runId === runId && event.opId === req.opId && event.route === req.route &&
+        (event.kind === "reservation" ? event.amount : event.outputTokenCap ?? null) === (req.outputTokenCap ?? null);
+    });
+    if (typeof found !== "object") {
+      ended = true;
+      return { kind: "miss", reason: found };
+    }
+    const event = executions[found.execution]![found.index]!.event as Extract<ScriptVisible, { kind: "reservation" | "admission-refused" }>;
+    const skipped = consume(found);
+    const decision: AdmissionDecision = event.kind === "reservation"
+      ? { admitted: true, reservation: event.amount }
+      : { admitted: false, reason: event.reason };
+    return { kind: "match", decision, order: event.order, skipped };
+  }
   return {
     spent: () => read("spent"),
     remaining: () => read("remaining"),
+    matchAdmission,
+    /**
+     * The compatible match-or-live path: a match returns the recorded reservation or
+     * rethrows the recorded refusal; a miss hands off and admits the request LIVE on
+     * the ledger. A caller that must not admit from a replay uses `matchAdmission`.
+     */
     requireAdmission(req: AdmissionRequest): number | null {
-      if (!owner.ownsRun(req.runId)) throw new Error("Run outside replay owner");
-      const event = events[cursor];
-      if (event && (event.kind === "reservation" || event.kind === "admission-refused") &&
-          event.runId === req.runId && event.opId === req.opId && event.route === req.route &&
-          (event.kind === "reservation" ? event.amount : event.outputTokenCap ?? null) === (req.outputTokenCap ?? null)) {
-        cursor++;
-        if (event.kind === "admission-refused") throw new BudgetRefusalError(event.reason);
-        return event.amount;
+      const recorded = matchAdmission(req);
+      if (recorded.kind === "match") {
+        if (!recorded.decision.admitted) throw new BudgetRefusalError(recorded.decision.reason);
+        return recorded.decision.reservation;
       }
       handoff();
       return ledger.requireAdmission(req);
     },
     releaseResult(attemptId: string): ReusedCall | undefined {
-      const event = events[cursor];
-      if (event?.kind === "result" && event.call.attemptId === attemptId) {
+      const found = locate(event => event.kind === "result" && event.call.attemptId === attemptId);
+      if (typeof found === "object") {
+        const event = executions[found.execution]![found.index]!.event as Extract<ReplayEvent, { kind: "result" }>;
         const { value: _value, ...binding } = event.call;
         if (!owner.authorizeRead(binding)) throw new Error("grant-denied");
-        cursor++;
+        consume(found);
         unreleasedPublications.delete(attemptId);
         return structuredClone(event.call);
       }
