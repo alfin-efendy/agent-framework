@@ -87,9 +87,10 @@ import {
   type Profile,
   type ResolvedModelEffort,
 } from "./precedence.ts";
-import { tryAcquireRunLock } from "./run-lock.ts";
+import { ownsRunLock, tryAcquireRunLock } from "./run-lock.ts";
 import { AgentCapExceeded, Scheduler, SchedulerAborted } from "./scheduler.ts";
 import { AdmissionOwner } from "./admission-owner.ts";
+import { BudgetLedger } from "../budget/index.ts";
 import { PendingDecisions, type Pending } from "./needs-input.ts";
 import { DecisionAuthority, type AnswerRequest, type DecisionResult, type GateAction } from "./approval.ts";
 import { RegistryWriter, lifecycleOf } from "./registry-writer.ts";
@@ -137,6 +138,12 @@ export function defaultConcurrencyCap(cpus: number): number {
 
 /** Default lifetime of an attested host-integration ceiling (spec 7.6). */
 const HOST_CEILING_TTL_MS = 60 * 60 * 1000;
+
+/** The Wave-5 prerequisite named when a call requires a playbook descriptor / pinned checker. */
+const PLAYBOOK_DESCRIPTOR_PREREQUISITE =
+  "resolve the installed playbook descriptor and its pinned checker before dispatch and bind the " +
+  "permitted change scope to the operation; the trusted descriptor registry is the Wave-5 (W5-PAT) " +
+  "deliverable and is not provisioned, so a call that requires one is refused fail-closed";
 
 /** A per-call driver/model/effort profile (maps a named profile to a driver). */
 export interface CallProfile {
@@ -289,6 +296,15 @@ export interface RunRequest {
    * service-path run (`supervisor.run` directly) is unmarked and unrestricted.
    */
   readonly publicRoute?: boolean;
+  /**
+   * The shared turn identity this run's token budget is accounted under (spec 6.2/6.6).
+   * When set, the run binds to the turn owner's one `BudgetLedger`, so admission + usage
+   * are atomic across every run that shares the turn — a sibling cannot admit against an
+   * exhausted turn even with a free concurrency slot.
+   */
+  readonly turnIdentity?: string;
+  /** The turn's total token budget (null = unbounded); fixed when the turn first opens. */
+  readonly budgetTotal?: number | null;
 }
 
 /** The status of a completed `run`/`resume`. */
@@ -407,6 +423,14 @@ interface RunState {
   readonly project: <T>(value: T, sink: RedactionSink) => RedactionOutcome<T>;
   /** The digests of this run's live (unrevoked) per-attempt child credentials (B6). */
   readonly attemptCredentials: Set<string>;
+  /** The shared turn's BudgetLedger this run routes token admission + usage through (#3), if any. */
+  readonly ledger: BudgetLedger | undefined;
+  /**
+   * Live progress subscribers (#8): each authorized waiting `result` registers a sink
+   * here, notified with a fresh card when a later phase/question/approval changes the
+   * observed state, and unsubscribed on reply/disconnect.
+   */
+  readonly watchers: Set<(card: ProgressCard) => void>;
 }
 
 function sha256(value: string): string {
@@ -525,7 +549,16 @@ export class Supervisor {
     // so a credential in any of those fields never reaches the decisions log (spec
     // 13.1). The worker-authored question is already redacted at its source; this is
     // the defence-in-depth write-site projection the boundary requires.
-    const project = this.runs.get(runId)?.project;
+    // A decision on a LIVE (running) gated dispatch is journaled under the live run
+    // lock (spec 9.3): while the run is executing, the appending process must still own
+    // the run's lock, so a decision for in-flight gated work can never be written by a
+    // process that no longer owns the run (a stale/handed-off owner writes nothing).
+    const state = this.runs.get(runId);
+    if (state && state.observed.phase === "running" &&
+        !ownsRunLock(state.lockOwner, runDir(this.opts.workRoot, runId))) {
+      throw new Error("refusing to journal a human-decision for a live run without its run lock");
+    }
+    const project = state?.project;
     if (project) {
       const projected = project(record, "journal");
       if (projected.kind === "admitted") record = projected.value;
@@ -880,6 +913,20 @@ export class Supervisor {
     const treeId = request.treeId ?? runId;
     const scheduler = request.scheduler ?? this.schedulerFor(treeId);
 
+    // #3: bind this run to the turn owner's SHARED BudgetLedger (spec 6.2/6.6) when a
+    // turn is configured, so token-budget admission + usage are atomic across the whole
+    // turn. The first run opens the turn (fixing its total); siblings/children join the
+    // same ledger, so a sibling is refused against an exhausted turn even with a free
+    // concurrency slot.
+    let ledger: BudgetLedger | undefined;
+    if (request.turnIdentity) {
+      ledger = this.admissionOwner.has(request.turnIdentity)
+        ? this.admissionOwner.authorityFor(request.turnIdentity)
+        : this.admissionOwner.open({ mode: "standalone", identity: request.turnIdentity, total: request.budgetTotal ?? null });
+      if (request.parentRunId) this.admissionOwner.registerChild(request.turnIdentity, runId, request.parentRunId);
+      else this.admissionOwner.registerRoot(request.turnIdentity, runId, treeId);
+    }
+
     const state: RunState = {
       runId,
       capability,
@@ -902,6 +949,8 @@ export class Supervisor {
       secrets: runSecrets,
       project,
       attemptCredentials: new Set<string>(),
+      ledger,
+      watchers: new Set<(card: ProgressCard) => void>(),
     };
     this.runs.set(runId, state);
 
@@ -993,7 +1042,34 @@ export class Supervisor {
         // The scheduler enforces the per-tree agent cap across the whole run tree,
         // atomically (spec 6.6, F19/F21); a refusal throws before any dispatch.
         scheduler.admitAgent({ runId, treeId });
-        void call;
+        // #3: route the same admission through the turn owner's shared BudgetLedger, so a
+        // call is also admitted against the shared TOKEN budget (a per-call `budget` is
+        // the output-token cap). A refusal throws before dispatch (budget exhaustion),
+        // even when a concurrency slot is free.
+        if (ledger) {
+          const cap = typeof call.opts["budget"] === "number" ? (call.opts["budget"] as number) : undefined;
+          ledger.requireAdmission({ runId, opId: `${runId}-call-${call.callIndex}`, ...(cap !== undefined ? { outputTokenCap: cap } : {}) });
+        }
+      },
+      // #3: expose the SAME shared-turn balance to scripts (the `budget` global reads
+      // these). All three are supplied together or none (the sandbox refuses a partial
+      // meter); an uncapped turn reports an unbounded remaining.
+      ...(ledger ? {
+        budgetTotal: () => ledger!.total,
+        budgetSpent: () => ledger!.spent(),
+        budgetRemaining: () => ledger!.remaining(),
+      } : {}),
+      // Connect the inspected log sink to the run's OWNED log (spec 13.1): each `log()`
+      // line (already redacted by the sandbox through this run's redactor) is appended
+      // to `log.jsonl` in call order, on a live run and on replay re-execution. The
+      // sink is best-effort — a log write never fails the run.
+      log(line) {
+        try {
+          const file = path.join(dir, "log.jsonl");
+          const fd = openSync(file, "a");
+          try { writeFileSync(fd, JSON.stringify({ at: now(), line }) + "\n"); fsyncSync(fd); }
+          finally { closeSync(fd); }
+        } catch { /* the owned-log sink is best-effort */ }
       },
       redactDiagnostic: redact,
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
@@ -1108,6 +1184,21 @@ export class Supervisor {
           defaultProfile: this.opts.defaultProfile ?? {},
         });
         precedence[opId] = resolved;
+
+        // A call naming a playbook descriptor or a required pinned checker must resolve
+        // the INSTALLED descriptor + checker before dispatch and bind the permitted
+        // change scope (spec 3.1/7.4, review F40). The trusted descriptor registry is a
+        // Wave-5 (W5-PAT) deliverable; until it is provisioned such a call is REFUSED
+        // fail-closed (zero dispatch) rather than passing its options straight to the
+        // driver — a recording route must never report success for work whose required
+        // check never ran.
+        const namesPlaybook = typeof call.opts["playbook"] === "string" && (call.opts["playbook"] as string).length > 0;
+        if (namesPlaybook || call.opts["requiredChecker"] !== undefined) {
+          runRefusal = controlError("playbook-descriptor-unavailable",
+            redact(`the call ${callIdentity} requires a playbook descriptor or a pinned checker, which the receiver cannot resolve`),
+            PLAYBOOK_DESCRIPTOR_PREREQUISITE);
+          throw runRefusal;
+        }
 
         // B5: resolve the STEP's effective grant from an optional per-call
         // `permissions` narrowing, and dispatch with it — never the broader run grant.
@@ -1238,6 +1329,37 @@ export class Supervisor {
           throw controlError("replay-diverged", "the completed effect has a different execution identity",
             "resolve the operation explicitly or start a new run");
         }
+
+        // Policy approval gate (spec 9.3): a call that requires human approval raises a
+        // gate bound to THIS live operation + the exact run revision BEFORE any dispatch
+        // and suspends until an authenticated human decides. Zero dispatch while pending
+        // and on denial; exactly one dispatch on approval. The gate is only raised on a
+        // LIVE call (after the replay cache check), so a replayed prefix never re-gates.
+        if (call.opts["requireApproval"] === true) {
+          const gateId = `${opId}-gate`;
+          const outcome = await this.pendingDecisions.suspend({
+            runId, opId, revision: state.revision,
+            target: { kind: "approval-gate", gateId },
+            evidence: this.safeEvidence(state, { opId, outcome: "failure", usage: {}, sideEffect: "none",
+              outputSource: "text", raw: {}, failure: makeErrorEnvelope({ code: "approval-required",
+                message: `the call ${callIdentity} requires approval before dispatch`, remediation: "approve or deny the gate", retriable: false }) }),
+            capabilityDigest: state.capability.digest,
+          });
+          state.observed.pending = this.pendingDecisions.pendingItem(opId);
+          this.refreshPending(state);
+          if (outcome.kind !== "approved") {
+            // Denied (or stopped): zero dispatch. Settle the call as denied and revoke
+            // this attempt's credential (the finally below is not reached on this path).
+            const denied = makeErrorEnvelope({ code: "approval-denied", message: "the gated work was denied",
+              remediation: "re-request with authority", retriable: false });
+            settlementOrder.push(opId);
+            this.writeSettleFailure(state, { opId, outcome: "failure", usage: {}, sideEffect: "denied",
+              outputSource: "text", raw: {} }, denied, settlementCounter++);
+            revokeAttempt();
+            return { ok: false };
+          }
+        }
+
         // Live dispatch under the concurrency cap (queues when saturated; a queued
         // acquire is refused once the tree is stopped, spec 6.6, F10/F21).
         const queuedAt = now();
@@ -1381,6 +1503,17 @@ export class Supervisor {
             treeId,
             nestingDepth: state.nestingDepth + 1,
             ...(request.interaction ? { interaction: request.interaction } : {}),
+            // Carry the resolved routing settings across the child boundary (spec 6.5,
+            // review #889): the default profile, the host-inherited model/effort and the
+            // named profiles, so a child resolves and RECORDS the same harness/model/
+            // effort the author selected rather than falling back to the run default.
+            // Carry the resolved routing settings across the child boundary (spec 6.5,
+            // review #889): the default profile, the host-inherited model/effort and the
+            // named profiles, so a child resolves and RECORDS the same harness/model/
+            // effort the author selected rather than falling back to the run default.
+            ...(request.profile ? { profile: request.profile } : {}),
+            ...(request.hostInherited ? { hostInherited: request.hostInherited } : {}),
+            ...(request.profiles ? { profiles: request.profiles } : {}),
           },
           projectPolicy,
         );
@@ -1416,7 +1549,9 @@ export class Supervisor {
     observed.blockedOps = blockedOps;
     observed.phase = status;
     observed.endedAt = now();
-    this.writeReport(state, { status, precedence, meta });
+    this.writeReport(state, { status, precedence, meta,
+      ...(status === "completed" ? { value: sandboxResult.value } : {}),
+      ...(sandboxResult.error ? { error: redact(sandboxResult.error) } : {}) });
     await this.recordLifecycle(state, lifecycleOf(status));
     if (status !== "blocked") await this.cleanupWorktree(state);
 
@@ -1712,8 +1847,10 @@ export class Supervisor {
             },
           }),
     });
-    // Show the pending item on the card WHILE the call is suspended (before awaiting).
+    // Show the pending item on the card WHILE the call is suspended (before awaiting),
+    // and notify any live waiting `result` of the transition (#8).
     state.observed.pending = this.pendingDecisions.pendingItem(req.opId);
+    this.notifyWatchers(state);
     const outcome = await outcomePromise;
     this.refreshPending(state);
     if (outcome.kind === "answered") {
@@ -1735,6 +1872,22 @@ export class Supervisor {
   /** Mirror the current pending item onto the observed state after a decision clears it. */
   private refreshPending(state: RunState): void {
     state.observed.pending = this.pendingDecisions.pendingFor(state.runId);
+    this.notifyWatchers(state);
+  }
+
+  /**
+   * Notify every live progress subscriber for a run with a fresh card (#8): a later
+   * phase, question or approval reaches a waiting `result` so it never misses the
+   * transition that requires human action. Best-effort — a sink failure never breaks
+   * the run — and the card carries the run id so a waiter can check identity.
+   */
+  private notifyWatchers(state: RunState): void {
+    if (state.watchers.size === 0) return;
+    let card: ProgressCard;
+    try { card = this.renderObserved(state); } catch { return; }
+    for (const sink of [...state.watchers]) {
+      try { sink(card); } catch { /* a failed sink is dropped by its own unsubscribe */ }
+    }
   }
 
   /** A credential-free projection of a settlement's diagnostic for the pending card. */
@@ -2141,7 +2294,9 @@ export class Supervisor {
       entrypoint: state.entrypoint,
       tasks,
       stagesRemaining: 0,
-      budget: null,
+      // #3: show the shared-turn budget balance on the card (non-recording snapshot),
+      // so the same balance scripts see is visible to a watcher; null for an unbudgeted run.
+      budget: state.ledger ? (state.ledger.snapshot() as unknown as Record<string, unknown>) : null,
       worktrees: [state.worktree.path],
       blockedCount: o.blockedOps.length,
       ...(pendingItem ? { pendingItem } : {}),
@@ -2166,30 +2321,49 @@ export class Supervisor {
     }
     const state = this.runs.get(runId);
     if (!state) return { stopped: false };
-    // Abort the whole run tree: queued work is refused rather than started (spec 6.6).
-    state.scheduler.abort(state.treeId);
-    // Revoke every live per-attempt child credential for this run: a stopped worker
-    // cannot retain child-creation authority (B6, spec 9.4).
-    for (const digest of [...state.attemptCredentials]) {
-      this.credentials.revokeChildCredential(digest);
-      state.attemptCredentials.delete(digest);
-    }
-    if (state.observed.phase !== "running" || state.observed.activeOps.size === 0) {
-      // Nothing is actively running; report truthfully rather than claiming a stop.
-      return { stopped: false };
-    }
-    let stopped = false;
-    for (const [opId, active] of state.observed.activeOps) {
-      // Route the cancellation to the op's OWNING driver (spec 6.6).
-      state.observed.cancellations.set(opId, "requested");
-      const result = await active.driver.cancel(opId);
-      if (result.cancelled === "confirmed") {
-        state.observed.cancellations.set(opId, "confirmed");
-        stopped = true;
-      } else if (result.cancelled === "best-effort") {
-        stopped = true;
+    // Stop fans out across the WHOLE run tree (spec 6.6): abort the shared scheduler,
+    // then every run that shares the tree id — the parent AND its live/suspended
+    // children — so a child driver always sees cancellation and a stalled op never
+    // blocks the next request.
+    const treeRuns = [...this.runs.values()].filter((run) => run.treeId === state.treeId);
+    for (const run of treeRuns) run.scheduler.abort(run.treeId);
+
+    // Revoke every live per-attempt child credential across the tree (B6): a stopped
+    // worker cannot retain child-creation authority (spec 9.4).
+    for (const run of treeRuns) {
+      for (const digest of [...run.attemptCredentials]) {
+        this.credentials.revokeChildCredential(digest);
+        run.attemptCredentials.delete(digest);
       }
     }
+
+    // Settle every SUSPENDED wait across the tree so the awaiting calls unblock rather
+    // than hang (a stopped needs-input/approval resolves as denied).
+    let settledWaits = 0;
+    for (const run of treeRuns) {
+      settledWaits += this.pendingDecisions.cancelFor(run.runId);
+      this.afterDecision(run.runId);
+    }
+
+    // Record each ACTIVE op's cancellation REQUEST immediately, then fan the
+    // cancellations out to their OWNING drivers in PARALLEL (never serial-await, so a
+    // stalled driver cannot hold up the rest). Confirmation is recorded independently.
+    const pending: Array<{ run: RunState; opId: string; result: Promise<{ cancelled: string }> }> = [];
+    for (const run of treeRuns) {
+      for (const [opId, active] of run.observed.activeOps) {
+        run.observed.cancellations.set(opId, "requested");
+        pending.push({ run, opId, result: active.driver.cancel(opId).catch(() => ({ cancelled: "unknown" })) });
+      }
+    }
+    const outcomes = await Promise.all(pending.map(async (entry) => ({ ...entry, cancelled: (await entry.result).cancelled })));
+    let stopped = false;
+    for (const { run, opId, cancelled } of outcomes) {
+      if (cancelled === "confirmed") { run.observed.cancellations.set(opId, "confirmed"); stopped = true; }
+      else if (cancelled === "best-effort") { stopped = true; }
+    }
+    // A stop that settled a suspended wait or delivered a cancellation is a real stop,
+    // even if no driver reported a confirmed/best-effort termination synchronously.
+    if (settledWaits > 0 || outcomes.length > 0) stopped = true;
     return { stopped };
   }
 
@@ -2367,8 +2541,8 @@ export class Supervisor {
   async result(
     runId: string,
     capabilityToken: string,
-    opts: { readonly wait?: boolean; readonly readerGrant?: Grant } = {},
-  ): Promise<{ status: RunStatus; value?: unknown; error?: string }> {
+    opts: { readonly wait?: boolean; readonly readerGrant?: Grant; readonly onProgress?: (card: ProgressCard) => void } = {},
+  ): Promise<{ status: RunStatus | "running"; value?: unknown; error?: string }> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
       throw controlError("unauthorized", "the run capability is missing or wrong; result is refused",
         "present the run capability delivered at run creation");
@@ -2388,20 +2562,36 @@ export class Supervisor {
     }
     const completion = this.completions.get(runId);
     if (opts.wait && completion) {
-      const result = await completion;
-      return { status: result.status, ...(result.value !== undefined ? { value: result.value } : {}),
-        ...(result.error ? { error: result.error } : {}) };
-    }
-    const report = readJsonIfPresent<DurableReport>(path.join(runDir(this.opts.workRoot, runId), "report.json"));
-    if (!report) {
-      if (completion) {
+      // Subscribe the waiting reader to LIVE run changes (#8): a later phase/question/
+      // approval emits a card whose runId matches this run (identity-checked), and the
+      // subscription is removed on reply. The sink only forwards cards for THIS run.
+      const live = this.runs.get(runId);
+      const sink = opts.onProgress
+        ? (card: ProgressCard) => { if (card.runId === runId) opts.onProgress!(card); }
+        : undefined;
+      if (sink && live) live.watchers.add(sink);
+      try {
         const result = await completion;
         return { status: result.status, ...(result.value !== undefined ? { value: result.value } : {}),
           ...(result.error ? { error: result.error } : {}) };
+      } finally {
+        if (sink && live) live.watchers.delete(sink);
       }
-      throw controlError("unknown-run", `no run ${runId} is known to this supervisor`, "start the run first");
     }
-    return { status: report.status };
+    // A non-waiting read returns the durable terminal outcome (value + error, not just
+    // status) when the run has settled, so a terminal read survives process death.
+    const report = readJsonIfPresent<DurableReport>(path.join(runDir(this.opts.workRoot, runId), "report.json"));
+    if (report) {
+      return { status: report.status,
+        ...(report.value !== undefined ? { value: report.value } : {}),
+        ...(report.error ? { error: report.error } : {}) };
+    }
+    // No terminal report yet. A non-waiting read NEVER hangs: a live run returns a
+    // pending snapshot immediately (spec 8.2); only a truly unknown run is refused.
+    if (completion || this.runs.has(runId)) {
+      return { status: "running" };
+    }
+    throw controlError("unknown-run", `no run ${runId} is known to this supervisor`, "start the run first");
   }
 
   /**
@@ -2502,6 +2692,7 @@ export class Supervisor {
       evidence: evidence as never, capabilityDigest: state.capability.digest,
     });
     state.observed.pending = this.pendingDecisions.pendingItem(opId);
+    this.notifyWatchers(state);
     return outcome.then((o) => {
       this.afterDecision(runId);
       return o.kind === "approved" ? "approved" : "denied";
@@ -2527,7 +2718,10 @@ export class Supervisor {
 
   private afterDecision(runId: string): void {
     const state = this.runs.get(runId);
-    if (state) state.observed.pending = this.pendingDecisions.pendingFor(runId);
+    if (state) {
+      state.observed.pending = this.pendingDecisions.pendingFor(runId);
+      this.notifyWatchers(state);
+    }
   }
 
   /**
@@ -2657,8 +2851,17 @@ export class Supervisor {
 
   private writeReport(
     state: RunState,
-    info: { status: RunStatus; precedence: Record<string, ResolvedModelEffort>; meta: unknown },
+    info: { status: RunStatus; precedence: Record<string, ResolvedModelEffort>; meta: unknown;
+      value?: unknown; error?: string },
   ): void {
+    // Persist the inspected terminal value/error (not just the status), so a terminal
+    // read after process death returns the real outcome (spec 8.2). The value is
+    // projected through the run's live-secret redactor before it reaches disk.
+    let value: unknown;
+    if (info.value !== undefined) {
+      const projected = state.project(info.value, "full-result");
+      value = projected.kind === "admitted" ? projected.value : undefined;
+    }
     const report: DurableReport = {
       runId: state.runId,
       status: info.status,
@@ -2669,6 +2872,8 @@ export class Supervisor {
       precedence: info.precedence,
       worktree: state.worktree,
       blockedOps: [...state.observed.blockedOps],
+      ...(value !== undefined ? { value } : {}),
+      ...(info.error ? { error: info.error } : {}),
     };
     writeDurableJson(path.join(state.dir, "report.json"), report);
   }
@@ -2705,6 +2910,10 @@ interface DurableReport {
   readonly precedence: Record<string, ResolvedModelEffort>;
   readonly worktree: WorktreeBinding;
   readonly blockedOps?: string[];
+  /** The inspected terminal value (completed runs), so a terminal read survives restart. */
+  readonly value?: unknown;
+  /** The redacted terminal error message, when the run failed. */
+  readonly error?: string;
 }
 
 /**

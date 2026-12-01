@@ -47,6 +47,8 @@ interface RunParams {
   readonly driverId?: string;
   readonly args?: unknown;
   readonly requestedGrant?: Grant;
+  /** The interaction policy the public caller selected (resolved at creation, spec 9.3). */
+  readonly interaction?: "autonomous" | "may-ask";
 }
 
 function reply(id: string, result: unknown): IpcReply {
@@ -191,8 +193,12 @@ export class SupervisorIpcServer {
             try { await context.progress(this.supervisor.status(authority.runId, authority.runCapability!)); }
             catch { /* progress is best-effort and only on the waiting route */ }
           }
-          const result = await this.supervisor.result(authority.runId, authority.runCapability!,
-            { wait, readerGrant: authority.grant as unknown as Grant });
+          const result = await this.supervisor.result(authority.runId, authority.runCapability!, {
+            wait, readerGrant: authority.grant as unknown as Grant,
+            // Subscribe to LIVE changes so a later phase/question/approval reaches this
+            // waiter (#8); progress is relayed only on the waiting route for this run.
+            ...(wait ? { onProgress: (card) => { void context.progress(card).catch(() => {}); } } : {}),
+          });
           return reply(message.id, result);
         }
         case "stop": {
@@ -282,6 +288,10 @@ export class SupervisorIpcServer {
       ...(typeof p.scriptId === "string" ? { scriptId: p.scriptId } : {}),
       ...(typeof p.driverId === "string" ? { driverId: p.driverId } : {}),
       args: p.args ?? null, ...(p.requestedGrant ? { requestedGrant: p.requestedGrant } : {}),
+      // Resolve the interaction policy at public creation (spec 9.3): a public run is
+      // only `may-ask` when the caller selected it, never silently autonomous when it
+      // wanted to be asked.
+      ...(p.interaction === "may-ask" || p.interaction === "autonomous" ? { interaction: p.interaction } : {}),
     };
     const created = await this.supervisor.createDetachedRun(request as Omit<RunRequest, "callerGrant" | "capability" | "onCreated">, this.projectPolicy, {
       ceiling: context.authority.grant,
@@ -305,6 +315,7 @@ export class SupervisorIpcServer {
       ...(typeof p.scriptId === "string" ? { scriptId: p.scriptId } : {}),
       ...(typeof p.driverId === "string" ? { driverId: p.driverId } : {}),
       args: p.args ?? null, ...(p.requestedGrant ? { requestedGrant: p.requestedGrant } : {}),
+      ...(p.interaction === "may-ask" || p.interaction === "autonomous" ? { interaction: p.interaction } : {}),
     } as Omit<RunRequest, "callerGrant" | "parentRunId" | "childCredentialDigest" | "capability" | "onCreated">;
     const created = await this.supervisor.createDetachedChild(
       context.authority.childCredential,

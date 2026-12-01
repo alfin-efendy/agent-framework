@@ -9,7 +9,7 @@ import { validate } from "@afw/schemas";
 import type { Grant } from "@afw/schemas";
 import { makeHarness, workspaceWriteGrant, readOnlyGrant } from "./helpers.ts";
 import { createSupervisorRegistration } from "../src/index.ts";
-import { createSupervisorMcpFamily } from "../src/supervisor/mcp-handlers.ts";
+import { createSupervisorMcpFamily, workflowGuideBytes, WORKFLOW_GUIDE_TOPICS } from "../src/supervisor/mcp-handlers.ts";
 
 const WRITE = workspaceWriteGrant() as unknown as Grant;
 
@@ -111,6 +111,32 @@ describe("the full workflow family (spec 8.3)", () => {
     // Only workflow_result emits progress notifications.
     expect(family.handlers.workflow_result.emitsProgress).toBe(true);
     expect(family.handlers.workflow_run.emitsProgress ?? false).toBe(false);
+  });
+
+  test("workflow_guide honors its topic from the installed catalog (two distinct selections + unknown refused)", async () => {
+    const harness = makeHarness("fam-guide");
+    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
+    const guideFor = async (args: Record<string, unknown>) =>
+      family.handlers.workflow_guide.invoke({ name: "workflow_guide", args });
+
+    // Two DISTINCT topic selections return the independently-resolved catalog bytes
+    // (not a single fixed note), proving the handler honors its topic.
+    expect(WORKFLOW_GUIDE_TOPICS).toContain("creation");
+    expect(WORKFLOW_GUIDE_TOPICS).toContain("decisions");
+    const creation = await guideFor({ topic: "creation" });
+    const decisions = await guideFor({ topic: "decisions" });
+    const guideValue = (r: typeof creation) => (r.outcome.kind === "evidence" ? (r.outcome.value as { guide: string }).guide : "");
+    expect(guideValue(creation)).toBe(workflowGuideBytes("creation")!);
+    expect(guideValue(decisions)).toBe(workflowGuideBytes("decisions")!);
+    expect(guideValue(creation)).not.toBe(guideValue(decisions)); // the topic actually selects
+
+    // An absent topic selects the default; the digest the handler binds matches the value.
+    const dflt = await guideFor({});
+    expect(guideValue(dflt)).toBe(workflowGuideBytes(undefined)!);
+
+    // An UNKNOWN topic is refused fail-closed (never silently a fixed note).
+    const unknown = await guideFor({ topic: "no-such-topic" });
+    expect(unknown.outcome.kind).toBe("failure");
   });
 
   test("workflow_run (top-level) delivers the capability privately and returns only the run id", async () => {

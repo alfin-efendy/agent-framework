@@ -176,6 +176,24 @@ export class PendingDecisions {
     return { status: "resolved", outcome, alreadyRecorded: false };
   }
 
+  /**
+   * Settle every un-decided pending item for a run as STOPPED (spec 6.6): a stop fans
+   * out to the suspended waits so the awaiting calls unblock (resolved as denied) rather
+   * than hang forever, and the item is removed so a late decision is refused as
+   * unknown-pending. Returns the number of waits settled.
+   */
+  cancelFor(runId: string): number {
+    let settled = 0;
+    for (const [opId, item] of [...this.items]) {
+      if (item.pending.runId === runId && item.recorded === undefined) {
+        this.items.delete(opId);
+        item.resolve({ kind: "denied" });
+        settled += 1;
+      }
+    }
+    return settled;
+  }
+
   private record(runId: string, approval: Approval): void {
     const checked = validate("approval", approval);
     if (!checked.ok) throw new Error(`refusing to journal an invalid approval record: ${formatErrors(checked.errors)}`);

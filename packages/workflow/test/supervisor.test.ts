@@ -29,6 +29,7 @@ import type { DeadlineTimer } from "../src/supervisor/supervisor.ts";
 import { SupervisorIpcServer } from "../src/supervisor/ipc-server.ts";
 import { Scheduler } from "../src/supervisor/scheduler.ts";
 import type { IpcRequest, RunHandoff } from "../src/contracts/ipc.ts";
+import type { ProgressCard } from "@afw/schemas";
 
 const WRITE: Grant = workspaceWriteGrant();
 
@@ -498,6 +499,7 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
     readonly launch = "in-process" as const;
     lastGrant: Grant | undefined = undefined;
     lastWorkerEnv: Record<string, string> | undefined = undefined;
+    readonly calls: Array<{ model: string; effort: string; driverId: string }> = [];
     constructor(readonly id = "cap") {}
     async capability(ctx: { hostOS: string; model: string }): Promise<CapabilityRecord> {
       return fakeTemplate(ctx.hostOS, ctx.model);
@@ -505,6 +507,7 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
     async dispatch(req: DispatchRequest): Promise<Settlement> {
       this.lastGrant = req.grant;
       this.lastWorkerEnv = req.workerEnv;
+      this.calls.push({ model: req.model, effort: req.effort, driverId: this.id });
       return { opId: req.opId, outcome: "value", value: "ok", usage: {}, sideEffect: "none", outputSource: "text", raw: {} };
     }
     async cancel(opId: string) { return { opId, cancelled: "best-effort" as const }; }
@@ -550,6 +553,139 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
     expect(okCap.lastGrant?.enforcement?.write).toBe("tool-policy");
   });
 
+  test("a required-approval gate delays the real dispatch: zero while pending/denied, exactly one after approval (spec 9.3)", async () => {
+    // Approve path.
+    const cap = new CapturingDriver("cap");
+    const sup = makeSupervisor("gate-dispatch", { cap });
+    const run = await sup.createDetachedRun(
+      { script: "async function run(){ return await agent('p', { requireApproval: true }); }", scriptId: "gate", args: null, driverId: "cap" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    for (let i = 0; i < 2000 && !sup.pendingItemOf(run.runId); i++) await tick();
+    expect(sup.pendingItemOf(run.runId)).toBeDefined(); // suspended on the gate BEFORE dispatch
+    expect(cap.calls.length).toBe(0); // ZERO dispatch while the gate is pending
+    const pending = sup.pendingItemOf(run.runId)!;
+    expect(sup.decideGate("approve", { runId: run.runId, opId: pending.opId, revision: pending.revision,
+      humanIdentity: "ada", runCapabilityToken: run.capabilityToken })).toEqual({ status: "approved" });
+    expect((await run.completion).status).toBe("completed");
+    expect(cap.calls.length).toBe(1); // exactly ONE dispatch after approval
+
+    // Deny path: zero dispatch.
+    const capD = new CapturingDriver("cap");
+    const supD = makeSupervisor("gate-deny", { cap: capD });
+    const runD = await supD.createDetachedRun(
+      { script: "async function run(){ const r = await agent('p', { requireApproval: true }); return r === null ? 'denied' : r; }",
+        scriptId: "gate-deny", args: null, driverId: "cap" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    for (let i = 0; i < 2000 && !supD.pendingItemOf(runD.runId); i++) await tick();
+    const pendingD = supD.pendingItemOf(runD.runId)!;
+    expect(supD.decideGate("deny", { runId: runD.runId, opId: pendingD.opId, revision: pendingD.revision,
+      humanIdentity: "ada", runCapabilityToken: runD.capabilityToken }).status).toBe("denied");
+    const resultD = await runD.completion;
+    expect(resultD.status).toBe("completed");
+    expect(resultD.value).toBe("denied");
+    expect(capD.calls.length).toBe(0); // ZERO dispatch after denial
+  }, 10_000);
+
+  test("#3: a sibling is refused against an EXHAUSTED shared-turn budget even with a FREE concurrency slot", async () => {
+    const gated = new GatedDriver("hold");
+    const cap = new CapturingDriver("cap");
+    const sup = makeSupervisor("budget-turn", { hold: gated, cap });
+    // Run A opens the shared turn (budget 10) and reserves 7 against it, then holds —
+    // so the turn has only 3 tokens left while A's single op is live.
+    const runA = await sup.createDetachedRun(
+      { script: "async function run(){ return await agent('a', { budget: 7 }); }", scriptId: "A", args: null,
+        driverId: "hold", turnIdentity: "shared-turn", budgetTotal: 10 },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    await gated.whenDispatched(); // A admitted + reserved 7 (held)
+
+    // Run B is a SEPARATE run tree (free concurrency) sharing the SAME turn. Its call
+    // needs 7 but only 3 remain, so it is refused by the TURN BUDGET — not concurrency.
+    const resultB = await sup.run(
+      { script: "async function run(){ try { return await agent('b', { budget: 7 }); } catch (e) { return 'budget-refused'; } }",
+        scriptId: "B", args: null, driverId: "cap", callerGrant: WRITE, turnIdentity: "shared-turn", treeId: "tree-b" },
+      WRITE);
+    expect(resultB.value).toBe("budget-refused"); // refused against the exhausted shared turn
+    expect(cap.calls.length).toBe(0); // B never dispatched (budget-refused before dispatch)
+
+    gated.releaseWith("done");
+    await runA.completion;
+  }, 10_000);
+
+  test("stop settles a SUSPENDED wait across the tree so the run unblocks (fan-out, spec 6.6)", async () => {
+    const fake = new FakeDriver({ responses: { q: { kind: "failure" as const, failure: { code: "needs-input", message: "which?", remediation: "x", retriable: true } } } });
+    const sup = makeSupervisor("stop-suspended", { fake });
+    const { runId, capabilityToken, completion } = await sup.createDetachedRun(
+      { script: "async function run(){ const a = await agent('q'); return a === null ? 'stopped' : a; }",
+        scriptId: "stop-suspended", args: null, driverId: "fake", interaction: "may-ask" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    for (let i = 0; i < 2000 && !sup.pendingItemOf(runId); i++) await tick();
+    expect(sup.pendingItemOf(runId)).toBeDefined(); // the call is suspended on a question
+
+    const stopped = await sup.stop(runId, capabilityToken);
+    expect(stopped.stopped).toBe(true); // the suspended wait was settled by the stop
+    expect(sup.pendingItemOf(runId)).toBeUndefined(); // the wait is cleared (not left pending)
+
+    // The suspended call unblocks (resolved to null) rather than hanging forever.
+    const result = await completion;
+    expect(result.status).toBe("completed");
+    expect(result.value).toBe("stopped");
+  }, 10_000);
+
+  test("the inspected log() sink writes ordered, redacted lines to the run's owned log (major, spec 13.1)", async () => {
+    const secret = `SEEDED-LOG-${randomUUID()}`;
+    const workRoot = freshWorkRoot("log-sink");
+    const sup = new Supervisor({
+      workRoot, drivers: { fake: new FakeDriver() }, gitRunner: new RecordingGitRunner("c".repeat(40)),
+      hostOS: process.platform === "win32" ? "windows" : "linux", credentialSeeds: [secret],
+    });
+    const result = await sup.run(
+      { script: `async function run(){ log("step one", ${JSON.stringify(secret)}); log("step two"); return 1; }`,
+        scriptId: "log", args: null, driverId: "fake", callerGrant: WRITE },
+      WRITE);
+    expect(result.status).toBe("completed");
+    const logText = readFileSync(path.join(runDir(workRoot, result.runId), "log.jsonl"), "utf8");
+    const lines = logText.trim().split("\n").map((l) => JSON.parse(l) as { line: unknown[] });
+    expect(lines.length).toBe(2); // a positive "a line was emitted" (exactly two, in order)
+    expect(JSON.stringify(lines[0]!.line)).toContain("step one");
+    expect(JSON.stringify(lines[1]!.line)).toContain("step two"); // call order preserved
+    expect(logText).not.toContain(secret); // the seeded secret is redacted from the owned log
+  });
+
+  test("profile routing is recorded across the child boundary (parent AND child resolve the same model/effort)", async () => {
+    const cap = new CapturingDriver("cap");
+    const sup = makeSupervisor("profiles-child", { cap });
+    const childSrc = "async function run(){ return await agent('c', { profile: 'fast' }); }";
+    const parentSrc =
+      `async function run(){ await agent('p', { profile: 'fast' }); return await workflow(${JSON.stringify(childSrc)}, null, {}); }`;
+    const result = await sup.run(
+      { script: parentSrc, scriptId: "parent", args: null, driverId: "cap", callerGrant: WRITE,
+        profiles: { fast: { driverId: "cap", model: "m-fast", effort: "high" } } },
+      WRITE);
+    expect(result.status).toBe("completed");
+    // Both the parent agent AND the child agent resolved + recorded the profile's
+    // model/effort (the child did not fall back to the run default or lose the profile).
+    expect(cap.calls.length).toBe(2);
+    expect(cap.calls.every((c) => c.model === "m-fast" && c.effort === "high")).toBe(true);
+  });
+
+  test("a call requiring a playbook descriptor / pinned checker is refused fail-closed (W5 not provisioned)", async () => {
+    const cap = new CapturingDriver("cap");
+    const sup = makeSupervisor("playbook", { cap });
+    let code: string | undefined; let remediation: string | undefined;
+    try {
+      await sup.run(
+        { script: "async function run(){ return await agent('p', { playbook: 'refactor', requiredChecker: 'lint' }); }",
+          scriptId: "playbook", args: null, driverId: "cap", callerGrant: WRITE },
+        WRITE);
+    } catch (err) {
+      code = (err as { envelope?: { code?: string } }).envelope?.code;
+      remediation = (err as { envelope?: { remediation?: string } }).envelope?.remediation;
+    }
+    expect(code).toBe("playbook-descriptor-unavailable"); // not passed straight through
+    expect(remediation).toContain("W5-PAT"); // the exact wave-5 prerequisite
+    expect(cap.lastGrant).toBeUndefined(); // zero dispatch
+  });
+
   test("a call selecting an UNDECLARED profile is refused, never silently run on the default route", async () => {
     const cap = new CapturingDriver("cap");
     const sup = makeSupervisor("profile", { cap, fake: new FakeDriver() });
@@ -572,6 +708,83 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
       WRITE);
     expect(ok.status).toBe("completed");
     expect(cap.lastGrant).toBeDefined(); // the declared profile routed to the cap driver
+  });
+
+  test("#8: a waiting result is notified of a LATER pending question via the live subscription", async () => {
+    // A driver that HOLDS its first call (so a card streams with no pending item), then
+    // declines the second with needs-input (the LATER transition the waiter must see).
+    class HoldThenAsk implements AgentDriver {
+      readonly version = "1.0.0"; readonly launch = "in-process" as const; readonly id = "hta";
+      private resolver?: (s: Settlement) => void; private firstReq?: DispatchRequest; private n = 0;
+      async capability(ctx: { hostOS: string; model: string }): Promise<CapabilityRecord> { return fakeTemplate(ctx.hostOS, ctx.model); }
+      dispatch(req: DispatchRequest): Promise<Settlement> {
+        this.n += 1;
+        if (this.n === 1) { this.firstReq = req; return new Promise<Settlement>((r) => { this.resolver = r; }); }
+        return Promise.resolve({ opId: req.opId, outcome: "failure",
+          failure: { code: "needs-input", message: "which?", remediation: "x", retriable: true },
+          usage: {}, sideEffect: "none", outputSource: "text", raw: {} });
+      }
+      releaseFirst(): void { this.resolver?.({ opId: this.firstReq!.opId, outcome: "value", value: "one", usage: {}, sideEffect: "none", outputSource: "text", raw: {} }); }
+      async whenFirst(): Promise<void> { for (let i = 0; i < 2000 && !this.firstReq; i++) await tick(); }
+      async cancel(opId: string) { return { opId, cancelled: "best-effort" as const }; }
+    }
+    const hta = new HoldThenAsk();
+    const sup = makeSupervisor("subscribe", { hta });
+    const run = await sup.createDetachedRun(
+      { script: "async function run(){ await agent('a'); return await agent('q'); }",
+        scriptId: "sub", args: null, driverId: "hta", interaction: "may-ask" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    await hta.whenFirst(); // the first call is held; the run has progressed but not suspended
+
+    // A waiting result subscribes to LIVE run changes.
+    const cards: ProgressCard[] = [];
+    const waiting = sup.result(run.runId, run.capabilityToken, { wait: true, onProgress: (c) => cards.push(c) });
+    await tick();
+    expect(cards.some((c) => c.pendingItem)).toBe(false); // no pending transition yet
+
+    // Release the first call → the run proceeds to the second call and SUSPENDS on the
+    // needs-input question. The LATER pending transition reaches the live waiter.
+    hta.releaseFirst();
+    for (let i = 0; i < 2000 && !sup.pendingItemOf(run.runId); i++) await tick();
+    expect(sup.pendingItemOf(run.runId)).toBeDefined(); // the run suspended on the later question
+    for (let i = 0; i < 2000 && !cards.some((c) => c.pendingItem && c.runId === run.runId); i++) await tick();
+    expect(cards.some((c) => c.pendingItem && c.runId === run.runId)).toBe(true); // notified of the later question
+    // Identity: every delivered card is for THIS run (no cross-run leakage).
+    expect(cards.every((c) => c.runId === run.runId)).toBe(true);
+
+    const pending = sup.pendingItemOf(run.runId)!;
+    sup.answerQuestion({ runId: run.runId, opId: pending.opId, revision: pending.revision, humanIdentity: "ada", runCapabilityToken: run.capabilityToken, answer: "two" });
+    expect((await waiting).status).toBe("completed");
+  }, 15_000);
+
+  test("the interaction policy is resolved at PUBLIC creation (a may-ask public run suspends; default autonomous returns null)", async () => {
+    const needsInput = { q: { kind: "failure" as const, failure: { code: "needs-input", message: "which?", remediation: "answer", retriable: true } } };
+    const sup = makeSupervisor("interaction", { fake: new FakeDriver({ responses: needsInput }) });
+    const server = new SupervisorIpcServer(sup, WRITE);
+    const ipc = createInProcessServer({ authenticate: server.authenticator() });
+    await server.listen(ipc);
+    const session = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
+    const create = async (interaction?: string): Promise<{ runId: string; capability: string }> => {
+      let handoff: RunHandoff | undefined;
+      const client = ipc.openClient({ privateDescriptor: async (p) => { handoff = p; }, session });
+      await client.connect();
+      await client.request(
+        { protocol: "afw-ipc/1", id: `c-${interaction ?? "none"}`, op: "run",
+          params: { script: "async function run(){ const a = await agent('q'); return a === null ? 'null' : a; }",
+            scriptId: "interaction", driverId: "fake", ...(interaction ? { interaction } : {}) } }, {});
+      return { runId: handoff!.runId, capability: handoff!.runCapability };
+    };
+
+    // A PUBLIC run created with may-ask SUSPENDS on the worker's needs-input question.
+    const ask = await create("may-ask");
+    for (let i = 0; i < 2000 && !sup.pendingItemOf(ask.runId); i++) await tick();
+    expect(sup.pendingItemOf(ask.runId)).toBeDefined(); // the public run honored may-ask
+
+    // A PUBLIC run created WITHOUT an interaction policy stays autonomous → returns null.
+    const auto = await create(undefined);
+    const autoResult = await sup.result(auto.runId, auto.capability, { wait: true });
+    expect(autoResult.value).toBe("null");
+    await ipc.close();
   });
 
   test("B6: a worker's per-attempt child credential is REVOKED on settlement (a finished worker loses child-creation authority)", async () => {
@@ -693,6 +906,46 @@ describe("child workflows share the tree and respect one nesting level (F21/F22)
     await expect(sup.createChildRun(depth2.token,
       { script: "async function run(){ return 3; }", scriptId: "gc", args: null, driverId: "fake" }, WRITE))
       .rejects.toThrow(/maximum nesting level/);
+  });
+});
+
+describe("non-waiting result snapshot + durable terminal value (major, spec 8.2)", () => {
+  test("a non-waiting read on a live run returns a pending snapshot immediately (never hangs)", async () => {
+    const gated = new GatedDriver("hold");
+    const sup = makeSupervisor("snapshot", { hold: gated });
+    const { runId, capabilityToken, completion } = await sup.createDetachedRun(
+      { script: "async function run(){ return await agent('p'); }", scriptId: "snap", args: null, driverId: "hold" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    await gated.whenDispatched();
+    for (let i = 0; i < 2000 && sup.activeOpIds(runId).length === 0; i++) await tick();
+    // A non-waiting read resolves immediately with a pending snapshot, not a hang.
+    const snapshot = await sup.result(runId, capabilityToken, { wait: false });
+    expect(snapshot.status).toBe("running");
+    gated.releaseWith("done");
+    await completion;
+  });
+
+  test("the terminal value is persisted and retrievable by a FRESH supervisor after restart", async () => {
+    const workRoot = freshWorkRoot("durable-terminal");
+    const first = new Supervisor({
+      workRoot, drivers: { fake: new FakeDriver({ responses: { p: { kind: "value", value: { answer: 42 } } } }) },
+      gitRunner: new RecordingGitRunner("c".repeat(40)), hostOS: process.platform === "win32" ? "windows" : "linux",
+    });
+    const result = await first.run(
+      { script: "async function run(){ return await agent('p'); }", scriptId: "dt", args: null, driverId: "fake", callerGrant: WRITE },
+      WRITE);
+    expect(result.status).toBe("completed");
+    expect(result.value).toEqual({ answer: 42 });
+
+    // A FRESH supervisor instance (same work root, no in-memory completion) reads the
+    // terminal VALUE (not just status) from the durable report, non-waiting.
+    const fresh = new Supervisor({
+      workRoot, drivers: { fake: new FakeDriver() },
+      gitRunner: new RecordingGitRunner("c".repeat(40)), hostOS: process.platform === "win32" ? "windows" : "linux",
+    });
+    const read = await fresh.result(result.runId, result.capabilityToken, { wait: false });
+    expect(read.status).toBe("completed");
+    expect(read.value).toEqual({ answer: 42 }); // the handle retrieves the promised bytes
   });
 });
 

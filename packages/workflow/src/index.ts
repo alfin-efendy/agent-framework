@@ -444,7 +444,13 @@ export type { RunTerminalStatus } from "./supervisor/registry-writer.ts";
 export { SupervisorIpcServer } from "./supervisor/ipc-server.ts";
 
 // The full always-on `workflow` MCP family (spec 8.3), mounted through the registration contract.
-export { createSupervisorMcpFamily } from "./supervisor/mcp-handlers.ts";
+export {
+  createSupervisorMcpFamily,
+  WORKFLOW_GUIDE_CATALOG,
+  WORKFLOW_GUIDE_TOPICS,
+  WORKFLOW_GUIDE_DEFAULT_TOPIC,
+  workflowGuideBytes,
+} from "./supervisor/mcp-handlers.ts";
 
 // Routing precedence split + conflict (spec 6.5).
 export { resolveRouting, RoutingConflictError } from "./supervisor/precedence.ts";

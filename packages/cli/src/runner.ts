@@ -688,9 +688,13 @@ export class Cli {
     }
     const serialized = JSON.stringify(view.value) ?? "undefined";
     if (serialized.length > this.resultInlineLimit) {
+      // The default handle is the authenticated, capability+grant-checked retrieval
+      // itself: the supervisor persists the inspected terminal value, so `afw result`
+      // (presenting the run capability) retrieves the full bytes — not an invented id
+      // with no backing lookup.
       const handle = this.deps.largeResultSink
         ? this.deps.largeResultSink(view.runId, serialized)
-        : `${view.runId}#result`;
+        : `afw result ${view.runId} (present the run capability)`;
       this.write(`  value: ${serialized.length} bytes (summary-first) — full value at handle ${handle}`);
     } else {
       this.write(`  value: ${serialized}`);

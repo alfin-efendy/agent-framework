@@ -191,6 +191,52 @@ const RESULT_INPUT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+/**
+ * The installed workflow-guidance catalog (spec 8.3): per-topic guidance bytes the
+ * production `workflow_guide` handler selects from, so a `topic` argument actually
+ * changes the returned bytes instead of always returning a fixed note. Published so a
+ * consumer (and the byte-parity test) can resolve the exact bytes independently of the
+ * handler. A minimal real catalog — not a test fixture.
+ */
+export const WORKFLOW_GUIDE_CATALOG: Readonly<Record<string, string>> = Object.freeze({
+  overview:
+    "The afw workflow family. Create a run with workflow_run (child creation presents the " +
+    "parent-bound child credential); read progress with workflow_status; read the terminal " +
+    "result with workflow_result { wait }; stop a run with workflow_stop. Authority is derived " +
+    "at the receiver; a run capability is delivered only on the private creation handoff.",
+  creation:
+    "workflow_run starts a parent-bound child run on the distinct child-creation route: the " +
+    "worker presents its run-scoped child credential as caller evidence. A credential-less " +
+    "request is never a fresh top-level caller (use the trusted control channel for that). The " +
+    "receiver resolves driver eligibility, the effective grant and the interaction policy.",
+  results:
+    "workflow_result reads a run's outcome, authenticated by the run capability. A non-waiting " +
+    "read returns a pending snapshot immediately; with { wait } it streams the current card and " +
+    "resolves with the terminal value or error. A large value is summary-first behind a " +
+    "capability-checked handle.",
+  decisions:
+    "A suspended needs-input question is answered, and a paused approval gate is approved or " +
+    "denied, through the authenticated decision operations: each requires the run capability and " +
+    "a trusted interactive human identity bound to the connection, the run, the operation and the " +
+    "exact revision. A deny is a deny; a refusal is a refusal.",
+});
+
+/** The installed guidance topics, in canonical order (the `topic` selector's domain). */
+export const WORKFLOW_GUIDE_TOPICS: readonly string[] = Object.freeze(Object.keys(WORKFLOW_GUIDE_CATALOG).sort());
+
+/** The default topic returned when a caller selects none. */
+export const WORKFLOW_GUIDE_DEFAULT_TOPIC = "overview";
+
+/**
+ * Resolve the installed guidance bytes for a topic. An absent topic selects the
+ * default; an UNKNOWN topic returns `undefined` so the handler fails closed rather than
+ * silently returning a fixed note (the review's "ignores its topic" defect).
+ */
+export function workflowGuideBytes(topic?: string): string | undefined {
+  if (topic === undefined) return WORKFLOW_GUIDE_CATALOG[WORKFLOW_GUIDE_DEFAULT_TOPIC];
+  return Object.hasOwn(WORKFLOW_GUIDE_CATALOG, topic) ? WORKFLOW_GUIDE_CATALOG[topic] : undefined;
+}
+
 const GUIDE_INPUT_SCHEMA = {
   type: "object",
   properties: { topic: { type: "string" } },
@@ -321,7 +367,13 @@ export function createSupervisorMcpFamily(
           try { request.onProgress({ runId, card: supervisor.status(runId, request.callerEvidence) }); }
           catch { /* progress is best-effort */ }
         }
-        const outcome = await supervisor.result(runId, request.callerEvidence, { wait });
+        const onProgress = request.onProgress;
+        const outcome = await supervisor.result(runId, request.callerEvidence, {
+          wait,
+          // Subscribe to LIVE run changes so a later phase/question/approval reaches this
+          // waiting result (#8); the card is identity-checked to this run in result().
+          ...(wait && onProgress ? { onProgress: (card) => { try { onProgress({ runId, card }); } catch { /* best-effort */ } } } : {}),
+        });
         return evidence(outcome as unknown as JsonValue, outcome.status === "completed" ? "verified" : "unverified");
       } catch (err) {
         return err instanceof ControlError ? { outcome: failureOutcome(err.envelope) }
@@ -350,13 +402,25 @@ export function createSupervisorMcpFamily(
   const guide: SupervisorMcpHandler = {
     name: "workflow_guide",
     title: "Workflow family guidance",
-    description: "Return the catalog/instruction guidance for the workflow family.",
+    description: "Return the installed guidance for a workflow topic (overview, creation, results, decisions).",
     inputSchema: GUIDE_INPUT_SCHEMA,
-    invoke: async (): Promise<SupervisorHandlerResult> =>
-      evidence({
+    invoke: async (request): Promise<SupervisorHandlerResult> => {
+      // Honor the optional `topic` from the INSTALLED catalog (spec 8.3): different
+      // topics return different bytes; an unknown topic fails closed rather than
+      // silently returning a fixed note.
+      const requested = (request.args as { topic?: unknown } | undefined)?.topic;
+      const topic = typeof requested === "string" ? requested : undefined;
+      const bytes = workflowGuideBytes(topic);
+      if (bytes === undefined) {
+        return failure("unknown-guide-topic", `no guidance topic "${String(requested)}" is installed`,
+          `select an installed topic: ${WORKFLOW_GUIDE_TOPICS.join(", ")}`);
+      }
+      return evidence({
+        topic: topic ?? WORKFLOW_GUIDE_DEFAULT_TOPIC,
         family: ["workflow_run", "workflow_status", "workflow_result", "workflow_stop", "workflow_guide"],
-        note: "Create a run with workflow_run; read progress with workflow_status; read the result with workflow_result { wait }; stop with workflow_stop.",
-      }),
+        guide: bytes,
+      });
+    },
   };
 
   let published: SupervisorMcpRegistration | undefined;
