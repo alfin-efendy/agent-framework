@@ -79,11 +79,23 @@ export const f15: Fixture = defineFixture<Ref>({
   bad: () => runFake("f15-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b')]); }"),
   expected: async ([good]) => {
     assertEqual(good!.result.value, ["fake:a", null], "F15 the throwing thunk's slot is null, slot 0 unaffected");
-    assertEqual(dispatches(good!).length, 1, "F15 only the agent member dispatched; the throwing thunk never did");
-    assertEqual(settles(good!).length, 1, "F15 exactly one settlement is recorded (the throwing thunk records none)");
+    // The group's RECORDED outcome: the live sibling dispatched AND settled with its real
+    // value, while the throwing thunk contributed NEITHER a dispatch NOR a settle (a
+    // synchronous thunk failure makes no agent call, so it leaves no journal entry).
+    const ds = dispatches(good!);
+    const ss = settles(good!);
+    assertEqual(ds.map((d) => d.prompt), ["a"], "F15 exactly the live sibling (a) dispatched; the throwing thunk recorded no dispatch");
+    assertEqual(ss.length, 1, "F15 exactly one settlement is recorded (the throwing thunk records none)");
+    const sibling = ss.find((s) => s.opId === ds[0]!.opId);
+    assert(sibling !== undefined, "F15 the sole settlement binds to the live sibling's dispatch");
+    assertEqual(sibling!.value, "fake:a", "F15 the live sibling settled with its real value");
+    assert(sibling!.failure === undefined, "F15 the live sibling settled as a value, not a failure (the failure belongs to the unrecorded throwing slot)");
     // Position reference: moving the throw to slot 0 moves the null to slot 0 (slot order is tracked).
     const flipped = await runFake("f15-flip", "async function run(){ return await parallel([()=>{ throw new Error('boom'); }, ()=>agent('a')]); }");
     assertEqual(flipped.result.value, [null, "fake:a"], "F15 the null tracks the throwing member's slot, not a fixed position");
+    // The flipped run likewise records only the live sibling — the throwing slot leaves no entry.
+    assertEqual(dispatches(flipped).map((d) => d.prompt), ["a"], "F15 the flipped run records only the live sibling's dispatch");
+    assertEqual(settles(flipped).length, 1, "F15 the flipped run records exactly one settlement (the throwing thunk records none)");
   },
 });
 
@@ -104,17 +116,26 @@ export const f36: Fixture = defineFixture<Ref>({
   bad: () => runFake("f36-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b'), ()=>agent('c')]); }"),
   expected: ([good]) => {
     assertEqual(good!.result.value, ["fake:a", null, "fake:c"], "F36 the rejecting thunk's slot is null; held sibling still fills its slot");
-    // Exactly the two agent members dispatched and settled; the rejecting thunk recorded
-    // neither (its slot is null with no journal entry).
-    assertEqual(dispatches(good!).length, 2, "F36 only the two agent members dispatched (the rejecting thunk never did)");
-    assertEqual(settles(good!).length, 2, "F36 exactly two settlements are recorded (the rejecting thunk records none)");
-    // The held sibling settled after a — proving the barrier waited, not raced.
-    // Map each prompt to its settlement order via the journal (the rejecting thunk
-    // makes no agent call, so op ids are not simply the slot indices).
-    const orderOf = (prompt: string): number => {
-      const dispatch = dispatches(good!).find((d) => d.prompt === prompt);
-      return settles(good!).find((s) => s.opId === dispatch?.opId)?.settlementOrder ?? -1;
+    // The group's RECORDED outcome: exactly the two agent members dispatched AND settled;
+    // the rejecting member recorded NO settle value (a rejecting promise makes no agent
+    // call, so its slot is null with no journal entry).
+    const ds = dispatches(good!);
+    const ss = settles(good!);
+    assertEqual(ds.map((d) => d.prompt).sort(), ["a", "c"], "F36 only the two agent members dispatched (the rejecting thunk never did)");
+    assertEqual(ss.length, 2, "F36 exactly two settlements are recorded (the rejecting thunk records none)");
+    // Bind each recorded settle to its member's dispatch (the rejecting thunk makes no
+    // agent call, so op ids are not simply the slot indices) and read its real value.
+    const settleFor = (prompt: string) => {
+      const dispatch = ds.find((d) => d.prompt === prompt);
+      return ss.find((s) => s.opId === dispatch?.opId);
     };
-    assert(orderOf("c") > orderOf("a") && orderOf("a") >= 0, "F36 the held sibling (c) settles after a");
+    const aSettle = settleFor("a");
+    const cSettle = settleFor("c");
+    assert(aSettle !== undefined && cSettle !== undefined, "F36 both agent members (a and the held sibling c) recorded a settlement");
+    assertEqual(aSettle!.value, "fake:a", "F36 member a settled with its real value");
+    assertEqual(cSettle!.value, "fake:c", "F36 the held sibling c settled with its real value (the rejecting member left no settle)");
+    assert(aSettle!.failure === undefined && cSettle!.failure === undefined, "F36 neither recorded settle is a failure; the rejecting member recorded no settle value at all");
+    // The held sibling settled AFTER a — proving the barrier waited, not raced.
+    assert(cSettle!.settlementOrder > aSettle!.settlementOrder && aSettle!.settlementOrder >= 0, "F36 the held sibling (c) settles after a");
   },
 });

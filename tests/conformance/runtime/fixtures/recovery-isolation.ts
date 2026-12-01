@@ -18,6 +18,8 @@ import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import {
   Journal,
+  SupervisorIpcServer,
+  createInProcessServer,
   hasOperationRecovery,
   hasProviderKey,
   lookupRecordedOperation,
@@ -53,76 +55,169 @@ function requireGit(): void {
   assert(HAVE_GIT, "F41/F47-F49 require the git executable on PATH (a declared Phase-1 tool)");
 }
 
-// --- F45 (human decisions through the authenticated supervisor receiver) ----------
+// --- F45 (human decisions through the AUTHENTICATED watch receiver) ----------------
+//
+// `afw watch` reaches the supervisor over the authenticated IPC control channel: the
+// interactive human identity is bound by the CONNECTION's trusted verifier (never
+// supplied by the caller), and a connection with NO human verifier (a nonhuman
+// capability holder) cannot settle a decision. This drives a real may-ask run to its
+// pending question and answers it through that channel: the status card (read over the
+// same channel) shows the pending item + revision; a wrong-run, nonhuman, stale or
+// schema-invalid attempt leaves it pending; the bound human answer of the exact
+// revision releases the call ONCE and is journaled with the durable human actor +
+// revision; re-delivery of the recorded decision starts nothing new.
 
-/** Drive a real may-ask gated call; return the pending item, card and the decision outcomes. */
-async function runWatch() {
+interface WatchEvidence {
+  readonly opId: string;
+  readonly revision: string;
+  readonly cardHasPending: boolean;
+  readonly wrongRunCode: string | undefined;
+  readonly nonhumanCode: string | undefined;
+  readonly stale: { status: string; code?: string };
+  readonly invalidAnswer: { status: string; code?: string };
+  readonly stillPending: boolean;
+  readonly ok: { status: string; value?: unknown };
+  readonly value: unknown;
+  readonly repeat: { status: string; value?: unknown };
+  readonly settleWithValue: number;
+  readonly dispatched: number;
+  readonly decisions: number;
+  readonly decisionActor: string | undefined;
+  readonly decisionRevision: string | undefined;
+  readonly decisionOpId: string | undefined;
+}
+
+async function runWatch(): Promise<WatchEvidence> {
   const schema = { type: "object", properties: { choice: { type: "string" } }, required: ["choice"] };
   const fake = new FakeDriver({ responses: { q: { kind: "failure", failure: { code: "needs-input", message: "which path?", remediation: "answer", retriable: true } } } });
   const { supervisor, workRoot } = makeSupervisor("f45", { fake });
-  const { runId, capabilityToken, completion } = await supervisor.createDetachedRun(
+  const { runId, capabilityToken } = await supervisor.createDetachedRun(
     { script: `async function run(){ return await agent('q', { schema: ${JSON.stringify(schema)} }); }`, scriptId: "f45", args: null, driverId: "fake", interaction: "may-ask" },
     WRITE,
     { ceiling: WRITE, deliver: async () => {} },
   );
   for (let i = 0; i < 5000 && !supervisor.pendingItemOf(runId); i++) await tick();
-  const pending = supervisor.pendingItemOf(runId)!;
-  const card = supervisor.status(runId, capabilityToken);
-  const answer = (over: Record<string, unknown>) =>
-    supervisor.answerQuestion({ runId, opId: pending.opId, revision: pending.revision, humanIdentity: "ada", runCapabilityToken: capabilityToken, answer: { choice: "left" }, ...over } as never);
-  // Invalid attempts (wrong run / nonhuman / stale / invalid answer) must leave it pending.
-  const wrongRun = answer({ runId: "run-9999" });
-  const nonhuman = answer({ humanIdentity: "" });
-  const stale = answer({ revision: "stale" });
-  const invalidAnswer = answer({ answer: { choice: 42 } });
+
+  // The authenticated watch channel: a human connection whose trusted interactive
+  // adapter binds the human to the decision, and a nonhuman connection that attests the
+  // host ceiling but verifies NO human (so it can never settle a decision).
+  const server = new SupervisorIpcServer(supervisor, WRITE);
+  const ipc = createInProcessServer({ authenticate: server.authenticator() });
+  await server.listen(ipc);
+  const humanSession = {
+    currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }),
+    verifyHuman: () => ({ identity: "ada", expiresAt: Date.now() + 1_000_000 }),
+  };
+  const nonhumanSession = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
+  const human = ipc.openClient({ session: humanSession });
+  const nonhumanClient = ipc.openClient({ session: nonhumanSession });
+  await human.connect();
+  await nonhumanClient.connect();
+
+  // The status card over the SAME authenticated channel shows the pending item + revision.
+  const statusReply = await human.request({ protocol: "afw-ipc/1", id: "s1", op: "status", params: { runId } }, { runCapability: capabilityToken });
+  const card = statusReply.result as { pendingItem?: { opId?: string; revision?: string } };
+  const opId = card.pendingItem?.opId ?? "";
+  const revision = card.pendingItem?.revision ?? "";
+
+  // The human identity is bound by the connection's trusted verifier (verifyHuman),
+  // NOT by a request-level evidence string — so the presentation carries only the
+  // owner capability (a long out-of-band token), never a short self-asserted identity.
+  const answer = (
+    id: string,
+    over: { runId?: string; revision?: string; answer?: unknown },
+    client = human,
+    present: { runCapability?: string; humanEvidence?: string } = { runCapability: capabilityToken },
+  ) =>
+    client.request(
+      { protocol: "afw-ipc/1", id, op: "answer", params: { runId: over.runId ?? runId, opId, revision: over.revision ?? revision, answer: over.answer ?? { choice: "left" } } },
+      present,
+    );
+
+  // wrong-run: the presented capability does not authorize run-9999 -> unauthorized.
+  const wrongRun = await answer("a-wrong", { runId: "run-9999" });
+  // nonhuman: a connection that verifies no human cannot settle -> human-evidence-required.
+  const nonhuman = await answer("a-nonhuman", {}, nonhumanClient, { runCapability: capabilityToken });
+  // stale revision / schema-invalid answer -> refused, leaving the item pending.
+  const stale = await answer("a-stale", { revision: "stale-rev" });
+  const invalid = await answer("a-invalid", { answer: { choice: 42 } });
   const stillPending = supervisor.pendingItemOf(runId) !== undefined;
-  // The correct, bound answer continues the call once with the validated value.
-  const ok = answer({});
-  const result = await completion;
-  const repeat = answer({});
+
+  // The bound human answer of the exact revision releases the call exactly once.
+  const ok = await answer("a-ok", {});
+  const result = await supervisor.result(runId, capabilityToken, { wait: true });
+  const repeat = await answer("a-repeat", {}); // re-delivery of the recorded decision is idempotent
+
+  await human.close();
+  await nonhumanClient.close();
+  await ipc.close();
+
   const records = journalOf(workRoot, runId);
-  // Human decisions are journaled to the run's decisions log (the pending item + the one decision).
   const decisionsFile = join(workRoot, "runs", runId, "decisions.jsonl");
-  const decisions = existsSync(decisionsFile)
-    ? readFileSync(decisionsFile, "utf8").split("\n").filter((l) => l.includes("human-decision")).length
-    : 0;
+  const decisionLines = existsSync(decisionsFile)
+    ? readFileSync(decisionsFile, "utf8").split("\n").filter((l) => l.includes("human-decision"))
+      .map((l) => JSON.parse(l) as { approval?: { kind?: string; humanIdentity?: string; revision?: string; opId?: string } })
+    : [];
+  const decided = decisionLines.find((r) => r.approval?.kind === "decision")?.approval;
+
+  const okR = ok.result as { status?: string; value?: unknown };
+  const repeatR = repeat.result as { status?: string; value?: unknown };
+  const staleR = stale.result as { status?: string; code?: string };
+  const invalidR = invalid.result as { status?: string; code?: string };
+
   return {
-    cardHasPending: card.pendingItem?.opId === pending.opId,
-    wrongRun, nonhuman, stale, invalidAnswer, stillPending, ok,
+    opId, revision,
+    cardHasPending: card.pendingItem?.opId !== undefined && card.pendingItem.opId === opId,
+    wrongRunCode: wrongRun.ok ? undefined : wrongRun.error?.code,
+    nonhumanCode: nonhuman.ok ? undefined : nonhuman.error?.code,
+    stale: { status: staleR.status ?? "answered", ...(staleR.code ? { code: staleR.code } : {}) },
+    invalidAnswer: { status: invalidR.status ?? "answered", ...(invalidR.code ? { code: invalidR.code } : {}) },
+    stillPending,
+    ok: { status: okR.status ?? "refused", value: okR.value },
     value: result.value,
+    repeat: { status: repeatR.status ?? "refused", value: repeatR.value },
     settleWithValue: records.filter((r) => r.kind === "settle" && (r as { value?: unknown }).value !== undefined).length,
-    decisions,
-    repeat,
+    dispatched: records.filter((r) => r.kind === "dispatch").length,
+    decisions: decisionLines.length,
+    decisionActor: decided?.humanIdentity,
+    decisionRevision: decided?.revision,
+    decisionOpId: decided?.opId,
   };
 }
 
 export const f45: Fixture = defineFixture<{ status: string; code?: string | undefined; stillPending: boolean }>({
   id: "F45",
   subject: "5.L",
-  title: "a may-ask gated call: the authenticated supervisor receiver refuses a stale/wrong-run/nonhuman/invalid answer (leaving it pending) and releases the call ONCE for the bound human decision of the exact revision",
+  title: "a may-ask gated call: the AUTHENTICATED watch receiver refuses a stale/wrong-run/nonhuman/invalid answer (leaving it pending) and releases the call ONCE for the connection-bound human decision of the exact revision; the decision is journaled with the durable actor + revision",
   guarantee: (e) => e.status === "refused" && e.code === "stale-revision" && e.stillPending,
-  // A stale-revision answer through the real receiver is refused and leaves it pending.
+  // A stale-revision answer through the authenticated watch receiver is refused and leaves it pending.
   good: async () => {
     const w = await runWatch();
-    return { status: w.stale.status, code: (w.stale as { code?: string }).code, stillPending: w.stillPending };
+    return { status: w.stale.status, code: w.stale.code, stillPending: w.stillPending };
   },
   // Bad: the correct answer is accepted (not a refusal) — the negative control.
   bad: async () => {
     const w = await runWatch();
-    return { status: w.ok.status, code: (w.ok as { code?: string }).code, stillPending: false };
+    return { status: w.ok.status, code: undefined, stillPending: false };
   },
   expected: async () => {
     const w = await runWatch();
-    assert(w.cardHasPending, "F45 the status card shows the pending item before any decision");
-    assertEqual(w.wrongRun, { status: "unauthorized" }, "F45 a wrong-run answer is unauthorized");
-    assertEqual(w.nonhuman, { status: "refused", code: "human-evidence-required" }, "F45 a nonhuman decision is refused");
+    assert(w.cardHasPending, "F45 the status card (over the authenticated channel) shows the pending item before any decision");
+    assertStrictEqual(w.wrongRunCode, "unauthorized", "F45 a wrong-run answer (capability does not authorize that run) is unauthorized");
+    assertStrictEqual(w.nonhumanCode, "human-evidence-required", "F45 a nonhuman capability holder (no connection-bound human) cannot settle a decision");
     assertEqual(w.stale, { status: "refused", code: "stale-revision" }, "F45 a stale-revision answer is refused");
     assertEqual(w.invalidAnswer, { status: "refused", code: "invalid-answer" }, "F45 an answer failing the step schema is refused");
-    assertEqual(w.ok, { status: "answered", value: { choice: "left" } }, "F45 the bound answer of the exact revision continues with the validated value");
+    assert(w.stillPending, "F45 the item stays pending after every refused attempt");
+    assertEqual(w.ok, { status: "answered", value: { choice: "left" } }, "F45 the connection-bound answer of the exact revision continues with the validated value");
     assertEqual(w.value, { choice: "left" }, "F45 the run completes with the answered value");
     assertStrictEqual(w.settleWithValue, 1, "F45 exactly one settlement with a value (the call releases once)");
+    assertStrictEqual(w.dispatched, 1, "F45 the question dispatched exactly once (the answer re-dispatches nothing)");
     assertEqual(w.repeat, { status: "answered", value: { choice: "left" } }, "F45 re-delivering the recorded decision starts nothing new");
     assertStrictEqual(w.decisions, 2, "F45 exactly the pending item + the one decision are journaled (no refused attempt journals a decision)");
+    // The journaled decision binds the DURABLE human actor, the exact revision and the op.
+    assertStrictEqual(w.decisionActor, "ada", "F45 the journaled decision records the connection-verified human actor");
+    assertStrictEqual(w.decisionRevision, w.revision, "F45 the journaled decision records the exact answered revision");
+    assertStrictEqual(w.decisionOpId, w.opId, "F45 the journaled decision binds the exact pending operation");
   },
 });
 

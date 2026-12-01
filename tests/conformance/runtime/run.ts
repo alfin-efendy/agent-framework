@@ -14,6 +14,7 @@
 // Exit 0 only when the required set passes exactly once each; non-zero otherwise.
 
 import { FIXTURES, REQUIRED_IDS, SUBJECTS, type SubjectId } from "./fixtures/index.ts";
+import { execFileSync } from "node:child_process";
 
 interface RowResult {
   readonly id: string;
@@ -27,6 +28,32 @@ interface RowResult {
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+/**
+ * The immutable source revision this gate run was produced from. GATE-1 runs once per
+ * platform (Windows and Linux); binding every full-run report to the exact source
+ * revision is what lets those per-platform reports be proven to come from the SAME
+ * revision when their evidence is combined. Precedence: an explicit `AFW_GATE_REVISION`
+ * (e.g. a CI-pinned revision) wins; otherwise the committed `HEAD` is read from git,
+ * rooted at this runner's own directory so the right repository is resolved regardless
+ * of the invoking cwd. If git is unavailable the revision is reported as `"unknown"`
+ * rather than failing the gate — the runner's one-result-per-id contract is unchanged.
+ */
+function resolveRevision(): string {
+  const override = process.env.AFW_GATE_REVISION?.trim();
+  if (override) return override;
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: import.meta.dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5_000,
+    }).trim();
+    return head.length > 0 ? head : "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 /** The per-fixture wall-clock bound: a stuck row (e.g. an unmet barrier) becomes a FAILURE, never an indefinite wait. */
@@ -71,6 +98,8 @@ export interface GateReport {
   readonly ok: boolean;
   readonly selfTestOnly: boolean;
   readonly platform: string;
+  /** The immutable source revision this report was produced from (binds per-platform evidence). */
+  readonly revision: string;
   readonly rows: readonly RowResult[];
   readonly inventoryFaults: readonly string[];
 }
@@ -87,7 +116,7 @@ export async function runGateFixtures(selfTestOnly: boolean): Promise<GateReport
     rows.push(await runOne(fixture, selfTestOnly));
   }
   const ok = faults.length === 0 && rows.length === REQUIRED_IDS.length && rows.every((r) => r.ok);
-  return { ok, selfTestOnly, platform: process.platform, rows, inventoryFaults: faults };
+  return { ok, selfTestOnly, platform: process.platform, revision: resolveRevision(), rows, inventoryFaults: faults };
 }
 
 function printReport(report: GateReport): void {
@@ -100,7 +129,7 @@ function printReport(report: GateReport): void {
     bySubject.set(key, tally);
   }
   const mode = report.selfTestOnly ? "self-test" : "full check";
-  console.log(`GATE-1 — normative fixture table F1–F49 (${mode}, ${report.platform})`);
+  console.log(`GATE-1 — normative fixture table F1–F49 (${mode}, ${report.platform}, revision ${report.revision})`);
   console.log("");
   for (const subject of Object.keys(SUBJECTS) as SubjectId[]) {
     const tally = bySubject.get(subject);

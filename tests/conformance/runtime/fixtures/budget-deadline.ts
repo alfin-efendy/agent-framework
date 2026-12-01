@@ -21,6 +21,8 @@ import {
   type SourceReading,
 } from "@afw/workflow";
 import { validate } from "@afw/schemas";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import * as path from "node:path";
 import { controllableTimer, HoldDriver, makeSupervisor, tick, WRITE } from "../_support.ts";
 import { journalOf, makeFakeHarness, recordsOfKind } from "../_harness.ts";
 import { HAVE_GIT, assignedTip, quarantineRefs, scene } from "../../../fixtures/git-double/commit-scene.ts";
@@ -79,90 +81,169 @@ function assertSchemaValid(ledger: BudgetLedger): void {
   }
 }
 
-// --- F25 ------------------------------------------------------------------------
+// --- F25 (real run-tree exhaustion through supervisor settlement) -----------------
+//
+// Driven end-to-end through the SHIPPED supervisor: a parent run opens a shared
+// standalone turn (total 10); its worker's cumulative output-token usage (10) is
+// debited to that shared ledger at settlement (chargeUsage, spec 6.3/6.4). The parent
+// then creates a workflow() CHILD that JOINS the same tree-wide ledger — so the
+// child's first call is refused budget-exhausted BEFORE dispatch, proving exhaustion
+// across the run tree through real guest calls and real supervisor settlement (never a
+// direct ledger charge). The bad control uses an UNBOUNDED turn (no target), where the
+// child's call dispatches normally — no target is unbounded.
 
-export const f25: Fixture = defineFixture<{ threw: boolean; reason: string | undefined }>({
+interface TreeExhaustion {
+  readonly threw: boolean;
+  readonly reason: string | undefined;
+  readonly dispatched: number;
+  readonly refusedOpIsChild: boolean;
+  readonly parentValue: unknown;
+}
+
+/** The ordered budget observations the supervisor durably recorded for a run tree. */
+function treeObservations(workRoot: string, runId: string): Array<{ kind: string; reason?: string; opId?: string; amount?: number }> {
+  const file = path.join(workRoot, "runs", runId, "budget", "journal.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l) as { kind: string; observation?: { kind: string; reason?: string; opId?: string; amount?: number } })
+    .filter((r) => r.kind === "budget-observation" && r.observation).map((r) => r.observation!);
+}
+
+/** The first child run whose run-open binds this parent (the shared-budget child). */
+function findChildRunId(workRoot: string, parentRunId: string): string | undefined {
+  const runsDir = path.join(workRoot, "runs");
+  if (!existsSync(runsDir)) return undefined;
+  for (const runId of readdirSync(runsDir)) {
+    const file = path.join(runsDir, runId, "journal.jsonl");
+    if (!existsSync(file)) continue;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line) as { kind: string; parentRunId?: string };
+      if (row.kind === "run-open") { if (row.parentRunId === parentRunId) return runId; break; }
+    }
+  }
+  return undefined;
+}
+
+// The parent worker spends the whole turn (10); the child then tries one call, which is
+// refused budget-exhausted before dispatch (the child catches it and reports the refusal).
+const F25_CHILD = "async function run(){ try { return await agent('c'); } catch (e) { return 'child-refused'; } }";
+const F25_PARENT = `async function run(){ await agent('p'); return await workflow(${JSON.stringify(F25_CHILD)}, null, {}); }`;
+
+async function runF25(total: number | null): Promise<TreeExhaustion> {
+  const harness = makeFakeHarness("f25", {
+    responses: {
+      p: { kind: "value", value: "p", outputTokens: 10 },
+      c: { kind: "value", value: "c", outputTokens: 1 },
+    },
+  });
+  const parent = await harness.supervisor.run(
+    {
+      script: F25_PARENT, scriptId: "f25", args: null, driverId: "fake", callerGrant: WRITE,
+      turnIdentity: "f25-tree", ...(total === null ? {} : { budgetTotal: total }),
+    },
+    WRITE,
+  );
+  const obs = treeObservations(harness.workRoot, parent.runId);
+  const refused = obs.find((o) => o.kind === "admission-refused");
+  const childRunId = findChildRunId(harness.workRoot, parent.runId);
+  return {
+    threw: parent.value === "child-refused",
+    reason: refused?.reason,
+    dispatched: harness.driver.dispatchCount(),
+    refusedOpIsChild: !!refused?.opId && !!childRunId && refused.opId.startsWith(childRunId),
+    parentValue: parent.value,
+  };
+}
+
+export const f25: Fixture = defineFixture<TreeExhaustion>({
   id: "F25",
   subject: "5.J",
-  title: "exhaustion throws before dispatch across a run tree; no target is unbounded",
+  title: "a real run-tree worker's use exhausts the shared turn at settlement; the workflow() child's next call is refused budget-exhausted before dispatch; no target is unbounded",
   guarantee: (e) => e.threw && e.reason === "budget-exhausted",
-  good: () => {
-    const { topology, ledger } = standalone(10);
-    topology.register("root").child("child", "root");
-    ledger.requireAdmission({ runId: "root", opId: "a" });
-    ledger.charge(sourceReading("work", 10, { runId: "root", opId: "a" }));
-    try {
-      ledger.requireAdmission({ runId: "child", opId: "b" });
-      return { threw: false, reason: undefined };
-    } catch (error) {
-      return { threw: error instanceof BudgetRefusalError, reason: (error as BudgetRefusalError).reason };
-    }
-  },
-  // Bad: an unbounded ledger (total null) never throws on admission.
-  bad: () => {
-    const { topology, ledger } = standalone(null);
-    topology.register("root");
-    ledger.requireAdmission({ runId: "root", opId: "a" });
-    return { threw: false, reason: undefined };
-  },
-  expected: () => {
-    const { topology, ledger } = standalone(10);
-    topology.register("root").child("child", "root");
-    ledger.requireAdmission({ runId: "root", opId: "a" });
-    ledger.charge(sourceReading("work", 10, { runId: "root", opId: "a" }));
-    assertEqual(ledger.spent(), 10, "F25 spent reaches the total");
-    assertStrictEqual(refusalReason(() => ledger.requireAdmission({ runId: "child", opId: "b" })), "budget-exhausted", "F25 the next admission anywhere in the tree throws");
-    const obs = ledger.observations();
-    assert(obs.some((o) => o.kind === "admission-refused" && o.reason === "budget-exhausted" && o.opId === "b"), "F25 a refusal observation is recorded");
-    assert(!obs.some((o) => o.kind === "reservation" && o.opId === "b"), "F25 the refused op reserves nothing");
-    assertSchemaValid(ledger);
-    const { ledger: unbounded } = standalone(null);
-    assertStrictEqual(unbounded.total, null, "F25 no target is unbounded");
-    assertStrictEqual(unbounded.remaining(), Infinity, "F25 unbounded remaining is Infinity");
+  // The bounded tree exhausts: the parent worker spends the whole turn, so the child is refused.
+  good: () => runF25(10),
+  // Bad: an unbounded turn (no target) never refuses — the child's call dispatches.
+  bad: () => runF25(null),
+  expected: async ([good]) => {
+    assert(good!.threw, "F25 the child call is refused (child-refused) once the shared turn is exhausted by the parent worker");
+    assertStrictEqual(good!.reason, "budget-exhausted", "F25 the recorded refusal reason is budget-exhausted");
+    assertStrictEqual(good!.dispatched, 1, "F25 only the parent worker dispatched; the child's worker never reached dispatch (refused before it)");
+    assert(good!.refusedOpIsChild, "F25 the refused op belongs to the CHILD run — the child joined the shared tree budget");
+    assertStrictEqual(good!.parentValue, "child-refused", "F25 the parent run completes with the child's reported refusal");
+    // No target is unbounded: an unbounded turn admits the child (it dispatches and settles).
+    const unbounded = await runF25(null);
+    assert(!unbounded.threw, "F25 an unbounded turn never refuses admission (no target is unbounded)");
+    assertStrictEqual(unbounded.dispatched, 2, "F25 the unbounded run dispatches BOTH the parent and the child workers");
+    assertStrictEqual(unbounded.parentValue, "c", "F25 the unbounded child's call returns normally");
+    // The standalone ledger property the run tree composes: an unbounded ledger has no
+    // finite remaining, a configured one exhausts exactly at its total.
+    const { ledger: unboundedLedger } = standalone(null);
+    assertStrictEqual(unboundedLedger.total, null, "F25 an unbounded standalone ledger has no target");
+    assertStrictEqual(unboundedLedger.remaining(), Infinity, "F25 unbounded remaining is Infinity");
   },
 });
 
 // --- F26 ------------------------------------------------------------------------
 
-export const f26: Fixture = defineFixture<{ mode: string; total: number | null }>({
+interface StandaloneCard {
+  readonly mode: string;
+  readonly total: number | null;
+  readonly remaining: number;
+}
+
+/** Drive a REAL standalone run and read the exact mode/total/remaining off its status card. */
+async function runF26Card(): Promise<StandaloneCard> {
+  const hold = new HoldDriver("hold");
+  const { supervisor } = makeSupervisor("f26-card", { hold });
+  const { runId, capabilityToken, completion } = await supervisor.createDetachedRun(
+    { script: "async function run(){ return await agent('p'); }", scriptId: "f26", args: null, driverId: "hold", turnIdentity: "f26-turn", budgetTotal: 100 },
+    WRITE,
+    { ceiling: WRITE, deliver: async () => {} },
+  );
+  await hold.whenDispatched();
+  for (let i = 0; i < 5000 && supervisor.activeOpIds(runId).length === 0; i++) await tick();
+  const card = supervisor.status(runId, capabilityToken);
+  const snap = card.budget as { mode?: string; total?: number | null; spent?: number } | null;
+  const total = snap?.total ?? null;
+  const result: StandaloneCard = {
+    mode: snap?.mode ?? "none",
+    total,
+    remaining: typeof total === "number" ? total - (snap?.spent ?? 0) : -1,
+  };
+  hold.releaseWith("done");
+  await completion;
+  return result;
+}
+
+export const f26: Fixture = defineFixture<StandaloneCard>({
   id: "F26",
   subject: "5.J",
-  title: "a standalone run owns its ledger; the report/card show it, never null",
-  guarantee: (e) => e.mode === "standalone" && e.total === 100,
-  good: () => {
-    const { topology, ledger } = standalone(100);
-    topology.register("root");
-    const report = ledger.report();
-    return { mode: report.mode, total: report.total };
-  },
-  // Bad: a workflow-compatible ledger reports a different mode.
+  title: "a standalone run owns its ledger; the run report AND the status card show the EXACT standalone mode/total/remaining, never null",
+  guarantee: (e) => e.mode === "standalone" && e.total === 100 && e.remaining === 100,
+  // The real supervisor status card exposes the configured standalone ledger exactly.
+  good: () => runF26Card(),
+  // Bad: a workflow-compatible ledger reports a different mode (not standalone).
   bad: () => {
     const { topology, ledger } = workflowCompatible(100);
     topology.register("root");
-    return { mode: ledger.report().mode, total: ledger.report().total };
+    const report = ledger.report();
+    return { mode: report.mode, total: report.total, remaining: report.remaining ?? -1 };
   },
-  expected: async () => {
+  expected: async ([good]) => {
+    // The REAL supervisor run card shows the configured ledger EXACTLY (never null).
+    assertStrictEqual(good!.mode, "standalone", "F26 the status card reports standalone mode");
+    assertStrictEqual(good!.total, 100, "F26 the status card reports the exact configured total (100)");
+    assertStrictEqual(good!.remaining, 100, "F26 the status card reports the exact remaining (100, nothing spent while held)");
+    // The standalone ledger's own non-recording report projection matches, with no fault.
     const { topology, ledger } = standalone(100);
     topology.register("root");
     const report = ledger.report();
-    assertStrictEqual(report.mode, "standalone", "F26 the report mode is standalone");
-    assertStrictEqual(report.remaining, 100, "F26 the configured ledger shows remaining, not null");
+    assertStrictEqual(report.mode, "standalone", "F26 the run report mode is standalone");
+    assertStrictEqual(report.total, 100, "F26 the run report total is exactly 100");
+    assertStrictEqual(report.remaining, 100, "F26 the run report remaining is exactly 100, not null");
     assert(report.fault === undefined, "F26 no fault on a fresh ledger");
     assertSchemaValid(ledger);
-    // The REAL supervisor's run card shows the configured ledger (never a null host budget).
-    const hold = new HoldDriver("hold");
-    const { supervisor } = makeSupervisor("f26-card", { hold });
-    const { runId, capabilityToken, completion } = await supervisor.createDetachedRun(
-      { script: "async function run(){ return await agent('p'); }", scriptId: "f26", args: null, driverId: "hold", turnIdentity: "f26-turn", budgetTotal: 100 },
-      WRITE,
-      { ceiling: WRITE, deliver: async () => {} },
-    );
-    await hold.whenDispatched();
-    for (let i = 0; i < 5000 && supervisor.activeOpIds(runId).length === 0; i++) await tick();
-    const card = supervisor.status(runId, capabilityToken);
-    assert(card.budget !== null || card.standaloneLedger !== undefined, "F26 the supervisor run card shows the configured ledger, not a null host budget");
-    hold.releaseWith("done");
-    await completion;
   },
 });
 

@@ -37,7 +37,23 @@ export const f16: Fixture = defineFixture<Ref>({
   good: () => runFake("f16-good", F16_SCRIPT),
   bad: () => runFake("f16-bad", F16_BAD),
   expected: ([good]) => {
+    const ds = dispatches(good!);
+    const ss = settles(good!);
+    // The stage-2 DISPATCHES record each item's threaded (prev.s, original, index). Because
+    // prev.s is 1 for every item, stage 1's recorded outcome (its pure `{s:1}` return) is
+    // proven to have threaded into stage 2 — stage 1 makes no agent call, so its only
+    // recorded trace is the `:1:` it contributes to each stage-2 prompt.
     assertEqual(f16Prompts(good!), ["s2:1:10:0", "s2:1:20:1"], "F16 each item's stage 2 dispatched with its own (prev.s, original, index) — recorded in the journal");
+    assertEqual(ds.map((d) => d.prompt).sort(), ["s2:1:10:0", "s2:1:20:1"], "F16 only the two stage-2 calls dispatched; the pure stage 1 records no dispatch of its own");
+    // Each stage-2 SETTLE is bound to its dispatch and records the threaded result value —
+    // so the stage-1 → stage-2 threading is observed in the recorded settlements, not only
+    // in the returned value.
+    const settleFor = (prompt: string) => {
+      const dispatch = ds.find((d) => d.prompt === prompt);
+      return ss.find((s) => s.opId === dispatch?.opId);
+    };
+    assertEqual(settleFor("s2:1:10:0")?.value, "fake:s2:1:10:0", "F16 item 0's stage-2 settle records its threaded result");
+    assertEqual(settleFor("s2:1:20:1")?.value, "fake:s2:1:20:1", "F16 item 1's stage-2 settle records its threaded result");
     assertEqual(good!.result.value, ["fake:s2:1:10:0", "fake:s2:1:20:1"], "F16 each threaded dispatch result returns in item order");
   },
 });
@@ -69,11 +85,20 @@ export const f17: Fixture = defineFixture<Ref>({
   good: () => runFake("f17-good", F17_SCRIPT),
   bad: () => runFake("f17-bad", F17_BAD),
   expected: ([good]) => {
-    const out = good!.result.value as [string, { __afwPipelineError: boolean; stage: number }];
+    const out = good!.result.value as [string, { __afwPipelineError: boolean; item: number; stage: number }];
+    const ds = dispatches(good!);
+    const ss = settles(good!);
     assertEqual(out[0], "fake:add:10", "F17 item 0 completes s1→s2 and dispatched its stage-2 call");
     assert(out[1].__afwPipelineError === true, "F17 the thrown item is a typed error marker, not null");
     assertEqual(out[1].stage, 0, "F17 the error marker records the stage that threw");
+    assertEqual(out[1].item, 1, "F17 the error marker records which item was skipped");
+    // The skip is RECORDED as an ABSENT stage-2 dispatch: exactly ONE downstream dispatch
+    // (the surviving item's), and NONE for the thrown item.
+    assertEqual(ds.length, 1, "F17 exactly one stage-2 call dispatched overall (the thrown item's later stage is recorded as absent)");
     assertEqual(f17AddPrompts(good!), ["add:10"], "F17 only the surviving item's stage 2 dispatched (the thrown item's is recorded as absent)");
+    // The sole dispatch's settle is bound to it and records the surviving item's real result.
+    const settle = ss.find((s) => s.opId === ds[0]?.opId);
+    assertEqual(settle?.value, "fake:add:10", "F17 the surviving item's stage-2 settle records its real result");
   },
 });
 
@@ -104,7 +129,17 @@ export const f18: Fixture = defineFixture<Ref>({
   good: () => runFake("f18-good", F18_SCRIPT),
   bad: () => runFake("f18-bad", F18_BAD),
   expected: async ([good]) => {
+    const ds = dispatches(good!);
+    const ss = settles(good!);
+    // The null-consuming stage genuinely DISPATCHED, and its recorded prompt proves it
+    // received a real null: the script's `prev === null` branch produced `consume:null`
+    // (not `consume:value`), so a regression that dropped the null through would record a
+    // different prompt here.
     assert(f18Consumed(good!), "F18 the next stage dispatched a real call that observed a genuine null (prompt 'consume:null')");
+    assertEqual(ds.map((d) => d.prompt), ["consume:null"], "F18 exactly one call dispatched, and its recorded prompt proves the stage received a genuine null");
+    // The settle is bound to that dispatch and records the result threaded back out.
+    const settle = ss.find((s) => s.opId === ds[0]?.opId);
+    assertEqual(settle?.value, "fake:consume:null", "F18 the null-consuming stage's settle records its dispatched result");
     assertEqual(good!.result.value, ["fake:consume:null"], "F18 the null-consuming stage's dispatched result threads back out");
     // A thrown first stage leaves a skip/error marker, so the consumer never dispatches.
     const thrown = await runFake("f18-thrown", F18_BAD);
