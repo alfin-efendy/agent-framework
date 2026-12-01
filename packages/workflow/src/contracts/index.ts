@@ -64,7 +64,7 @@ export type {
 // The authenticated local control channel (IPC).
 export { receiveIpcRequest } from "./ipc.ts";
 export type {
-  IpcPresentation, IpcAuthority, IpcRequestChannel, IpcRequestContext,
+  IpcPresentation, IpcAuthority, IpcVerification, IpcRequestChannel, IpcRequestContext,
   AddressableIpcTransport,
   IpcClientTransport,
   IpcServerTransport,
@@ -73,6 +73,7 @@ export type {
   IpcNotification,
   IpcRequestHandler,
   IpcPeerIdentity,
+  IpcPeerSession,
   IpcEndpointInfo,
   RunHandoff,
   PrivateControlChannel,

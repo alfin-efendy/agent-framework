@@ -77,9 +77,10 @@ describe("capability token redaction in workflow diagnostics (finding #8)", () =
       workspaceWriteGrant(),
     );
 
-    const token = supervisor.childCredentialOf(runId)!.token;
-    // The driver genuinely observed the token, so a leak was really possible.
-    expect(driver.seenToken).toBe(token);
+    // The worker received a per-attempt child credential in its env (B6); the driver
+    // genuinely observed THAT token, so a leak was really possible.
+    const token = driver.seenToken!;
+    expect(typeof token).toBe("string");
     expect(result.status).toBe("completed");
     const surfaced = String(result.value);
     // The surfaced diagnostic carries the redaction marker and NOT the raw token.
@@ -141,8 +142,8 @@ describe("capability token redaction in workflow diagnostics (finding #8)", () =
       },
       workspaceWriteGrant(),
     );
-    const token = supervisor.childCredentialOf(runId)!.token;
-    expect(driver.seen).toBe(token); // the leak was genuinely possible
+    const token = driver.seen!; // the per-attempt child credential the worker observed (B6)
+    expect(typeof token).toBe("string"); // the leak was genuinely possible
     const records = new Journal(path.join(workRoot, "runs", runId, "journal.jsonl")).readAll();
     const settle = recordsOfKind(records, "settle")[0]!;
     const failure = settle.failure!;
@@ -206,8 +207,8 @@ describe("capability token redaction in workflow diagnostics (finding #8)", () =
     } catch (err) {
       caught = err;
     }
-    const token = supervisor.childCredentialOf(runId)!.token;
-    expect(driver.seen).toBe(token);
+    const token = driver.seen!; // the per-attempt child credential the worker observed (B6)
+    expect(typeof token).toBe("string");
     expect(caught).toBeInstanceOf(ControlError);
     const envelope = (caught as ControlError).envelope;
     // The CLI prints the code, message and remediation; none may carry the raw token.

@@ -80,14 +80,31 @@ function buildDoctorInventory(homesRoot: string): DoctorInventory {
       id,
       executable: id === "claude-cli" ? "claude" : id === "acp-generic" ? "opencode" : id,
       home,
-      // The source indicator is a non-secret config marker; the credential store is
+      // The source indicators are non-secret config markers; the credential store is
       // listed only so the inventory keeps away from it (it is never opened or statted).
-      transports: [{ transport: "default", sourceConfigPath: path.join(home, "config.json") }],
+      // The two transports every target harness can carry authority on are the API key
+      // (env presence) and the interactive OAuth/config login (config presence).
+      transports: [
+        { transport: "api", sourceEnvVar: `${id.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_API_KEY`,
+          sourceConfigPath: path.join(home, "config.json") },
+        { transport: "oauth", sourceConfigPath: path.join(home, "oauth.json") },
+      ],
       credentialPaths: [path.join(home, "auth"), path.join(home, "credentials.json")],
       pluginsDir: path.join(home, "plugins"),
     };
   });
-  return new DefaultDoctorInventory({ harnesses, fs, version, env: process.env });
+  // Executable availability is established independently of the isolated home: a
+  // prepared home with no binary is NOT installed, and an available binary with a
+  // fresh home still is. `Bun.which` resolves the executable on PATH without reading
+  // any file under the home.
+  const executableAvailable = (executable: string): boolean => {
+    try {
+      return Bun.which(executable) !== null;
+    } catch {
+      return false;
+    }
+  };
+  return new DefaultDoctorInventory({ harnesses, fs, version, env: process.env, executableAvailable });
 }
 
 /** Load the operator-provisioned verifier from trusted repository metadata. */

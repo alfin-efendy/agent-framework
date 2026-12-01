@@ -58,7 +58,7 @@ export type {
 
 // The IPC control-channel message shapes and the on-disk run-registry format
 // (spec section 8.1), shared by the detached supervisor and its clients.
-export { IPC_PROTOCOL, MAX_IPC_PAYLOAD_BYTES, encodeIpcFrame, decodeIpcFrame, parseRegistryEntry, serializeRegistryEntry, isRunId } from "./ipc.ts";
+export { IPC_PROTOCOL, MAX_IPC_PAYLOAD_BYTES, encodeIpcFrame, decodeIpcFrame, parseRegistryEntry, serializeRegistryEntry, isRunId, isIpcGateAction, parseDecisionReply } from "./ipc.ts";
 export type {
   IpcFrame,
   IpcProtocol,
@@ -68,6 +68,10 @@ export type {
   IpcProgressNotification,
   IpcCreationAck,
   IpcCreationHandoff,
+  IpcDecision,
+  IpcDecisionAction,
+  IpcGateAction,
+  IpcDecisionReply,
   PrivateControlChannel,
   RunRegistryStatus,
   RunRegistryEntry,

@@ -7,8 +7,8 @@
 // feeds the exact lifecycle/age and fails on the wrong behaviour.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
-import * as os from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import * as path from "node:path";
 import { RunRegistry, runDir, runRegistryEntryPath } from "@afw/workflow";
 import type { RunRegistryEntry } from "@afw/workflow";
@@ -25,7 +25,7 @@ const RECENT = "2026-05-31T23:00:00Z"; // 1 hour old
 const RETENTION_MS = 24 * 60 * 60 * 1000; // 1 day
 
 function freshRoot(label: string): string {
-  const base = process.env.AFW_WORK_ROOT ? path.join(process.env.AFW_WORK_ROOT, "suites") : path.join(os.tmpdir(), "afw-suites");
+  const base = path.join(resolveWorkRoot().workRoot, "suites");
   mkdirSync(base, { recursive: true });
   return mkdtempSync(path.join(base, `gc-${label}-`));
 }
@@ -44,6 +44,10 @@ describe("afw gc (spec section 10)", () => {
     await registry.put(entry("run-running", "running", OLD));
     await registry.put(entry("run-paused", "paused", OLD));
     await registry.put(entry("run-reconcile", "awaiting-reconciliation", OLD));
+    const dir = runDir(root, "run-old-done");
+    mkdirSync(path.join(dir, "transcripts"));
+    writeFileSync(path.join(dir, "transcripts", "raw"), "payload");
+    writeFileSync(path.join(dir, "report.json"), "{}");
 
     const outcome = await runGc(registry, { retentionMs: RETENTION_MS, now: NOW });
 
@@ -55,8 +59,27 @@ describe("afw gc (spec section 10)", () => {
     expect(retained.get("run-reconcile")).toBe("protected");
     // The collected rows are gone; the protected/unexpired rows survive on disk.
     expect(existsSync(runRegistryEntryPath(root, "run-old-done"))).toBe(false);
+    expect(existsSync(path.join(dir, "transcripts"))).toBe(false);
+    expect(existsSync(path.join(dir, "report.json"))).toBe(false);
+    expect(existsSync(path.join(dir, "run.lock.sqlite"))).toBe(true);
     expect(existsSync(runRegistryEntryPath(root, "run-running"))).toBe(true);
     expect(existsSync(runRegistryEntryPath(root, "run-recent-done"))).toBe(true);
+  });
+
+  test("a takeover that completes after discovery restarts retention", async () => {
+    const registry = new RunRegistry(freshRoot("refreshed"));
+    const old = entry("run-revived", "completed", OLD);
+    await registry.put(old);
+    const outcome = await runGc({
+      async list() {
+        const discovered = await registry.list();
+        await registry.put({ ...old, updatedAt: RECENT });
+        return discovered;
+      },
+      removeIfTerminal: registry.removeIfTerminal.bind(registry),
+    }, { retentionMs: RETENTION_MS, now: NOW });
+    expect(outcome.collected).toHaveLength(0);
+    expect((await registry.get(old.runId))?.updatedAt).toBe(RECENT);
   });
 
   test("gc racing a resume/takeover must NOT remove a run that has become active (re-check at deletion)", async () => {

@@ -80,6 +80,62 @@ export interface IpcCreationAck {
   readonly runId: string;
 }
 
+/** A human decision on an existing run (answer / approve / deny), section 9.3. */
+export type IpcDecisionAction = "answer" | "approve" | "deny";
+
+/** The two gate decisions an `approve` request carries (never defaulted). */
+export type IpcGateAction = "approve" | "deny";
+
+/** True only for a recognized gate decision; any other value is refused, never defaulted. */
+export function isIpcGateAction(value: unknown): value is IpcGateAction {
+  return value === "approve" || value === "deny";
+}
+
+/**
+ * A human decision to be VERIFIED against the live connection by a trusted
+ * interactive adapter (spec 9.3). The adapter binds the human to this exact run,
+ * operation and revision; the supervisor never trusts a self-asserted identity.
+ */
+export interface IpcDecision {
+  readonly runId: string;
+  readonly opId: string;
+  readonly revision: string;
+  readonly action: IpcDecisionAction;
+}
+
+/**
+ * The validated reply shape for an `answer`/`approve` control request, shared by
+ * the receiver (which builds it) and the client (which parses it) so a deny is a
+ * deny and a refusal is a refusal — never silently reinterpreted (spec 9.3).
+ */
+export type IpcDecisionReply =
+  | { readonly status: "answered"; readonly value: unknown }
+  | { readonly status: "approved" }
+  | { readonly status: "denied"; readonly code: "approval-denied" }
+  | { readonly status: "unauthorized" }
+  | { readonly status: "refused"; readonly code: string };
+
+/** The recognized decision-reply statuses; any other value is treated as a refusal. */
+const DECISION_STATUSES = ["answered", "approved", "denied", "unauthorized", "refused"] as const;
+
+/**
+ * Parse a decision reply into the validated shape. An unrecognized status is
+ * surfaced as a `refused` with an `unrecognized-decision-reply` code rather than
+ * being read as success, so a mismatched receiver can never present a refusal as a
+ * continuation (the review's deny-treated-as-approve defect).
+ */
+export function parseDecisionReply(result: unknown): IpcDecisionReply {
+  const record = result !== null && typeof result === "object" ? (result as Record<string, unknown>) : {};
+  const status = record["status"];
+  if (!DECISION_STATUSES.some((s) => s === status)) {
+    return { status: "refused", code: "unrecognized-decision-reply" };
+  }
+  if (status === "answered") return { status, value: record["value"] };
+  if (status === "denied") return { status, code: "approval-denied" };
+  if (status === "refused") return { status, code: typeof record["code"] === "string" ? record["code"] : "refused" };
+  return { status } as IpcDecisionReply;
+}
+
 /**
  * The private creation handoff written to the creating client's designated
  * private control descriptor at creation (section 8.1/8.4). It carries the run

@@ -17,8 +17,11 @@ import type { RunRegistryEntry } from "@afw/workflow";
 /** The narrow registry surface `gc` drives (discovery + lock-protected collection). */
 export interface GcRegistry {
   list(): Promise<readonly RunRegistryEntry[]>;
-  /** Acquire the run lock, re-check terminality, and collect only if still eligible. */
-  removeIfTerminal(runId: string): Promise<boolean>;
+  /**
+   * Acquire the run lock, RE-CHECK lifecycle AND expiry, and collect (removing
+   * payloads + transcripts, preserving the lock protocol) only if still eligible.
+   */
+  removeIfTerminal(runId: string, retention?: { readonly retentionMs: number; readonly now: number }): Promise<boolean>;
 }
 
 /** GC configuration. */
@@ -58,8 +61,10 @@ export async function runGc(registry: GcRegistry, opts: GcOptions): Promise<GcOu
       retained.push({ runId: entry.runId, reason: "unexpired" });
       continue;
     }
-    // Policy-eligible; the deletion itself is gated by the lock + re-check.
-    const removed = await registry.removeIfTerminal(entry.runId);
+    // Policy-eligible; the deletion itself is gated by the lock + a re-check of
+    // lifecycle AND expiry together, so a run refreshed to active (or to a new
+    // terminal timestamp) between discovery and collection is never removed.
+    const removed = await registry.removeIfTerminal(entry.runId, { retentionMs: opts.retentionMs, now });
     if (removed) collected.push(entry.runId);
     else retained.push({ runId: entry.runId, reason: "active-at-deletion" });
   }

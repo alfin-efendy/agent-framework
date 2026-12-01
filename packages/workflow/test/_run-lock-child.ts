@@ -1,11 +1,12 @@
 import { FakeDriver } from "../src/drivers/fake.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { TestDoubleBoundary } from "./_boundary-doubles.ts";
-import { closeSync, existsSync, fsyncSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
   ControlError,
   Supervisor,
+  mintRunCapability,
   workspaceWriteGrant,
 } from "../src/index.ts";
 
@@ -57,8 +58,13 @@ if (mode === "legacy-owner" || mode === "legacy-reclaimer") {
     }),
   });
   const grant = workspaceWriteGrant();
+  const capabilityPath = path.join(workRoot, runId + ".capability");
   if (mode === "origin") {
     if (!script) throw new Error("missing origin test script");
+    // Hand the minted capability off out of band (a file the parent reads) before
+    // holding, so a resumer PRESENTS it; the bearer is never id-recovered (spec 8.1).
+    const staged = mintRunCapability(runId);
+    writeFileSync(capabilityPath, staged.token);
     await supervisor.run({
       script,
       scriptId: "run-lock",
@@ -66,12 +72,13 @@ if (mode === "legacy-owner" || mode === "legacy-reclaimer") {
       driverId: "fake",
       callerGrant: grant,
       runId,
+      capability: staged,
       faultHoldAtSettleFlush: 1,
       onFaultHold: () => hold(eventPath),
     }, grant);
     throw new Error("test origin unexpectedly finished");
   }
-  const capability = supervisor.ownerToken(runId);
+  const capability = readFileSync(capabilityPath, "utf8").trim();
   if (!capability) throw new Error("missing staged run capability");
   try {
     const result = await supervisor.resume(runId, capability, grant);

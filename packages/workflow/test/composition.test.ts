@@ -18,6 +18,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { run as libraryRun } from "../src/library.ts";
 import { fakeTemplate } from "../src/capability.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot, workspaceWriteGrant } from "./helpers.ts";
@@ -202,4 +203,16 @@ describe("a real os-process driver is refused offline while the recording path r
     }
     expect(code).toBe("execution-boundary-unavailable");
   });
+});
+
+test("public creation refuses a registered recording driver selector", async () => {
+  const rec = new RecordingDriver();
+  const { daemon } = await offlineDaemon("public-driver-policy", rec);
+  daemon.registerHostIntegration("composition-host", WRITE);
+  const open = (opts: Parameters<typeof daemon.openControlClient>[0]) => daemon.openControlClient(opts);
+  await expect(libraryRun("async function run(){ return 1; }", {
+    open, presentation: { hostEvidence: "composition-host" },
+    params: { driverId: rec.id, scriptId: "explicit-driver" },
+  })).rejects.toThrow("driver-ineligible");
+  expect(rec.dispatched).toHaveLength(0);
 });

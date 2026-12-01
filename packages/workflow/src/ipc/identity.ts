@@ -8,19 +8,21 @@
 // the transport never holds the credential registry itself.
 
 import * as os from "node:os";
-import type { IpcAuthority, IpcPeerIdentity, IpcPresentation, IpcRequest } from "../contracts/ipc.ts";
+import type { IpcPeerIdentity, IpcPresentation, IpcRequest, IpcVerification } from "../contracts/ipc.ts";
 
 /**
  * Resolve the receiver's authority for one request from its out-of-band
- * presentation (never from the frame body). Returns `undefined` to deny. The
- * concrete implementation (the supervisor's credential registry) is wired at
- * composition; the transport only forwards to it.
+ * presentation (never from the frame body) and the connection-bound session.
+ * Returns `undefined` to deny, or a typed `{ kind: "refused", code }` to surface a
+ * specific receiver refusal (e.g. `grant-evidence-missing`). The concrete
+ * implementation (the supervisor's credential registry and host bindings) is wired
+ * at composition; the transport only forwards to it.
  */
 export type ServerAuthenticator = (
   request: IpcRequest,
   presentation: IpcPresentation,
   peer: IpcPeerIdentity,
-) => Promise<IpcAuthority | undefined>;
+) => Promise<IpcVerification>;
 
 /** The current OS user; the control channel admits only this identity. */
 export function localUser(): string {

@@ -241,7 +241,9 @@ export function startDetachedSupervisor(options: FixtureOptions = {}): DetachedS
             answer: answerValue,
           });
         }
-        return ok({ answer: answered.get(item.opId), outcome: "answered" });
+        // Return the shared validated decision-reply shape (one source of truth with
+        // the real receiver): a status, never an ad-hoc field the client must guess.
+        return ok({ status: "answered", value: answered.get(item.opId) });
       }
       case "approve": {
         if (context.authority.kind !== "owner" || !context.authority.humanIdentity?.trim()) {
@@ -265,7 +267,9 @@ export function startDetachedSupervisor(options: FixtureOptions = {}): DetachedS
             decision: decision === "deny" ? "deny" : "approve",
           });
         }
-        return ok({ outcome: decision === "deny" ? "approval-denied" : "approved" });
+        // The shared validated decision-reply shape: a deny is a deny (`denied` with
+        // `approval-denied`), never defaulted to an approval.
+        return ok(decision === "deny" ? { status: "denied", code: "approval-denied" } : { status: "approved" });
       }
       default:
         return fail("unknown-op");

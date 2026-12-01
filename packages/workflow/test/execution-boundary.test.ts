@@ -23,6 +23,7 @@ import {
   TransportBoundaryError,
   ClaudeCliDriver,
   Supervisor,
+  mintRunCapability,
   readOnlyGrant,
   workspaceWriteGrant,
   type BoundaryConfig,
@@ -481,6 +482,9 @@ describe("a non-in-process dispatch is refused BEFORE dispatch, finalized FAILED
       hostOS: HOST_OS,
     });
     const runId = "run-refuse";
+    // Pre-mint the capability the creator holds; it is PRESENTED to read the terminal
+    // card, never id-recovered from the supervisor (spec 8.1).
+    const capability = mintRunCapability(runId);
     await expect(
       supervisor.run(
         {
@@ -490,6 +494,7 @@ describe("a non-in-process dispatch is refused BEFORE dispatch, finalized FAILED
           driverId: "fake",
           callerGrant: workspaceWriteGrant(),
           runId,
+          capability,
         },
         workspaceWriteGrant(),
       ),
@@ -502,9 +507,7 @@ describe("a non-in-process dispatch is refused BEFORE dispatch, finalized FAILED
     ) as { status: string };
     expect(report.status).toBe("failed");
     // A later status call renders a terminal (not "running") card.
-    const token = supervisor.ownerToken(runId);
-    expect(token).toBeDefined();
-    const card = supervisor.status(runId, token!);
+    const card = supervisor.status(runId, capability.token);
     expect(card.tasks.every((t) => t.state !== "running")).toBe(true);
   });
 });

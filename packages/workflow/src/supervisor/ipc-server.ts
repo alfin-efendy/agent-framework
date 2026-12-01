@@ -5,22 +5,28 @@
 // present their authority OUT OF BAND (never in a frame). This server wires the
 // supervisor to a transport by supplying two things the wave-2 `ipc` session needs:
 //
-//   - an `authenticator` that maps a request's presented evidence to the receiver's
-//     authority (creator / child / owner), resolving a top-level creator's ceiling
-//     from the attested host integration (spec 7.6) and verifying an owner's run
-//     capability through the credential registry. It NEVER recovers an owner
-//     capability from a run id — the capability must be presented (spec 8.1); and
-//   - a `handler` that routes each op to the supervisor: top-level `run` and the
-//     distinct child-only `create-child` deliver the minted capability on the
-//     private handoff and return only the run id; `status`/`result`/`stop`/
-//     `answer`/`approve` are owner-authenticated control operations.
+//   - an `authenticator` that maps a request's presented evidence AND its
+//     connection-bound session to the receiver's authority (creator / child /
+//     owner). The top-level ceiling is derived from a receiver-authenticated
+//     host/session binding with an expiry (spec 7.6) — never from a self-asserted
+//     request string; an explicit raise above it is refused BEFORE admission, and an
+//     absent binding yields `grant-evidence-missing`. An interactive human identity
+//     is resolved ONLY through the connection's trusted interactive adapter
+//     (`verifyHuman`), bound to the exact decision (spec 9.3); a self-asserted or
+//     stale identity leaves zero journaled decisions. An owner capability is NEVER
+//     recovered from a run id — it must be presented (spec 8.1); and
+//   - a `handler` that routes each op to the supervisor using ONLY the
+//     request-scoped verified authority (no service-wide presentation map): top-level
+//     `run` and the distinct child-only `create-child` deliver the minted capability
+//     on the private handoff and return only the run id; `status`/`result`/`stop`/
+//     `resume`/`answer`/`approve` are owner-authenticated control operations.
 //
 // Bearer material never enters a reply body, a log or model-visible content; the
 // run capability is delivered only on the private handoff channel.
 
-import { IPC_PROTOCOL } from "@afw/schemas";
-import type { Grant as SchemaGrant } from "@afw/schemas";
-import type { Grant } from "../permissions/grant.ts";
+import { IPC_PROTOCOL, isIpcGateAction } from "@afw/schemas";
+import type { Grant as SchemaGrant, IpcDecision } from "@afw/schemas";
+import { raisesAbove, type Grant } from "../permissions/grant.ts";
 
 /** The IPC authority's grant uses the schema Grant shape (mutable arrays); the
  * supervisor's grant is structurally identical with readonly arrays — one cast at
@@ -29,8 +35,8 @@ function asAuthorityGrant(grant: Grant): SchemaGrant {
   return grant as unknown as SchemaGrant;
 }
 import type {
-  IpcAuthority, IpcPeerIdentity, IpcPresentation, IpcReply, IpcRequest, IpcRequestContext,
-  IpcEndpointInfo, IpcServerTransport,
+  IpcPeerIdentity, IpcPresentation, IpcReply, IpcRequest, IpcRequestContext,
+  IpcEndpointInfo, IpcServerTransport, IpcVerification,
 } from "../contracts/ipc.ts";
 import { ControlError, type RunRequest, type Supervisor } from "./supervisor.ts";
 import type { GateAction } from "./approval.ts";
@@ -56,9 +62,6 @@ function fail(id: string, code: string, message: string, remediation: string): I
  * a process-backed socket in production) wires them through the wave-2 session.
  */
 export class SupervisorIpcServer {
-  /** Per-request presentations, stashed by `authenticate` and consumed by `handle`. */
-  private readonly presentations = new Map<string, IpcPresentation>();
-
   constructor(
     private readonly supervisor: Supervisor,
     private readonly projectPolicy: Grant | string,
@@ -75,77 +78,169 @@ export class SupervisorIpcServer {
       this.authenticate(request, presentation, peer);
   }
 
+  /**
+   * Resolve the request-scoped verified authority (never retained in a service-wide
+   * map). The verified authority carries exactly what the handler needs — the derived
+   * grant, the presented bearer the supervisor re-verifies, and, only for a decision,
+   * the connection-verified human identity — so the handler never consults a
+   * presentation keyed by wire id (which could collide across connections or retain
+   * bearer material on a refusal).
+   */
   private async authenticate(
     request: IpcRequest,
     presentation: IpcPresentation,
     peer: IpcPeerIdentity,
-  ): Promise<IpcAuthority | undefined> {
+  ): Promise<IpcVerification> {
     if (!peer.sameUser) return undefined;
-    let authority: IpcAuthority | undefined;
+
     if (request.op === "run") {
-      // A top-level caller's ceiling is derived at the receiver from the attested host
-      // integration (spec 7.6); a credential-less request is never a fresh caller.
-      const ceiling = this.supervisor.resolveHostCeiling(presentation.hostEvidence);
-      if (ceiling) authority = { kind: "creator", grant: asAuthorityGrant(ceiling) };
-    } else if (request.op === "create-child") {
+      // The top-level ceiling is derived from a receiver-authenticated host/session
+      // binding with an expiry (spec 7.6). A connection the transport authenticated as
+      // a host carries it in its session; the in-process offline path resolves it from
+      // the attested host integration. A credential-less connection is never a fresh
+      // top-level caller.
+      const bound = peer.session?.currentGrant?.();
+      let ceiling: Grant | undefined;
+      if (bound) {
+        if (bound.expiresAt <= Date.now()) return { kind: "refused", code: "grant-evidence-expired" };
+        ceiling = bound.grant as unknown as Grant;
+      } else {
+        ceiling = this.supervisor.resolveHostCeiling(presentation.hostEvidence);
+      }
+      if (!ceiling) return { kind: "refused", code: "grant-evidence-missing" };
+      // Reject an explicit raise BEFORE admission (not clamp): a request that would
+      // raise authority above the attested ceiling is refused fail-closed.
+      const requested = (request.params as RunParams | null)?.requestedGrant;
+      if (requested && raisesAbove(requested, ceiling)) return { kind: "refused", code: "ceiling-raise-rejected" };
+      return { kind: "creator", grant: asAuthorityGrant(ceiling) };
+    }
+
+    if (request.op === "create-child") {
       const cred = this.supervisor.credentialRegistry().verifyChildCredential(presentation.childCredential);
-      if (cred) authority = { kind: "child", parentRunId: cred.parentRunId, grant: asAuthorityGrant(cred.ceiling) };
-    } else {
-      const runId = (request.params as { runId?: unknown } | null)?.runId;
-      if (typeof runId === "string" && this.supervisor.verifyRunCapability(runId, presentation.runCapability)) {
-        const grant = this.supervisor.runGrant(runId) ?? this.supervisor.resolvedGrantFallback();
-        authority = {
-          kind: "owner", runId, grant: asAuthorityGrant(grant),
-          ...(presentation.humanEvidence?.trim() ? { humanIdentity: presentation.humanEvidence } : {}),
-        };
+      if (!cred) return undefined;
+      const requested = (request.params as RunParams | null)?.requestedGrant;
+      if (requested && raisesAbove(requested, cred.ceiling)) return { kind: "refused", code: "ceiling-raise-rejected" };
+      return {
+        kind: "child", parentRunId: cred.parentRunId, grant: asAuthorityGrant(cred.ceiling),
+        ...(presentation.childCredential ? { childCredential: presentation.childCredential } : {}),
+      };
+    }
+
+    // Owner-authenticated control operations. The capability is presented, never
+    // recovered from the run id.
+    const runId = (request.params as { runId?: unknown } | null)?.runId;
+    if (typeof runId !== "string" || !this.supervisor.verifyRunCapability(runId, presentation.runCapability)) {
+      return undefined;
+    }
+    // The owner authority carries the READER's LIVE grant (from the connection-bound
+    // session) when the transport supplies one, so a read is authorized against the
+    // producing provenance AND the reader's current authority (B7/F43). Absent a
+    // session the producing run's grant is used, so the reader check is a no-op until a
+    // live reader grant is bound.
+    const bound = peer.session?.currentGrant?.();
+    const grant = bound && bound.expiresAt > Date.now()
+      ? (bound.grant as unknown as Grant)
+      : (this.supervisor.runGrant(runId) ?? this.supervisor.resolvedGrantFallback());
+
+    let humanIdentity: string | undefined;
+    if (request.op === "answer" || request.op === "approve") {
+      // The human identity is resolved ONLY by the connection's trusted interactive
+      // adapter, bound to this exact decision (spec 9.3). A self-asserted evidence
+      // string, or a connection with no interactive adapter, yields no identity, so the
+      // decision is refused and the journal records nothing.
+      const params = (request.params ?? {}) as Record<string, unknown>;
+      const action = request.op === "approve"
+        ? (isIpcGateAction(params["decision"]) ? params["decision"] : undefined)
+        : "answer";
+      if (!action) return { kind: "refused", code: "invalid-decision" };
+      const decision: IpcDecision = {
+        runId, opId: String(params["opId"]), revision: String(params["revision"]), action,
+      };
+      const verified = peer.session?.verifyHuman?.(decision, presentation.humanEvidence);
+      if (verified && verified.expiresAt > Date.now() && verified.identity.trim()) {
+        humanIdentity = verified.identity;
       }
     }
-    if (authority) this.presentations.set(request.id, presentation);
-    return authority;
+
+    return {
+      kind: "owner", runId, grant: asAuthorityGrant(grant),
+      ...(presentation.runCapability ? { runCapability: presentation.runCapability } : {}),
+      ...(humanIdentity ? { humanIdentity } : {}),
+    };
   }
 
   private async handle(message: IpcRequest, context: IpcRequestContext): Promise<IpcReply> {
-    const presentation = this.presentations.get(message.id);
-    this.presentations.delete(message.id);
     const params = (message.params ?? {}) as Record<string, unknown>;
+    const authority = context.authority;
     try {
       switch (message.op) {
         case "run":
           return await this.handleRun(message, context, params);
         case "create-child":
-          return await this.handleChild(message, context, params, presentation);
+          return await this.handleChild(message, context, params);
         case "status": {
-          const card = this.supervisor.status(String(params["runId"]), presentation!.runCapability!);
+          if (authority.kind !== "owner") return this.unauthorized(message);
+          const card = this.supervisor.status(authority.runId, authority.runCapability!);
           return reply(message.id, card);
         }
         case "result": {
+          if (authority.kind !== "owner") return this.unauthorized(message);
           const wait = params["wait"] === true;
-          if (wait && context.authority.kind === "owner") {
+          if (wait) {
             // Stream the current card before the final result (spec 8.2/8.3).
-            try { await context.progress(this.supervisor.status(context.authority.runId, presentation!.runCapability!)); }
+            try { await context.progress(this.supervisor.status(authority.runId, authority.runCapability!)); }
             catch { /* progress is best-effort and only on the waiting route */ }
           }
-          const result = await this.supervisor.result(String(params["runId"]), presentation!.runCapability!, { wait });
+          const result = await this.supervisor.result(authority.runId, authority.runCapability!,
+            { wait, readerGrant: authority.grant as unknown as Grant });
           return reply(message.id, result);
         }
         case "stop": {
-          const stopped = await this.supervisor.stop(String(params["runId"]), presentation!.runCapability!);
+          if (authority.kind !== "owner") return this.unauthorized(message);
+          const stopped = await this.supervisor.stop(authority.runId, authority.runCapability!);
           return reply(message.id, stopped);
         }
+        case "resume": {
+          if (authority.kind !== "owner") return this.unauthorized(message);
+          const revised = params["revisedScript"];
+          const result = await this.supervisor.resume(
+            authority.runId, authority.runCapability!, this.projectPolicy,
+            typeof revised === "string" ? { revisedScript: revised } : {},
+          );
+          return reply(message.id, {
+            runId: result.runId, status: result.status,
+            ...(result.value !== undefined ? { value: result.value } : {}),
+            ...(result.error ? { error: result.error } : {}),
+            ...(result.blockedOps.length ? { blockedOps: result.blockedOps } : {}),
+          });
+        }
         case "answer": {
+          // receiveIpcRequest already enforced a verified human for this op.
           const result = this.supervisor.answerQuestion({
-            runId: String(params["runId"]), opId: String(params["opId"]),
-            revision: String(params["revision"]), humanIdentity: presentation!.humanEvidence!,
-            runCapabilityToken: presentation!.runCapability!, answer: params["answer"],
+            runId: authority.kind === "owner" ? authority.runId : String(params["runId"]),
+            opId: String(params["opId"]),
+            revision: String(params["revision"]),
+            humanIdentity: (authority as { humanIdentity?: string }).humanIdentity!,
+            runCapabilityToken: (authority as { runCapability?: string }).runCapability!,
+            answer: params["answer"],
           });
           return reply(message.id, result);
         }
         case "approve": {
-          const action: GateAction = params["action"] === "deny" ? "deny" : "approve";
+          // Share the validated gate action: a deny is a deny. An unrecognized action
+          // is refused — never defaulted to approve (the review's deny-as-approve bug).
+          if (!isIpcGateAction(params["decision"])) {
+            return fail(message.id, "invalid-decision",
+              "the approve request carried no recognized decision (approve|deny)",
+              "send an explicit approve or deny decision");
+          }
+          const action: GateAction = params["decision"];
           const result = this.supervisor.decideGate(action, {
-            runId: String(params["runId"]), opId: String(params["opId"]),
-            revision: String(params["revision"]), humanIdentity: presentation!.humanEvidence!,
-            runCapabilityToken: presentation!.runCapability!,
+            runId: authority.kind === "owner" ? authority.runId : String(params["runId"]),
+            opId: String(params["opId"]),
+            revision: String(params["revision"]),
+            humanIdentity: (authority as { humanIdentity?: string }).humanIdentity!,
+            runCapabilityToken: (authority as { runCapability?: string }).runCapability!,
           });
           return reply(message.id, result);
         }
@@ -162,6 +257,11 @@ export class SupervisorIpcServer {
     }
   }
 
+  private unauthorized(message: IpcRequest): IpcReply {
+    return fail(message.id, "unauthorized", "the control operation requires an owner capability",
+      "present the run capability delivered at run creation");
+  }
+
   private async handleRun(
     message: IpcRequest,
     context: IpcRequestContext,
@@ -172,11 +272,18 @@ export class SupervisorIpcServer {
         "attest a host integration and designate a private control descriptor");
     }
     const p = params as RunParams;
-    const request: Omit<RunRequest, "callerGrant" | "capability" | "onCreated"> = {
-      script: String(p.script), scriptId: String(p.scriptId), driverId: String(p.driverId),
+    // The receiver validates creation params and resolves an omitted driver/script
+    // (never stringifies a missing field); it admits the args verbatim before claiming
+    // a run directory. The raw public params are passed through untouched.
+    const request: Omit<RunRequest, "callerGrant" | "capability" | "onCreated" | "script" | "scriptId" | "driverId"> & {
+      script?: string; scriptId?: string; driverId?: string;
+    } = {
+      ...(typeof p.script === "string" ? { script: p.script } : {}),
+      ...(typeof p.scriptId === "string" ? { scriptId: p.scriptId } : {}),
+      ...(typeof p.driverId === "string" ? { driverId: p.driverId } : {}),
       args: p.args ?? null, ...(p.requestedGrant ? { requestedGrant: p.requestedGrant } : {}),
     };
-    const created = await this.supervisor.createDetachedRun(request, this.projectPolicy, {
+    const created = await this.supervisor.createDetachedRun(request as Omit<RunRequest, "callerGrant" | "capability" | "onCreated">, this.projectPolicy, {
       ceiling: context.authority.grant,
       deliver: (handoff) => context.handoff!.deliver({ runId: handoff.runId, runCapability: handoff.runCapability }),
     });
@@ -187,7 +294,6 @@ export class SupervisorIpcServer {
     message: IpcRequest,
     context: IpcRequestContext,
     params: Record<string, unknown>,
-    presentation: IpcPresentation | undefined,
   ): Promise<IpcReply> {
     if (context.authority.kind !== "child" || !context.handoff) {
       return fail(message.id, "unauthorized", "child creation requires a child credential and a private channel",
@@ -195,11 +301,13 @@ export class SupervisorIpcServer {
     }
     const p = params as RunParams;
     const request = {
-      script: String(p.script), scriptId: String(p.scriptId), driverId: String(p.driverId),
+      ...(typeof p.script === "string" ? { script: p.script } : {}),
+      ...(typeof p.scriptId === "string" ? { scriptId: p.scriptId } : {}),
+      ...(typeof p.driverId === "string" ? { driverId: p.driverId } : {}),
       args: p.args ?? null, ...(p.requestedGrant ? { requestedGrant: p.requestedGrant } : {}),
     } as Omit<RunRequest, "callerGrant" | "parentRunId" | "childCredentialDigest" | "capability" | "onCreated">;
     const created = await this.supervisor.createDetachedChild(
-      presentation?.childCredential,
+      context.authority.childCredential,
       request,
       this.projectPolicy,
       (handoff) => context.handoff!.deliver({ runId: handoff.runId, runCapability: handoff.runCapability }),

@@ -2,7 +2,7 @@ import { FakeDriver } from "../src/drivers/fake.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { Supervisor } from "../src/index.ts";
+import { Supervisor, mintRunCapability } from "../src/index.ts";
 import { loadCheckedBlob, workspaceWriteGrant, writtenResponse } from "./helpers.ts";
 
 const [workRoot, runId, when, marker] = process.argv.slice(2);
@@ -20,6 +20,10 @@ const supervisor = new Supervisor({
   hostOS: process.platform === "win32" ? "windows" : "linux",
 });
 const grant = workspaceWriteGrant();
+// Hand the minted capability off out of band (a file the parent reads), so the
+// resumer PRESENTS it; the supervisor never persists or id-recovers the bearer (8.1).
+const capability = mintRunCapability(runId);
+writeFileSync(path.join(workRoot, runId + ".capability"), capability.token);
 const result = await supervisor.run({
   script: "async function run() { return [await agent('one'), await agent('two')]; }",
   scriptId: "effect-crash",
@@ -27,6 +31,7 @@ const result = await supervisor.run({
   driverId: "fake",
   callerGrant: grant,
   runId,
+  capability,
   faultOnEffect: { callIdentity: "call-1", when, hold: true },
   onFaultHold: () => writeFileSync(marker, when),
 }, grant);

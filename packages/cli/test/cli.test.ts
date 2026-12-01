@@ -133,27 +133,51 @@ describe("afw CLI", () => {
     expect(result.out).toContain("grant read-only");
   });
 
-  test("status and resume are client-independent: a SEPARATE client drives a run it did not start", async () => {
+  test("a separate client CANNOT drive a run by id alone, but CAN with a transferred capability", async () => {
+    // The authority core (blocker): knowing a run id is NEVER authority. The owner
+    // token is no longer persisted or recovered by id, so a fresh same-user
+    // trusted-control client given another run's id is refused; a client that holds
+    // the capability transferred to it out of band drives it.
     const dir = suiteDir("shared");
     const starter = makeCli("shared-a", { workRoot: dir }).cli;
     const scriptPath = writeScript(dir, "wf.js", "async function run(){ return await agent('one'); }");
     const runOut = await starter.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
     const runId = runOut.out.match(/run (run-\d+):/)![1]!;
+    // The starting client holds the capability (delivered at creation).
+    const capability = starter.capabilityFor(runId)!;
+    expect(typeof capability).toBe("string");
 
-    // A separate client (fresh supervisor, same work root) reads status from
-    // durable state, authenticated by the persisted same-user run capability.
-    const reader = makeCli("shared-b", { workRoot: dir }).cli;
-    const status = await reader.exec(["status", runId], controlCredential);
+    // A separate trusted-control client WITHOUT the capability, given only the run id,
+    // is refused — no id-based owner recovery survives (the removed owner.token hole).
+    const byId = makeCli("shared-b", { workRoot: dir }).cli;
+    const refusedStatus = await byId.exec(["status", runId], controlCredential);
+    expect(refusedStatus.code).toBe(1);
+    expect(refusedStatus.err).toContain("refused");
+    const refusedResume = await byId.exec(["resume", runId], controlCredential);
+    expect(refusedResume.code).toBe(1);
+    expect(refusedResume.err).toContain("refused");
+
+    // The owner token is NOT written to disk (no recoverable bearer material).
+    expect(existsSync(path.join(dir, "runs", runId, "control", "owner.token"))).toBe(false);
+
+    // A separate client that PRESENTS the transferred capability drives it: status
+    // reads the real terminal state and resume reconstructs from durable state.
+    const holder = makeCli("shared-c", { workRoot: dir, capabilityProvider: (id) => (id === runId ? capability : undefined) }).cli;
+    const status = await holder.exec(["status", runId], controlCredential);
     expect(status.code).toBe(0);
     expect(status.out).toContain(runId);
     expect(status.out).toContain("completed"); // real terminal state, not "running"
-
-    // A separate client resumes it (reconstructed from durable state): a real
-    // resume, not a no-op.
-    const resumer = makeCli("shared-c", { workRoot: dir }).cli;
-    const resumed = await resumer.exec(["resume", runId], controlCredential);
+    const resumed = await holder.exec(["resume", runId], controlCredential);
     expect(resumed.code).toBe(0);
     expect(resumed.out).toContain(`resume ${runId}: completed`);
+
+    // A valid capability for ANOTHER run is not authority for this one.
+    const other = await starter.exec(["run", scriptPath, "--grant", "workspace-write", "--driver", "fake"], controlCredential);
+    const otherId = other.out.match(/run (run-\d+):/)![1]!;
+    const wrong = makeCli("shared-d", { workRoot: dir, capabilityProvider: () => starter.capabilityFor(otherId) }).cli;
+    const wrongStatus = await wrong.exec(["status", runId], controlCredential);
+    expect(wrongStatus.code).toBe(1);
+    expect(wrongStatus.err).toContain("refused");
   });
 
   test("status with no capability held and no durable state is refused", async () => {
@@ -389,9 +413,15 @@ describe("afw CLI", () => {
     const reset = await spawnCli(executable, dir, init);
     expect(reset.code).toBe(1);
     expect(reset.out.length).toBe(0);
+    // The provisioned operator credential is ACCEPTED (it passes the control-channel
+    // check — no control-unauthorized), but status still requires the run capability,
+    // which this fresh executable does not hold: it is refused for the CAPABILITY,
+    // never recovered by run id (the removed owner.token hole; spec 8.1).
     const accepted = await spawnCli(executable, dir, ["status", runId], presented);
-    expect(accepted.code).toBe(0);
-    expect(accepted.out).toContain(runId);
+    expect(accepted.code).toBe(1);
+    expect(accepted.err).toContain("no run capability held");
+    expect(accepted.err).not.toContain("control-unauthorized");
+    expect(existsSync(path.join(dir, "runs", runId, "control", "owner.token"))).toBe(false);
 
     const operator = makeCli("initialized", { workRoot: dir, controlCredentialDigest: digest }).cli;
     const script = writeScript(dir, "operator.js", "async function run(){ return 1; }");

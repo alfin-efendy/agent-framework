@@ -2,17 +2,40 @@
 // contain public data. Private presentations and verified identities stay in-process.
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, isRunId } from "@afw/schemas";
 import type {
-  Grant, IpcCreationHandoff, IpcProgressNotification, IpcRequestEnvelope, IpcResponseEnvelope, ProgressCard, PrivateControlChannel,
+  IpcCreationHandoff, IpcDecision, IpcProgressNotification, IpcRequestEnvelope, IpcResponseEnvelope, ProgressCard, PrivateControlChannel,
 } from "@afw/schemas";
+import type { Grant } from "../permissions/grant.ts";
+import type { ServerAuthenticator } from "../ipc/identity.ts";
 
 export type IpcRequest = IpcRequestEnvelope;
 export type IpcReply = IpcResponseEnvelope;
 export type IpcNotification = IpcProgressNotification;
 export type RunHandoff = IpcCreationHandoff;
 
+/**
+ * The connection-bound authority a transport installs AFTER it has independently
+ * authenticated a peer (spec 7.6/8.1/9.3). The receiver derives the host ceiling and
+ * the interactive human identity from this binding — never from a self-asserted
+ * request string — so a connection that was not authenticated as a host, or whose
+ * grant has expired, cannot create a top-level run or settle a human decision.
+ */
+export interface IpcPeerSession {
+  /** The connection-bound host ceiling and its expiry, or undefined when none was attested. */
+  currentGrant(): { readonly grant: Grant; readonly expiresAt: number } | undefined;
+  /**
+   * Verify that the live peer is the interactive human the decision is attributed
+   * to, bound to this exact decision. Returns the verified identity and its expiry,
+   * or undefined to refuse (leaving zero journaled decisions).
+   */
+  verifyHuman?(decision: IpcDecision, evidence?: string):
+    { readonly identity: string; readonly expiresAt: number } | undefined;
+}
+
 export interface IpcPeerIdentity {
   readonly sameUser: boolean;
   readonly user: string;
+  /** Installed by the accepting transport after independently authenticating this connection. */
+  readonly session?: IpcPeerSession;
 }
 export interface IpcEndpointInfo { readonly address: string }
 
@@ -25,15 +48,18 @@ export interface IpcPresentation {
 }
 export type IpcAuthority =
   | { readonly kind: "creator"; readonly grant: Grant }
-  | { readonly kind: "child"; readonly parentRunId: string; readonly grant: Grant }
-  | { readonly kind: "owner"; readonly runId: string; readonly grant: Grant; readonly humanIdentity?: string };
+  | { readonly kind: "child"; readonly parentRunId: string; readonly grant: Grant; readonly childCredential?: string }
+  | { readonly kind: "owner"; readonly runId: string; readonly grant: Grant; readonly humanIdentity?: string; readonly runCapability?: string };
+
+export type IpcVerification = IpcAuthority | { readonly kind: "refused"; readonly code: string } | undefined;
 
 /** A descriptor pinned to this request's authenticated recipient. */
 export type { PrivateControlChannel };
 export interface IpcRequestChannel {
   readonly peer: IpcPeerIdentity;
   /** Authenticate the private presentation for this request and derive the receiver's ceiling. */
-  verify(request: IpcRequest): Promise<IpcAuthority | undefined>;
+  verify(request: IpcRequest): Promise<IpcVerification>;
+  readonly signal?: AbortSignal;
   /** Attest an open, private descriptor. Refuse before invoking any creating handler if absent. */
   prepareHandoff(): Promise<PrivateControlChannel | undefined>;
   send(bytes: Uint8Array): Promise<void>;
@@ -41,6 +67,7 @@ export interface IpcRequestChannel {
 
 export interface IpcRequestContext {
   readonly peer: IpcPeerIdentity;
+  readonly signal?: AbortSignal;
   readonly authority: IpcAuthority;
   readonly handoff?: PrivateControlChannel;
   progress(card: ProgressCard): Promise<void>;
@@ -53,7 +80,7 @@ export interface IpcClientTransport {
   close(): Promise<void>;
 }
 export interface IpcServerTransport {
-  listen(handler: IpcRequestHandler): Promise<IpcEndpointInfo>;
+  listen(handler: IpcRequestHandler, authenticate?: ServerAuthenticator): Promise<IpcEndpointInfo>;
   close(): Promise<void>;
 }
 
@@ -62,7 +89,7 @@ export interface IpcServerTransport {
  * to that connection. The in-process test server cannot satisfy this interface. */
 export interface AddressableIpcTransport {
   readonly kind: "os-local";
-  listen(handler: IpcRequestHandler): Promise<IpcEndpointInfo>;
+  listen(handler: IpcRequestHandler, authenticate?: ServerAuthenticator): Promise<IpcEndpointInfo>;
   /** Return an already connected client. Peer authentication belongs to this adapter. */
   connect(endpoint: IpcEndpointInfo): Promise<IpcClientTransport>;
   close(): Promise<void>;
@@ -81,6 +108,7 @@ export async function receiveIpcRequest(
   const params = request.params as { runId?: unknown; parentRunId?: unknown; wait?: unknown } | null;
   const creating = request.op === "run" || request.op === "create-child";
   if (!scope) return fail("unauthorized");
+  if (scope.kind === "refused") return fail(scope.code);
   if (request.op === "run" && scope.kind !== "creator") return fail("unauthorized");
   if (request.op === "create-child" && (scope.kind !== "child" ||
       (params?.parentRunId !== undefined && params.parentRunId !== scope.parentRunId))) return fail("unauthorized");
@@ -94,6 +122,7 @@ export async function receiveIpcRequest(
   let deliveryStarted = false;
   const context: IpcRequestContext = {
     peer: channel.peer, authority: scope,
+    ...(channel.signal && { signal: channel.signal }),
     ...(privateChannel && { handoff: {
       async deliver(pair: RunHandoff) {
         if (!active || deliveryStarted || !isRunId(pair.runId) || !pair.runCapability) throw new Error("invalid handoff");

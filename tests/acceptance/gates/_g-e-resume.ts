@@ -89,8 +89,15 @@ if (role === "legacy-owner" || role === "legacy-reclaimer") {
       },
     } : {}),
   });
-  const token = supervisor.ownerToken(runId);
-  if (!token) throw new Error("missing durable owner credential");
+  // The bearer is PRESENTED (transferred out of band at creation), never recovered
+  // from the run id or persisted by the supervisor (spec 8.1).
+  let token: string;
+  try {
+    token = readFileSync(path.join(workRoot, runId + ".capability"), "utf8").trim();
+  } catch {
+    throw new Error("missing transferred run capability");
+  }
+  if (!token) throw new Error("missing transferred run capability");
   if (racing) {
     writeFileSync(event("ready"), "ready");
     waitFor(path.join(workRoot, "go"));

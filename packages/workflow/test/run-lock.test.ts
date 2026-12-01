@@ -78,8 +78,10 @@ test("a live origin excludes an authenticated resume with zero resumer dispatche
   const origin = startChild("origin", harness.workRoot, runId, "origin");
   try {
     expect(await readChildEvent(origin)).toBe("held");
-    const capability = harness.supervisor.ownerToken(runId);
-    expect(capability).toBeDefined();
+    // The origin handed its capability off out of band (a file) before holding; the
+    // resumer PRESENTS it, never id-recovers it from the supervisor (spec 8.1).
+    const capability = readFileSync(path.join(harness.workRoot, `${runId}.capability`), "utf8").trim();
+    expect(capability).toBeTruthy();
     const resumerDriver = new FakeDriver({ counterPath: harness.counterPath });
     const resumer = new Supervisor({
       workRoot: harness.workRoot,
@@ -126,6 +128,9 @@ test("two fresh resumers contend after a real owner dies before dispatch", async
     workspaceWriteGrant(),
   );
   expect(interrupted.status).toBe("interrupted");
+  // Transfer the capability out of band so the resume children PRESENT it (the
+  // supervisor no longer persists/id-recovers the bearer; spec 8.1).
+  writeFileSync(path.join(harness.workRoot, `${runId}.capability`), interrupted.capabilityToken);
   const owner = startChild("resume", harness.workRoot, runId, "owner");
   await killHeldChild(owner);
   expect(existsSync(`${owner.eventPath}.dispatches`)).toBe(false);

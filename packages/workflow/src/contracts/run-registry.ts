@@ -1,5 +1,5 @@
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
-  realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+  realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { isRunId, parseRegistryEntry, serializeRegistryEntry } from "@afw/schemas";
@@ -44,9 +44,19 @@ export interface RunRegistryReader {
   list(): Promise<readonly RunRegistryEntry[]>;
   get(runId: string): Promise<RunRegistryEntry | undefined>;
 }
+/** Re-checked retention at the moment of deletion (lifecycle + expiry together). */
+export interface RemoveRetention {
+  readonly retentionMs: number;
+  readonly now: number;
+}
 export interface RunRegistryWriter {
   put(entry: RunRegistryEntry, owner?: () => void): Promise<void>;
-  removeIfTerminal(runId: string): Promise<boolean>;
+  removeIfTerminal(runId: string, retention?: RemoveRetention): Promise<boolean>;
+}
+
+/** Lock files that make the run-lock protocol stable; never removed by collection. */
+function isRunLockArtifact(name: string): boolean {
+  return name === "run.lock" || name.startsWith("run.lock.");
 }
 
 /** Discovery metadata. Every replacement and final collection decision holds the run lock. */
@@ -103,16 +113,31 @@ export class RunRegistry implements RunRegistryReader, RunRegistryWriter {
     } finally { release?.(); }
   }
 
-  async removeIfTerminal(id: string): Promise<boolean> {
+  async removeIfTerminal(id: string, retention?: RemoveRetention): Promise<boolean> {
     const dir = runDir(this.workRoot, id);
     if (!lstatSync(dir, { throwIfNoEntry: false })) return false;
     const release = tryAcquireRunLock(dir);
     if (!release) return false;
     try {
+      // Re-check lifecycle AND expiry together under the lock: a row refreshed to a
+      // new terminal timestamp (a takeover that completed between discovery and
+      // collection) is no longer expired and is NOT collected (spec 10).
       const current = await this.get(id);
       if (!current || isGcProtected(current.lifecycle)) return false;
-      unlinkSync(runRegistryEntryPath(this.workRoot, id));
+      if (retention && !(retention.now - Date.parse(current.updatedAt) > retention.retentionMs)) return false;
+      // Remove the discovery row and every run payload (transcripts, reports,
+      // receipts, decisions, journal) while preserving the run-lock artifacts, so the
+      // lock protocol stays stable and a later sweep cannot race a half-collected run.
+      this.removePayloads(dir);
       return true;
     } finally { release(); }
+  }
+
+  /** Remove every run-directory entry except the stable run-lock artifacts. */
+  private removePayloads(dir: string): void {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (isRunLockArtifact(entry.name)) continue;
+      rmSync(path.join(dir, entry.name), { recursive: true, force: true });
+    }
   }
 }

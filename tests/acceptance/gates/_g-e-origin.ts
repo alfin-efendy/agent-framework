@@ -2,7 +2,7 @@
 import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { Supervisor, workspaceWriteGrant, type DispatchRequest } from "@afw/workflow";
+import { Supervisor, mintRunCapability, workspaceWriteGrant, type DispatchRequest } from "@afw/workflow";
 import { HermeticGitRunner } from "../lib/git.ts";
 import { commitCheckedArtifact } from "./_g-e-effect.ts";
 
@@ -37,8 +37,13 @@ const supervisor = new Supervisor({
   workRoot, repoDir: path.join(workRoot, "repo"), drivers: { fake: driver }, gitRunner: git,
   hostOS: process.platform === "win32" ? "windows" : "linux",
 });
+// Pre-mint the run capability and hand it off out of band (a file the acceptance
+// parent controls), modelling the private creation handoff: the bearer is presented
+// on resume, never recovered from the run id or persisted by the supervisor (spec 8.1).
+const capability = mintRunCapability(runId);
+writeFileSync(path.join(workRoot, runId + ".capability"), capability.token);
 const result = await supervisor.run({
-  script, scriptId: runId, args: null, driverId: "fake", callerGrant: grant, requestedGrant: grant, runId,
+  script, scriptId: runId, args: null, driverId: "fake", callerGrant: grant, requestedGrant: grant, runId, capability,
   ...(stage === "settled" ? { faultHoldAtSettleFlush: 1 } :
     { faultOnEffect: { callIdentity: "call-1", when: stage, hold: true } }),
   onFaultHold: () => writeFileSync(path.join(workRoot, "origin.held"), JSON.stringify({ stage, runId })),

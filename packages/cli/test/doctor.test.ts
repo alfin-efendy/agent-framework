@@ -7,7 +7,8 @@
 
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import * as os from "node:os";
+import { randomUUID } from "node:crypto";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import * as path from "node:path";
 import {
   DefaultDoctorInventory,
@@ -21,10 +22,13 @@ import { RecordingGitRunner } from "../../workflow/test/support/git-runner.ts";
 import { workspaceWriteGrant } from "@afw/workflow";
 import { Cli } from "../src/runner.ts";
 
-const SECRET = "SECRET-TOKEN-must-never-appear-0xdeadbeef";
+// Generated at test time (never a committed secret-shaped literal; AGENTS.md): a
+// marker that must never ride into doctor's exported report, with no safe version
+// shape and no plugin extension, so the inspection drops it.
+const SECRET = "must-never-appear-" + randomUUID();
 
 function tmp(label: string): string {
-  const base = process.env.AFW_WORK_ROOT ? path.join(process.env.AFW_WORK_ROOT, "suites") : path.join(os.tmpdir(), "afw-suites");
+  const base = path.join(resolveWorkRoot().workRoot, "suites");
   mkdirSync(base, { recursive: true });
   return mkdtempSync(path.join(base, `doctor-${label}-`));
 }
@@ -79,6 +83,30 @@ function spyFs(): { fs: DoctorFs; touched: string[] } {
 }
 
 describe("afw doctor (spec section 10, BYOK)", () => {
+  test("overlapping descriptors never stat credentials and unknown plugin/version text stays private", async () => {
+    const { descriptor, credentialPath } = seedHarness(tmp("overlap"), "codex");
+    writeFileSync(path.join(descriptor.pluginsDir!, "compress-" + SECRET), "");
+    const { fs, touched } = spyFs();
+    const report = await new DefaultDoctorInventory({
+      harnesses: [{ ...descriptor, transports: [{ transport: "exec", sourceConfigPath: credentialPath }] }],
+      fs, version: () => "1.4.5 " + SECRET, env: {},
+    }).inventory();
+    expect(touched).not.toContain(credentialPath);
+    expect(report.harnesses[0]?.credentialSources[0]?.source).toBe("unknown");
+    expect(JSON.stringify(report).includes(SECRET)).toBe(false);
+  });
+
+  test("installed depends on executable availability independently of home", async () => {
+    const { descriptor } = seedHarness(tmp("installed"), "codex");
+    const h = { ...descriptor, executable: "absent" };
+    const available = { ...descriptor, executable: "available", home: path.join(descriptor.home, "absent") };
+    const { fs } = spyFs();
+    const report = await new DefaultDoctorInventory({
+      harnesses: [h, available], fs, version: () => undefined,
+      executableAvailable: (exe) => exe === "available", env: {},
+    }).inventory();
+    expect(report.harnesses.map((item) => item.installed)).toEqual([false, true]);
+  });
   test("doctor NEVER opens or stats a credential file, yet still reaches the home and plugins", async () => {
     const root = tmp("nocred");
     const { descriptor, credentialPath } = seedHarness(root, "claude-cli");

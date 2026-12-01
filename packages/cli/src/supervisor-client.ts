@@ -13,7 +13,7 @@
 // client only transmits what it holds and renders what comes back.
 
 import { randomUUID } from "node:crypto";
-import { IPC_PROTOCOL } from "@afw/schemas";
+import { IPC_PROTOCOL, parseDecisionReply } from "@afw/schemas";
 import type {
   ErrorEnvelope,
   IpcCreationHandoff,
@@ -274,13 +274,17 @@ export class SupervisorClient {
         envelope("answer", { runId: args.runId, opId: args.opId, revision: args.revision, answer: args.answer }),
         { runCapability: capability, humanEvidence },
       );
-      const result = asRecord(requireResult(reply));
-      return {
-        runId: args.runId,
-        opId: args.opId,
-        ...(("answer" in result) ? { answer: result["answer"] } : {}),
-        outcome: typeof result["outcome"] === "string" ? result["outcome"] : "answered",
-      };
+      // Parse the shared, validated decision reply so a refusal is a refusal — never
+      // read as an answered continuation (one source of truth for both sides).
+      const parsed = parseDecisionReply(requireResult(reply));
+      if (parsed.status === "unauthorized") {
+        throw refusal("unauthorized", "the answer was not authorized", "present the run capability and a verified human identity");
+      }
+      if (parsed.status !== "answered") {
+        const code = parsed.status === "refused" ? parsed.code : parsed.status;
+        throw refusal(code, `the answer was refused (${code})`, "resolve the refusal and retry the answer");
+      }
+      return { runId: args.runId, opId: args.opId, answer: parsed.value, outcome: "answered" };
     } finally {
       await client.close();
     }
@@ -298,13 +302,19 @@ export class SupervisorClient {
         envelope("approve", { runId: args.runId, opId: args.opId, revision: args.revision, decision: args.decision }),
         { runCapability: capability, humanEvidence },
       );
-      const result = asRecord(requireResult(reply));
-      return {
-        runId: args.runId,
-        opId: args.opId,
-        decision: args.decision,
-        outcome: typeof result["outcome"] === "string" ? result["outcome"] : args.decision,
-      };
+      // Parse the shared, validated decision reply. A DENY propagates as a deny
+      // (`approval-denied`), an APPROVE as `approved`, and any refusal/unauthorized is
+      // raised as an error — never silently rendered as success (the review's
+      // deny-treated-as-approve defect).
+      const parsed = parseDecisionReply(requireResult(reply));
+      if (parsed.status === "unauthorized") {
+        throw refusal("unauthorized", "the decision was not authorized", "present the run capability and a verified human identity");
+      }
+      if (parsed.status === "refused") {
+        throw refusal(parsed.code, `the decision was refused (${parsed.code})`, "resolve the refusal and retry the decision");
+      }
+      const outcome = parsed.status === "denied" ? "approval-denied" : parsed.status; // "approved" | "approval-denied"
+      return { runId: args.runId, opId: args.opId, decision: args.decision, outcome };
     } finally {
       await client.close();
     }

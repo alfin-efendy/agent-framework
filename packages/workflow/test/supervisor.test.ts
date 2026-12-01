@@ -8,7 +8,8 @@
 // triggering input and fails on the wrong behaviour.
 
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { createInProcessServer } from "../src/ipc/index.ts";
 import { FakeDriver } from "../src/drivers/fake.ts";
@@ -17,6 +18,7 @@ import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot, workspaceWriteGrant, readOnlyGrant } from "./helpers.ts";
 import {
   Supervisor,
+  runDir,
   type AgentDriver,
   type DispatchRequest,
   type Grant,
@@ -26,7 +28,7 @@ import type { CapabilityRecord } from "@afw/schemas";
 import type { DeadlineTimer } from "../src/supervisor/supervisor.ts";
 import { SupervisorIpcServer } from "../src/supervisor/ipc-server.ts";
 import { Scheduler } from "../src/supervisor/scheduler.ts";
-import type { RunHandoff } from "../src/contracts/ipc.ts";
+import type { IpcRequest, RunHandoff } from "../src/contracts/ipc.ts";
 
 const WRITE: Grant = workspaceWriteGrant();
 
@@ -213,6 +215,48 @@ describe("needs-input through the supervisor (F46/F45)", () => {
     expect(autoResult.value).toBe("null");
   });
 
+  test("a seeded secret in a worker's needs-input question is redacted from the question, the card and the journaled decision", async () => {
+    // Drive the REAL supervisor: a worker declines pending input with a message that
+    // LEAKS a seeded credential. The question is a framework-owned write (pending +
+    // decision records) and a model-visible card; the redactor must scrub it at every
+    // sink, while a real decision is still created and the call continues (spec 13.1).
+    const secret = `SEEDED-NEEDS-INPUT-${randomUUID()}`;
+    const schema = { type: "object", properties: { choice: { type: "string" } }, required: ["choice"] };
+    const fake = new FakeDriver({ responses: { q: { kind: "failure", failure: {
+      code: "needs-input", message: `which path? (leaked token=${secret})`, remediation: "answer", retriable: true } } } });
+    const workRoot = freshWorkRoot("ask-redact");
+    const sup = new Supervisor({
+      workRoot, drivers: { fake }, gitRunner: new RecordingGitRunner("c".repeat(40)),
+      hostOS: process.platform === "win32" ? "windows" : "linux", credentialSeeds: [secret],
+    });
+    const script = `async function run(){ return await agent('q', { schema: ${JSON.stringify(schema)} }); }`;
+    const { runId, capabilityToken, completion } = await sup.createDetachedRun(
+      { script, scriptId: "ask-redact", args: null, driverId: "fake", interaction: "may-ask" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+
+    for (let i = 0; i < 2000 && !sup.pendingItemOf(runId); i++) await tick();
+    const pending = sup.pendingItemOf(runId)!;
+    // The question reached the pending item, but the seeded secret is scrubbed from it.
+    expect(JSON.stringify(pending.target)).not.toContain(secret);
+    expect((pending.target as { question: string }).question).not.toContain(secret);
+    // The status card (model-visible) carries the pending item, also scrubbed.
+    const card = sup.status(runId, capabilityToken);
+    expect(JSON.stringify(card)).not.toContain(secret);
+
+    // Answering CREATES a decision (positive assertion) and the call continues.
+    const answered = sup.answerQuestion({ runId, opId: pending.opId, revision: pending.revision,
+      humanIdentity: "ada", runCapabilityToken: capabilityToken, answer: { choice: "left" } });
+    expect(answered).toEqual({ status: "answered", value: { choice: "left" } });
+    const result = await completion;
+    expect(result.status).toBe("completed");
+
+    // A decision WAS written (not merely an absence), and it carries no seeded secret.
+    const decisions = readFileSync(path.join(runDir(workRoot, runId), "decisions.jsonl"), "utf8");
+    expect(decisions.length).toBeGreaterThan(0);
+    expect(decisions).toContain("human-decision"); // a real decision record was journaled
+    expect(decisions).not.toContain(secret);
+  });
+
   test("an approval gate pauses gated work; a denial resolves it and an approval releases it once", async () => {
     const fake = new FakeDriver();
     const sup = makeSupervisor("gate", { fake });
@@ -295,12 +339,303 @@ describe("detached-client proof over authenticated IPC (8.1/8.4) and the host ce
       { script: "async function run(){ return await agent('p'); }", scriptId: "ceiling", args: null, driverId: "fake",
         // A requested grant that would RAISE above the read-only host ceiling is clamped by intersection.
         requestedGrant: WRITE },
-      readOnlyGrant(),
+      // A WRITABLE project policy, so the read-only result is forced by the
+      // receiver-derived CEILING, not independently by the project (the review's point).
+      WRITE,
       { ceiling: sup.resolveHostCeiling("ro-host")!, deliver: async () => {} });
     const result = await completion;
-    expect(result.resolvedGrant.level).toBe("read-only"); // the receiver-derived ceiling wins
+    expect(result.resolvedGrant.level).toBe("read-only"); // the receiver-derived ceiling wins over a writable project
     const status = await sup.result(runId, capabilityToken, { wait: true });
     expect(status.status).toBe("completed");
+  });
+});
+
+describe("receiver-bound authority over the REAL IPC server (blockers)", () => {
+  const RO = readOnlyGrant();
+
+  test("a top-level run needs an attested connection ceiling: absent is grant-evidence-missing, a raise is rejected, a bound session creates", async () => {
+    const gated = new GatedDriver("hold");
+    // A WRITABLE project policy, so the ceiling (not the project) is the binding check.
+    const sup = makeSupervisor("ceiling-bind", { hold: gated });
+    const server = new SupervisorIpcServer(sup, WRITE);
+    const ipc = createInProcessServer({ authenticate: server.authenticator() });
+    await server.listen(ipc);
+    const run = (id: string, params: Record<string, unknown>): IpcRequest =>
+      ({ protocol: "afw-ipc/1", id, op: "run", params });
+
+    // No connection session and no registered host integration -> the connection is
+    // not a fresh top-level caller, so the ceiling is grant-evidence-missing.
+    const anon = ipc.openClient({ privateDescriptor: async () => {} });
+    await anon.connect();
+    const missing = await anon.request(
+      run("m1", { script: "async function run(){ return 1; }", scriptId: "x", driverId: "hold" }), {});
+    expect(missing.ok).toBe(false);
+    expect(missing.error?.code).toBe("grant-evidence-missing");
+
+    // A connection BOUND (session) to a read-only ceiling requesting WRITE is a raise,
+    // rejected BEFORE admission (not clamped).
+    const roSession = { currentGrant: () => ({ grant: RO, expiresAt: Date.now() + 1_000_000 }) };
+    const raiser = ipc.openClient({ privateDescriptor: async () => {}, session: roSession });
+    await raiser.connect();
+    const raised = await raiser.request(
+      run("r1", { script: "async function run(){ return 1; }", scriptId: "x", driverId: "hold", requestedGrant: WRITE }), {});
+    expect(raised.ok).toBe(false);
+    expect(raised.error?.code).toBe("ceiling-raise-rejected");
+
+    // A connection bound to a WRITE ceiling creates the run (the capability arrives on
+    // the private descriptor; the reply body carries only the run id).
+    let handoff: RunHandoff | undefined;
+    const wSession = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
+    const creator = ipc.openClient({ privateDescriptor: async (p) => { handoff = p; }, session: wSession });
+    await creator.connect();
+    const created = await creator.request(
+      run("c1", { script: "async function run(){ return await agent('p'); }", scriptId: "x", driverId: "hold" }), {});
+    expect(created.ok).toBe(true);
+    expect(typeof handoff?.runCapability).toBe("string");
+    gated.releaseWith("done");
+    await ipc.close();
+  });
+
+  test("a human DENY over the real IPC server DENIES the gate and never silently approves (deny != approve)", async () => {
+    const fake = new FakeDriver();
+    const sup = makeSupervisor("deny", { fake });
+    const server = new SupervisorIpcServer(sup, WRITE);
+    const ipc = createInProcessServer({ authenticate: server.authenticator() });
+    await server.listen(ipc);
+    // The connection's trusted interactive adapter verifies the human against the
+    // decision; without it, answer/approve leave zero journaled decisions.
+    const session = {
+      currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }),
+      verifyHuman: () => ({ identity: "ada", expiresAt: Date.now() + 1_000_000 }),
+    };
+    let handoff: RunHandoff | undefined;
+    const creator = ipc.openClient({ privateDescriptor: async (p) => { handoff = p; }, session });
+    await creator.connect();
+    const created = await creator.request(
+      { protocol: "afw-ipc/1", id: "c1", op: "run",
+        params: { script: "async function run(){ return 'done'; }", scriptId: "gate", driverId: "fake" } }, {});
+    expect(created.ok).toBe(true);
+    const runId = (created.result as { runId: string }).runId;
+    const capability = handoff!.runCapability;
+    // Let the run settle so its state is live for a policy gate.
+    await sup.result(runId, capability, { wait: true });
+
+    const opId = `${runId}-gate-0`;
+    const gatePromise = sup.raiseApprovalGate(runId, opId, "write-scope", { diff: "one file" });
+    const revision = sup.pendingItemOf(runId)!.revision;
+
+    // Send a human DENY over the REAL server. The pre-fix server read `params.action`
+    // (absent) and DEFAULTED to approve — so this assertion is RED on the old code.
+    const decider = ipc.openClient({ session });
+    await decider.connect();
+    const denyReply = await decider.request(
+      { protocol: "afw-ipc/1", id: "d1", op: "approve",
+        params: { runId, opId, revision, decision: "deny" } }, { runCapability: capability });
+    expect(denyReply.ok).toBe(true);
+    expect((denyReply.result as { status: string }).status).toBe("denied"); // a deny is a deny
+    await expect(gatePromise).resolves.toBe("denied"); // the gated work was DENIED, not released
+
+    // An unrecognized decision is refused, never defaulted to approve.
+    const gate2 = sup.raiseApprovalGate(runId, `${runId}-gate-1`, "write-scope", {});
+    const rev2 = sup.pendingItemOf(runId)!.revision;
+    const bad = await decider.request(
+      { protocol: "afw-ipc/1", id: "d2", op: "approve",
+        params: { runId, opId: `${runId}-gate-1`, revision: rev2, decision: "maybe" } }, { runCapability: capability });
+    expect(bad.ok).toBe(false);
+    expect(bad.error?.code).toBe("invalid-decision");
+    // The gate stays pending (nothing was approved); settle it to end the test cleanly.
+    expect(sup.decideGate("deny", { runId, opId: `${runId}-gate-1`, revision: rev2, humanIdentity: "ada", runCapabilityToken: capability }).status).toBe("denied");
+    await expect(gate2).resolves.toBe("denied");
+    await decider.close();
+    await ipc.close();
+  });
+
+  test("a self-asserted human identity (no interactive adapter) leaves zero journaled decisions", async () => {
+    const fake = new FakeDriver();
+    const sup = makeSupervisor("human-bind", { fake });
+    const server = new SupervisorIpcServer(sup, WRITE);
+    const ipc = createInProcessServer({ authenticate: server.authenticator() });
+    await server.listen(ipc);
+    // A session that attests the host ceiling but DOES NOT verify a human.
+    const session = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
+    let handoff: RunHandoff | undefined;
+    const creator = ipc.openClient({ privateDescriptor: async (p) => { handoff = p; }, session });
+    await creator.connect();
+    const created = await creator.request(
+      { protocol: "afw-ipc/1", id: "c1", op: "run",
+        params: { script: "async function run(){ return 'done'; }", scriptId: "gate", driverId: "fake" } }, {});
+    const runId = (created.result as { runId: string }).runId;
+    const capability = handoff!.runCapability;
+    await sup.result(runId, capability, { wait: true });
+    const opId = `${runId}-gate-0`;
+    const gatePromise = sup.raiseApprovalGate(runId, opId, "write-scope", {});
+    const revision = sup.pendingItemOf(runId)!.revision;
+
+    // A SELF-ASSERTED human identity (humanEvidence) with no interactive adapter is
+    // refused: human-evidence-required, and the gate stays pending (zero decisions).
+    const decider = ipc.openClient({ session });
+    await decider.connect();
+    const refused = await decider.request(
+      { protocol: "afw-ipc/1", id: "d1", op: "approve",
+        params: { runId, opId, revision, decision: "approve" } },
+      { runCapability: capability, humanEvidence: "ada" });
+    expect(refused.ok).toBe(false);
+    expect(refused.error?.code).toBe("human-evidence-required");
+    expect(sup.pendingItemOf(runId)).toBeDefined(); // still pending: zero journaled decisions
+
+    // Settle it through the verified path so the test ends cleanly.
+    expect(sup.decideGate("deny", { runId, opId, revision, humanIdentity: "ada", runCapabilityToken: capability }).status).toBe("denied");
+    await expect(gatePromise).resolves.toBe("denied");
+    await decider.close();
+    await ipc.close();
+  });
+});
+
+describe("step/child grant narrowing + per-attempt credentials + result-read provenance (B5/B6/B7)", () => {
+  /** A driver that records the grant and worker env of its last dispatch. */
+  class CapturingDriver implements AgentDriver {
+    readonly version = "1.0.0";
+    readonly launch = "in-process" as const;
+    lastGrant: Grant | undefined = undefined;
+    lastWorkerEnv: Record<string, string> | undefined = undefined;
+    constructor(readonly id = "cap") {}
+    async capability(ctx: { hostOS: string; model: string }): Promise<CapabilityRecord> {
+      return fakeTemplate(ctx.hostOS, ctx.model);
+    }
+    async dispatch(req: DispatchRequest): Promise<Settlement> {
+      this.lastGrant = req.grant;
+      this.lastWorkerEnv = req.workerEnv;
+      return { opId: req.opId, outcome: "value", value: "ok", usage: {}, sideEffect: "none", outputSource: "text", raw: {} };
+    }
+    async cancel(opId: string) { return { opId, cancelled: "best-effort" as const }; }
+  }
+
+  test("B5: a narrowed step dispatches with the NARROWED grant, never the broader run grant", async () => {
+    const cap = new CapturingDriver("cap");
+    const sup = makeSupervisor("b5-narrow", { cap });
+    // A WRITABLE run; the step narrows to read-only via `permissions`.
+    const result = await sup.run(
+      { script: "async function run(){ return await agent('p', { permissions: { level: 'read-only', network: 'off' } }); }",
+        scriptId: "b5", args: null, driverId: "cap", callerGrant: WRITE },
+      WRITE);
+    expect(result.status).toBe("completed");
+    // The dispatch saw the NARROWED grant (read-only), not the run's workspace-write.
+    expect(cap.lastGrant?.level).toBe("read-only");
+    expect(result.resolvedGrant.level).toBe("workspace-write"); // the run itself stays writable
+  });
+
+  test("B5: a step requiring stronger enforcement than the route attests is refused before dispatch", async () => {
+    const cap = new CapturingDriver("cap");
+    // The default in-process boundary attests `tool-policy` (a policy/adapter check),
+    // never `os-sandbox`.
+    const osSup = makeSupervisor("b5-os", { cap });
+    let code: string | undefined;
+    try {
+      await osSup.run(
+        { script: "async function run(){ return await agent('p', { permissions: { enforcement: { write: 'os-sandbox' } } }); }",
+          scriptId: "b5-os", args: null, driverId: "cap", callerGrant: WRITE },
+        WRITE);
+    } catch (err) { code = (err as { envelope?: { code?: string } }).envelope?.code; }
+    expect(code).toBe("enforcement-unmet"); // os-sandbox is not attested by the tool-policy route
+    expect(cap.lastGrant).toBeUndefined(); // zero dispatch
+
+    // A step requiring exactly `tool-policy` IS met by the same route and dispatches.
+    const okCap = new CapturingDriver("cap");
+    const okSup = makeSupervisor("b5-tool", { cap: okCap });
+    const ok = await okSup.run(
+      { script: "async function run(){ return await agent('p', { permissions: { enforcement: { write: 'tool-policy' } } }); }",
+        scriptId: "b5-tool", args: null, driverId: "cap", callerGrant: WRITE },
+      WRITE);
+    expect(ok.status).toBe("completed");
+    expect(okCap.lastGrant?.enforcement?.write).toBe("tool-policy");
+  });
+
+  test("a call selecting an UNDECLARED profile is refused, never silently run on the default route", async () => {
+    const cap = new CapturingDriver("cap");
+    const sup = makeSupervisor("profile", { cap, fake: new FakeDriver() });
+    let code: string | undefined;
+    try {
+      await sup.run(
+        { script: "async function run(){ return await agent('p', { profile: 'typo' }); }",
+          scriptId: "profile", args: null, driverId: "cap", callerGrant: WRITE,
+          profiles: { fast: { driverId: "cap" } } },
+        WRITE);
+    } catch (err) { code = (err as { envelope?: { code?: string } }).envelope?.code; }
+    expect(code).toBe("unknown-profile");
+    expect(cap.lastGrant).toBeUndefined(); // zero dispatch — never resolved to the default
+
+    // A DECLARED profile resolves and dispatches on its selected route.
+    const ok = await sup.run(
+      { script: "async function run(){ return await agent('p', { profile: 'fast' }); }",
+        scriptId: "profile-ok", args: null, driverId: "fake", callerGrant: WRITE,
+        profiles: { fast: { driverId: "cap" } } },
+      WRITE);
+    expect(ok.status).toBe("completed");
+    expect(cap.lastGrant).toBeDefined(); // the declared profile routed to the cap driver
+  });
+
+  test("B6: a worker's per-attempt child credential is REVOKED on settlement (a finished worker loses child-creation authority)", async () => {
+    const gated = new GatedDriver("hold");
+    const sup = makeSupervisor("b6", { hold: gated, fake: new FakeDriver() });
+    const { runId, capabilityToken, completion } = await sup.createDetachedRun(
+      { script: "async function run(){ return await agent('p'); }", scriptId: "b6", args: null, driverId: "hold" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    const op = await gated.whenDispatched();
+    const attemptToken = op.workerEnv!["AFW_CHILD_CREDENTIAL"]!;
+    expect(typeof attemptToken).toBe("string");
+
+    // WHILE the attempt is live, the credential verifies and can create a child.
+    expect(sup.credentialRegistry().verifyChildCredential(attemptToken)).toBeDefined();
+    const child = await sup.createChildRun(attemptToken,
+      { script: "async function run(){ return 1; }", scriptId: "c", args: null, driverId: "fake" }, WRITE);
+    expect(child.status).toBe("completed");
+
+    // The attempt settles; its credential is REVOKED.
+    gated.releaseWith("done");
+    expect((await sup.result(runId, capabilityToken, { wait: true })).status).toBe("completed");
+    await completion;
+    expect(sup.credentialRegistry().verifyChildCredential(attemptToken)).toBeUndefined(); // revoked
+    await expect(sup.createChildRun(attemptToken,
+      { script: "async function run(){ return 2; }", scriptId: "c2", args: null, driverId: "fake" }, WRITE))
+      .rejects.toThrow(/no valid child credential/);
+  });
+
+  test("B7/F43: a reader whose live grant narrowed below the producing grant cannot re-read the value", async () => {
+    const complete = new CapturingDriver("cap");
+    const sup = makeSupervisor("b7", { cap: complete });
+    const server = new SupervisorIpcServer(sup, WRITE); // WRITABLE project (producer grant is writable)
+    const ipc = createInProcessServer({ authenticate: server.authenticator() });
+    await server.listen(ipc);
+    const writeSession = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
+    let handoff: RunHandoff | undefined;
+    const creator = ipc.openClient({ privateDescriptor: async (p) => { handoff = p; }, session: writeSession });
+    await creator.connect();
+    const created = await creator.request(
+      { protocol: "afw-ipc/1", id: "c1", op: "run",
+        params: { script: "async function run(){ return await agent('p'); }", scriptId: "b7", driverId: "cap" } }, {});
+    const runId = (created.result as { runId: string }).runId;
+    const capability = handoff!.runCapability;
+    await sup.result(runId, capability, { wait: true }); // let it produce the value under WRITE
+
+    // A reader connection whose LIVE grant has narrowed to read-only cannot re-read the
+    // value produced under workspace-write — even with the valid capability (F43).
+    const roSession = { currentGrant: () => ({ grant: readOnlyGrant(), expiresAt: Date.now() + 1_000_000 }) };
+    const narrowed = ipc.openClient({ session: roSession });
+    await narrowed.connect();
+    const refused = await narrowed.request(
+      { protocol: "afw-ipc/1", id: "r1", op: "result", params: { runId, wait: false } }, { runCapability: capability });
+    expect(refused.ok).toBe(false);
+    expect(refused.error?.code).toBe("reader-grant-insufficient");
+
+    // A reader whose live grant still covers the producing grant reads it.
+    const ok = ipc.openClient({ session: writeSession });
+    await ok.connect();
+    const read = await ok.request(
+      { protocol: "afw-ipc/1", id: "r2", op: "result", params: { runId, wait: false } }, { runCapability: capability });
+    expect(read.ok).toBe(true);
+    await narrowed.close();
+    await ok.close();
+    await ipc.close();
   });
 });
 
@@ -373,6 +708,26 @@ describe("the run registry reflects the run lifecycle (8.1)", () => {
     expect(entry?.entrypoint).toBe("reg");
     // The discovery row carries no bearer material.
     expect(JSON.stringify(entry)).not.toContain(result.capabilityToken);
+  });
+
+  test("creation is refused fail-closed when the discovery row cannot be published before acknowledgement", async () => {
+    const fake = new FakeDriver();
+    // A registry whose initial publication fails; the run must NOT be acknowledged as
+    // an undiscoverable run (spec 8.1).
+    const failing = {
+      async list() { return [] as never[]; },
+      async get() { return undefined; },
+      async put() { throw new Error("registry offline"); },
+      async removeIfTerminal() { return false; },
+    };
+    const sup = makeSupervisor("reg-fail", { fake }, { registry: failing });
+    let code: string | undefined;
+    try {
+      await sup.run(
+        { script: "async function run(){ return 1; }", scriptId: "reg-fail", args: null, driverId: "fake", callerGrant: WRITE },
+        WRITE);
+    } catch (err) { code = (err as { envelope?: { code?: string } }).envelope?.code; }
+    expect(code).toBe("registry-publication-failed");
   });
 });
 

@@ -53,12 +53,27 @@ export interface ChildCredential {
    * reset the nesting depth (spec 6.6, 8.3, fixture F22).
    */
   readonly depth: number;
+  /**
+   * The parent step and attempt this credential is bound to (spec 9.4, B6). A
+   * per-attempt credential is injected into exactly one worker's environment and is
+   * revoked on that attempt's settlement/timeout/stop, so a finished, timed-out or
+   * sibling worker cannot retain child-creation authority.
+   */
+  readonly stepId?: string;
+  readonly attemptId?: string;
 }
 
-/** Mint a child credential bound to the parent run, ceiling and nesting depth. */
-export function mintChildCredential(parentRunId: string, ceiling: Grant, depth = 1): ChildCredential {
+/** Mint a child credential bound to the parent run, ceiling, nesting depth and attempt. */
+export function mintChildCredential(
+  parentRunId: string, ceiling: Grant, depth = 1,
+  binding: { readonly stepId?: string; readonly attemptId?: string } = {},
+): ChildCredential {
   const token = randomBytes(32).toString("hex");
-  return { parentRunId, ceiling, token, digest: digestToken(token), depth };
+  return {
+    parentRunId, ceiling, token, digest: digestToken(token), depth,
+    ...(binding.stepId ? { stepId: binding.stepId } : {}),
+    ...(binding.attemptId ? { attemptId: binding.attemptId } : {}),
+  };
 }
 
 /**
@@ -79,6 +94,15 @@ export class CredentialRegistry {
   /** Register a minted child credential by its digest. */
   registerChildCredential(cred: ChildCredential): void {
     this.childCredentials.set(cred.digest, cred);
+  }
+
+  /**
+   * Revoke a child credential (on its attempt's settlement, timeout or a run stop),
+   * so a finished, timed-out or sibling worker that still presents it is refused at
+   * the child-creation route (spec 9.4; B6). Idempotent.
+   */
+  revokeChildCredential(digest: string): void {
+    this.childCredentials.delete(digest);
   }
 
   /**

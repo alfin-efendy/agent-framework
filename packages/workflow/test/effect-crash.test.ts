@@ -75,9 +75,11 @@ for (const scenario of [
       gitRunner: loadCheckedBlob(new RecordingGitRunner("c".repeat(40))),
       hostOS: process.platform === "win32" ? "windows" : "linux",
     });
-    const capability = supervisor.ownerToken(runId);
-    expect(capability).toBeDefined();
-    const resumed = await supervisor.resume(runId, capability!, workspaceWriteGrant());
+    // The resumer PRESENTS the capability the origin handed off out of band; the
+    // supervisor no longer persists or id-recovers the bearer (spec 8.1).
+    const capability = readFileSync(path.join(workRoot, `${runId}.capability`), "utf8").trim();
+    expect(capability).toBeTruthy();
+    const resumed = await supervisor.resume(runId, capability, workspaceWriteGrant());
     expect(resumed.status).toBe(scenario.status);
     if (scenario.resolution === "blocked") {
       expect(resumed.blockedOps).toEqual([effectOp]);

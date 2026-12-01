@@ -107,15 +107,17 @@ function request(id: string, op: string, params: Record<string, unknown>): IpcRe
 
 describe("the detached-client proof through the daemon (spec 8.1/8.4)", () => {
   test("creation hands the capability off privately; a fresh second client drives the run; id-alone and another run's capability are denied", async () => {
-    const hold = new HoldingDriver("rec-hold");
-    const complete = new CompletingDriver("rec");
+    const hold = new HoldingDriver("claude-cli");
+    const complete = new CompletingDriver("codex-exec");
     const daemon = await createWorkflowDaemon({
       workRoot: freshWorkRoot("detached"),
       projectPolicy: WRITE,
       gitRunner: new RecordingGitRunner("c".repeat(40)),
-      // The recording drivers are injected by the trusted operator (service
-      // configuration), beside the eight production drivers.
-      drivers: { "rec-hold": hold, rec: complete },
+      // The trusted operator OVERRIDES two publicly-selectable production driver ids
+      // with recording implementations (service configuration): a client selects the
+      // public id, and the resolved IMPLEMENTATION is the operator's recording driver.
+      // A client cannot select a non-public (service/test) id — proven below.
+      drivers: { "claude-cli": hold, "codex-exec": complete },
       hostIntegrations: { [HOST_EVIDENCE]: WRITE },
     });
     daemons.push(daemon);
@@ -123,7 +125,7 @@ describe("the detached-client proof through the daemon (spec 8.1/8.4)", () => {
     // --- Run A: created through the library, its dispatch held --------------------
     const handleA = await libraryRun("async function run(){ return await agent('p'); }", {
       open: (opts) => daemon.openControlClient(opts),
-      params: { scriptId: "detached-a", driverId: "rec-hold" },
+      params: { scriptId: "detached-a", driverId: "claude-cli" },
       presentation: { hostEvidence: HOST_EVIDENCE },
     });
     expect(handleA.runId.length).toBeGreaterThan(0);
@@ -145,7 +147,7 @@ describe("the detached-client proof through the daemon (spec 8.1/8.4)", () => {
     // --- Run B: a distinct run, for the wrong-capability denial -------------------
     const handleB = await libraryRun("async function run(){ return await agent('q'); }", {
       open: (opts) => daemon.openControlClient(opts),
-      params: { scriptId: "detached-b", driverId: "rec" },
+      params: { scriptId: "detached-b", driverId: "codex-exec" },
       presentation: { hostEvidence: HOST_EVIDENCE },
     });
     let capturedB: RunHandoff | undefined;

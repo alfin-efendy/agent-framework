@@ -31,10 +31,10 @@
 // (the test double in unit tests; the real Job Object boundary on the Windows
 // acceptance runner, task T11).
 
-import { createRedactor, type Redactor } from "@afw/compaction";
+import { createRedactor, type Redactor, type RedactionSink, type RedactionOutcome } from "@afw/compaction";
 import { isRunId, validate } from "@afw/schemas";
 import { MAX_NESTING_DEPTH } from "../contracts/limits.ts";
-import { registryRoot, runDir, type RunLifecycle } from "../contracts/run-registry.ts";
+import { registryRoot, runDir, type RunLifecycle, type RunRegistryReader, type RunRegistryWriter } from "../contracts/run-registry.ts";
 import {
   closeSync,
   existsSync,
@@ -44,6 +44,7 @@ import {
   readdirSync,
   writeFileSync,
   fsyncSync,
+  rmSync,
 } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -63,7 +64,11 @@ import {
   intersectGrants,
   raisesAbove,
   readOnlyGrant,
+  enforcementMeetsAll,
+  assertEnforcementMinima,
+  grantCanonicalString,
   type Grant,
+  type EnforcementMinima,
 } from "../permissions/grant.ts";
 import { readProjectPolicy } from "../permissions/policy.ts";
 import {
@@ -130,6 +135,9 @@ export function defaultConcurrencyCap(cpus: number): number {
   return Math.max(1, Math.min(16, cpus - 2));
 }
 
+/** Default lifetime of an attested host-integration ceiling (spec 7.6). */
+const HOST_CEILING_TTL_MS = 60 * 60 * 1000;
+
 /** A per-call driver/model/effort profile (maps a named profile to a driver). */
 export interface CallProfile {
   readonly driverId?: string;
@@ -145,6 +153,17 @@ export interface SupervisorOptions {
   readonly workRoot: string;
   /** The drivers available by id. */
   readonly drivers: Record<string, AgentDriver>;
+  /**
+   * The publicly-selectable driver ids (the production set). When set, a client can
+   * select only these ids on a public creation route or per-call route; an injected
+   * service/test driver registered under a non-public id is reachable only through
+   * trusted service configuration. When unset, every registered driver is selectable
+   * (direct supervisor use in unit tests). The resolved IMPLEMENTATION behind a public
+   * id is the operator's (the recording driver in the offline proof).
+   */
+  readonly publicDriverIds?: readonly string[];
+  /** The default driver id a public creation resolves when the request omits one. */
+  readonly defaultDriverId?: string;
   /** The git runner backing the worktree manager (a test double in unit tests). */
   readonly gitRunner: GitRunner;
   /**
@@ -157,6 +176,8 @@ export interface SupervisorOptions {
   readonly hostOS?: string;
   /** The configured default profile (last-resort model/effort). */
   readonly defaultProfile?: Profile;
+  /** The run-registry the discovery writer uses (injected for tests; defaults to on-disk). */
+  readonly registry?: RunRegistryReader & RunRegistryWriter;
   /** The concurrency cap; defaults to `min(16, CPUs-2)`. */
   readonly maxConcurrency?: number;
   /** The allow-listed loopback broker endpoint for the execution boundary. */
@@ -261,6 +282,13 @@ export interface RunRequest {
    * depth+1, so the authenticated child-creation routes cannot reset depth (F21/F22).
    */
   readonly nestingDepth?: number;
+  /**
+   * Internal: this run was created on a PUBLIC route (a client-selected creation over
+   * IPC). Per-call driver selection is then held to the publicly-selectable set, so a
+   * public run cannot reach a service/test driver through a per-call selector. A
+   * service-path run (`supervisor.run` directly) is unmarked and unrestricted.
+   */
+  readonly publicRoute?: boolean;
 }
 
 /** The status of a completed `run`/`resume`. */
@@ -369,6 +397,16 @@ interface RunState {
   /** Redact every run secret from a diagnostic before it is journaled or returned. */
   readonly redactor: Redactor;
   readonly redact: (text: string) => string;
+  /**
+   * The run's live secret set (capability + seeds + each live per-attempt child
+   * credential, B6): the mutable backing of `redact` and `project`, extended as each
+   * attempt credential is minted so worker output is scrubbed of it.
+   */
+  readonly secrets: string[];
+  /** Project worker-authored evidence through a redactor built from the LIVE secret set. */
+  readonly project: <T>(value: T, sink: RedactionSink) => RedactionOutcome<T>;
+  /** The digests of this run's live (unrevoked) per-attempt child credentials (B6). */
+  readonly attemptCredentials: Set<string>;
 }
 
 function sha256(value: string): string {
@@ -444,8 +482,13 @@ export class Supervisor {
   );
   /** Background run completions keyed by run id (for `result` / detached creation). */
   private readonly completions = new Map<string, Promise<RunResult>>();
-  /** Host-integration ceilings attested over private IPC (spec 7.6). */
-  private readonly hostCeilings = new Map<string, Grant>();
+  /**
+   * Host-integration ceilings attested over the control channel (spec 7.6), each
+   * with an expiry so a stale attestation cannot grant authority indefinitely. The
+   * ceiling is bound to a connection-authenticated session by the transport; the
+   * in-process offline path resolves it from this registration.
+   */
+  private readonly hostCeilings = new Map<string, { grant: Grant; expiresAt: number }>();
   private readonly registryWriter: RegistryWriter;
 
   constructor(opts: SupervisorOptions) {
@@ -453,7 +496,7 @@ export class Supervisor {
     this.worktrees = new WorktreeManager(opts.gitRunner);
     mkdirSync(registryRoot(opts.workRoot), { recursive: true });
     mkdirSync(path.join(opts.workRoot, "worktrees"), { recursive: true });
-    this.registryWriter = new RegistryWriter(opts.workRoot, () => this.controlAddress());
+    this.registryWriter = new RegistryWriter(opts.workRoot, () => this.controlAddress(), opts.registry);
   }
 
   private controlAddress(): string {
@@ -477,6 +520,16 @@ export class Supervisor {
    * ownership (spec 9.3); a malformed record is refused rather than written.
    */
   private appendDecision(runId: string, record: unknown): void {
+    // Project the decision record (the pending question, the human answer, the gate
+    // target and metadata) through the run's configured redactor BEFORE it is written,
+    // so a credential in any of those fields never reaches the decisions log (spec
+    // 13.1). The worker-authored question is already redacted at its source; this is
+    // the defence-in-depth write-site projection the boundary requires.
+    const project = this.runs.get(runId)?.project;
+    if (project) {
+      const projected = project(record, "journal");
+      if (projected.kind === "admitted") record = projected.value;
+    }
     const checked = validate("journal", record);
     if (!checked.ok) throw new Error("refusing to journal an invalid human-decision record");
     const file = path.join(runDir(this.opts.workRoot, runId), "decisions.jsonl");
@@ -550,14 +603,67 @@ export class Supervisor {
   private capabilityPath(runId: string): string {
     return path.join(runDir(this.opts.workRoot, runId), "capability.json");
   }
-  private ownerTokenPath(runId: string): string {
-    return path.join(runDir(this.opts.workRoot, runId), "control", "owner.token");
+  /** Remove a pre-existing persisted owner-token bearer (migration; spec 8.1). */
+  private purgeLegacyOwnerToken(runId: string): void {
+    try {
+      rmSync(path.join(runDir(this.opts.workRoot, runId), "control", "owner.token"), { force: true });
+    } catch { /* best-effort migration cleanup */ }
   }
   private requestPath(runId: string): string {
     return path.join(runDir(this.opts.workRoot, runId), "request.json");
   }
   private receiptPath(runId: string, opId: string): string {
     return path.join(runDir(this.opts.workRoot, runId), "receipts", `${opId}.json`);
+  }
+
+  /**
+   * Admit the verbatim creation args against the receiver's known secrets (seeds +
+   * live run/child credentials). The only success is an unchanged value; a
+   * credential-bearing arg is refused. Run on a public creation BEFORE a run
+   * directory is claimed, so a rejected creation leaves no run entry behind (F9/13.1).
+   */
+  private admitArgs(args: unknown): ReturnType<ReturnType<typeof createRedactor>["admitArgs"]> {
+    const known = [...(this.opts.credentialSeeds ?? []), ...Array.from(this.runs.values(), state => state.capability.token),
+      ...Array.from(this.childCredentialsByRun.values(), credential => credential.token)];
+    return createRedactor({ secrets: known }).admitArgs(args ?? null);
+  }
+
+  /**
+   * Resolve a STEP's (or child's) effective grant from an optional per-call
+   * `permissions` narrowing (spec 9.6 / 7.6). The step grant is
+   * `intersect(run grant, narrowing)`: privilege can only narrow and a required
+   * enforcement minimum ratchets UP, so a narrowed step can never dispatch with
+   * broader authority than the run grant. An absent narrowing returns the run grant
+   * unchanged; a malformed one is refused fail-closed before admission.
+   */
+  private resolveStepGrant(runGrant: Grant, permissions: unknown): Grant {
+    if (permissions === undefined || permissions === null) return runGrant;
+    if (typeof permissions !== "object" || Array.isArray(permissions)) {
+      throw controlError("invalid-step-permissions", "a step's permissions must be an object",
+        "supply a narrowing permissions object ({ level?, tools?, network?, enforcement? })");
+    }
+    const p = permissions as Record<string, unknown>;
+    const isLevel = (v: unknown): v is Grant["level"] => v === "read-only" || v === "workspace-write" || v === "full";
+    const isNetwork = (v: unknown): v is Grant["network"] => v === "off" || v === "broker-only" || v === "on";
+    const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+    if ("level" in p && !isLevel(p["level"])) throw controlError("invalid-step-permissions", "invalid step grant level", "use read-only, workspace-write or full");
+    if ("network" in p && !isNetwork(p["network"])) throw controlError("invalid-step-permissions", "invalid step network mode", "use off, broker-only or on");
+    const toolsRaw = (p["tools"] ?? {}) as { allow?: unknown; deny?: unknown };
+    let enforcement: EnforcementMinima | undefined;
+    if ("enforcement" in p) {
+      assertEnforcementMinima(p["enforcement"]); // throws on an invalid minima
+      enforcement = p["enforcement"] as EnforcementMinima | undefined;
+    }
+    const narrowing: Grant = {
+      level: isLevel(p["level"]) ? p["level"] : runGrant.level,
+      tools: {
+        allow: "tools" in p ? strings(toolsRaw.allow) : [...runGrant.tools.allow],
+        deny: "tools" in p ? strings(toolsRaw.deny) : [...runGrant.tools.deny],
+      },
+      network: isNetwork(p["network"]) ? p["network"] : runGrant.network,
+      ...(enforcement !== undefined ? { enforcement } : {}),
+    };
+    return intersectGrants([runGrant, narrowing]);
   }
 
   /**
@@ -570,9 +676,7 @@ export class Supervisor {
     projectPolicy: Grant | string,
     replay?: { records: JournalRecord[] },
   ): Promise<RunResult> {
-    const known = [...(this.opts.credentialSeeds ?? []), ...Array.from(this.runs.values(), state => state.capability.token),
-      ...Array.from(this.childCredentialsByRun.values(), credential => credential.token)];
-    const checked = createRedactor({secrets: known}).admitArgs(request.args ?? null);
+    const checked = this.admitArgs(request.args ?? null);
     if (checked.kind !== "admitted") throw controlError("credential-bearing-input", "credential-bearing-input", "supply credential-free args");
     request = { ...request, args: structuredClone(checked.value) };
     let runId: string;
@@ -638,7 +742,9 @@ export class Supervisor {
     // instance verifies against survives process death). A detached creation may
     // pre-mint it (so the id+capability can be handed off before completion, 8.1).
     const capability =
-      !sameRun && request.capability ? request.capability : this.capabilityFor(runId, replay !== undefined);
+      !sameRun && request.capability
+        ? request.capability
+        : this.capabilityFor(runId, replay !== undefined, request.capability?.token);
     this.credentials.registerRunCapability(capability);
 
     // Cut (or reopen) the bound worktree. A true resume reopens the recorded
@@ -699,23 +805,25 @@ export class Supervisor {
       });
     }
 
-    // Mint the parent-bound child credential at dispatch time and inject it into
-    // the worker environment only (never into the script). A worker that starts a
-    // child run presents it at the child-creation endpoint (section 9.4). Its depth is
-    // this run's depth + 1, so a child's worker cannot reset the nesting depth (F22).
+    // The run-level child-creation authority (spec 9.4): the depth-bound credential
+    // the trusted owner route (`issueChildCredential` / `createChildRun`) resolves. It
+    // is NOT injected into any worker environment — each worker instead receives a
+    // revocable PER-ATTEMPT credential minted at its dispatch (B6) — so it is never a
+    // worker-presentable bearer; its depth is this run's depth + 1 (F22).
     const childCredential = mintChildCredential(runId, resolvedGrant, (request.nestingDepth ?? 0) + 1);
     this.credentials.registerChildCredential(childCredential);
     this.childCredentialsByRun.set(runId, childCredential);
-    const workerEnv = {
-      AFW_CHILD_CREDENTIAL: childCredential.token,
-      AFW_PARENT_RUN_ID: runId,
-    };
-    // The run's secrets, redacted from every diagnostic/log the run surfaces: the run
-    // capability token, the parent-bound child-credential token, and the scoped
-    // worker-env values (which carry that credential). No capability token may leak
-    // into a workflow diagnostic or into a value the workflow catches and logs.
-    const runSecrets = [capability.token, childCredential.token, ...Object.values(workerEnv)];
+    // The run's LIVE secret set, redacted from every diagnostic/log the run surfaces:
+    // the run capability, the run-level child credential, and each live per-attempt
+    // child credential (appended as attempts are dispatched, B6). A mutable array so
+    // `redact` and `project` scrub a leaked attempt credential too.
+    const runSecrets = [capability.token, childCredential.token];
     const redact = (text: string): string => redactSecrets(text, runSecrets);
+    // Worker-authored evidence is projected through a redactor built from the LIVE
+    // secret set, so a per-attempt credential a worker echoes is scrubbed at every
+    // framework-owned write (settlement value, needs-input question, decision, card).
+    const project = <T>(value: T, sink: RedactionSink): RedactionOutcome<T> =>
+      createRedactor({ secrets: [...(this.opts.credentialSeeds ?? []), ...runSecrets] }).project(value, sink);
 
     const redactor = createRedactor({ secrets: [...(this.opts.credentialSeeds ?? []), capability.token, childCredential.token] });
     const input = redactor.admitArgs(request.args ?? null);
@@ -791,14 +899,26 @@ export class Supervisor {
       observed,
       redactor,
       redact,
+      secrets: runSecrets,
+      project,
+      attemptCredentials: new Set<string>(),
     };
     this.runs.set(runId, state);
 
     if (!sameRun) {
-      // Record the discovery row (running) under the held run lock, then deliver the
-      // run id + capability on the private channel BEFORE any dispatch. If the host
-      // cannot deliver private authority, creation is refused fail-closed (spec 8.1).
-      await this.recordLifecycle(state, "running");
+      // Require successful durable discovery publication BEFORE acknowledging creation
+      // (spec 8.1): an acknowledged run must be discoverable. A failed initial
+      // publication refuses the creation fail-closed rather than running an
+      // undiscoverable run; a terminal transition's write stays best-effort.
+      try {
+        await this.recordLifecycle(state, "running", true);
+      } catch (err) {
+        const refusal = err instanceof ControlError ? err : controlError(
+          "registry-publication-failed",
+          `the run's discovery row could not be published before acknowledgement: ${String(err)}`,
+          "ensure the run registry is writable before creating a run");
+        return await this.failClosedRefusal(state, {}, refusal);
+      }
       if (request.onCreated) {
         try {
           await request.onCreated({ runId, runCapability: capability.token });
@@ -829,7 +949,7 @@ export class Supervisor {
         replay,
         cache,
         recordedSettlementOrder,
-        assigned, sameRun, completedEffects, redact,
+        assigned, sameRun, completedEffects, redact, resolvedGrant,
       );
       settlementCounter = outcome.settlementCounter;
       blockedOps.push(...outcome.blockedOps);
@@ -886,6 +1006,15 @@ export class Supervisor {
         // the native and ACP legs of a gate-shaped workflow.
         const callProfileName =
           typeof call.opts["profile"] === "string" ? (call.opts["profile"] as string) : undefined;
+        // A named profile that is not declared is REFUSED before dispatch, never
+        // silently resolved to the run default: a typo would otherwise run the call on
+        // a different harness/model/effort than the author selected (spec 6.5).
+        if (callProfileName !== undefined && !(request.profiles && Object.hasOwn(request.profiles, callProfileName))) {
+          runRefusal = controlError("unknown-profile",
+            redact(`the call ${callIdentity} selected an undeclared profile "${callProfileName}"`),
+            "declare the profile in the run's profiles, or select a declared profile");
+          throw runRefusal;
+        }
         const callProfile = callProfileName ? request.profiles?.[callProfileName] : undefined;
 
         // Resolve routing (spec 6.5, F23): split a qualified model `harness:model` and
@@ -915,6 +1044,18 @@ export class Supervisor {
           routing.harness ??
           callProfile?.driverId ??
           request.driverId;
+        // Enforce driver eligibility on the RESOLVED driver for EVERY call on a public
+        // route (spec 8.3): a run created on a public route cannot reach a
+        // service/test driver through a per-call driver/harness/profile selector. The
+        // opaque script args are left untouched — only the resolved driver id is gated.
+        if (request.publicRoute && !this.isPublicDriver(driverId)) {
+          runRefusal = controlError(
+            "driver-ineligible",
+            `the driver "${driverId}" selected for ${callIdentity} is not publicly selectable`,
+            "select a publicly eligible driver; service/test drivers are reachable only through trusted service configuration",
+          );
+          throw runRefusal;
+        }
         const driver = this.opts.drivers[driverId];
         if (!driver) {
           throw controlError(
@@ -968,6 +1109,42 @@ export class Supervisor {
         });
         precedence[opId] = resolved;
 
+        // B5: resolve the STEP's effective grant from an optional per-call
+        // `permissions` narrowing, and dispatch with it — never the broader run grant.
+        // A step requiring a stronger enforcement minimum than the established boundary
+        // ACTUALLY attests is refused before dispatch, so a narrowed step can never
+        // dispatch with broader authority (spec 7.6/9.6).
+        let stepGrant: Grant;
+        try {
+          stepGrant = this.resolveStepGrant(resolvedGrant, call.opts["permissions"]);
+        } catch (err) {
+          if (err instanceof ControlError) { runRefusal = new ControlError(redactEnvelope(err.envelope, redact)); throw runRefusal; }
+          throw err;
+        }
+        const routeEnforcement = observedEnforcement(state.boundary.confinement);
+        if (!enforcementMeetsAll(routeEnforcement, stepGrant.enforcement)) {
+          runRefusal = controlError("enforcement-unmet",
+            redact(`the selected route does not meet the step's required enforcement for ${callIdentity}`),
+            "select a route whose boundary provides the required OS enforcement, or relax the step's enforcement minimum");
+          throw runRefusal;
+        }
+
+        // B6: issue a child credential bound to THIS attempt (parent/run/step/attempt/
+        // depth + the step's effective grant), injected into this dispatch's worker
+        // environment only. It is revoked on settlement/timeout/stop, so a finished,
+        // timed-out or sibling worker cannot retain child-creation authority (spec 9.4).
+        const attemptId = `${opId}-a1`;
+        const attemptCredential = mintChildCredential(runId, stepGrant, state.nestingDepth + 1,
+          { stepId: callIdentity, attemptId });
+        this.credentials.registerChildCredential(attemptCredential);
+        state.attemptCredentials.add(attemptCredential.digest);
+        state.secrets.push(attemptCredential.token);
+        const workerEnvAttempt = { AFW_CHILD_CREDENTIAL: attemptCredential.token, AFW_PARENT_RUN_ID: runId };
+        const revokeAttempt = (): void => {
+          this.credentials.revokeChildCredential(attemptCredential.digest);
+          state.attemptCredentials.delete(attemptCredential.digest);
+        };
+
         // A schema is present whenever the author supplied one (an object OR a
         // boolean). `false` is a real schema (admits no value), kept distinct from
         // an absent schema so it never silently disables validation (B9).
@@ -995,15 +1172,15 @@ export class Supervisor {
           model: resolved.model.value,
           effort: resolved.effort.value,
           ...(schema !== undefined ? { schema } : {}),
-          grant: resolvedGrant,
+          grant: stepGrant,
           worktree: { ...worktree, branch: assigned.branch },
           interaction: request.interaction ?? "autonomous",
           timeoutMs: timeoutMs ?? 60_000,
           attachments: [],
           options: call.opts,
-          workerEnv,
+          workerEnv: workerEnvAttempt,
         };
-        if (driver.requiresFencedCapture && resolvedGrant.level !== "read-only") {
+        if (driver.requiresFencedCapture && stepGrant.level !== "read-only") {
           runRefusal = controlError("execution-boundary-unavailable", "A writer requires fenced capture and trusted checkout inspection before settlement.",
             "Wave 4 must wire the commit service to the established worker and exact assignment.");
           throw runRefusal;
@@ -1020,8 +1197,9 @@ export class Supervisor {
         }
 
         // The replay inputs identity binds the FULL resolved execution identity:
-        // prompt, model, effort, schema, options AND driver id/version and the
-        // worktree base — so a result from a different execution is never reused.
+        // prompt, model, effort, schema, options, driver id/version, the worktree base
+        // AND the effective step grant (B7/spec 6.1) — so a result produced under a
+        // different (e.g. broader) grant is never reused for a narrower execution.
         const inputsHash = sha256(
           JSON.stringify({
             prompt: call.prompt,
@@ -1032,6 +1210,7 @@ export class Supervisor {
             driver: driver.id,
             driverVersion: driver.version,
             worktreeBase: worktree.baseCommit,
+            grant: grantCanonicalString(stepGrant),
           }),
         );
 
@@ -1043,6 +1222,9 @@ export class Supervisor {
           if (cached && cached.inputsHash === inputsHash) {
             await replayGate.release(callIdentity);
             settlementOrder.push(opId);
+            // A cached replay dispatches no worker, so this attempt's credential is
+            // never handed to one; revoke it immediately rather than leave it live.
+            revokeAttempt();
             return cached.outcome === "value" ? { ok: true, value: cached.value } : { ok: false };
           }
           diverged = true;
@@ -1159,6 +1341,9 @@ export class Supervisor {
           throw err;
         } finally {
           observed.activeOps.delete(opId);
+          // Revoke this attempt's child credential on settlement/timeout: a finished or
+          // timed-out worker can no longer create children (B6, spec 9.4).
+          revokeAttempt();
           release();
         }
       },
@@ -1169,6 +1354,17 @@ export class Supervisor {
       workflow: async (call): Promise<AgentReply> => {
         if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
         if (state.nestingDepth >= MAX_NESTING_DEPTH) return { ok: false }; // defence in depth
+        // B5: resolve the CHILD's effective grant from an optional `permissions`
+        // narrowing on the workflow() call, so a child run never inherits broader
+        // authority than its narrowed scope (spec 7.6/9.6). An absent narrowing keeps
+        // the parent run grant.
+        let childGrant: Grant;
+        try {
+          childGrant = this.resolveStepGrant(resolvedGrant, call.opts["permissions"]);
+        } catch (err) {
+          if (err instanceof ControlError) { runRefusal = new ControlError(redactEnvelope(err.envelope, redact)); throw runRefusal; }
+          throw err;
+        }
         const { runId: childRunId } = this.allocateRunDir();
         const childResult = await this.run(
           {
@@ -1176,8 +1372,8 @@ export class Supervisor {
             scriptId: `${request.scriptId}#child-${call.callIndex}`,
             args: call.args,
             driverId: request.driverId,
-            callerGrant: resolvedGrant,
-            requestedGrant: resolvedGrant,
+            callerGrant: childGrant,
+            requestedGrant: childGrant,
             parentRunId: runId,
             childCredentialDigest: childCredential.digest,
             runId: childRunId,
@@ -1239,28 +1435,34 @@ export class Supervisor {
     };
   }
 
-  /** Mint a fresh capability, or restore the stable one from durable state on replay. */
-  private capabilityFor(runId: string, isReplay: boolean): RunCapability {
+  /**
+   * Mint a fresh capability, or restore the stable one on replay. A resume is
+   * authenticated by the PRESENTED capability (verified against the persisted digest):
+   * the supervisor restores the in-memory capability only for a resume driven by a
+   * caller that already presented a matching token, so it re-registers the same token.
+   * The bearer is NEVER recovered from the run id or a persisted token file — knowing
+   * the id is not authority (spec 8.1).
+   */
+  private capabilityFor(runId: string, isReplay: boolean, presentedToken?: string): RunCapability {
     const inMemory = this.runs.get(runId)?.capability;
     if (inMemory) return inMemory;
-    if (isReplay) {
+    if (isReplay && presentedToken) {
       const digest = readJsonIfPresent<{ digest: string }>(this.capabilityPath(runId))?.digest;
-      const token = readJsonIfPresent<{ token: string }>(this.ownerTokenPath(runId))?.token;
-      if (digest && token && digestsEqual(digest, digestToken(token))) {
-        return { runId, token, digest };
+      if (digest && digestsEqual(digest, digestToken(presentedToken))) {
+        return { runId, token: presentedToken, digest };
       }
     }
-    const cap = mintRunCapability(runId);
-    return cap;
+    return mintRunCapability(runId);
   }
 
-  /** Persist the capability digest, the owner token, and the run request durably. */
+  /**
+   * Persist the capability DIGEST (a verifier, never the bearer) and the run request
+   * durably. A fresh supervisor instance authenticates a resume against this digest
+   * by VERIFYING the presented capability; it can never reconstruct the bearer from
+   * durable state (spec 8.1 — the owner token is no longer persisted).
+   */
   private persistRunState(runId: string, request: RunRequest, capability: RunCapability): void {
     writeDurableJson(this.capabilityPath(runId), { runId, digest: capability.digest });
-    // The owner token is runtime state under the external work root (same OS user,
-    // never committed, never in the journal), so a client-independent resume by the
-    // same user can authenticate on the control channel.
-    writeDurableJson(this.ownerTokenPath(runId), { token: capability.token });
     const persisted: PersistedRequest = {
       script: request.script,
       scriptId: request.scriptId,
@@ -1484,7 +1686,13 @@ export class Supervisor {
     schema: Record<string, unknown> | boolean | undefined,
     nextPosition: () => number,
   ): Promise<AgentReply> {
-    const question = settlement.failure?.message ?? "the worker needs input";
+    // The worker's needs-input message may carry a credential (its own, a seeded
+    // secret, or a capability it observed). Project it through the configured redactor
+    // BEFORE it becomes the pending question — which is journaled (the pending/decision
+    // records) and rendered on the status card and the waiting notification (spec 13.1).
+    const rawQuestion = settlement.failure?.message ?? "the worker needs input";
+    const projectedQuestion = state.project(rawQuestion, "status-card");
+    const question = projectedQuestion.kind === "admitted" ? projectedQuestion.value : "the worker needs input";
     const evidence = this.safeEvidence(state, settlement);
     const outcomePromise = this.pendingDecisions.suspend({
       runId: state.runId,
@@ -1531,7 +1739,7 @@ export class Supervisor {
 
   /** A credential-free projection of a settlement's diagnostic for the pending card. */
   private safeEvidence(state: RunState, settlement: Settlement): unknown {
-    const projected = state.redactor.project(
+    const projected = state.project(
       { reason: settlement.failure?.message ?? "needs input" },
       "journal",
     );
@@ -1552,7 +1760,7 @@ export class Supervisor {
     }
 
     if (settlement.outcome === "value") {
-      const evidence = state.redactor.project(settlement.value ?? null, "journal");
+      const evidence = state.project(settlement.value ?? null, "journal");
       if (evidence.kind !== "admitted") throw controlError("projection-failed", "Unsafe worker evidence", "inspect the step");
       let value: unknown = evidence.value;
       // A boolean `false` schema is a real schema (admits no value); presence is
@@ -1688,6 +1896,7 @@ export class Supervisor {
     sameRun: boolean,
     completedEffects: Set<string>,
     redact: (value: string) => string,
+    resolvedGrant: Grant,
   ): Promise<{ settlementCounter: number; blockedOps: string[] }> {
     type Dispatch = Extract<JournalRecord, { kind: "dispatch" }>;
     const dispatches = new Map<string, Dispatch>();
@@ -1717,10 +1926,15 @@ export class Supervisor {
     for (const [opId, dispatch] of dispatches) {
       if (blocked.has(opId)) continue;
       const schema = (dispatch.options as { schema?: Record<string, unknown> | boolean } | undefined)?.schema;
+      // Re-derive the step grant from the run's resolved grant + the recorded options
+      // `permissions`, so the replay hash binds the SAME effective grant the live
+      // dispatch bound (B7/spec 6.1); a resume under a narrower grant then diverges.
+      const stepGrant = this.resolveStepGrant(resolvedGrant, (dispatch.options as { permissions?: unknown } | undefined)?.permissions);
       const inputsHash = sha256(JSON.stringify({
         prompt: dispatch.prompt, model: dispatch.model, effort: dispatch.effort,
         schema: schema ?? null, options: dispatch.options, driver: dispatch.driver,
         driverVersion: dispatch.driverVersion, worktreeBase: dispatch.worktree?.baseCommit,
+        grant: grantCanonicalString(stepGrant),
       }));
       const normal = settled.get(opId);
       const prior = done.get(opId);
@@ -1796,6 +2010,7 @@ export class Supervisor {
     runId: string,
     capabilityToken: string,
     projectPolicy: Grant | string,
+    opts: { readonly revisedScript?: string } = {},
   ): Promise<RunResult> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
       throw controlError(
@@ -1815,14 +2030,23 @@ export class Supervisor {
     }
     const release = this.lock(runId, dir);
     try {
+      // Migration: a run created before owner tokens stopped being persisted may have
+      // a `control/owner.token` bearer on disk. Remove it under the lock so no
+      // recoverable bearer material survives; the digest verifier is sufficient.
+      this.purgeLegacyOwnerToken(runId);
       const journalPath = path.join(dir, "journal.jsonl");
       const records = new Journal(journalPath, undefined, release).readAll();
       const request: RunRequest = {
-        script: persisted.script,
+        // A CLI-selected revised script (F12) replaces the persisted source for the
+        // live portion; the recorded journal still gates the strict-prefix replay, so
+        // the unchanged prefix is reused and divergence re-dispatches from the first
+        // changed call. The resume is authenticated by the PRESENTED capability.
+        script: opts.revisedScript ?? persisted.script,
         scriptId: persisted.scriptId,
         args: persisted.args,
         driverId: persisted.driverId,
         callerGrant: persisted.callerGrant,
+        capability: { runId, token: capabilityToken, digest: digestToken(capabilityToken) },
         ...(persisted.requestedGrant ? { requestedGrant: persisted.requestedGrant } : {}),
         ...(persisted.profile ? { profile: persisted.profile } : {}),
         ...(persisted.hostInherited ? { hostInherited: persisted.hostInherited } : {}),
@@ -1944,6 +2168,12 @@ export class Supervisor {
     if (!state) return { stopped: false };
     // Abort the whole run tree: queued work is refused rather than started (spec 6.6).
     state.scheduler.abort(state.treeId);
+    // Revoke every live per-attempt child credential for this run: a stopped worker
+    // cannot retain child-creation authority (B6, spec 9.4).
+    for (const digest of [...state.attemptCredentials]) {
+      this.credentials.revokeChildCredential(digest);
+      state.attemptCredentials.delete(digest);
+    }
     if (state.observed.phase !== "running" || state.observed.activeOps.size === 0) {
       // Nothing is actively running; report truthfully rather than claiming a stop.
       return { stopped: false };
@@ -1990,20 +2220,58 @@ export class Supervisor {
       readonly deliver: (handoff: { runId: string; runCapability: string }) => Promise<void>;
     },
   ): Promise<{ runId: string; capabilityToken: string; completion: Promise<RunResult> }> {
+    // Validate the creation params and resolve an omitted driver/script at the
+    // receiver (never stringify a missing field), then enforce driver eligibility on
+    // the RESOLVED driver BEFORE any run directory is claimed (spec 8.3).
+    const resolved = this.resolveCreationParams(request);
+    this.assertPublicDriverEligible(resolved.driverId);
+    // Admit the verbatim args at the receiver BEFORE claiming a run directory, so a
+    // credential-bearing creation leaves zero run entries (spec 13.1).
+    if (this.admitArgs(request.args ?? null).kind !== "admitted") {
+      throw controlError("credential-bearing-input", "credential-bearing-input", "supply credential-free args");
+    }
     const { runId } = this.allocateRunDir();
     const capability = mintRunCapability(runId);
     return this.beginDetached(
       {
         ...request,
+        ...resolved,
         runId,
         callerGrant: opts.ceiling,
         requestedGrant: request.requestedGrant ?? opts.ceiling,
         capability,
+        publicRoute: true,
       },
       projectPolicy,
       capability,
       opts.deliver,
     );
+  }
+
+  /**
+   * Validate a public creation's params and resolve an omitted driver/script at the
+   * receiver. A missing driver falls back to the configured default; a missing script
+   * or script id is refused rather than stringified to `"undefined"` (spec 8.3).
+   */
+  private resolveCreationParams(
+    request: { readonly script?: unknown; readonly scriptId?: unknown; readonly driverId?: unknown },
+  ): { script: string; scriptId: string; driverId: string } {
+    if (typeof request.script !== "string" || request.script.length === 0) {
+      throw controlError("invalid-creation-params", "a run creation requires a workflow script source",
+        "supply the workflow script source");
+    }
+    const driverId =
+      typeof request.driverId === "string" && request.driverId.length > 0
+        ? request.driverId
+        : this.opts.defaultDriverId;
+    if (!driverId) {
+      throw controlError("invalid-creation-params",
+        "a run creation requires a driver id and no service default is configured",
+        "select a driver id or configure a service default driver");
+    }
+    const scriptId =
+      typeof request.scriptId === "string" && request.scriptId.length > 0 ? request.scriptId : "workflow";
+    return { script: request.script, scriptId, driverId };
   }
 
   /**
@@ -2035,11 +2303,17 @@ export class Supervisor {
         "request a grant at or below the parent ceiling",
       );
     }
+    const resolved = this.resolveCreationParams(request);
+    this.assertPublicDriverEligible(resolved.driverId);
+    if (this.admitArgs(request.args ?? null).kind !== "admitted") {
+      throw controlError("credential-bearing-input", "credential-bearing-input", "supply credential-free args");
+    }
     const { runId } = this.allocateRunDir();
     const capability = mintRunCapability(runId);
     return this.beginDetached(
       {
         ...request,
+        ...resolved,
         runId,
         callerGrant: cred.ceiling,
         requestedGrant: requested,
@@ -2047,6 +2321,7 @@ export class Supervisor {
         childCredentialDigest: cred.digest,
         capability,
         nestingDepth: cred.depth,
+        publicRoute: true,
       },
       projectPolicy,
       capability,
@@ -2092,11 +2367,24 @@ export class Supervisor {
   async result(
     runId: string,
     capabilityToken: string,
-    opts: { readonly wait?: boolean } = {},
+    opts: { readonly wait?: boolean; readonly readerGrant?: Grant } = {},
   ): Promise<{ status: RunStatus; value?: unknown; error?: string }> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
       throw controlError("unauthorized", "the run capability is missing or wrong; result is refused",
         "present the run capability delivered at run creation");
+    }
+    // B7 (F43): authorize the read against durable PRODUCING provenance AND the live
+    // reader grant. A reader whose current authority has narrowed below the grant the
+    // value was produced under cannot retrieve or reuse it, even with a valid
+    // capability (spec 6.1); an absent reader grant (no connection session) falls back
+    // to the producing grant, so the check is a no-op until a live reader grant is bound.
+    if (opts.readerGrant) {
+      const producer = this.runGrant(runId);
+      if (producer && raisesAbove(producer, opts.readerGrant)) {
+        throw controlError("reader-grant-insufficient",
+          "the value was produced under authority the current reader no longer holds; the read is refused",
+          "read with a grant at least as broad as the producing run's resolved grant");
+      }
     }
     const completion = this.completions.get(runId);
     if (opts.wait && completion) {
@@ -2118,19 +2406,73 @@ export class Supervisor {
 
   /**
    * Register a trusted host integration's attested ceiling (spec 7.6). The ceiling is
-   * resolved at the receiver from this attestation, never from a request field. The
-   * `hostEvidence` is a non-secret reference to the attested principal/session.
+   * resolved at the receiver from this attestation, never from a request field, and
+   * carries an expiry (default one hour; renewed on re-registration) so a stale
+   * attestation cannot grant authority indefinitely. The `hostEvidence` is a
+   * non-secret reference to the attested principal/session.
    */
-  registerHostIntegration(hostEvidence: string, ceiling: Grant): void {
+  registerHostIntegration(hostEvidence: string, ceiling: Grant, opts: { readonly ttlMs?: number } = {}): void {
     if (!hostEvidence.trim()) throw controlError("invalid-host-evidence", "host evidence must be non-empty",
       "supply the attested host principal/session reference");
-    this.hostCeilings.set(hostEvidence, ceiling);
+    const ttl = opts.ttlMs ?? HOST_CEILING_TTL_MS;
+    this.hostCeilings.set(hostEvidence, { grant: ceiling, expiresAt: Date.now() + ttl });
   }
 
-  /** Resolve the receiver-derived ceiling for an attested host integration (spec 7.6). */
+  /**
+   * Resolve the receiver-derived ceiling for an attested host integration (spec 7.6),
+   * or `undefined` when none is registered or the attestation has expired. The
+   * receiver refuses a top-level creation with `grant-evidence-missing` when this is
+   * absent (a credential-less request is never a fresh caller).
+   */
   resolveHostCeiling(hostEvidence: string | undefined): Grant | undefined {
+    return this.hostCeilingBinding(hostEvidence)?.grant;
+  }
+
+  /** The connection-bindable host ceiling with its expiry (for the session installer). */
+  hostCeilingBinding(hostEvidence: string | undefined): { grant: Grant; expiresAt: number } | undefined {
     if (!hostEvidence) return undefined;
-    return this.hostCeilings.get(hostEvidence);
+    const binding = this.hostCeilings.get(hostEvidence);
+    if (!binding || binding.expiresAt <= Date.now()) return undefined;
+    return binding;
+  }
+
+  /** The configured default driver id (resolves an omitted `driverId` at the receiver). */
+  defaultDriverId(): string | undefined {
+    return this.opts.defaultDriverId;
+  }
+
+  /**
+   * Whether a driver id is publicly selectable (eligible for a client-selected
+   * creation or per-call route). When no public set is configured every registered
+   * driver is selectable (direct supervisor use in unit tests); the daemon configures
+   * the production set, so an injected test/recording driver is reachable only through
+   * trusted service configuration under a public id, never a client-selected id.
+   */
+  isPublicDriver(driverId: string): boolean {
+    const allow = this.opts.publicDriverIds;
+    return allow === undefined || allow.includes(driverId);
+  }
+
+  /**
+   * Resolve a client-selected driver id for a PUBLIC creation route, refusing a
+   * registered-but-ineligible id (`driver-ineligible`) and an unregistered id
+   * (`unknown-driver`) BEFORE any run directory is claimed (spec 8.3).
+   */
+  private assertPublicDriverEligible(driverId: string): void {
+    if (this.isPublicDriver(driverId)) {
+      if (!this.opts.drivers[driverId]) {
+        throw controlError("unknown-driver", `no driver registered with id "${driverId}"`,
+          "select a registered, publicly eligible driver");
+      }
+      return;
+    }
+    if (this.opts.drivers[driverId]) {
+      throw controlError("driver-ineligible",
+        `the driver "${driverId}" is a service-selected driver and cannot be selected on a public route`,
+        "select a publicly eligible driver; service/test drivers are reachable only through trusted service configuration");
+    }
+    throw controlError("unknown-driver", `no driver registered with id "${driverId}"`,
+      "select a registered, publicly eligible driver");
   }
 
   /** Answer a suspended needs-input question (spec 9.3). */
@@ -2204,11 +2546,14 @@ export class Supervisor {
     }
   }
 
-  private async recordLifecycle(state: RunState, lifecycle: RunLifecycle): Promise<void> {
+  private async recordLifecycle(state: RunState, lifecycle: RunLifecycle, required = false): Promise<void> {
     try {
       await this.registryWriter.record(state.runId, state.entrypoint, lifecycle, state.lockOwner);
-    } catch {
-      /* discovery metadata is best-effort; a write failure never fails the run */
+    } catch (err) {
+      // The initial creation publication is REQUIRED (an acknowledged run must be
+      // discoverable); a later transition's discovery write is best-effort and never
+      // fails a run that already did its work (spec 8.1).
+      if (required) throw err;
     }
   }
 
@@ -2310,11 +2655,6 @@ export class Supervisor {
     return digestsEqual(digest, digestToken(token));
   }
 
-  /** The persisted owner token for a run (same-user control channel retrieval). */
-  ownerToken(runId: string): string | undefined {
-    return readJsonIfPresent<{ token: string }>(this.ownerTokenPath(runId))?.token;
-  }
-
   private writeReport(
     state: RunState,
     info: { status: RunStatus; precedence: Record<string, ResolvedModelEffort>; meta: unknown },
@@ -2365,6 +2705,19 @@ interface DurableReport {
   readonly precedence: Record<string, ResolvedModelEffort>;
   readonly worktree: WorktreeBinding;
   readonly blockedOps?: string[];
+}
+
+/**
+ * The enforcement a run's established boundary ACTUALLY attests, by confinement kind
+ * (spec 7.6). A real `os-enforced` confinement attests `os-sandbox` per dimension; a
+ * `test-double` (policy/adapter) boundary attests at most `tool-policy` — never
+ * os-sandbox; an `unprovisioned` boundary attests nothing. A step that requires a
+ * stronger minimum than the boundary attests is refused before dispatch.
+ */
+function observedEnforcement(confinement: "unprovisioned" | "os-enforced" | "test-double"): EnforcementMinima | undefined {
+  if (confinement === "os-enforced") return { write: "os-sandbox", network: "os-sandbox" };
+  if (confinement === "test-double") return { write: "tool-policy", network: "tool-policy" };
+  return undefined;
 }
 
 /** Monotonic millisecond clock (host-side; sandbox clocks are banned). */

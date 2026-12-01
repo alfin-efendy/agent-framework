@@ -250,16 +250,13 @@ export class Cli {
 
   /**
    * The run capability for a control verb. Held in memory for a run THIS CLI started,
-   * else — ONLY for an authenticated trusted-control caller — the persisted same-user
-   * owner token, so a separate trusted client can drive a run it did not start. A
-   * child-worker caller gets NO owner-token lookup: it cannot read, resume or stop an
-   * arbitrary run by id (review runtime-r3 #5 / acceptance-r3 #3).
+   * else a capability transferred to it out of band (an inherited private pipe). It is
+   * NEVER recovered from the run id — knowing the id is not authority, and a persisted
+   * owner token is no longer written or read (spec 8.1). A caller that did not start a
+   * run, and holds no transferred capability, is refused.
    */
-  private tokenFor(runId: string, channel: CallerChannel): string | undefined {
-    const held = this.capabilities.get(runId);
-    if (held) return held;
-    if (channel === "trusted-control") return this.supervisor.ownerToken(runId);
-    return undefined;
+  private tokenFor(runId: string, _channel: CallerChannel): string | undefined {
+    return this.capabilities.get(runId) ?? this.deps.capabilityProvider?.(runId);
   }
 
   /** The underlying supervisor (for tests that drive child runs / MCP handlers). */

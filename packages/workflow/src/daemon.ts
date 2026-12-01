@@ -231,6 +231,13 @@ export async function createWorkflowDaemon(options: WorkflowDaemonOptions): Prom
     drivers,
     gitRunner: options.gitRunner ?? new RealGitRunner(),
     hostOS: options.hostOS ?? (process.platform === "win32" ? "windows" : process.platform),
+    // Only the production driver ids are publicly selectable. An injected
+    // service/recording driver registered under a non-production id is reachable only
+    // through trusted service configuration, never a client-selected id (spec 8.3).
+    // The IMPLEMENTATION behind a public id is still the operator's (an override), so
+    // the offline proof drives a recording driver through a public id.
+    ...(includeProduction ? { publicDriverIds: [...PRODUCTION_DRIVER_IDS] } : {}),
+    ...(options.defaultDriverId !== undefined ? { defaultDriverId: options.defaultDriverId } : {}),
     ...(options.repoDir !== undefined ? { repoDir: options.repoDir } : {}),
     ...(options.boundaryFactory ? { boundaryFactory: options.boundaryFactory } : {}),
     ...(options.defaultProfile ? { defaultProfile: options.defaultProfile } : {}),

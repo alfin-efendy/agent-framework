@@ -12,7 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { encodeIpcFrame } from "@afw/schemas";
 import type {
-  IpcClientTransport, IpcEndpointInfo, IpcNotification, IpcPeerIdentity, IpcPresentation,
+  IpcClientTransport, IpcEndpointInfo, IpcNotification, IpcPeerIdentity, IpcPeerSession, IpcPresentation,
   IpcReply, IpcRequest, IpcRequestHandler, IpcServerTransport, PrivateControlChannel, RunHandoff,
 } from "../contracts/ipc.ts";
 import { FrameDecoder } from "./framing.ts";
@@ -32,6 +32,15 @@ export interface InProcessServerConfig {
 export interface InProcessClientOptions {
   /** Override the peer identity the server observes for this one connection. */
   readonly peer?: IpcPeerIdentity;
+  /**
+   * The connection-bound session a real transport installs after authenticating the
+   * peer (the attested host ceiling and the trusted interactive human verifier). The
+   * in-process pair has no OS-level connection authentication, so the trusted
+   * composition (or a test acting as it) supplies the session here; the receiver then
+   * derives the host ceiling and the human identity from it, never from a
+   * self-asserted request string (spec 7.6/9.3).
+   */
+  readonly session?: IpcPeerSession;
   /**
    * The creating client's private control descriptor. The supervisor delivers
    * the minted run capability here, out of band; absent means a creating request
@@ -59,7 +68,10 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
   const clients = new Set<() => void>();
 
   function openClient(options: InProcessClientOptions = {}): IpcClientTransport {
-    const peer = options.peer ?? config.peer ?? { sameUser: true, user: localUser() };
+    const basePeer = options.peer ?? config.peer ?? { sameUser: true, user: localUser() };
+    // Install the connection-bound session (if any) on the peer the receiver sees,
+    // so the host ceiling and the interactive human are derived from the connection.
+    const peer: IpcPeerIdentity = options.session ? { ...basePeer, session: options.session } : basePeer;
     const privateDescriptor = options.privateDescriptor;
     const decoder = new FrameDecoder();
     const pending = new Map<string, Pending>();
