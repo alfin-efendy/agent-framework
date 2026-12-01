@@ -5,7 +5,8 @@
 // control of the process.
 
 import type { EmitterRegistry } from "./emitter.ts";
-import { build, buildCheck, formatDrift } from "./build.ts";
+import { build, buildCheck, formatDrift, validateGenerated } from "./build.ts";
+import { formatValidation } from "./validators/index.ts";
 
 export interface BuildCliOptions {
   /** `--check`: read-only drift check instead of writing targets. */
@@ -55,9 +56,18 @@ export function runBuild(opts: BuildCliOptions): BuildCliResult {
     ...(opts.only ? { only: opts.only } : {}),
   });
   const targetSummary = result.targets.map((t) => `${t.id} (${t.files.length} files)`).join(", ");
+  // Every written root is checked by its target's offline validator.
+  const validation = validateGenerated(result, { requireAll: opts.registry === undefined });
+  if (!validation.every((v) => v.ok)) {
+    return {
+      ok: false,
+      code: 1,
+      summary: [`afw build: wrote ${result.targets.length} target(s), but a target validator failed:`, formatValidation(validation)].join("\n"),
+    };
+  }
   return {
     ok: true,
     code: 0,
-    summary: `afw build: wrote ${result.targets.length} target(s): ${targetSummary}`,
+    summary: `afw build: wrote ${result.targets.length} target(s): ${targetSummary}; ${validation.length} target validator(s) passed`,
   };
 }

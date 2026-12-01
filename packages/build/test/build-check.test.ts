@@ -25,8 +25,12 @@ describe("buildCheck", () => {
     const result = buildCheck({ sourceDir: FIXTURE_PLUGIN_DIR, referenceDir, tempDir });
     expect(result.ok).toBe(true);
     expect(result.drift).toEqual([]);
-    expect(result.targets.sort()).toEqual(["opencode", "portable"]);
+    expect(result.targets.sort()).toEqual(["antigravity", "codex", "hermes", "opencode", "pi", "portable"]);
     expect(formatDrift(result)).toContain("no drift");
+    // Every checked target was also checked by its offline validator.
+    expect(result.validation.map((v) => v.target).sort()).toEqual(["antigravity", "codex", "hermes", "opencode", "pi", "portable"]);
+    expect(result.validation.every((v) => v.ok)).toBe(true);
+    expect(formatDrift(result)).toContain("6 target validator(s) passed");
   });
 
   test("reports drift after a deliberate source edit", () => {
@@ -41,8 +45,8 @@ describe("buildCheck", () => {
     expect(result.drift.length).toBeGreaterThan(0);
     expect(result.drift.every((d) => d.kind === "changed")).toBe(true);
     expect(result.drift.map((d) => d.path)).toContain("skills/sample-probe/SKILL.md");
-    // Both targets carry the skill, so both drift.
-    expect(new Set(result.drift.map((d) => d.target))).toEqual(new Set(["opencode", "portable"]));
+    // Every target carries the skill, so every target drifts.
+    expect(new Set(result.drift.map((d) => d.target))).toEqual(new Set(["antigravity", "codex", "hermes", "opencode", "pi", "portable"]));
     expect(formatDrift(result)).toContain("changed");
   });
 
@@ -72,14 +76,15 @@ describe("buildCheck notices content outside the expected roots", () => {
   test("an obsolete sibling target directory in the reference is reported", () => {
     const { ref, tmp, dispose } = freshReference("stale-sibling-");
     try {
-      const stale = join(ref, "codex", "afw", "plugin.json");
+      // A target directory no emitter produces any more (not a shipped target id).
+      const stale = join(ref, "retired-target", "afw", "plugin.json");
       mkdirSync(dirname(stale), { recursive: true });
       writeFileSync(stale, "{}\n", "utf8");
 
       const result = buildCheck({ sourceDir: FIXTURE_PLUGIN_DIR, referenceDir: ref, tempDir: tmp });
       expect(result.ok).toBe(false);
       expect(
-        result.drift.some((d) => d.target === "codex" && d.path === "afw/plugin.json"),
+        result.drift.some((d) => d.target === "retired-target" && d.path === "afw/plugin.json"),
       ).toBe(true);
       expect(result.drift.every((d) => d.kind === "missing")).toBe(true);
     } finally {
@@ -131,7 +136,8 @@ describe("runBuild delegate", () => {
       const receipt = runBuild({ sourceDir: FIXTURE_PLUGIN_DIR, targetsDir: out });
       expect(receipt.ok).toBe(true);
       expect(receipt.code).toBe(0);
-      expect(receipt.summary).toContain("wrote 2 target(s)");
+      expect(receipt.summary).toContain("wrote 6 target(s)");
+      expect(receipt.summary).toContain("6 target validator(s) passed");
     } finally {
       dispose();
     }

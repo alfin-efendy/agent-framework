@@ -16,6 +16,28 @@ import { generate } from "./generate.ts";
 import type { GenerateResult } from "./generate.ts";
 import { hashTree } from "./fs-util.ts";
 import { defaultRegistry } from "./registry.ts";
+import { TARGET_VALIDATORS, formatValidation, type TargetValidation, type TargetValidator } from "./validators/index.ts";
+
+/**
+ * Run the offline validator of every generated target. With the default registry
+ * a target without a validator is an error; with a caller-supplied registry only
+ * the targets that have a validator are checked.
+ */
+export function validateGenerated(
+  generated: GenerateResult,
+  opts: { validators?: Readonly<Record<string, TargetValidator>>; requireAll: boolean },
+): TargetValidation[] {
+  const validators = opts.validators ?? TARGET_VALIDATORS;
+  const out: TargetValidation[] = [];
+  for (const target of generated.targets) {
+    const validator = validators[target.id];
+    if (validator) out.push(validator(target.root));
+    else if (opts.requireAll) {
+      out.push({ target: target.id, ok: false, findings: [{ severity: "error", file: ".", message: `no validator is registered for target "${target.id}"` }] });
+    }
+  }
+  return out;
+}
 
 export interface BuildOptions {
   sourceDir: string;
@@ -48,6 +70,8 @@ export interface CheckOptions {
   tempDir: string;
   registry?: EmitterRegistry;
   only?: string[];
+  /** Validators by target id (defaults to the shipped validators). */
+  validators?: Readonly<Record<string, TargetValidator>>;
 }
 
 export interface CheckResult {
@@ -55,6 +79,8 @@ export interface CheckResult {
   drift: Drift[];
   /** The target ids that were checked. */
   targets: string[];
+  /** The offline validator result of every checked target. */
+  validation: TargetValidation[];
 }
 
 /** Split a whole-tree relative path into a {target, path} pair for reporting. */
@@ -120,7 +146,13 @@ export function buildCheck(opts: CheckOptions): CheckResult {
       });
     }
 
-    return { ok: drift.length === 0, drift, targets };
+    // The committed roots equal the generated ones exactly when there is no drift,
+    // so validating the generated output validates what is committed.
+    const validation = validateGenerated(generated, {
+      ...(opts.validators ? { validators: opts.validators } : {}),
+      requireAll: opts.registry === undefined,
+    });
+    return { ok: drift.length === 0 && validation.every((v) => v.ok), drift, targets, validation };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -148,9 +180,14 @@ function diffTrees(
 
 /** A one-line-per-drift human summary for a check receipt. */
 export function formatDrift(result: CheckResult): string {
+  const validated = result.validation.length;
   if (result.ok) {
-    return `afw build --check: no drift across ${result.targets.length} target(s): ${result.targets.join(", ")}`;
+    return `afw build --check: no drift across ${result.targets.length} target(s): ${result.targets.join(", ")}; ${validated} target validator(s) passed`;
   }
   const lines = result.drift.map((d) => `  ${d.kind} ${d.target}/${d.path}`);
-  return [`afw build --check: ${result.drift.length} drift(s):`, ...lines].join("\n");
+  const invalid = formatValidation(result.validation);
+  const head = result.drift.length > 0
+    ? `afw build --check: ${result.drift.length} drift(s):`
+    : `afw build --check: the ${result.targets.length} target(s) match the source, but a target validator failed:`;
+  return [head, ...lines, ...(invalid ? [invalid] : [])].join("\n");
 }

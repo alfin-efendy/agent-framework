@@ -28,9 +28,9 @@ afterAll(() => temp.dispose());
 describe("generate produces both Phase 0 targets", () => {
   const result = generate({ sourceDir: FIXTURE_PLUGIN_DIR, outDir: temp.dir });
 
-  test("the default registry ships exactly portable and opencode", () => {
+  test("the default registry ships the Phase 0 roots plus the Phase 1 native roots", () => {
     expect(PHASE0_TARGET_IDS).toEqual(["opencode", "portable"]);
-    expect(result.targets.map((t) => t.id).sort()).toEqual(["opencode", "portable"]);
+    expect(result.targets.map((t) => t.id).sort()).toEqual(["antigravity", "codex", "hermes", "opencode", "pi", "portable"]);
   });
 
   test("every declared loader-contract piece exists on disk", () => {

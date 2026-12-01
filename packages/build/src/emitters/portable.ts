@@ -16,9 +16,22 @@
 // own 1.0.0 schemas (not copies of the Claude dotfiles): the sentinel rides in a
 // reverse-domain `extensions` namespace, and the MCP working directory is
 // variable-rooted (`${PLUGIN_ROOT}`), as those schemas require.
+//
+// Hosts that share this root each get their own hook file, under a name no other
+// host auto-loads (Claude Code loads `hooks/hooks.json`):
+//   - Copilot CLI selects the Agent-Plugins root manifest and reads its vendor
+//     components from `com.github.copilot/`: `com.github.copilot/hooks/hooks.json`
+//     registers one preToolUse command (Copilot's own hook format) running a
+//     generated adapter beside it,
+//   - Cursor reads `.cursor-plugin/plugin.json`, which names its skills, its MCP
+//     server (launch entries rooted at Cursor's own plugin-root variable, since the
+//     Agent-Plugins variable is not expanded there) and its hook file
+//     `.cursor-plugin/hooks.json` (Cursor's own hook format) explicitly, so Cursor
+//     never reads another host's hook file by default.
 
 import type { Emitter, EmitResult, EmitterContext, GeneratedFile } from "../emitter.ts";
 import { CATALOG_FILENAME } from "../catalog.ts";
+import { DENIAL_REASON_EXPRESSION, renderSubprocessAdapter } from "./hook-adapter.ts";
 import {
   PORTABLE_HOOK_MODULE,
   catalogFile,
@@ -116,6 +129,81 @@ function main() {
 main();
 `;
   return { path, contents };
+}
+
+/** Copilot CLI's vendor component directory inside an Agent-Plugins root. */
+export const COPILOT_VENDOR_DIR = "com.github.copilot";
+/** Copilot CLI's hook config and adapter (inside the vendor directory). */
+export const COPILOT_HOOKS_CONFIG = `${COPILOT_VENDOR_DIR}/hooks/hooks.json`;
+export const COPILOT_HOOK_ADAPTER = `${COPILOT_VENDOR_DIR}/hooks/afw-copilot-hook.mjs`;
+/** Cursor's manifest, hook config and adapter (all under `.cursor-plugin/`). */
+export const CURSOR_MANIFEST = ".cursor-plugin/plugin.json";
+export const CURSOR_HOOKS_CONFIG = ".cursor-plugin/hooks.json";
+export const CURSOR_HOOK_ADAPTER = ".cursor-plugin/afw-cursor-hook.mjs";
+
+/**
+ * Copilot CLI preToolUse adapter: `{toolName, toolArgs (a JSON string), cwd}` in;
+ * a denial is `{permissionDecision: "deny", permissionDecisionReason}`; an allowed
+ * call writes nothing (an explicit allow would pre-approve the tool).
+ */
+function copilotHookFile(ctx: EmitterContext): GeneratedFile {
+  const contents = renderSubprocessAdapter({
+    emitter: "portable",
+    description: [
+      "Copilot CLI preToolUse adapter: plain node; reads {toolName, toolArgs, cwd} on",
+      "stdin, where toolArgs is a JSON string. A patch body is reduced to the files it",
+      "names. The trusted worktree comes from the supervisor's environment, else from",
+      "the session cwd. A denial is written in Copilot's decision shape; an allowed",
+      "call writes nothing. The exit code is always 0.",
+    ],
+    moduleSpecifier: `../../${PORTABLE_HOOK_MODULE}`,
+    exportName: ctx.src.hook.exportName,
+    normalizeBody: `const name = String(raw.toolName || raw.tool_name || "");
+const input = parseJsonMaybe(raw.toolArgs !== undefined ? raw.toolArgs : raw.tool_input);
+const args = input && typeof input === "object" ? input : {};
+const patchText = typeof input === "string" ? input : (args.input ?? args.patch ?? args.command);
+const targets = patchTargets(typeof patchText === "string" ? patchText : "");
+const event = targets.length > 0 ? { tool_name: "apply_patch", tool_input: { paths: targets } } : { tool_name: name, tool_input: args };
+if (!trustedWorktree(env) && typeof raw.cwd === "string" && raw.cwd.length > 0) event.worktree = raw.cwd;
+return event;`,
+    decisionBody: `if (!result || result.decision !== "deny") return undefined;
+return { permissionDecision: "deny", permissionDecisionReason: (${DENIAL_REASON_EXPRESSION}) || "denied by the afw hook" };`,
+  });
+  return { path: COPILOT_HOOK_ADAPTER, contents };
+}
+
+/**
+ * Cursor preToolUse adapter: `{tool_name, tool_input, cwd, workspace_roots}` in;
+ * `{permission: "deny", user_message, agent_message}` or `{permission: "allow"}`
+ * out (a permission hook must always answer valid JSON).
+ */
+function cursorHookFile(ctx: EmitterContext): GeneratedFile {
+  const contents = renderSubprocessAdapter({
+    emitter: "portable",
+    description: [
+      "Cursor preToolUse adapter: plain node; reads {tool_name, tool_input, cwd,",
+      "workspace_roots} on stdin. The trusted worktree comes from the supervisor's",
+      "environment, else from the first workspace root, else from the session cwd.",
+      "Always answers one permission object (a permission hook must answer valid",
+      "JSON). The exit code is always 0.",
+    ],
+    moduleSpecifier: `../${PORTABLE_HOOK_MODULE}`,
+    exportName: ctx.src.hook.exportName,
+    normalizeBody: `const name = String(raw.tool_name || "");
+const input = parseJsonMaybe(raw.tool_input);
+const event = { tool_name: name, tool_input: input && typeof input === "object" ? input : {} };
+const roots = Array.isArray(raw.workspace_roots) ? raw.workspace_roots.filter((r) => typeof r === "string" && r.length > 0) : [];
+if (!trustedWorktree(env)) {
+  if (roots.length > 0) event.worktree = roots[0];
+  else if (typeof raw.cwd === "string" && raw.cwd.length > 0) event.worktree = raw.cwd;
+}
+return event;`,
+    decisionBody: `const reason = (${DENIAL_REASON_EXPRESSION}) || "denied by the afw hook";
+return result && result.decision === "deny"
+  ? { permission: "deny", user_message: reason, agent_message: reason }
+  : { permission: "allow" };`,
+  });
+  return { path: CURSOR_HOOK_ADAPTER, contents };
 }
 
 export const portableEmitter: Emitter = {
@@ -217,6 +305,61 @@ export const portableEmitter: Emitter = {
       },
     };
 
+    // Copilot CLI's own hook format: one preToolUse command, a bash and a
+    // PowerShell form each starting plain node on the vendor adapter through the
+    // plugin-root environment variable (no path is spliced into the shell text).
+    const copilotHooks = {
+      version: 1,
+      hooks: {
+        preToolUse: [
+          {
+            type: "command",
+            bash: `node "\${PLUGIN_ROOT}/${COPILOT_HOOK_ADAPTER}"`,
+            powershell: `node "\${env:PLUGIN_ROOT}/${COPILOT_HOOK_ADAPTER}"`,
+            timeoutSec: 30,
+          },
+        ],
+      },
+    };
+
+    // Cursor's manifest: explicit skills, an inline MCP server rooted at Cursor's
+    // plugin-root variable, and its own hook file (never the Claude hook file).
+    const cursorManifest = {
+      name: manifest.id,
+      version: manifest.version,
+      description,
+      author: PROJECT_AUTHOR,
+      license: manifest.license,
+      keywords: [loaderToken("cursor", manifest.id, manifest.version)],
+      skills: "./skills/",
+      hooks: `./${CURSOR_HOOKS_CONFIG}`,
+      mcpServers: {
+        [server.id]: {
+          command: server.command,
+          args: server.args.map((arg) => (arg.startsWith("-") ? arg : `\${CURSOR_PLUGIN_ROOT}/${arg}`)),
+          env: { ...server.env },
+          cwd: "${CURSOR_PLUGIN_ROOT}",
+        },
+      },
+    };
+
+    // Cursor's own hook format. Plugin hooks run with the plugin root as their
+    // working directory, so the adapter is named relative to it; the hook fails
+    // closed when it cannot answer.
+    const cursorHooks = {
+      version: 1,
+      hooks: {
+        preToolUse: [
+          {
+            command: `node ./${CURSOR_HOOK_ADAPTER}`,
+            matcher: "Write|Delete",
+            timeout: 30,
+            failClosed: true,
+          },
+        ],
+      },
+    };
+
     const files: GeneratedFile[] = [
       jsonFile(selectedManifestPath, claudeManifest),
       jsonFile(mcpDeclarationPath, claudeMcp),
@@ -224,6 +367,11 @@ export const portableEmitter: Emitter = {
       jsonFile("mcp.json", agentPluginsMcp),
       jsonFile(hooksConfigPath, hooksConfig),
       portableHookFile(ctx, hookPath),
+      jsonFile(COPILOT_HOOKS_CONFIG, copilotHooks),
+      copilotHookFile(ctx),
+      jsonFile(CURSOR_MANIFEST, cursorManifest),
+      jsonFile(CURSOR_HOOKS_CONFIG, cursorHooks),
+      cursorHookFile(ctx),
       sharedHookModule(ctx, PORTABLE_HOOK_MODULE),
       ...skillFiles(ctx),
       ...packFiles(ctx),
