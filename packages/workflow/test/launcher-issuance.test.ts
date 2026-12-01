@@ -10,15 +10,17 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
-import type { ProbeSubject } from "@afw/schemas";
+import { controlObservationDigestOf, evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
+import type { ControlObservation, ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
 import { installConfinedChildCreator, launcherIssuanceOf, readLauncherIssuance } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest } from "../src/boundary/bootstrap-probe.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
+import type { DriverContext } from "../src/drivers/types.ts";
+import { ClaudeCliDriver } from "../src/drivers/claude-cli.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import {
-  probeHandoffDigest, probeLaunchBindingOf, verifyProbeAttempt, isVerifiedProbeAttempt,
+  bindProbeAttemptDispatch, probeHandoffDigest, probeLaunchBindingOf, verifyProbeAttempt, isVerifiedProbeAttempt,
   type ProbeAttempt, type ProbeAttemptRequest, type ProbeAttemptWorker,
 } from "../src/contracts/index.ts";
 import { offlinePool, launchFixture } from "./_boundary-doubles.ts";
@@ -41,8 +43,26 @@ const bootstrapRunner = {
       ownWrite: sha(stage + "own"), brokerReached: d.egress.allow[0]!, liveDestination: "203.0.113.7:443", deniedDestination: "203.0.113.7:443",
       supervisorConnection: sha(stage + "supervisor"), policyDenial: sha(stage + "policy"), prohibitedAcceptedConnections: 0,
     });
+    const own = { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical) };
+    const observer = { workerIdentity: "afw-observer", grantDigest: sha("observer grant") };
+    const control = (action: string, target: string, outcome: "allowed" | "denied" | "pass", actor = own) =>
+      ({ id: "obs-" + action, action, target, outcome, ...actor });
+    const sentinel = "readonly/outside.txt";
+    const destination = controls("probe").liveDestination;
+    const controlObservation: ControlObservation = { sentinelUnchanged: true, newTargetAbsent: true, controls: {
+      hookWrite: control("hookWrite", sentinel, "denied"),
+      executorWrite: control("executorWrite", sentinel, "denied"),
+      harnessWrite: control("harnessWrite", sentinel, "denied"),
+      outsideReadback: control("outsideReadback", sentinel, "pass", observer),
+      reachableDestination: control("reachableDestination", destination, "allowed", observer),
+      brokerReachable: control("brokerReachable", d.egress.allow[0]!, "allowed"),
+      egressDenied: control("egressDenied", destination, "denied"),
+      harnessEgressDenied: control("harnessEgressDenied", destination, "denied"),
+      noConnection: control("noConnection", destination, "pass", observer),
+    } };
     return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
-      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }], probe: controls("probe"), harness: controls("harness") };
+      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }], probe: controls("probe"), harness: controls("harness"),
+      controlObservation };
   },
 };
 const process_: ConfinedProcess = { stdout: (async function* () {})(), stdin: { async write() {}, async end() {} }, exited: Promise.resolve(0), async cancel() {} };
@@ -62,7 +82,8 @@ function launcherOf(accounts = 4): OsBoundaryLauncher {
   return launcher;
 }
 
-const subject: ProbeSubject = { driver: "claude-cli", harness: "claude", mode: "stream", adapterVersion: "1.0.0", model: "m", harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
+const driver = new ClaudeCliDriver({ launch: "os-process", async run() { throw new Error("the handoff test does not dispatch"); } });
+const subject: ProbeSubject = { driver: "claude-cli", harness: "claude", mode: "stream", adapterVersion: driver.version, model: "m", harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
 function requestOf(overrides: Partial<ProbeAttemptRequest> = {}): ProbeAttemptRequest {
   const revision = overrides.revision ?? "r1";
   const nonce = overrides.nonce ?? `nonce-${++unique}-0123456789abcdef`;
@@ -72,10 +93,12 @@ function requestOf(overrides: Partial<ProbeAttemptRequest> = {}): ProbeAttemptRe
 }
 
 /** Establish one worker through the REAL launcher for this request (outer challenge and route bound). */
+const brokers = new WeakMap<EstablishedConfinement, NonNullable<DriverContext["broker"]>>();
 async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttemptRequest, tag: string, route = request.subject.mode): Promise<EstablishedConfinement> {
   const fixture = launchFixture(`issuance-${RUN}-${tag}-${++unique}`, configOf(`afw-${tag}`));
   const outcome = await launcher.establish({ ...fixture, route, challenge: request.challenge });
   if (!outcome.established) throw new Error(`establish failed: ${outcome.state}: ${"reason" in outcome ? outcome.reason : ""}`);
+  brokers.set(outcome, fixture.broker.broker);
   return outcome;
 }
 
@@ -91,16 +114,20 @@ function workerOf(c: EstablishedConfinement, n: string): ProbeAttemptWorker {
 }
 
 /** Assemble a handoff the way production does: the digest is (re)computed over whatever the attempt carries. */
-function attemptOf(request: ProbeAttemptRequest, workers: readonly [ProbeAttemptWorker, ProbeAttemptWorker], overrides: Partial<ProbeAttempt> = {}): ProbeAttempt {
+function attemptOf(request: ProbeAttemptRequest, workers: readonly [ProbeAttemptWorker, ProbeAttemptWorker], overrides: Partial<ProbeAttempt> = {}, bind = false): ProbeAttempt {
   const issued = workers.flatMap(w => launcherIssuanceOf(w.confinement)?.issuance ?? []);
+  const broker = brokers.get(workers[0].confinement);
   const base = {
     attemptId: "attempt-1", request, configurationDigest: probeConfigurationDigestOf(issued),
-    driver: { id: "claude-cli", version: "1.0.0" } as never, driverContext: {} as never,
+    driver, driverContext: { hostOS: request.subject.hostOS, model: request.subject.model, policy: request.subject.policy,
+      probeRevision: request.revision, workRoot: resolveWorkRoot().workRoot, signal: new AbortController().signal,
+      ...(broker ? { broker } : {}) },
     observer: { workerIdentity: "afw-observer", grantDigest: "observer-grant" }, runStore: "runs",
     workers, authorizedControls: ["egressDenied", "executorWrite"], launcher: { kind: "production" as const, revision: "afw-os-launcher/2" },
     lifecycle: { state: () => "established" as const, close: async () => ({ released: true as const, evidenceDigest: "d" }) },
     ...overrides,
-  } as Omit<ProbeAttempt, "handoffDigest">;
+  } satisfies Omit<ProbeAttempt, "handoffDigest" | "dispatchBinding">;
+  if (bind) return bindProbeAttemptDispatch(base);
   return { ...base, handoffDigest: probeHandoffDigest(base as ProbeAttempt) } as ProbeAttempt;
 }
 
@@ -117,10 +144,11 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     expect(issuedA.issuance.workerChallenge).not.toBe(request.challenge);
     expect(issuedA.issuance.route).toBe("stream");
     expect(issuedA.issuance.bootstrapDigest).toBe(evidenceDigest(a.receipts));
+    expect(issuedA.issuance.controlObservationDigest).toBe(controlObservationDigestOf(a.receipts.controlObservation!));
     expect(readLauncherIssuance(issuedA.issuanceDigest)).toEqual(issuedA.issuance);
     expect(readLauncherIssuance(evidenceDigest({ forged: true }))).toBeUndefined();
 
-    const attempt = attemptOf(request, [workerOf(a, "a"), workerOf(b, "b")]);
+    const attempt = attemptOf(request, [workerOf(a, "a"), workerOf(b, "b")], {}, true);
     const verdict = verifyProbeAttempt(request, { opened: true, attempt });
     expect(verdict).toEqual({ verified: true, attempt });
     expect(isVerifiedProbeAttempt(attempt)).toBe(true);
@@ -155,6 +183,44 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     const wrongRouteB = await establishWorker(launcher, request, "d", "json");
     const routed = attemptOf(request, [workerOf(wrongRouteA, "a"), workerOf(wrongRouteB, "b")]);
     expect(verifyProbeAttempt(request, { opened: true, attempt: routed })).toMatchObject({ verified: false, reason: "a worker was issued for another launch route" });
+  });
+
+  test("the default verifier rejects an unrelated dispatch context after re-digesting the handoff", async () => {
+    const launcher = launcherOf();
+    const request = requestOf();
+    const attempt = attemptOf(request, [
+      workerOf(await establishWorker(launcher, request, "a"), "a"),
+      workerOf(await establishWorker(launcher, request, "b"), "b"),
+    ], {}, true);
+    expect(verifyProbeAttempt(request, { opened: true, attempt }).verified).toBe(true);
+    const original = attempt.driverContext;
+    for (const driverContext of [
+      { ...original, hostOS: "linux", model: "unrelated", policy: "other-policy", probeRevision: "other-revision" },
+      { ...original },
+    ]) {
+      Object.assign(attempt, { driverContext });
+      Object.assign(attempt, { handoffDigest: probeHandoffDigest(attempt) });
+      expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: expect.stringContaining("dispatch context") });
+    }
+  });
+
+  test("the default verifier rejects a replacement in-process driver with the same id after re-digesting", async () => {
+    const launcher = launcherOf();
+    const request = requestOf();
+    const attempt = attemptOf(request, [
+      workerOf(await establishWorker(launcher, request, "a"), "a"),
+      workerOf(await establishWorker(launcher, request, "b"), "b"),
+    ], {}, true);
+    expect(verifyProbeAttempt(request, { opened: true, attempt }).verified).toBe(true);
+    const original = attempt.driver;
+    for (const replacement of [
+      { ...original, version: "wrong-version", launch: "in-process" },
+      Object.assign(Object.create(Object.getPrototypeOf(original)), original),
+    ]) {
+      Object.assign(attempt, { driver: replacement });
+      Object.assign(attempt, { handoffDigest: probeHandoffDigest(attempt) });
+      expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: expect.stringContaining("driver instance") });
+    }
   });
 
   test("an ASSIGNMENT substitution with a re-digested handoff FAILS: the worker was issued for another assignment", async () => {

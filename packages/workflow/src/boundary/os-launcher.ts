@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { evidenceDigest, type LaunchIssuanceRecord } from "@afw/schemas";
+import { controlObservationDigestOf, evidenceDigest, type ControlObservation, type LaunchIssuanceRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
@@ -69,12 +69,15 @@ export interface ConfinedChildCreator {
   /** Observe exit or revoke all rights on any probe descendants before lease reuse. */
   finishBootstrap(descriptor: EffectiveLaunchDescriptor): Promise<boolean>;
 }
+/** The collector's report-ready bootstrap results accompany the verified OS observation. */
+export type LauncherBootstrapObservation = OsBootstrapObservation & { readonly controlObservation?: ControlObservation };
+
 export interface EstablishedConfinement {
   readonly established: true;
   readonly boundary: WorkerExecutionBoundary;
   readonly identity: WorkerIdentity;
   readonly profile: LaunchProfile;
-  readonly receipts: OsBootstrapObservation;
+  readonly receipts: LauncherBootstrapObservation;
   readonly fenceSource: WriterFenceSource;
   readonly spawn: EffectiveLaunchDescriptor;
 }
@@ -269,7 +272,7 @@ export class OsBoundaryLauncher {
           probeMayBeLive = false;
         }
       }
-      const receipts = immutable(verifyBootstrapObservation(raw, descriptor));
+      const receipts: LauncherBootstrapObservation = immutable(verifyBootstrapObservation(raw, descriptor));
       if (!this.#creator || !this.backends.fenceObserver) return refused("unsupported", missing ?? CONFINED_CREATION_PREREQUISITE);
       if (!observedStages.has("probe") || !observedStages.has("harness")) return refused("failed", "Both controls must use the confined child creator");
       const handle = { descriptor, started: false, childCreated: false };
@@ -310,10 +313,14 @@ export class OsBoundaryLauncher {
       const workRoot = resolveWorkRoot().workRoot;
       const checkout = path.relative(workRoot, descriptor.checkout);
       const insideWorkRoot = checkout !== "" && !path.isAbsolute(checkout) && checkout.split(path.sep)[0] !== "..";
+      // The privileged bootstrap runner supplies these control results alongside its verified
+      // OS observation. The later report writer receives the same results in the live receipts.
+      const { controlObservation } = receipts;
       const issuance: LauncherIssuance = immutable({
         launcherRevision: LAUNCHER_REVISION, assignment: descriptor.assignment, stepId, route, account: identity.account,
         principal: identity.principal, attemptChallenge: request.challenge ?? null, workerChallenge: challenge,
         configurationDigest: bootstrapConfigDigest(descriptor), bootstrapDigest: evidenceDigest(receipts), executableRevision,
+        controlObservationDigest: controlObservation ? controlObservationDigestOf(controlObservation) : null,
         worktree: insideWorkRoot ? checkout.split(path.sep).join("/") : null,
         brokerEndpoint: descriptor.egress.allow[0]!, grant: effective.grant.level, grantDigest: evidenceDigest(descriptor.grantCanonical),
       });

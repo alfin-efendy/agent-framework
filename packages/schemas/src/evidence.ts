@@ -10,6 +10,7 @@ import {
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
+  controlObservationOf, controlObservationDigestOf,
   type CodexInstallRunReader, type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
   type Phase1RunnerTuple, type ProvisioningSnapshot, type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
@@ -253,7 +254,7 @@ function legOf(gate: Phase1Gate, name: string): Phase1Leg {
   return leg;
 }
 
-function gateOf(report: Phase1Report, id: Phase1GateId): Phase1Gate {
+function gateOf(report: Pick<Phase1Report, "gates">, id: Phase1GateId): Phase1Gate {
   return report.gates.find(g => g.id === id)!;
 }
 
@@ -295,16 +296,18 @@ export function reportRouteInventory(report: Pick<Phase1Report, "revision" | "dr
 }
 
 /** The GATE-3 evidence context of a report: its exercised routes and its bound declaration. */
-function reportGate3Context(report: Phase1Report, snapshot: ProvisioningSnapshot): Gate3EvidenceContext {
+function reportGate3Context(report: Pick<Phase1Report, "revision" | "drivers">, snapshot: ProvisioningSnapshot): Gate3EvidenceContext {
   return gate3EvidenceContextOf({
     revision: report.revision,
     declaration: snapshot.declaration,
-    routes: PHASE1_DRIVER_IDS.flatMap(id => routesOf(report, id)),
+    routes: PHASE1_DRIVER_IDS.flatMap(id => routesOf(report, id)).filter(
+      route => route.outcome === "exercised" && probeLegOf(route, snapshot, true).outcome === "pass",
+    ),
   });
 }
 
 /** The bound provisioning snapshot and the report pins agree, and the snapshot is complete. */
-function checkProvisioning(report: Phase1Report): ProvisioningSnapshot {
+function checkProvisioning(report: Pick<Phase1Report, "provisioning" | "pins">): ProvisioningSnapshot {
   const snapshot = report.provisioning as unknown as ProvisioningSnapshot;
   const problem = provisioningSnapshotError(snapshot);
   check(!problem, problem ?? "");
@@ -558,6 +561,12 @@ function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader)
   }
   if (issued[0]!.principal.toLowerCase() === issued[1]!.principal.toLowerCase()) return "the workers have the same issued principal";
   if (launch.configurationDigest !== probeConfigurationDigestOf(issued)) return "the controls do not bind the issued configuration and bootstrap";
+  const boundary = probe.dimensions.executionBoundary;
+  const owner = boundary.state === "observed" && issued.find(record => record.account.toLowerCase() === boundary.value.workerAccount.toLowerCase());
+  if (!owner || !isRealDigest(owner.controlObservationDigest)) return "the bootstrap worker has no trusted launcher control observation";
+  if (owner.controlObservationDigest !== controlObservationDigestOf(controlObservationOf(boot, probe.receipts))) {
+    return "the serialized bootstrap controls differ from the launcher observation";
+  }
   return undefined;
 }
 
@@ -763,7 +772,7 @@ export function gate3LegArtifactError(
   return undefined;
 }
 
-function verifyGate3Evidence(report: Phase1Report, probes: readonly ProbeReport[], artifacts: Gate3Artifacts, issuanceOf: LaunchIssuanceReader): void {
+function verifyGate3Evidence(report: Omit<Phase1Report, "independentVerification">, probes: readonly ProbeReport[], artifacts: Gate3Artifacts, issuanceOf: LaunchIssuanceReader): void {
   const legs = gateOf(report, "GATE-3").legs as readonly Leg[];
   const errors = gate3EvidenceErrors(legs, reportGate3Context(report, checkProvisioning(report)));
   check(errors.size === 0, [...errors.values()][0] ?? "");
@@ -790,7 +799,7 @@ export function verifyLegEvidence(
  * the decision (an accepted result: tests ran, none failed). Returns the decision.
  */
 export function verifyCodexPortableDecision(
-  raw: unknown, report: Phase1Report, conformanceRaw: unknown, installRunOf: CodexInstallRunReader,
+  raw: unknown, report: Pick<Phase1Report, "inventory" | "pins" | "revision">, conformanceRaw: unknown, installRunOf: CodexInstallRunReader,
 ): CodexPortableDecision {
   const decision = parseCodexPortableDecision(raw);
   const conformance = parseCodexPortableConformance(conformanceRaw);
@@ -843,7 +852,7 @@ export function candidateSubjectError(report: Phase1Report): string | undefined 
   return undefined;
 }
 
-export function verifyPhase1CandidateEvidence(report: Phase1Report, input: Phase1CandidateEvidence): void {
+export function verifyPhase1CandidateEvidence(report: Omit<Phase1Report, "independentVerification">, input: Phase1CandidateEvidence): void {
   const probes = verifyDriverInventoryEvidence(report, input.bundle, input.routeInventory, input.launcherIssuance, input.runner);
   verifyGate3Evidence(report, probes, input.gate3Artifacts, input.launcherIssuance);
   if (report.inventory.some(item => item.name === "codex-native" && item.liveProvisioning === "not-applicable")) {

@@ -13,7 +13,7 @@ import {
   isIpcMergeParams, isMergeDestination, LEG_KINDS, loadFixture, loadSchema, mergeProvisioningReports, MODEL_FAMILIES,
   MUST_DELIVER_INVENTORY, parseIpcMergeParams, parseIpcMergeReply, parseProvisioningDeclaration, PHASE1_DRIVER_IDS,
   PHASE1_INVENTORY_ITEMS, prerequisiteStateOf, PROVISIONING_ITEM_IDS, readProvisioningDeclaration, REQUIRED_LEGS,
-  REQUIRED_REAL_LEGS, validate, validateGateReportCandidate, verifyDriverInventoryEvidence,
+  REQUIRED_REAL_LEGS, validate, validateGateReportCandidate, validateGateReportCandidateShape, verifyDriverInventoryEvidence,
   probeLegOf, probeLegAdmissible, checkRouteList, routeSubject, routeHarness, declaredRegressions, ROUTE_NAME_PATTERN,
   routeRequiredItems, routeMissingItems,
   type ProvisioningItemId, type ProbeLegRoute, type ProvisioningSnapshot, type RouteEntry, type LegRecord, type HarnessId,
@@ -338,21 +338,21 @@ describe("the unsigned candidate (two-pass sign-off)", () => {
   test("a candidate validates under every rule except the review", () => {
     const { report, candidateEvidence } = fullBundle({ allRoutes: true });
     expect(formatErrors(validateGateReportCandidate(candidateOf(report), candidateEvidence).errors)).toBe("no errors");
-    expect(validateGateReportCandidate(candidateOf(PASS)).ok).toBe(false);
+    expect(Reflect.apply(validateGateReportCandidate, undefined, [candidateOf(PASS)]).ok).toBe(false);
     const withheld = fullBundle({ base: UNSUPPORTED, allRoutes: true });
     expect(formatErrors(validateGateReportCandidate(candidateOf(withheld.report), withheld.candidateEvidence).errors)).toBe("no errors");
   });
   test("a signed, tampered, Phase-0 or non-object candidate is refused", () => {
-    expect(validateGateReportCandidate(clone(PASS)).ok).toBe(false);
+    expect(validateGateReportCandidateShape(clone(PASS)).ok).toBe(false);
     const tampered = candidateOf(PASS);
     tampered.drivers["hermes"].delivered = false;
-    expect(validateGateReportCandidate(tampered).ok).toBe(false);
+    expect(validateGateReportCandidateShape(tampered).ok).toBe(false);
     const stale = candidateOf(PASS);
     stale.host = "another-host";
-    expect(validateGateReportCandidate(stale).ok).toBe(false);
+    expect(validateGateReportCandidateShape(stale).ok).toBe(false);
     const { independentVerification: _r, ...phase0 } = loadFixture("gate-report", "good") as Report;
-    expect(validateGateReportCandidate(phase0).ok).toBe(false);
-    expect(validateGateReportCandidate([]).ok).toBe(false);
+    expect(validateGateReportCandidateShape(phase0).ok).toBe(false);
+    expect(validateGateReportCandidateShape([]).ok).toBe(false);
   });
 });
 

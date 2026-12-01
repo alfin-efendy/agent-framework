@@ -58,7 +58,7 @@ export type {
 } from "./review.ts";
 export { compileAuthorValidator } from "./author-validator.ts";
 export {
-  validate, validateGateReportCandidate, phase1GateExit, THIRD_FAMILY_UNAVAILABLE, formatErrors,
+  validate, validateGateReportCandidate, validateGateReportCandidateShape, phase1GateExit, THIRD_FAMILY_UNAVAILABLE, formatErrors,
   type ValidationResult, type Phase1ReviewStage, type Phase1GateExit,
 } from "./validate.ts";
 
@@ -145,6 +145,8 @@ export {
   gate3EvidenceErrors,
   launchChallengeOf,
   probeConfigurationDigestOf,
+  controlObservationOf,
+  controlObservationDigestOf,
   CODEX_CONFORMANCE_FORMAT,
   CODEX_PORTABLE_INSTALL_ROUTE,
   isRealDigest,
@@ -196,6 +198,7 @@ export type {
   LaunchWorkerBinding,
   ProbeLaunchBinding,
   LaunchIssuanceRecord,
+  ControlObservation,
   LaunchIssuanceReader,
   CodexPortableConformance,
   CodexInstallRunReceipt,

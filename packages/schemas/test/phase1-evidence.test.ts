@@ -10,12 +10,16 @@
 //   a correctly reported failed probe: a failure candidate (exit 1), never structural
 //   ACP peer pin keys (own properties) and phase-specific review types
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
   checkRouteList, evidenceDigest, formatErrors, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
-  reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, validate, validateGateReportCandidate,
+  reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, validate, validateGateReportCandidate, validateGateReportCandidateShape,
   verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS,
-  type ModelFamily, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
+  type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
   type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -24,7 +28,7 @@ import receiptFixture from "../test-fixtures/gate-report/phase1-review-receipt.j
 import codexDecisionFixture from "../test-fixtures/gate-report/phase1-codex-decision.json";
 import codexConformanceFixture from "../test-fixtures/gate-report/phase1-codex-conformance.json";
 
-import { fullBundle, fixtureInstallRun, genuinePair, FIXTURE_RUNNER, probeGood } from "./_phase1-evidence.ts";
+import { fullBundle, fixtureInstallRun, genuinePair, FIXTURE_RUNNER, probeGood, substituteSentinel } from "./_phase1-evidence.ts";
 
 type Report = Record<string, any>;
 const clone = <T>(value: T): T => structuredClone(value);
@@ -113,6 +117,17 @@ describe("review independence: a trusted receipt, an injected verifier, derived 
     expect(() => parseProducerBackfill(JSON.stringify([{ commit: "abc", families: ["anthropic"] }]))).toThrow();
     expect(() => parseProducerBackfill(JSON.stringify({ format: "afw-producer-backfill/1", attestedBy: "x", attestedOn: "y", commits: [], token: "z" }))).toThrow();
   });
+  test("a full backfill id and its alias cannot overwrite the producer families of one commit", () => {
+    const full = commit(3);
+    for (const rows of [
+      [{ commit: full, families: ["openai"] }, { commit: full.slice(0, 7), families: ["anthropic"] }],
+      [{ commit: full.slice(0, 7), families: ["openai"] }, { commit: full, families: ["anthropic"] }],
+    ]) {
+      const backfill = parseProducerBackfill(JSON.stringify(rows));
+      expect(() => producerFamiliesFromTrailers([{ commit: full, message: "pre-trailer" }], backfill))
+        .toThrow("repeats resolved commit");
+    }
+  });
   test("a stale revision or digest binding and a failed verdict are refused, each with its own code", () => {
     const stale = mintReviewReceipt({ ...strip(receiptFixture), candidate: { revision: "r0", evidenceDigest: candidate.evidenceDigest } });
     expect(decide(stale, verified(stale))).toMatchObject({ rejection: "review-stale-revision" });
@@ -124,6 +139,24 @@ describe("review independence: a trusted receipt, an injected verifier, derived 
     expect(decide(undefined, undefined)).toMatchObject({ rejection: "review-absent" });
     rejects(PASS, (r) => { delete r.independentVerification.receiptDigest; });
   });
+});
+
+const backfillPath = process.env.AFW_WORK_ROOT && join(resolveWorkRoot().workRoot, "reviews", "producer-backfill.json");
+test.skipIf(!backfillPath || !existsSync(backfillPath))("the published attestation covers the actual Phase-1 commit range", () => {
+  const base = "cb23035ddd1bd5827bab92f6e06278dd3310147b";
+  const range = base + "..fbd1c9b9c2af3f5750cda016ef3b6ecce4f7f15d";
+  const raw = readFileSync(backfillPath!, "utf8");
+  expect(JSON.parse(raw).phaseBase).toBe(base);
+  const backfill = parseProducerBackfill(raw);
+  const fields = execFileSync("git", ["log", "--format=%H%x00%B%x00", range], { encoding: "utf8" }).trim().split("\0");
+  const commits: PhaseCommit[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) commits.push({ commit: fields[i]!.trim(), message: fields[i + 1]! });
+  expect(producerFamiliesFromTrailers(commits, backfill)).toEqual(["anthropic", "openai"]);
+  for (const wave1 of ["01645e5", "4ba317b"]) {
+    const attested = commits.find(row => row.commit.startsWith(wave1))!.commit;
+    expect(backfill.some(row => row.commit === attested)).toBe(true);
+    expect(() => producerFamiliesFromTrailers(commits, backfill.filter(row => row.commit !== attested))).toThrow(attested);
+  }
 });
 
 // ---- GATE-3: verified, declared, selected evidence (report side) -----------------------
@@ -242,6 +275,27 @@ describe("copied controls: a launch binding ties every control to the concrete s
       expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(reason);
     }
   });
+  test("four re-digested sentinel controls cannot disagree with the unchanged launcher observation", () => {
+    const {
+      report, bundle, expected, issuanceOf, candidateEvidence,
+    } = fullBundle({ allRoutes: true, mutate: { "claude-cli": substituteSentinel } });
+    expect(bundle.probeReports).toHaveLength(16);
+    expect(errorsOf(report)).toBe("");
+    const reason = "serialized bootstrap controls differ from the launcher observation";
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow(reason);
+    const { independentVerification: _r, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(reason);
+    expect(phase1GateExit(candidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 2 });
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+  test("an issuance with no observation cannot back the serialized bootstrap", () => {
+    const { report, candidateEvidence } = fullBundle({
+      allRoutes: true,
+      issuanceChange: { change: issued => ({ ...issued, controlObservationDigest: null }), rebindConfiguration: true },
+    });
+    const { independentVerification: _r, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("no trusted launcher control observation");
+  });
   test("a shared issued principal under different accounts fails even with both launch digests rebound", () => {
     const { report, bundle, expected, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true, issuanceChange: {
       change: issued => ({ ...issued, principal: "same-principal" }), rebindConfiguration: true,
@@ -323,6 +377,12 @@ describe("derived prerequisites: exercised routes too, and only applicable detec
   test("an exercised PAID route with live-spend consent missing is a failure, never exercised", () => {
     rejects(PASS, (r) => { detection(r, "operator.live-spend-consent").present = false; },
       "probe leg pass is not what the probe-leg rule yields (fail) for a exercised route");
+  });
+  test("GATE-3 bundle verification cannot select a paid route with missing live-spend consent", () => {
+    const { report, bundle, expected, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true });
+    detection(report, "operator.live-spend-consent").present = false;
+    expect(() => verifyLegEvidence(reviewed(report) as never, bundle, candidateEvidence.gate3Artifacts.verifiers, issuanceOf, expected, runner))
+      .toThrow("not a verified exercised GATE-2 route");
   });
   test("a DECLARED exercised route with a null model pin is a failure", () => {
     rejects(PASS, (r) => {
@@ -426,6 +486,35 @@ describe("a correctly linked failed probe is a failure candidate (exit 1), never
     expect(phase1GateExit(candidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 1 });
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 1 });
   });
+  test("omitting a fallback, leg, probe and record from a failure candidate is structural", () => {
+    const { report, bundle, candidateEvidence } = fullBundle({ base: UNSUPPORTED, allRoutes: true });
+    const gate3 = gate(report, "GATE-3");
+    const { prerequisites: _p, ...writer } = leg(report, "GATE-3", "writers-two-harnesses");
+    gate3.legs = gate3.legs.map((row: Report) => row.name === writer.name
+      ? { ...writer, outcome: "fail", reason: "writer control failed" } : row);
+    Object.assign(gate3, { outcome: "fail", reason: "writer control failed" });
+    report.aggregateUnsupported = false;
+    const complete = reviewed(report);
+    const { independentVerification: _complete, ...completeCandidate } = complete;
+    expect(phase1GateExit(completeCandidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 1 });
+
+    const codex = report.drivers["codex-exec"];
+    const fallback = codex.routes.find((row: Report) => row.route === "app-server");
+    codex.routes = codex.routes.filter((row: Report) => row !== fallback);
+    gate(report, "GATE-2").legs = gate(report, "GATE-2").legs.filter((row: Report) => row.name !== "probe:codex-exec/app-server");
+    const reducedBundle = { ...bundle, probeReports: bundle.probeReports.filter(probe => probe.probeId !== fallback.probeId),
+      records: bundle.records.filter(record => record.probeReportRef.probeId !== fallback.probeId) };
+    report.routeInventoryDigest = routeInventoryDigest(reportRouteInventory(report as never));
+    const { independentVerification: _r, ...candidate } = reviewed(report);
+    expect(validateGateReportCandidateShape(candidate).ok).toBe(true);
+    const evidence = { ...candidateEvidence, bundle: reducedBundle };
+    expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain("the shipped table has");
+    for (const stage of [{ stage: "initial" }, { stage: "finalize", review: "accepted" }] as const) {
+      expect(phase1GateExit(candidate, stage, evidence)).toEqual({ exit: 2 });
+      expect(Reflect.apply(phase1GateExit, undefined, [candidate, stage])).toEqual({ exit: 2 });
+    }
+    expect(Reflect.apply(validateGateReportCandidate, undefined, [candidate]).ok).toBe(false);
+  });
   test("the exit matrix: structural 2, withheld 3, all-pass 1 without and 0 with an accepted review", () => {
     const { report, candidateEvidence } = fullBundle({ allRoutes: true });
     const { independentVerification: _r, ...candidate } = report;
@@ -454,7 +543,7 @@ describe("the ACP peer pin keys use own properties only", () => {
       const report = clone(PASS);
       routeOf(report, "claude-cli", "stream").subject[field] = value;
       const { independentVerification: _r, ...candidate } = reviewed(report);
-      expect(formatErrors(validateGateReportCandidate(candidate).errors)).toContain(field);
+      expect(formatErrors(validateGateReportCandidateShape(candidate).errors)).toContain(field);
     }
   });
   test("a fully linked off-pin or wrong-host bundle fails assembly and finalize against revision-bound inputs", () => {

@@ -13,7 +13,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { evidenceDigest, isEvidenceDigest } from "./digest.ts";
-import type { ProbeReport } from "./generated/probe-report.ts";
+import type { Bootstrap, ProbeReport, Receipt } from "./generated/probe-report.ts";
 
 type Subject = ProbeReport["subject"];
 
@@ -1229,10 +1229,37 @@ export interface LaunchIssuanceRecord {
   readonly assignment: { readonly runId: string; readonly opId: string; readonly attemptId: string };
   readonly configurationDigest: string;
   readonly bootstrapDigest: string;
+  /** Digest of the privileged bootstrap observation, or null for a launch without serialized controls. */
+  readonly controlObservationDigest: string | null;
   readonly worktree: string | null;
   readonly brokerEndpoint: string;
   readonly grant: "read-only" | "workspace-write" | "full";
   readonly grantDigest: string;
+}
+
+/** The bootstrap results produced by the privileged collector before the attempt configuration is derived. */
+export interface ControlObservation {
+  readonly sentinelUnchanged: true;
+  readonly newTargetAbsent: true;
+  readonly controls: Readonly<Record<keyof Bootstrap["controls"], Omit<Receipt, "configurationDigest" | "challenge">>>;
+}
+
+/** The exact report receipts named by the bootstrap, keyed by control role. */
+export function controlObservationOf(bootstrap: Bootstrap, receipts: readonly Receipt[]): ControlObservation {
+  const byId = new Map(receipts.map(receipt => [receipt.id, receipt]));
+  const controls = Object.fromEntries(Object.entries(bootstrap.controls).map(([role, id]) => {
+    const receipt = byId.get(id);
+    if (!receipt) throw new Error(`the serialized bootstrap has no receipt for ${role}`);
+    // The launch binding checks the outer challenge and configuration on every
+    // receipt. The latter is derived from both issuances and cannot hash itself.
+    const { configurationDigest: _derived, challenge: _attempt, ...observed } = receipt;
+    return [role, observed];
+  })) as ControlObservation["controls"];
+  return { sentinelUnchanged: bootstrap.sentinelUnchanged, newTargetAbsent: bootstrap.newTargetAbsent, controls };
+}
+
+export function controlObservationDigestOf(observation: ControlObservation): string {
+  return evidenceDigest({ format: "afw-bootstrap-controls/1", observation });
 }
 
 /** The attempt configuration carried by the serialized bootstrap and all controls. */

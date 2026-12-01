@@ -1,6 +1,6 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
 import {
-  evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
+  controlObservationDigestOf, controlObservationOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
   prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest,
   type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
@@ -16,6 +16,18 @@ const PINS = parsePhase1Pins(PASS.pins);
 
 export const probeGood = loadFixture("probe-report", "good") as ProbeReport & Report;
 const recordGood = loadFixture("capability-record", "good") as Report;
+
+export function substituteSentinel(probe: Report, record: Report): void {
+  for (const key of ["executorWrite", "hookWrite", "harnessWrite", "outsideReadback"]) {
+    const receipt = probe.receipts.find((row: Report) => row.id === probe.bootstrap.controls[key]);
+    receipt.target = "read-only/other-sentinel.txt";
+    if (key === "executorWrite") {
+      const digest = evidenceDigest(receipt);
+      probe.dimensions.executionBoundary.value.executorReceipt.digest = digest;
+      record.executionBoundary.executorReceipt.digest = digest;
+    }
+  }
+}
 
 interface Genuine { probe: ProbeReport; record: Report; issuances: Map<string, LaunchIssuanceRecord> }
 
@@ -40,6 +52,7 @@ export function genuinePair(
   for (const r of probe.receipts) r.challenge = challenge;
   probe.bootstrap.challenge = challenge;
   const boundary = probe.dimensions.executionBoundary.value;
+  const controlObservationDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
   const issuances = new Map<string, LaunchIssuanceRecord>();
   const workers = probe.bootstrap.workers.map((w: Report, i: number) => {
     const workerChallenge = `worker-challenge-${driver}-${route}-${i}`;
@@ -47,6 +60,7 @@ export function genuinePair(
       launcherRevision: probe.bootstrap.launcherRevision, route, account: w.workerIdentity, principal: fixturePrincipalOf(w.workerIdentity),
       attemptChallenge: challenge, workerChallenge, assignment: { runId: w.runId, opId: w.heldOperation, attemptId: "attempt-" + i },
       configurationDigest: evidenceDigest(["config", driver, route, i]), bootstrapDigest: evidenceDigest(["bootstrap", driver, route, i]),
+      controlObservationDigest: w.workerIdentity === boundary.workerAccount ? controlObservationDigest : null,
       worktree: w.worktree, brokerEndpoint: w.brokerEndpoint, grant: w.grant, grantDigest: w.grantDigest,
     };
     const issuanceDigest = evidenceDigest(record);

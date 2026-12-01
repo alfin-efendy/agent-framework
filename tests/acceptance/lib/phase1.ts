@@ -27,6 +27,7 @@ import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import {
   aggregateOutcome,
+  canonicalJson,
   declaredRegressions,
   PHASE1_DRIVER_IDS,
   probeLegOf,
@@ -36,10 +37,15 @@ import {
   canonicalPrerequisites,
   LEG_KINDS,
   REQUIRED_LEGS,
+  REQUIRED_REAL_LEGS,
   isApplicablePrerequisite,
   detectedMissing,
   checkRouteList,
   parsePhase1Pins,
+  pinChecks,
+  provisioningSnapshotError,
+  provisioningSnapshotOf,
+  routeInventoryDigest,
   gate3EvidenceContextOf,
   gate3EvidenceErrors,
   gate3PrerequisiteAdmissible,
@@ -423,7 +429,11 @@ export function aggregatePhase1(
     const errors = gate3EvidenceErrors(out, evidenceContext);
     const probes = verified?.probes ?? new Map<string, ProbeReport>();
     for (const [i, leg] of out.entries()) {
-      const problem = errors.get(leg.name) ?? (evidenceContext && gate3LegArtifactError(
+      const requiresVerifiedContext = leg.kind === "real" && leg.outcome === "pass" &&
+        (REQUIRED_REAL_LEGS as readonly string[]).includes(leg.name);
+      const problem = errors.get(leg.name) ?? (requiresVerifiedContext && !verified
+        ? "the real pass has no verified GATE-2 evidence context"
+        : evidenceContext && gate3LegArtifactError(
         leg, evidenceContext.revision, probes, context?.gate3Artifacts, verified?.issuanceOf,
       ));
       if (problem) out[i] = failLeg(leg.name, leg.kind, problem);
@@ -461,33 +471,48 @@ const gate3Verified = new WeakMap<Gate3EvidenceContext, {
 }>();
 
 /**
- * Check every summary link before making its exercised routes available to GATE-3.
+ * Check every summary link against the runner's route inventory and bound
+ * provisioning snapshot before making any exercised routes available to GATE-3.
  * An inconsistent summary supplies no exercised selection.
  */
 export function gate3EvidenceContextFromSummary(
-  summary: Pick<Gate2Summary, "revision" | "drivers" | "declaration">,
+  summary: Pick<Gate2Summary, "revision" | "drivers" | "provisioning" | "declaration">,
   issuanceOf: LaunchIssuanceReader,
   runner: Phase1RunnerTuple,
+  inventory: RouteInventory,
+  snapshot: ProvisioningSnapshot,
 ): Gate3EvidenceContext {
   const verified: RouteOutcome[] = [];
   const probes = new Map<string, ProbeReport>();
   const ids = new Set<string>();
   const launches = new Set<string>();
-  let valid = runner?.revision === summary.revision && runner.hostOS === "windows";
-  for (const driver of PHASE1_DRIVER_IDS) {
-    const routes = summary.drivers[driver].routes;
-    try {
-      checkRouteList(driver, routes);
-    } catch {
-      valid = false;
+  try {
+    if (runner?.revision !== summary.revision || runner.hostOS !== "windows" || inventory?.revision !== summary.revision) {
+      throw new Error("unverified runner or route inventory");
     }
-    for (const route of routes) {
-      try {
+    if (!snapshot || provisioningSnapshotError(snapshot) ||
+        canonicalJson(provisioningSnapshotOf(summary.provisioning, summary.declaration)) !== canonicalJson(snapshot)) {
+      throw new Error("unverified provisioning snapshot");
+    }
+    const detected = new Map(snapshot.detection.map(item => [item.id, item.present]));
+    if (pinChecks(runner.pins).some(pin => detected.get(pin.id) !== pin.present)) throw new Error("provisioning differs from runner pins");
+    const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map(driver => {
+      checkRouteList(driver, inventory.drivers[driver]);
+      return [driver, checkRouteList(driver, summary.drivers[driver].routes)];
+    })) as RouteInventory["drivers"];
+    if (routeInventoryDigest({ revision: summary.revision, drivers }) !== routeInventoryDigest(inventory)) {
+      throw new Error("the summary differs from the trusted route inventory");
+    }
+    for (const driver of PHASE1_DRIVER_IDS) {
+      for (const route of summary.drivers[driver].routes) {
         const probe = verifyRouteEvidence(route, summary.revision, route.report, route.record, issuanceOf);
         if (ids.has(probe.probeId) || route.driver !== driver || probe.subject.driver !== driver) throw new Error("invalid route link");
         ids.add(probe.probeId);
         if (probe.outcome !== "exercised") continue;
-        if (exercisedSubjectError(probe.subject, driver, route.route, runner.pins, runner.policy)) throw new Error("unverified runner tuple");
+        if (probeLegOf(route, snapshot, true).outcome !== "pass" ||
+            exercisedSubjectError(probe.subject, driver, route.route, runner.pins, runner.policy)) {
+          throw new Error("exercised route differs from the runner tuple or provisioning");
+        }
         const launch = probe.launch!;
         for (const token of [launch.attemptChallenge, ...launch.workers.map(worker => worker.issuanceDigest)]) {
           if (launches.has(token)) throw new Error("reused launcher issuance or challenge");
@@ -495,14 +520,14 @@ export function gate3EvidenceContextFromSummary(
         }
         verified.push(route);
         probes.set(probe.probeId, structuredClone(probe));
-      } catch {
-        valid = false;
       }
     }
+    const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: snapshot.declaration, routes: verified });
+    gate3Verified.set(context, { context: structuredClone(context), probes, issuanceOf });
+    return context;
+  } catch {
+    return gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: [] });
   }
-  const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: valid ? verified : [] });
-  if (valid) gate3Verified.set(context, { context: structuredClone(context), probes, issuanceOf });
-  return context;
 }
 
 /** Convert a gate result to the report's gate object (copies arrays; throws on an empty leg list). */

@@ -210,9 +210,9 @@ const COMMIT_PREFIX = /^[0-9a-f]{7,64}$/;
 
 /**
  * Parse the attested backfill strictly. The canonical file is
- * `{ format: "afw-producer-backfill/1", attestedBy, attestedOn, note?, commits: [{commit,
- * families[], basis?}] }`; a bare `commits` array is also accepted. Known families,
- * unique commits, commit ids of at least 7 hex digits.
+ * `{ format: "afw-producer-backfill/1", attestedBy, attestedOn, phaseBase?, phaseBaseNote?,
+ * note?, commits: [{commit, families[], basis?}] }`; a bare `commits` array is also
+ * accepted. Commit abbreviations are resolved against the range during derivation.
  */
 export function parseProducerBackfill(textValue: string): ProducerBackfill[] {
   const raw: unknown = JSON.parse(textValue);
@@ -221,8 +221,10 @@ export function parseProducerBackfill(textValue: string): ProducerBackfill[] {
     rows = raw;
   } else if (raw !== null && typeof raw === "object" && (raw as Record<string, unknown>).format === PRODUCER_BACKFILL_FORMAT) {
     const file = raw as Record<string, unknown>;
-    const allowed = ["format", "attestedBy", "attestedOn", "note", "commits"];
+    const allowed = ["format", "attestedBy", "attestedOn", "phaseBase", "phaseBaseNote", "note", "commits"];
     if (!Object.keys(file).every((key) => allowed.includes(key)) || !text(file.attestedBy) || !text(file.attestedOn) ||
+        (file.phaseBase !== undefined && (typeof file.phaseBase !== "string" || !COMMIT_ID.test(file.phaseBase))) ||
+        (file.phaseBaseNote !== undefined && (file.phaseBase === undefined || typeof file.phaseBaseNote !== "string")) ||
         (file.note !== undefined && typeof file.note !== "string")) {
       throw new Error("malformed producer backfill file");
     }
@@ -268,16 +270,21 @@ export function trailerFamiliesOf(message: string): ModelFamily[] {
  */
 export function producerFamiliesFromTrailers(commits: readonly PhaseCommit[], backfill: readonly ProducerBackfill[]): ModelFamily[] {
   if (commits.length === 0) throw new Error("the phase range has no commit");
+  for (const { commit } of commits) {
+    if (!COMMIT_ID.test(commit)) throw new Error(`not a full commit id: ${commit}`);
+  }
   // Each backfill row (full id or abbreviation) must name exactly one commit of the range.
   const attested = new Map<string, readonly ModelFamily[]>();
   for (const row of backfill) {
     const matches = commits.filter((c) => c.commit.startsWith(row.commit));
     if (matches.length > 1) throw new Error(`the producer backfill commit ${row.commit} is ambiguous in the phase range`);
-    if (matches.length === 1) attested.set(matches[0]!.commit, row.families);
+    const resolved = matches[0]?.commit;
+    if (!resolved) throw new Error(`the producer backfill commit ${row.commit} is outside the phase range`);
+    if (attested.has(resolved)) throw new Error(`the producer backfill repeats resolved commit ${resolved}`);
+    attested.set(resolved, row.families);
   }
   const families = new Set<ModelFamily>();
   for (const { commit, message } of commits) {
-    if (!COMMIT_ID.test(commit)) throw new Error(`not a full commit id: ${commit}`);
     const fromTrailers = trailerFamiliesOf(message);
     const fromBackfill = attested.get(commit) ?? [];
     if (fromTrailers.length === 0 && fromBackfill.length === 0) {

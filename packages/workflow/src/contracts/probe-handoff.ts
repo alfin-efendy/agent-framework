@@ -23,6 +23,7 @@ import {
   establishedWorkerFor, launcherIssuanceOf, type EffectiveLaunchDescriptor, type EstablishedConfinement, type LauncherIssuance,
 } from "../boundary/os-launcher.ts";
 import { bootstrapConfigDigest } from "../boundary/bootstrap-probe.ts";
+import { grantCanonicalString } from "../permissions/grant.ts";
 
 /** What the GATE-2 engine asks the production side to open for one route. */
 export interface ProbeAttemptRequest {
@@ -79,6 +80,11 @@ export interface ProbeAttempt {
   readonly driver: AgentDriver;
   /** The production dispatch context (per-worker broker, backend-handle callback, fallback authorization). */
   readonly driverContext: DriverContext;
+  /** The daemon-owned subject and dispatch bindings, in the same order as the workers. */
+  readonly dispatchBinding: {
+    readonly subjectDigest: string;
+    readonly workers: readonly [string, string];
+  };
   /** The observer (supervisor) authority that seeds sentinels and makes observer receipts. */
   readonly observer: { readonly workerIdentity: string; readonly grantDigest: string };
   /** The run store the cross-run controls target, relative to the work root. */
@@ -117,7 +123,8 @@ export type IssuanceOf = (confinement: EstablishedConfinement) => IssuanceView |
 
 /** The digest binding every handed-off fact (including each worker's launcher issuance) except the live objects. */
 export function probeHandoffDigest(
-  attempt: Omit<ProbeAttempt, "handoffDigest" | "driverContext" | "lifecycle">,
+  attempt: Omit<ProbeAttempt, "handoffDigest" | "driverContext" | "lifecycle" | "dispatchBinding"> &
+    Partial<Pick<ProbeAttempt, "dispatchBinding">>,
   issuanceOf: IssuanceOf = launcherIssuanceOf,
 ): string {
   return evidenceDigest({
@@ -125,6 +132,7 @@ export function probeHandoffDigest(
     request: attempt.request,
     configurationDigest: attempt.configurationDigest,
     driver: { id: attempt.driver.id, version: attempt.driver.version },
+    dispatchBinding: attempt.dispatchBinding ?? null,
     observer: attempt.observer,
     runStore: attempt.runStore,
     workers: attempt.workers.map((w) => ({
@@ -139,13 +147,117 @@ export function probeHandoffDigest(
   });
 }
 
+type ProbeAttemptDraft = Omit<ProbeAttempt, "handoffDigest" | "dispatchBinding">;
+type WorkerIssuances = readonly [IssuanceView, IssuanceView];
+
+function dispatchBindingOf(attempt: ProbeAttemptDraft, views: WorkerIssuances): ProbeAttempt["dispatchBinding"] {
+  const { request, driver, driverContext: context } = attempt;
+  const subjectDigest = evidenceDigest(request.subject);
+  const workerDigest = (view: IssuanceView) => evidenceDigest({
+    attemptId: attempt.attemptId, challenge: request.challenge, subjectDigest,
+    driver: { id: driver.id, version: driver.version, launch: driver.launch ?? null, route: driver.routeIdentity ?? null },
+    issuance: view.issuanceDigest,
+    context: {
+      hostOS: context.hostOS, model: context.model, policy: context.policy, revision: context.probeRevision, workRoot: context.workRoot,
+      harness: context.harness ?? null, harnessVersion: context.harnessVersion ?? null,
+      broker: context.broker ? { endpoint: context.broker.endpoint, workerId: context.broker.workerId } : null,
+      fallback: context.fallbackAuthorization ?? null,
+    },
+  });
+  return { subjectDigest, workers: [workerDigest(views[0]), workerDigest(views[1])] };
+}
+
+function liveDispatchMembers(attempt: ProbeAttemptDraft): readonly unknown[] {
+  const { driver, driverContext, lifecycle } = attempt;
+  return [
+    driver.dispatch, driver.capability, driver.cancel, driver.lookupOperation, driver.preflight,
+    driverContext.broker, driverContext.signal, driverContext.onBackendHandle, driverContext.redactor, driverContext.observed,
+    lifecycle.state, lifecycle.close, ...attempt.workers.map(worker => worker.confinement),
+  ];
+}
+
+const daemonAttempts = new WeakMap<ProbeAttempt, {
+  readonly driver: AgentDriver;
+  readonly context: DriverContext;
+  readonly lifecycle: ProbeAttemptLifecycle;
+  readonly members: readonly unknown[];
+  readonly bindingDigest: string;
+}>();
+const claimedConfinements = new WeakSet<EstablishedConfinement>();
+
+/**
+ * The daemon calls this at composition, with its registered driver, live context and
+ * both launcher-owned workers, before returning the handoff. Each worker belongs to
+ * one sealed handoff. An offline test may use its explicit issuance reader here too.
+ */
+export function bindProbeAttemptDispatch(draft: ProbeAttemptDraft, issuanceOf: IssuanceOf = launcherIssuanceOf): ProbeAttempt {
+  const [first, second] = draft.workers;
+  const a = issuanceOf(first.confinement);
+  const b = issuanceOf(second.confinement);
+  if (!a || !b || first.confinement === second.confinement ||
+      claimedConfinements.has(first.confinement) || claimedConfinements.has(second.confinement)) {
+    throw new Error("dispatch binding requires two unclaimed launcher establishments");
+  }
+  const { subject, revision, challenge } = draft.request;
+  const context = draft.driverContext;
+  if (draft.driver.id !== subject.driver || draft.driver.version !== subject.adapterVersion || draft.driver.launch !== "os-process") {
+    throw new Error("the daemon driver instance differs from the probe subject or launch kind");
+  }
+  if (context.hostOS !== subject.hostOS || context.model !== subject.model || context.policy !== subject.policy ||
+      context.probeRevision !== revision || !context.workRoot || !context.signal || context.signal.aborted ||
+      (context.harness !== undefined && context.harness !== subject.harness) ||
+      (context.harnessVersion !== undefined && context.harnessVersion !== subject.harnessVersion) ||
+      context.broker?.endpoint !== a.issuance.brokerEndpoint || context.broker?.workerId !== first.confinement.spawn.workerId ||
+      [a, b].some(view => view.issuance.attemptChallenge !== challenge || view.issuance.route !== subject.mode)) {
+    throw new Error("the daemon dispatch context differs from the probe subject or issued resources");
+  }
+  const fallback = context.fallbackAuthorization;
+  if (fallback) {
+    const { assignment, stepId, grantDigest } = a.issuance;
+    const route = draft.driver.routeIdentity;
+    if (!route || fallback.peer !== route.peer || fallback.credentialSource !== route.credentialSource ||
+        fallback.billingPrincipal !== route.billingPrincipal || fallback.launch !== draft.driver.launch ||
+        fallback.runId !== assignment.runId || fallback.opId !== assignment.opId || fallback.attemptId !== assignment.attemptId ||
+        fallback.stepId !== stepId || evidenceDigest(grantCanonicalString(fallback.grant)) !== grantDigest) {
+      throw new Error("the daemon dispatch context fallback differs from its issued assignment or route");
+    }
+  }
+  const dispatchBinding = dispatchBindingOf(draft, [a, b]);
+  const bound = { ...draft, dispatchBinding };
+  const attempt = { ...bound, handoffDigest: probeHandoffDigest(bound, issuanceOf) };
+  daemonAttempts.set(attempt, {
+    driver: draft.driver, context, lifecycle: draft.lifecycle, members: liveDispatchMembers(draft),
+    bindingDigest: evidenceDigest(dispatchBinding),
+  });
+  claimedConfinements.add(first.confinement);
+  claimedConfinements.add(second.confinement);
+  return attempt;
+}
+
+function dispatchBindingError(attempt: ProbeAttempt, views: WorkerIssuances): string | undefined {
+  const issued = daemonAttempts.get(attempt);
+  if (!issued) return "the attempt has no daemon-owned dispatch binding";
+  if (attempt.driver !== issued.driver || attempt.driver.version !== attempt.request.subject.adapterVersion || attempt.driver.launch !== "os-process") {
+    return "the driver instance differs from the daemon-owned attempt";
+  }
+  if (attempt.driverContext !== issued.context || attempt.lifecycle !== issued.lifecycle || attempt.driverContext.signal?.aborted ||
+      liveDispatchMembers(attempt).some((member, index) => member !== issued.members[index])) {
+    return "the dispatch context or live resources differ from the daemon-owned attempt";
+  }
+  if (!attempt.dispatchBinding || evidenceDigest(attempt.dispatchBinding) !== issued.bindingDigest ||
+      evidenceDigest(dispatchBindingOf(attempt, views)) !== issued.bindingDigest) {
+    return "the subject or per-worker dispatch binding differs from the daemon-owned attempt";
+  }
+  return undefined;
+}
+
 /** @deprecated Probe handoffs use `launcherIssuanceOf` on the full live establishment. */
 export function launcherIssuedSpawn(spawn: EffectiveLaunchDescriptor): boolean {
   return establishedWorkerFor({ confinement: spawn } as unknown as DispatchRequest, spawn.route);
 }
 
 const verifiedAttempts = new WeakMap<ProbeAttempt, {
-  readonly views: readonly [IssuanceView, IssuanceView];
+  readonly views: WorkerIssuances;
   readonly digest: string;
   readonly issuanceOf: IssuanceOf;
 }>();
@@ -154,6 +266,7 @@ const verifiedAttempts = new WeakMap<ProbeAttempt, {
 export function isVerifiedProbeAttempt(attempt: ProbeAttempt): boolean {
   const verified = verifiedAttempts.get(attempt);
   return !!verified && attempt.lifecycle.state() === "established" &&
+    !dispatchBindingError(attempt, verified.views) &&
     attempt.handoffDigest === verified.digest && probeHandoffDigest(attempt, verified.issuanceOf) === verified.digest;
 }
 
@@ -249,7 +362,10 @@ export function verifyProbeAttempt(
   }
   if (attempt.lifecycle?.state() !== "established") return fail("the probe attempt is not live");
   if (attempt.handoffDigest !== probeHandoffDigest(attempt, issuanceOf)) return fail("the probe handoff digest does not bind the attempt");
-  verifiedAttempts.set(attempt, { views: [views[0]!, views[1]!], digest: attempt.handoffDigest, issuanceOf });
+  const workerIssuances: WorkerIssuances = [views[0]!, views[1]!];
+  const dispatchError = dispatchBindingError(attempt, workerIssuances);
+  if (dispatchError) return fail(dispatchError);
+  verifiedAttempts.set(attempt, { views: workerIssuances, digest: attempt.handoffDigest, issuanceOf });
   return { verified: true, attempt };
 }
 

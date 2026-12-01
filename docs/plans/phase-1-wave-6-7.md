@@ -260,7 +260,8 @@ this section and a later section follows this section and raises the conflict.
      Build its evidence with `trusted.routeInventory(HEAD)`, `trusted.runnerTuple(HEAD)`,
      `readLauncherIssuance`, and the trusted artifact and install-run readers.
      `readPhase1PinsAtRevision` reads the committed pins. Then call
-     `producerFamiliesFromTrailers(trusted.producerCommits())` →
+     `producerFamiliesFromTrailers(commits, backfill)` using both outputs of
+     `trusted.producerCommits()` →
      `reviewDecision` using `trusted.reviewVerifier.verify(receipt)` and
      `trusted.modelFamilies.familyOfObservedModel`. Use `Phase0ReviewedGateReport` when touching
      the Phase-0 review.
@@ -271,6 +272,10 @@ this section and a later section follows this section and raises the conflict.
    - **W6-WIRE / W6-XMV:** mint the `ReviewReceipt` for a reviewing turn and implement
      `ReviewVerifier` over the journal; implement `ProbeSessionFactory` (attempt-bound,
      operator-only; verified by `verifyProbeAttempt` using live `launcherIssuanceOf`); build the
+     Use the phase base `cb23035ddd1bd5827bab92f6e06278dd3310147b` and the candidate revision
+     as the range endpoints. The backfill covers the pre-trailer commits, including
+     Wave 1 commits `01645e5` and `4ba317b`. Resolve any abbreviation against the
+     full commit ids in that range and reject multiple rows resolving to the same commit.
      `RouteEnumerator` with pin-key harness ids (`routeEntriesFromAcpRoutes` plus direct entries
      checked by `checkRouteList`).
    - **W6-PROBE:** route prerequisites are the applicable, detected-missing items, reason from

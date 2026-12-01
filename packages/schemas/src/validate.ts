@@ -162,10 +162,10 @@ export function validate(schemaId: SchemaKey, instance: unknown): ValidationResu
  * applies, including the recomputed evidence digest; only the review is replaced by
  * a well-formed placeholder bound to the candidate's own revision and digest. A
  * candidate that already carries a review, or is not a Phase-1 report, is refused.
- * Exercised routes, real GATE-3 passes and a Codex-native exemption additionally
- * require the independent evidence supplied by the runner.
+ * This checks the candidate in isolation. Assembly and finalize use
+ * `validateGateReportCandidate` to verify the independent evidence.
  */
-export function validateGateReportCandidate(candidate: unknown, evidence?: Phase1CandidateEvidence): ValidationResult {
+export function validateGateReportCandidateShape(candidate: unknown): ValidationResult {
   if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
     return { ok: false, errors: [syntheticError("candidate", "", "the gate-report candidate must be a JSON object")] };
   }
@@ -194,17 +194,23 @@ export function validateGateReportCandidate(candidate: unknown, evidence?: Phase
   try {
     const subjectError = candidateSubjectError(phase1);
     if (subjectError) throw new Error(subjectError);
-    if (evidence) verifyPhase1CandidateEvidence(phase1, evidence);
-    else if (phase1.inventory.some(item => item.name === "codex-native" && item.liveProvisioning === "not-applicable")) {
-      throw new Error("a Codex-native exemption needs a verified independent install-run witness");
-    } else if (Object.values(phase1.drivers).some(driver => driver.routes.some(route => route.outcome === "exercised")) ||
-      phase1.gates.find(gate => gate.id === "GATE-3")!.legs.some(leg => leg.kind === "real" && leg.outcome === "pass")) {
-      throw new Error("an exercised route or a real GATE-3 pass needs independent candidate evidence");
-    }
   } catch (error) {
     return { ok: false, errors: [syntheticError("candidateEvidence", "", (error as Error).message)] };
   }
   return structural;
+}
+
+/** Validate an unsigned candidate against the runner's independent evidence on every outcome. */
+export function validateGateReportCandidate(candidate: unknown, evidence: Phase1CandidateEvidence): ValidationResult {
+  const shape = validateGateReportCandidateShape(candidate);
+  if (!shape.ok) return shape;
+  try {
+    if (!evidence?.routeInventory) throw new Error("the trusted route inventory is required for every candidate");
+    verifyPhase1CandidateEvidence(candidate as Omit<Phase1GateReport, "independentVerification">, evidence);
+  } catch (error) {
+    return { ok: false, errors: [syntheticError("candidateEvidence", "", (error as Error).message)] };
+  }
+  return shape;
 }
 
 export const THIRD_FAMILY_UNAVAILABLE = "review.third-family-unavailable" as const;
@@ -223,7 +229,7 @@ export type Phase1GateExit = { readonly exit: 0 | 1 | 2 | 3; readonly prerequisi
  * nothing fails and a gate is withheld, or finalize detects an unavailable independent
  * reviewer. A rejected supplied review fails. An all-pass initial run awaits review.
  */
-export function phase1GateExit(candidate: unknown, stage: Phase1ReviewStage, evidence?: Phase1CandidateEvidence): Phase1GateExit {
+export function phase1GateExit(candidate: unknown, stage: Phase1ReviewStage, evidence: Phase1CandidateEvidence): Phase1GateExit {
   if (!validateGateReportCandidate(candidate, evidence).ok) return { exit: 2 };
   const outcomes = (candidate as { gates: readonly { outcome: string }[] }).gates.map((gate) => gate.outcome);
   if (outcomes.includes("fail")) return { exit: 1 };

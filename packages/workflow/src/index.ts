@@ -273,6 +273,7 @@ export {
   checkRouteList,
   ROUTE_NAME_PATTERN,
   probeHandoffDigest,
+  bindProbeAttemptDispatch,
   launcherIssuedSpawn,
   isVerifiedProbeAttempt,
   verifyProbeAttempt,
