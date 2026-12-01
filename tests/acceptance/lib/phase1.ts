@@ -34,6 +34,7 @@ import {
   formatPrerequisiteReason,
   HARNESS_IDS,
   isProvisioningItemId,
+  isCanonicalPrerequisiteList,
   canonicalPrerequisites,
   LEG_KINDS,
   REQUIRED_LEGS,
@@ -369,8 +370,9 @@ function summarize(legs: readonly Phase1Leg[]): string | undefined {
  * leg withheld on an item not APPLICABLE to it (`isApplicablePrerequisite`; a probe
  * leg's route comes from `context.routeOf`; a GATE-3 leg is also scoped to its required
  * selection, `gate3PrerequisiteAdmissible`, when `context.gate3` is given) fails, and
- * with `context.snapshot` so does one withheld on an item detection did not find
- * missing. A passing required real GATE-3 leg must satisfy THE GATE-3 evidence rule
+ * with a snapshot so does one withheld on an item detection did not find missing.
+ * A verified GATE-3 context supplies its own snapshot and declaration. Conflicting
+ * inputs fail. A passing required real GATE-3 leg must satisfy THE GATE-3 evidence rule
  * (`gate3EvidenceErrors`, the same one the report check applies) against
  * `context.gate3`, the VERIFIED exercised GATE-2 routes and the declaration
  * (`gate3EvidenceContextFromSummary`); without it no real GATE-3 pass stands.
@@ -389,11 +391,19 @@ export function aggregatePhase1(
 ): Phase1GateResult {
   const out: Phase1Leg[] = [];
   const index = new Map<string, number>();
-  const missing = context?.snapshot ? new Set<string>(detectedMissing(context.snapshot)) : undefined;
-  const verified = context?.gate3 && gate3Verified.get(context.gate3);
+  const verification = id === "GATE-3" && context?.gate3 ? gate3Verified.get(context.gate3) : undefined;
+  const verified = verification === "invalid" ? undefined : verification;
+  const provisioningConflict = verified && (
+    (context?.snapshot && canonicalJson(context.snapshot) !== canonicalJson(verified.snapshot)) ||
+    (declaration && canonicalJson(declaration) !== canonicalJson(verified.snapshot.declaration))
+  );
+  const contextProblem = verification === "invalid" ? "the GATE-2 summary disagrees with its trusted evidence or provisioning"
+    : provisioningConflict ? "the supplied provisioning disagrees with the verified GATE-2 snapshot" : undefined;
   const evidenceContext = verified?.context ?? context?.gate3;
+  const snapshot = verified?.snapshot ?? context?.snapshot;
+  const missing = snapshot ? new Set<string>(detectedMissing(snapshot)) : undefined;
   for (const leg of legs) {
-    let normalized = normalizeLeg(leg, declaration);
+    let normalized = normalizeLeg(leg, verified?.snapshot.declaration ?? declaration);
     if (normalized.outcome === "unsupported") {
       const route = context?.routeOf?.(normalized.name);
       const ids = normalized.prerequisites ?? [];
@@ -422,6 +432,8 @@ export function aggregatePhase1(
     const leg = out[at]!;
     if (leg.kind !== required.kind) {
       out[at] = failLeg(required.name, required.kind, `a ${leg.kind} leg was offered where a ${required.kind} leg is required`);
+    } else if (contextProblem && leg.kind === "real" && leg.outcome !== "fail") {
+      out[at] = failLeg(leg.name, leg.kind, contextProblem);
     }
   }
   if (id === "GATE-3") {
@@ -466,9 +478,10 @@ export function probeLegsOf(
 
 const gate3Verified = new WeakMap<Gate3EvidenceContext, {
   readonly context: Gate3EvidenceContext;
+  readonly snapshot: ProvisioningSnapshot;
   readonly probes: ReadonlyMap<string, ProbeReport>;
   readonly issuanceOf: LaunchIssuanceReader;
-}>();
+} | "invalid">();
 
 /**
  * Check every summary link against the runner's route inventory and bound
@@ -480,7 +493,7 @@ export function gate3EvidenceContextFromSummary(
   issuanceOf: LaunchIssuanceReader,
   runner: Phase1RunnerTuple,
   inventory: RouteInventory,
-  snapshot: ProvisioningSnapshot,
+  trustedSnapshot: ProvisioningSnapshot,
 ): Gate3EvidenceContext {
   const verified: RouteOutcome[] = [];
   const probes = new Map<string, ProbeReport>();
@@ -490,6 +503,7 @@ export function gate3EvidenceContextFromSummary(
     if (runner?.revision !== summary.revision || runner.hostOS !== "windows" || inventory?.revision !== summary.revision) {
       throw new Error("unverified runner or route inventory");
     }
+    const snapshot = structuredClone(trustedSnapshot);
     if (!snapshot || provisioningSnapshotError(snapshot) ||
         canonicalJson(provisioningSnapshotOf(summary.provisioning, summary.declaration)) !== canonicalJson(snapshot)) {
       throw new Error("unverified provisioning snapshot");
@@ -508,10 +522,17 @@ export function gate3EvidenceContextFromSummary(
         const probe = verifyRouteEvidence(route, summary.revision, route.report, route.record, issuanceOf);
         if (ids.has(probe.probeId) || route.driver !== driver || probe.subject.driver !== driver) throw new Error("invalid route link");
         ids.add(probe.probeId);
-        if (probe.outcome !== "exercised") continue;
-        if (probeLegOf(route, snapshot, true).outcome !== "pass" ||
-            exercisedSubjectError(probe.subject, driver, route.route, runner.pins, runner.policy)) {
-          throw new Error("exercised route differs from the runner tuple or provisioning");
+        const prerequisites = route.prerequisites;
+        if (prerequisites && !isCanonicalPrerequisiteList(prerequisites)) throw new Error("route prerequisites are not canonical");
+        if (probe.outcome !== "unavailable" && prerequisites?.some(item => detected.get(item) !== false)) {
+          throw new Error("route names a prerequisite detection did not find missing");
+        }
+        if (probe.outcome === "failed") continue;
+        const leg = probeLegOf(route, snapshot, true);
+        if (leg.outcome === "fail") throw new Error(leg.reason);
+        if (probe.outcome === "unavailable") continue;
+        if (exercisedSubjectError(probe.subject, driver, route.route, runner.pins, runner.policy)) {
+          throw new Error("exercised route differs from the runner tuple");
         }
         const launch = probe.launch!;
         for (const token of [launch.attemptChallenge, ...launch.workers.map(worker => worker.issuanceDigest)]) {
@@ -523,10 +544,12 @@ export function gate3EvidenceContextFromSummary(
       }
     }
     const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: snapshot.declaration, routes: verified });
-    gate3Verified.set(context, { context: structuredClone(context), probes, issuanceOf });
+    gate3Verified.set(context, { context: structuredClone(context), snapshot, probes, issuanceOf });
     return context;
   } catch {
-    return gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: [] });
+    const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: [] });
+    gate3Verified.set(context, "invalid");
+    return context;
   }
 }
 

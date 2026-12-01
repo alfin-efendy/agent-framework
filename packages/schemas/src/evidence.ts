@@ -789,6 +789,8 @@ export function verifyLegEvidence(
 ): void {
   verifyGate3Evidence(report, verifyDriverInventoryEvidence(report, bundle, expected, issuanceOf, runner),
     { artifact: bundle.artifact, verifiers }, issuanceOf);
+  // Direct bundle verification also checks unselected routes against the bound detection.
+  checkDriverInventory(report, report.provisioning as unknown as ProvisioningSnapshot);
 }
 
 /**

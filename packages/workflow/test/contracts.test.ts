@@ -6,8 +6,9 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
-  loadFixture, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf } from "@afw/schemas";
-import type { Grant, IpcRequestEnvelope } from "@afw/schemas";
+  loadFixture, phase1GateExit, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf, validateGateReportCandidate,
+  verifyLegEvidence, verifyRouteEvidence } from "@afw/schemas";
+import type { Grant, HarnessToolsRegistry, IpcRequestEnvelope } from "@afw/schemas";
 import {
   MAX_NESTING_DEPTH,
   PER_TREE_AGENT_CAP,
@@ -62,8 +63,8 @@ import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
 import { FIXTURE_RUNNER, fullBundle, substituteSentinel, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
 
-function standaloneFixture(base?: Record<string, any>, mutate?: NonNullable<Parameters<typeof fullBundle>[0]>["mutate"]) {
-  const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, ...(base ? { base } : {}), ...(mutate ? { mutate } : {}) });
+function standaloneFixture(options: Parameters<typeof fullBundle>[0] = {}) {
+  const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ ...options, allRoutes: true });
   const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map(driver => [driver, { driver, delivered: true,
     routes: report.drivers[driver].routes.map((row: RouteOutcome, index: number) => ({
       ...row, driver, primary: index === 0, report: bundle.probeReports.find(probe => probe.probeId === row.probeId),
@@ -74,7 +75,7 @@ function standaloneFixture(base?: Record<string, any>, mutate?: NonNullable<Para
   const snapshot: ProvisioningSnapshot = report.provisioning;
   const summary = { revision: report.revision, declaration: snapshot.declaration, drivers,
     provisioning: { checks: snapshot.detection.map(item => ({ ...item, remediation: "fixture check" })) } };
-  return { report, summary, issuanceOf, inventory, snapshot, runner, context: {
+  return { report, summary, issuanceOf, inventory, snapshot, runner, bundle, candidateEvidence, context: {
     gate3: gate3EvidenceContextFromSummary(summary, issuanceOf, runner, inventory, snapshot),
     gate3Artifacts: candidateEvidence.gate3Artifacts,
   } };
@@ -221,8 +222,10 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
   // A real GATE-3 pass needs verified evidence (B1): the all-pass exemplar's evidenced legs
   // and the GATE-3 evidence context of its exercised routes and declaration.
   const { report: exemplar, context: evidenced } = standaloneFixture();
-  const allRealPass = (): Phase1Leg[] => structuredClone(exemplar.gates.find((g: { id: string }) => g.id === "GATE-3").legs)
+  const { report: withheldExemplar, context: evidencedWithholding } = standaloneFixture({ base: unsupportedExemplar });
+  const requiredRealLegs = (report: typeof exemplar): Phase1Leg[] => structuredClone(report.gates.find((g: { id: string }) => g.id === "GATE-3").legs)
     .filter((l: Phase1Leg) => (REQUIRED_REAL_LEGS as readonly string[]).includes(l.name));
+  const allRealPass = () => requiredRealLegs(exemplar);
 
   test("GATE-3 passes only when every required real leg passes", () => {
     expect(allRealPass().map((l) => l.name).sort()).toEqual([...REQUIRED_REAL_LEGS].sort());
@@ -239,9 +242,9 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
       expect(result.legs.find((l) => l.name === "writers-two-harnesses")).toMatchObject({ kind: "real", outcome: "fail" });
     }
     // Extra passing rehearsals never lift a withheld real leg.
-    const withheld = allRealPass().map((l): Phase1Leg => (l.name === "git-admin-denied"
+    const withheld = requiredRealLegs(withheldExemplar).map((l): Phase1Leg => (l.name === "git-admin-denied"
       ? { name: l.name, kind: "real", outcome: "unsupported", prerequisites: ["os.worker-sids", "os.worker-accounts"] } : l));
-    const result = aggregatePhase1("GATE-3", [...withheld, { name: "commit-service-rehearsal", kind: "rehearsal", outcome: "pass" }], undefined, evidenced);
+    const result = aggregatePhase1("GATE-3", [...withheld, { name: "commit-service-rehearsal", kind: "rehearsal", outcome: "pass" }], undefined, evidencedWithholding);
     expect(result.outcome).toBe("unsupported");
     expect(result.legs.find((l) => l.name === "git-admin-denied")?.prerequisites).toEqual(["os.worker-accounts", "os.worker-sids"]);
   });
@@ -266,7 +269,7 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     expect(twice.outcome).toBe("fail");
   });
   test("an aggregated gate drops into the report and validates with the full schema", () => {
-    const { report, context } = standaloneFixture(unsupportedExemplar);
+    const { report, context } = standaloneFixture({ base: unsupportedExemplar });
     const gate3 = report.gates.find((g: { id: string }) => g.id === "GATE-3");
     const result = aggregatePhase1("GATE-3", gate3.legs as Phase1Leg[], undefined, { ...context, snapshot: report.provisioning });
     report.gates[report.gates.indexOf(gate3)] = toReportGate(result);
@@ -391,11 +394,13 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     const legs = (leg: Phase1Leg) => [...allRealPass().filter((l) => l.name !== leg.name), leg];
     const unrelated = aggregatePhase1("GATE-3", legs(withheld("git-admin-denied", ["operator.harness-provisioning"])), undefined, evidenced);
     expect(unrelated.legs.find((l) => l.name === "git-admin-denied")).toMatchObject({ outcome: "fail" });
-    const snapshot = { declaration: { items: [], harnesses: [] }, detection: [{ id: "os.worker-sids" as const, present: true }] };
-    const undetected = aggregatePhase1("GATE-3", legs(withheld("git-admin-denied", ["os.worker-sids"])), undefined, { ...evidenced, snapshot });
+    const undetected = aggregatePhase1("GATE-3", legs(withheld("git-admin-denied", ["os.worker-sids"])), undefined, evidenced);
     expect(undetected.legs.find((l) => l.name === "git-admin-denied")?.reason).toContain("detection did not find missing");
-    const honest = aggregatePhase1("GATE-3", legs(withheld("git-admin-denied", ["os.worker-sids"])), undefined, evidenced);
+    expect(undetected.outcome).toBe("fail");
+    const honestLegs = [...requiredRealLegs(withheldExemplar).filter(l => l.name !== "git-admin-denied"), withheld("git-admin-denied", ["os.worker-sids"])];
+    const honest = aggregatePhase1("GATE-3", honestLegs, undefined, evidencedWithholding);
     expect(honest.outcome).toBe("unsupported");
+    expect(honest.legs.find((l) => l.name === "git-admin-denied")?.outcome).toBe("unsupported");
     // A probe leg's harness items apply only with its route context.
     const probe: Phase1Leg = { name: "probe:claude-cli/stream", kind: "real", outcome: "unsupported", prerequisites: ["harness.claude.model-pinned"] };
     const withRoute = aggregatePhase1("GATE-2", [probe], undefined, { routeOf: () => ({ driver: "claude-cli", route: "stream", subjectHarness: "claude" }) });
@@ -459,6 +464,67 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, { ...context, gate3 }).outcome).toBe("fail");
     expect(gate3EvidenceContextFromSummary(withheld, issuanceOf, runner, inventory, snapshot).exercised.size).toBe(0);
   });
+  test("standalone GATE-3 rejects a snapshot that contradicts its verified 15-route context", () => {
+    const { report, snapshot, context } = standaloneFixture();
+    const legs = gate3Of(report);
+    expect(context.gate3.exercised.size).toBe(15);
+    expect(aggregatePhase1("GATE-3", legs, snapshot.declaration, { ...context, snapshot: structuredClone(snapshot) }).outcome).toBe("pass");
+    const consentMissing = { ...snapshot, detection: snapshot.detection.map(item =>
+      item.id === "operator.live-spend-consent" ? { ...item, present: false } : item) };
+    expect(consentMissing).not.toEqual(snapshot);
+    expect(aggregatePhase1("GATE-3", legs, undefined, { ...context, snapshot: consentMissing }).outcome).toBe("fail");
+    Object.assign(snapshot, { detection: consentMissing.detection });
+    expect(aggregatePhase1("GATE-3", legs, undefined, { ...context, snapshot }).outcome).toBe("fail");
+  });
+  test("standalone GATE-3 rejects a declaration that contradicts its verified context", () => {
+    const { report, snapshot, context } = standaloneFixture();
+    const declaration: ProvisioningDeclaration = { ...snapshot.declaration, items: ["os.worker-sids"] };
+    expect(aggregatePhase1("GATE-3", gate3Of(report), declaration, context).outcome).toBe("fail");
+  });
+  test("a digest-linked unavailable fallback claiming present consent fails standalone GATE-3, bundle verification and finalize", () => {
+    const { report, summary, snapshot, issuanceOf, runner, inventory, bundle, candidateEvidence, context } = standaloneFixture();
+    const legs = gate3Of(report);
+    const fallback = summary.drivers["codex-exec"].routes.find(row => row.route === "app-server")!;
+    expect(context.gate3.exercised.size).toBe(15);
+    expect(legs.flatMap(leg => leg.evidence ?? []).some(ref => ref.kind !== "artifact" && ref.probeId === fallback.probeId)).toBe(false);
+    expect(snapshot.detection).toContainEqual({ id: "operator.live-spend-consent", present: true });
+    const prerequisites = ["operator.live-spend-consent"] as const;
+    const { probe, record } = unavailablePair({ ...fallback, prerequisites }, summary.revision);
+    const unavailable: RouteOutcome = { ...fallback, prerequisites, outcome: "unavailable", digest: probe.evidenceDigest, report: probe, record: record as never };
+    expect(verifyRouteEvidence(unavailable, summary.revision, probe, record, issuanceOf).outcome).toBe("unavailable");
+    expect(probeLegOf(unavailable, snapshot, true).outcome).toBe("fail");
+    const drivers = { ...summary.drivers, "codex-exec": { ...summary.drivers["codex-exec"],
+      routes: summary.drivers["codex-exec"].routes.map(row => row === fallback ? unavailable : row) } };
+    const gate3 = gate3EvidenceContextFromSummary({ ...summary, drivers }, issuanceOf, runner, inventory, snapshot);
+    expect(aggregatePhase1("GATE-3", legs, undefined, { ...context, gate3 }).outcome).toBe("fail");
+    expect(gate3.exercised.size).toBe(0);
+
+    const route = report.drivers["codex-exec"].routes.find((row: RouteOutcome) => row.probeId === fallback.probeId);
+    Object.assign(route, { prerequisites, outcome: "unavailable", digest: probe.evidenceDigest });
+    const linkedBundle = { ...bundle,
+      probeReports: bundle.probeReports.map(body => body.probeId === fallback.probeId ? probe : body),
+      records: bundle.records.map(body => body.probeReportRef.probeId === fallback.probeId ? record : body),
+      registry: { rows: (bundle.registry as HarnessToolsRegistry).rows.filter(row => row.provenance.probe !== fallback.probeId) },
+    };
+    const { independentVerification, evidenceDigest: _old, ...payload } = report;
+    const candidate = { ...payload, evidenceDigest: evidenceDigest(payload) };
+    const evidence = { ...candidateEvidence, bundle: linkedBundle };
+    expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain("which detection did not find missing");
+    expect(phase1GateExit(candidate, { stage: "initial" }, evidence)).toEqual({ exit: 2 });
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
+    const signed = { ...candidate, independentVerification: { ...independentVerification, boundEvidenceDigest: candidate.evidenceDigest } };
+    expect(() => verifyLegEvidence(signed as never, linkedBundle, evidence.gate3Artifacts.verifiers, issuanceOf, inventory, runner))
+      .toThrow("which detection did not find missing");
+  });
+  test("a properly linked failed route leaves the other standalone selections available", () => {
+    const { report, summary, snapshot, context } = standaloneFixture({ failed: ["copilot"] });
+    const failed = summary.drivers.copilot.routes.find(row => row.outcome === "failed")!;
+    expect(probeLegOf(failed, snapshot, true).outcome).toBe("fail");
+    expect(failed.record).toBeUndefined();
+    expect(context.gate3.exercised.size).toBe(14);
+    expect(context.gate3.exercised.has(failed.probeId)).toBe(false);
+    expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("pass");
+  });
   test("standalone GATE-3 refuses a summary omitting an unselected shipped fallback", () => {
     const { summary, issuanceOf, report, inventory, snapshot, runner, context } = standaloneFixture();
     const routes = summary.drivers["codex-exec"].routes.filter(row => row.route !== "app-server");
@@ -468,7 +534,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, { ...context, gate3 }).outcome).toBe("fail");
   });
   test("standalone GATE-3 cannot select a route with substituted bootstrap results", () => {
-    const { report, context } = standaloneFixture(undefined, { "claude-cli": substituteSentinel });
+    const { report, context } = standaloneFixture({ mutate: { "claude-cli": substituteSentinel } });
     expect(context.gate3.exercised.size).toBe(0);
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("fail");
   });

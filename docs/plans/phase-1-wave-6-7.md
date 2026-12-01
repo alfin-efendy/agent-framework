@@ -850,8 +850,8 @@ mismatched receipt on a provisioned runner fails the gate.
      - the supplied review is malformed;
      - `observedReviewerIdentity`'s family differs from `reviewerModelFamily`;
      - the reviewer family is unknown;
-     - the reviewer family is in the **producer family set**, whose source is an open question
-       (section 10);
+     - the reviewer family is in the **producer family set** derived under §1.1 item 3 from
+       phase-range `Produced-By-Family` trailers and the attested backfill;
      - the revision is stale, or it is bound to a different candidate digest;
      - the verdict is `fail`.
   4. **Two-pass sign-off** (recommended; section 10).
@@ -989,11 +989,9 @@ Two further recommendations:
    - *Finalize.* Live evidence is not re-runnable deterministically, because challenges and
      digests change on every run. The two-pass `--finalize` flow is recommended over re-running
      probes for the review.
-   - *Producer set.* Codex has co-produced code under the review-and-fix escalation, so a
-     reviewer from Codex's family is not independent for those commits. Decide how the producer
-     family **set** is derived: commit trailers over the phase range is the recommendation, or an
-     explicit attested list. Then decide between a third-family reviewer and a review partitioned
-     per subsystem.
+   - *Producer set and reviewer.* Follow §1.1 item 3: derive the producer family set from
+     phase-range `Produced-By-Family` trailers and the attested backfill. Finalize requires
+     exactly one independent third-family reviewer for the entire phase.
 
 **Further risks:**
 
