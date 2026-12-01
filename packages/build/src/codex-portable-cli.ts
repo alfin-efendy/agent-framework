@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parsePhase1Pins } from "@afw/schemas";
 import { repoRoot, resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
-import { runCodexPortableConformance } from "./codex-portable.ts";
+import { PHASE1_DECISION_ROUTES, decisionRouteOf } from "./routes.ts";
 
 async function main(): Promise<number> {
   const repo = repoRoot();
@@ -24,10 +24,15 @@ async function main(): Promise<number> {
     return 1;
   }
   const pins = parsePhase1Pins(JSON.parse(readFileSync(join(repo, "scripts", "pins.json"), "utf8")));
-  const result = await runCodexPortableConformance({ repoRoot: repo, revision, pins, workRoot, targetRoot: join(repo, "targets", "portable", "afw") });
+  const run = decisionRouteOf(PHASE1_DECISION_ROUTES, "codex-portable-install");
+  const result = await run({ repoRoot: repo, revision, pins, workRoot, targetRoot: join(repo, "targets", "portable", "afw") });
   if (result.status === "unsupported") {
     process.stdout.write(`codex-portable: unsupported (${result.prerequisites.join(", ")}): ${result.reason}\n`);
     return 3;
+  }
+  if (result.status === "broken") {
+    process.stderr.write(`codex-portable: ${result.reason}\n`);
+    return 1;
   }
   const rel = result.dir.startsWith(workRoot) ? `<AFW_WORK_ROOT>${result.dir.slice(workRoot.length).replace(/\\/g, "/")}` : result.dir;
   process.stdout.write(

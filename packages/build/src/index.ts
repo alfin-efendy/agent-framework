@@ -119,6 +119,7 @@ export {
 export type { HermesInstallReceipt, HermesScanOutcome, HermesValidateCheck } from "./installs/hermes.ts";
 export {
   CURSOR_GENERIC_ACP_PATH,
+  cursorGenericAcpWithheldOn,
   cursorLocalPluginDir,
   installIntoCursor,
   installIntoCopilot,
@@ -132,12 +133,17 @@ export type { InstallOutcome, InstallStep, AntigravityValidateOutcome } from "./
 export {
   CODEX_PORTABLE_SUITE,
   CODEX_INSTALL_RUN_FORMAT,
+  CODEX_RUNNER_RECEIPT_FORMAT,
   CODEX_PORTABLE_TESTS,
   codexPortableTestOutcomes,
   conformanceFromRun,
   decisionFromConformance,
   parseCodexInstallRun,
   codexPortableDir,
+  codexInstallRunDir,
+  codexRunnerReceiptPath,
+  codexTreeDigestOfDir,
+  codexPortableRootTreeAt,
   readCodexInstallRuns,
   codexInstallRunReader,
   readCodexPortableDecision,
@@ -149,12 +155,16 @@ export type {
   CodexPortableExpectations,
   CodexInstallObservations,
   CodexInstallRunRecord,
+  CodexRunnerReceipt,
+  CodexInstallRunReaderOptions,
+  CodexCommittedRoot,
   CodexDecisionUnsupported,
+  CodexDecisionBroken,
   CodexDecisionMade,
   CodexPortableRunOptions,
 } from "./codex-portable.ts";
 
-export { codexLoaderLeg, CODEX_LOADER_FACTS } from "./hosts/codex.ts";
+export { codexLoaderLeg, codexHookEnforced, CODEX_LOADER_FACTS, CODEX_HOOK_MARKER } from "./hosts/codex.ts";
 export type { CodexLegOptions } from "./hosts/codex.ts";
 export {
   PHASE1_LIVE_LEGS,
@@ -164,10 +174,11 @@ export {
   piLoaderLeg,
   cursorInstallLeg,
   copilotInstallLeg,
+  cursorHarnessId,
 } from "./hosts/legs.ts";
 export type { LegOptions, PhaseOneLiveLeg } from "./hosts/legs.ts";
-export { applyDeclaration, classifyRan, detectHost, absentItem, unsupportedLeg } from "./hosts/types.ts";
-export type { HostLegResult, HostDetection } from "./hosts/types.ts";
+export { applyDeclaration, classifyRan, detectHost, absentItem, unsupportedLeg, brokenLeg, notPresentLeg } from "./hosts/types.ts";
+export type { HostLegResult, HostDetection, DetectOptions } from "./hosts/types.ts";
 export { startScriptedResponses } from "./hosts/scripted-responses.ts";
 export type { ScriptedResponsesProvider, ScriptedTurnObservation } from "./hosts/scripted-responses.ts";
 
@@ -176,9 +187,29 @@ export type { CodexHook, CodexPluginView } from "./harness/codex-app-server.ts";
 export { runProcess, resolveCommand, parseVersion, quoteForCmd } from "./harness/process.ts";
 export type { ProcessResult, ProcessOptions } from "./harness/process.ts";
 export { harnessBaseEnv, isolatedHarnessHome, isolatedUserHome } from "./harness/env.ts";
+export {
+  HARNESS_KINDS,
+  HARNESS_CONFIG_HOMES,
+  HARNESS_COMMANDS,
+  ISOLATED_HOME_KEYS,
+  HarnessIsolationError,
+  assertHarnessIsolation,
+  harnessIsolationProblems,
+  harnessOfCommand,
+  harnessPathOf,
+  isolatedPathProblems,
+  isWindowsDriveMount,
+  scratchHarnessEnv,
+  wslInteropActive,
+} from "./harness/scratch-env.ts";
+export type { HarnessKind, HarnessSpawnCheck, ScratchEnvOptions } from "./harness/scratch-env.ts";
+export { PHASE1_STEPS, stepOf } from "./steps.ts";
+export type { Phase1Steps, StepItem, StepRegistry } from "./steps.ts";
+export { PHASE1_DECISION_ROUTES, decisionRouteOf } from "./routes.ts";
+export type { DecisionRouteRegistry } from "./routes.ts";
 
-export { inventoryRegistrations, implementedInventory, shippedInventorySources } from "./inventory.ts";
-export type { InventoryRegistration, InventoryPieceKind, InventorySources } from "./inventory.ts";
+export { inventoryRegistrations, implementedInventory, shippedInventorySources, registrationPresent, withoutRegistration } from "./inventory.ts";
+export type { InventoryRegistration, InventoryRegistrationRef, InventoryPieceKind, InventorySources } from "./inventory.ts";
 
 export { generate } from "./generate.ts";
 export type {

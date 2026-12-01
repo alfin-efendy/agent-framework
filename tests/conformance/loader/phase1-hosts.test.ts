@@ -10,15 +10,21 @@
 // (`harness.<h>.installed`; Cursor, which has no pinned harness slot,
 // `operator.harness-provisioning`) and records no fact — never a pass. A present
 // host must pass; a host the operator declared provisioned that is absent is a
-// regression. The Codex portable-route decision runs for the pinned version, or is
-// honestly withheld on `harness.codex.version-pinned` while no version is pinned.
-// The per-leg report is written before any assertion.
+// regression; a host that resolves but whose version probe fails is `failed`,
+// naming the fact. Every spawn — the version probes first — runs in a scratch
+// environment constructed and validated beforehand (isolated homes and explicit
+// configuration homes under the work root, one explicit PATH). The Codex
+// portable-route decision (obtained from the decision-route registry) runs for the
+// pinned version, or is honestly withheld on `harness.codex.version-pinned` while no
+// version is pinned; a made decision is accepted only through the runner's
+// independent receipt. The per-leg report is written before any assertion.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  declaredItems,
   inventoryTag,
   isProvisioningItemId,
   parsePhase1Pins,
@@ -28,11 +34,15 @@ import {
   type InventoryItemName,
 } from "@afw/schemas";
 import {
+  PHASE1_DECISION_ROUTES,
   PHASE1_LIVE_LEGS,
+  absentItem,
   applyDeclaration,
   codexInstallRunReader,
   codexPortableExpectationsAt,
-  runCodexPortableConformance,
+  codexPortableRootTreeAt,
+  decisionRouteOf,
+  type CodexDecisionBroken,
   type CodexDecisionMade,
   type CodexDecisionUnsupported,
   type HostLegResult,
@@ -46,7 +56,8 @@ import { PLUGIN_SOURCE_DIR, REPO_ROOT, TARGETS_DIR, suiteDir, suiteRoot } from "
 
 const tag = (...items: InventoryItemName[]) => items.map((i) => inventoryTag(i)).join(" ");
 const results = new Map<string, HostLegResult>();
-let decision: CodexDecisionUnsupported | CodexDecisionMade | { status: "error"; reason: string } | undefined;
+let decision: CodexDecisionUnsupported | CodexDecisionBroken | CodexDecisionMade | { status: "error"; reason: string } | undefined;
+let declared = new Set<string>();
 let drift = { code: -1, out: "", err: "" };
 let reportPath = "";
 const BUDGET_MS = 1_800_000;
@@ -63,6 +74,7 @@ describe("Phase-1 live loader legs against the real hosts (absent host: unsuppor
     drift = await cli.exec(["build", "--check"]);
     const { workRoot } = resolveWorkRoot();
     const declaration = readProvisioningDeclaration(workRoot);
+    declared = new Set<string>(declaredItems(declaration));
     if (drift.code === 0) {
       for (const leg of PHASE1_LIVE_LEGS) {
         const key = `${leg.host}/${leg.leg}`;
@@ -74,14 +86,15 @@ describe("Phase-1 live loader legs against the real hosts (absent host: unsuppor
       }
       const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
       const pins = parsePhase1Pins(JSON.parse(readFileSync(join(REPO_ROOT, "scripts", "pins.json"), "utf8")));
-      decision = await runCodexPortableConformance({ repoRoot: REPO_ROOT, revision, pins, workRoot, targetRoot: join(TARGETS_DIR, "portable", "afw") })
+      const runPortableRoute = decisionRouteOf(PHASE1_DECISION_ROUTES, "codex-portable-install");
+      decision = await runPortableRoute({ repoRoot: REPO_ROOT, revision, pins, workRoot, targetRoot: join(TARGETS_DIR, "portable", "afw") })
         .catch((err: unknown) => ({ status: "error" as const, reason: (err as Error).message }));
     }
     const report = {
       suite: "phase1-loader-legs",
       recordedAt: new Date().toISOString(),
       driftCode: drift.code,
-      legs: [...results.values()].map((r) => ({ host: r.host, leg: r.leg, status: r.status, prerequisites: r.prerequisites, reason: r.reason, version: r.version, facts: r.facts })),
+      legs: [...results.values()].map((r) => ({ host: r.host, leg: r.leg, detection: r.detection, status: r.status, prerequisites: r.prerequisites, reason: r.reason, version: r.version, facts: r.facts })),
       codexPortableDecision: decision === undefined ? undefined : decision.status === "decided"
         ? { status: "decided", decision: decision.decision.decision, codexVersion: decision.decision.codexVersion, tests: decision.conformance.tests }
         : decision,
@@ -101,32 +114,56 @@ describe("Phase-1 live loader legs against the real hosts (absent host: unsuppor
     if (reportPath) console.log(`phase1-loader: report at ${reportPath}`);
   });
 
-  test(`${tag("hermes", "antigravity", "pi", "codex-native")} afw build --check reports no drift before any root is installed`, () => {
+  test("afw build --check reports no drift before any root is installed", () => {
     expect({ code: drift.code, err: drift.err }).toEqual({ code: 0, err: "" });
     expect(drift.out).toContain("no drift");
   });
 
+  // The expectation follows what the version probe established, and nothing else:
+  //   - absent  -> `unsupported` on exactly the leg's one provisioning item, no fact;
+  //   - broken  -> `failed`, naming the probe fact, no fact and no step run (only the
+  //                probe's evidence), never laundered into `unsupported` or `pass` —
+  //                unless the operator declared the host provisioned (a regression);
+  //   - present -> `pass` with every fact proven through the host.
+  // A leg with no detection (it threw) must pass, so it fails here.
   for (const leg of PHASE1_LIVE_LEGS) {
     const key = `${leg.host}/${leg.leg}`;
-    test(`${tag(leg.inventory)} ${key}: a present host passes every fact; an absent host is unsupported on exactly one named item`, () => {
+    test(`${tag(leg.inventory)} ${key}: a present host passes every fact; a broken host is failed naming its probe fact with nothing installed; an absent host is unsupported on exactly one named item`, () => {
       const result = results.get(key);
       expect(result).toBeDefined();
-      if (result!.status === "unsupported") {
-        expect(result!.prerequisites).toHaveLength(1);
-        expect(isProvisioningItemId(result!.prerequisites![0])).toBe(true);
-        expect(result!.reason).toContain(`unsupported (${result!.prerequisites![0]})`);
-        // No fact is ever claimed for an absent host.
-        expect(Object.values(result!.facts).some(Boolean)).toBe(false);
+      const item = absentItem(leg.harness);
+      const noFact = Object.values(result!.facts).some(Boolean) === false;
+      if (result!.detection === "absent") {
+        expect({ key, status: result!.status, prerequisites: result!.prerequisites }).toEqual({ key, status: "unsupported", prerequisites: [item] });
+        expect(isProvisioningItemId(item)).toBe(true);
+        expect(result!.reason).toContain(`unsupported (${item})`);
+        expect(noFact).toBe(true);
         return;
       }
-      expect({ key, status: result!.status, reason: result!.reason }).toEqual({ key, status: "pass", reason: "" });
+      if (result!.detection === "broken") {
+        const fact = result!.evidence["versionProbe"];
+        expect(typeof fact === "string" && fact.length > 0).toBe(true);
+        expect({ key, status: result!.status, prerequisites: result!.prerequisites, reason: result!.reason, evidence: Object.keys(result!.evidence), version: result!.version })
+          .toEqual({ key, status: "failed", prerequisites: undefined, reason: `failed (${item} resolves but is broken): ${String(fact)}`, evidence: ["versionProbe"], version: undefined });
+        expect(noFact).toBe(true);
+        // A host the operator declared provisioned may not be broken.
+        expect({ key, declaredButBroken: declared.has(item) }).toEqual({ key, declaredButBroken: false });
+        return;
+      }
+      expect({ key, detection: result!.detection, status: result!.status, reason: result!.reason }).toEqual({ key, detection: "present", status: "pass", reason: "" });
       expect(Object.values(result!.facts).every(Boolean)).toBe(true);
     });
   }
 
-  test(`${tag("codex-portable-install", "codex-native")} the Codex portable-route decision is made for the pinned version, or withheld on a named prerequisite (never not-applicable)`, () => {
+  test(`${tag("codex-portable-install")} the Codex portable-route decision is made for the pinned version, withheld on a named prerequisite (never not-applicable), or failed naming a broken Codex`, () => {
     expect(decision).toBeDefined();
     if (decision!.status === "error") throw new Error(decision!.reason);
+    if (decision!.status === "broken") {
+      expect(decision!.fact.length).toBeGreaterThan(0);
+      expect(decision!.reason).toBe(`failed (harness.codex.installed resolves but is broken): ${decision!.fact}`);
+      expect(declared.has("harness.codex.installed")).toBe(false);
+      return;
+    }
     if (decision!.status === "unsupported") {
       expect(decision!.prerequisites.length).toBeGreaterThan(0);
       expect(decision!.prerequisites.every(isProvisioningItemId)).toBe(true);
@@ -135,7 +172,11 @@ describe("Phase-1 live loader legs against the real hosts (absent host: unsuppor
     const made = decision as CodexDecisionMade;
     expect(parseCodexPortableDecision(made.decision)).toEqual(made.decision);
     expect(parseCodexPortableConformance(made.conformance)).toEqual(made.conformance);
-    const reader = codexInstallRunReader(resolveWorkRoot().workRoot, (revision) => codexPortableExpectationsAt(REPO_ROOT, revision));
+    const reader = codexInstallRunReader({
+      workRoot: resolveWorkRoot().workRoot,
+      expectedOf: (revision) => codexPortableExpectationsAt(REPO_ROOT, revision),
+      rootTreeOf: (revision) => codexPortableRootTreeAt(REPO_ROOT, revision),
+    });
     expect(reader(made.conformance.resultDigest)?.runId).toBe(made.record.runId);
   });
 });

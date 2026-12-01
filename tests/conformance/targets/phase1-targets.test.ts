@@ -8,7 +8,12 @@
 // committed Pi extension with a recording extension API); and each root's committed
 // MCP declaration is launched over a real stdio MCP client and answers `proof_ping`
 // with verified evidence. The public drift check covering these roots is asserted
-// in drift-check.test.ts and below.
+// in drift-check.test.ts and below. A test carries `[inventory:<item>]` only for the
+// item whose own piece it covers DIRECTLY (a hook binding exercised outside its host
+// is the emitter item, never the host loader item; the portable validator is the
+// portable item; the generic drift check carries no tag). The Python exercise needs a
+// Python 3 interpreter: without one it is reported `unsupported (tool.python3)`
+// (skipped), never failed and never passed.
 
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -23,6 +28,7 @@ import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-
 import { Cli } from "@afw/cli";
 import { workspaceWriteGrant } from "@afw/workflow";
 import { PLUGIN_SOURCE_DIR, TARGETS_DIR, connectStdioServer, suiteDir, type LaunchDeclaration } from "./helpers.ts";
+import { pythonTest } from "../../../packages/build/test/phase1-helpers.ts";
 
 const tag = (...items: InventoryItemName[]) => items.map((i) => inventoryTag(i)).join(" ");
 const ROOT = (id: string) => join(TARGETS_DIR, id, "afw");
@@ -72,7 +78,7 @@ describe("every committed Phase-1 root passes its validator", () => {
     ["codex", ["codex-native"]],
     ["hermes", ["hermes", "hermes-validator"]],
     ["pi", ["pi", "pi-validator"]],
-    ["portable", ["portable", "cursor-portable-install", "copilot-cli-portable-install"]],
+    ["portable", ["portable"]],
     ["opencode", ["opencode"]],
   ];
   for (const [id, items] of cases) {
@@ -82,7 +88,7 @@ describe("every committed Phase-1 root passes its validator", () => {
     });
   }
 
-  test(`${tag("hermes", "antigravity", "pi", "codex-native", "portable")} the public afw build --check covers and validates all six committed roots`, async () => {
+  test("the public afw build --check covers and validates all six committed roots", async () => {
     const dir = suiteDir("phase1-drift");
     const tempDir = join(dir, "tmp");
     mkdirSync(tempDir, { recursive: true });
@@ -100,7 +106,7 @@ describe("every committed Phase-1 root passes its validator", () => {
 });
 
 describe("the committed hook bindings enforce the shared rule", () => {
-  test(`${tag("codex-native", "codex-native-hook")} codex: an outside apply-patch gets exactly the strict deny object; an inside one gets silence`, () => {
+  test(`${tag("codex-native")} codex: an outside apply-patch gets exactly the strict deny object; an inside one gets silence`, () => {
     const adapter = join(ROOT("codex"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, outside } = pair("codex");
     const patch = (p: string) => `*** Begin Patch\n*** Add File: ${p}\n+x\n*** End Patch\n`;
@@ -111,7 +117,7 @@ describe("the committed hook bindings enforce the shared rule", () => {
     expect(runAdapter(adapter, { hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: { command: patch("ok.txt") }, cwd: worktree })).toBe("");
   });
 
-  test(`${tag("antigravity", "antigravity-loader")} antigravity: an outside write_file is denied, an inside one allowed`, () => {
+  test(`${tag("antigravity")} antigravity: an outside write_file is denied, an inside one allowed`, () => {
     const adapter = join(ROOT("antigravity"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, inside, outside } = pair("agy");
     expect(JSON.parse(runAdapter(adapter, { toolCall: { name: "write_file", args: { Path: outside } }, workspacePaths: [worktree] })).decision).toBe("deny");
@@ -132,7 +138,7 @@ describe("the committed hook bindings enforce the shared rule", () => {
     expect(JSON.parse(runAdapter(adapter, { tool_name: "Write", tool_input: { file_path: inside }, workspace_roots: [worktree] }))).toEqual({ permission: "allow" });
   });
 
-  test(`${tag("hermes", "hermes-loader")} hermes: the committed module registers path-object skills and blocks an outside write (Python)`, () => {
+  pythonTest(`${tag("hermes")} hermes: the committed module registers path-object skills and blocks an outside write (Python)`, (python) => {
     const { worktree, inside, outside } = pair("hermes");
     const harness = join(suiteDir("phase1-hermes-py"), "harness.py");
     writeFileSync(harness, `import importlib.util, json, pathlib, sys
@@ -153,7 +159,6 @@ hook = hooks["pre_tool_call"]
 print(json.dumps({"skills": skills, "outside": hook(tool_name="write_file", args={"path": sys.argv[2]}, task_id="t"),
                   "inside": hook(tool_name="write_file", args={"path": sys.argv[3]}, task_id="t")}))
 `, "utf8");
-    const python = process.platform === "win32" ? "python" : "python3";
     // Execute a scratch COPY (never the committed root in place) with bytecode writing
     // disabled, so no interpreter cache can land in the committed tree.
     const copy = join(suiteDir("phase1-hermes-copy"), "afw");
@@ -167,7 +172,7 @@ print(json.dumps({"skills": skills, "outside": hook(tool_name="write_file", args
     expect(out.inside).toBeNull();
   });
 
-  test(`${tag("pi", "pi-loader")} pi: the committed extension publishes its token and blocks an outside write`, async () => {
+  test(`${tag("pi")} pi: the committed extension publishes its token and blocks an outside write`, async () => {
     const pkg = readJson(join(ROOT("pi"), "package.json")) as { afw: { loaderToken: string }; pi: { extensions: string[] } };
     const mod = (await import(pathToFileURL(join(ROOT("pi"), pkg.pi.extensions[0]!.slice(2))).href)) as { default: (pi: unknown) => void };
     const commands: [string, string][] = [];

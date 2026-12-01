@@ -148,9 +148,11 @@ function readPublishedToken(home: string): string | undefined {
 
 /** Run `opencode --version` in an isolated env and classify presence/health. */
 async function probeVersion(home: string): Promise<VersionProbe> {
-  if (!hostBinaryPresent("opencode")) return { kind: "absent" };
+  // The isolated environment is constructed (and validated by spawnCollect) BEFORE
+  // the binary is resolved or probed: discovery never sees the operator's home.
   const env = { ...baseChildEnv(), ...isolatedHomeEnv(home) };
-  const r = await spawnCollect("opencode", ["--version"], { cwd: home, env, timeoutMs: 30_000 });
+  if (!hostBinaryPresent("opencode", env)) return { kind: "absent" };
+  const r = await spawnCollect("opencode", ["--version"], { cwd: home, env, timeoutMs: 30_000, harness: "opencode" });
   if (r.spawnError) return { kind: "broken", detail: `opencode --version could not be launched: ${r.stderr.slice(0, 200)}` };
   if (r.code !== 0) return { kind: "broken", detail: `opencode --version exited ${r.code}: ${(r.stderr || r.stdout).slice(0, 200)}` };
   const line = r.stdout.trim().split(/\r?\n/)[0] ?? "";
@@ -309,7 +311,7 @@ async function baselineLosingPublished(opts: { home: string; competitorRoot: str
     const run = await spawnCollect(
       "opencode",
       ["run", "--standalone", "--log-level", "warn", "--model", "local/coder", "--format", "json", "warm up the plugin"],
-      { cwd: opts.competitorRoot, env, timeoutMs: 150_000 },
+      { cwd: opts.competitorRoot, env, timeoutMs: 150_000, harness: "opencode" },
     );
     return { token: readPublishedToken(opts.home), code: run.spawnError || run.timedOut ? null : run.code };
   } finally {
@@ -365,7 +367,7 @@ export async function driveOpencode(): Promise<HostOutcome> {
     run = await spawnCollect(
       "opencode",
       ["run", "--standalone", "--print-logs", "--log-level", "info", "--model", "local/coder", "--format", "json", "Use the installed proof entrypoint if available and check its tools."],
-      { cwd: installedRoot, env, timeoutMs: 240_000 },
+      { cwd: installedRoot, env, timeoutMs: 240_000, harness: "opencode" },
     );
   } finally {
     await provider.stop();

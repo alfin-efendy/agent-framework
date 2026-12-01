@@ -4,7 +4,11 @@
 // offline validator, rejected by that validator on negative fixtures (mutated
 // copies made at test time), and its generated hook binding is exercised for real
 // (node on the generated adapter, Python on the Hermes module, the Pi extension
-// with a recording extension API).
+// with a recording extension API). A test carries `[inventory:<item>]` only for the
+// item whose own piece it covers DIRECTLY: a hook binding exercised outside its host
+// is the emitter item, never the host loader item; a portable-validator check is the
+// portable item. The Python exercise needs a Python 3 interpreter: without one it is
+// reported `unsupported (tool.python3)` (skipped), never failed and never passed.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -25,7 +29,7 @@ import {
   validateTarget,
 } from "../src/index.ts";
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
-import { pythonCommand, runAdapter, tag } from "./phase1-helpers.ts";
+import { PYTHON3_PREREQUISITE, fakeEnv, python3Prerequisite, pythonTest, runAdapter, tag } from "./phase1-helpers.ts";
 
 const temp = makeTempDir("phase1-emitters-");
 afterAll(() => temp.dispose());
@@ -91,7 +95,7 @@ describe("the Hermes native root", () => {
     expect(existsSync(join(root, "__init__.py"))).toBe(true);
   });
 
-  test(`${tag("hermes", "hermes-loader")} the module registers path-object skills and a hook that blocks an outside write (Python)`, () => {
+  pythonTest(`${tag("hermes")} the module registers path-object skills and a hook that blocks an outside write (Python)`, (python) => {
     const root = realRootOf("hermes");
     const { worktree, inside, outside } = worktreePair("hermes");
     const harness = join(temp.dir, "hermes-harness.py");
@@ -123,7 +127,7 @@ print(json.dumps({
     "read": hook(tool_name="read_file", args={"path": sys.argv[2]}, task_id="t1"),
 }))
 `, "utf8");
-    const run = spawnSync(pythonCommand(), ["-B", harness, root, outside, inside], {
+    const run = spawnSync(python, ["-B", harness, root, outside, inside], {
       encoding: "utf8", timeout: 60_000, env: { ...process.env, AFW_WORKTREE_ROOT: worktree, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" },
     });
     expect(run.stderr).toBe("");
@@ -136,6 +140,13 @@ print(json.dumps({
     expect((out["patch"] as { action: string }).action).toBe("block");
     expect(out["inside"]).toBeNull();
     expect(out["read"]).toBeNull();
+  });
+
+  test("without a Python 3 interpreter the Python exercise reports the named prerequisite tool.python3 (unsupported), never a failure or a pass", () => {
+    const none = join(temp.dir, "no-python");
+    mkdirSync(none, { recursive: true });
+    expect(python3Prerequisite(fakeEnv(none))).toEqual({ status: "unsupported", prerequisite: PYTHON3_PREREQUISITE });
+    expect(PYTHON3_PREREQUISITE).toBe("tool.python3");
   });
 
   test(`${tag("hermes-validator")} rejects a string skill path, a literal env value, a missing token and an unknown field`, () => {
@@ -175,7 +186,7 @@ describe("the Antigravity native root", () => {
     expect(hooks["afw"]!.PreToolUse[0]!.hooks[0]!.command).toBe("node ./hooks/deny-outside-worktree.mjs");
   });
 
-  test(`${tag("antigravity", "antigravity-loader")} the adapter denies an outside write_file (PascalCase args) and allows the rest`, () => {
+  test(`${tag("antigravity")} the adapter denies an outside write_file (PascalCase args) and allows the rest`, () => {
     const adapter = join(realRootOf("antigravity"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, inside, outside } = worktreePair("agy");
     const deny = JSON.parse(runAdapter(adapter, { toolCall: { name: "write_file", args: { Path: outside, Content: "x" } }, workspacePaths: [worktree] }));
@@ -198,7 +209,7 @@ describe("the Antigravity native root", () => {
 });
 
 describe("the Pi native root", () => {
-  test(`${tag("pi", "pi-loader")} the extension publishes the token, registers a rooted stdio server and blocks an outside write`, async () => {
+  test(`${tag("pi")} the extension publishes the token, registers a rooted stdio server and blocks an outside write`, async () => {
     const root = realRootOf("pi");
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { keywords: string[]; pi: { extensions: string[] }; afw: { loaderToken: string } };
     expect(pkg.keywords).toContain("pi-package");
@@ -254,7 +265,7 @@ describe("the native Codex root", () => {
     expect(mcp.mcpServers["sample-fixture-server"]!.cwd).toBe(".");
   });
 
-  test(`${tag("codex-native", "codex-native-hook")} the adapter answers an outside apply-patch with EXACTLY the strict deny object and stays silent otherwise`, () => {
+  test(`${tag("codex-native")} the adapter answers an outside apply-patch with EXACTLY the strict deny object and stays silent otherwise`, () => {
     const adapter = join(realRootOf("codex"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, outside } = worktreePair("codex");
     const patch = (path: string) => `*** Begin Patch\n*** Add File: ${path}\n+x\n*** End Patch\n`;
@@ -305,7 +316,7 @@ describe("the portable root's Copilot CLI and Cursor pieces", () => {
     expect(JSON.parse(runAdapter(join(root, CURSOR_HOOK_ADAPTER), { tool_name: "Write", tool_input: { file_path: inside }, workspace_roots: [worktree] }))).toEqual({ permission: "allow" });
   });
 
-  test(`${tag("portable", "copilot-cli-portable-install", "cursor-portable-install")} the portable validator rejects a Cursor hook on the Claude hook file and a broken Copilot hook file`, () => {
+  test(`${tag("portable")} the portable validator rejects a Cursor hook on the Claude hook file and a broken Copilot hook file`, () => {
     expect(errorsOf("portable", mutated("portable", (r) => editJson(join(r, CURSOR_MANIFEST), (v) => { v["hooks"] = "./hooks/hooks.json"; })))).toContain("Cursor's own hook file");
     expect(errorsOf("portable", mutated("portable", (r) => editJson(join(r, COPILOT_HOOKS_CONFIG), (v) => { delete v["version"]; })))).toContain("version 1");
     expect(errorsOf("portable", mutated("portable", (r) => editJson(join(r, CURSOR_MANIFEST), (v) => {

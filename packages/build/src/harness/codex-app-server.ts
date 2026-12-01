@@ -7,6 +7,7 @@
 // No model is called and no account is needed for these methods.
 
 import { startLineChild, type LineChild } from "./process.ts";
+import { assertHarnessIsolation } from "./scratch-env.ts";
 
 /** A JSON-RPC error returned by the app server. */
 export class CodexRpcError extends Error {
@@ -75,9 +76,11 @@ export class CodexAppServer {
    */
   static async open(opts: { command?: string; cwd: string; env: Readonly<Record<string, string>>; timeoutMs?: number; clientName?: string }): Promise<CodexAppServer | undefined> {
     // The client writes host configuration (hook trust); it only ever runs against
-    // an explicitly named, isolated Codex home.
-    if (!opts.env["CODEX_HOME"]) throw new Error("CODEX_HOME must name an isolated Codex home before the app server is opened");
-    const child = startLineChild(opts.command ?? "codex", ["app-server"], { cwd: opts.cwd, env: opts.env });
+    // a PROVEN isolated Codex home (the scratch environment is validated before the
+    // server starts; a refusal throws `HarnessIsolationError`).
+    const command = opts.command ?? "codex";
+    assertHarnessIsolation(opts.env, { harness: "codex", command, cwd: opts.cwd });
+    const child = startLineChild(command, ["app-server"], { cwd: opts.cwd, env: opts.env, harness: "codex" });
     if (!child) return undefined;
     const server = new CodexAppServer(child, opts.timeoutMs ?? 60_000);
     try {

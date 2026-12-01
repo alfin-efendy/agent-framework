@@ -251,10 +251,12 @@ function correlateHookDenial(parsed: ParsedStream, sentinel: string): { writes: 
 
 /** Run `claude --version` in an isolated env and classify presence/health. */
 async function probeVersion(home: string): Promise<VersionProbe> {
-  if (!hostBinaryPresent("claude")) return { kind: "absent" };
+  // The isolated environment is constructed (and validated by spawnCollect) BEFORE
+  // the binary is resolved or probed: discovery never sees the operator's home.
   const env = { ...baseChildEnv(), ...isolatedHomeEnv(home), CLAUDE_CONFIG_DIR: join(home, "config") };
   mkdirSync(env["CLAUDE_CONFIG_DIR"]!, { recursive: true });
-  const r = await spawnCollect("claude", ["--version"], { cwd: home, env, timeoutMs: 30_000 });
+  if (!hostBinaryPresent("claude", env)) return { kind: "absent" };
+  const r = await spawnCollect("claude", ["--version"], { cwd: home, env, timeoutMs: 30_000, harness: "claude" });
   if (r.spawnError) return { kind: "broken", detail: `claude --version could not be launched: ${r.stderr.slice(0, 200)}` };
   if (r.code !== 0) return { kind: "broken", detail: `claude --version exited ${r.code}: ${(r.stderr || r.stdout).slice(0, 200)}` };
   const line = r.stdout.trim().split(/\r?\n/)[0] ?? "";
@@ -326,7 +328,7 @@ async function baselineCompetitorSelected(opts: {
     const run = await spawnCollect(
       "claude",
       ["-p", "Load the proof entrypoint.", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"],
-      { cwd: opts.home, env, timeoutMs: 120_000 },
+      { cwd: opts.home, env, timeoutMs: 120_000, harness: "claude" },
     );
     if (run.spawnError || run.timedOut || run.code !== 0) {
       return { ok: false, detail: `baseline run did not complete cleanly (code=${run.code}, timedOut=${run.timedOut})` };
@@ -404,7 +406,7 @@ export async function driveClaude(): Promise<HostOutcome> {
     run = await spawnCollect(
       "claude",
       claudeArgs("Use the installed afw:proof skill once on proof-input.txt and return its checked line count.", [installedRoot]),
-      { cwd: installedRoot, env, timeoutMs: 240_000 },
+      { cwd: installedRoot, env, timeoutMs: 240_000, harness: "claude" },
     );
   } finally {
     await provider.stop();

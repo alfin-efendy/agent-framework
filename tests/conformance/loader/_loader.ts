@@ -25,6 +25,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFi
 import { dirname, join } from "node:path";
 import { repoRoot, resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { acpGenericTemplate, claudeCliTemplate, codexExecTemplate } from "@afw/workflow";
+import { assertHarnessIsolation, harnessPathOf, resolveCommand, type HarnessKind } from "@afw/build";
 import type { ScriptedTurn } from "./provider.ts";
 
 /** The resolved repository root (physical path). */
@@ -160,9 +161,12 @@ const WORK_ROOT_ENV_KEYS = ["AFW_WORK_ROOT", "AFW_FORBIDDEN_NAMES_FILE"];
 export function baseChildEnv(overrides: Record<string, string> = {}): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined) continue;
+    if (value === undefined || key.toUpperCase() === "PATH") continue;
     if (ALLOWED_ENV_KEYS.has(key.toUpperCase())) env[key] = value;
   }
+  // ONE explicit PATH (the absolute entries of the operator's PATH): the host is
+  // resolved on it and only on it, never on an implicit fallback.
+  env["PATH"] = harnessPathOf(process.env);
   for (const key of WORK_ROOT_ENV_KEYS) {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
@@ -357,13 +361,13 @@ export function opencodeStorageKey(pluginId: string, storageKey: string): string
   return `plugin:${encoded}:${storageKey}`;
 }
 
-/** True when a host binary resolves on PATH (present), so absence is distinguishable from a broken probe. */
-export function hostBinaryPresent(command: string): boolean {
-  try {
-    return Bun.which(command) !== null;
-  } catch {
-    return false;
-  }
+/**
+ * True when a host binary resolves on the PATH of the (isolated) environment it will
+ * run in — never on the parent's PATH — so absence is distinguishable from a broken
+ * probe.
+ */
+export function hostBinaryPresent(command: string, env: Record<string, string>): boolean {
+  return resolveCommand(command, env) !== undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -471,17 +475,32 @@ function winQuote(arg: string): string {
 }
 
 /**
- * Spawn a child, capture stdout/stderr, and kill the WHOLE process tree on timeout
- * or completion (so a host's background server never lingers). On Windows the binary
- * is launched through `cmd.exe` with every argument quoted (a `.cmd` shim needs the
- * shell, and spaced install paths must survive), and the tree is killed with
- * `taskkill /T /F`; elsewhere the process group is spawned detached and signalled.
+ * Spawn a host child, capture stdout/stderr, and kill the WHOLE process tree on
+ * timeout or completion (so a host's background server never lingers). BEFORE
+ * anything starts — the `--version` probe included — the environment must prove
+ * isolation (`assertHarnessIsolation`: every home variable and the host's own
+ * configuration home inside the work root and outside the operator's profile, one
+ * explicit PATH, a working directory inside the work root); a refusal rejects with
+ * `HarnessIsolationError`. The host is resolved on that PATH only. On Windows the
+ * resolved binary is launched through `cmd.exe` with every argument quoted (a `.cmd`
+ * shim needs the shell, and spaced install paths must survive), and the tree is
+ * killed with `taskkill /T /F`; elsewhere the process group is spawned detached and
+ * signalled.
  */
 export function spawnCollect(
   command: string,
   args: string[],
-  opts: { cwd: string; env: Record<string, string>; timeoutMs: number; stdin?: string },
+  opts: { cwd: string; env: Record<string, string>; timeoutMs: number; stdin?: string; harness?: HarnessKind },
 ): Promise<SpawnResult> {
+  try {
+    assertHarnessIsolation(opts.env, { command, cwd: opts.cwd, harness: opts.harness });
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  const resolved = resolveCommand(command, opts.env);
+  if (!resolved) {
+    return Promise.resolve({ code: null, stdout: "", stderr: `${command}: not found on the scratch PATH`, timedOut: false, spawnError: true });
+  }
   return new Promise<SpawnResult>((resolve) => {
     const onWindows = process.platform === "win32";
     // Pin PWD to the real working directory: a host that reads PWD (rather than the
@@ -498,10 +517,10 @@ export function spawnCollect(
       // On Windows pass one pre-quoted command line through the shell; elsewhere
       // pass the argv array directly so no quoting is needed.
       if (onWindows) {
-        const line = [command, ...args].map(winQuote).join(" ");
+        const line = [resolved, ...args].map(winQuote).join(" ");
         child = spawn(line, [], spawnOpts);
       } else {
-        child = spawn(command, args, spawnOpts);
+        child = spawn(resolved, args, spawnOpts);
       }
     } catch (err) {
       resolve({ code: null, stdout: "", stderr: String((err as Error).message), timedOut: false, spawnError: true });

@@ -21,6 +21,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { parse, stringify } from "yaml";
 import { HERMES_MCP_DECLARATION } from "../emitters/hermes.ts";
 import { runProcess } from "../harness/process.ts";
+import { HarnessIsolationError, isolatedPathProblems } from "../harness/scratch-env.ts";
 
 /** The result of a Hermes install into an isolated home. */
 export interface HermesInstallReceipt {
@@ -32,6 +33,9 @@ export interface HermesInstallReceipt {
 
 /** Copy, enable and register the MCP servers of a Hermes root under `hermesHome`. */
 export function installIntoHermes(opts: { readonly targetRoot: string; readonly hermesHome: string; readonly pluginId: string }): HermesInstallReceipt {
+  // The install writes the Hermes home's config: it must be an isolated scratch home.
+  const problems = isolatedPathProblems("HERMES_HOME", opts.hermesHome);
+  if (problems.length > 0) throw new HarnessIsolationError(problems);
   const installedRoot = join(opts.hermesHome, "plugins", opts.pluginId);
   mkdirSync(join(opts.hermesHome, "plugins"), { recursive: true });
   cpSync(opts.targetRoot, installedRoot, { recursive: true, filter: (src) => src.split(/[\\/]/).pop() !== "node_modules" });
@@ -99,14 +103,14 @@ export function interpretHermesValidate(code: number | null, stdout: string): Ex
 
 /** Run the host's install scanner (through its plugin validation) over a root. */
 export async function runHermesInstallScanner(opts: { readonly root: string; readonly env: Readonly<Record<string, string>>; readonly cwd: string; readonly command?: string }): Promise<HermesScanOutcome> {
-  const result = await runProcess(opts.command ?? "hermes", ["plugins", "validate", opts.root, "--json"], { cwd: opts.cwd, env: opts.env, timeoutMs: 300_000 });
+  const result = await runProcess(opts.command ?? "hermes", ["plugins", "validate", opts.root, "--json"], { cwd: opts.cwd, env: opts.env, timeoutMs: 300_000, harness: "hermes" });
   if (result.spawnError) return { status: "absent" };
   return interpretHermesValidate(result.code, result.stdout);
 }
 
 /** Run the host's plugin doctor (real discovery, manifest parse and `register(ctx)`). */
 export async function runHermesDoctor(opts: { readonly root: string; readonly env: Readonly<Record<string, string>>; readonly cwd: string; readonly command?: string }): Promise<{ status: "absent" } | { status: "ok" | "failed"; code: number | null; output: string }> {
-  const result = await runProcess(opts.command ?? "hermes", ["plugins", "doctor", opts.root, "--ci"], { cwd: opts.cwd, env: opts.env, timeoutMs: 300_000 });
+  const result = await runProcess(opts.command ?? "hermes", ["plugins", "doctor", opts.root, "--ci"], { cwd: opts.cwd, env: opts.env, timeoutMs: 300_000, harness: "hermes" });
   if (result.spawnError) return { status: "absent" };
   return { status: result.code === 0 ? "ok" : "failed", code: result.code, output: (result.stdout + result.stderr).slice(0, 4000) };
 }

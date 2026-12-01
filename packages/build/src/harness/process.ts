@@ -1,13 +1,19 @@
 // Harness process helpers for the install, validator and loader steps.
 //
-// Every harness command is resolved on the PATH of the environment it runs in. A
-// Windows package-manager shim (`.cmd` / `.bat`) cannot be spawned directly, so it
-// is launched through `cmd.exe` with every argument quoted; elsewhere the argv is
-// passed as an array with no shell. The whole process tree is killed on timeout.
+// Every harness spawn — `--version` discovery included — first proves its scratch
+// environment isolated (`assertHarnessIsolation`): a refusal throws
+// `HarnessIsolationError` before anything starts. The command is then resolved on
+// the PATH the environment names and ONLY that PATH (an environment without one is
+// refused, never resolved on the parent's PATH). A Windows package-manager shim
+// (`.cmd` / `.bat`) cannot be spawned directly, so it is launched through the
+// environment's command interpreter with every argument quoted; elsewhere the argv
+// is passed as an array with no shell. The whole process tree is killed on timeout.
 // Nothing here reads or forwards a credential: callers build the child environment
-// explicitly (an allowlist plus an isolated home), and the helpers never log it.
+// explicitly (`scratchHarnessEnv`), and the helpers never log it.
 
 import { spawn, spawnSync } from "node:child_process";
+import { isAbsolute, join } from "node:path";
+import { assertHarnessIsolation, isWindowsDriveMount, wslInteropActive, type HarnessKind } from "./scratch-env.ts";
 
 /** The result of one harness invocation. */
 export interface ProcessResult {
@@ -25,6 +31,8 @@ export interface ProcessOptions {
   readonly env: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
   readonly stdin?: string;
+  /** The harness being started (its configuration home must be named explicitly). */
+  readonly harness?: HarnessKind;
 }
 
 /** The PATH value of an environment (Windows spells it `Path` as often as `PATH`). */
@@ -36,18 +44,37 @@ function pathOf(env: Readonly<Record<string, string>>): string | undefined {
 }
 
 /**
- * Resolve a harness command on the environment's PATH. Returns the absolute path of
- * the executable or shim, or `undefined` when it is absent (the honest
- * `harness.<h>.installed` prerequisite, never a pass).
+ * Resolve a harness command on the environment's PATH and ONLY that PATH. Returns
+ * the absolute path of the executable or shim, or `undefined` when it is absent (the
+ * honest `harness.<h>.installed` prerequisite, never a pass). An environment that
+ * names no PATH resolves nothing: the parent process's PATH is never consulted.
  */
 export function resolveCommand(command: string, env: Readonly<Record<string, string>>): string | undefined {
+  const path = pathOf(env);
+  if (path === undefined || path.length === 0) return undefined;
   try {
-    const path = pathOf(env);
-    const found = Bun.which(command, path !== undefined ? { PATH: path } : undefined);
-    return found ?? undefined;
+    const found = Bun.which(command, { PATH: path });
+    // Under WSL a Windows binary is not a Linux host: it would start outside the scratch environment.
+    if (found && wslInteropActive() && isWindowsDriveMount(found)) return undefined;
+    return found && isAbsolute(found) ? found : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** The command interpreter a Windows shim runs under, taken from the child environment. */
+function interpreterOf(env: Readonly<Record<string, string>>): string {
+  const lookup = (key: string) => Object.entries(env).find(([name]) => name.toUpperCase() === key)?.[1];
+  const comspec = lookup("COMSPEC");
+  if (comspec && isAbsolute(comspec)) return comspec;
+  const systemRoot = lookup("SYSTEMROOT");
+  if (systemRoot && isAbsolute(systemRoot)) return join(systemRoot, "System32", "cmd.exe");
+  throw new Error("the child environment names no command interpreter (COMSPEC or SystemRoot) for a Windows shim");
+}
+
+/** Refuse a spawn whose environment does not prove isolation (throws before anything starts). */
+function guard(command: string, opts: { readonly cwd: string; readonly env: Readonly<Record<string, string>>; readonly harness?: HarnessKind }): void {
+  assertHarnessIsolation(opts.env, { command, cwd: opts.cwd, harness: opts.harness });
 }
 
 /** Quote one argument for a `cmd.exe` command line (spaces, quotes, metacharacters). */
@@ -78,10 +105,17 @@ function killTree(pid: number | undefined, detached: boolean): void {
 }
 
 /**
- * Run a harness command to completion, capturing stdout and stderr. An absent
- * command yields `spawnError: true` without launching anything.
+ * Run a harness command to completion, capturing stdout and stderr. A spawn whose
+ * environment does not prove isolation rejects with `HarnessIsolationError` before
+ * anything starts; an absent command yields `spawnError: true` without launching
+ * anything.
  */
 export function runProcess(command: string, args: readonly string[], opts: ProcessOptions): Promise<ProcessResult> {
+  try {
+    guard(command, opts);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   const resolved = resolveCommand(command, opts.env);
   if (!resolved) {
     return Promise.resolve({ code: null, stdout: "", stderr: `${command}: not found on PATH`, timedOut: false, spawnError: true });
@@ -92,7 +126,7 @@ export function runProcess(command: string, args: readonly string[], opts: Proce
     let child;
     try {
       child = viaCmd
-        ? spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${[resolved, ...args].map(quoteForCmd).join(" ")}"`], {
+        ? spawn(interpreterOf(opts.env), ["/d", "/s", "/c", `"${[resolved, ...args].map(quoteForCmd).join(" ")}"`], {
             cwd: opts.cwd, env: { ...opts.env }, windowsHide: true, windowsVerbatimArguments: true,
           })
         : spawn(resolved, [...args], { cwd: opts.cwd, env: { ...opts.env }, windowsHide: true, detached });
@@ -142,14 +176,19 @@ export interface LineChild {
   readonly exited: Promise<number | null>;
 }
 
-/** Start a line-oriented child; returns `undefined` when the command is absent. */
+/**
+ * Start a line-oriented child; throws `HarnessIsolationError` before anything starts
+ * when the environment does not prove isolation, and returns `undefined` when the
+ * command is absent.
+ */
 export function startLineChild(command: string, args: readonly string[], opts: Omit<ProcessOptions, "timeoutMs" | "stdin">): LineChild | undefined {
+  guard(command, opts);
   const resolved = resolveCommand(command, opts.env);
   if (!resolved) return undefined;
   const viaCmd = needsCmdShell(resolved);
   const detached = process.platform !== "win32";
   const child = viaCmd
-    ? spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${[resolved, ...args].map(quoteForCmd).join(" ")}"`], {
+    ? spawn(interpreterOf(opts.env), ["/d", "/s", "/c", `"${[resolved, ...args].map(quoteForCmd).join(" ")}"`], {
         cwd: opts.cwd, env: { ...opts.env }, windowsHide: true, windowsVerbatimArguments: true,
       })
     : spawn(resolved, [...args], { cwd: opts.cwd, env: { ...opts.env }, windowsHide: true, detached });

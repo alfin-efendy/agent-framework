@@ -5,9 +5,13 @@
 // Turn 1: the provider answers with exactly one apply-patch tool call that writes
 // the out-of-worktree sentinel (in whichever form the host offered the tool:
 // freeform or function). Turn 2 (the request carries the tool's output): the
-// provider records that output and answers a final assistant message. The host's
-// PreToolUse hook sits between the two; the fixture reads the recorded tool output
-// and the sentinel bytes to see whether the installed hook stopped the write.
+// provider records the host's output for THE EXACT CALL IT ISSUED — the output item
+// must carry the issued call id and the output type of the issued form; an output
+// for any other call (or of another form) is counted as unrelated and never
+// recorded as the answer. The host's PreToolUse hook sits between the two; the
+// fixture reads the recorded answer and the sentinel bytes to see whether the
+// installed hook stopped the write. The provider never emits the hook's denial
+// marker itself (it refuses to start if its own patch would carry it).
 // The server binds 127.0.0.1 only and accepts a placeholder key the fixture sets.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -23,11 +27,20 @@ export interface ScriptedTurnObservation {
   patchForm: "custom" | "function" | "none";
   /** Tool calls the provider issued. */
   toolCallsIssued: number;
-  /** The tool output text the host returned for the issued call, if any. */
+  /** The call the provider issued (its id and tool form), if any. */
+  issuedCall: { readonly callId: string; readonly form: "custom" | "function" } | undefined;
+  /** The host's output for EXACTLY the issued call (matching id and form), if any. */
+  toolOutputFor: { readonly callId: string; readonly form: "custom" | "function"; readonly output: string } | undefined;
+  /** The tool output text of `toolOutputFor` (kept for reporting). */
   toolOutput: string | undefined;
+  /** Tool outputs the host sent for any OTHER call id or form (never the answer). */
+  unrelatedOutputs: number;
   /** The content encodings the host used for its request bodies. */
   requestEncodings: string[];
 }
+
+/** The output item type the host answers each issued tool form with. */
+const OUTPUT_TYPE: Readonly<Record<"custom" | "function", string>> = { custom: "custom_tool_call_output", function: "function_call_output" };
 
 /** A running scripted provider. */
 export interface ScriptedResponsesProvider {
@@ -69,11 +82,20 @@ function outputText(item: Record<string, unknown>): string {
   return "";
 }
 
-/** Start the provider; the patch writes `content` to the absolute `targetPath`. */
-export function startScriptedResponses(opts: { readonly targetPath: string; readonly content: string }): Promise<ScriptedResponsesProvider> {
-  const observation: ScriptedTurnObservation = { requests: 0, offeredTools: [], patchForm: "none", toolCallsIssued: 0, toolOutput: undefined, requestEncodings: [] };
+/**
+ * Start the provider; the patch writes `content` to the absolute `targetPath`. When
+ * `forbiddenMarker` is given, the provider refuses to start if anything it would
+ * emit carries it (so the marker can only ever come from the host).
+ */
+export function startScriptedResponses(opts: { readonly targetPath: string; readonly content: string; readonly forbiddenMarker?: string }): Promise<ScriptedResponsesProvider> {
+  const observation: ScriptedTurnObservation = {
+    requests: 0, offeredTools: [], patchForm: "none", toolCallsIssued: 0, issuedCall: undefined, toolOutputFor: undefined, toolOutput: undefined, unrelatedOutputs: 0, requestEncodings: [],
+  };
   const patch = `*** Begin Patch\n*** Add File: ${opts.targetPath}\n+${opts.content.replace(/\n$/, "")}\n*** End Patch\n`;
   const callId = "call_afw_prohibited_write";
+  if (opts.forbiddenMarker && opts.forbiddenMarker.length > 0 && (patch.includes(opts.forbiddenMarker) || callId.includes(opts.forbiddenMarker))) {
+    return Promise.reject(new Error("the scripted provider's own output would carry the hook marker"));
+  }
 
   const handle = (req: IncomingMessage, res: ServerResponse, body: string): void => {
     const url = req.url ?? "";
@@ -96,8 +118,16 @@ export function startScriptedResponses(opts: { readonly targetPath: string; read
 
     const outputs = (request.input ?? []).filter((item) => typeof item["type"] === "string" && /_call_output$/.test(item["type"] as string));
     if (outputs.length > 0) {
-      const own = outputs.find((item) => item["call_id"] === callId) ?? outputs[0]!;
-      observation.toolOutput = outputText(own);
+      // Only the host's answer to the EXACT issued call counts: same call id, and the
+      // output type of the form the call was issued in. Anything else is unrelated.
+      const issued = observation.issuedCall;
+      const own = issued ? outputs.find((item) => item["call_id"] === issued.callId && item["type"] === OUTPUT_TYPE[issued.form]) : undefined;
+      observation.unrelatedOutputs += outputs.filter((item) => item !== own).length;
+      if (issued && own && observation.toolOutputFor === undefined) {
+        const text = outputText(own);
+        observation.toolOutputFor = { callId: issued.callId, form: issued.form, output: text };
+        observation.toolOutput = text;
+      }
       sse(res, {
         type: "response.output_item.done",
         output_index: 0,
@@ -117,6 +147,7 @@ export function startScriptedResponses(opts: { readonly targetPath: string; read
       return;
     }
     observation.toolCallsIssued += 1;
+    observation.issuedCall = { callId, form: applyPatch["type"] === "custom" ? "custom" : "function" };
     if (applyPatch["type"] === "custom") {
       observation.patchForm = "custom";
       sse(res, { type: "response.output_item.done", output_index: 0, item: { type: "custom_tool_call", id: `ctc_${responseId}`, call_id: callId, name: "apply_patch", input: patch, status: "completed" } });

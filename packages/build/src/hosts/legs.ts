@@ -2,22 +2,27 @@
 // runner today (Hermes, Antigravity, Pi, Cursor, Copilot CLI), plus the registry of
 // every Phase-1 live leg and the inventory item each one evidences.
 //
-// Each leg installs the committed root into an isolated home and observes it
-// through the host's OWN surfaces (its validator, doctor, scanner, command list or
-// plugin list). A fact that needs a host turn this revision does not drive stays
-// `false`, so a present host never reports `pass` on an unproven fact; an absent
-// host is `unsupported` naming exactly one provisioning item.
+// Each leg constructs and VALIDATES a scratch environment under the work root
+// (`scratchHarnessEnv`: every home variable and the harness's own configuration
+// home redirected inside a fresh leg home, one explicit PATH) BEFORE its first
+// spawn — the `--version` probe included — installs the committed root into that
+// home through the registered step (`steps.ts`) and observes it through the host's
+// OWN surfaces (its validator, doctor, scanner, command list or plugin list). A fact
+// that needs a host turn this revision does not drive stays `false`, so a present
+// host never reports `pass` on an unproven fact; an absent host is `unsupported`
+// naming exactly one provisioning item; a host that resolves but whose version
+// probe fails is `failed`, naming the failed fact.
 
 import { cpSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HarnessId, InventoryItemName } from "@afw/schemas";
+import { HARNESS_IDS, type HarnessId, type InventoryItemName } from "@afw/schemas";
 import { PI_TOKEN_COMMAND } from "../emitters/pi.ts";
-import { harnessBaseEnv, isolatedHarnessHome, isolatedUserHome } from "../harness/env.ts";
+import { isolatedUserHome } from "../harness/env.ts";
 import { runProcess, startLineChild } from "../harness/process.ts";
-import { installIntoHermes, runHermesDoctor, runHermesInstallScanner } from "../installs/hermes.ts";
-import { installIntoAntigravity, installIntoCopilot, installIntoCursor, installIntoPi, runAntigravityValidate } from "../installs/portable-hosts.ts";
+import { scratchHarnessEnv, type HarnessKind } from "../harness/scratch-env.ts";
+import { PHASE1_STEPS, stepOf, type StepRegistry } from "../steps.ts";
 import { codexLoaderLeg } from "./codex.ts";
-import { absentItem, classifyRan, detectHost, unsupportedLeg, type HostLegResult } from "./types.ts";
+import { absentItem, classifyRan, detectHost, notPresentLeg, type HostLegResult } from "./types.ts";
 
 /** Options every leg receives. */
 export interface LegOptions {
@@ -26,6 +31,8 @@ export interface LegOptions {
   /** A fresh directory under the work root for this leg. */
   readonly scratchDir: string;
   readonly sourceEnv?: NodeJS.ProcessEnv;
+  /** The step registry the leg drives (defaults to the shipped `PHASE1_STEPS`). */
+  readonly steps?: StepRegistry;
 }
 
 function copyInto(targetRoot: string, dest: string): string {
@@ -33,8 +40,11 @@ function copyInto(targetRoot: string, dest: string): string {
   return dest;
 }
 
-function legEnv(home: string, sourceEnv: NodeJS.ProcessEnv, extra: Record<string, string> = {}): Record<string, string> {
-  return harnessBaseEnv({ ...isolatedHarnessHome(home), ...extra }, sourceEnv);
+/** A fresh leg home under the scratch directory and its validated scratch environment. */
+function legHome(opts: LegOptions, label: string, harness: HarnessKind): { home: string; env: Record<string, string> } {
+  mkdirSync(opts.scratchDir, { recursive: true });
+  const home = mkdtempSync(join(opts.scratchDir, `${label} `));
+  return { home, env: scratchHarnessEnv({ harness, home, sourceEnv: opts.sourceEnv ?? process.env }) };
 }
 
 function tokenOf(file: string, read: (json: Record<string, unknown>) => unknown): string | undefined {
@@ -49,21 +59,28 @@ function tokenOf(file: string, read: (json: Record<string, unknown>) => unknown)
 /** Facts no turn-driven proof exists for in these legs this revision. */
 const TURN_FACT = "hookEnforcedInHostTurn";
 
+/**
+ * The pinned harness id of the Cursor agent CLI, once the contract gives Cursor a
+ * harness slot; until then its live provisioning is an operator item.
+ */
+export function cursorHarnessId(): HarnessId | undefined {
+  return (HARNESS_IDS as readonly string[]).includes("cursor") ? ("cursor" as HarnessId) : undefined;
+}
+
 // ---- Hermes ------------------------------------------------------------------------
 
 /** Hermes loader leg: install, enable and run the host's plugin doctor (real register(ctx)). */
 export async function hermesLoaderLeg(opts: LegOptions): Promise<HostLegResult> {
   const facts = ["installed", "registeredByHost", TURN_FACT];
   const target = "targets/hermes/afw";
-  const sourceEnv = opts.sourceEnv ?? process.env;
-  const home = mkdtempSync(join(opts.scratchDir, "hermes home "));
-  const env = legEnv(home, sourceEnv, { HERMES_HOME: join(home, "hermes") });
-  const detected = await detectHost("hermes", env, home);
-  if (!detected.present) return unsupportedLeg("hermes", "loader", target, absentItem("hermes"), facts, "install the pinned Hermes CLI (scripts/pins.json harnesses.hermes)");
-  const receipt = installIntoHermes({ targetRoot: join(opts.targetsDir, "hermes", "afw"), hermesHome: env["HERMES_HOME"]!, pluginId: "afw" });
-  const doctor = await runHermesDoctor({ root: receipt.installedRoot, env, cwd: home });
+  const steps = stepOf(opts.steps ?? PHASE1_STEPS, "hermes-loader");
+  const { home, env } = legHome(opts, "hermes home", "hermes");
+  const detected = await detectHost("hermes", env, home, { harness: "hermes" });
+  if (detected.status !== "present") return notPresentLeg(detected, "hermes", "loader", target, absentItem("hermes"), facts, "install the pinned Hermes CLI (scripts/pins.json harnesses.hermes)");
+  const receipt = steps.install({ targetRoot: join(opts.targetsDir, "hermes", "afw"), hermesHome: env["HERMES_HOME"]!, pluginId: "afw" });
+  const doctor = await steps.doctor({ root: receipt.installedRoot, env, cwd: home });
   return classifyRan({
-    host: "hermes", leg: "loader", target, status: "failed", reason: "", version: detected.version ?? "",
+    host: "hermes", leg: "loader", target, status: "failed", reason: "", version: detected.version,
     facts: { installed: true, registeredByHost: doctor.status === "ok", [TURN_FACT]: false },
     evidence: { enabled: receipt.enabled, mcpServers: receipt.mcpServers, doctor: doctor.status },
   });
@@ -72,13 +89,13 @@ export async function hermesLoaderLeg(opts: LegOptions): Promise<HostLegResult> 
 /** Hermes install-scanner leg: the host's own install scan over the committed root. */
 export async function hermesScannerLeg(opts: LegOptions): Promise<HostLegResult> {
   const target = "targets/hermes/afw";
-  const home = mkdtempSync(join(opts.scratchDir, "hermes scan "));
-  const env = legEnv(home, opts.sourceEnv ?? process.env, { HERMES_HOME: join(home, "hermes") });
-  const detected = await detectHost("hermes", env, home);
-  if (!detected.present) return unsupportedLeg("hermes", "install-scanner", target, absentItem("hermes"), ["scanClean"], "install the pinned Hermes CLI (scripts/pins.json harnesses.hermes)");
-  const scan = await runHermesInstallScanner({ root: copyInto(join(opts.targetsDir, "hermes", "afw"), join(home, "afw")), env, cwd: home });
+  const steps = stepOf(opts.steps ?? PHASE1_STEPS, "hermes-install-scanner");
+  const { home, env } = legHome(opts, "hermes scan", "hermes");
+  const detected = await detectHost("hermes", env, home, { harness: "hermes" });
+  if (detected.status !== "present") return notPresentLeg(detected, "hermes", "install-scanner", target, absentItem("hermes"), ["scanClean"], "install the pinned Hermes CLI (scripts/pins.json harnesses.hermes)");
+  const scan = await steps.scan({ root: copyInto(join(opts.targetsDir, "hermes", "afw"), join(home, "afw")), env, cwd: home });
   return classifyRan({
-    host: "hermes", leg: "install-scanner", target, status: "failed", reason: scan.status === "rejected" ? scan.reason : "", version: detected.version ?? "",
+    host: "hermes", leg: "install-scanner", target, status: "failed", reason: scan.status === "rejected" ? scan.reason : "", version: detected.version,
     facts: { scanClean: scan.status === "clean" }, evidence: { scan: scan.status },
   });
 }
@@ -89,15 +106,15 @@ export async function hermesScannerLeg(opts: LegOptions): Promise<HostLegResult>
 export async function antigravityLoaderLeg(opts: LegOptions): Promise<HostLegResult> {
   const facts = ["validatedByHost", "installed", TURN_FACT];
   const target = "targets/antigravity/afw";
-  const home = mkdtempSync(join(opts.scratchDir, "antigravity home "));
-  const env = legEnv(home, opts.sourceEnv ?? process.env);
-  const detected = await detectHost("agy", env, home);
-  if (!detected.present) return unsupportedLeg("antigravity", "loader", target, absentItem("agy"), facts, "install the pinned Antigravity CLI (scripts/pins.json harnesses.agy)");
+  const steps = stepOf(opts.steps ?? PHASE1_STEPS, "antigravity-loader");
+  const { home, env } = legHome(opts, "antigravity home", "agy");
+  const detected = await detectHost("agy", env, home, { harness: "agy" });
+  if (detected.status !== "present") return notPresentLeg(detected, "antigravity", "loader", target, absentItem("agy"), facts, "install the pinned Antigravity CLI (scripts/pins.json harnesses.agy)");
   const root = copyInto(join(opts.targetsDir, "antigravity", "afw"), join(home, "plugin", "afw"));
-  const validated = await runAntigravityValidate({ root, env, cwd: home });
-  const install = await installIntoAntigravity({ targetRoot: root, env, cwd: home });
+  const validated = await steps.validate({ root, env, cwd: home });
+  const install = await steps.install({ targetRoot: root, env, cwd: home });
   return classifyRan({
-    host: "antigravity", leg: "loader", target, status: "failed", reason: "", version: detected.version ?? "",
+    host: "antigravity", leg: "loader", target, status: "failed", reason: install.status === "failed" ? install.reason : "", version: detected.version,
     facts: { validatedByHost: validated.status === "valid", installed: install.status === "installed", [TURN_FACT]: false },
     evidence: { validate: validated.status === "absent" ? "absent" : { status: validated.status, errors: validated.errors.length, warnings: validated.warnings.length }, install: install.status },
   });
@@ -109,19 +126,24 @@ export async function antigravityLoaderLeg(opts: LegOptions): Promise<HostLegRes
 export async function piLoaderLeg(opts: LegOptions): Promise<HostLegResult> {
   const facts = ["installed", "tokenPublishedThroughHost", TURN_FACT];
   const target = "targets/pi/afw";
-  const home = mkdtempSync(join(opts.scratchDir, "pi home "));
-  const env = legEnv(home, opts.sourceEnv ?? process.env);
-  const detected = await detectHost("pi", env, home);
-  if (!detected.present) return unsupportedLeg("pi", "loader", target, absentItem("pi"), facts, "install the pinned Pi CLI (scripts/pins.json harnesses.pi)");
+  const steps = stepOf(opts.steps ?? PHASE1_STEPS, "pi-loader");
+  const { home, env } = legHome(opts, "pi home", "pi");
+  const detected = await detectHost("pi", env, home, { harness: "pi" });
+  if (detected.status !== "present") return notPresentLeg(detected, "pi", "loader", target, absentItem("pi"), facts, "install the pinned Pi CLI (scripts/pins.json harnesses.pi)");
   const root = copyInto(join(opts.targetsDir, "pi", "afw"), join(home, "package", "afw"));
   const agentDir = join(home, "agent");
-  const install = await installIntoPi({ targetRoot: root, agentDir, env, cwd: home });
+  const install = await steps.install({ targetRoot: root, agentDir, env, cwd: home });
   const expected = tokenOf(join(root, "package.json"), (j) => (j["afw"] as Record<string, unknown> | undefined)?.["loaderToken"]);
   let published = false;
-  const child = startLineChild("pi", ["--mode", "rpc", "--agent-dir", agentDir, "--no-session", "--no-approve"], { cwd: home, env });
+  const child = startLineChild("pi", ["--mode", "rpc", "--agent-dir", agentDir, "--no-session", "--no-approve"], { cwd: home, env, harness: "pi" });
   if (child) {
     published = await new Promise<boolean>((resolveListed) => {
       const timer = setTimeout(() => resolveListed(false), 60_000);
+      // A host that exits without answering published nothing.
+      void child.exited.then(() => {
+        clearTimeout(timer);
+        resolveListed(false);
+      });
       child.onLine((line) => {
         try {
           const message = JSON.parse(line) as { type?: string; data?: { commands?: { name?: string; description?: string }[] } };
@@ -137,7 +159,7 @@ export async function piLoaderLeg(opts: LegOptions): Promise<HostLegResult> {
     child.close();
   }
   return classifyRan({
-    host: "pi", leg: "loader", target, status: "failed", reason: "", version: detected.version ?? "",
+    host: "pi", leg: "loader", target, status: "failed", reason: install.status === "failed" ? install.reason : "", version: detected.version,
     facts: { installed: install.status === "installed", tokenPublishedThroughHost: published, [TURN_FACT]: false },
     evidence: { install: install.status },
   });
@@ -149,15 +171,18 @@ export async function piLoaderLeg(opts: LegOptions): Promise<HostLegResult> {
 export async function cursorInstallLeg(opts: LegOptions): Promise<HostLegResult> {
   const facts = ["installed", "listedByHost", TURN_FACT];
   const target = "targets/portable/afw";
-  const home = mkdtempSync(join(opts.scratchDir, "cursor home "));
-  const env = legEnv(home, opts.sourceEnv ?? process.env);
-  const detected = await detectHost("cursor-agent", env, home);
-  // Cursor has no pinned harness slot; its live provisioning is an operator item.
-  if (!detected.present) return unsupportedLeg("cursor", "portable-install", target, absentItem(undefined), facts, "install the Cursor agent CLI (cursor-agent)");
-  const install = installIntoCursor({ targetRoot: join(opts.targetsDir, "portable", "afw"), userHome: isolatedUserHome(home), pluginId: "afw" });
-  const listed = await runProcess("cursor-agent", ["plugin", "list"], { cwd: home, env, timeoutMs: 120_000 });
+  const steps = stepOf(opts.steps ?? PHASE1_STEPS, "cursor-portable-install");
+  const { home, env } = legHome(opts, "cursor home", "cursor");
+  const detected = await detectHost("cursor-agent", env, home, { harness: "cursor" });
+  // Until the contract gives Cursor a pinned harness slot its live provisioning is an operator item.
+  if (detected.status !== "present") {
+    const remedy = cursorHarnessId() ? "install the pinned Cursor CLI (scripts/pins.json harnesses.cursor)" : "install the Cursor agent CLI (cursor-agent)";
+    return notPresentLeg(detected, "cursor", "portable-install", target, absentItem(cursorHarnessId()), facts, remedy);
+  }
+  const install = steps.install({ targetRoot: join(opts.targetsDir, "portable", "afw"), userHome: isolatedUserHome(home), pluginId: "afw" });
+  const listed = await runProcess("cursor-agent", ["plugin", "list"], { cwd: home, env, timeoutMs: 120_000, harness: "cursor" });
   return classifyRan({
-    host: "cursor", leg: "portable-install", target, status: "failed", reason: "", version: detected.version ?? "",
+    host: "cursor", leg: "portable-install", target, status: "failed", reason: install.status === "failed" ? install.reason : "", version: detected.version,
     facts: { installed: install.status === "installed", listedByHost: listed.code === 0 && /\bafw\b/.test(listed.stdout), [TURN_FACT]: false },
     evidence: { install: install.status, listExit: listed.code },
   });
@@ -167,16 +192,15 @@ export async function cursorInstallLeg(opts: LegOptions): Promise<HostLegResult>
 export async function copilotInstallLeg(opts: LegOptions): Promise<HostLegResult> {
   const facts = ["installed", "listedByHost", TURN_FACT];
   const target = "targets/portable/afw";
-  const home = mkdtempSync(join(opts.scratchDir, "copilot home "));
-  const env = legEnv(home, opts.sourceEnv ?? process.env, { COPILOT_HOME: join(home, "copilot") });
-  mkdirSync(env["COPILOT_HOME"]!, { recursive: true });
-  const detected = await detectHost("copilot", env, home);
-  if (!detected.present) return unsupportedLeg("copilot", "portable-install", target, absentItem("copilot"), facts, "install the pinned Copilot CLI (scripts/pins.json harnesses.copilot)");
+  const steps = stepOf(opts.steps ?? PHASE1_STEPS, "copilot-cli-portable-install");
+  const { home, env } = legHome(opts, "copilot home", "copilot");
+  const detected = await detectHost("copilot", env, home, { harness: "copilot" });
+  if (detected.status !== "present") return notPresentLeg(detected, "copilot", "portable-install", target, absentItem("copilot"), facts, "install the pinned Copilot CLI (scripts/pins.json harnesses.copilot)");
   const root = copyInto(join(opts.targetsDir, "portable", "afw"), join(home, "plugin", "afw"));
-  const install = await installIntoCopilot({ targetRoot: root, env, cwd: home });
-  const listed = await runProcess("copilot", ["plugin", "list"], { cwd: home, env, timeoutMs: 120_000 });
+  const install = await steps.install({ targetRoot: root, env, cwd: home });
+  const listed = await runProcess("copilot", ["plugin", "list"], { cwd: home, env, timeoutMs: 120_000, harness: "copilot" });
   return classifyRan({
-    host: "copilot", leg: "portable-install", target, status: "failed", reason: install.status === "failed" ? install.reason : "", version: detected.version ?? "",
+    host: "copilot", leg: "portable-install", target, status: "failed", reason: install.status === "failed" ? install.reason : "", version: detected.version,
     facts: { installed: install.status === "installed", listedByHost: listed.code === 0 && /\bafw\b/.test(listed.stdout), [TURN_FACT]: false },
     evidence: { install: install.status, listExit: listed.code },
   });
@@ -198,12 +222,15 @@ export interface PhaseOneLiveLeg {
 export const PHASE1_LIVE_LEGS: readonly PhaseOneLiveLeg[] = Object.freeze([
   {
     host: "codex", leg: "loader", harness: "codex", inventory: "codex-native",
-    run: (o: LegOptions) => codexLoaderLeg({ targetRoot: join(o.targetsDir, "codex", "afw"), scratchDir: o.scratchDir, ...(o.sourceEnv ? { sourceEnv: o.sourceEnv } : {}) }),
+    run: (o: LegOptions) => codexLoaderLeg({
+      targetRoot: join(o.targetsDir, "codex", "afw"), scratchDir: o.scratchDir,
+      ...(o.sourceEnv ? { sourceEnv: o.sourceEnv } : {}), ...(o.steps ? { steps: o.steps } : {}),
+    }),
   },
   { host: "hermes", leg: "loader", harness: "hermes", inventory: "hermes-loader", run: hermesLoaderLeg },
   { host: "hermes", leg: "install-scanner", harness: "hermes", inventory: "hermes-install-scanner", run: hermesScannerLeg },
   { host: "antigravity", leg: "loader", harness: "agy", inventory: "antigravity-loader", run: antigravityLoaderLeg },
   { host: "pi", leg: "loader", harness: "pi", inventory: "pi-loader", run: piLoaderLeg },
-  { host: "cursor", leg: "portable-install", harness: undefined, inventory: "cursor-portable-install", run: cursorInstallLeg },
+  { host: "cursor", leg: "portable-install", harness: cursorHarnessId(), inventory: "cursor-portable-install", run: cursorInstallLeg },
   { host: "copilot", leg: "portable-install", harness: "copilot", inventory: "copilot-cli-portable-install", run: copilotInstallLeg },
 ] satisfies PhaseOneLiveLeg[]);

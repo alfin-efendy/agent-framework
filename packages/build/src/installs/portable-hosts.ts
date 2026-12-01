@@ -1,13 +1,26 @@
 // Live installs for the hosts that consume the portable root (Cursor, Copilot CLI)
 // and for the native Antigravity and Pi roots, plus the Cursor generic-ACP path.
 //
-// Every install runs against an isolated home under the work root; the commands
-// are started from argument lists (no shell text carries a path) and no credential
-// is read or written.
+// Every install runs against an isolated home under the work root, PROVEN before
+// anything is written or started (every home variable and the harness's own
+// configuration home strictly inside the work root and outside the operator's
+// profile; one explicit PATH). The commands are started from argument lists (no
+// shell text carries a path) and no credential is read or written.
 
 import { cpSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { ACP_PEER_HARNESS, isProvisioningItemId, type ProvisioningItemId } from "@afw/schemas";
 import { runProcess, type ProcessResult } from "../harness/process.ts";
+import { harnessIsolationProblems, isolatedPathProblems, type HarnessKind } from "../harness/scratch-env.ts";
+
+/** A refusal before anything is started: the scratch environment is not isolated. */
+function refusal(harness: HarnessKind, command: string, env: Readonly<Record<string, string>>, cwd: string, paths: Readonly<Record<string, string>> = {}): string | undefined {
+  const problems = [
+    ...harnessIsolationProblems(env, { harness, command, cwd }),
+    ...Object.entries(paths).flatMap(([label, path]) => isolatedPathProblems(label, path)),
+  ];
+  return problems.length > 0 ? `the ${harness} home is not isolated; nothing was started (${problems.join("; ")})` : undefined;
+}
 
 /** A recorded install command: its argv and exit (never its environment). */
 export interface InstallStep {
@@ -44,6 +57,10 @@ export function cursorLocalPluginDir(userHome: string, pluginId: string): string
  * real directory inside that folder, so the copy is never a link).
  */
 export function installIntoCursor(opts: { readonly targetRoot: string; readonly userHome: string; readonly pluginId: string }): InstallOutcome {
+  // The copy lands under the given user home: it must be an isolated scratch home,
+  // never the operator's own (whose Cursor configuration would receive the plugin).
+  const problems = isolatedPathProblems("the Cursor user home", opts.userHome);
+  if (problems.length > 0) return { status: "failed", reason: `the Cursor user home is not isolated; nothing was written (${problems.join("; ")})`, steps: [] };
   const installedRoot = cursorLocalPluginDir(opts.userHome, opts.pluginId);
   copyRoot(opts.targetRoot, installedRoot);
   return { status: "installed", installedRoot, steps: [] };
@@ -53,9 +70,10 @@ export function installIntoCursor(opts: { readonly targetRoot: string; readonly 
  * The Cursor generic-ACP path: the Cursor agent CLI speaks the Agent Client
  * Protocol over stdio when started with the `acp` subcommand, so `acp-generic`
  * reaches Cursor as a NAMED peer with this launch. It loads the plugins installed
- * in Cursor's local plugin directory (the portable root, installed above). Cursor
- * has no pinned harness slot, so until a contract change covers the peer its probe
- * rows are withheld on `route.acp-generic.peer`.
+ * in Cursor's local plugin directory (the portable root, installed above). The path
+ * is admitted only once the contract covers the peer (`ACP_PEER_HARNESS`, which the
+ * route enumerator consumes); until then its probe rows are withheld on
+ * its route item (`cursorGenericAcpWithheldOn`).
  */
 export const CURSOR_GENERIC_ACP_PATH = Object.freeze({
   peer: "cursor-agent-acp",
@@ -65,8 +83,18 @@ export const CURSOR_GENERIC_ACP_PATH = Object.freeze({
   driver: "acp-generic" as const,
   installRoot: "targets/portable/afw",
   install: "installIntoCursor",
-  withheldOn: "route.acp-generic.peer" as const,
 });
+
+/**
+ * The item the Cursor generic-ACP path is withheld on, or `undefined` once the
+ * contract covers the peer: the peer's own route item when the vocabulary names one
+ * (`route.acp-generic.<peer>.peer`), else the generic `route.acp-generic.peer`.
+ */
+export function cursorGenericAcpWithheldOn(peers: Readonly<Record<string, unknown>> = ACP_PEER_HARNESS): ProvisioningItemId | undefined {
+  if (Object.hasOwn(peers, CURSOR_GENERIC_ACP_PATH.peer)) return undefined;
+  const named = `route.acp-generic.${CURSOR_GENERIC_ACP_PATH.peer}.peer`;
+  return isProvisioningItemId(named) ? named : ("route.acp-generic.peer" as ProvisioningItemId);
+}
 
 // ---- Copilot CLI -----------------------------------------------------------------
 
@@ -76,9 +104,11 @@ export const CURSOR_GENERIC_ACP_PATH = Object.freeze({
  * configuration directory) set to an isolated directory by the caller.
  */
 export async function installIntoCopilot(opts: { readonly targetRoot: string; readonly env: Readonly<Record<string, string>>; readonly cwd: string; readonly command?: string }): Promise<InstallOutcome> {
-  if (!opts.env["COPILOT_HOME"]) return { status: "failed", reason: "COPILOT_HOME must isolate the Copilot configuration directory", steps: [] };
+  const command = opts.command ?? "copilot";
+  const refused = refusal("copilot", command, opts.env, opts.cwd);
+  if (refused) return { status: "failed", reason: refused, steps: [] };
   const argv = ["plugin", "install", opts.targetRoot];
-  const result = await runProcess(opts.command ?? "copilot", argv, { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000 });
+  const result = await runProcess(command, argv, { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000, harness: "copilot" });
   if (result.spawnError) return { status: "absent", steps: [step(argv, result)] };
   if (result.code !== 0) return { status: "failed", reason: `copilot plugin install exited ${String(result.code)}`, steps: [step(argv, result)] };
   return { status: "installed", installedRoot: join(opts.env["COPILOT_HOME"]!, "installed-plugins"), steps: [step(argv, result)] };
@@ -88,12 +118,13 @@ export async function installIntoCopilot(opts: { readonly targetRoot: string; re
 
 /** Install the native Antigravity root from a local directory (`agy plugin install <dir>`). */
 export async function installIntoAntigravity(opts: { readonly targetRoot: string; readonly env: Readonly<Record<string, string>>; readonly cwd: string; readonly command?: string }): Promise<InstallOutcome> {
-  // The host installs under the user home; the caller must name an isolated one.
-  if (!opts.env["HOME"] && !opts.env["USERPROFILE"]) {
-    return { status: "failed", reason: "HOME must name an isolated home; the install never touches the operator's own", steps: [] };
-  }
+  // The host installs under the user home: HOME and USERPROFILE (and every other
+  // home variable) must PROVE isolation, not merely be set.
+  const command = opts.command ?? "agy";
+  const refused = refusal("agy", command, opts.env, opts.cwd);
+  if (refused) return { status: "failed", reason: refused, steps: [] };
   const argv = ["plugin", "install", opts.targetRoot];
-  const result = await runProcess(opts.command ?? "agy", argv, { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000 });
+  const result = await runProcess(command, argv, { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000, harness: "agy" });
   if (result.spawnError) return { status: "absent", steps: [step(argv, result)] };
   if (result.code !== 0) return { status: "failed", reason: `agy plugin install exited ${String(result.code)}`, steps: [step(argv, result)] };
   const home = opts.env["HOME"] ?? opts.env["USERPROFILE"] ?? "";
@@ -123,7 +154,7 @@ export function interpretAntigravityValidate(code: number | null, stdout: string
 
 /** Run the host's own strict validator over a root. */
 export async function runAntigravityValidate(opts: { readonly root: string; readonly env: Readonly<Record<string, string>>; readonly cwd: string; readonly command?: string }): Promise<AntigravityValidateOutcome> {
-  const result = await runProcess(opts.command ?? "agy", ["plugin", "validate", "--strict", "--json", opts.root], { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000 });
+  const result = await runProcess(opts.command ?? "agy", ["plugin", "validate", "--strict", "--json", opts.root], { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000, harness: "agy" });
   if (result.spawnError) return { status: "absent" };
   return interpretAntigravityValidate(result.code, result.stdout);
 }
@@ -135,9 +166,12 @@ export async function runAntigravityValidate(opts: { readonly root: string; read
  * (`pi install <root> --agent-dir <dir>`; a local package is loaded from its path).
  */
 export async function installIntoPi(opts: { readonly targetRoot: string; readonly agentDir: string; readonly env: Readonly<Record<string, string>>; readonly cwd: string; readonly command?: string }): Promise<InstallOutcome> {
+  const command = opts.command ?? "pi";
+  const refused = refusal("pi", command, opts.env, opts.cwd, { "the Pi agent directory": opts.agentDir });
+  if (refused) return { status: "failed", reason: refused, steps: [] };
   mkdirSync(opts.agentDir, { recursive: true });
   const argv = ["install", opts.targetRoot, "--agent-dir", opts.agentDir];
-  const result = await runProcess(opts.command ?? "pi", argv, { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000 });
+  const result = await runProcess(command, argv, { cwd: opts.cwd, env: opts.env, timeoutMs: 180_000, harness: "pi" });
   if (result.spawnError) return { status: "absent", steps: [step(argv, result)] };
   if (result.code !== 0) return { status: "failed", reason: `pi install exited ${String(result.code)}`, steps: [step(argv, result)] };
   return { status: "installed", installedRoot: opts.targetRoot, steps: [step(argv, result)] };

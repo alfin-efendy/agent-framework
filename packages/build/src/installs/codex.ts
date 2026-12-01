@@ -17,13 +17,17 @@
 // confirm every one now reports `trusted`. A foreign hook is never trusted, and a
 // hook whose hash changes after trust reports `modified` (the host re-asks).
 //
-// Everything runs in an isolated Codex home under the work root; no credential is
-// read, copied or required (none of these host methods calls a model).
+// Everything runs in an isolated Codex home under the work root, proven before the
+// first spawn (`harnessIsolationProblems`: every home variable and `CODEX_HOME`
+// strictly inside the work root and outside the operator's profile, one explicit
+// PATH); no credential is read, copied or required (none of these host methods
+// calls a model).
 
 import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { CodexAppServer, type CodexHook, type CodexPluginView } from "../harness/codex-app-server.ts";
 import { runProcess, type ProcessResult } from "../harness/process.ts";
+import { harnessIsolationProblems } from "../harness/scratch-env.ts";
 
 /** The local marketplace name the install steps register. */
 export const CODEX_LOCAL_MARKETPLACE = "afw-local";
@@ -116,13 +120,15 @@ export async function installIntoCodex(opts: {
   const command = opts.command ?? "codex";
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const steps: CodexInstallStep[] = [];
-  // Never install into the operator's own Codex home: the caller must name an
-  // isolated one explicitly.
-  if (!opts.env["CODEX_HOME"]) {
-    return { status: "failed", reason: "CODEX_HOME must name an isolated Codex home; the install never touches the operator's own", steps };
+  // Never install into the operator's own Codex home: the scratch environment must
+  // PROVE isolation (CODEX_HOME and every home variable inside the work root) before
+  // anything is started.
+  const problems = harnessIsolationProblems(opts.env, { harness: "codex", command, cwd: opts.cwd });
+  if (problems.length > 0) {
+    return { status: "failed", reason: `the Codex home is not isolated; nothing was started (${problems.join("; ")})`, steps };
   }
   const addArgv = ["plugin", "marketplace", "add", opts.staged.marketplaceRoot, "--json"];
-  const add = await runProcess(command, addArgv, { cwd: opts.cwd, env: opts.env, timeoutMs });
+  const add = await runProcess(command, addArgv, { cwd: opts.cwd, env: opts.env, timeoutMs, harness: "codex" });
   steps.push({ name: "marketplace-add", argv: addArgv, code: add.code, json: parseJsonOutput(add) });
   if (add.spawnError) return { status: "absent", steps };
   const added = steps[0]!.json;
@@ -131,7 +137,7 @@ export async function installIntoCodex(opts: {
   }
   const pluginKey = `${opts.staged.pluginId}@${opts.staged.marketplaceName}`;
   const installArgv = ["plugin", "add", pluginKey, "--json"];
-  const install = await runProcess(command, installArgv, { cwd: opts.cwd, env: opts.env, timeoutMs });
+  const install = await runProcess(command, installArgv, { cwd: opts.cwd, env: opts.env, timeoutMs, harness: "codex" });
   const installed = parseJsonOutput(install);
   steps.push({ name: "plugin-add", argv: installArgv, code: install.code, json: installed });
   if (install.code !== 0 || !installed || installed["pluginId"] !== pluginKey || typeof installed["installedPath"] !== "string") {
