@@ -53,7 +53,20 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
     const previous = await recordCase("interrupted-old");
     expectReference(current, "zero-repeat-dispatch/good");
     expectReference(previous, "zero-repeat-dispatch/bad");
-    expect(previous.records).toEqual(tamperDriverVersion(current.records));
+    // The two recordings differ only in call-0's driver version. Spec 6.1 (Input identity)
+    // hashes the driver version into the recorded input identity, so that derived digest
+    // differs too: compare without it, then require that it changed with the version.
+    const withoutInputDigest = (records: Recording["records"]) => records.map(record => {
+      if (record.kind !== "dispatch") return record;
+      const { inputDigest: _inputDigest, ...rest } = record as typeof record & { inputDigest?: string };
+      return rest;
+    });
+    expect(withoutInputDigest(previous.records)).toEqual(withoutInputDigest(tamperDriverVersion(current.records)));
+    const call0Digest = (origin: Recording) => (recordsOfKind(origin.records, "dispatch")
+      .find(r => r.callIdentity === "call-0") as { inputDigest?: string } | undefined)?.inputDigest;
+    expect(call0Digest(current)).toMatch(/^[0-9a-f]{64}$/);
+    expect(call0Digest(previous)).toMatch(/^[0-9a-f]{64}$/);
+    expect(call0Digest(previous)).not.toBe(call0Digest(current));
     for (const origin of [current, previous]) {
       expect(origin.status).toBe("interrupted");
       expect(origin.dispatchedOpIds).toEqual([call0]);
@@ -62,9 +75,14 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
   }, 30_000);
 
   test("two independent resumes admit one owner; only a changed driver repeats call-0", async () => {
+    // A changed driver re-runs call-0 under a NEW authorization, which spec 6.1 (Input
+    // identity: "A new authorization issues a distinct id") gives a distinct dispatch
+    // generation of the same logical position: `<run>-call-0-g-<uuid>`, never the
+    // recorded positional id. The never-dispatched call-1 keeps its positional id.
+    const regeneratedCall0 = new RegExp(`^${call0}-g-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`);
     for (const [scenario, fixture, expectedDispatches] of [
       ["interrupted", "good", [call1]],
-      ["interrupted-old", "bad", [call0, call1]],
+      ["interrupted-old", "bad", [regeneratedCall0, call1]],
     ] as const) {
       const origin = await recordCase(scenario);
       expectReference(origin, `zero-repeat-dispatch/${fixture}`);
@@ -85,7 +103,12 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
       expect(winner.value.status).toBe("completed");
       expect(winner.value.value).toEqual(["fake:one", "fake:two"]);
       expect(origin.dispatchedOpIds).toEqual([call0]);
-      expect(racers[winningIndex]!.driver.dispatchedOpIds()).toEqual([...expectedDispatches]);
+      const dispatched = racers[winningIndex]!.driver.dispatchedOpIds();
+      expect(dispatched).toHaveLength(expectedDispatches.length);
+      expectedDispatches.forEach((expected, index) => {
+        if (typeof expected === "string") expect(dispatched[index]).toBe(expected);
+        else expect(dispatched[index]).toMatch(expected);
+      });
     }
   }, 30_000);
 
