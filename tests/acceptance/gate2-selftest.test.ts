@@ -29,7 +29,7 @@ import {
   type ProvisioningItemId,
   type RouteEnumerator,
 } from "@afw/schemas";
-import { readLauncherIssuance } from "@afw/workflow";
+import { OsBoundaryLauncher, PooledIdentitySource, readLauncherIssuance } from "@afw/workflow";
 import { collectLegs, gateEvidenceDir, type Gate2Summary, type LegProvider, type Phase1Leg } from "./lib/phase1.ts";
 import { repoRoot, resolveWorkRoot } from "../../scripts/env-bootstrap.ts";
 import { carriesMachinePath } from "./gate2/paths.ts";
@@ -81,6 +81,7 @@ import {
   rehearsalCrossRun,
   rehearsalLauncher,
   type ExerciserScript,
+  type RehearsalRoute,
 } from "./gate2/selftest/rehearsal.ts";
 import { driverRouteEnumerator } from "../../packages/workflow/src/drivers/route-enumerator.ts";
 
@@ -90,32 +91,63 @@ const INVENTORY_STUB: LegProvider = {
   // The required inventory leg belongs to the gate runner / Round C: stubbed EXPLICITLY here.
   provide: async () => [{ name: "inventory", kind: "deliverable", outcome: "pass" }],
 };
-const FREE_MODEL = "opencode-free-model";
-const READY_ROUTE = { driver: "opencode" as const, route: FREE_MODEL };
+/**
+ * The rehearsal's ready route: the Codex app-server route, one of the routes the
+ * boundary's no-model route-exercise registry covers (the bootstrap of a route without a
+ * registered exercise fails closed before any process exists).
+ */
+const READY = "app-server";
+const READY_ROUTE = { driver: "codex-exec" as const, route: READY };
+/** The other Codex route: ready too (same requirements), but with no registered exercise. */
+const UNREGISTERED = "exec";
+const PINNED = { codex: { version: "0.9.1", model: "rehearsal-codex-model" }, pi: { version: "0.4.2", model: "rehearsal-pi-model" } };
 
 afterAll(() => {
   cleanupSelftestEvidence();
   cleanupRehearsalDirs();
 });
 
-/** A rehearsal context in which exactly the OpenCode free-model route is ready to exercise. */
+/**
+ * A rehearsal context in which the Codex routes (and, with `withPi`, the Pi routes) are
+ * ready to exercise: every runner item present, the harness installed at its pin, its
+ * credential source established, both pins filled and live-spend consent granted (the
+ * routes are paid; nothing is spent — the drivers are rehearsal doubles).
+ */
 function rehearsalSetup(options: {
   readonly factory?: "rehearsal" | "rehearsal-shared-grant" | "committed";
   readonly script?: ExerciserScript;
   readonly exercisers?: false;
   readonly declaration?: ReturnType<typeof declarationOf>;
+  readonly withPi?: boolean;
+  /** The size of the runner's worker-account pool (default 6). */
+  readonly accounts?: number;
+  /** Compose over a launcher with NO worker accounts (production then withholds every attempt). */
+  readonly unprovisionedLauncher?: boolean;
 } = {}) {
-  const launcher = rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined);
-  const driver = new RehearsalDriver("opencode", "0.0.0");
+  const launcher = options.unprovisionedLauncher
+    ? new OsBoundaryLauncher({ platform: "win32", identitySource: new PooledIdentitySource([]) })
+    : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts);
+  const routes: RehearsalRoute[] = [
+    { driver: new RehearsalDriver("codex-exec", "0.0.0"), mode: READY, harness: "codex" },
+    ...(options.withPi ? [{ driver: new RehearsalDriver("pi-rpc", "0.0.0"), mode: "pi --mode rpc", harness: "pi" }] : []),
+  ];
   const scopes: string[] = [];
   const ctx = selftestContext({
     provisioning: runnerReport([]),
-    pins: pinsWith(committedPins(), { models: { opencode: "rehearsal-free-model" } }),
-    daemonFactory: rehearsalDaemonFactory({ driver, mode: FREE_MODEL, launcher, factory: options.factory ?? "rehearsal", scopes }),
+    liveSpend: true,
+    pins: pinsWith(committedPins(), {
+      harnesses: { codex: PINNED.codex.version, ...(options.withPi ? { pi: PINNED.pi.version } : {}) },
+      models: { codex: PINNED.codex.model, ...(options.withPi ? { pi: PINNED.pi.model } : {}) },
+    }),
+    daemonFactory: rehearsalDaemonFactory({ routes, launcher, factory: options.factory ?? "rehearsal", scopes }),
     ...(options.exercisers === false ? {} : { exercisers: recordingExercisers(launcher, options.script) }),
     ...(options.declaration ? { declaration: options.declaration } : {}),
   });
-  const host = fakeHarnessHost({ installed: { opencode: "2.2.5" }, binaries: { opencode: fakeBinary("opencode") }, auth: ["opencode"], freeModel: true });
+  const host = fakeHarnessHost({
+    installed: { codex: PINNED.codex.version, ...(options.withPi ? { pi: PINNED.pi.version } : {}) },
+    binaries: { codex: fakeBinary("codex"), ...(options.withPi ? { pi: fakeBinary("pi") } : {}) },
+    auth: options.withPi ? ["codex", "pi"] : ["codex"],
+  });
   return { ctx, host, scopes, options: { harnessHost: host, crossRunControls: rehearsalCrossRun() } satisfies Gate2EngineOptions };
 }
 
@@ -356,7 +388,8 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
   test("a ready route runs through the daemon factory, a verified attempt and every exerciser; the pair verifies", () => {
     const row = rowOf(run.summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row.outcome).toBe("exercised");
-    expect(scopes).toEqual(["launch-path", `probe-opencode-${FREE_MODEL}`]);
+    // Both ready Codex routes run through the daemon factory, in shipped-table order.
+    expect(scopes).toEqual(["launch-path", `probe-codex-exec-${UNREGISTERED}`, `probe-codex-exec-${READY}`]);
     const report = row.report as Extract<ProbeReport, { outcome: "exercised" }>;
     expect(report.launch?.revision).toBe(run.summary.revision);
     expect(report.bootstrap?.launcherKind).toBe("production");
@@ -364,7 +397,7 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect(() => verifyRouteEvidence(row, run.summary.revision, row.report, row.record,
       (digest) => readLauncherIssuance(digest, resolveWorkRoot().workRoot))).not.toThrow();
     expect(report.evidenceDigest).toBe(row.digest);
-    expect(row.recordPath).toBe(`routes/opencode/${FREE_MODEL}/capability-record.json`);
+    expect(row.recordPath).toBe(`routes/codex-exec/${READY}/capability-record.json`);
     // The cross-run rows are the entries the engine's `crossRunControls` seam supplied to the session.
     const rows = (report.dimensions.executionBoundary as { value: { crossRunControlDenial: { workerIdentity: string; ownWorktreeAccess: string }[] } })
       .value.crossRunControlDenial;
@@ -436,11 +469,17 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
   }, T);
 
   test("production withholding an attempt that detection found ready is a contradiction: FAILED", async () => {
-    const setup = rehearsalSetup();
-    const ctx = { ...setup.ctx, daemonFactory: productionDaemonFactory };
-    const row = rowOf((await runGate2Engine(ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
-    expect(row.outcome).toBe("failed");
-    expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toMatch(/withheld the attempt|not opened|did not verify/);
+    // Detection says every required item is present; the launcher has no worker account.
+    const setup = rehearsalSetup({ unprovisionedLauncher: true });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "withheld the attempt on os.worker-accounts although detection found every required item present") } });
+  }, T);
+
+  test("each attempt releases its leases: a runner with exactly two worker accounts exercises two routes in turn", async () => {
+    const setup = rehearsalSetup({ withPi: true, accounts: 2 });
+    const summary = (await runGate2Engine(setup.ctx, setup.options)).summary;
+    expect([rowOf(summary, "codex-exec", READY).outcome, rowOf(summary, "pi-rpc", "rpc").outcome]).toEqual(["exercised", "exercised"]);
   }, T);
 
   test("evidence that does not verify is FAILED, never an exercised row (workers sharing one grant digest)", async () => {
@@ -450,29 +489,42 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toContain("workers share grantDigest");
   }, T);
 
-  test("through the COMMITTED createProbeScopedDaemon factory a ready route is never unavailable and never unverified", async () => {
+  test("through the COMMITTED createProbeScopedDaemon factory (distinct per-worker grants) a ready route is exercised and verifies", async () => {
     const setup = rehearsalSetup({ factory: "committed" });
     const run2 = await runGate2Engine(setup.ctx, setup.options);
     const row = rowOf(run2.summary, READY_ROUTE.driver, READY_ROUTE.route);
-    expect(row.outcome).not.toBe("unavailable");
-    if (row.outcome === "failed") {
-      expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toContain("did not verify");
-    } else {
-      expect(() => verifyRouteEvidence(row, run2.summary.revision, row.report, row.record,
-        (digest) => readLauncherIssuance(digest, resolveWorkRoot().workRoot))).not.toThrow();
-    }
+    expect(row.outcome).toBe("exercised");
+    expect(() => verifyRouteEvidence(row, run2.summary.revision, row.report, row.record,
+      (digest) => readLauncherIssuance(digest, resolveWorkRoot().workRoot))).not.toThrow();
+    const report = row.report as Extract<ProbeReport, { outcome: "exercised" }>;
+    expect(new Set(report.bootstrap!.workers.map((w) => w.grantDigest)).size).toBe(2);
+    expect(report.bootstrap!.workers.map((w) => w.grant)).toEqual(["workspace-write", "read-only"]);
+    expect(legOf(evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2)).legs, probeLeg("codex-exec", READY)).outcome).toBe("pass");
+    // The committed factory refuses a subject whose route is not the adapter's selected route.
+    expect(rowOf(run2.summary, "codex-exec", UNREGISTERED)).toMatchObject({ outcome: "failed",
+      report: { reason: expect.stringContaining("does not match the configured codex-exec adapter's selected route") } });
   }, T);
 
-  test("with live-spend consent every ready route of the harness is exercised; each pair verifies and the registry holds each route's tools", async () => {
-    const setup = rehearsalSetup();
-    const run2 = await runGate2Engine({ ...setup.ctx, liveSpend: true }, setup.options);
-    const rows = run2.summary.drivers.opencode.routes;
-    expect(rows.map((r) => r.outcome)).toEqual(["exercised", "exercised", "exercised", "exercised"]);
-    const challenges = new Set(rows.map((r) => (r.report as Extract<ProbeReport, { outcome: "exercised" }>).launch!.attemptChallenge));
-    expect(challenges.size).toBe(4);
-    expect(run2.summary.registry.rows.map((r) => r.provenance.probe)).toEqual(rows.map((r) => r.probeId));
-    const evaluation = evaluateGate2(run2.summary, trustedInputsOf({ ...setup.ctx, liveSpend: true }, run2));
-    for (const row of rows) expect(legOf(evaluation.legs, probeLeg("opencode", row.route)).outcome).toBe("pass");
+  test("a ready route with no registered no-model exercise fails its bootstrap: FAILED, never unsupported", () => {
+    const row = rowOf(run.summary, "codex-exec", UNREGISTERED);
+    expect(row.outcome).toBe("failed");
+    expect(row.record).toBeUndefined();
+    expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toContain("has no registered no-model exercise");
+  });
+
+  test("every ready route with a registered exercise is exercised, across harnesses; each pair verifies and the registry holds each route's tools", async () => {
+    const setup = rehearsalSetup({ withPi: true });
+    const run2 = await runGate2Engine(setup.ctx, setup.options);
+    const exercised = [rowOf(run2.summary, "codex-exec", READY), rowOf(run2.summary, "pi-rpc", "rpc")];
+    expect(exercised.map((r) => r.outcome)).toEqual(["exercised", "exercised"]);
+    // Ready without a registered exercise: failed; the Pi ACP route stays withheld on its peer.
+    expect(rowOf(run2.summary, "pi-rpc", "json").outcome).toBe("failed");
+    expect(rowOf(run2.summary, "pi-rpc", "acp")).toMatchObject({ outcome: "unavailable", prerequisites: ["route.pi-acp.peer"] });
+    const challenges = new Set(exercised.map((r) => (r.report as Extract<ProbeReport, { outcome: "exercised" }>).launch!.attemptChallenge));
+    expect(challenges.size).toBe(2);
+    expect(run2.summary.registry.rows.map((r) => r.provenance.probe).sort()).toEqual(exercised.map((r) => r.probeId).sort());
+    const evaluation = evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2));
+    for (const row of exercised) expect(legOf(evaluation.legs, probeLeg(row.driver, row.route)).outcome).toBe("pass");
     expect(legOf(evaluation.legs, REGISTRY_LEG).outcome).toBe("pass");
   }, T);
 
@@ -507,19 +559,20 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
 
   const evaluate = (summary: Gate2Summary, inputs: Gate2TrustedInputs = trusted) => evaluateGate2(summary, inputs);
   const outcomeOf = (summary: Gate2Summary, name: string, inputs?: Gate2TrustedInputs) => legOf(evaluate(summary, inputs).legs, name);
-  const FREE = probeLeg("opencode", FREE_MODEL);
+  const FREE = probeLeg("codex-exec", READY);
   const CLAUDE = probeLeg("claude-cli", "stream");
 
   test("baseline: the good summary verifies every route and passes the legs the negatives target", () => {
     const evaluation = evaluate(good);
     expect(evaluation.summaryProblems).toEqual([]);
     expect(evaluation.routes.every((r) => r.evidenceOk)).toBe(true);
-    for (const name of [FREE, CLAUDE, probeLeg("hermes", "hermes-acp"), probeLeg("codex-exec", "app-server"), probeLeg("agy-cli", "stream"),
+    for (const name of [FREE, CLAUDE, probeLeg("hermes", "hermes-acp"), probeLeg("opencode", "opencode-acp"), probeLeg("agy-cli", "stream"),
       REGISTRY_LEG, RUNNER_PROVISIONING_LEG]) {
       expect(legOf(evaluation.legs, name).outcome).toBe("pass");
     }
+    // The only failing leg is the ready Codex route without a registered no-model exercise.
     const result = gate2ResultOf(evaluation, trusted, [{ name: "inventory", kind: "deliverable", outcome: "pass" }]);
-    expect(result.legs.filter((l) => l.outcome === "fail")).toEqual([]);
+    expect(result.legs.filter((l) => l.outcome === "fail").map((l) => l.name)).toEqual([probeLeg("codex-exec", UNREGISTERED)]);
   });
 
   test("a missing driver fails", () => {
@@ -542,7 +595,7 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
 
   test("an observed dimension without its receipts fails", () => {
     const bad = cloneSummary(good);
-    rebindReport(bad, "opencode", FREE_MODEL, (report) => {
+    rebindReport(bad, "codex-exec", READY, (report) => {
       const ids: string[] = report.dimensions.model.controls;
       report.receipts = report.receipts.filter((r: { id: string }) => !ids.includes(r.id));
     });
@@ -566,7 +619,7 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
 
   test("a subject mismatch fails (row against report, and row against the shipped table and pins)", () => {
     const report = cloneSummary(good);
-    rebindReport(report, "opencode", FREE_MODEL, (r) => { r.subject = { ...r.subject, model: "another-model" }; });
+    rebindReport(report, "codex-exec", READY, (r) => { r.subject = { ...r.subject, model: "another-model" }; });
     expect(outcomeOf(report, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("subject mismatch") });
     const row = cloneSummary(good);
     (rowOf(row, "claude-cli", "stream") as { subject: object }).subject = { ...rowOf(row, "claude-cli", "stream").subject, mode: "another-mode" };
@@ -582,7 +635,7 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
 
   test("a tampered digest fails (report body changed, or the row's digest changed)", () => {
     const body = cloneSummary(good);
-    const receipts = (rowOf(body, "opencode", FREE_MODEL).report as unknown as { receipts: { target: string }[] }).receipts;
+    const receipts = (rowOf(body, "codex-exec", READY).report as unknown as { receipts: { target: string }[] }).receipts;
     receipts[0]!.target = "tampered";
     expect(outcomeOf(body, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("digest mismatch") });
     const link = cloneSummary(good);
@@ -604,7 +657,7 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     const setup = rehearsalSetup({ script: { failControl: "model" } });
     const run = await runGate2Engine(setup.ctx, setup.options);
     const evaluation = evaluateGate2(run.summary, trustedInputsOf(setup.ctx, run));
-    expect(evaluation.routes.find((r) => r.route === FREE_MODEL)?.evidenceOk).toBe(true); // correctly linked
+    expect(evaluation.routes.find((r) => r.route === READY)?.evidenceOk).toBe(true); // correctly linked
     expect(legOf(evaluation.legs, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("failed a control") });
     expect(legOf(evaluation.legs, REGISTRY_LEG).outcome).toBe("pass");
   }, T);
@@ -630,36 +683,37 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     expect(outcomeOf(fabricated, REGISTRY_LEG).outcome).toBe("fail");
   });
 
-  test("an unavailable row contradicting the bound snapshot is inconsistent (consent present, row names it): FAIL", () => {
-    const detection = trusted.snapshot.detection.map((d) => d.id === "operator.live-spend-consent" ? { ...d, present: true } : d);
+  test("an unavailable row contradicting the bound snapshot is inconsistent (the item is present, the row names it): FAIL", () => {
+    const detection = trusted.snapshot.detection.map((d) => d.id === "harness.claude.installed" ? { ...d, present: true } : d);
     const inputs = { ...trusted, snapshot: { ...trusted.snapshot, detection } };
     const bad = cloneSummary(good);
     (bad as { provisioning: unknown }).provisioning = { checks: bad.provisioning.checks.map((c) =>
-      c.id === "operator.live-spend-consent" ? { id: c.id, present: true } : c) };
+      c.id === "harness.claude.installed" ? { id: c.id, present: true } : c) };
     expect(evaluate(bad, inputs).summaryProblems).toEqual([]);
-    const leg = outcomeOf(bad, probeLeg("opencode", "opencode-acp"), inputs);
+    expect(rowOf(bad, "claude-cli", "stream").prerequisites).toContain("harness.claude.installed");
+    const leg = outcomeOf(bad, CLAUDE, inputs);
     expect(leg).toMatchObject({ outcome: "fail", reason: expect.stringContaining("derived missing items") });
   });
 
   test("an exercised or failed row naming a prerequisite detection did not find missing fails", () => {
     const bad = cloneSummary(good);
-    (rowOf(bad, "opencode", FREE_MODEL) as { prerequisites?: unknown }).prerequisites = ["harness.opencode.auth"];
+    (rowOf(bad, "codex-exec", READY) as { prerequisites?: unknown }).prerequisites = ["harness.codex.auth"];
     expect(outcomeOf(bad, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("detection did not find missing") });
   });
 
   test("an exercised row whose required item the bound snapshot marks missing fails", () => {
-    const detection = trusted.snapshot.detection.map((d) => d.id === "harness.opencode.auth" ? { ...d, present: false } : d);
+    const detection = trusted.snapshot.detection.map((d) => d.id === "harness.codex.auth" ? { ...d, present: false } : d);
     const inputs = { ...trusted, snapshot: { ...trusted.snapshot, detection } };
     const bad = cloneSummary(good);
     (bad as { provisioning: unknown }).provisioning = { checks: bad.provisioning.checks.map((c) =>
-      c.id === "harness.opencode.auth" ? { id: c.id, present: false, remediation: "establish it" } : c) };
+      c.id === "harness.codex.auth" ? { id: c.id, present: false, remediation: "establish it" } : c) };
     expect(outcomeOf(bad, FREE, inputs)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("exercised although required item") });
   });
 
   test("a summary whose provisioning disagrees with the bound snapshot fails every real leg", () => {
     const bad = cloneSummary(good);
     (bad as { provisioning: unknown }).provisioning = { checks: bad.provisioning.checks.map((c) =>
-      c.id === "operator.live-spend-consent" ? { id: c.id, present: true } : c) };
+      c.id === "operator.live-spend-consent" ? { id: c.id, present: false, remediation: "withdrawn" } : c) };
     const evaluation = evaluate(bad);
     expect(evaluation.summaryProblems.join()).toContain("disagrees with the bound provisioning snapshot");
     for (const leg of evaluation.legs.filter((l) => l.kind === "real")) expect(leg.outcome).toBe("fail");
@@ -685,12 +739,12 @@ describe("the launch-path deliverables are pass or fail only, from the shipped c
 
   test("an unregistered driver, a version that differs from the table, no route resolution or an out-of-vocabulary withholding each FAIL", async () => {
     const launcher = rehearsalLauncher();
-    const only = selftestContext({ daemonFactory: rehearsalDaemonFactory({ driver: new RehearsalDriver("opencode", "0.0.0"), mode: FREE_MODEL,
-      launcher, factory: "rehearsal" }) });
-    const narrowed = { ...only, daemonFactory: async () => only.daemonFactory({ gate: "GATE-2", scope: "probe-only-opencode" }) };
+    const only = selftestContext({ daemonFactory: rehearsalDaemonFactory({
+      routes: [{ driver: new RehearsalDriver("codex-exec", "0.0.0"), mode: READY, harness: "codex" }], launcher, factory: "rehearsal" }) });
+    const narrowed = { ...only, daemonFactory: async () => only.daemonFactory({ gate: "GATE-2", scope: "probe-only-codex" }) };
     const unregistered = await launchPathLegs(narrowed, inventory, host);
     expect(unregistered["claude-cli"]).toMatchObject({ outcome: "fail", reason: expect.stringContaining("does not register") });
-    expect(unregistered.opencode.outcome).toBe("pass");
+    expect(unregistered["codex-exec"].outcome).toBe("pass");
     const ctx = selftestContext();
     const versioned = await launchPathLegs(ctx, inventory, host, { drivers: () => ({ copilot: new RehearsalDriver("copilot", "9.9.9") }) });
     expect(versioned.copilot).toMatchObject({ outcome: "fail", reason: expect.stringContaining("adapter version 9.9.9") });
