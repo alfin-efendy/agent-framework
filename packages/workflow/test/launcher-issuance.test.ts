@@ -7,13 +7,14 @@
 // the genuine handoff verifies; a route or assignment substitution with a re-digested
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, readLauncherIssuance } from "../src/boundary/os-launcher.ts";
+import { bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, readLauncherIssuance,
+  type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT, type CrossRunTrustedObservation, type CrossRunWorker,
   type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
@@ -66,7 +67,7 @@ const bootstrapRunner = {
           kind: exercise.kind, argvDigest: routeArgvDigest(exercise), pid: 3, principal: d.principal, inJob: true,
           imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript"), exitCode: 0 } } },
     };
-    return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
+    return { source: "os-observer" as const, configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
       profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }],
       probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
       trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
@@ -77,7 +78,8 @@ const process_: ConfinedProcess = { stdout: (async function* () {})(), stdin: { 
 // Worker ids are unique per run: the launcher's incarnation and issuance files are create-once.
 const RUN = randomUUID().slice(0, 8);
 let unique = 0;
-function launcherOf(accounts = 4, options: { idle?: boolean; busy?: () => boolean; runner?: ConfinedBootstrapRunner } = {}): OsBoundaryLauncher {
+function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?: boolean; busy?: () => boolean;
+  runner?: ConfinedBootstrapRunner; verifyHarnessTurnBootstrap?: NonNullable<OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]> } = {}): OsBoundaryLauncher {
   const tag = ++unique;
   const applied = new WeakSet<EffectiveLaunchDescriptor>();
   const applier = {
@@ -89,12 +91,16 @@ function launcherOf(accounts = 4, options: { idle?: boolean; busy?: () => boolea
   const launcher = new OsBoundaryLauncher({
     platform: "win32", identitySource: offlinePool(Array.from({ length: accounts }, (_, i) => `afw-issue-${tag}-${i}`)),
     applier, bootstrapRunner: options.runner ?? bootstrapRunner,
+    ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}),
     fenceObserver: { provisioning: "issuance-test-observer", observe: () => undefined },
   });
   installConfinedChildCreator(launcher, {
     async open() { return process_; },
     async bootstrap(d) { applier.applyBeforeLaunch(d); return process_; },
-    async finishBootstrap() { return true; },
+    async finishBootstrap(d) {
+      if (options.idleAfterBootstrap) applier.revokeAfterRelease(d);
+      return true;
+    },
     releaseUnopened(d) {
       if (options.busy?.()) return false;
       applier.revokeAfterRelease(d);
@@ -105,7 +111,27 @@ function launcherOf(accounts = 4, options: { idle?: boolean; busy?: () => boolea
 }
 
 describe("launcher issuance regressions", () => {
-  const fixtureOf = () => ({ ...launchFixture(`issuance-${RUN}-${++unique}`, configOf("regression")), ...launchRoute() });
+  const fixtureOf = () => {
+    const fixture = launchFixture(`issuance-${RUN}-${++unique}`, configOf("regression"));
+    return { ...fixture, ...launchRoute(), assignment: { ...fixture.assignment, runIncarnation: sha(fixture.workerId) } };
+  };
+  const leaseDirectory = () => path.join(resolveWorkRoot().workRoot, "worker-leases");
+  function issuanceFiles(): string[] {
+    const issuances = path.join(leaseDirectory(), "issuances");
+    return existsSync(issuances) ? readdirSync(issuances).filter(file => file.endsWith(".json")) : [];
+  }
+  function expectNoDurableIssuance(fixture: ReturnType<typeof fixtureOf>, previous: ReadonlySet<string>): void {
+    const dir = leaseDirectory();
+    const { runIncarnation, runId, opId, attemptId } = fixture.assignment;
+    const generation = sha(JSON.stringify([runIncarnation, runId, opId, attemptId])).slice("sha-256:".length);
+    expect(existsSync(path.join(dir, "incarnations", generation))).toBe(false);
+    const issuances = path.join(dir, "issuances");
+    const issued = issuanceFiles().filter(file => !previous.has(file)).some(file => {
+      try { return JSON.parse(readFileSync(path.join(issuances, file), "utf8")).assignment?.runIncarnation === runIncarnation; }
+      catch { return false; }
+    });
+    expect(issued).toBe(false);
+  }
 
   test("FIX8-9 the launcher binds staged denials to the transcript and rejects a worker label on a handshake", async () => {
     const launcher = launcherOf(1);
@@ -125,13 +151,50 @@ describe("launcher issuance regressions", () => {
     expect(await relabelled.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("denial performer") });
   });
 
+  test("4b the launcher seals an honestly classified diagnostic", async () => {
+    const launcher = launcherOf(1);
+    const outcome = await launcher.establish({ ...fixtureOf(), ...launchRoute("exec") });
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(outcome.receipts.harnessStage).toMatchObject({ kind: "diagnostic", denialPerformer: "probe-program" });
+    expect(launcherIssuanceOf(outcome)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
+    expect(launcher.releaseUnopened(outcome)).toBe(true);
+  });
+
+  test("4b the launcher issues a witnessed harness turn only when the denial process matches", async () => {
+    for (const sameProcess of [true, false]) {
+      let independentlyObserved: VerifiedHarnessTurnBootstrap;
+      const launcher = launcherOf(1, {
+        runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+          const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
+          const { trusted } = baseline;
+          const stage = trusted.stages.harness;
+          const { limitation: _staged, ...process } = stage.harness!;
+          const harness = { ...process, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const,
+            exercise: "codex-app-server/harness-turn", denialProcessId: sameProcess ? stage.harness!.pid : stage.pid,
+            argvDigest: sha("turn arguments"), transcriptDigest: sha("witnessed turn transcript") };
+          independentlyObserved = { ...baseline, trusted: { ...trusted, stages: { ...trusted.stages, harness: { ...stage, harness } } } };
+          return structuredClone(independentlyObserved);
+        } },
+        verifyHarnessTurnBootstrap(raw) {
+          expect(raw).toEqual(independentlyObserved);
+          return independentlyObserved;
+        },
+      });
+      const outcome = await launcher.establish(fixtureOf());
+      if (!sameProcess) {
+        expect(outcome).toMatchObject({ established: false, reason: expect.stringContaining("denial process") });
+        continue;
+      }
+      if (!outcome.established) throw new Error(outcome.reason);
+      expect(outcome.receipts.harnessStage).toMatchObject({
+        kind: "harness-turn", denialPerformer: "harness-worker", transcriptDigest: sha("witnessed turn transcript"),
+      });
+      expect(launcherIssuanceOf(outcome)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
+      expect(launcher.releaseUnopened(outcome)).toBe(true);
+    }
+  });
+
   test("CONTRACT-B1 refuses missing trusted bootstrap before durable issuance", async () => {
-    const root = resolveWorkRoot().workRoot;
-    const files = (dir: string) => {
-      const folder = path.join(root, "worker-leases", dir);
-      return existsSync(folder) ? readdirSync(folder).sort() : [];
-    };
-    const before = [files("issuances"), files("incarnations")];
     for (const [field, label] of [["trusted", "trusted"], ["controlObservation", "control"]] as const) {
       const launcher = launcherOf(1, { runner: { ...bootstrapRunner,
         async runConfinedBootstrap(...args) {
@@ -140,9 +203,11 @@ describe("launcher issuance regressions", () => {
           return incomplete;
         },
       } });
-      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining(`no ${label} observation`) });
+      const fixture = fixtureOf();
+      const previous = new Set(issuanceFiles());
+      expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining(`no ${label} observation`) });
+      expectNoDurableIssuance(fixture, previous);
     }
-    expect([files("issuances"), files("incarnations")]).toEqual(before);
   });
 
   test("CONTRACT-M1 equal tuples coexist only across trusted incarnations", async () => {
@@ -193,6 +258,14 @@ describe("launcher issuance regressions", () => {
     expect(await launcherOf(1, { idle: true }).establish(fixtureOf())).toMatchObject({
       established: false, reason: expect.stringContaining("did not apply"),
     });
+  });
+
+  test("4c successful bootstrap cleanup can revoke the envelope before issuance", async () => {
+    const fixture = fixtureOf();
+    const launcher = launcherOf(1, { idleAfterBootstrap: true });
+    const previous = new Set(issuanceFiles());
+    expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining("after bootstrap cleanup") });
+    expectNoDurableIssuance(fixture, previous);
   });
 
   test("CONTRACT-M4 seals cross-run observations under both live launcher issuances", async () => {

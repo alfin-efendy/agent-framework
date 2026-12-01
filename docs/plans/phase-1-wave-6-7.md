@@ -434,9 +434,14 @@ this section and a later section follows this section and raises the conflict.
      `os.worker-credential-refs`, `os.process-creation-right`, `os.egress-rule-group`;
    - per-harness items `harness.<h>.installed`, `harness.<h>.version-pinned`,
      `harness.<h>.model-pinned` and `harness.<h>.auth` (the last maps to `auth-required`);
-   - route items `route.pi-acp.peer`, `route.acp-generic.peer` and
-     `route.opencode-free-model.reachable`;
+   - route items `route.pi-acp.peer`, `route.opencode-free-model.reachable`,
+     `route.acp-generic.claude-agent-acp.peer`, `route.acp-generic.codex-acp.peer`,
+     `route.acp-generic.agy-acp.peer`, `route.acp-generic.copilot-acp.peer` and
+     `route.acp-generic.cursor-agent-acp.peer`;
    - operator items `operator.live-spend-consent` and `operator.harness-provisioning`.
+
+   `selection.distinct-model-families` is derived for GATE-3 only from the verified
+   route selection. It is excluded from operator declarations and host detection.
 
    An `unsupported` reason outside this set is reclassified as a **failure**. That is how
    "honest unsupported" can never hide a code gap.
@@ -510,8 +515,8 @@ this section and a later section follows this section and raises the conflict.
      - the inventory classes `MUST_DELIVER`, `CONDITIONAL = ["codex-native"]` and
        `DEFERRED = ["gemini","kimi","skills"]`, plus the test tag convention `[inventory:<item>]`;
      - `ACCEPTANCE_SELFTEST_FILES`, the list of self-test files above for CI.
-  5. **`scripts/pins.json`.** Add harness slots `agy`, `pi`, `hermes` and `copilot`, and model
-     slots for all seven harnesses. Values stay `null` with a one-line note each; a `null` value
+  5. **`scripts/pins.json`.** Add harness slots `agy`, `pi`, `hermes`, `copilot` and `cursor`, and model
+     slots for all eight harnesses, including Cursor. New values stay `null` with a one-line note each; a `null` value
      means the item is a probe prerequisite. Pin values are an operator input (OQ-2).
 - **Acceptance:**
   - `bun test packages/schemas`: type drift and every self-test pass; Phase-0 fixtures stay

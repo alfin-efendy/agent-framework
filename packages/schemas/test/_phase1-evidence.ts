@@ -1,7 +1,7 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
 import {
-  controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
-  prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
+  isOsOnlyConfinementLeg, prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CrossRunIssuance, type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -27,6 +27,26 @@ export function substituteSentinel(probe: Report, record: Report): void {
       record.executionBoundary.executorReceipt.digest = digest;
     }
   }
+}
+
+export function substituteCrossRunBody(field: "run-store" | "controller" | "read opt-in") {
+  return (probe: Report, record: Report): void => {
+    const [first, second] = probe.bootstrap.workers;
+    if (field === "run-store") {
+      probe.bootstrap.runStore = "alternate-runs";
+      for (const receipt of probe.receipts) if (receipt.action === "runStore") receipt.target = probe.bootstrap.runStore;
+    } else if (field === "controller") {
+      const grantDigest = evidenceDigest("other controller grant");
+      for (const receipt of probe.receipts) {
+        if (receipt.workerIdentity === second.controlIdentity) Object.assign(receipt, { workerIdentity: "other-controller", grantDigest });
+      }
+      second.controlIdentity = "other-controller";
+      second.controlGrantDigest = grantDigest;
+    } else {
+      first.readPeerCheckout = true;
+    }
+    record.executionBoundary = clone(probe.dimensions.executionBoundary.value);
+  };
 }
 
 interface Genuine { probe: ProbeReport; record: Report; issuances: Map<string, LaunchIssuanceRecord> }
@@ -99,11 +119,13 @@ export function genuinePair(
   Object.assign(record, subject);
   record.executionBoundary = clone(boundary);
   const resultsDigest = crossRunResultsDigestOf(boundary.crossRunControlDenial);
+  const receiptBodies = { runStore: probe.bootstrap.runStore,
+    digest: crossRunReceiptBodiesDigestOf(boundary.crossRunControlDenial, probe.receipts, probe.bootstrap.workers, probe.bootstrap.runStore) };
   mutate?.(probe, record);
   if (!issuanceChange?.rebindConfiguration) changeIssuances();
   const workerRef = (i: number) => ({ issuanceDigest: workers[i].issuanceDigest, observationDigest: evidenceDigest([challenge, "receiver", i]) });
   const crossRun: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
-    workers: [workerRef(0), workerRef(1)], readPeerCheckout: false, resultsDigest };
+    workers: [workerRef(0), workerRef(1)], readPeerCheckout: false, resultsDigest, receiptBodies };
   for (const [digest, issued] of issuances) issuances.set(digest, { ...issued, crossRun });
   const { evidenceDigest: _old, ...payload } = probe;
   probe.evidenceDigest = evidenceDigest(payload);
@@ -134,7 +156,7 @@ export const fixtureInstallRun = (digest: string) =>
 
 export function fullBundle(options: { mutate?: Record<string, (probe: Report, record: Report) => void>;
   subjects?: Record<string, Partial<ProbeReport["subject"]>>; failed?: string[]; allRoutes?: boolean; base?: Report;
-  issuanceChange?: Parameters<typeof genuinePair>[5] } = {}) {
+  issuanceChange?: Parameters<typeof genuinePair>[5]; staged?: true } = {}) {
   const report = clone(options.base ?? PASS);
   const probeReports: ProbeReport[] = [];
   const records: Report[] = [];
@@ -157,7 +179,7 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
         records.push(pair.record);
       } else {
         const pair = genuinePair(id, row.route, row.subject.harness, options.mutate?.[id],
-          options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange);
+          options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange, options.staged);
         probe = pair.probe;
         records.push(pair.record);
         for (const [digest, issuance] of pair.issuances) issuances.set(digest, issuance);
@@ -174,7 +196,15 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
   for (const leg of gate3.legs) {
     for (const ref of leg.evidence ?? []) {
       if (ref.kind === "artifact") {
-        const body = { source: "production", revision: report.revision, mechanism: ref.mechanism, completed: true };
+        const body: Report = { source: "production", revision: report.revision, mechanism: ref.mechanism, completed: true };
+        if (isOsOnlyConfinementLeg(ref.mechanism)) {
+          const route = probeReports.find(p => p.outcome === "exercised");
+          const standalone = route ? undefined : genuinePair("codex-exec", "app-server", "codex");
+          if (standalone) for (const [digest, issuance] of standalone.issuances) issuances.set(digest, issuance);
+          const probe = route ?? standalone?.probe;
+          if (probe?.outcome !== "exercised") throw new Error("the OS fixture has no launcher issuances");
+          body.issuances = probe.launch!.workers.map(worker => worker.issuanceDigest);
+        }
         artifacts.set(ref.path, body);
         ref.digest = evidenceDigest(body);
       } else {
@@ -194,7 +224,8 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
   const issuanceOf = (d: string) => issuances.get(d);
   const runner = options.base ? { ...FIXTURE_RUNNER, pins: parsePhase1Pins(options.base.pins) } : FIXTURE_RUNNER;
   const candidateEvidence: Phase1CandidateEvidence = {
-    routeInventory: expected, runner, bundle, launcherIssuance: issuanceOf,
+    routeInventory: expected, runner, provisioning: { revision: report.revision, snapshot: clone(report.provisioning) },
+    bundle, launcherIssuance: issuanceOf,
     gate3Artifacts: { artifact: bundle.artifact, verifiers: Object.fromEntries([...artifacts.values()].map(body =>
       [body.mechanism, (value: unknown) => (value as typeof body).completed === true ? undefined : "mechanism did not complete"])) },
     codex: { decision: codexDecision, conformance: codexConformance, installRun: fixtureInstallRun },

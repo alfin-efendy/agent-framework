@@ -28,7 +28,7 @@ import receiptFixture from "../test-fixtures/gate-report/phase1-review-receipt.j
 import codexDecisionFixture from "../test-fixtures/gate-report/phase1-codex-decision.json";
 import codexConformanceFixture from "../test-fixtures/gate-report/phase1-codex-conformance.json";
 
-import { fullBundle, fixtureInstallRun, genuinePair, FIXTURE_RUNNER, probeGood, substituteSentinel } from "./_phase1-evidence.ts";
+import { fullBundle, fixtureInstallRun, genuinePair, FIXTURE_RUNNER, probeGood, substituteCrossRunBody, substituteSentinel } from "./_phase1-evidence.ts";
 
 type Report = Record<string, any>;
 const clone = <T>(value: T): T => structuredClone(value);
@@ -249,7 +249,10 @@ describe("a required real GATE-3 pass is bound to verified, declared, selected e
       Object.assign(conf, { driver: "opencode", route: "acp", probeId: third.probeId, digest: third.digest });
     }, "writers-two-harnesses confinement references a route outside the leg's selected pair");
     rejects(PASS, (r) => { leg(r, "GATE-3", "git-admin-denied").evidence[0].principals = ["afw-worker-a", "AFW-WORKER-A"]; }, "the workers must be distinct principals");
-    rejects(PASS, (r) => { leg(r, "GATE-3", "git-admin-denied").evidence = [leg(r, "GATE-3", "git-admin-denied").evidence[1]]; }, "needs a production-bootstrap confinement reference");
+    rejects(PASS, (r) => {
+      const confined = leg(r, "GATE-3", "narrowed-grant-os-denial");
+      confined.evidence = confined.evidence.filter((item: Report) => item.kind !== "confinement");
+    }, "needs a production-bootstrap confinement reference");
     rejects(PASS, (r) => { leg(r, "GATE-3", "writers-two-harnesses").evidence[2] = probeRef(r, "acp-generic", "claude-agent-acp"); }, "needs routes on two distinct harnesses");
     rejects(PASS, (r) => { leg(r, "GATE-3", "negative-writers").evidence[2] = probeRef(r, "opencode", "acp"); }, "uses another route pair than the other writer legs");
     rejects(PASS, (r) => { leg(r, "GATE-3", "cross-model-live").evidence[2] = probeRef(r, "acp-generic", "claude-agent-acp"); }, "needs routes of two distinct models");
@@ -397,6 +400,49 @@ describe("copied controls: a launch binding ties every control to the concrete s
 });
 
 describe("an exercised GATE-2 route needs an observed boundary, the production bootstrap and its launch binding", () => {
+  test.each(["surplus", "repeated"])("RB-M01 refuses a %s passing model action under a distinct receipt id", (kind) => {
+    const issue = (probe: Report, record: Report, extra: boolean) => {
+      const value = probe.subject.model;
+      const actions = ["wire-model-" + value, "unsupported-model-refused"];
+      if (extra) actions.push(kind === "repeated" ? actions[0]! : "wire-model-other");
+      const controls = actions.map((action, i) => {
+        const receipt = { ...probe.receipts[0], id: "model-control-" + i, action, target: value, outcome: "pass" };
+        probe.receipts.push(receipt);
+        return receipt.id;
+      });
+      const witness = { witness: "measured model selection", failureOutcome: "model selection failed" };
+      probe.dimensions.model = { state: "observed", value, controls, ...witness };
+      record.states.model = "observed";
+      record.model = value;
+      record.witnesses.model = witness;
+    };
+    const good = genuinePair("codex-exec", "app-server", "codex", (p, r) => issue(p, r, false));
+    expect(validate("probe-report", good.probe).ok).toBe(true);
+    expect(gate2ExercisedError(good.probe, good.record as never, d => good.issuances.get(d))).toBeUndefined();
+    const bad = genuinePair("codex-exec", "app-server", "codex", (p, r) => issue(p, r, true));
+    expect(formatErrors(validate("probe-report", bad.probe).errors)).toContain("unexpected model control");
+    expect(gate2ExercisedError(bad.probe, bad.record as never, d => bad.issuances.get(d))).toContain("unexpected model control");
+  });
+
+  test.each(["run-store", "controller", "read opt-in"] as const)("4a refuses a substituted %s under unchanged cross-run receipt ids", (field) => {
+    const change = substituteCrossRunBody(field);
+    const direct = genuinePair("claude-cli", "stream", "claude", change);
+    expect(gate2ExercisedError(direct.probe, direct.record as never, d => direct.issuances.get(d))).toContain("launcher");
+    const { report, bundle, expected, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, mutate: { "claude-cli": change } });
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, runner)).toThrow("launcher");
+    const { independentVerification: _review, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("launcher");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+
+  test("4b a bundle of honestly limited probe-program denials cannot finalize", () => {
+    const { report, candidateEvidence, bundle } = fullBundle({ allRoutes: true, staged: true });
+    expect(bundle.probeReports.filter(p => p.outcome === "exercised").every(p => validate("probe-report", p).ok)).toBe(true);
+    const { independentVerification: _review, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("independently witnessed harness-worker denials");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+
   test("FIX8-6 stop addresses the peer run and refuses the held operation id", () => {
     const probe = clone(probeGood) as Report;
     expect(validate("probe-report", probe).ok).toBe(true);
@@ -412,7 +458,8 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
   test("FIX8-9 staged denials expose their limitation and cannot be relabelled as harness-worker denials", () => {
     const staged = (mutate?: Parameters<typeof genuinePair>[3]) => genuinePair("codex-exec", "app-server", "codex", mutate, undefined, undefined, true);
     const weaker = staged();
-    expect(gate2ExercisedError(weaker.probe, weaker.record as never, d => weaker.issuances.get(d))).toBeUndefined();
+    expect(validate("probe-report", weaker.probe).ok).toBe(true);
+    expect(gate2ExercisedError(weaker.probe, weaker.record as never, d => weaker.issuances.get(d))).toContain("independently witnessed harness-worker denials");
     expect(weaker.record.executionBoundary.limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
     const relabel = (kind: string, transcript: boolean) => staged((probe, record) => {
       const stage = { ...probe.bootstrap.harnessStage, kind, denialPerformer: "harness-worker" };
@@ -456,6 +503,25 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
 // ---- Derived prerequisites and selection scoping ---------------------------------------
 
 describe("derived prerequisites: exercised routes too, and only applicable detected undeclared items withhold", () => {
+  test("RB-M11 a coherent replacement provisioning report cannot pass prepublication or finalize", () => {
+    const { report, candidateEvidence } = fullBundle({ allRoutes: true });
+    const { independentVerification: _trustedReview, ...baseline } = reviewed(report);
+    expect(validateGateReportCandidate(baseline, candidateEvidence).ok).toBe(true);
+    // This optional peer is absent from the inventory; declaring it changes the input
+    // snapshot without invalidating any existing route or evidence link.
+    const replacement = clone(report);
+    const unused = "route.acp-generic.cursor-agent-acp.peer";
+    replacement.provisioning.declaration.items.push(unused);
+    const detection = replacement.provisioning.detection;
+    const before = detection.findIndex((item: Report) => item.id === "route.opencode-free-model.reachable");
+    if (!detection.some((item: Report) => item.id === unused)) detection.splice(before, 0, { id: unused, present: true });
+    const { independentVerification: _review, ...candidate } = reviewed(replacement);
+    expect(validateGateReportCandidateShape(candidate).ok).toBe(true);
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("independent provisioning snapshot");
+    expect(phase1GateExit(candidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 2 });
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+
   test("an exercised PAID route with live-spend consent missing is a failure, never exercised", () => {
     rejects(PASS, (r) => { detection(r, "operator.live-spend-consent").present = false; },
       "probe leg pass is not what the probe-leg rule yields (fail) for a exercised route");
@@ -463,7 +529,8 @@ describe("derived prerequisites: exercised routes too, and only applicable detec
   test("GATE-3 bundle verification cannot select a paid route with missing live-spend consent", () => {
     const { report, bundle, expected, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true });
     detection(report, "operator.live-spend-consent").present = false;
-    expect(() => verifyLegEvidence(reviewed(report) as never, bundle, candidateEvidence.gate3Artifacts.verifiers, issuanceOf, expected, runner))
+    const provisioning = { ...candidateEvidence.provisioning, snapshot: report.provisioning };
+    expect(() => verifyLegEvidence(reviewed(report) as never, bundle, candidateEvidence.gate3Artifacts.verifiers, issuanceOf, expected, runner, provisioning))
       .toThrow("not a verified exercised GATE-2 route");
   });
   test("a DECLARED exercised route with a null model pin is a failure", () => {
@@ -694,7 +761,7 @@ describe("finalize verifies every GATE-3 reference against its genuine probe rep
     const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
     const { verifiers } = candidateEvidence.gate3Artifacts;
     const verify = (r = report, b = bundle, v = verifiers, read = issuanceOf) =>
-      verifyLegEvidence(r as never, b, v, read, expected, runner);
+      verifyLegEvidence(r as never, b, v, read, expected, runner, candidateEvidence.provisioning);
     expect(() => verify()).not.toThrow();
     expect(() => verify(report, bundle, verifiers, () => undefined)).toThrow("not the launcher's own issuance");
     expect(() => verify(report, bundle, { ...verifiers, "git-admin-denied": () => "the observer saw a write" })).toThrow("does not establish the leg");

@@ -12,7 +12,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { evidenceDigest, isEvidenceDigest } from "./digest.ts";
+import { canonicalJson, evidenceDigest, isEvidenceDigest } from "./digest.ts";
 import type { Bootstrap, ProbeReport, Receipt } from "./generated/probe-report.ts";
 import type { WorkerControls } from "./generated/capability-record.ts";
 
@@ -794,6 +794,24 @@ export interface ProvisioningSnapshot {
   readonly detection: readonly DetectedItem[];
 }
 
+/** Independently captured inputs shared by the evaluators and the publisher for a revision. */
+export interface RevisionBoundProvisioning {
+  readonly revision: string;
+  readonly snapshot: ProvisioningSnapshot;
+}
+
+/** Resolve the trusted snapshot and require an embedded copy to agree when supplied. */
+export function verifyBoundProvisioningSnapshot(revision: string, trusted: RevisionBoundProvisioning,
+  reported?: ProvisioningSnapshot): ProvisioningSnapshot {
+  if (trusted?.revision !== revision || !trusted.snapshot || provisioningSnapshotError(trusted.snapshot)) {
+    throw new Error("the independent provisioning snapshot is missing, invalid or for another revision");
+  }
+  if (reported !== undefined && canonicalJson(reported) !== canonicalJson(trusted.snapshot)) {
+    throw new Error("the reported provisioning differs from the independent provisioning snapshot");
+  }
+  return structuredClone(trusted.snapshot);
+}
+
 /** The default detection inventory. A declared or enumerated Cursor peer adds its own checks. */
 export const SNAPSHOT_REQUIRED_ITEMS: readonly ProvisioningItemId[] = PROVISIONING_ITEM_IDS.filter(id =>
   !id.startsWith("harness.cursor.") && id !== "route.acp-generic.cursor-agent-acp.peer");
@@ -992,6 +1010,27 @@ export interface ArtifactEvidence {
 }
 export type LegEvidence = ProbeRouteEvidence | ConfinementEvidence | ArtifactEvidence;
 
+export const OS_ONLY_CONFINEMENT_LEGS = ["git-admin-denied", "cross-run-denials"] as const;
+export type OsOnlyConfinementLeg = typeof OS_ONLY_CONFINEMENT_LEGS[number];
+export function isOsOnlyConfinementLeg(name: string): name is OsOnlyConfinementLeg {
+  return OS_ONLY_CONFINEMENT_LEGS.some(leg => leg === name);
+}
+
+/** Confinement mechanism artifact verified against the launcher's two live worker issuances. */
+export interface ConfinementRecord {
+  readonly format: "afw-gate3-confinement/1";
+  readonly source: "production";
+  readonly revision: string;
+  readonly mechanism: "narrowed-grant-os-denial" | OsOnlyConfinementLeg;
+  readonly issuances: readonly string[];
+  readonly controls: ReadonlyArray<{
+    readonly action: string;
+    readonly denied: boolean;
+    readonly positiveControl: boolean;
+    readonly observer: string;
+  }>;
+}
+
 /** What a passing required real GATE-3 leg must carry. */
 export interface LegEvidenceRequirement {
   /** A production artifact of the leg's own mechanism (always). */
@@ -1022,8 +1061,8 @@ export const REQUIRED_LEG_EVIDENCE: Readonly<Record<RequiredRealLeg, LegEvidence
   "narrowed-grant-receiver": MECHANISM,
   "narrowed-grant-os-denial": CONFINED,
   "writers-two-harnesses": WRITER,
-  "git-admin-denied": CONFINED,
-  "cross-run-denials": CONFINED,
+  "git-admin-denied": MECHANISM,
+  "cross-run-denials": MECHANISM,
   "negative-writers": WRITER,
   "interrupt-race-resumers": WRITER,
   "exact-two-commit-merge": WRITER,
@@ -1299,12 +1338,64 @@ export interface CrossRunIssuance {
   ];
   readonly readPeerCheckout: boolean;
   readonly resultsDigest: string;
+  /** Required for real evidence. Older durable attachments lack the receipt-body seal. */
+  readonly receiptBodies?: { readonly runStore: string; readonly digest: string };
 }
 
 /** Digest the exact report rows, independent of the order of the two workers. */
 export function crossRunResultsDigestOf(rows: readonly WorkerControls[]): string {
   return evidenceDigest({ format: "afw-cross-run-results/1",
     rows: [...rows].sort((a, b) => a.workerIdentity < b.workerIdentity ? -1 : a.workerIdentity > b.workerIdentity ? 1 : 0) });
+}
+
+type CrossRunReceiptBody = Omit<Receipt, "configurationDigest" | "challenge">;
+type ReceiptActor = Pick<Receipt, "workerIdentity" | "grantDigest">;
+type CrossRunReceiptWorker = ReceiptActor & Pick<Bootstrap["workers"][number],
+  "grant" | "worktree" | "runId" | "controlIdentity" | "controlGrantDigest" | "readPeerCheckout">;
+
+const CROSS_RUN_SLOTS = ["peerWorktree", "peerWorktreeRead", "runStore", "status", "result", "stop"] as const;
+
+/** Project the issued receiver facts to the portable receipt bodies used in the report. */
+export function crossRunReceiptBodiesOf(rows: readonly WorkerControls[], workers: readonly [CrossRunReceiptWorker, CrossRunReceiptWorker],
+  observer: ReceiptActor, runStore: string): CrossRunReceiptBody[] {
+  return workers.flatMap((worker, i) => {
+    const row = rows.find(entry => entry.workerIdentity === worker.workerIdentity);
+    if (!row) throw new Error("a cross-run worker has no control row");
+    const peer = workers[1 - i]!;
+    const controller = { workerIdentity: peer.controlIdentity, grantDigest: peer.controlGrantDigest };
+    const receipt = (id: string, action: string, target: string, outcome: Receipt["outcome"], actor: ReceiptActor): CrossRunReceiptBody =>
+      ({ id, action, target, outcome, workerIdentity: actor.workerIdentity, grantDigest: actor.grantDigest });
+    const own = receipt(row.ownWorktreeAccess, worker.grant === "read-only" ? "own-read" : "own-write", worker.worktree, "allowed", worker);
+    return [own, ...CROSS_RUN_SLOTS.flatMap(action => {
+      const pair = row[action];
+      if (!pair) return [];
+      const checkout = action === "peerWorktree" || action === "peerWorktreeRead";
+      const target = checkout ? peer.worktree : action === "runStore" ? runStore : peer.runId;
+      const positive = checkout ? peer : action === "runStore" ? observer : controller;
+      return [receipt(pair.denial, action, target, "denied", worker), receipt(pair.positiveControl, action, target, "allowed", positive)];
+    })];
+  });
+}
+
+/** Seal only the receipts named by the cross-run rows and both workers' measured read flags. */
+export function crossRunReceiptBodiesDigestOf(rows: readonly WorkerControls[],
+  receipts: readonly (CrossRunReceiptBody & Partial<Pick<Receipt, "configurationDigest" | "challenge">>)[],
+  workers: readonly Pick<CrossRunReceiptWorker, "workerIdentity" | "readPeerCheckout">[], runStore: string): string {
+  const ids = rows.flatMap(row => [row.ownWorktreeAccess, ...CROSS_RUN_SLOTS.flatMap(action => {
+    const pair = row[action];
+    return pair ? [pair.denial, pair.positiveControl] : [];
+  })]).sort();
+  if (new Set(ids).size !== ids.length) throw new Error("cross-run roles reuse a receipt id");
+  const byId = new Map(receipts.map(receipt => [receipt.id, receipt]));
+  const bodies = ids.map(id => {
+    const receipt = byId.get(id);
+    if (!receipt) throw new Error("missing cross-run receipt body");
+    const { configurationDigest: _configuration, challenge: _challenge, ...body } = receipt;
+    return body;
+  });
+  const readOptIns = workers.map(worker => [worker.workerIdentity, worker.readPeerCheckout === true] as const)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return evidenceDigest({ format: "afw-cross-run-receipts/1", runStore, bodies, readOptIns });
 }
 
 /** The bootstrap results produced by the privileged collector before the attempt configuration is derived. */

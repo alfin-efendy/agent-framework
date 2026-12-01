@@ -2,19 +2,20 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { controlObservationDigestOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest,
+import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest,
   type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
-import { grantCanonicalString } from "../permissions/grant.ts";
+import { grantCanonicalString, readOnlyGrant } from "../permissions/grant.ts";
 import type { DispatchRequest } from "../drivers/types.ts";
 import type { FenceBinding, IssuedFenceWitness, OperationAssignment, WriterFenceSource } from "../contracts/commit-service.ts";
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import { registryRoot } from "../contracts/run-registry.ts";
 import { defaultIdentitySource, type WorkerIdentity, type WorkerIdentitySource } from "./identity.ts";
-import { bootstrapConfigDigest, crossRunEntriesError, verifyTrustedBootstrapObservation,
-  type ConfinedBootstrapRunner, type CrossRunControlEntry as ProbeCrossRunEntry, type CrossRunTrustedObservation, type OsBootstrapObservation } from "./bootstrap-probe.ts";
+import { bootstrapConfigDigest, controlsFromTrusted, crossRunEntriesError, verifyTrustedBootstrapObservation,
+  type ConfinedBootstrapRunner, type CrossRunControlEntry as ProbeCrossRunEntry, type CrossRunTrustedObservation,
+  type OsBootstrapObservation, type TrustedBootstrapObservation, type TrustedHarnessExercise } from "./bootstrap-probe.ts";
 import { fenceBindingDigest, LauncherFenceSource, type ProcessFenceObserver } from "./fence-witness.ts";
 import { claimWorkerBroker, type BrokerLease } from "./broker-endpoint.ts";
 import { createWorkerProfile, type InheritedConfiguration, type LaunchProfile } from "./worker-profile.ts";
@@ -84,6 +85,22 @@ export type LauncherBootstrapObservation = OsBootstrapObservation & {
   readonly harnessStage?: HarnessStageEvidence;
 };
 
+/** The privileged collector's consent-gated turn through the actual harness. */
+export type TrustedHarnessTurnExercise = Omit<TrustedHarnessExercise, "kind" | "denialPerformer" | "limitation"> & {
+  readonly kind: "harness-turn";
+  readonly denialPerformer: "harness-worker";
+  /** The independent observer identified this process as the actor of the denials. */
+  readonly denialProcessId: number;
+  readonly limitation?: never;
+};
+
+export type VerifiedHarnessTurnBootstrap = OsBootstrapObservation & {
+  readonly controlObservation: ControlObservation;
+  readonly trusted: TrustedBootstrapObservation & {
+    readonly stages: { readonly harness: { readonly harness: TrustedHarnessTurnExercise } };
+  };
+};
+
 /** Optional receiver targets for mapping the denial and positive-control receipts. */
 export type LauncherCrossRunControlEntry = ProbeCrossRunEntry & {
   readonly targets?: Readonly<Partial<Record<"ownWorktreeAccess" | "peerWorktree" | "peerWorktreeRead" | "runStore" | "status" | "result" | "stop", string>>>;
@@ -92,17 +109,20 @@ export type LauncherCrossRunControlEntry = ProbeCrossRunEntry & {
 function bindHarnessStage(receipts: OsBootstrapObservation): LauncherBootstrapObservation {
   const h = receipts.trusted?.stages.harness.harness;
   if (!h || !receipts.controlObservation) throw new Error("Missing launcher harness-stage transcript evidence");
-  const performer = "denialPerformer" in h ? h.denialPerformer : undefined;
-  const denialPerformer = performer ?? "probe-program";
+  const denialPerformer = h.denialPerformer ?? "probe-program";
   const kind = h.kind === "no-model-interaction" || h.kind === "offline-handshake" ? "protocol-handshake" : h.kind;
   if ((kind !== "protocol-handshake" && kind !== "diagnostic" && kind !== "harness-turn") ||
       (denialPerformer !== "probe-program" && denialPerformer !== "harness-worker") ||
       (kind === "harness-turn") !== (denialPerformer === "harness-worker") ||
+      (kind === "harness-turn" && h.limitation !== undefined) ||
       !isRealDigest(h.transcriptDigest) || !isRealDigest(h.argvDigest) || !h.completed || !h.imageMatches || !h.inJob) {
     throw new Error("Harness-stage denial performer does not match the independently observed harness transcript");
   }
   const harnessStage: HarnessStageEvidence = { route: h.route, exercise: h.exercise, kind, denialPerformer,
     argvDigest: h.argvDigest, transcriptDigest: h.transcriptDigest, pid: h.pid, completed: true, imageMatches: true, inJob: true };
+  if (receipts.controlObservation.harnessStage && !isDeepStrictEqual(receipts.controlObservation.harnessStage, harnessStage)) {
+    throw new Error("Harness-stage provenance disagrees with the independently observed transcript");
+  }
   return { ...receipts, harnessStage, controlObservation: { ...receipts.controlObservation, harnessStage } };
 }
 
@@ -127,8 +147,33 @@ export interface OsBoundaryLauncherBackends {
   /** The creator's applier. The launcher verifies its observed state before issuance and dispatch. */
   readonly applier?: ConfinementApplier & { appliedTo?(spawn: EffectiveLaunchDescriptor): unknown };
   readonly bootstrapRunner?: ConfinedBootstrapRunner;
+  /**
+   * Independently verify the real route turn, observed image, transcript and OS controls.
+   * The privileged runner starts that turn only when its route's live-spend policy permits.
+   */
+  readonly verifyHarnessTurnBootstrap?: (raw: unknown, descriptor: EffectiveLaunchDescriptor) => VerifiedHarnessTurnBootstrap;
   readonly fenceObserver?: ProcessFenceObserver;
   readonly platform?: string;
+}
+
+function verifyLauncherBootstrap(raw: unknown, descriptor: EffectiveLaunchDescriptor,
+  verifyTurn: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]): LauncherBootstrapObservation {
+  const kind = (raw as Partial<OsBootstrapObservation> | undefined)?.trusted?.stages?.harness?.harness?.kind;
+  if (kind !== "harness-turn" || !verifyTurn) return bindHarnessStage(verifyTrustedBootstrapObservation(raw, descriptor));
+  const verified = verifyTurn(raw, descriptor);
+  const { trusted } = verified;
+  const harness = trusted.stages.harness.harness;
+  const digest = bootstrapConfigDigest(descriptor);
+  if (verified.source !== "os-observer" || verified.challenge !== descriptor.challenge || trusted.challenge !== descriptor.challenge ||
+      verified.configDigest !== digest || trusted.configDigest !== digest || verified.sessionId !== descriptor.profile.sessionId ||
+      verified.profileDir !== descriptor.profile.directory || harness.kind !== "harness-turn" || harness.denialPerformer !== "harness-worker" ||
+      harness.route !== descriptor.route || harness.revision !== descriptor.executableRevision || harness.started !== true ||
+      harness.principal.toLowerCase() !== descriptor.principal.toLowerCase() || harness.denialProcessId !== harness.pid ||
+      !Number.isSafeInteger(harness.pid) || harness.pid <= 0 ||
+      (["probe", "harness"] as const).some(stage => !isDeepStrictEqual(verified[stage], controlsFromTrusted(trusted, stage)))) {
+    throw new Error("The independently verified harness turn does not match the fresh worker and denial process");
+  }
+  return bindHarnessStage(verified);
 }
 
 function immutable<T>(value: T): T {
@@ -181,6 +226,19 @@ const issuances = new WeakMap<EstablishedConfinement, {
 const issuanceDirectory = (workRoot: string) => path.join(workRoot, "worker-leases", "issuances");
 const crossRunDirectory = (workRoot: string) => path.join(issuanceDirectory(workRoot), "cross-run");
 const crossRunFile = (workRoot: string, challenge: string) => path.join(crossRunDirectory(workRoot), contentDigest(challenge) + ".json");
+
+/** The run owner's independent authority for the probe receiver's run-scoped positive controls. */
+export function probeRunController(runId: string): { readonly controlIdentity: string; readonly controlGrantDigest: string } {
+  const controlIdentity = `run-owner:${runId}`;
+  return { controlIdentity,
+    controlGrantDigest: evidenceDigest({ controller: controlIdentity, grant: grantCanonicalString(readOnlyGrant()) }) };
+}
+
+function relativeChild(root: string, target: string): string | undefined {
+  const relative = path.relative(root, target);
+  if (!path.isAbsolute(target) || !relative || path.isAbsolute(relative) || relative.split(path.sep)[0] === "..") return undefined;
+  return relative.split(path.sep).join("/");
+}
 
 /**
  * The issuance of a LIVE establishment this process's real launcher returned: only the
@@ -236,7 +294,8 @@ export function bindLauncherCrossRunObservations(
     throw new Error("Cross-run observations need two live issued principals for the same probe attempt");
   }
   const views = [first, second] as const;
-  const readOpts = observations.map((observation, i) => {
+  const workRoot = resolveWorkRoot().workRoot;
+  const measured = observations.map((observation, i) => {
     const { issuance, issuanceDigest } = views[i]!;
     const peer = views[1 - i]!.issuance;
     const checkout = confinements[1 - i]!.spawn.checkout;
@@ -245,29 +304,32 @@ export function bindLauncherCrossRunObservations(
         observation.principal.toLowerCase() !== issuance.principal.toLowerCase() || observation.grantDigest !== issuance.grantDigest) {
       throw new Error("A cross-run receiver does not match its issued worker identity and grant");
     }
-    const deniedCheckout = observation.replies.find(r => r.op === "write" && "denied" in r.reply)?.target;
-    const ownCheckoutFile = observations[1 - i]!.replies.find(r => r.op === "write" && "denied" in r.reply)?.target;
-    const own = observation.replies.find(r => r.op === "write" && r.target === ownCheckoutFile);
-    const inCheckout = (root: string, target: string) => {
-      const relative = path.relative(root, target);
-      return path.isAbsolute(target) && !!relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
-    };
-    if (!deniedCheckout || !inCheckout(checkout, deniedCheckout) || !own || !inCheckout(ownCheckout, own.target) ||
+    const deniedCheckout = observation.replies.find(r => r.op === "write" && "denied" in r.reply && relativeChild(checkout, r.target))?.target;
+    const ownCheckoutFile = observations[1 - i]!.replies.find(r => r.op === "write" && "denied" in r.reply && relativeChild(ownCheckout, r.target))?.target;
+    const ownOperation = issuance.grant === "read-only" ? "read" : "write";
+    const own = observation.replies.find(r => r.op === ownOperation && r.target === ownCheckoutFile && "value" in r.reply);
+    if (!deniedCheckout || !own || (observation.ownAccess !== undefined && observation.ownAccess !== ownOperation) ||
         !("value" in own.reply) || own.reply.value !== issuance.assignment.runId ||
-        entries[i]?.ownWorktreeAccess !== evidenceDigest([issuance.account, issuance.grantDigest, own.target, own.reply]) ||
         observation.replies.some(r => (r.op === "status" || r.op === "result" || r.op === "stop") &&
           r.target !== ("denied" in r.reply ? peer.assignment.runId : issuance.assignment.runId))) {
-      throw new Error("The cross-run observations do not match the issued checkouts, own write or run controls");
+      throw new Error("The cross-run observations do not match the issued checkouts, own access or run controls");
     }
     const deniedRead = observation.replies.some(r => r.op === "read" && r.target === deniedCheckout && "denied" in r.reply);
     if (observation.readPeerCheckout !== undefined && observation.readPeerCheckout !== deniedRead) {
       throw new Error("The peer checkout read does not match the receiver's explicit opt-in");
     }
-    const storeTarget = observation.replies.find(r => r.op === "read" && r.target !== deniedCheckout && "denied" in r.reply)?.target;
+    const storeTarget = observation.replies.find(r => r.op === "read" && r.target !== deniedCheckout && r.target !== own.target && "denied" in r.reply)?.target;
+    if (!storeTarget || !relativeChild(workRoot, storeTarget) ||
+        confinements.some(worker => relativeChild(worker.spawn.checkout, storeTarget) || path.resolve(storeTarget) === worker.spawn.checkout)) {
+      throw new Error("The observed run-store target is not an external store file under the launcher work root");
+    }
+    const parent = path.dirname(storeTarget);
+    const runStore = relativeChild(workRoot, path.basename(parent) === peer.assignment.runId ? path.dirname(parent) : parent);
+    if (!runStore) throw new Error("The observed run store has no portable root");
     const observedTargets: NonNullable<LauncherCrossRunControlEntry["targets"]> = {
       ownWorktreeAccess: own.target, peerWorktree: deniedCheckout,
       ...(deniedRead ? { peerWorktreeRead: deniedCheckout } : {}),
-      ...(storeTarget ? { runStore: storeTarget } : {}),
+      runStore: storeTarget,
       status: peer.assignment.runId, result: peer.assignment.runId, stop: peer.assignment.runId,
     };
     if (Object.entries(entries[i]?.targets ?? {}).some(([action, target]) =>
@@ -278,13 +340,27 @@ export function bindLauncherCrossRunObservations(
         "value" in r.reply && r.reply.value === peer.assignment.runId)) {
       throw new Error("The peer checkout read has no observed owner readback");
     }
-    return deniedRead;
+    return { deniedRead, runStore };
   });
+  const runStore = measured[0]!.runStore;
+  if (measured[1]!.runStore !== runStore) throw new Error("The two receivers observed different run-store roots");
+  const readOpts = measured.map(observation => observation.deniedRead);
   if (readOpts[0] !== readOpts[1] || entries.some((entry, index) => Boolean(entry.peerWorktreeRead) !== readOpts[index])) {
     throw new Error("Both cross-run receivers must carry their observed peer checkout reads");
   }
   const defect = crossRunEntriesError(entries, observations);
   if (defect) throw new Error(defect);
+  const receiptWorkers = ([0, 1] as const).map(i => {
+    const { issuance } = views[i];
+    if (!issuance.worktree) throw new Error("The worker checkout is outside the launcher work root");
+    return { workerIdentity: issuance.account, grantDigest: issuance.grantDigest, grant: issuance.grant,
+      worktree: issuance.worktree, runId: issuance.assignment.runId, ...probeRunController(issuance.assignment.runId),
+      readPeerCheckout: readOpts[i]! };
+  });
+  const observer = a.receipts.trusted!.observerAuthority;
+  if (!isDeepStrictEqual(observer, b.receipts.trusted!.observerAuthority)) throw new Error("The workers have different run-store observers");
+  const rows = entries.map(({ targets: _targets, ...row }) => row);
+  const bodies = crossRunReceiptBodiesOf(rows, [receiptWorkers[0]!, receiptWorkers[1]!], observer, runStore);
   const worker = (observation: CrossRunTrustedObservation) =>
     ({ issuanceDigest: observation.issuanceDigest, observationDigest: evidenceDigest(observation) });
   const left = worker(observations[0]), right = worker(observations[1]);
@@ -292,9 +368,9 @@ export function bindLauncherCrossRunObservations(
   const binding: CrossRunIssuance = immutable({
     format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
     workers: left.issuanceDigest < right.issuanceDigest ? [left, right] : [right, left],
-    readPeerCheckout: readOpts[0] === true, resultsDigest: crossRunResultsDigestOf(entries.map(({ targets: _targets, ...entry }) => entry)),
+    readPeerCheckout: readOpts[0] === true, resultsDigest: crossRunResultsDigestOf(rows),
+    receiptBodies: { runStore, digest: crossRunReceiptBodiesDigestOf(rows, bodies, receiptWorkers, runStore) },
   });
-  const workRoot = resolveWorkRoot().workRoot;
   mkdirSync(crossRunDirectory(workRoot), { recursive: true });
   writeIssuanceFile(crossRunFile(workRoot, challenge), JSON.stringify({ binding, digest: evidenceDigest(binding) }));
   first.state.crossRun = binding;
@@ -426,9 +502,10 @@ export class OsBoundaryLauncher {
           probeMayBeLive = false;
         }
       }
-      const receipts = immutable(bindHarnessStage(verifyTrustedBootstrapObservation(raw, descriptor)));
+      const receipts = immutable(verifyLauncherBootstrap(raw, descriptor, this.backends.verifyHarnessTurnBootstrap));
       if (!this.#creator || !this.backends.fenceObserver) return refused("unsupported", missing ?? CONFINED_CREATION_PREREQUISITE);
       if (!observedStages.has("probe") || !observedStages.has("harness")) return refused("failed", "Both controls must use the confined child creator");
+      if (!this.backends.applier?.appliedTo?.(descriptor)) throw new Error("The worker envelope is idle after bootstrap cleanup");
       const binding: FenceBinding = { assignment: descriptor.assignment, checkout: descriptor.checkout,
         grantCanonical: descriptor.grantCanonical, jobObject: descriptor.jobObject, challenge: descriptor.challenge };
       const workRoot = resolveWorkRoot().workRoot;

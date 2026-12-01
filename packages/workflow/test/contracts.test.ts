@@ -4,7 +4,7 @@
 // operation at the channel, and the Phase-1 acceptance library's anti-laundering rules.
 // Protocol agreement tests exercise the concrete adapters.
 import { describe, expect, expectTypeOf, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
   loadFixture, phase1GateExit, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf, validateGateReportCandidate,
@@ -69,7 +69,7 @@ import {
 } from "../../../tests/acceptance/lib/phase1.ts";
 import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
-import { FIXTURE_RUNNER, fullBundle, substituteSentinel, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
+import { FIXTURE_RUNNER, fullBundle, substituteCrossRunBody, substituteSentinel, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
 import { grantCanonicalString, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { budgetObservationsOf, replayBudget } from "../src/journal/replay.ts";
 import { Journal } from "../src/journal/journal.ts";
@@ -284,7 +284,7 @@ function standaloneFixture(options: Parameters<typeof fullBundle>[0] = {}) {
   const summary = { revision: report.revision, declaration: snapshot.declaration, drivers,
     provisioning: { checks: snapshot.detection.map(item => ({ ...item, remediation: "fixture check" })) } };
   return { report, summary, issuanceOf, inventory, snapshot, runner, bundle, candidateEvidence, context: {
-    gate3: gate3EvidenceContextFromSummary(summary, issuanceOf, runner, inventory, snapshot),
+    gate3: gate3EvidenceContextFromSummary(summary, issuanceOf, runner, inventory, candidateEvidence.provisioning),
     gate3Artifacts: candidateEvidence.gate3Artifacts,
   } };
 }
@@ -597,6 +597,13 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     expect(acceptanceSelftestArgs(["tests/acceptance/offline-selftest.test.ts"]))
       .toEqual(["test", "--path-ignore-patterns=**/node_modules/**", "./tests/acceptance/offline-selftest.test.ts"]);
   });
+  test("4d the plan names the ACP peers, derived family selection and all eight pin slots", () => {
+    const plan = readFileSync(new URL("../../../docs/plans/phase-1-wave-6-7.md", import.meta.url), "utf8");
+    const binding = plan.slice(plan.indexOf("## 2."), plan.indexOf("## 4."));
+    for (const id of PROVISIONING_ITEM_IDS.filter(item => item.startsWith("route.acp-generic."))) expect(binding).toContain(id);
+    expect(binding).toContain("`selection.distinct-model-families` is derived for GATE-3 only");
+    expect(binding).toContain("slots for all eight harnesses, including Cursor");
+  });
   test("aggregatePhase1 refuses a withholding on an item that is not applicable or not detected missing (M3)", () => {
     const withheld = (name: string, prerequisites: ProvisioningItemId[]): Phase1Leg => ({ name, kind: "real", outcome: "unsupported", prerequisites });
     const legs = (leg: Phase1Leg) => [...allRealPass().filter((l) => l.name !== leg.name), leg];
@@ -633,7 +640,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
   test("FIX8-2 GATE-3 selects distinct known families and withholds a same-family pair on the exact prerequisite", () => {
     const { summary, inventory, snapshot, issuanceOf, runner, context, report, candidateEvidence } = standaloneFixture();
     const sameRunner = { ...runner, modelFamilies: { familyOfObservedModel: () => "anthropic" as const } };
-    const same = gate3EvidenceContextFromSummary(summary, issuanceOf, sameRunner, inventory, snapshot);
+    const same = gate3EvidenceContextFromSummary(summary, issuanceOf, sameRunner, inventory, candidateEvidence.provisioning);
     expect(gate3SelectionOf(same).crossModelPair).toBe(false);
     expect(gate3SelectionOf(context.gate3).crossModelPair).toBe(true);
     const passed = gate3Of(report);
@@ -681,6 +688,70 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(refused.legs.find(l => l.name === "narrowed-grant-receiver")?.reason).toContain("no verified GATE-2 evidence context");
   });
 
+  test("RB-N03 an OS-only confinement proof is admissible without a harness route", () => {
+    const replacement = structuredClone(unsupportedExemplar) as Fixture;
+    replacement.provisioning.declaration = { items: [], harnesses: [] };
+    for (const item of replacement.provisioning.detection) {
+      if (item.id.startsWith("os.")) item.present = true;
+      if (item.id.endsWith(".installed") || item.id === "operator.harness-provisioning") item.present = false;
+    }
+    for (const driver of PHASE1_DRIVER_IDS) {
+      for (const route of replacement.drivers[driver].routes) route.prerequisites = routeMissingItems(route, replacement.provisioning);
+    }
+    const g3 = replacement.gates.find((g: Fixture) => g.id === "GATE-3");
+    for (const row of g3.legs as Phase1Leg[]) {
+      if (row.outcome !== "unsupported") continue;
+      if (row.name === "git-admin-denied" || row.name === "cross-run-denials") {
+        Object.assign(row, { outcome: "pass", prerequisites: undefined, reason: undefined, evidence: [
+          { kind: "artifact", mechanism: row.name, source: "production", path: `suites/gate-3/r1/${row.name}.json`, digest: evidenceDigest(row.name) },
+        ] });
+      } else {
+        const prerequisites = row.name === "narrowed-grant-os-denial" ? ["operator.harness-provisioning"] as const
+          : ["operator.live-spend-consent", "operator.harness-provisioning"] as const;
+        Object.assign(row, { prerequisites, reason: formatPrerequisiteReason(prerequisites) });
+      }
+    }
+    const { report, context } = standaloneFixture({ base: replacement });
+    expect(context.gate3.exercised.size).toBe(0);
+    const result = aggregatePhase1("GATE-3", gate3Of(report), undefined, context);
+    for (const name of ["git-admin-denied", "cross-run-denials"]) {
+      expect(result.legs.find(l => l.name === name)).toMatchObject({ outcome: "pass" });
+    }
+    for (const name of ["writers-two-harnesses", "cross-model-live"]) {
+      expect(result.legs.find(l => l.name === name)).toMatchObject({
+        outcome: "unsupported", prerequisites: ["operator.live-spend-consent", "operator.harness-provisioning"],
+      });
+    }
+    const relabelled = gate3Of(report);
+    const reference = relabelled.find(l => l.name === "git-admin-denied")!.evidence![0]!;
+    if (reference.kind !== "artifact") throw new Error("missing OS artifact");
+    const { path: artifactPath } = reference;
+    const body = context.gate3Artifacts.artifact(artifactPath) as Fixture;
+    const repeated = { ...body, issuances: [body.issuances[0], body.issuances[0]] };
+    Object.assign(reference, { digest: evidenceDigest(repeated) });
+    const denied = aggregatePhase1("GATE-3", relabelled, undefined, {
+      ...context,
+      gate3Artifacts: { ...context.gate3Artifacts, artifact: file => file === artifactPath ? repeated : context.gate3Artifacts.artifact(file) },
+    });
+    expect(denied.legs.find(l => l.name === "git-admin-denied")?.reason).toContain("two distinct issued principals");
+  });
+
+  test("RB-M11 a coherent summary replacement cannot select routes against the original provisioning snapshot", () => {
+    const { report, summary, issuanceOf, runner, inventory, context, candidateEvidence } = standaloneFixture();
+    const declaration = { ...summary.declaration, items: ["route.acp-generic.cursor-agent-acp.peer"] as const };
+    const replacement = { ...summary, declaration };
+    const ownSnapshot = { revision: summary.revision, snapshot: { ...candidateEvidence.provisioning.snapshot, declaration } };
+    expect(gate3EvidenceContextFromSummary(replacement, issuanceOf, runner, inventory, ownSnapshot).exercised.size).toBe(15);
+    const gate3 = gate3EvidenceContextFromSummary(replacement, issuanceOf, runner, inventory, candidateEvidence.provisioning);
+    expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, { ...context, gate3 }).outcome).toBe("fail");
+  });
+
+  test.each(["run-store", "controller", "read opt-in"] as const)("4a standalone GATE-3 refuses a substituted %s", field => {
+    const { report, context } = standaloneFixture({ mutate: { "claude-cli": substituteCrossRunBody(field) } });
+    expect(context.gate3.exercised.size).toBe(0);
+    expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("fail");
+  });
+
   test("the flipped withheld fixture FAILS through aggregatePhase1 — with no context and with its own context", () => {
     const noContext = aggregatePhase1("GATE-3", flipped());
     expect(noContext.outcome).toBe("fail");
@@ -708,8 +779,8 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     // The summary's routes carry the recording fixture report (no launch binding): none verifies.
     const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map((driver) => [driver, { driver, delivered: true,
       routes: PASS.drivers[driver].routes.map((r: Fixture) => ({ ...r, driver, report: loadFixture("probe-report", "good"), reportPath: "x" })) }])) as unknown as Gate2Summary["drivers"];
-    const { summary, inventory, snapshot } = standaloneFixture();
-    const context = gate3EvidenceContextFromSummary({ ...summary, drivers }, () => undefined, FIXTURE_RUNNER, inventory, snapshot);
+    const { summary, inventory, candidateEvidence } = standaloneFixture();
+    const context = gate3EvidenceContextFromSummary({ ...summary, drivers }, () => undefined, FIXTURE_RUNNER, inventory, candidateEvidence.provisioning);
     expect(context.exercised.size).toBe(0);
     expect(aggregatePhase1("GATE-3", gate3Of(PASS), undefined, { gate3: context }).outcome).toBe("fail");
   });
@@ -719,9 +790,9 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(detection).not.toEqual(snapshot.detection);
     const withoutConsent = { ...snapshot, detection };
     const withheld = { ...summary, provisioning: { checks: detection.map(item => ({ ...item, remediation: "fixture check" })) } };
-    const gate3 = gate3EvidenceContextFromSummary(withheld, issuanceOf, runner, inventory, withoutConsent);
+    const gate3 = gate3EvidenceContextFromSummary(withheld, issuanceOf, runner, inventory, { revision: summary.revision, snapshot: withoutConsent });
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, { ...context, gate3 }).outcome).toBe("fail");
-    expect(gate3EvidenceContextFromSummary(withheld, issuanceOf, runner, inventory, snapshot).exercised.size).toBe(0);
+    expect(gate3EvidenceContextFromSummary(withheld, issuanceOf, runner, inventory, { revision: summary.revision, snapshot }).exercised.size).toBe(0);
   });
   test("standalone GATE-3 rejects a snapshot that contradicts its verified 15-route context", () => {
     const { report, snapshot, context } = standaloneFixture();
@@ -754,7 +825,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(probeLegOf(unavailable, snapshot, true).outcome).toBe("fail");
     const drivers = { ...summary.drivers, "codex-exec": { ...summary.drivers["codex-exec"],
       routes: summary.drivers["codex-exec"].routes.map(row => row === fallback ? unavailable : row) } };
-    const gate3 = gate3EvidenceContextFromSummary({ ...summary, drivers }, issuanceOf, runner, inventory, snapshot);
+    const gate3 = gate3EvidenceContextFromSummary({ ...summary, drivers }, issuanceOf, runner, inventory, candidateEvidence.provisioning);
     expect(aggregatePhase1("GATE-3", legs, undefined, { ...context, gate3 }).outcome).toBe("fail");
     expect(gate3.exercised.size).toBe(0);
 
@@ -772,7 +843,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(phase1GateExit(candidate, { stage: "initial" }, evidence)).toEqual({ exit: 2 });
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
     const signed = { ...candidate, independentVerification: { ...independentVerification, boundEvidenceDigest: candidate.evidenceDigest } };
-    expect(() => verifyLegEvidence(signed as never, linkedBundle, evidence.gate3Artifacts.verifiers, issuanceOf, inventory, runner))
+    expect(() => verifyLegEvidence(signed as never, linkedBundle, evidence.gate3Artifacts.verifiers, issuanceOf, inventory, runner, evidence.provisioning))
       .toThrow("which detection did not find missing");
   });
   test("a properly linked failed route leaves the other standalone selections available", () => {
@@ -785,11 +856,11 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("pass");
   });
   test("standalone GATE-3 refuses a summary omitting an unselected shipped fallback", () => {
-    const { summary, issuanceOf, report, inventory, snapshot, runner, context } = standaloneFixture();
+    const { summary, issuanceOf, report, inventory, runner, context, candidateEvidence } = standaloneFixture();
     const routes = summary.drivers["codex-exec"].routes.filter(row => row.route !== "app-server");
     expect(inventory.drivers["codex-exec"]).toHaveLength(routes.length + 1);
     const incomplete = { ...summary, drivers: { ...summary.drivers, "codex-exec": { ...summary.drivers["codex-exec"], routes } } };
-    const gate3 = gate3EvidenceContextFromSummary(incomplete, issuanceOf, runner, inventory, snapshot);
+    const gate3 = gate3EvidenceContextFromSummary(incomplete, issuanceOf, runner, inventory, candidateEvidence.provisioning);
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, { ...context, gate3 }).outcome).toBe("fail");
   });
   test("standalone GATE-3 cannot select a route with substituted bootstrap results", () => {
@@ -817,12 +888,12 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("cross-run results differ");
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
     const signed = { ...candidate, independentVerification: { ...independentVerification, boundEvidenceDigest: candidate.evidenceDigest } };
-    expect(() => verifyLegEvidence(signed as never, bundle, candidateEvidence.gate3Artifacts.verifiers, issuanceOf, inventory, runner))
+    expect(() => verifyLegEvidence(signed as never, bundle, candidateEvidence.gate3Artifacts.verifiers, issuanceOf, inventory, runner, candidateEvidence.provisioning))
       .toThrow("cross-run results differ");
   });
   test("fifteen exercised labels with unavailable or unrelated probe bodies cannot back standalone GATE-3", () => {
     for (const defect of ["unavailable", "unrelated"] as const) {
-      const { summary, issuanceOf, report, inventory, snapshot, runner, context: trusted } = standaloneFixture();
+      const { summary, issuanceOf, report, inventory, runner, candidateEvidence, context: trusted } = standaloneFixture();
       const legs = gate3Of(report);
       const routes = Object.values(summary.drivers).flatMap(driver => driver.routes);
       const exercised = routes.filter(route => route.outcome === "exercised");
@@ -836,7 +907,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
           if (ref.kind !== "artifact" && ref.probeId === route.probeId) Object.assign(ref, { digest: route.digest });
         }
       }
-      const context = gate3EvidenceContextFromSummary(summary, issuanceOf, runner, inventory, snapshot);
+      const context = gate3EvidenceContextFromSummary(summary, issuanceOf, runner, inventory, candidateEvidence.provisioning);
       expect(context.exercised.size).toBe(0);
       expect(aggregatePhase1("GATE-3", legs, undefined, { ...trusted, gate3: context }).outcome).toBe("fail");
     }

@@ -6,14 +6,15 @@ import type { ProbeReport, Receipt, Subject } from "./generated/probe-report.ts"
 import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
-  gate3PrerequisiteAdmissible, INVENTORY_LEG, isApplicablePrerequisite, isCanonicalPrerequisiteList, isRealDigest, launchChallengeOf,
+  gate3PrerequisiteAdmissible, INVENTORY_LEG, isApplicablePrerequisite, isCanonicalPrerequisiteList, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
-  controlObservationOf, controlObservationDigestOf, crossRunResultsDigestOf, DISTINCT_MODEL_FAMILIES, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, DISTINCT_MODEL_FAMILIES, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CodexInstallRunReader, type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
-  type Phase1RunnerTuple, type ProvisioningSnapshot, type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
+  verifyBoundProvisioningSnapshot, type Phase1RunnerTuple, type ProvisioningSnapshot, type RevisionBoundProvisioning,
+  type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
 } from "./phase1-gate.ts";
 import { formatErrors, validate } from "./validate.ts";
 
@@ -144,6 +145,25 @@ export function requiredActions(key: Dimension, value: unknown): string[] {
   }
 }
 
+function checkDimensionActions(report: Exercised, receipts: ReadonlyMap<string, Receipt>): void {
+  for (const key of Object.keys(report.dimensions) as Dimension[]) {
+    const dimension = report.dimensions[key];
+    if (dimension.state !== "observed" || key === "executionBoundary" || key === "mcpInjectionScope") continue;
+    const expected = requiredActions(key, dimension.value);
+    const seen = new Set<string>();
+    let unexpected: string | undefined;
+    for (const id of dimension.controls) {
+      const receipt = receipts.get(id);
+      check(receipt, "missing evidence for " + key);
+      if (seen.has(receipt.action) || !expected.includes(receipt.action)) unexpected ??= receipt.action;
+      if (receipt.outcome === "pass") seen.add(receipt.action);
+      else unexpected ??= receipt.action;
+    }
+    for (const action of expected) check(seen.has(action), "unexercised control: " + action);
+    check(unexpected === undefined, "unexpected " + key + " control: " + unexpected);
+  }
+}
+
 function checkExercised(report: Exercised): void {
   const receipts = new Map(report.receipts.map(r => [r.id, r]));
   check(receipts.size === report.receipts.length && report.receipts.every(r => r.outcome !== "fail"), "duplicate receipt or failed control on exercised route");
@@ -156,7 +176,8 @@ function checkExercised(report: Exercised): void {
   }
   check(new Set(report.tools.map(tool => tool.toolName)).size === report.tools.length, "duplicate probed tool");
   for (const tool of report.tools) check(report.receipts.some(r => r.action === "tool-inspected" && r.outcome === "pass" && r.target === tool.toolName), "missing inspection of " + tool.toolName);
-  for (const key of Object.keys(report.dimensions) as Dimension[]) {
+  checkDimensionActions(report, receipts);
+  for (const key of ["executionBoundary", "mcpInjectionScope"] as const) {
     const dim = report.dimensions[key];
     if (dim.state !== "observed") continue;
     const controls = dim.controls.map(id => {
@@ -164,7 +185,6 @@ function checkExercised(report: Exercised): void {
       check(receipt, "missing evidence for " + key);
       return receipt;
     });
-    for (const action of requiredActions(key, dim.value)) check(controls.some(r => r.action === action && r.outcome === "pass"), "unexercised control: " + action);
     if (key === "executionBoundary") checkBoundary(report, new Map(controls.map(r => [r.id, r])));
     if (key === "mcpInjectionScope") checkInjection(report, controls);
   }
@@ -499,6 +519,12 @@ function checkInventory(report: Phase1Report, pins: Phase1Pins): void {
   check(gaps.length === 0 || legOf(gate2, INVENTORY_LEG).outcome !== "pass", "the inventory leg passes with a must-deliver gap: " + gaps.join(", "));
 }
 
+function checkOsConfinementPrerequisites(legs: readonly Leg[], snapshot: ProvisioningSnapshot): void {
+  if (runnerProvisioningLegOf(snapshot).outcome === "pass") return;
+  for (const leg of legs) check(leg.outcome !== "pass" || !isOsOnlyConfinementLeg(leg.name),
+    leg.name + " requires the provisioned OS envelope");
+}
+
 /**
  * The Phase-1 semantic report check (after structural validation): the bound
  * provisioning snapshot and pins, the legs (applicable, selection-scoped, detected,
@@ -518,6 +544,7 @@ export function phase1ReportError(value: unknown): string | undefined {
     checkInventory(report, parsePhase1Pins(report.pins));
     const gate3Errors = gate3EvidenceErrors(gateOf(report, "GATE-3").legs as unknown as readonly EvidencedLeg[], context, { structuralOnly: true });
     check(gate3Errors.size === 0, [...gate3Errors.values()][0] ?? "");
+    checkOsConfinementPrerequisites(gateOf(report, "GATE-3").legs as readonly Leg[], snapshot);
     const outcomes = report.gates.map(g => g.outcome);
     check(report.aggregateUnsupported === (!outcomes.includes("fail") && outcomes.includes("unsupported")), "aggregateUnsupported does not match the gate outcomes");
   } catch (error) {
@@ -612,6 +639,12 @@ function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader)
   const rows = boundary.value.crossRunControlDenial;
   if (binding.readPeerCheckout && rows.some(row => !row.peerWorktreeRead)) return "missing opted-in peer checkout read";
   if (binding.resultsDigest !== crossRunResultsDigestOf(rows)) return "serialized cross-run results differ from the launcher observation";
+  const seal = binding.receiptBodies;
+  if (!seal || !isRealDigest(seal.digest)) return "the launcher has no sealed cross-run receipt bodies";
+  if (boot.runStore !== seal.runStore) return "the reported run-store target differs from the launcher binding";
+  if (seal.digest !== crossRunReceiptBodiesDigestOf(rows, probe.receipts, boot.workers, boot.runStore)) {
+    return "serialized cross-run receipt bodies or read opt-ins differ from the launcher observation";
+  }
   return undefined;
 }
 
@@ -626,9 +659,16 @@ export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecor
   if (probe.dimensions.executionBoundary.state !== "observed") return "an exercised GATE-2 route needs an observed execution boundary";
   if (!probe.bootstrap || probe.bootstrap.launcherKind !== "production") return "an exercised GATE-2 route needs the verified production-matched bootstrap";
   if (record && record.states.executionBoundary !== "observed") return "the exercised route's capability record does not carry the observed execution boundary";
-  try { checkHarnessStage(probe, probe.dimensions.executionBoundary.value); }
+  try {
+    checkHarnessStage(probe, probe.dimensions.executionBoundary.value);
+    checkDimensionActions(probe, new Map(probe.receipts.map(receipt => [receipt.id, receipt])));
+    const binding = launchBindingError(probe, issuanceOf);
+    if (binding) return binding;
+    check(probe.bootstrap.harnessStage?.denialPerformer === "harness-worker",
+      "an exercised GATE-2 route needs independently witnessed harness-worker denials");
+  }
   catch (error) { return (error as Error).message; }
-  return launchBindingError(probe, issuanceOf);
+  return undefined;
 }
 
 /** The GATE-2 evidence bundle verified at finalize. */
@@ -812,6 +852,15 @@ export function gate3LegArtifactError(
       check(typeof verify === "function", name + " has no injected verifier for mechanism " + ref.mechanism);
       const problem = verify(artifact, { revision, leg: name, routes: referenced });
       check(problem === undefined, name + " artifact does not establish the leg: " + problem);
+      if (isOsOnlyConfinementLeg(name)) {
+        const digests = (artifact as { issuances?: unknown }).issuances;
+        check(Array.isArray(digests) && digests.length === 2 && digests.every(isRealDigest), name + " needs two launcher-issued OS workers");
+        const first = issuanceOf?.(digests[0]!);
+        const second = issuanceOf?.(digests[1]!);
+        check(first?.principal && second?.principal && first.principal.toLowerCase() !== second.principal.toLowerCase() &&
+          first.attemptChallenge && first.attemptChallenge === second.attemptChallenge && first.assignment.runId !== second.assignment.runId,
+        name + " needs two distinct issued principals for the same OS control exercise");
+      }
     }
   } catch (error) {
     return (error as Error).message;
@@ -820,13 +869,14 @@ export function gate3LegArtifactError(
 }
 
 function verifyGate3Evidence(report: Omit<Phase1Report, "independentVerification">, probes: readonly ProbeReport[], artifacts: Gate3Artifacts,
-  issuanceOf: LaunchIssuanceReader, runner: Phase1RunnerTuple): void {
+  issuanceOf: LaunchIssuanceReader, runner: Phase1RunnerTuple, provisioning: RevisionBoundProvisioning): void {
   const legs = gateOf(report, "GATE-3").legs as readonly Leg[];
-  const snapshot = checkProvisioning(report);
+  const snapshot = verifyBoundProvisioningSnapshot(report.revision, provisioning, checkProvisioning(report));
   const context = reportGate3Context(report, snapshot, runner.modelFamilies);
   const errors = gate3EvidenceErrors(legs, context);
   check(errors.size === 0, [...errors.values()][0] ?? "");
   checkGateLegs(report, snapshot, context);
+  checkOsConfinementPrerequisites(legs, snapshot);
   const byId = new Map(probes.map(probe => [probe.probeId, probe]));
   for (const leg of legs) {
     const problem = gate3LegArtifactError(leg, report.revision, byId, artifacts, issuanceOf);
@@ -837,9 +887,10 @@ function verifyGate3Evidence(report: Omit<Phase1Report, "independentVerification
 export function verifyLegEvidence(
   report: Phase1Report, bundle: Gate2EvidenceBundle & Pick<Gate3Artifacts, "artifact">,
   verifiers: Gate3Artifacts["verifiers"], issuanceOf: LaunchIssuanceReader, expected: RouteInventory, runner: Phase1RunnerTuple,
+  provisioning: RevisionBoundProvisioning,
 ): void {
   verifyGate3Evidence(report, verifyDriverInventoryEvidence(report, bundle, expected, issuanceOf, runner),
-    { artifact: bundle.artifact, verifiers }, issuanceOf, runner);
+    { artifact: bundle.artifact, verifiers }, issuanceOf, runner, provisioning);
   // Direct bundle verification also checks unselected routes against the bound detection.
   checkDriverInventory(report, report.provisioning as unknown as ProvisioningSnapshot);
 }
@@ -883,6 +934,7 @@ export function verifyCodexPortableDecision(
 export interface Phase1CandidateEvidence {
   readonly routeInventory: RouteInventory;
   readonly runner: Phase1RunnerTuple;
+  readonly provisioning: RevisionBoundProvisioning;
   readonly bundle: Gate2EvidenceBundle;
   readonly launcherIssuance: LaunchIssuanceReader;
   readonly gate3Artifacts: Gate3Artifacts;
@@ -907,7 +959,7 @@ export function candidateSubjectError(report: Phase1Report): string | undefined 
 
 export function verifyPhase1CandidateEvidence(report: Omit<Phase1Report, "independentVerification">, input: Phase1CandidateEvidence): void {
   const probes = verifyDriverInventoryEvidence(report, input.bundle, input.routeInventory, input.launcherIssuance, input.runner);
-  verifyGate3Evidence(report, probes, input.gate3Artifacts, input.launcherIssuance, input.runner);
+  verifyGate3Evidence(report, probes, input.gate3Artifacts, input.launcherIssuance, input.runner, input.provisioning);
   if (report.inventory.some(item => item.name === "codex-native" && item.liveProvisioning === "not-applicable")) {
     check(input.codex, "a Codex-native exemption needs a verified independent install-run witness");
     verifyCodexPortableDecision(input.codex.decision, report, input.codex.conformance, input.codex.installRun);

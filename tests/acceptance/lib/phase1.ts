@@ -35,17 +35,19 @@ import {
   HARNESS_IDS,
   isProvisioningItemId,
   isCanonicalPrerequisiteList,
+  isOsOnlyConfinementLeg,
   canonicalPrerequisites,
   LEG_KINDS,
   REQUIRED_LEGS,
   REQUIRED_REAL_LEGS,
+  RUNNER_PROVISIONING_ITEMS,
   isApplicablePrerequisite,
   detectedMissing,
   checkRouteList,
   parsePhase1Pins,
   pinChecks,
-  provisioningSnapshotError,
   provisioningSnapshotOf,
+  verifyBoundProvisioningSnapshot,
   routeInventoryDigest,
   gate3EvidenceContextOf,
   gate3EvidenceErrors,
@@ -71,6 +73,7 @@ import {
   type ProvisioningItemId,
   type ProvisioningReport,
   type ProvisioningSnapshot,
+  type RevisionBoundProvisioning,
   type RouteEnumerator,
   type RouteInventory,
 } from "@afw/schemas";
@@ -160,6 +163,7 @@ export {
   SNAPSHOT_REQUIRED_ITEMS,
   provisioningSnapshotOf,
   provisioningSnapshotError,
+  verifyBoundProvisioningSnapshot,
   detectedMissing,
   runnerProvisioningLegOf,
   parsePhase1Pins,
@@ -170,6 +174,8 @@ export {
   routeInventoryOf,
   routeInventoryDigest,
   REQUIRED_LEG_EVIDENCE,
+  OS_ONLY_CONFINEMENT_LEGS,
+  isOsOnlyConfinementLeg,
   gate3ArtifactPrefix,
   isGate3ArtifactPath,
   CODEX_DECISION_FORMAT,
@@ -215,6 +221,9 @@ export type {
   PrerequisiteClass,
   DetectedItem,
   ProvisioningSnapshot,
+  RevisionBoundProvisioning,
+  ConfinementRecord,
+  OsOnlyConfinementLeg,
   Phase1Pins,
   RouteInventory,
   ProbeRouteEvidence,
@@ -451,7 +460,10 @@ export function aggregatePhase1(
     for (const [i, leg] of out.entries()) {
       const requiresVerifiedContext = leg.kind === "real" && leg.outcome === "pass" &&
         (REQUIRED_REAL_LEGS as readonly string[]).includes(leg.name);
-      const problem = errors.get(leg.name) ?? (requiresVerifiedContext && !verified
+      const osUnavailable = leg.outcome === "pass" && isOsOnlyConfinementLeg(leg.name) &&
+        RUNNER_PROVISIONING_ITEMS.some(id => missing?.has(id));
+      const problem = errors.get(leg.name) ?? (osUnavailable ? leg.name + " requires the provisioned OS envelope" : undefined) ??
+        (requiresVerifiedContext && !verified
         ? "the real pass has no verified GATE-2 evidence context"
         : evidenceContext && gate3LegArtifactError(
         leg, evidenceContext.revision, probes, context?.gate3Artifacts, verified?.issuanceOf,
@@ -491,6 +503,12 @@ const gate3Verified = new WeakMap<Gate3EvidenceContext, {
   readonly issuanceOf: LaunchIssuanceReader;
 } | "invalid">();
 
+/** Compare a GATE-2 summary with the independent inputs before using it or publishing a candidate. */
+export function verifyGate2SummaryProvisioning(summary: Pick<Gate2Summary, "revision" | "provisioning" | "declaration">,
+  trusted: RevisionBoundProvisioning): ProvisioningSnapshot {
+  return verifyBoundProvisioningSnapshot(summary.revision, trusted, provisioningSnapshotOf(summary.provisioning, summary.declaration));
+}
+
 /**
  * Check every summary link against the runner's route inventory and bound
  * provisioning snapshot before making any exercised routes available to GATE-3.
@@ -501,7 +519,7 @@ export function gate3EvidenceContextFromSummary(
   issuanceOf: LaunchIssuanceReader,
   runner: Phase1RunnerTuple,
   inventory: RouteInventory,
-  trustedSnapshot: ProvisioningSnapshot,
+  trustedSnapshot: RevisionBoundProvisioning,
 ): Gate3EvidenceContext {
   const verified: RouteOutcome[] = [];
   const probes = new Map<string, ProbeReport>();
@@ -511,11 +529,7 @@ export function gate3EvidenceContextFromSummary(
     if (runner?.revision !== summary.revision || runner.hostOS !== "windows" || inventory?.revision !== summary.revision) {
       throw new Error("unverified runner or route inventory");
     }
-    const snapshot = structuredClone(trustedSnapshot);
-    if (!snapshot || provisioningSnapshotError(snapshot) ||
-        canonicalJson(provisioningSnapshotOf(summary.provisioning, summary.declaration)) !== canonicalJson(snapshot)) {
-      throw new Error("unverified provisioning snapshot");
-    }
+    const snapshot = verifyGate2SummaryProvisioning(summary, trustedSnapshot);
     const detected = new Map(snapshot.detection.map(item => [item.id, item.present]));
     if (pinChecks(runner.pins).some(pin => detected.get(pin.id) !== pin.present)) throw new Error("provisioning differs from runner pins");
     const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map(driver => {
@@ -990,6 +1004,8 @@ export interface GateRunners {
  * at finalize — never inputs the candidate or the review file supplies:
  *   - `routeInventory(revision)`: the trusted route enumerator's inventory at the
  *     revision, the EXPECTED GATE-2 rows (`verifyDriverInventoryEvidence`);
+ *   - `provisioningSnapshot(revision)`: the same independently detected inputs for
+ *     GATE-2, GATE-3, candidate assembly and finalize;
  *   - `launcherIssuance`: the launcher's durable issuance records every exercised route's
  *     launch binding is checked against (`verifyDriverInventoryEvidence`, `verifyLegEvidence`);
  *   - `codexPortableDecision()`: the bundled pinned-version portable-route decision and its
@@ -1002,6 +1018,8 @@ export interface GateRunners {
  */
 export interface TrustedGateInputs {
   routeInventory(revision: string): RouteInventory;
+  /** Resolve the single capture of independent detection and operator declaration for this revision. */
+  provisioningSnapshot(revision: string): RevisionBoundProvisioning;
   /** Resolve the designated Windows tuple and central pin values at the supplied revision. */
   runnerTuple(revision: string): Phase1RunnerTuple;
   /** The bundled codex decision and the conformance result it rests on, when codex-native is exempted. */
