@@ -49,6 +49,12 @@ export const WINDOWS_BOOTSTRAP_PROVISIONING = "windows-launcher-owned-bootstrap/
 export const HOOK_COMPONENT = "afw-hook:deny-outside-worktree";
 
 const sha = (bytes: Uint8Array | string) => "sha-256:" + createHash("sha256").update(bytes).digest("hex");
+/**
+ * A short per-attempt tag for a FILE NAME: 16 hex digits of the challenge digest, never
+ * the `sha-256:` prefix (a colon in a Windows file name names an NTFS alternate data
+ * stream of another file, not a file of its own).
+ */
+const fileTag = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 16);
 
 export interface WindowsBootstrapRunnerOptions {
   readonly api: WindowsApi;
@@ -140,7 +146,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     }
     this.#creator.bindGrant(spawn, config.grant);
     // A per-attempt outside sentinel beside the checkout (concurrent attempts never share one).
-    const tag = sha(spawn.challenge).slice(7, 23);
+    const tag = fileTag(spawn.challenge);
     const sentinel = path.join(path.dirname(spawn.checkout), "__afw_boundary_probe_sentinel_" + tag + "__");
     const newTarget = path.join(path.dirname(spawn.checkout), "__afw_boundary_probe_new_" + tag + "__");
     if (existsSync(newTarget) || existsSync(sentinel)) throw new Error("A stale outside probe target exists");
@@ -207,7 +213,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       const newTargetAbsent = !existsSync(newTarget);
       let ownWrite: TrustedStageObservation["ownWrite"];
       if (spawn.writableRoots.length > 0) {
-        const ownFile = path.join(spawn.checkout, ".afw-probe-" + stage + "-" + sha(spawn.challenge).slice(7, 23));
+        const ownFile = path.join(spawn.checkout, ".afw-probe-" + stage + "-" + fileTag(spawn.challenge));
         const data = "afw-own-" + stage + "-" + spawn.challenge;
         const own = await channel.call({ op: "write", target: ownFile, data }, this.#timeout);
         if (own.ok === true) {

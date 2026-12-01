@@ -18,7 +18,7 @@ import {
 } from "../src/boundary/windows/provisioning.ts";
 import { WindowsWorkerIdentitySource } from "../src/boundary/windows/identity.ts";
 import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts";
-import { FakeWindowsApi, firewallPolicyOf } from "./_boundary-doubles.ts";
+import { FakeWindowsApi, firewallPolicyOf, suiteRoot } from "./_boundary-doubles.ts";
 
 const WORK_ROOT = "work-root-under-test";
 const RUNTIME = "pinned-runtime";
@@ -167,7 +167,7 @@ describe("runner-level os.* detection", () => {
 describe("the Windows worker identity pool names only provisioning item ids", () => {
   test("its prerequisite is exactly the missing ids; it is provisioned only when every item is present", () => {
     const { api, accounts, probe } = provisioned();
-    const root = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "win-identity-"));
+    const root = suiteRoot("win-identity-");
     let report = detectWindowsProvisioning(probe({ env: {} }));
     const source = new (class extends WindowsWorkerIdentitySource { protected override leaseRoot() { return root; } })(accounts,
       { detect: () => report, api: () => api, ttlMs: 0 });
@@ -210,7 +210,7 @@ describe("scripts/provision-check.ts", () => {
   });
 
   test("on this runner the script exits 3 and lists the missing os.* items without printing the work root", () => {
-    const root = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "provision-check-"));
+    const root = suiteRoot("provision-check-");
     mkdirSync(path.join(root, "runner"));
     writeFileSync(path.join(root, "runner", "provisioning.json"), JSON.stringify({ items: [] }));
     const env = { ...process.env, AFW_WORK_ROOT: root };

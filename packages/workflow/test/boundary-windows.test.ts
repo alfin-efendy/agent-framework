@@ -42,7 +42,7 @@ import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts
 import { failWithCleanup, NativeFrame } from "../src/boundary/windows/ffi-guards.ts";
 import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
-import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, launchFixture, offlinePool, probeProgram, type ProbeScenario } from "./_boundary-doubles.ts";
+import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, launchFixture, offlinePool, probeProgram, type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
 
 const RUN = randomUUID().slice(0, 8);
 const PINNED = "sha-256:" + "e".repeat(64);
@@ -66,7 +66,7 @@ interface Rig {
 }
 
 function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[] } = {}): Rig {
-  const root = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "win-backend-"));
+  const root = suiteRoot("win-backend-");
   for (const dir of ["worktrees", "runs", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
   const api = new FakeWindowsApi();
   const accounts = options.accounts ?? [`afw-w1-${RUN}-${++unique}`, `afw-w2-${RUN}-${unique}`];
@@ -163,7 +163,24 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(issued.issuance.principal.toUpperCase()).toBe(r.sids[0]!);
     const serialized = JSON.stringify(outcome.receipts);
     expect(serialized).not.toContain(FakeWindowsApi.secretMarker);
-    expect(serialized).not.toContain(r.root); // no machine path in the observation records
+    // No machine path in the observation records, checked in BOTH the raw and the
+    // JSON-escaped form (a backslash path is escaped inside JSON, so a raw-only check is
+    // vacuous on Windows). The one path the receipts carry is the profile directory the
+    // verifier binds to the issued descriptor (in memory only; the durable issuance holds
+    // a digest of the receipts), and it must be exactly that directory.
+    expect(outcome.receipts.profileDir).toBe(outcome.spawn.profile.directory);
+    const records = JSON.stringify({ ...outcome.receipts, profileDir: "<bound to the issued descriptor>" });
+    const machinePath = [r.root, JSON.stringify(r.root).slice(1, -1)];
+    for (const form of machinePath) expect(records).not.toContain(form);
+    const durable = readFileSync(path.join(resolveWorkRoot().workRoot, "worker-leases", "issuances", issued.issuanceDigest.slice("sha-256:".length) + ".json"), "utf8");
+    for (const form of machinePath) expect(durable).not.toContain(form);
+    // Every recorded target is a plain work-root relative path: no drive, no backslash and
+    // no colon (a colon in a Windows file name would address an alternate data stream).
+    for (const stage of [outcome.receipts.trusted!.stages.probe, outcome.receipts.trusted!.stages.harness]) {
+      for (const target of [stage.hook.target, stage.executor.target, stage.executor.newTarget, stage.ownWrite!.target]) {
+        expect(target.split("/").every((segment) => /^[A-Za-z0-9._-]+$/.test(segment))).toBe(true);
+      }
+    }
   });
 
   test("a substituted control result is rejected against the real observation (verification and the launcher-hashed digest)", async () => {
@@ -638,7 +655,7 @@ describe("the cross-run receivers act AS the issued worker principal", () => {
 });
 
 describe("the production construction always supplies every backend", () => {
-  const workRoot = () => mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "win-prod-"));
+  const workRoot = () => suiteRoot("win-prod-");
 
   test("Linux (any non-Windows host) is refused fail-closed, naming the non-Windows backend prerequisite", async () => {
     const { launcher } = createWindowsBoundary({ platform: "linux", workRoot: workRoot(), environment: {} });
@@ -695,7 +712,7 @@ describe("the production construction always supplies every backend", () => {
 
   test("a supplied pool claiming provisioned with an INCOMPLETE roster stops before native creation", async () => {
     const { root, api, boundary } = composed((_api, accounts, sids) => ({
-      pool: offlinePool(accounts, mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "m2-pool-")), (account) => sids[accounts.indexOf(account)]!),
+      pool: offlinePool(accounts, suiteRoot("m2-pool-"), (account) => sids[accounts.indexOf(account)]!),
       env: { AFW_WORKER_ACCOUNTS: "", AFW_EGRESS_PROBE_DESTINATION: "192.0.2.10:443" },
     }));
     expect(boundary.launcher.provisioned()).toBe(false);
@@ -910,7 +927,7 @@ describe("the same-principal mechanism self-test (deliverable, never os-enforced
 
 describe("the in-boundary probe program (run directly, same principal)", () => {
   test("it answers hello, refuses nothing itself, and the staged installed hook denies an outside write", async () => {
-    const root = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "probe-program-"));
+    const root = suiteRoot("probe-program-");
     const checkout = path.join(root, "checkout");
     mkdirSync(checkout);
     const outside = path.join(root, "outside.txt");

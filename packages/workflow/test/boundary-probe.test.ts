@@ -7,11 +7,11 @@ import { receiveIpcRequest } from "../src/contracts/ipc.ts";
 import { BoundaryPolicy, BoundaryUnavailableError, type BoundaryConfig } from "../src/execution-boundary.ts";
 import { probeCrossRunControlDenial, OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
-import { offlinePool, launchFixture } from "./_boundary-doubles.ts";
+import { offlinePool, launchFixture, suiteRoot } from "./_boundary-doubles.ts";
 import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 
-const freshWorkRoot = (label: string) => mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", label));
+const freshWorkRoot = (label: string) => suiteRoot(label);
 const boundaryConfigOf = (grant: BoundaryConfig["grant"], workerAccount: string, worktreePath: string): BoundaryConfig =>
   ({ grant, workerAccount, worktreePath, brokerEndpoint: "127.0.0.1:52001", jobObject: workerAccount });
 class CountingApplier { provisioning = "offline-inspector"; applyBeforeLaunch() {} }

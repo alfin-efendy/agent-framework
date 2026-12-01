@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { PerWorkerBrokerEndpoint, PooledIdentitySource } from "../src/boundary/index.ts";
@@ -69,7 +69,14 @@ export class TestDoubleFenceSource implements WriterFenceSource {
   }
 }
 
-export function offlinePool(accounts: readonly string[], workRoot = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "lease-")),
+/** A fresh directory under `<work root>/suites` (created on first use, so a fresh work root works). */
+export function suiteRoot(label: string): string {
+  const base = path.join(resolveWorkRoot().workRoot, "suites");
+  mkdirSync(base, { recursive: true });
+  return mkdtempSync(path.join(base, label));
+}
+
+export function offlinePool(accounts: readonly string[], workRoot = suiteRoot("lease-"),
   principal = (account: string) => account.toLowerCase()) {
   class FixturePool extends PooledIdentitySource {
     protected override leaseRoot() { return workRoot; }
