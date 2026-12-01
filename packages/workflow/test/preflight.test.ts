@@ -148,3 +148,50 @@ test("the frozen workflow workspace pins the parser that actually evaluates pref
   expect(parser.version).toBe(manifest.dependencies.typescript);
   expect(preflightScript("export function run(){return 1}").ok).toBe(true);
 });
+
+describe("static preflight: the cross-model `peer` option (spec 11)", () => {
+  test("a literal routing label or a value reference passes", () => {
+    for (const source of [
+      "async function run(){ return await agent('p', { profile: 'a', peer: 'reviewer-label' }); }",
+      "async function run(){ return await agent('p', { profile: 'a', peer: `opencode/free-model` }); }",
+      "async function run(args){ return await agent('p', { profile: 'a', peer: args.reviewer }); }",
+      "async function run(args){ const peer = args.reviewer; return await agent('p', { profile: 'a', peer }); }",
+      "function label(v){ return v.label; } async function run(args){ return await agent('p', { profile: 'a', peer: label(args.reviewer) }); }",
+      "async function run(){ return await agent('p', { profile: 'a', 'peer': 'reviewer' }); }",
+    ]) expect(ok(source)).toBe(true);
+  });
+
+  test("a malformed or non-string literal peer is rejected before evaluation", () => {
+    for (const value of ["''", "'two words'", "' lead'", "7", "-1", "true", "null", "undefined", "{ label: 'x' }", "['x']", "/x/", "() => 'x'"]) {
+      const r = preflightScript(`async function run(){ return await agent('p', { profile: 'a', peer: ${value} }); }`);
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("cross-model peer");
+    }
+  });
+
+  test("a peer assembled at runtime (concatenation or a template) is rejected before evaluation", () => {
+    for (const value of ["'rev' + 'iewer'", "args.a + 'x'", "`tier-${args.n}`"]) {
+      expect(why(`async function run(args){ return await agent('p', { profile: 'a', peer: ${value} }); }`)).toContain("assembled at runtime");
+    }
+  });
+
+  test("an accessor, a method, a computed key or a repeated peer is rejected before evaluation", () => {
+    expect(why("async function run(){ return await agent('p', { get peer(){ return 'x'; } }); }")).toContain("data property");
+    expect(why("async function run(){ return await agent('p', { peer(){ return 'x'; } }); }")).toContain("data property");
+    expect(why("async function run(){ return await agent('p', { ['peer']: 'x' }); }")).toContain("computed key");
+    expect(why("async function run(){ return await agent('p', { peer: 'x', peer: 'y' }); }")).toContain("more than once");
+  });
+
+  test("a malformed peer reached only after an earlier agent() call still rejects the whole module (zero dispatch)", () => {
+    expect(ok("async function run(){ await agent('first'); return await agent('second', { peer: 'bad label!' }); }")).toBe(false);
+  });
+
+  test("a literal peer never echoes its text in the diagnostic", () => {
+    const marker = "private marker text";
+    expect(why(`async function run(){ return await agent('p', { peer: '${marker}' }); }`)).not.toContain(marker);
+  });
+
+  test("a locally bound function named agent is not the workflow operation (its options are not inspected)", () => {
+    expect(ok("async function run(){ function agent(p, o){ return o; } return agent('p', { peer: 7 }); }")).toBe(true);
+  });
+});

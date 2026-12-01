@@ -199,7 +199,7 @@ test("a descriptor claiming confinement cannot authorize the selected OS fallbac
       writableRoots: [], egress: { mode: "default-deny", allow: ["127.0.0.1:3411"] }
     }
   });
-  const routeIdentity = { peer: "copilot --acp", credentialSource: "worker-home", billingPrincipal: "provider" };
+  const routeIdentity = { peer: "copilot-acp", credentialSource: "worker-home", billingPrincipal: "provider" };
   const owner = { launch: "os-process" as const, routeIdentity };
   expect(authorizedFallback(owner, routeIdentity.peer, req, {
     ...routeContext("acp-generic", routeIdentity.peer, "tool"), fallbackAuthorization: {
@@ -210,7 +210,7 @@ test("a descriptor claiming confinement cannot authorize the selected OS fallbac
 
 test("Copilot routes a held prompt and its cancellation to the authorized ACP session", async () => {
   const req = dispatchRequest();
-  const peer = "copilot --acp";
+  const peer = "copilot-acp";
   const accepted = Promise.withResolvers<void>();
   const stopped = Promise.withResolvers<void>();
   const stops: string[] = [];

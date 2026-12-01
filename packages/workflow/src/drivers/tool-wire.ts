@@ -5,7 +5,8 @@ import { NativeWireError, object, type Frame } from "./native-driver.ts";
 import { deliveryFailure } from "./dispatch-policy.ts";
 import type { DispatchRequest, DriverContext } from "./types.ts";
 import type { ResultToolDescriptor } from "../structured/result-tool.ts";
-import type { PiMode } from "./pi-rpc.ts";
+import { piRouteMode, type PiMode } from "./pi-rpc.ts";
+import { COPILOT_ROUTES } from "./copilot.ts";
 import type { WorkerToolConnection } from "./tool-process.ts";
 
 type Launch = Pick<OsBoundaryLauncher, "open" | "requirePiBroker">;
@@ -25,6 +26,10 @@ async function connection(child: ConfinedProcess, mode: Mode, req: DispatchReque
   const encoder = new TextEncoder();
   let session: string | undefined;
   let text: string | undefined;
+  // The model the worker transport itself reported (session start, configuration
+  // state or turn message metadata); the first report wins.
+  let model: string | undefined;
+  const observe = (value: unknown) => { if (model === undefined && typeof value === "string" && value) model = value; };
   let terminal = false;
   let sent = false;
   let promptAccepted = false;
@@ -70,10 +75,12 @@ async function connection(child: ConfinedProcess, mode: Mode, req: DispatchReque
       if (mode === "copilot") {
         if (frame.type === "session.start") {
           checkpoint(data?.sessionId, "session.start", "data.sessionId");
+          observe(data?.selectedModel);
           checkSettings(data?.selectedModel, data?.reasoningEffort, req);
         }
         if (frame.type === "session.error") throw new Error("Worker turn failed");
         if (frame.type === "assistant.message") {
+          observe(data?.model);
           checkSettings(data?.model, undefined, req);
           if (!sent || terminal || typeof data?.content !== "string") throw new Error("Invalid assistant message");
           text = data.content;
@@ -89,8 +96,9 @@ async function connection(child: ConfinedProcess, mode: Mode, req: DispatchReque
         if (frame.success !== true) throw new Error("Worker request failed");
         if (frame.command === "get_state" && frame.id === "config") {
           checkpoint(data?.sessionId, "get_state", "data.sessionId");
-          const model = object(data?.model)?.id;
-          if (model !== req.model || data?.thinkingLevel !== req.effort) throw new NativeWireError("setting-receipt-conflict");
+          const stateModel = object(data?.model)?.id;
+          observe(stateModel);
+          if (stateModel !== req.model || data?.thinkingLevel !== req.effort) throw new NativeWireError("setting-receipt-conflict");
           configured.resolve();
         } else if (frame.command === "prompt" && frame.id === req.attemptId && sent) promptAccepted = true;
       }
@@ -100,6 +108,7 @@ async function connection(child: ConfinedProcess, mode: Mode, req: DispatchReque
         if (!sent || terminal || msg.stopReason === "error" || msg.stopReason === "aborted" || !Array.isArray(msg.content)) {
           throw new Error("Worker turn failed");
         }
+        observe(msg.model);
         checkSettings(msg.model, undefined, req);
         text = msg.content.map(object).filter(x => x?.type === "text").map(x => {
           if (typeof x?.text !== "string") throw new Error("Invalid assistant content");
@@ -140,7 +149,10 @@ async function connection(child: ConfinedProcess, mode: Mode, req: DispatchReque
         const [code] = await Promise.all([child.exited, reading]);
         exited = true;
         if (code !== 0 || !terminal || (req.schema === undefined && text === undefined)) throw new Error("Incomplete worker turn");
-        return { text: text ?? "", ...(session ? { sessionId: session } : {}), ...(changes.size ? { reportedChanges: [...changes] } : {}) };
+        return {
+          text: text ?? "", ...(session ? { sessionId: session } : {}), ...(changes.size ? { reportedChanges: [...changes] } : {}),
+          ...(model !== undefined ? { model } : {}),
+        };
       },
       close,
     };
@@ -152,7 +164,7 @@ export class PiWire {
   readonly routeIdentity;
   constructor(readonly mode: PiMode = "rpc", private readonly launcher: Launch = defaultOsBoundaryLauncher(),
     categories?: { credentialSource: string; billingPrincipal: string }) {
-    this.routeIdentity = categories ? { peer: "pi --mode " + mode, ...categories } : undefined;
+    this.routeIdentity = categories ? { peer: piRouteMode(mode), ...categories } : undefined;
   }
 
   async connect(args: readonly string[], descriptor: ResultToolDescriptor | undefined, req: DispatchRequest,
@@ -160,7 +172,7 @@ export class PiWire {
     if (descriptor?.endpoint) this.launcher.requirePiBroker(req, descriptor.endpoint);
     const argv = [...args, ...(this.mode === "json" ? ["-p"] : []), ...(descriptor ? [] : ["--no-mcp"])];
     if (deliveryFailure(req, ctx, argv)) throw new NativeWireError("credential-bearing-input");
-    return connection(await this.launcher.open(req, "pi", argv, "pi --mode " + this.mode, descriptor ? "result-tool" : "text"), this.mode, req, ctx, signal);
+    return connection(await this.launcher.open(req, "pi", argv, piRouteMode(this.mode), descriptor ? "result-tool" : "text"), this.mode, req, ctx, signal);
   }
 }
 
@@ -184,7 +196,7 @@ export class CopilotWire {
       }));
     }
     if (deliveryFailure(req, ctx, argv)) throw new NativeWireError("credential-bearing-input");
-    return connection(await this.launcher.open(req, "copilot", argv, "copilot -p --output-format json", descriptor ? "result-tool" : "text"), "copilot", req, ctx, signal);
+    return connection(await this.launcher.open(req, "copilot", argv, COPILOT_ROUTES[0]!.mode, descriptor ? "result-tool" : "text"), "copilot", req, ctx, signal);
   }
 }
 

@@ -1,11 +1,22 @@
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { makeErrorEnvelope, type ErrorEnvelope } from "@afw/mcp-kit";
 import { NativeDriver, portableSchema, type NativeReply, type NativeOptions, type NativeTransport } from "./native-driver.ts";
+import { ACP_FALLBACK_PEERS } from "./acp-generic.ts";
+import type { DriverRouteRow } from "./route-table.ts";
 import type { DispatchRequest } from "./types.ts";
 
 export type AgyAuth = "api-key" | "enterprise" | "consumer";
 export const AGY_WIRE_METHOD = "agy --input-format stream-json --output-format stream-json";
 export const AGY_SESSION_LOOKUP = "agy --conversation <session>";
+
+/**
+ * The shipped `agy-cli` route table (spec 3.2 row 3; plan section 5): the stream
+ * route, run under the `stream-json` mode. Its named fallback is the `agy-acp` peer
+ * (`agy acp`), a route of `acp-generic` (`ACP_GENERIC_PEER_ROUTES`).
+ */
+export const AGY_CLI_ROUTES: readonly DriverRouteRow[] = Object.freeze([
+  Object.freeze({ name: "stream", mode: "stream-json", primary: true, paid: true }),
+]);
 
 export const AGY_CONSUMER_AUTH_REASON =
   "the agy-cli route requires an Antigravity API key or an eligible Enterprise login; " +
@@ -33,7 +44,7 @@ export function buildAgyArgs(req: DispatchRequest): string[] {
 export class AgyCliDriver extends NativeDriver {
   constructor(transport: AgyTransport, options: NativeOptions = {}) {
     super(transport, {
-      id: "agy-cli", mode: "stream-json", peer: "agy acp",
+      id: "agy-cli", mode: AGY_CLI_ROUTES[0]!.mode, peer: ACP_FALLBACK_PEERS["agy-cli"],
       wire: AGY_WIRE_METHOD, sessionField: "conversation_id",
       sessionLookup: AGY_SESSION_LOOKUP, template: agyCliTemplate,
       args: buildAgyArgs,
@@ -68,15 +79,16 @@ function untestedStates(): CapabilityRecord["states"] {
  * — and the observed `executionBoundary` — are filled by the reproducible capability
  * probe on the Windows runner (GATE-2), never here. The credential source records the
  * API-key / Enterprise requirement (a consumer login is auth-required; spec 3.2 row
- * 3). W3-INT aggregates this template into `capability.ts`.
+ * 3). W3-INT aggregates this template into `capability.ts`. `agy-cli` is a Phase-1
+ * driver: its template carries the Phase-1 policy label by default.
  */
-export function agyCliTemplate(hostOS = "windows", model = "default"): CapabilityRecord {
+export function agyCliTemplate(hostOS = "windows", model = "default", policy = "phase-1"): CapabilityRecord {
   const record: CapabilityRecord = {
     driver: "agy-cli",
     adapterVersion: "0.0.0",
     model,
     hostOS,
-    policy: "phase-1",
+    policy,
     structuredOutput: "native",
     effortLevels: ["low", "medium", "high"],
     usageAccounting: "admission-only",

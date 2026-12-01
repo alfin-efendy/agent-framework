@@ -468,3 +468,54 @@ describe("sandbox: child workflow() (one nesting level)", () => {
     expect(workflowCalls.length).toBe(0);
   });
 });
+
+describe("sandbox: the cross-model `peer` option (spec 6.1, 11)", () => {
+  test("a well-formed peer label is admitted verbatim: carried on the call and in its options (journaled, hashed)", async () => {
+    const { host, dispatched } = makeHost();
+    const r = await runSandbox(
+      "async function run(args){ return await agent('p', { profile: 'producer', peer: args.reviewer }); }",
+      { reviewer: "reviewer-label" },
+      host,
+    );
+    expect(r.failed).toBe(false);
+    expect(dispatched.map((call) => [call.peer, call.opts["peer"], call.opts["profile"]])).toEqual([["reviewer-label", "reviewer-label", "producer"]]);
+  });
+
+  test("a call that declares no peer carries none", async () => {
+    const { host, dispatched } = makeHost();
+    await runSandbox("async function run(){ return await agent('p', { profile: 'producer' }); }", null, host);
+    expect(dispatched.length).toBe(1);
+    expect(Object.hasOwn(dispatched[0]!, "peer")).toBe(false);
+  });
+
+  for (const [label, value] of [
+    ["an empty label", ""], ["a label with whitespace", "two words"], ["a number", 7], ["an object", { label: "x" }],
+    ["null", null], ["a label longer than 128 characters", "x".repeat(129)],
+  ] as const) {
+    test(`a malformed peer (${label}) from data is refused at the call site, before admission (zero dispatch)`, async () => {
+      let admitted = 0;
+      const { host, dispatched } = makeHost();
+      const admit = host.admit.bind(host);
+      host.admit = (call) => { admitted += 1; admit(call); };
+      const r = await runSandbox(
+        "async function run(args){ return await agent('p', { profile: 'producer', peer: args.peer }); }",
+        { peer: value },
+        host,
+      );
+      expect(r.failed).toBe(true);
+      expect(r.error).toContain("invalid cross-model peer");
+      expect([admitted, dispatched.length]).toEqual([0, 0]);
+    });
+  }
+
+  test("an earlier valid call still dispatches; the malformed peer stops the script at its own call site", async () => {
+    const { host, dispatched } = makeHost();
+    const r = await runSandbox(
+      "async function run(args){ await agent('first', { profile: 'a', peer: 'b' }); return await agent('second', { profile: 'a', peer: args.bad }); }",
+      { bad: "not a label!" },
+      host,
+    );
+    expect(r.failed).toBe(true);
+    expect(dispatched.map((call) => call.prompt)).toEqual(["first"]);
+  });
+});

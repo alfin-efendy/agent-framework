@@ -16,6 +16,12 @@
 //      `Math.random`, timers, `performance.now`, host randomness/IO) is rejected
 //      before evaluation (fixtures F8, F35).
 //
+// The same walk also checks a cross-model `peer` written in an `agent()` options
+// literal (spec 11): a malformed or non-string literal, a label assembled at runtime
+// (concatenation or a template), an accessor or method, a computed key or a repeated
+// `peer` is rejected before evaluation; a value reference is validated by the sandbox
+// at the call site, before admission.
+//
 // The preflight resolves lexical bindings throughout the module, including
 // deferred functions. It permits local bindings, the documented script API and
 // an explicit allowlist of deterministic intrinsics. An ambient namespace may
@@ -31,6 +37,7 @@
 // continuations for groups.
 
 import ts from "typescript";
+import { isRoutingLabel } from "../routing/label.ts";
 
 /** The outcome of the static preflight over a workflow script. */
 export interface PreflightResult {
@@ -342,6 +349,43 @@ export function preflightScript(source: string): PreflightResult {
     }
   };
 
+  // The cross-model `peer` option (spec 11): written in the source, it must be a whole
+  // routing label — a well-formed string literal, or a value reference (a binding,
+  // argument, member or call result) the sandbox validates at the call site. A
+  // non-string or malformed literal, a label ASSEMBLED by concatenation or a template,
+  // an accessor/method, a computed key or a repeated `peer` is rejected here, before the
+  // module is evaluated, so no earlier call can have dispatched.
+  const checkPeerOption = (options: ts.ObjectLiteralExpression): void => {
+    let declared = false;
+    for (const property of options.properties) {
+      if (ts.isSpreadAssignment(property)) continue; // a spread is data; the sandbox validates its result
+      const name = property.name;
+      const key = name === undefined ? undefined
+        : ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text
+          : ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined;
+      if (key !== "peer") continue;
+      if (name !== undefined && ts.isComputedPropertyName(name)) { fail("The cross-model peer must be a plain property, not a computed key (spec 11)."); return; }
+      if (declared) { fail("The cross-model peer is declared more than once (spec 11)."); return; }
+      declared = true;
+      if (ts.isShorthandPropertyAssignment(property)) continue; // a binding reference, validated at the call site
+      if (!ts.isPropertyAssignment(property)) { fail("The cross-model peer must be a data property, not an accessor or method (spec 11)."); return; }
+      let value: ts.Expression = property.initializer;
+      while (ts.isParenthesizedExpression(value)) value = value.expression;
+      if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) {
+        // The literal is never echoed: a preflight diagnostic carries no script text.
+        if (!isRoutingLabel(value.text)) fail("The cross-model peer is not a routing label (spec 11).");
+      } else if (ts.isTemplateExpression(value) || (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.PlusToken)) {
+        fail("The cross-model peer must be a whole routing label, not one assembled at runtime (spec 11).");
+      } else if (ts.isNumericLiteral(value) || ts.isBigIntLiteral(value) || ts.isPrefixUnaryExpression(value) ||
+          value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword ||
+          ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isRegularExpressionLiteral(value) ||
+          ts.isFunctionExpression(value) || ts.isArrowFunction(value) || ts.isClassExpression(value) ||
+          (ts.isIdentifier(value) && value.text === "undefined" && !resolves("undefined"))) {
+        fail("The cross-model peer must be a routing label string (spec 11).");
+      }
+    }
+  };
+
   const positionOf = (id: ts.Identifier): Position => {
     const parent = id.parent;
     if (ts.isPropertyAccessExpression(parent)) {
@@ -391,6 +435,10 @@ export function preflightScript(source: string): PreflightResult {
 
     if (ts.isPropertyAccessExpression(node)) checkMember(node);
     if (ts.isElementAccessExpression(node)) accesses.push(node);
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "agent" && !resolves("agent")) {
+      const options = node.arguments[1];
+      if (options !== undefined && ts.isObjectLiteralExpression(options)) checkPeerOption(options);
+    }
     if (ts.isNewExpression(node)) checkNew(node);
     if (node.kind === ts.SyntaxKind.ThisKeyword) fail("The implicit receiver is unavailable in a workflow.");
     if (ts.isIdentifier(node)) {

@@ -2,13 +2,19 @@ import { NativeWireError } from "./native-driver.ts";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import type { BrokeredMount } from "../contracts/broker.ts";
 import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } from "../structured/result-tool.ts";
-import { dispatchRung, deliveryFailure, verifiedSettings } from "./dispatch-policy.ts";
+import { admittedObservedModel, dispatchRung, deliveryFailure, verifiedSettings } from "./dispatch-policy.ts";
 import type { CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
 
 export interface ToolReply {
   readonly text: string;
   readonly sessionId?: string;
   readonly reportedChanges?: readonly string[];
+  /**
+   * The model id the worker TRANSPORT itself reported for the turn (its session start,
+   * configuration state or turn message metadata), never the worker's text. It becomes
+   * the settlement's `observedModel`.
+   */
+  readonly model?: string;
 }
 
 /** A single connection owns discovery and the eventual turn. Opening it cannot send a prompt. */
@@ -71,11 +77,13 @@ export class ToolProcessOperations {
       prompted = true;
       const reply = await connection.prompt();
       signal.throwIfAborted();
+      const observedModel = admittedObservedModel(reply.model, ctx);
       const base = {
         opId: req.opId, raw: {}, usage: { driver: driver.id, route: mode },
         sideEffect: req.grant.level === "read-only" && !reply.reportedChanges?.length ? "none" as const : "pending" as const,
         ...(reply.reportedChanges?.length ? { reportedChanges: reply.reportedChanges } : {}),
-        ...(reply.sessionId ? { nativeSessionId: reply.sessionId } : {})
+        ...(reply.sessionId ? { nativeSessionId: reply.sessionId } : {}),
+        ...(observedModel !== undefined ? { observedModel } : {}),
       };
       if (session) return { ...base, ...settleResultToolRung({ callable: true, session, expected: binding }) };
       if (typeof reply.text !== "string") throw new Error("Invalid text terminal");

@@ -13,13 +13,18 @@
 //      BEFORE any dispatch, so the `agent()` call throws at the call site and the
 //      workflow returns `refused: true` with ZERO agent calls.
 //
-//   2. OBSERVED identity (post-dispatch). On each settlement the trusted transport
-//      reports the family that ACTUALLY answered (stamped on the delivered reply, not
-//      taken from the worker's own words). The workflow requires each observed family
-//      to match its resolved family; because resolution already guaranteed the two
-//      families differ, matching each observed identity to its resolution entails that
-//      two distinct real models answered. A substituted model (observed != resolved)
-//      is not accepted.
+//   2. OBSERVED identity (post-dispatch). On each settlement the transport itself
+//      reports the model that ACTUALLY answered; the runtime resolves its family and
+//      stamps the delivered reply with three trusted fields it overwrites on every
+//      reply (a worker cannot author them): `__resolvedFamily` (the family resolved
+//      for the call's own label before dispatch), `__observedFamily` (the family of
+//      the transport-observed model, or "" when the transport reported none or it
+//      does not resolve) and `__observedModel` (the observed model id, when the
+//      transport reported one). The workflow requires each observed family to match
+//      its resolved family; because resolution already guaranteed the two families
+//      differ, matching each observed identity to its resolution entails that two
+//      distinct real models answered. A substituted model (observed != resolved), an
+//      absent or empty stamp is not accepted.
 //
 // The reviewer receives ONLY the producer's checked, credential-free evidence
 // projection: the producer's result returns through the credential-redaction boundary
@@ -46,6 +51,8 @@
 //     resolvedReviewerFamily?: string,    // the trusted resolution (reported post-dispatch)
 //     observedProducerFamily?: string,    // the transport-observed identity (post-dispatch)
 //     observedReviewerFamily?: string,    // the transport-observed identity (post-dispatch)
+//     observedProducerModel?: string,     // the transport-observed model id, when reported
+//     observedReviewerModel?: string,     // the transport-observed model id, when reported
 //     verdict?: <verdict>,                // present when the reviewer ran
 //     accepted: boolean
 //   }
@@ -64,13 +71,29 @@ function roleLabel(value) {
   return (value && typeof value === 'object' && typeof value.label === 'string') ? value.label : '';
 }
 
-// The trusted family resolution/observation the runtime stamps on each settlement.
-// These come from the trusted side, never from a family the worker asserts.
+// The trusted stamp fields the runtime writes on each delivered cross-model reply
+// (`__resolvedFamily`, `__observedFamily`, `__observedModel`). They come from the
+// trusted side, never from a family or model the worker asserts; an absent or
+// non-string stamp reads as '' and so can never satisfy a check.
+function isReply(reply) {
+  return reply !== null && typeof reply === 'object';
+}
 function resolvedFamilyOf(reply) {
-  return (reply !== null && typeof reply === 'object' && typeof reply.__resolvedFamily === 'string') ? reply.__resolvedFamily : '';
+  return (isReply(reply) && typeof reply.__resolvedFamily === 'string') ? reply.__resolvedFamily : '';
 }
 function observedFamilyOf(reply) {
-  return (reply !== null && typeof reply === 'object' && typeof reply.__observedFamily === 'string') ? reply.__observedFamily : '';
+  return (isReply(reply) && typeof reply.__observedFamily === 'string') ? reply.__observedFamily : '';
+}
+function observedModelOf(reply) {
+  return (isReply(reply) && typeof reply.__observedModel === 'string') ? reply.__observedModel : '';
+}
+
+// Record the transport-observed model ids (the actual producer/reviewer identities)
+// on a result object, only when the transport reported one.
+function withObservedModels(result, producerModel, reviewerModel) {
+  if (producerModel.trim()) result.observedProducerModel = producerModel;
+  if (reviewerModel.trim()) result.observedReviewerModel = reviewerModel;
+  return result;
 }
 
 // The trusted side refuses a same-/missing-family pair by throwing at the call site
@@ -110,18 +133,19 @@ async function run(args) {
 
   const resolvedProducerFamily = resolvedFamilyOf(produced);
   const observedProducerFamily = observedFamilyOf(produced);
+  const observedProducerModel = observedModelOf(produced);
 
   // A substituted producer (the family that answered is not the resolved one) is
   // rejected before the reviewer is even dispatched.
   if (!resolvedProducerFamily.trim() || !observedProducerFamily.trim() || observedProducerFamily !== resolvedProducerFamily) {
-    return {
+    return withObservedModels({
       pattern: 'cross-model-validate', task: task,
       producerLabel: producerLabel, reviewerLabel: reviewerLabel,
       refused: false, reason: 'producer-identity-mismatch',
       resolvedProducerFamily: resolvedProducerFamily,
       observedProducerFamily: observedProducerFamily,
       accepted: false
-    };
+    }, observedProducerModel, '');
   }
 
   // Hand the reviewer ONLY the producer's checked projection. `produced.result`
@@ -138,6 +162,7 @@ async function run(args) {
   );
   const resolvedReviewerFamily = resolvedFamilyOf(review);
   const observedReviewerFamily = observedFamilyOf(review);
+  const observedReviewerModel = observedModelOf(review);
   const verdict = normalizeVerdict(review);
 
   // Gate 2 — the reviewer that actually answered must be the resolved family.
@@ -158,5 +183,5 @@ async function run(args) {
     accepted: accepted
   };
   if (reason !== '') result.reason = reason;
-  return result;
+  return withObservedModels(result, observedProducerModel, observedReviewerModel);
 }

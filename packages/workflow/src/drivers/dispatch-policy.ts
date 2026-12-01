@@ -2,8 +2,40 @@ import { makeErrorEnvelope, type ErrorEnvelope } from "@afw/mcp-kit";
 import { verifyCapabilityEvidence } from "@afw/schemas";
 import { establishedWorkerFor } from "../boundary/os-launcher.ts";
 import { grantCanonicalString } from "../permissions/grant.ts";
+import { isObservedModelId } from "../routing/label.ts";
 import type { RungSelection } from "../structured/native.ts";
 import type { AgentDriver, DispatchRequest, DriverContext, OutputSource } from "./types.ts";
+
+/** The structured-output rung a trusted writer route attests before dispatch (spec 7.3, 7.4). */
+export type WriterOutputSource = Exclude<OutputSource, "text">;
+
+/**
+ * A transport-reported model id admitted as the settlement's `observedModel`: a
+ * well-formed observed model id that the dispatch's credential inspector admits.
+ * Anything else counts as "the transport reported nothing" (absent), which every
+ * cross-model acceptance refuses.
+ */
+export function admittedObservedModel(value: unknown, ctx?: DriverContext): string | undefined {
+  if (!isObservedModelId(value)) return undefined;
+  try {
+    return ctx?.redactor?.admitArgs(value).kind === "admitted" ? value : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * The writer rung a trusted adapter attests for one request: `undefined` for a
+ * schema-less request or a route with no structured rung; otherwise the route's
+ * structural rung, checked against the route's probe evidence when a dispatch context
+ * is supplied (a missing or different observation attests nothing). The dispatch
+ * itself re-verifies the rung against the evidence before any prompt.
+ */
+export function attestWriterRung(driver: DriverVersion, mode: string, structural: WriterOutputSource | undefined,
+  req: DispatchRequest, ctx?: DriverContext, observed?: RungSelection): WriterOutputSource | undefined {
+  if (req.schema === undefined || structural === undefined) return undefined;
+  if (!ctx) return structural;
+  try { return dispatchRung(driver, mode, req, ctx, observed) === structural ? structural : undefined; }
+  catch { return undefined; }
+}
 
 type DriverVersion = Pick<AgentDriver, "id" | "version">;
 

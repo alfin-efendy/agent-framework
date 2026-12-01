@@ -6,7 +6,7 @@ import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import { runRepairRung, settleText, type RungSettlement } from "../structured/native.ts";
 import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } from "../structured/result-tool.ts";
 import type { BrokeredMount } from "../contracts/broker.ts";
-import { deliveryFailure, dispatchRung, verifiedSettings } from "./dispatch-policy.ts";
+import { admittedObservedModel, deliveryFailure, dispatchRung, verifiedSettings } from "./dispatch-policy.ts";
 import type { DispatchRequest, DriverContext, OutputSource, Settlement } from "./types.ts";
 
 export interface AuthorizedOpenCodeSession {
@@ -27,8 +27,19 @@ export interface NamedRouteOptions {
 }
 
 type Driver = { id: string; version: string };
-type Terminal = { text: string; sessionId: string; turnId: string };
+type Terminal = { text: string; sessionId: string; turnId: string; model?: string };
 type Json = Record<string, any>;
+
+/**
+ * The model id a named route's own event reported: a provider-qualified id as the
+ * transport spelled it, or `provider/model` assembled from the provider and model ids
+ * the same event carried (the shape the route's requested model uses).
+ */
+function eventModel(model: unknown, provider: unknown): string | undefined {
+  if (typeof model !== "string" || !model) return undefined;
+  if (model.includes("/") || typeof provider !== "string" || !provider) return model;
+  return provider + "/" + model;
+}
 
 function observeEdit(part: Json | undefined, changes: Set<string>, req: DispatchRequest, ctx: DriverContext) {
   if (!part || !["edit", "write"].includes(part.tool) || part.state?.status !== "completed") return;
@@ -47,6 +58,7 @@ async function cliResult(child: ConfinedProcess, hermes: boolean, req: DispatchR
   let sessionId = "";
   let text = "";
   let terminal = false;
+  let observed: string | undefined;
   const pair = settings(req.model)!;
   const consume = (line: string) => {
     if (!line.trim()) return;
@@ -67,6 +79,7 @@ async function cliResult(child: ConfinedProcess, hermes: boolean, req: DispatchR
     const effort = event.variant ?? event.reasoning;
     if ((model && model !== pair.modelID && model !== req.model) || (provider && provider !== pair.providerID) ||
       (effort && effort !== req.effort)) throw new Error("Conflicting runtime settings");
+    observed ??= eventModel(model, provider);
     if (hermes && event.type === "result") {
       if (typeof event.result !== "string" || terminal) throw new Error("Invalid terminal");
       terminal = true; text = event.result;
@@ -93,7 +106,7 @@ async function cliResult(child: ConfinedProcess, hermes: boolean, req: DispatchR
     const [, , code] = await Promise.all([send(), read(), child.exited]);
     signal.throwIfAborted();
     if (code !== 0 || !terminal || !sessionId) throw new Error("Missing terminal");
-    return { sessionId, turnId: "", text };
+    return { sessionId, turnId: "", text, ...(observed !== undefined ? { model: observed } : {}) };
   } catch (error) { stop(); throw error; }
   finally { signal.removeEventListener("abort", stop); }
 }
@@ -150,10 +163,29 @@ export class NamedRouteOperations {
     if (!ctx || !verifiedSettings(driver, route, req, ctx)) return unsupported("setting-unsupported", "A prior observation of this route and setting pair is required.");
   }
 
+  /**
+   * The structured rung a named route can verifiably produce for a schema-bearing call
+   * (mirrors `dispatch`): the HTTP session route in tool mode (with a per-session tool
+   * installation) or repair mode; a CLI one-shot route has none.
+   */
+  structuredRung(route: string, mode: "tool" | "repair"): "result-tool" | "repair" | undefined {
+    if (route !== "opencode-http") return undefined;
+    if (mode === "repair") return "repair";
+    return this.options.httpSession?.installResultTool ? "result-tool" : undefined;
+  }
+
   async dispatch(driver: Driver, route: string, mode: "tool" | "repair", req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     const source: OutputSource = req.schema === undefined ? "text" : mode === "tool" ? "result-tool" : "repair";
     const changes = new Set<string>();
-    const observedEffects = () => changes.size ? { reportedChanges: [...changes], sideEffect: "pending" as const } : {};
+    // The model the route's own events or HTTP acceptance reported (never the request echoed).
+    let reportedModel: string | undefined;
+    const observedEffects = () => {
+      const model = admittedObservedModel(reportedModel, ctx);
+      return {
+        ...(changes.size ? { reportedChanges: [...changes], sideEffect: "pending" as const } : {}),
+        ...(model !== undefined ? { observedModel: model } : {}),
+      };
+    };
     const base = { opId: req.opId, outputSource: source, usage: { driver: driver.id, route }, raw: {}, sideEffect: req.grant.level === "read-only" ? "none" as const : "pending" as const };
     const failure = (code: string, message: string): Settlement => ({
       ...base, outcome: "failure",
@@ -197,6 +229,7 @@ export class NamedRouteOperations {
         if (rejected) return { ...base, outcome: "failure", failure: rejected };
         const child = await this.options.launcher.open(req, hermes ? "hermes" : "opencode", args, route, source);
         const reply = await cliResult(child, hermes, req, ctx, signal, changes);
+        reportedModel = reply.model;
         return { ...base, ...settleText(reply.text, reply.sessionId), ...observedEffects() };
       }
       const bound = session!;
@@ -233,6 +266,7 @@ export class NamedRouteOperations {
           const handle: BackendHandle = { kind: "turn", value: info.id, wireMethod: "POST /session/:id/message", field: "info.id", lookup: "GET /session/:id/message/:messageID" };
           const report = ctx.observed?.report;
           if (report?.outcome === "exercised" && matchesBackendHandle(report.recoveryMapping, handle)) ctx.onBackendHandle?.(handle);
+          reportedModel = eventModel(info.modelID, info.providerID);
         }
         return { sessionId: info.sessionID, turnId: info.id, text: parts.filter(p => p.type === "text").map(p => p.text).join("") };
       };

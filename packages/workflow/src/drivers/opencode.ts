@@ -60,9 +60,14 @@ export const OPENCODE_ROUTES: readonly AcpRoute[] = Object.freeze([
   },
 ]);
 
-/** The `opencode` capability record template (structured output: result-tool). */
-export function opencodeTemplate(hostOS = "windows", model = "default"): CapabilityRecord {
-  return acpCapabilityTemplate({ driver: "opencode", model, hostOS, structuredOutput: "tool" });
+/**
+ * The `opencode` capability record template (structured output: result-tool).
+ * `opencode` is a Phase-1 driver: its template carries the Phase-1 policy label by
+ * default (the shared ACP template defaults to the Phase-0 label of `acp-generic`); a
+ * live driver record always carries its dispatch context's policy.
+ */
+export function opencodeTemplate(hostOS = "windows", model = "default", policy = "phase-1"): CapabilityRecord {
+  return acpCapabilityTemplate({ driver: "opencode", model, hostOS, policy, structuredOutput: "tool" });
 }
 
 /** Construction options for the OpenCode driver. */

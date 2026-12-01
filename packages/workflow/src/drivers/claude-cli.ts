@@ -1,9 +1,20 @@
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { NativeDriver, portableSchema, type NativeReply, type NativeOptions, type NativeTransport } from "./native-driver.ts";
+import { ACP_FALLBACK_PEERS } from "./acp-generic.ts";
+import type { DriverRouteRow } from "./route-table.ts";
 import type { DispatchRequest } from "./types.ts";
 
 export const CLAUDE_WIRE_METHOD = "claude -p --output-format stream-json";
 export const CLAUDE_SESSION_LOOKUP = "claude --resume <session>";
+
+/**
+ * The shipped `claude-cli` route table (spec 3.2 row 1; plan section 5): the stream
+ * route, run under the `stream-json` mode. Its named fallback is the
+ * `claude-agent-acp` peer, a route of `acp-generic` (`ACP_GENERIC_PEER_ROUTES`).
+ */
+export const CLAUDE_CLI_ROUTES: readonly DriverRouteRow[] = Object.freeze([
+  Object.freeze({ name: "stream", mode: "stream-json", primary: true, paid: true }),
+]);
 
 export type ClaudeReply = NativeReply;
 export type ClaudeTransport = NativeTransport;
@@ -17,7 +28,7 @@ export function buildClaudeArgs(req: DispatchRequest): string[] {
 export class ClaudeCliDriver extends NativeDriver {
   constructor(transport: ClaudeTransport, options: NativeOptions = {}) {
     super(transport, {
-      id: "claude-cli", mode: "stream-json", peer: "claude-agent-acp",
+      id: "claude-cli", mode: CLAUDE_CLI_ROUTES[0]!.mode, peer: ACP_FALLBACK_PEERS["claude-cli"],
       wire: CLAUDE_WIRE_METHOD, sessionField: "session_id",
       sessionLookup: CLAUDE_SESSION_LOOKUP, template: claudeCliTemplate,
       args: buildClaudeArgs,

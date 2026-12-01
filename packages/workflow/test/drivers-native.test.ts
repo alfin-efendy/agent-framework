@@ -452,7 +452,7 @@ test("admission exposes the named concrete fallback owner and binds its actual p
 
 test("an eligible primary credential cannot authorize a consumer Antigravity fallback", async () => {
   const req = dispatchRequest();
-  const identity = {peer:"agy acp",credentialSource:"consumer",billingPrincipal:"different category"};
+  const identity = {peer:"agy-acp",credentialSource:"consumer",billingPrincipal:"different category"};
   const transport = Object.assign(new RecordingAcpTransport({route:identity.peer}),{routeIdentity:identity});
   const driver = new AgyCliDriver(new RecordingAgyTransport({auth:"enterprise",available:false,reply:()=>({code:0,stdout:""})}),
     {fallback:new AcpGenericDriver(transport)});

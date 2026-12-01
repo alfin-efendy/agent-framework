@@ -55,6 +55,13 @@ export interface FakeResponse {
    * (spec 6.3/6.4, fixtures F30/F44). Omitted for a worker that reports no token meter.
    */
   readonly outputTokens?: number;
+  /**
+   * The model id the fake TRANSPORT reports for the turn (`Settlement.observedModel`),
+   * standing in for a real transport's init or terminal evidence. It is trusted test
+   * configuration, never derived from `value` (the worker payload); omitted, the fake
+   * transport reports no model and the settlement carries none.
+   */
+  readonly observedModel?: string;
 }
 
 /** Configuration for a fake driver. */
@@ -190,7 +197,7 @@ export class FakeDriver implements AgentDriver {
         remediation: "re-run the step with inputs that let it produce a result",
         retriable: true,
       });
-      return this.failureSettlement(req, failure, outputSource, response.sideEffect);
+      return this.failureSettlement(req, failure, outputSource, response.sideEffect, response.observedModel);
     }
     if (response.kind === "failure") {
       const failure: ErrorEnvelope = makeErrorEnvelope(
@@ -201,7 +208,7 @@ export class FakeDriver implements AgentDriver {
           retriable: true,
         },
       );
-      return this.failureSettlement(req, failure, outputSource, response.sideEffect);
+      return this.failureSettlement(req, failure, outputSource, response.sideEffect, response.observedModel);
     }
 
     const sideEffect: SideEffect = response.sideEffect ?? "none";
@@ -221,6 +228,7 @@ export class FakeDriver implements AgentDriver {
       ...(response.checkerReceipt ? { checkerReceipt: response.checkerReceipt } : {}),
       ...(response.artifactPath ? { artifactPath: response.artifactPath } : {}),
       ...(response.backendHandle ? { backendHandle: response.backendHandle } : {}),
+      ...(response.observedModel !== undefined ? { observedModel: response.observedModel } : {}),
       raw: { fake: true, prompt: req.prompt },
     };
   }
@@ -230,6 +238,7 @@ export class FakeDriver implements AgentDriver {
     failure: ErrorEnvelope,
     outputSource: OutputSource,
     sideEffect: SideEffect = "none",
+    observedModel?: string,
   ): Settlement {
     // A denied write is a real, recorded outcome: preserve `denied` (and `pending`)
     // rather than flattening every failure to `none`, so G-C evidence survives.
@@ -241,6 +250,7 @@ export class FakeDriver implements AgentDriver {
       usage: { driver: "fake" },
       sideEffect: effect,
       outputSource,
+      ...(observedModel !== undefined ? { observedModel } : {}),
       raw: { fake: true, prompt: req.prompt, failure: true },
     };
   }

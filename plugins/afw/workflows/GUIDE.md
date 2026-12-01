@@ -48,10 +48,13 @@ These are not optional conveniences; they are what makes the patterns trustworth
    projection.** Families are resolved by the **trusted runtime**, never from a registry
    the caller passes in `args` or a family a worker asserts for itself. The producing
    call declares its reviewer as a cross-model `peer`, so the trusted side refuses a
-   same-/missing-family pair *before any dispatch* (zero agent calls). After dispatch the
-   runtime stamps the family that actually answered each role (the observed transport
-   identity, spec section 3.1); the script requires each observed family to match its
-   resolution, so a substituted model is not accepted. The live run with two real model
+   same-/missing-family pair *before any dispatch* (zero agent calls). The `peer` is a
+   routing label (a profile, route or pinned-model name); a malformed or assembled one is
+   rejected before the script runs. After dispatch the runtime stamps each delivered
+   reply with `__resolvedFamily`, `__observedFamily` and `__observedModel` — the family
+   and model the transport itself reported for that turn (spec sections 3.1 and 11); the
+   script requires each observed family to match its resolution and fails closed on an
+   absent or empty stamp, so a substituted model is not accepted. The live run with two real model
    families and its same-family negative control run in GATE-3 (wave 6). The reviewer is
    handed the producer's result through the ordinary delivery path, which passes the
    credential-redaction boundary (spec section 13.1), so the reviewer only ever sees the

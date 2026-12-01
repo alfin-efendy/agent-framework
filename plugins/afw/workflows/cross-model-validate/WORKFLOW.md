@@ -31,13 +31,18 @@ named; no concrete model version appears.
    label does not resolve, or both resolve to the **same** family (even with different
    labels), the call is refused at the call site and the workflow returns
    `refused: true` with a `reason`, issuing **zero** agent calls.
-2. **Observed identity (post-dispatch).** On each settlement the trusted transport
-   stamps the family that actually answered (never the worker's own words). The workflow
-   requires each observed family to match its resolved family; because resolution
-   already guaranteed the two families differ, matching each observed identity to its
-   resolution entails that two distinct real models answered. A substituted model
-   (observed != resolved) is not accepted (`producer-identity-mismatch` or
-   `reviewer-identity-mismatch`).
+2. **Observed identity (post-dispatch).** On each settlement the transport itself
+   reports the model that actually answered (never the worker's own words); the runtime
+   resolves its family and stamps the delivered reply with three trusted fields it
+   overwrites on every reply: `__resolvedFamily` (the family resolved for the call's own
+   label before dispatch), `__observedFamily` (the family of the transport-observed
+   model, or an empty string when the transport reported none or it does not resolve)
+   and `__observedModel` (the observed model id, when the transport reported one). The
+   workflow requires each observed family to match its resolved family; because
+   resolution already guaranteed the two families differ, matching each observed
+   identity to its resolution entails that two distinct real models answered. A
+   substituted model (observed != resolved), or an absent or empty stamp, is not
+   accepted (`producer-identity-mismatch` or `reviewer-identity-mismatch`).
 
 The reviewer is handed **only** the producer's checked, credential-free evidence
 projection: the producer's result returns through the redaction boundary (spec 13.1)
@@ -68,6 +73,8 @@ families (bring-your-own credentials). It is required there and is not faked her
   "resolvedReviewerFamily": "string",
   "observedProducerFamily": "string",
   "observedReviewerFamily": "string",
+  "observedProducerModel": "string",
+  "observedReviewerModel": "string",
   "verdict": "accept|revise|reject|escalate|abstain",
   "accepted": false
 }
@@ -77,4 +84,6 @@ families (bring-your-own credentials). It is required there and is not faked her
 the labels, the reason and `accepted: false` — the trusted side refused before telling
 the workflow anything else). `reason` is present only when the result is not accepted;
 the `resolved*`/`observed*` families and `verdict` are present once their dispatch has
-happened.
+happened. `observedProducerModel` / `observedReviewerModel` record the actual model ids
+the transport reported (from `__observedModel`), and are present only when it reported
+one; they are evidence, never a substitute for the family checks.

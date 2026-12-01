@@ -29,6 +29,7 @@ import { hostToQuickJS } from "./marshal.ts";
 import { preflightScript } from "./preflight.ts";
 import { assertAuthorSchemaValid } from "../structured/author-schema.ts";
 import { MAX_GROUP_ITEMS, MAX_NESTING_DEPTH } from "../contracts/limits.ts";
+import { isRoutingLabel } from "../routing/label.ts";
 
 let modulePromise: Promise<QuickJSWASMModule> | undefined;
 
@@ -46,11 +47,21 @@ export async function loadQuickJS(): Promise<QuickJSWASMModule> {
 export interface AgentCall {
   /** The resolved prompt. */
   readonly prompt: string;
-  /** The verbatim options object (may carry `schema`, `model`, `effort`, `phase`, ...). */
+  /**
+   * The verbatim options object (may carry `schema`, `model`, `effort`, `phase`,
+   * `peer`, ...). It is journaled and hashed into the call's input identity (spec 6.1),
+   * so an admitted `peer` label is part of that identity.
+   */
   readonly opts: Record<string, unknown>;
   /** Position in the call structure, assigned when `agent()` is invoked. */
   readonly callIndex: number;
   readonly position: LogicalPosition;
+  /**
+   * The cross-model `peer` label the call declared (spec 11), present only when the
+   * call carries one, and only after the sandbox admitted it as a well-formed routing
+   * label (`isRoutingLabel`). It equals `opts.peer`; the trusted side resolves it.
+   */
+  readonly peer?: string;
 }
 
 /** One child `workflow()` call marshalled out of the sandbox. */
@@ -386,7 +397,12 @@ function installHostCallbacks(
       assertAuthorSchemaValid(opts["schema"]);
     }
     if ("budget" in opts && !host.budgetTotal) throw new Error("sandbox-budget-unavailable");
-    const call: AgentCall = { prompt, opts, callIndex: cb.nextCallIndex(), position: position(positionHandle) };
+    // The cross-model `peer` (spec 11) must be a well-formed routing label; anything
+    // else is refused at the call site BEFORE admission, so it costs zero dispatches.
+    const peer = admittedPeer(opts);
+    const call: AgentCall = {
+      prompt, opts, callIndex: cb.nextCallIndex(), position: position(positionHandle), ...(peer !== undefined ? { peer } : {}),
+    };
     // Pre-dispatch admission (injected budget ledger + agent-count cap). Throwing
     // refuses the call before any dispatch is scheduled (F19, F25, F39).
     host.admit(call);
@@ -480,6 +496,18 @@ function installHostCallbacks(
   });
   ctx.setProp(ctx.global, "__afw_log_host", logFn);
   logFn.dispose();
+}
+
+/** The message a malformed `peer` option is refused with (a script error, never a family refusal). */
+export const INVALID_PEER_MESSAGE =
+  "invalid cross-model peer: the `peer` option must be a routing label (a profile, route or pinned-model name)";
+
+/** The admitted `peer` label of an `agent()` call's options, or `undefined` when it declares none (throws when malformed). */
+function admittedPeer(opts: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(opts, "peer")) return undefined;
+  const peer = opts["peer"];
+  if (!isRoutingLabel(peer)) throw new Error(INVALID_PEER_MESSAGE);
+  return peer;
 }
 
 function classifyFailure(meta: unknown, message: string): SandboxRunResult {

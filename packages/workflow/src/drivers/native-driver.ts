@@ -3,7 +3,10 @@ import type { CapabilityRecord } from "@afw/schemas";
 import { hasOperationRecovery, matchesBackendHandle, type BackendHandle, type OperationLookup, type OperationLookupResult } from "../contracts/backend-handle.ts";
 import { adaptToPortableDialect, InvalidAuthorSchemaError } from "../structured/author-schema.ts";
 import { settleNativeTerminal, type RungSelection, type StreamEvent } from "../structured/native.ts";
-import { authorizedFallback, deliveryFailure, dispatchRung, verifiedSettings } from "./dispatch-policy.ts";
+import {
+  admittedObservedModel, attestWriterRung, authorizedFallback, deliveryFailure, dispatchRung, verifiedSettings,
+  type WriterOutputSource,
+} from "./dispatch-policy.ts";
 import type { AgentDriver, CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
 import { AcpGenericDriver } from "./acp-generic.ts";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -117,6 +120,19 @@ function agyEvent(frame: Frame): StreamEvent {
     model: config?.model, effort: config?.effort };
 }
 
+/**
+ * The model id a native transport itself reported in one frame: the Antigravity `init`
+ * event's configuration, the Claude Code `system`/`init` event, or the model an
+ * `assistant` turn message carries. Codex exec reports no model in its events (the
+ * app-server route reports it through the confirmed thread settings instead).
+ */
+function frameModel(driverId: string, frame: Frame): unknown {
+  if (driverId === "agy-cli") return frame.event === "init" ? object(frame.init)?.model : undefined;
+  if (frame.type === "system" && frame.subtype === "init") return frame.model;
+  if (frame.type === "assistant") return object(frame.message)?.model;
+  return undefined;
+}
+
 /** File observations are advisory. Only a successful tool completion contributes a path. */
 function collectChanges(frame: Frame, pending: Map<string, unknown>, add: (path: unknown) => void) {
   const item = object(frame.item);
@@ -207,15 +223,36 @@ export class NativeDriver implements AgentDriver {
     return undefined;
   }
 
+  /**
+   * The structured-output rung this trusted adapter attests for a schema-bearing writer
+   * request before dispatch (spec 7.3, 7.4): `native` on the primary route, or the named
+   * ACP fallback owner's rung. With a dispatch context the rung is checked against the
+   * route's probe evidence; the dispatch re-verifies it before prompting.
+   */
+  writerOutputSource(req: DispatchRequest, ctx?: DriverContext): WriterOutputSource | undefined {
+    if (this.fallback) {
+      return this.fallback instanceof AcpGenericDriver && this.fallback.routeIdentity?.peer === this.route.peer
+        ? this.fallback.writerOutputSource(req, ctx) : undefined;
+    }
+    return attestWriterRung(this, this.route.mode, "native", req, ctx, this.options.observed);
+  }
+
   async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     const route = this.route;
     const changes = new Set<string>();
     let sent = false;
-    const base = () => ({
-      opId: req.opId, usage: { driver: this.id, route: route.mode }, raw: { driver: this.id, route: route.mode },
-      sideEffect: sent && req.grant.level !== "read-only" ? "pending" as const : "none" as const,
-      ...(changes.size ? { reportedChanges: [...changes] } : {}),
-    });
+    // The model the TRANSPORT itself reported (an init or turn frame, or its confirmed
+    // thread settings); never the request echoed and never the worker's text.
+    let reportedModel: string | undefined;
+    const base = () => {
+      const observedModel = admittedObservedModel(reportedModel, ctx);
+      return {
+        opId: req.opId, usage: { driver: this.id, route: route.mode }, raw: { driver: this.id, route: route.mode },
+        sideEffect: sent && req.grant.level !== "read-only" ? "pending" as const : "none" as const,
+        ...(changes.size ? { reportedChanges: [...changes] } : {}),
+        ...(observedModel !== undefined ? { observedModel } : {}),
+      };
+    };
     const fail = (failure: ErrorEnvelope): Settlement => ({ ...base(), failure, outcome: "failure",
       outputSource: req.schema === undefined ? "text" : "native" });
     const rejected = this.preflight(req, ctx);
@@ -265,6 +302,8 @@ export class NativeDriver implements AgentDriver {
         checkpoint({ kind:"turn", value:turn, field:"turn.id", wireMethod:"turn/start", lookup:"thread/read" });
       }
       collectChanges(frame, edits, addChange);
+      const reported = frameModel(this.id, frame);
+      if (reportedModel === undefined && typeof reported === "string" && reported) reportedModel = reported;
       if (frame.type === "assistant") {
         const model = object(frame.message)?.model;
         if (model !== undefined && model !== req.model) throw new NativeWireError("setting-receipt-conflict");
@@ -297,6 +336,9 @@ export class NativeDriver implements AgentDriver {
       if (reply.code !== 0) return fail(error(this.id + "-nonzero-exit"));
       try {
         for (const line of reply.stdout.split("\n")) if (line.trim()) onFrame(JSON.parse(line));
+        // The transport's own confirmed effective setting (for example the app-server
+        // thread settings) counts only when no frame reported the model first.
+        if (reportedModel === undefined && typeof reply.accepted?.model === "string" && reply.accepted.model) reportedModel = reply.accepted.model;
         const receipts = [...events, ...(reply.accepted ? [reply.accepted] : [])];
         if (receipts.some(({ model, effort }) => model !== undefined && model !== req.model || effort !== undefined && effort !== req.effort)) {
           return fail(error("setting-receipt-conflict"));

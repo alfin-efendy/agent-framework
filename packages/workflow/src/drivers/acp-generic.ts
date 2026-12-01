@@ -31,7 +31,7 @@
 
 import { relativeWorktreePath } from "./worktree-path.ts";
 import { confinedNamedRoutes, type NamedRouteOperations, type NamedRouteOptions } from "./named-route.ts";
-import { deliveryFailure, dispatchRung } from "./dispatch-policy.ts";
+import { admittedObservedModel, attestWriterRung, deliveryFailure, dispatchRung, type WriterOutputSource } from "./dispatch-policy.ts";
 import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
 import type { BrokeredMount } from "../contracts/broker.ts";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
@@ -71,6 +71,12 @@ export type AcpPromptReply = (
     readonly sessionId: string;
     readonly turnId: string;
     readonly reportedChanges?: readonly string[];
+    /**
+     * The model id the PEER reported for this turn in its own terminal evidence, when it
+     * reports one. It must equal the requested model (a contradictory runtime receipt
+     * fails the attempt) and it becomes the settlement's `observedModel`.
+     */
+    readonly model?: string;
   };
 
 export interface AcpResultMount extends ResultToolDescriptor {
@@ -231,10 +237,49 @@ export function acpCapabilityTemplate(opts: AcpTemplateOptions): CapabilityRecor
   return record;
 }
 
-/** The `acp-generic` capability record template (structured output: result-tool). */
-export function acpGenericTemplate(hostOS = "windows", model = "default"): CapabilityRecord {
-  return acpCapabilityTemplate({ driver: "acp-generic", model, hostOS, structuredOutput: "tool" });
+/**
+ * The `acp-generic` capability record template (structured output: result-tool).
+ * `acp-generic` is a Phase-0 driver: its template keeps the Phase-0 policy label by
+ * default; a Phase-1 caller passes its policy explicitly, and a live driver record
+ * always carries its dispatch context's policy.
+ */
+export function acpGenericTemplate(hostOS = "windows", model = "default", policy = "phase-0"): CapabilityRecord {
+  return acpCapabilityTemplate({ driver: "acp-generic", model, hostOS, policy, structuredOutput: "tool" });
 }
+
+/**
+ * The concrete ACP fallback peers of the T1 harnesses (spec section 3.2), each a named
+ * route `acp-generic` drives. The names are the pin keys of `ACP_PEER_HARNESS` in
+ * `@afw/schemas` (a covered peer reuses its harness's pins). The first row is the
+ * table's primary only for enumeration order; each `AcpGenericDriver` instance drives
+ * exactly one named peer.
+ */
+export const ACP_GENERIC_PEER_ROUTES: readonly AcpRoute[] = Object.freeze([
+  Object.freeze({
+    name: "claude-agent-acp", kind: "acp", primary: true, credentialRoute: "per agent/peer",
+    transport: "claude-agent-acp over ACP stdio (the Claude Code fallback peer)",
+  } as const),
+  Object.freeze({
+    name: "codex-acp", kind: "acp", credentialRoute: "per agent/peer",
+    transport: "codex-acp over ACP stdio (the Codex fallback peer)",
+  } as const),
+  Object.freeze({
+    name: "agy-acp", kind: "acp", credentialRoute: "per agent/peer",
+    transport: "agy acp over ACP stdio (the Antigravity fallback peer)",
+  } as const),
+  Object.freeze({
+    name: "copilot-acp", kind: "acp", credentialRoute: "per agent/peer",
+    transport: "copilot --acp over ACP stdio (the Copilot CLI fallback peer)",
+  } as const),
+]);
+
+/** The named ACP fallback peer of each driver that has one (a row name of `ACP_GENERIC_PEER_ROUTES`). */
+export const ACP_FALLBACK_PEERS = Object.freeze({
+  "claude-cli": "claude-agent-acp",
+  "codex-exec": "codex-acp",
+  "agy-cli": "agy-acp",
+  copilot: "copilot-acp",
+} as const);
 
 // --- The ACP permission-request contract (spec 7.6) -----------------------------
 
@@ -548,11 +593,27 @@ export abstract class AcpDriverBase implements AgentDriver {
     if (route.kind !== "acp") return this.named.preflight(this, route.name, req, ctx);
   }
 
+  /**
+   * The structured-output rung this trusted adapter attests for a schema-bearing writer
+   * request before dispatch (spec 7.3, 7.4): `result-tool` in tool mode, `repair` in
+   * repair mode, on the native ACP route or an HTTP session; a CLI one-shot route has no
+   * verified structured rung (`undefined`). With a dispatch context the rung is checked
+   * against the route's probe evidence; the dispatch re-verifies it before prompting.
+   */
+  writerOutputSource(req: DispatchRequest, ctx?: DriverContext): WriterOutputSource | undefined {
+    const route = this.selectedRoute();
+    const structural = route.kind === "acp" ? (this.mode === "tool" ? "result-tool" : "repair") : this.named.structuredRung(route.name, this.mode);
+    return attestWriterRung(this, route.name, structural, req, ctx);
+  }
+
   async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     const route = this.selectedRoute();
     let source: OutputSource = !hasAuthorSchema(req.schema) ? "text" : this.mode === "tool" ? "result-tool" : "repair";
+    // The model the PEER itself reported (its confirmed configuration, or its terminal
+    // turn evidence); never the request echoed and never the worker's text.
+    let observedModel: string | undefined;
     const fail = (code: string, message: string, sessionId?: string) => this.failureSettlement(req,
-      makeErrorEnvelope({ code, message, remediation: "Verify this attempt's route and worker configuration.", retriable: false }), source, sessionId);
+      makeErrorEnvelope({ code, message, remediation: "Verify this attempt's route and worker configuration.", retriable: false }), source, sessionId, observedModel);
     const refused = this.preflight(req, ctx);
     if (refused) return this.failureSettlement(req, refused, source);
     if (route.kind !== "acp") return this.named.dispatch(this, route.name, this.mode, req, ctx);
@@ -593,6 +654,13 @@ export abstract class AcpDriverBase implements AgentDriver {
         check();
         if (deliveryFailure(req, ctx, [reply.sessionId, reply.turnId])) throw new Error("delivery-projection-failed");
         if (!reply.turnId) throw new Error("Incomplete terminal turn");
+        if (reply.model !== undefined) {
+          // The peer's own terminal report of the model that answered: recorded as
+          // observed, and a value other than the confirmed setting fails the attempt.
+          const reported = admittedObservedModel(reply.model, ctx);
+          if (reported !== undefined) observedModel = reported;
+          if (reply.model !== req.model) throw new Error("setting-receipt-conflict");
+        }
         for (const target of reply.reportedChanges ?? []) {
           const relative = relativeWorktreePath(req.worktree.path, target);
           if (relative) changes.add(relative);
@@ -621,8 +689,9 @@ export abstract class AcpDriverBase implements AgentDriver {
       if (deliveryFailure(req, ctx, sessionId)) return fail("credential-bearing-input", "The peer returned an unsafe session locator.");
       ctx?.onBackendHandle?.({ kind: "session", value: sessionId, wireMethod: "session/new", field: "sessionId", lookup: "session/load" });
       if (owner.controller.signal.aborted) { await transport.cancel?.(sessionId); check(); }
-      const negotiation = await this.negotiate(sessionId, req);
-      if (negotiation) return this.failureSettlement(req, negotiation, source, sessionId);
+      const negotiation = await this.negotiate(sessionId, req, ctx);
+      observedModel = negotiation.model;
+      if (negotiation.failure) return this.failureSettlement(req, negotiation.failure, source, sessionId, observedModel);
       let rung: RungSettlement;
       if (session && descriptor) {
         const listed = await transport.toolsList(sessionId);
@@ -650,10 +719,13 @@ export abstract class AcpDriverBase implements AgentDriver {
         rung = settleText(reply.text, sessionId);
       }
       check();
-      return { ...this.finalize(req, rung), ...(changes.size ? { reportedChanges: [...changes], sideEffect: "pending" as const } : {}) };
+      return { ...this.finalize(req, rung, observedModel), ...(changes.size ? { reportedChanges: [...changes], sideEffect: "pending" as const } : {}) };
     } catch (error) {
       if (owner.controller.signal.aborted) return fail("operation-cancelled", "The operation was cancelled.", owner.sessionId);
       if (error instanceof Error && error.message === "delivery-projection-failed") return fail("delivery-projection-failed", "The final payload failed delivery inspection.", owner.sessionId);
+      if (error instanceof Error && error.message === "setting-receipt-conflict") {
+        return fail("setting-receipt-conflict", "The peer reported a turn model that differs from the confirmed setting.", owner.sessionId);
+      }
       if (error && typeof error === "object" && "envelope" in error) throw error;
       return fail("transport-failed", "The selected peer did not complete the requested exchange.", owner.sessionId);
     } finally {
@@ -665,24 +737,33 @@ export abstract class AcpDriverBase implements AgentDriver {
     }
   }
 
-  private async negotiate(sessionId: string, req: DispatchRequest): Promise<ErrorEnvelope | undefined> {
-    if (!this.transport?.setConfigOption) return settingUnsupported("missing model/effort control");
+  /**
+   * Negotiate model + effort before prompting (spec 3.2). The peer's
+   * `session/set_config_option` response is the transport's own confirmation of the
+   * effective model; it is returned as the observed model even when it conflicts with
+   * the request (the conflict still refuses the attempt before any prompt).
+   */
+  private async negotiate(sessionId: string, req: DispatchRequest, ctx?: DriverContext): Promise<{ failure?: ErrorEnvelope; model?: string }> {
+    if (!this.transport?.setConfigOption) return { failure: settingUnsupported("missing model/effort control") };
     if (this.transport.configOffer) {
       const offer = await this.transport.configOffer(sessionId, req);
       if (!offer.models.includes(req.model) || !offer.efforts.includes(req.effort)) {
-        return settingUnsupported("the session does not advertise the requested pair");
+        return { failure: settingUnsupported("the session does not advertise the requested pair") };
       }
     }
     const applied = await this.transport.setConfigOption(sessionId, { model: req.model, effort: req.effort }, req);
-    if (!applied.applied) return settingUnsupported("the peer did not accept both controls");
+    if (!applied.applied) return { failure: settingUnsupported("the peer did not accept both controls") };
+    const model = admittedObservedModel(applied.model, ctx);
+    const observed = model !== undefined ? { model } : {};
     if (applied.model !== req.model || applied.effort !== req.effort) {
-      return settingUnsupported("the confirmed setting pair conflicts with the request");
+      return { failure: settingUnsupported("the confirmed setting pair conflicts with the request"), ...observed };
     }
-    return undefined;
+    return observed;
   }
 
-  private finalize(req: DispatchRequest, rung: RungSettlement): Settlement {
+  private finalize(req: DispatchRequest, rung: RungSettlement, observedModel?: string): Settlement {
     const nativeSessionId = rung.nativeSessionId;
+    const observed = observedModel !== undefined ? { observedModel } : {};
     if (rung.outcome === "failure") {
       return {
         opId: req.opId,
@@ -692,6 +773,7 @@ export abstract class AcpDriverBase implements AgentDriver {
         sideEffect: grantAllowsWrite(req.grant.level) ? "pending" : "none",
         outputSource: rung.outputSource,
         ...(nativeSessionId ? { nativeSessionId } : {}),
+        ...observed,
         raw: { driver: this.id, failure: true },
       };
     }
@@ -705,6 +787,7 @@ export abstract class AcpDriverBase implements AgentDriver {
       outputSource: rung.outputSource,
       ...(nativeSessionId ? { nativeSessionId } : {}),
       ...(receipt ? { resultToolReceipt: receipt } : {}),
+      ...observed,
       raw: { driver: this.id },
     };
   }
@@ -714,6 +797,7 @@ export abstract class AcpDriverBase implements AgentDriver {
     failure: ErrorEnvelope,
     source: OutputSource,
     sessionId?: string,
+    observedModel?: string,
   ): Settlement {
     return {
       opId: req.opId,
@@ -723,6 +807,7 @@ export abstract class AcpDriverBase implements AgentDriver {
       sideEffect: grantAllowsWrite(req.grant.level) ? "pending" : "none",
       outputSource: source,
       ...(sessionId ? { nativeSessionId: sessionId } : {}),
+      ...(observedModel !== undefined ? { observedModel } : {}),
       raw: { driver: this.id, failure: true },
     };
   }

@@ -1,14 +1,24 @@
-import { AcpGenericDriver } from "./acp-generic.ts";
+import { ACP_FALLBACK_PEERS, AcpGenericDriver } from "./acp-generic.ts";
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
-import { authorizedFallback, deliveryFailure } from "./dispatch-policy.ts";
+import { attestWriterRung, authorizedFallback, deliveryFailure, type WriterOutputSource } from "./dispatch-policy.ts";
 import { ToolProcessOperations, toolFailure, type ToolProcessTransport, type ToolReply } from "./tool-process.ts";
+import { DRIVER_ADAPTER_VERSION, type DriverRouteRow } from "./route-table.ts";
 import type { AgentDriver, DispatchRequest, DriverContext, Settlement } from "./types.ts";
 import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
 
 export type CopilotReply = ToolReply;
 export type CopilotTransport = ToolProcessTransport;
-const jsonMode = "copilot -p --output-format json";
-const acpPeer = "copilot --acp";
+
+/**
+ * The shipped `copilot` route table (spec 3.2 row 7; plan section 5): the JSON route.
+ * Its named fallback is the `copilot-acp` peer (`copilot --acp`), a route of
+ * `acp-generic` (`ACP_GENERIC_PEER_ROUTES`).
+ */
+export const COPILOT_ROUTES: readonly DriverRouteRow[] = Object.freeze([
+  Object.freeze({ name: "json", mode: "copilot -p --output-format json", primary: true, paid: true }),
+]);
+const jsonMode = COPILOT_ROUTES[0]!.mode;
+const acpPeer = ACP_FALLBACK_PEERS.copilot;
 
 export function buildCopilotArgs(req: DispatchRequest): string[] {
   return ["-p", req.prompt, "--output-format", "json", "--model", req.model, "--effort", req.effort];
@@ -17,7 +27,7 @@ export function buildCopilotArgs(req: DispatchRequest): string[] {
 export class CopilotDriver implements AgentDriver {
   readonly id: string;
   readonly requiresFencedCapture = true;
-  readonly version = "0.0.0";
+  readonly version = DRIVER_ADAPTER_VERSION;
   readonly launch: "os-process" | "in-process";
   private readonly primary: CopilotTransport;
   private readonly useFallback: boolean;
@@ -41,6 +51,20 @@ export class CopilotDriver implements AgentDriver {
       ...copilotTemplate(ctx.hostOS, ctx.model, ctx.policy), mode: jsonMode,
       ...(route && { credentialSource: route.credentialSource, billingPrincipal: route.billingPrincipal })
     };
+  }
+
+  /**
+   * The structured-output rung this trusted adapter attests for a schema-bearing writer
+   * request before dispatch (spec 7.3, 7.4): the terminating `result-tool` on the JSON
+   * route, or the named ACP fallback owner's rung. With a dispatch context the rung is
+   * checked against the route's probe evidence.
+   */
+  writerOutputSource(req: DispatchRequest, ctx?: DriverContext): WriterOutputSource | undefined {
+    if (this.useFallback) {
+      return this.fallback instanceof AcpGenericDriver && this.fallback.routeIdentity?.peer === acpPeer
+        ? this.fallback.writerOutputSource(req, ctx) : undefined;
+    }
+    return attestWriterRung(this, jsonMode, "result-tool", req, ctx);
   }
 
   preflight(req: DispatchRequest, ctx?: DriverContext) {

@@ -42,9 +42,14 @@ export const HERMES_ROUTES: readonly AcpRoute[] = Object.freeze([
   },
 ]);
 
-/** The `hermes` capability record template (structured output: result-tool). */
-export function hermesTemplate(hostOS = "windows", model = "default"): CapabilityRecord {
-  return acpCapabilityTemplate({ driver: "hermes", model, hostOS, structuredOutput: "tool" });
+/**
+ * The `hermes` capability record template (structured output: result-tool). `hermes`
+ * is a Phase-1 driver: its template carries the Phase-1 policy label by default (the
+ * shared ACP template defaults to the Phase-0 label of `acp-generic`); a live driver
+ * record always carries its dispatch context's policy.
+ */
+export function hermesTemplate(hostOS = "windows", model = "default", policy = "phase-1"): CapabilityRecord {
+  return acpCapabilityTemplate({ driver: "hermes", model, hostOS, policy, structuredOutput: "tool" });
 }
 
 /** Construction options for the Hermes driver. */

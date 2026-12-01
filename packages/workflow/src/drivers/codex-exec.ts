@@ -1,10 +1,22 @@
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { NativeDriver, type NativeReply, type NativeOptions, type NativeTransport } from "./native-driver.ts";
+import { ACP_FALLBACK_PEERS } from "./acp-generic.ts";
+import { routeRowOfMode, type DriverRouteRow } from "./route-table.ts";
 import type { DispatchRequest } from "./types.ts";
 
 export type CodexMode = "exec" | "app-server";
 export const CODEX_WIRE_METHOD = "codex exec --json";
 export const CODEX_THREAD_LOOKUP = "thread/read";
+
+/**
+ * The shipped `codex-exec` route table (spec 3.2 row 2; plan section 5): the `exec`
+ * one-shot primary and the `app-server` session route. Its named fallback is the
+ * `codex-acp` peer, a route of `acp-generic` (`ACP_GENERIC_PEER_ROUTES`).
+ */
+export const CODEX_EXEC_ROUTES: readonly DriverRouteRow[] = Object.freeze([
+  Object.freeze({ name: "exec", mode: "exec", primary: true, paid: true }),
+  Object.freeze({ name: "app-server", mode: "app-server", paid: true }),
+]);
 
 export type CodexReply = NativeReply;
 export interface CodexTransport extends NativeTransport { readonly mode?: CodexMode }
@@ -22,9 +34,9 @@ export function buildCodexArgs(req: DispatchRequest, mode: CodexMode, schemaFile
 
 export class CodexExecDriver extends NativeDriver {
   constructor(transport: CodexTransport, options: NativeOptions = {}) {
-    const mode = transport.mode ?? "exec";
+    const mode = routeRowOfMode(CODEX_EXEC_ROUTES, transport.mode ?? "exec").mode as CodexMode;
     super(transport, {
-      id: "codex-exec", mode: mode, peer: "codex-acp",
+      id: "codex-exec", mode: mode, peer: ACP_FALLBACK_PEERS["codex-exec"],
       wire: mode === "exec" ? CODEX_WIRE_METHOD : "codex app-server", sessionField: mode === "exec" ? "thread_id" : "thread.id",
       sessionLookup: CODEX_THREAD_LOOKUP, template: codexExecTemplate,
       args: (req, file) => buildCodexArgs(req, mode, file),
