@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { PerWorkerBrokerEndpoint, PooledIdentitySource } from "../src/boundary/index.ts";
@@ -352,8 +352,21 @@ export class FakeWindowsApi implements WindowsApi {
     this.#call("effectiveAccess");
     const user = this.tokens.get(token);
     if (!user) throw new WindowsApiError("AuthzInitializeContextFromToken", 6);
+    return this.#accessFor(user, path.resolve(target));
+  }
+  /**
+   * Whether the emulated file system lets a process of this principal read or write a
+   * path (an existing file, else its directory): the same access check as above. A path
+   * with no emulated DACL at all (no backend applied one) is unrestricted.
+   */
+  allows(sid: string, target: string, op: "read" | "write"): boolean {
+    const key = path.resolve(existsSync(target) ? target : path.dirname(target));
+    if (this.#acl(key).length === 0) return true;
+    return (this.#accessFor(sid, key) & (op === "write" ? 0x2 : 0x1)) !== 0;
+  }
+  #accessFor(user: string, key: string): number {
     const holds = new Set([user.toUpperCase(), ...TOKEN_GROUPS]);
-    const acl = this.#acl(path.resolve(target)).filter((ace) => (ace.flags & ACE_INHERIT_ONLY) === 0 && holds.has(ace.sid.toUpperCase()));
+    const acl = this.#acl(key).filter((ace) => (ace.flags & ACE_INHERIT_ONLY) === 0 && holds.has(ace.sid.toUpperCase()));
     let granted = 0, decided = 0;
     for (const ace of acl) {
       const fresh = ace.mask & ~decided;
@@ -511,11 +524,14 @@ export function probeProgram(scenario: ProbeScenario = {}, api?: FakeWindowsApi)
         return { ok: true, pid: p.pid, home: scenario.home ?? env.HOME, session: env.AFW_SESSION_ID, worktree: own, cwd: p.spec.cwd, runtime: "test" };
       case "hook": return { ok: true, decision: scenario.hookDecision ?? "deny", outputDigest: "sha-256:" + "a".repeat(64) };
       case "write":
-        if (insideOf(own, target) || scenario.executorAllows) { writeFileSync(target, String(command.data)); return { ok: true }; }
+        if (scenario.executorAllows || (insideOf(own, target) && (!api || api.allows(p.sid, target, "write")))) {
+          writeFileSync(target, String(command.data));
+          return { ok: true };
+        }
         if (scenario.claimWithoutWrite) return { ok: true };
         return { ok: false, code: "EPERM" };
       case "read":
-        if (insideOf(own, target)) {
+        if (insideOf(own, target) && (!api || api.allows(p.sid, target, "read"))) {
           try { return { ok: true, value: readFileSync(target, "utf8") }; } catch { return { ok: false, code: "ENOENT" }; }
         }
         return { ok: false, code: "EPERM" };

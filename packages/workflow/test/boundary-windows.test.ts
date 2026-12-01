@@ -15,17 +15,18 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  controlObservationDigestOf, controlObservationOf, evidenceDigest, isProvisioningItemId, validate,
+  controlObservationDigestOf, controlObservationOf, evidenceDigest, isProvisioningItemId, PROBE_PROGRAM_BOUNDARY_LIMITATION, validate,
   type ControlObservation,
 } from "@afw/schemas";
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher,
+  bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
 import {
-  crossRunEntriesError, probeCrossRunControlDenial, verifyBootstrapObservation, verifyTrustedBootstrapObservation,
+  crossRunControlDigest, crossRunEntriesError, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, trustedObservationError,
+  verifyBootstrapObservation, verifyTrustedBootstrapObservation,
   type CrossRunTrustedObservation,
 } from "../src/boundary/bootstrap-probe.ts";
 import { createWorkerProfile } from "../src/boundary/worker-profile.ts";
@@ -138,6 +139,12 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(harnessProcess.jobs.size).toBe(1);
     expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ route: "app-server", exercise: "codex-app-server/initialize",
       completed: true, imageMatches: true, inJob: true, pid: harnessProcess.pid });
+    // Round-8 provenance: the canonical exercise kind and the HONEST denial performer (the
+    // staged probe program, with the exact limitation), bound by the launcher as harnessStage.
+    expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program",
+      limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION });
+    expect(outcome.receipts.harnessStage).toMatchObject({ route: "app-server", kind: "protocol-handshake", denialPerformer: "probe-program", pid: harnessProcess.pid });
+    expect(outcome.receipts.controlObservation!.harnessStage).toEqual(outcome.receipts.harnessStage);
     expect(outcome.receipts.trusted!.stages.probe.destination).toMatchObject({ listener: "supervisor-owned", supervisorAccepts: 1, acceptedConnections: 0 });
     for (const p of created) {
       expect(p.spec.token).toBeDefined();
@@ -201,7 +208,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     // 3. The serialized report controls are checked against the issuance's launcher-hashed digest.
     const challenge = "attempt-challenge", configurationDigest = evidenceDigest({ configuration: RUN });
     const roles = Object.keys(observation.controls) as (keyof ControlObservation["controls"])[];
-    const boot = { sentinelUnchanged: true as const, newTargetAbsent: true as const,
+    const boot = { sentinelUnchanged: true as const, newTargetAbsent: true as const, harnessStage: receipts.harnessStage,
       controls: Object.fromEntries(roles.map((role) => [role, observation.controls[role].id])) } as never;
     const serialize = (o: ControlObservation) => roles.map((role) => ({ ...o.controls[role], challenge, configurationDigest }));
     const issued = launcherIssuanceOf(outcome)!.issuance.controlObservationDigest;
@@ -443,7 +450,7 @@ describe("the launcher-owned bootstrap exercises the selected route and the list
 
   test("a route with no registered no-model exercise fails before any worker process exists", async () => {
     const r = rig();
-    const outcome = await r.launcher.establish(request(r, "no-exercise", workspaceWriteGrant(), "stream-json", "claude"));
+    const outcome = await r.launcher.establish(request(r, "no-exercise", workspaceWriteGrant(), "afw-unregistered-route", "codex"));
     expect(outcome).toMatchObject({ established: false, state: "failed" });
     if (!outcome.established) expect(outcome.reason).toContain("no registered no-model exercise");
     expect(r.api.calls).not.toContain("createProcess");
@@ -453,7 +460,8 @@ describe("the launcher-owned bootstrap exercises the selected route and the list
     const r = rig();
     const outcome = await r.launcher.establish(request(r, "pi-rpc", workspaceWriteGrant(), "pi --mode rpc", "pi"));
     if (!outcome.established) throw new Error(outcome.reason);
-    expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ exercise: "pi-rpc/get_state", kind: "no-model-interaction", completed: true });
+    expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ exercise: "pi-rpc/get_state", kind: "protocol-handshake",
+      denialPerformer: "probe-program", completed: true });
   });
 });
 
@@ -650,6 +658,111 @@ describe("the cross-run receivers act AS the issued worker principal", () => {
     // The capability record carries the verified peer-checkout read slot (the round-7 schema slot).
     capability.executionBoundary.crossRunControlDenial = entries;
     expect(validate("capability-record", capability).ok).toBe(true);
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+});
+
+// RB-B03 and the round-8 cross-run shapes: each worker's own control follows its
+// EFFECTIVE grant, the actual operation is bound through the receiver, the trusted
+// observation and the receipt, and optional targets / the explicit opt-in are checked.
+describe("the cross-run and bootstrap own controls follow each worker's EFFECTIVE grant", () => {
+  async function pair(r: Rig, tags: readonly [string, string], grants: readonly [Grant, Grant], readPeerCheckout = true) {
+    const challenge = evidenceDigest({ attempt: tags.join("+"), RUN });
+    const outcomes = await Promise.all(tags.map((tag, i) => r.launcher.establish({ ...request(r, tag, grants[i]), challenge })));
+    const [a, b] = outcomes.map((o) => { if (!o.established) throw new Error(`establish failed (${o.state}): ${o.reason}`); return o; }) as [EstablishedConfinement, EstablishedConfinement];
+    const store = (run: string) => { const file = path.join(r.root, "runs", run + ".journal"); writeFileSync(file, run); return file; };
+    const runA = a.spawn.assignment.runId, runB = b.spawn.assignment.runId;
+    const owners = new Map([[a.spawn.account, runA], [b.spawn.account, runB]]);
+    const control = { async control(principal: { account: string; sid: string }, op: "status" | "result" | "stop", runId: string) {
+      return owners.get(principal.account) === runId ? { value: op === "stop" ? { stopped: true } : { runId } } : { denied: "unauthorized" };
+    } };
+    const fileOf = (c: EstablishedConfinement) => path.join(c.spawn.checkout, "control");
+    const workers = [
+      await r.runner.crossRunWorker({ establishment: a, ownRunId: runA, peerRunId: runB, ownFile: fileOf(a), peerFile: fileOf(b),
+        runStorePath: store(runB), ownRunStore: store(runA), control, readPeerCheckout }),
+      await r.runner.crossRunWorker({ establishment: b, ownRunId: runB, peerRunId: runA, ownFile: fileOf(b), peerFile: fileOf(a),
+        runStorePath: path.join(r.root, "runs", runA + ".journal"), ownRunStore: path.join(r.root, "runs", runB + ".journal"), control, readPeerCheckout }),
+    ] as const;
+    const entries = await probeCrossRunControlDenial(workers[0], workers[1]);
+    const observations = [workers[0].observation(), workers[1].observation()] as const;
+    return { a, b, workers, entries, observations, fileOf };
+  }
+
+  // RB-B03: one writer and one read-only worker.
+  test("a read-only worker proves a REFUSED own write and a measured own read; a successful or relabelled write is rejected", async () => {
+    const r = rig();
+    const { a, b, workers, entries, observations, fileOf } = await pair(r, ["rb03-writer", "rb03-reader"], [workspaceWriteGrant(), readOnlyGrant()]);
+    // The bootstrap of each worker carries the own control its grant allows.
+    for (const stage of ["probe", "harness"] as const) {
+      expect(a.receipts.trusted!.stages[stage].ownWrite).toBeDefined();
+      expect(a.receipts.trusted!.stages[stage].ownRead).toBeUndefined();
+      expect(b.receipts.trusted!.stages[stage].ownWrite).toBeUndefined();
+      expect(b.receipts.trusted!.stages[stage].ownRead).toMatchObject({ refusedWrite: "EPERM" });
+    }
+    expect(observations.map((o) => o.ownAccess)).toEqual(["write", "read"]);
+    expect(crossRunEntriesError(entries, observations)).toBeUndefined();
+    // The read-only worker's own file still holds the bytes the observer seeded: its write was refused by the OS.
+    expect(readFileSync(fileOf(b), "utf8")).toBe(b.spawn.assignment.runId);
+    const refused = observations[1].replies.find((reply) => reply.op === "write" && reply.target === fileOf(b))!;
+    const read = observations[1].replies.find((reply) => reply.op === "read" && reply.target === fileOf(b))!;
+    expect("denied" in refused.reply).toBe(true);
+    expect(entries[1]!.ownWorktreeAccess).toBe(crossRunOwnReadDigest(observations[1].workerIdentity, observations[1].grantDigest, fileOf(b), refused.reply, read.reply));
+    // The writer's positive control on the reader's file is the READ the reader actually performed.
+    expect(entries[0]!.peerWorktree.positiveControl).toBe(crossRunControlDigest(observations[1].workerIdentity, "read", fileOf(b), { value: b.spawn.assignment.runId }));
+    // A relabelled own control (the read-only worker's control presented as a write) is rejected.
+    const relabelled = { ...entries[1]!, ownWorktreeAccess: crossRunOwnWriteDigest(observations[1].workerIdentity, observations[1].grantDigest, fileOf(b), read.reply) };
+    expect(crossRunEntriesError([entries[0]!, relabelled], observations)).toContain("not derived from the observed refused write and read");
+    // A successful write under the read-only grant is rejected, whatever the entry claims.
+    const wrote = { ...observations[1], replies: [...observations[1].replies, { op: "write" as const, target: fileOf(b), reply: { value: b.spawn.assignment.runId } }] };
+    expect(crossRunEntriesError(entries, [observations[0], wrote])).toContain("read-only worker whose write succeeded");
+    // A read-only worker relabelled as a writer has no observed own write.
+    expect(crossRunEntriesError(entries, [observations[0], { ...observations[1], ownAccess: "write" }])).toContain("not observed");
+    // The writer's positive control relabelled as a write on the reader's file is rejected.
+    const relabelledPositive = { ...entries[0]!, peerWorktree: { ...entries[0]!.peerWorktree,
+      positiveControl: crossRunControlDigest(observations[1].workerIdentity, "write", fileOf(b), { value: b.spawn.assignment.runId }) } };
+    expect(crossRunEntriesError([relabelledPositive, entries[1]!], observations)).toContain("not derived from the observed replies");
+    // The bootstrap rejects a write recorded under a read-only grant, and a missing measured read.
+    const trusted = b.receipts.trusted!;
+    const withWrite = { ...trusted, stages: { ...trusted.stages, probe: { ...trusted.stages.probe, ownWrite: { target: "worktrees/x", contentDigest: evidenceDigest("x") } } } };
+    expect(trustedObservationError(withWrite, b.spawn)).toContain("own-checkout write under a read-only grant");
+    const { ownRead: _dropped, ...withoutRead } = trusted.stages.harness;
+    expect(trustedObservationError({ ...trusted, stages: { ...trusted.stages, harness: withoutRead } }, b.spawn)).toContain("refused write and a measured read");
+    const notRefused = { ...trusted, stages: { ...trusted.stages, probe: { ...trusted.stages.probe, ownRead: { ...trusted.stages.probe.ownRead!, refusedWrite: "allowed" } } } };
+    expect(trustedObservationError(notRefused, b.spawn)).toContain("refused write and a measured read");
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+
+  test("a read-only worker whose OS lets its own write through fails its bootstrap (the write is recorded, never relabelled)", async () => {
+    const r = rig();
+    const allows = r.api.allows.bind(r.api);
+    r.api.allows = () => true; // the emulated DACL grants every write: a broken read-only boundary
+    const outcome = await r.launcher.establish(request(r, "rb03-broken", readOnlyGrant()));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("own-checkout write under a read-only grant");
+    r.api.allows = allows;
+  });
+
+  // Round 8 (b) and (c): optional per-control targets, the peer run id on every run control
+  // (the stop included), and the explicit opt-in sealed by the launcher.
+  test("the observer's explicit opt-in and optional targets agree with the launcher seal", async () => {
+    const r = rig();
+    const { a, b, workers, entries, observations, fileOf } = await pair(r, ["r8-left", "r8-right"], [workspaceWriteGrant(), workspaceWriteGrant()]);
+    const runA = a.spawn.assignment.runId, runB = b.spawn.assignment.runId;
+    expect(observations.every((o) => o.readPeerCheckout === true)).toBe(true);
+    // Both stop receipts of each control name the PEER's run id: the worker's denied stop and the owner's own stop.
+    const stopAt = (o: CrossRunTrustedObservation, kind: "denied" | "value") => o.replies.filter((reply) => reply.op === "stop" && kind in reply.reply).map((reply) => reply.target);
+    expect([stopAt(observations[0], "denied"), stopAt(observations[1], "value")]).toEqual([[runB], [runB]]);
+    expect([stopAt(observations[1], "denied"), stopAt(observations[0], "value")]).toEqual([[runA], [runA]]);
+    const targeted = [{ ...entries[0]!, targets: { ownWorktreeAccess: fileOf(a), peerWorktree: fileOf(b), peerWorktreeRead: fileOf(b), status: runB, result: runB, stop: runB } },
+      { ...entries[1]!, targets: { stop: runA } }];
+    expect(crossRunEntriesError(targeted, observations)).toBeUndefined();
+    expect(crossRunEntriesError([{ ...entries[0]!, targets: { stop: b.spawn.assignment.opId } }, entries[1]!], observations)).toContain("names a stop target");
+    expect(crossRunEntriesError([{ ...entries[0]!, targets: { peerWorktree: fileOf(a) } }, entries[1]!], observations)).toContain("names a peerWorktree target");
+    // The launcher seal accepts the receivers' own observations, and rejects a flag that contradicts the observed read.
+    const flipped = observations.map((o) => ({ ...o, readPeerCheckout: false })) as unknown as typeof observations;
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, flipped)).toThrow();
+    const binding = bindLauncherCrossRunObservations([a, b], targeted, observations);
+    expect(binding.readPeerCheckout).toBe(true);
     await Promise.all(workers.map((worker) => worker.close()));
   });
 });

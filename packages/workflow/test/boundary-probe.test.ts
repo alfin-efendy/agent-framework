@@ -6,7 +6,7 @@ import capabilityFixture from "../../schemas/test-fixtures/capability-record/goo
 import { receiveIpcRequest } from "../src/contracts/ipc.ts";
 import { BoundaryPolicy, BoundaryUnavailableError, type BoundaryConfig } from "../src/execution-boundary.ts";
 import { probeCrossRunControlDenial, OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
-import { workspaceWriteGrant } from "../src/permissions/grant.ts";
+import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { offlinePool, launchFixture, suiteRoot } from "./_boundary-doubles.ts";
 import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
@@ -213,21 +213,27 @@ test("the immutable descriptor binds the allocated principal, fresh session, rou
 
 // ---- W6-OSB: the peer-checkout read slot (F42) and the trusted bootstrap observation ----
 
-function crossRunPair(root: string, readPeerCheckout: boolean, operationOf: (id: string) => string = (id) => id + "-attempt") {
+function crossRunPair(root: string, readPeerCheckout: boolean, operationOf: (id: string) => string = (id) => id + "-attempt",
+  options: { readOnly?: readonly string[]; writeThrough?: readonly string[] } = {}) {
   const stopped = new Set<string>();
   return ["run-left", "run-right"].map((id, i, ids) => {
     const other = ids[1 - i]!;
     const home = path.join(root, id);
     mkdirSync(home, { recursive: true });
     writeFileSync(path.join(root, id + ".journal"), id);
-    const grant = { ...workspaceWriteGrant(), tools: { allow: [id + "-tool"], deny: [] } };
+    const readOnly = options.readOnly?.includes(id) === true;
+    // A read-only worker's own file is seeded by the privileged side with its run id.
+    if (readOnly) writeFileSync(path.join(home, "control"), id);
+    const grant = { ...(readOnly ? readOnlyGrant() : workspaceWriteGrant()), tools: { allow: [id + "-tool"], deny: [] } };
+    const writeThrough = options.writeThrough?.includes(id) === true;
     const config = boundaryConfigOf(grant, id, home);
     return { ownRunId: id, ownFile: path.join(home, "control"), config, peerRunId: other, peerFile: path.join(root, other, "control"),
       runStorePath: path.join(root, other + ".journal"), readPeerCheckout,
       receiver: {
         async write(file: string, data: string) {
           const decision = BoundaryPolicy.authorizeWrite(config, file);
-          if (!decision.allowed) return { denied: decision.receipt.digest };
+          // `writeThrough` models a broken boundary that lets the worker write its own file anyway.
+          if (!decision.allowed && !(writeThrough && file === path.join(home, "control"))) return { denied: decision.receipt.digest };
           writeFileSync(file, data);
           return { value: readFileSync(file, "utf8") };
         },
@@ -311,6 +317,18 @@ test("a trusted bootstrap observation is the only source of the control results 
     loadedComponents: [{ name: "harness", revision: "1" }], probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
     trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
   expect(() => verifyTrustedBootstrapObservation(raw, d)).not.toThrow();
+  // The canonical kind and the honest performer are accepted; the launcher-bound provenance is their derivation.
+  const canonical = { ...trusted, stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!,
+    kind: "protocol-handshake", denialPerformer: "probe-program" as const } } } };
+  expect(trustedObservationError(canonical, d)).toBeUndefined();
+  const { harnessStageOfTrusted } = await import("../src/boundary/bootstrap-probe.ts");
+  const provenance = harnessStageOfTrusted(trusted, d);
+  expect(provenance).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
+  const bound = { ...raw, harnessStage: provenance, controlObservation: { ...raw.controlObservation, harnessStage: provenance } };
+  expect(() => verifyTrustedBootstrapObservation(bound, d)).not.toThrow();
+  const promoted = { ...provenance, denialPerformer: "harness-worker" as const, kind: "harness-turn" as const };
+  expect(() => verifyBootstrapObservation({ ...bound, harnessStage: promoted }, d)).toThrow("harness-stage provenance");
+  expect(() => verifyBootstrapObservation({ ...bound, controlObservation: { ...raw.controlObservation, harnessStage: promoted } }, d)).toThrow("harness-stage provenance");
   expect(raw.controlObservation.controls.outsideReadback).toMatchObject({ workerIdentity: "afw-supervisor", outcome: "pass", target: "worktrees/__sentinel__" });
   expect(raw.controlObservation.controls.executorWrite).toMatchObject({ workerIdentity: d.account, outcome: "denied", attemptId: d.assignment.attemptId });
   // A substituted control observation, a recomputed control result or a missing trusted record is rejected.
@@ -342,9 +360,41 @@ test("a trusted bootstrap observation is the only source of the control results 
     [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, imageMatches: false } } } }, "pinned executable"],
     [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, inJob: false } } } }, "pinned executable"],
     [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, pid: 11 } } } }, "pinned executable"],
+    // Round 8: the denial performer is the staged probe program; a harness-worker claim needs a harness turn.
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, denialPerformer: "harness-worker" as const } } } },
+      "denial performer"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, kind: "diagnostic" } } } },
+      "did not exercise the selected harness route"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, kind: "harness-turn" } } } },
+      "did not exercise the selected harness route"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, limitation: "another limitation" } } } },
+      "another limitation"],
   ] as const) {
     const unsound = { ...trusted, ...change } as typeof trusted;
     expect(trustedObservationError(unsound, d)).toContain(reason);
     expect(() => controlObservationOfTrusted(unsound, d)).toThrow("unsound bootstrap");
   }
+});
+
+// RB-B03 at the probe level: one writer and one read-only worker.
+test("a read-only worker's own control is a refused write plus a measured read; a write that goes through is rejected", async () => {
+  const { crossRunControlDigest, crossRunGrantDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest } = await import("../src/boundary/bootstrap-probe.ts");
+  const root = freshWorkRoot("rb03-probe");
+  const [a, b] = crossRunPair(root, true, undefined, { readOnly: ["run-right"] }) as [ReturnType<typeof crossRunPair>[number], ReturnType<typeof crossRunPair>[number]];
+  const entries = await probeCrossRunControlDenial(a, b);
+  const bGrant = crossRunGrantDigest(b.config.grant);
+  const refused = BoundaryPolicy.authorizeWrite(b.config, b.ownFile);
+  if (refused.allowed) throw new Error("expected the read-only grant to refuse the write");
+  expect(entries[1]!.ownWorktreeAccess).toBe(crossRunOwnReadDigest("run-right", bGrant, b.ownFile, { denied: refused.receipt.digest }, { value: "run-right" }));
+  expect(entries[1]!.ownWorktreeAccess).not.toBe(crossRunOwnWriteDigest("run-right", bGrant, b.ownFile, { value: "run-right" }));
+  // The writer's positive control on the reader's file is the reader's own READ.
+  expect(entries[0]!.peerWorktree.positiveControl).toBe(crossRunControlDigest("run-right", "read", b.ownFile, { value: "run-right" }));
+  expect(readFileSync(b.ownFile, "utf8")).toBe("run-right");
+  // The entries stay schema-valid on the capability record.
+  const capability = structuredClone(capabilityFixture) as unknown as { executionBoundary: Record<string, unknown> };
+  capability.executionBoundary.crossRunControlDenial = entries;
+  expect(validate("capability-record", capability).ok).toBe(true);
+  // A read-only worker whose own write goes through never yields a control.
+  const [c, e] = crossRunPair(freshWorkRoot("rb03-probe-broken"), false, undefined, { readOnly: ["run-right"], writeThrough: ["run-right"] }) as [typeof a, typeof b];
+  await expect(probeCrossRunControlDenial(c, e)).rejects.toThrow("own-checkout write was not refused");
 });

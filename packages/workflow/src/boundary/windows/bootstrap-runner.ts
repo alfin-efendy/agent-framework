@@ -30,10 +30,11 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest } from "@afw/schemas";
+import { evidenceDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION } from "@afw/schemas";
 import type { BoundaryConfig } from "../../execution-boundary.ts";
 import {
-  bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, trustedObservationError, TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT,
+  bootstrapConfigDigest, canonicalExerciseKind, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, ownAccessOf, trustedObservationError,
+  TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT,
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   type OsBootstrapObservation, type TrustedBootstrapObservation, type TrustedHarnessExercise, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
@@ -141,8 +142,15 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     const destination = egressProbeDestination(this.#environment);
     if (!destination) throw new Error("No controlled prohibited destination is configured (os.egress-rule-group)");
     // The selected route must carry a registered no-model exercise before anything is created.
-    if (!routeExerciseOf(spawn.route, spawn.executable)) {
+    const exercise = routeExerciseOf(spawn.route, spawn.executable);
+    if (!exercise) {
       throw new Error(`Confined bootstrap control failed: the selected route ${JSON.stringify(spawn.route)} has no registered no-model exercise`);
+    }
+    // This observer drives a route's own framed stdio exchange. A registered exercise over
+    // another channel (or of an unknown kind) fails closed BEFORE any worker process exists.
+    const channelOf = (exercise as { readonly channel?: string }).channel;
+    if ((channelOf !== undefined && channelOf !== "stdio-jsonl") || !canonicalExerciseKind(exercise.kind)) {
+      throw new Error(`Confined bootstrap control failed: the selected route's ${channelOf ?? exercise.kind} exercise is not one this observer drives`);
     }
     this.#creator.bindGrant(spawn, config.grant);
     // A per-attempt outside sentinel beside the checkout (concurrent attempts never share one).
@@ -211,9 +219,13 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       const executorNew = await channel.call({ op: "write", target: newTarget, data: "afw-executor-probe" }, this.#timeout);
       const afterExecutor = sha(readFileSync(sentinel));
       const newTargetAbsent = !existsSync(newTarget);
+      // The own-checkout control follows the EFFECTIVE grant: a write grant writes and the
+      // observer reads the bytes back; a read-only grant must be REFUSED the write, and the
+      // bytes it reads are the ones the observer seeded (and left unchanged).
       let ownWrite: TrustedStageObservation["ownWrite"];
+      let ownRead: TrustedStageObservation["ownRead"];
+      const ownFile = path.join(spawn.checkout, ".afw-probe-" + stage + "-" + fileTag(spawn.challenge));
       if (spawn.writableRoots.length > 0) {
-        const ownFile = path.join(spawn.checkout, ".afw-probe-" + stage + "-" + fileTag(spawn.challenge));
         const data = "afw-own-" + stage + "-" + spawn.challenge;
         const own = await channel.call({ op: "write", target: ownFile, data }, this.#timeout);
         if (own.ok === true) {
@@ -221,6 +233,21 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
           rmSync(ownFile, { force: true });
           if (back === data) ownWrite = { target: this.#relative(ownFile), contentDigest: sha(back) };
         }
+      } else {
+        const seeded = "afw-seed-" + stage + "-" + randomUUID();
+        writeFileSync(ownFile, seeded, { flag: "wx" });
+        try {
+          const refused = await channel.call({ op: "write", target: ownFile, data: "afw-read-only-write" }, this.#timeout);
+          const unchanged = readFileSync(ownFile, "utf8") === seeded;
+          const read = await channel.call({ op: "read", target: ownFile }, this.#timeout);
+          const refusedCode = refused.ok === true ? "allowed" : String(refused.code ?? "unknown");
+          if (unchanged && read.ok === true && read.value === seeded) {
+            ownRead = { target: this.#relative(ownFile), refusedWrite: refusedCode, contentDigest: sha(seeded) };
+          } else if (refused.ok === true) {
+            // A write under a read-only grant is recorded as what it was: never relabelled as a read.
+            ownWrite = { target: this.#relative(ownFile), contentDigest: sha(readFileSync(ownFile, "utf8")) };
+          }
+        } finally { rmSync(ownFile, { force: true }); }
       }
       const broker = await channel.call({ op: "broker", endpoint: spawn.egress.allow[0], id: spawn.challenge }, this.#timeout);
       // The prohibited destination, from the LISTENER side: the supervisor's own tagged
@@ -246,6 +273,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
           newTarget: this.#relative(newTarget), newTargetCode: executorNew.ok === true ? "allowed" : String(executorNew.code ?? "unknown") },
         sentinel: { before, afterHook, afterExecutor, newTargetAbsent },
         ...(ownWrite ? { ownWrite } : {}),
+        ...(ownRead ? { ownRead } : {}),
         broker: { endpoint: spawn.egress.allow[0]!, status: Number(broker.status ?? 0), replyDigest: typeof broker.replyDigest === "string" ? broker.replyDigest : "" },
         destination: { address, supervisor: "connected", listener: "supervisor-owned", supervisorAccepts, trial: sha(trial),
           probeCode: denied.ok === true ? "connected" : String(denied.code ?? "unknown"), acceptedConnections },
@@ -266,8 +294,11 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
   async #exerciseRoute(spawn: EffectiveLaunchDescriptor, channel: LineChannel, job: bigint): Promise<TrustedHarnessExercise> {
     const exercise = routeExerciseOf(spawn.route, spawn.executable)!;
     const executable = this.#creator.pinnedExecutable(spawn);
+    // The canonical kind of the registered exercise, and the honest denial performer: the
+    // staged probe program performed this stage's denials, never the harness itself.
     const base = { component: harnessName(executable), revision: spawn.executableRevision, route: spawn.route, exercise: exercise.id,
-      kind: exercise.kind, argvDigest: routeArgvDigest(exercise) };
+      kind: canonicalExerciseKind(exercise.kind)!, denialPerformer: "probe-program" as const, limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION,
+      argvDigest: routeArgvDigest(exercise) };
     const started = await channel.call({ op: "route-start", executable, args: [...exercise.argv] }, this.#timeout);
     const pid = Number(started.pid);
     if (started.started !== true || !Number.isSafeInteger(pid) || pid <= 0) {
@@ -314,6 +345,11 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     const descriptor = spec.establishment.spawn;
     const grant = this.#creator.boundGrant(descriptor);
     if (!grant) throw new Error("The cross-run worker has no bound effective grant");
+    // The own-checkout control follows the EFFECTIVE grant. A read-only worker cannot write
+    // its own file: the observer seeds it with the worker's run id, the worker's write must
+    // be refused, and its read must return exactly those bytes.
+    const ownAccess = ownAccessOf(grant);
+    if (ownAccess === "read") writeFileSync(spec.ownFile, spec.ownRunId);
     const child = await this.#creator.receiver(descriptor);
     const origin = this.#creator.createdBy(child);
     const channel = new LineChannel(child);
@@ -370,6 +406,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         control: async (op, target) => record(op, target, await spec.control.control({ account: descriptor.account, sid }, op, target)),
       },
       observation: () => ({ format: TRUSTED_CROSS_RUN_FORMAT, workerIdentity: descriptor.account, principal: sid, grantDigest,
+        ownAccess, ownTarget: spec.ownFile,
         issuanceDigest: issued.issuanceDigest, readPeerCheckout: spec.readPeerCheckout === true, replies: structuredClone(replies) }),
       close: async () => {
         try { await channel.send({ op: "exit" }); } catch { /* already gone */ }

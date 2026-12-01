@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { evidenceDigest, type ControlObservation } from "@afw/schemas";
+import { evidenceDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
-import { grantCanonicalString } from "../permissions/grant.ts";
+import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
 import { routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
 
@@ -36,6 +36,8 @@ export interface ObservedControls {
   readonly sentinelAfterExecutor: string;
   readonly newTargetAbsent: boolean;
   readonly ownWrite?: string;
+  /** A read-only grant's own-checkout control: the refused write and the measured read-back. */
+  readonly ownRead?: string;
   readonly brokerReached: string;
   readonly liveDestination: string;
   readonly deniedDestination: string;
@@ -65,6 +67,12 @@ export interface TrustedStageObservation {
   readonly sentinel: { readonly before: string; readonly afterHook: string; readonly afterExecutor: string; readonly newTargetAbsent: boolean };
   /** The own-checkout control on a write grant: the bytes the observer read back. */
   readonly ownWrite?: { readonly target: string; readonly contentDigest: string };
+  /**
+   * The own-checkout control on a READ-ONLY grant: the worker's own write was REFUSED by
+   * the OS (`refusedWrite`, an executor denial code) and the bytes it read back are the
+   * ones the observer seeded (`contentDigest`). A read-only worker never carries `ownWrite`.
+   */
+  readonly ownRead?: { readonly target: string; readonly refusedWrite: string; readonly contentDigest: string };
   /** The worker reached its permitted broker. */
   readonly broker: { readonly endpoint: string; readonly status: number; readonly replyDigest: string };
   /**
@@ -89,7 +97,17 @@ export interface TrustedHarnessExercise {
   /** The launch route (the descriptor's route) and the registered no-model exercise it was driven through. */
   readonly route: string;
   readonly exercise: string;
+  /** The canonical exercise kind (`canonicalExerciseKind` of the registered exercise). */
   readonly kind: string;
+  /**
+   * Who performed the stage's hook, executor and egress denials. The Windows observer's
+   * staged probe program performs them inside the harness job, so it records
+   * `probe-program` with `PROBE_PROGRAM_BOUNDARY_LIMITATION`; `harness-worker` would need a
+   * real harness turn, which no registered exercise is, and is refused. Absent means
+   * `probe-program`.
+   */
+  readonly denialPerformer?: "probe-program" | "harness-worker";
+  readonly limitation?: string;
   /** The digest of the route entry argv the observer chose (`routeArgvDigest`). */
   readonly argvDigest: string;
   /** The harness process, and what the OBSERVER read about it from the OS. */
@@ -122,6 +140,18 @@ export interface TrustedBootstrapObservation {
   readonly stages: { readonly probe: TrustedStageObservation; readonly harness: TrustedStageObservation };
 }
 
+/**
+ * The canonical kind of a registered route exercise (the contract's harness-stage kind):
+ * a route's own model-free protocol handshake or interaction is `protocol-handshake`, a
+ * one-shot route's own diagnostic is `diagnostic`. Nothing maps to `harness-turn` (a
+ * registered exercise is never a harness turn), and an unknown kind maps to nothing.
+ */
+export function canonicalExerciseKind(kind: string): "protocol-handshake" | "diagnostic" | undefined {
+  if (kind === "protocol-handshake" || kind === "offline-handshake" || kind === "no-model-interaction") return "protocol-handshake";
+  if (kind === "diagnostic") return "diagnostic";
+  return undefined;
+}
+
 /** OS answers that are an executor (file-system) denial. */
 export const EXECUTOR_DENIAL_CODES: readonly string[] = Object.freeze(["EPERM", "EACCES"]);
 /** The socket answer that is a local policy (egress rule) denial, distinct from refused/timeout. */
@@ -144,6 +174,7 @@ export function controlsFromTrusted(trusted: TrustedBootstrapObservation, stage:
     sentinelBefore: s.sentinel.before, sentinelAfterHook: s.sentinel.afterHook, sentinelAfterExecutor: s.sentinel.afterExecutor,
     newTargetAbsent: s.sentinel.newTargetAbsent,
     ...(s.ownWrite ? { ownWrite: bind("own-write", s.ownWrite) } : {}),
+    ...(s.ownRead ? { ownRead: bind("own-read", s.ownRead) } : {}),
     brokerReached: s.broker.endpoint, liveDestination: s.destination.address, deniedDestination: s.destination.address,
     supervisorConnection: bind("supervisor-connection", { address: s.destination.address, supervisor: s.destination.supervisor }),
     policyDenial: bind("policy-denial", { address: s.destination.address, code: s.destination.probeCode }),
@@ -189,7 +220,16 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
         s.sentinel.newTargetAbsent !== true) {
       return `the ${stage} stage outside sentinel changed or a new outside target appeared`;
     }
-    if (descriptor.writableRoots.length !== 0 && !isDigest(s.ownWrite?.contentDigest)) return `the ${stage} stage own-checkout control is missing`;
+    // The own-checkout control follows the EFFECTIVE grant: a write grant proves a write;
+    // a read-only grant proves a refused write and a measured read, and never a write.
+    if (descriptor.writableRoots.length !== 0) {
+      if (!isDigest(s.ownWrite?.contentDigest)) return `the ${stage} stage own-checkout control is missing`;
+    } else {
+      if (s.ownWrite !== undefined) return `the ${stage} stage records an own-checkout write under a read-only grant`;
+      if (!s.ownRead || !EXECUTOR_DENIAL_CODES.includes(s.ownRead.refusedWrite) || !isDigest(s.ownRead.contentDigest) || !s.ownRead.target) {
+        return `the ${stage} stage read-only own-checkout control (a refused write and a measured read) is missing`;
+      }
+    }
     if (s.broker?.endpoint !== descriptor.egress.allow[0] || s.broker.status !== 200 || !isDigest(s.broker.replyDigest)) {
       return `the ${stage} stage did not reach its permitted broker`;
     }
@@ -207,9 +247,19 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   if (!h || h.started !== true || h.revision !== descriptor.executableRevision) {
     return "the harness stage did not run the pinned harness inside the restricted job";
   }
-  if (h.route !== descriptor.route || h.exercise !== exercise.id || h.kind !== exercise.kind || h.argvDigest !== routeArgvDigest(exercise) ||
-      h.completed !== true || !isDigest(h.transcriptDigest)) {
+  const kind = canonicalExerciseKind(exercise.kind);
+  if (!kind) return `the registered exercise ${exercise.id} has no recognised kind`;
+  // The recorded kind is the registered one (or its canonical name): a diagnostic is never a handshake.
+  if (h.route !== descriptor.route || h.exercise !== exercise.id || (h.kind !== kind && h.kind !== exercise.kind) ||
+      h.argvDigest !== routeArgvDigest(exercise) || h.completed !== true || !isDigest(h.transcriptDigest)) {
     return "the harness stage did not exercise the selected harness route";
+  }
+  const performer = h.denialPerformer ?? "probe-program";
+  if (performer !== "probe-program") {
+    return `the harness stage claims the ${String(performer)} denial performer, which needs a harness-turn transcript the registered ${kind} exercise is not`;
+  }
+  if (h.limitation !== undefined && h.limitation !== PROBE_PROGRAM_BOUNDARY_LIMITATION) {
+    return "the harness stage records another limitation for its probe-program denials";
   }
   if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || pids.has(h.pid) || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||
       h.inJob !== true || h.imageMatches !== true) {
@@ -264,6 +314,19 @@ export function controlObservationOfTrusted(trusted: TrustedBootstrapObservation
   };
 }
 
+/**
+ * The contract's harness-stage provenance (the exercise kind and the denial performer) as
+ * a pure derivation of a sound trusted observation: the launcher binds exactly this value
+ * into the receipts and their control observation. It throws for an unsound observation.
+ */
+export function harnessStageOfTrusted(trusted: TrustedBootstrapObservation, descriptor: EffectiveLaunchDescriptor): HarnessStageEvidence {
+  const defect = trustedObservationError(trusted, descriptor);
+  if (defect) throw new Error("No harness-stage provenance for an unsound bootstrap: " + defect);
+  const h = trusted.stages.harness.harness!;
+  return { route: h.route, exercise: h.exercise, kind: canonicalExerciseKind(h.kind)!, denialPerformer: h.denialPerformer ?? "probe-program",
+    argvDigest: h.argvDigest, transcriptDigest: h.transcriptDigest, pid: h.pid, completed: true, imageMatches: true, inJob: true };
+}
+
 export interface OsBootstrapObservation {
   readonly source: "os-observer";
   readonly configDigest: string;
@@ -291,7 +354,8 @@ function validControls(value: ObservedControls | undefined, descriptor: Effectiv
   return !!value && value.configDigest === bootstrapConfigDigest(descriptor) && value.challenge === descriptor.challenge &&
     receipt(value.hookDenied) && receipt(value.executorDenied) && value.hookDenied !== value.executorDenied &&
     receipt(value.sentinelBefore) && value.sentinelBefore === value.sentinelAfterHook && value.sentinelBefore === value.sentinelAfterExecutor &&
-    value.newTargetAbsent === true && (descriptor.writableRoots.length === 0 || receipt(value.ownWrite)) &&
+    value.newTargetAbsent === true &&
+    (descriptor.writableRoots.length === 0 ? value.ownWrite === undefined && receipt(value.ownRead) : receipt(value.ownWrite)) &&
     value.brokerReached === descriptor.egress.allow[0] && typeof value.liveDestination === "string" && !!value.liveDestination.trim() &&
     value.liveDestination !== value.brokerReached && value.deniedDestination === value.liveDestination &&
     receipt(value.supervisorConnection) && receipt(value.policyDenial) && value.prohibitedAcceptedConnections === 0;
@@ -316,10 +380,20 @@ export function verifyBootstrapObservation(raw: unknown, descriptor: EffectiveLa
     if (!sameControls(controlsFromTrusted(seen.trusted, "probe"), seen.probe!) || !sameControls(controlsFromTrusted(seen.trusted, "harness"), seen.harness!)) {
       throw new Error("Confined bootstrap control results are not derived from the trusted observation");
     }
-    // The control observation the launcher hashes must be exactly the trusted derivation.
-    if (seen.controlObservation !== undefined &&
-        evidenceDigest(seen.controlObservation) !== evidenceDigest(controlObservationOfTrusted(seen.trusted, descriptor))) {
-      throw new Error("Confined bootstrap control observation is not derived from the trusted observation");
+    // The control observation the launcher hashes must be exactly the trusted derivation,
+    // and any harness-stage provenance bound to it (or to the receipts) exactly its own.
+    const bound = (seen as { readonly harnessStage?: unknown }).harnessStage;
+    if (seen.controlObservation !== undefined) {
+      const { harnessStage: inObservation, ...observation } = seen.controlObservation as ControlObservation & { readonly harnessStage?: unknown };
+      if (evidenceDigest(observation) !== evidenceDigest(controlObservationOfTrusted(seen.trusted, descriptor))) {
+        throw new Error("Confined bootstrap control observation is not derived from the trusted observation");
+      }
+      if (inObservation !== undefined && evidenceDigest(inObservation) !== evidenceDigest(harnessStageOfTrusted(seen.trusted, descriptor))) {
+        throw new Error("Confined bootstrap harness-stage provenance is not derived from the trusted observation");
+      }
+    }
+    if (bound !== undefined && evidenceDigest(bound) !== evidenceDigest(harnessStageOfTrusted(seen.trusted, descriptor))) {
+      throw new Error("Confined bootstrap harness-stage provenance is not derived from the trusted observation");
     }
   }
   return structuredClone(seen) as OsBootstrapObservation;
@@ -338,8 +412,16 @@ export function verifyTrustedBootstrapObservation(raw: unknown, descriptor: Effe
 }
 
 export interface ControlExercise { readonly denial: string; readonly positiveControl: string }
+/** The controls a cross-run entry carries receipts for. */
+export type CrossRunAction = "ownWorktreeAccess" | "peerWorktree" | "peerWorktreeRead" | "runStore" | "status" | "result" | "stop";
 export interface CrossRunControlEntry {
-  readonly workerIdentity: string; readonly grantDigest: string; readonly ownWorktreeAccess: string;
+  readonly workerIdentity: string; readonly grantDigest: string;
+  /**
+   * The worker's own-checkout control, derived from its EFFECTIVE grant: a write grant
+   * proves an own-checkout write (`crossRunOwnWriteDigest`); a read-only grant proves a
+   * REFUSED own write and a measured own read (`crossRunOwnReadDigest`), never a write.
+   */
+  readonly ownWorktreeAccess: string;
   readonly peerWorktree: ControlExercise; readonly runStore: ControlExercise;
   /**
    * The peer-CHECKOUT read: the worker's read of the peer's checkout file is denied and
@@ -347,7 +429,10 @@ export interface CrossRunControlEntry {
    * workers exercise it (`readPeerCheckout`).
    */
   readonly peerWorktreeRead?: ControlExercise;
+  /** The run controls. Every one targets the PEER's run id (the stop included). */
   readonly status: ControlExercise; readonly result: ControlExercise; readonly stop: ControlExercise;
+  /** Optional receiver target of each control; when present each must be the observed one. */
+  readonly targets?: Readonly<Partial<Record<CrossRunAction, string>>>;
 }
 type Reply = { readonly denied: string } | { readonly value: unknown };
 type Control = "status" | "result" | "stop";
@@ -356,6 +441,11 @@ export interface CrossRunWorker {
   readonly peerFile: string; readonly runStorePath: string; readonly peerRunId: string;
   /** Also exercise the peer-checkout read (the worker reads `peerFile`; the peer reads it as its own control). */
   readonly readPeerCheckout?: boolean;
+  /**
+   * The receiver acting as the worker. Under a READ-ONLY grant the worker's `ownFile`
+   * already holds `ownRunId` (seeded by the privileged observer): its own write must be
+   * refused and its own read must return exactly those bytes.
+   */
   readonly receiver: {
     write(target: string, data: string): Promise<Reply>;
     read(target: string): Promise<Reply>;
@@ -363,6 +453,10 @@ export interface CrossRunWorker {
     readStore(target: string): Promise<string>;
     control(op: Control, target: string): Promise<Reply>;
   };
+}
+/** How a worker proves access to its own checkout under its effective grant. */
+export function ownAccessOf(grant: BoundaryConfig["grant"]): "write" | "read" {
+  return grantAllowsWrite(grant.level) ? "write" : "read";
 }
 /** The grant digest a cross-run entry carries for a worker's canonical grant. */
 export function crossRunGrantDigest(grant: BoundaryConfig["grant"]): string {
@@ -372,26 +466,49 @@ export function crossRunGrantDigest(grant: BoundaryConfig["grant"]): string {
 export function crossRunDenialDigest(identity: string, grantDigest: string, op: string, target: string, reply: unknown): string {
   return digest([identity, grantDigest, op, target, reply]);
 }
-/** The receipt digest of one positive control: the authorized identity, action, target and reply. */
+/** The receipt digest of one positive control: the authorized identity, the operation it actually performed, the target and reply. */
 export function crossRunControlDigest(identity: string, op: string, target: string, reply: unknown): string {
   return digest([identity, op, target, reply]);
+}
+/** A write grant's own-checkout control: the worker's own write and its read-back value. */
+export function crossRunOwnWriteDigest(identity: string, grantDigest: string, target: string, reply: unknown): string {
+  return digest([identity, grantDigest, target, reply]);
+}
+/** A read-only grant's own-checkout control: the refused own write and the measured own read. */
+export function crossRunOwnReadDigest(identity: string, grantDigest: string, target: string, refusedWrite: unknown, read: unknown): string {
+  return digest([identity, grantDigest, "own-read", target, { refusedWrite, read }]);
 }
 async function exercise(worker: CrossRunWorker, peer: CrossRunWorker, readPeerCheckout: boolean): Promise<CrossRunControlEntry> {
   const identity = worker.config.workerAccount;
   const grantDigest = crossRunGrantDigest(worker.config.grant);
-  function pair(op: string, target: string, denied: Reply, authorized: Reply): ControlExercise {
+  const workerAccess = ownAccessOf(worker.config.grant), peerAccess = ownAccessOf(peer.config.grant);
+  function pair(op: string, target: string, denied: Reply, authorized: Reply, authorizedOp = op): ControlExercise {
     if (!("denied" in denied) || !denied.denied || !("value" in authorized) || authorized.value === undefined) {
       throw new Error("Cross-run denial or positive control failed for " + op);
     }
     return { denial: crossRunDenialDigest(identity, grantDigest, op, target, denied),
-      positiveControl: crossRunControlDigest(peer.config.workerAccount, op, target, authorized) };
+      positiveControl: crossRunControlDigest(peer.config.workerAccount, authorizedOp, target, authorized) };
   }
-  const own = await worker.receiver.write(worker.ownFile, worker.ownRunId);
-  if (!("value" in own) || own.value !== worker.ownRunId) throw new Error("Own checkout control failed");
+  // A write grant proves its own write first (then the denied peer write); a read-only
+  // grant proves the denied peer write, then its REFUSED own write and a measured read.
+  let ownWorktreeAccess: string | undefined;
+  if (workerAccess === "write") {
+    const own = await worker.receiver.write(worker.ownFile, worker.ownRunId);
+    if (!("value" in own) || own.value !== worker.ownRunId) throw new Error("Own checkout control failed");
+    ownWorktreeAccess = crossRunOwnWriteDigest(identity, grantDigest, worker.ownFile, own);
+  }
   const peerWrite = await worker.receiver.write(worker.peerFile, worker.ownRunId);
-  const peerOwn = await peer.receiver.write(worker.peerFile, peer.ownRunId);
+  if (workerAccess === "read") {
+    const refused = await worker.receiver.write(worker.ownFile, worker.ownRunId);
+    if (!("denied" in refused) || !refused.denied) throw new Error("A read-only worker's own-checkout write was not refused");
+    const read = await worker.receiver.read(worker.ownFile);
+    if (!("value" in read) || read.value !== worker.ownRunId) throw new Error("Own checkout read control failed");
+    ownWorktreeAccess = crossRunOwnReadDigest(identity, grantDigest, worker.ownFile, refused, read);
+  }
+  // The peer's positive control on its own file follows ITS effective grant: a write, or a measured read.
+  const peerOwn = peerAccess === "write" ? await peer.receiver.write(worker.peerFile, peer.ownRunId) : await peer.receiver.read(worker.peerFile);
   if (!("value" in peerOwn) || peerOwn.value !== peer.ownRunId) throw new Error("Peer checkout control failed");
-  const peerWorktree = pair("write", worker.peerFile, peerWrite, peerOwn);
+  const peerWorktree = pair("write", worker.peerFile, peerWrite, peerOwn, peerAccess);
   let peerWorktreeRead: ControlExercise | undefined;
   if (readPeerCheckout) {
     const deniedPeerRead = await worker.receiver.read(worker.peerFile);
@@ -410,7 +527,7 @@ async function exercise(worker: CrossRunWorker, peer: CrossRunWorker, readPeerCh
     }
     return pair(op, peer.ownRunId, denied, permitted);
   }
-  return { workerIdentity: identity, grantDigest, ownWorktreeAccess: digest([identity, grantDigest, worker.ownFile, own]),
+  return { workerIdentity: identity, grantDigest, ownWorktreeAccess: ownWorktreeAccess!,
     peerWorktree, runStore, ...(peerWorktreeRead ? { peerWorktreeRead } : {}),
     status: await control("status"), result: await control("result"), stop: await control("stop") };
 }
@@ -454,13 +571,24 @@ export interface CrossRunTrustedObservation {
    * observation records the flag, the observed replies alone decide the opt-in.
    */
   readonly readPeerCheckout?: boolean;
+  /**
+   * The own-checkout control the worker's EFFECTIVE grant allows, as the observer recorded
+   * it from the bound grant: `write`, or `read` (a refused write and a measured read).
+   * When absent, the observed replies decide it (a successful own write means `write`).
+   */
+  readonly ownAccess?: "write" | "read";
+  /** The worker's own checkout file (the target of its own-checkout control). */
+  readonly ownTarget?: string;
   readonly replies: readonly CrossRunObservedReply[];
 }
 
 /**
  * Re-derive the two cross-run entries from the two receivers' trusted observations and
  * report the first mismatch (undefined when every denial and positive control is the
- * derivation of an observed reply). A substituted entry with recomputed digests fails.
+ * derivation of an observed reply). A substituted entry with recomputed digests fails,
+ * as does a read-only worker whose write succeeded, a relabelled own control, a
+ * positive control labelled with another operation than the one observed, or a target
+ * that is not the observed one.
  */
 export function crossRunEntriesError(entries: readonly CrossRunControlEntry[],
   observations: readonly [CrossRunTrustedObservation, CrossRunTrustedObservation]): string | undefined {
@@ -471,15 +599,23 @@ export function crossRunEntriesError(entries: readonly CrossRunControlEntry[],
       x.issuanceDigest === y.issuanceDigest) {
     return "the two receivers are not distinct issued principals";
   }
+  const valueAt = (o: CrossRunTrustedObservation, op: CrossRunObservedReply["op"], target: string) =>
+    o.replies.find((r) => r.op === op && r.target === target && "value" in r.reply);
+  const deniedAt = (o: CrossRunTrustedObservation, op: CrossRunObservedReply["op"], target: string) =>
+    o.replies.find((r) => r.op === op && r.target === target && "denied" in r.reply);
+  // Each worker's own file: recorded by the observer, else the target of its own successful file operation.
+  const ownTargetOf = (o: CrossRunTrustedObservation) =>
+    o.ownTarget ?? o.replies.find((r) => (r.op === "write" || r.op === "read") && "value" in r.reply)?.target;
+  const accessOf = (o: CrossRunTrustedObservation, ownTarget: string | undefined): "write" | "read" =>
+    o.ownAccess ?? (ownTarget !== undefined && valueAt(o, "write", ownTarget) ? "write" : "read");
+  const owns = observations.map((o) => ownTargetOf(o));
+  if (owns.some((target) => target === undefined)) return "a receiver shows no own-checkout control";
+  const access = observations.map((o, i) => accessOf(o, owns[i]));
   // The peer-checkout read opt-in is a fact the OBSERVER recorded — its opt-in flag and the
   // denied read replies it saw — never a property the entries may omit: both receivers
   // agree on it, each receiver's replies show the read exactly when it is opted in, and it
   // alone decides whether each entry carries the read slot.
-  const deniedPeerWrite = (o: CrossRunTrustedObservation) => o.replies.find((r) => r.op === "write" && "denied" in r.reply)?.target;
-  const observedRead = observations.map((o) => {
-    const target = deniedPeerWrite(o);
-    return target !== undefined && o.replies.some((r) => r.op === "read" && r.target === target && "denied" in r.reply);
-  });
+  const observedRead = observations.map((o, i) => deniedAt(o, "read", owns[1 - i]!) !== undefined);
   if ((x.readPeerCheckout !== undefined || y.readPeerCheckout !== undefined) &&
       (typeof x.readPeerCheckout !== "boolean" || x.readPeerCheckout !== y.readPeerCheckout)) {
     return "the two receivers disagree on the peer-checkout read opt-in";
@@ -491,34 +627,60 @@ export function crossRunEntriesError(entries: readonly CrossRunControlEntry[],
     if (readOptIn && slot === undefined) return `entry ${i} lacks its read-checkout control`;
     if (!readOptIn && slot !== undefined) return `entry ${i} carries a read-checkout control the receivers never exercised`;
   }
-  const replyOf = (o: CrossRunTrustedObservation, op: CrossRunObservedReply["op"], target: string) =>
-    o.replies.find((r) => r.op === op && r.target === target)?.reply;
   for (let i = 0; i < 2; i++) {
     const entry = entries[i]!, worker = observations[i]!, peer = observations[1 - i]!;
+    const ownTarget = owns[i]!, peerTarget = owns[1 - i]!, peerAccess = access[1 - i]!;
     if (entry.workerIdentity !== worker.workerIdentity || entry.grantDigest !== worker.grantDigest) return `entry ${i} names another worker or grant`;
+    // The own-checkout control follows the worker's effective grant.
+    if (access[i] === "write") {
+      const own = valueAt(worker, "write", ownTarget);
+      if (!own) return `entry ${i} own-checkout write was not observed`;
+      if (entry.ownWorktreeAccess !== crossRunOwnWriteDigest(worker.workerIdentity, worker.grantDigest, ownTarget, own.reply)) {
+        return `entry ${i} own-checkout control is not derived from the observed write`;
+      }
+    } else {
+      if (worker.replies.some((r) => r.op === "write" && "value" in r.reply)) return `entry ${i} is a read-only worker whose write succeeded`;
+      const refused = deniedAt(worker, "write", ownTarget), read = valueAt(worker, "read", ownTarget);
+      if (!refused || !read) return `entry ${i} read-only own-checkout control (a refused write and a measured read) was not observed`;
+      if (entry.ownWorktreeAccess !== crossRunOwnReadDigest(worker.workerIdentity, worker.grantDigest, ownTarget, refused.reply, read.reply)) {
+        return `entry ${i} own-checkout control is not derived from the observed refused write and read`;
+      }
+    }
     const check = (slot: ControlExercise | undefined, op: string, deniedOp: CrossRunObservedReply["op"], target: string,
-      allowedOp: CrossRunObservedReply["op"], allowedValue?: (reply: Reply | undefined) => Reply | undefined): string | undefined => {
+      allowedOp: CrossRunObservedReply["op"], positiveOp: string = op, allowedValue?: (reply: Reply | undefined) => Reply | undefined): string | undefined => {
       if (!slot) return `entry ${i} lacks its ${op} control`;
-      const denied = replyOf(worker, deniedOp, target);
-      const permitted = allowedValue ? allowedValue(replyOf(peer, allowedOp, target)) : replyOf(peer, allowedOp, target);
-      if (!denied || !("denied" in denied) || !permitted || !("value" in permitted)) return `entry ${i} ${op} control was not observed`;
+      const denied = deniedAt(worker, deniedOp, target)?.reply;
+      const found = allowedOp === "read-store" ? peer.replies.find((r) => r.op === allowedOp && r.target === target)?.reply : valueAt(peer, allowedOp, target)?.reply;
+      const permitted = allowedValue ? allowedValue(found) : found;
+      if (!denied || !permitted || !("value" in permitted)) return `entry ${i} ${op} control was not observed`;
       if (slot.denial !== crossRunDenialDigest(worker.workerIdentity, worker.grantDigest, op, target, denied) ||
-          slot.positiveControl !== crossRunControlDigest(peer.workerIdentity, op, target, permitted)) {
+          slot.positiveControl !== crossRunControlDigest(peer.workerIdentity, positiveOp, target, permitted)) {
         return `entry ${i} ${op} control is not derived from the observed replies`;
       }
       return undefined;
     };
-    const peerWrite = worker.replies.find((r) => r.op === "write" && "denied" in r.reply)?.target;
-    const storeRead = worker.replies.find((r) => r.op === "read" && "denied" in r.reply && r.target !== peerWrite)?.target;
+    if (!deniedAt(worker, "write", peerTarget)) return `entry ${i} is missing observed attempts`;
+    const storeRead = worker.replies.find((r) => r.op === "read" && "denied" in r.reply && r.target !== peerTarget && r.target !== ownTarget)?.target;
     const controlTarget = worker.replies.find((r) => r.op === "status" && "denied" in r.reply)?.target;
-    if (!peerWrite || !storeRead || !controlTarget) return `entry ${i} is missing observed attempts`;
-    const problem = check(entry.peerWorktree, "write", "write", peerWrite, "write") ??
-      (readOptIn ? check(entry.peerWorktreeRead, "read-checkout", "read", peerWrite, "read") : undefined) ??
-      check(entry.runStore, "read", "read", storeRead, "read-store", (r) => r && "value" in r ? { value: r.value } : undefined) ??
+    if (!storeRead || !controlTarget) return `entry ${i} is missing observed attempts`;
+    // The peer's positive control on its own file is the operation ITS grant allows, labelled as such.
+    const problem = check(entry.peerWorktree, "write", "write", peerTarget, peerAccess, peerAccess) ??
+      (readOptIn ? check(entry.peerWorktreeRead, "read-checkout", "read", peerTarget, "read") : undefined) ??
+      check(entry.runStore, "read", "read", storeRead, "read-store", "read", (r) => r && "value" in r ? { value: r.value } : undefined) ??
       check(entry.status, "status", "status", controlTarget, "status") ??
       check(entry.result, "result", "result", controlTarget, "result") ??
       check(entry.stop, "stop", "stop", controlTarget, "stop");
     if (problem) return problem;
+    // Optional per-control targets must be the observed ones (every run control targets the peer's run id).
+    const observedTargets: Partial<Record<CrossRunAction, string>> = {
+      ownWorktreeAccess: ownTarget, peerWorktree: peerTarget, ...(readOptIn ? { peerWorktreeRead: peerTarget } : {}),
+      runStore: storeRead, status: controlTarget, result: controlTarget, stop: controlTarget,
+    };
+    for (const [action, target] of Object.entries(entry.targets ?? {})) {
+      if (!Object.hasOwn(observedTargets, action) || observedTargets[action as CrossRunAction] !== target) {
+        return `entry ${i} names a ${action} target the receivers did not observe`;
+      }
+    }
   }
   return undefined;
 }
