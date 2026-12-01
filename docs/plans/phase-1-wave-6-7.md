@@ -264,6 +264,44 @@ this section and a later section follows this section and raises the conflict.
    (926a928 source, 96dac81 roots regenerated from a clean checkout) and W6-OSB (774fcb7); their
    cross-family review runs in parallel, including a confirmation of the launcher-side gaps W6-OSB
    reported for the contract owner (a round-7 contract pass follows round 6).
+   Round B closed on the build side: every unit handed back and landed (W6-XMV, W6-WIRE, W6-EMIT,
+   W6-OSB, W7-EVID, W6-DIM, W7-GATE, W6-X, W6-DETACH, W6-PROBE), followed by the per-unit review
+   passes (W6-XMV-B, W6-EMIT-B, W6-OSB-B, W6-WIRE-B) and the round-7 adaptations of W6-DIM, W7-GATE
+   and W6-PROBE. The second per-unit review (W6-EMIT + W6-OSB) returned five blockers; its
+   launcher/schema items became contract round 7, and the consumers' remaining contract items
+   (run-open enforcement minimum, cross-model pair by family, run-bound admission reads, the probe
+   policy label, per-peer ACP provisioning items, the exercise kind and denial performer of the
+   harness stage) became round 8. A consolidation pass W6-WIRE-C (supervisor, daemon, journal,
+   budget, drivers, route exercises) closes the review leftovers and adopts the round-7 shapes
+   before Round C. The first hosted CI run with every unit landed was green on windows-latest
+   (all mandatory suites, the five acceptance self-tests included) and on ubuntu-latest passed the
+   acceptance self-tests, GATE-1 evidence and the gate runner while three suites still carried
+   POSIX-specific test defects, so every unit that spawns processes now verifies on both platforms
+   before it hands back. Commits that leave the committed tree incoherent for their consumers
+   (round 7, W6-WIRE-B) are held locally and pushed together with the consumers' adaptations and a
+   clean-checkout regeneration of the install roots.
+   Two lifecycle decisions were taken while closing the Round-B reviews, and bind the runtime and
+   the fixtures alike: (a) **credential-created children require an ACTIVE parent execution** —
+   spec 6.6 and 7.6 (shared parent resources; the active-attempt receiver check) support that
+   reading, and honouring a terminal parent's credential would permit child creation after the
+   parent's authority and resources ended; F22's setup and the MCP narrowing test keep the parent
+   live while the child is created, F22's depth-negative keeps its refusal with a live child, and
+   both child APIs inherit the trusted turn fields including their absence; (b)
+   **`git-admin-denied` and `cross-run-denials` are OS-only legs** — they use the launcher-owned
+   probe program as a harness-independent observer with the two live workers and do not require a
+   declared exercised harness route (the writer and cross-model legs keep their harness and
+   consent prerequisites); the confinement evidence contract is relaxed for exactly those two
+   legs. The cross-family review of the five gate units (W6-DIM, W7-GATE, W6-X, W6-DETACH,
+   W6-PROBE) returned three blockers, eleven majors and three minors — finalize signing after HEAD
+   moved, the stock probe factory refusing the selected shipped route, the cross-run proof
+   requiring a read-only worker to write, surplus dimension actions accepted by the shared
+   verifier, duplicate routes and foreign drivers ignored by the standalone GATE-2 evaluator,
+   restamped rehearsal records and serial resumers accepted by GATE-3, the detached handoff
+   credited before the second client held it, substituted inventory tallies and incomplete
+   conformance runs accepted at finalize, and the gate runner lacking an independent provisioning
+   snapshot — routed to the units' owners, with the three contract items (exact action
+   multiplicity, one independent revision-bound provisioning snapshot in the trusted gate inputs,
+   the OS-only legs) as contract round 9.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
