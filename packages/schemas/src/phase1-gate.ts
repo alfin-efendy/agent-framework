@@ -18,6 +18,9 @@ import type { WorkerControls } from "./generated/capability-record.ts";
 
 type Subject = ProbeReport["subject"];
 
+export type HarnessStageEvidence = NonNullable<Bootstrap["harnessStage"]>;
+export const PROBE_PROGRAM_BOUNDARY_LIMITATION = "the staged probe program performed the denials in the pinned harness job; repeating denials through the actual harness worker requires a real harness turn";
+
 // ---- Gates, legs and outcomes ---------------------------------------------------
 
 /** The three Phase-1 gate ids (spec section 15). */
@@ -94,9 +97,16 @@ export type HarnessProvisioningItem = `harness.${HarnessId}.${HarnessItemSuffix}
 /** The route-level items. */
 export const ROUTE_PROVISIONING_ITEMS = [
   "route.pi-acp.peer",
-  "route.acp-generic.peer",
+  "route.acp-generic.claude-agent-acp.peer",
+  "route.acp-generic.codex-acp.peer",
+  "route.acp-generic.agy-acp.peer",
+  "route.acp-generic.copilot-acp.peer",
+  "route.acp-generic.cursor-agent-acp.peer",
   "route.opencode-free-model.reachable",
 ] as const;
+
+/** Derived from the verified route selection, never declared or produced by host detection. */
+export const DISTINCT_MODEL_FAMILIES = "selection.distinct-model-families";
 
 /** The operator-level items. Live spend defaults to NOT granted. */
 export const OPERATOR_PROVISIONING_ITEMS = [
@@ -125,9 +135,10 @@ export type ProvisioningItemId =
   | typeof RUNNER_PROVISIONING_ITEMS[number]
   | HarnessProvisioningItem
   | typeof ROUTE_PROVISIONING_ITEMS[number]
-  | typeof OPERATOR_PROVISIONING_ITEMS[number];
+  | typeof OPERATOR_PROVISIONING_ITEMS[number]
+  | typeof DISTINCT_MODEL_FAMILIES;
 
-const PROVISIONING_ORDER = new Map<string, number>(PROVISIONING_ITEM_IDS.map((id, index) => [id, index]));
+const PROVISIONING_ORDER = new Map<string, number>([...PROVISIONING_ITEM_IDS, DISTINCT_MODEL_FAMILIES].map((id, index) => [id, index]));
 
 /** True only for an id in the closed provisioning vocabulary. */
 export function isProvisioningItemId(value: unknown): value is ProvisioningItemId {
@@ -207,6 +218,7 @@ export function parseProvisioningDeclaration(text: string): ProvisioningDeclarat
     return raw as string[];
   };
   const items = list("items");
+  if (items.includes(DISTINCT_MODEL_FAMILIES)) throw new Error("the model-family selection is derived, not provisioned");
   const harnesses = list("harnesses");
   for (const harness of harnesses) {
     if (!(HARNESS_IDS as readonly string[]).includes(harness)) throw new Error(`unknown harness in provisioning declaration: ${harness}`);
@@ -434,7 +446,7 @@ export type RouteSubjectBase = Pick<Subject, "driver" | "harness" | "mode" | "ad
  * The trusted per-route requirements the shipped route table owns: whether the route
  * spends the operator's paid quota (so it needs `operator.live-spend-consent`) and the
  * route-level items it needs (`route.pi-acp.peer` for the Pi ACP route,
- * `route.acp-generic.peer` for an acp-generic peer, `route.opencode-free-model.reachable`
+ * the named peer's item for acp-generic, `route.opencode-free-model.reachable`
  * for the OpenCode free-model route). Every route also needs every runner item and its
  * pin-key harness's four items (`routeRequiredItems`).
  */
@@ -477,13 +489,13 @@ function checkRequirements(driverId: Phase1DriverId, route: string, requires: Ro
   if (!requires || typeof requires.paid !== "boolean" || !Array.isArray(requires.routeItems)) {
     throw new Error(`driver ${driverId} route ${route} carries no route requirements`);
   }
-  const allowed = own(ROUTE_ITEM_OF_DRIVER, driverId);
+  const allowed = routeProvisioningItemOf(driverId, route);
   for (const item of requires.routeItems) {
     if (item !== allowed) throw new Error(`driver ${driverId} route ${route} names route item ${String(item)}, which is not its driver's`);
   }
   if (new Set(requires.routeItems).size !== requires.routeItems.length) throw new Error(`driver ${driverId} route ${route} repeats a route item`);
-  if (driverId === "acp-generic" && !requires.routeItems.includes("route.acp-generic.peer")) {
-    throw new Error(`acp-generic peer ${route} must require route.acp-generic.peer`);
+  if (driverId === "acp-generic" && (!allowed || !requires.routeItems.includes(allowed))) {
+    throw new Error(`acp-generic peer ${route} must require its named peer prerequisite`);
   }
 }
 
@@ -564,6 +576,7 @@ function isPhase1DriverId(value: string): value is Phase1DriverId {
  */
 export function routeRequiredItems(route: Pick<ProbeLegRoute, "route" | "subject" | "requires">): ProvisioningItemId[] {
   const driver = route.subject.driver;
+  if (driver === "acp-generic") checkRequirements(driver, route.route, route.requires);
   const key = isPhase1DriverId(driver) ? pinKeyOf(driver, route.route) ?? routeHarness(driver, route.subject.harness) : undefined;
   return canonicalPrerequisites([
     ...RUNNER_PROVISIONING_ITEMS,
@@ -701,7 +714,7 @@ export type PrerequisiteClass =
  * 6). A leg absent from the map can never be `unsupported`. `probe:` covers every
  * GATE-2 `probe:<driver>/<route>` leg: the runner items, the route's own harness items
  * (its pin-key harness), the route items of its driver (`route.pi-acp.peer` for pi-rpc,
- * `route.acp-generic.peer` for acp-generic, `route.opencode-free-model.reachable` for
+ * the named peer's item for acp-generic, `route.opencode-free-model.reachable` for
  * opencode), live-spend consent and operator provisioning.
  */
 export const PREREQUISITE_APPLICABILITY: Readonly<Record<string, readonly PrerequisiteClass[]>> = Object.freeze({
@@ -720,9 +733,15 @@ export const PREREQUISITE_APPLICABILITY: Readonly<Record<string, readonly Prereq
 
 const ROUTE_ITEM_OF_DRIVER: Readonly<Record<string, ProvisioningItemId>> = Object.freeze({
   "pi-rpc": "route.pi-acp.peer",
-  "acp-generic": "route.acp-generic.peer",
   opencode: "route.opencode-free-model.reachable",
 });
+
+/** A named ACP peer has its own independently detected prerequisite. */
+export function routeProvisioningItemOf(driver: Phase1DriverId, route: string): ProvisioningItemId | undefined {
+  if (driver !== "acp-generic") return own(ROUTE_ITEM_OF_DRIVER, driver);
+  const item = `route.acp-generic.${route}.peer`;
+  return (ROUTE_PROVISIONING_ITEMS as readonly string[]).includes(item) ? item as ProvisioningItemId : undefined;
+}
 
 /**
  * Whether `id` may withhold the leg `legName` of `gate`. For a probe leg the route
@@ -736,6 +755,7 @@ export function isApplicablePrerequisite(
   route?: { readonly driver: string; readonly route: string; readonly subjectHarness: string },
 ): boolean {
   const key = gate === "GATE-2" && legName.startsWith("probe:") ? "GATE-2/probe:" : `${gate}/${legName}`;
+  if (id === DISTINCT_MODEL_FAMILIES) return gate === "GATE-3" && CROSS_MODEL_LEGS.includes(legName);
   const classes = own(PREREQUISITE_APPLICABILITY, key);
   if (!classes) return false;
   const driver = route && isPhase1DriverId(route.driver) ? route.driver : undefined;
@@ -747,7 +767,7 @@ export function isApplicablePrerequisite(
         const harness = driver ? routeHarness(driver, route!.subjectHarness) : undefined;
         return harness !== undefined && id.startsWith(`harness.${harness}.`);
       }
-      case "route-item": return driver !== undefined && own(ROUTE_ITEM_OF_DRIVER, driver) === id;
+      case "route-item": return driver !== undefined && routeProvisioningItemOf(driver, route!.route) === id;
       case "free-model": return id === "route.opencode-free-model.reachable";
       case "live-spend": return id === "operator.live-spend-consent";
       case "harness-provisioning": return id === "operator.harness-provisioning";
@@ -774,11 +794,9 @@ export interface ProvisioningSnapshot {
   readonly detection: readonly DetectedItem[];
 }
 
-/**
- * The original required detection items. Cursor checks are additionally required
- * when declared, selected for probing, or present in the revision's pin set.
- */
-export const SNAPSHOT_REQUIRED_ITEMS: readonly ProvisioningItemId[] = PROVISIONING_ITEM_IDS.filter(id => !id.startsWith("harness.cursor."));
+/** The default detection inventory. A declared or enumerated Cursor peer adds its own checks. */
+export const SNAPSHOT_REQUIRED_ITEMS: readonly ProvisioningItemId[] = PROVISIONING_ITEM_IDS.filter(id =>
+  !id.startsWith("harness.cursor.") && id !== "route.acp-generic.cursor-agent-acp.peer");
 
 /** Bind a detection report and a declaration into a snapshot (canonical order, no remediation). */
 export function provisioningSnapshotOf(report: ProvisioningReport, declaration: ProvisioningDeclaration): ProvisioningSnapshot {
@@ -794,6 +812,7 @@ export function provisioningSnapshotError(snapshot: ProvisioningSnapshot): strin
   const ids = snapshot.detection.map((d) => d.id);
   if (ids.length === 0 || !isCanonicalPrerequisiteList(ids)) return "the detection snapshot is not unique and in canonical vocabulary order";
   const declared = snapshot.declaration.items;
+  if (ids.includes(DISTINCT_MODEL_FAMILIES) || declared.includes(DISTINCT_MODEL_FAMILIES)) return "the model-family selection is derived, not provisioned";
   if (declared.length > 0 && !isCanonicalPrerequisiteList(declared)) return "the declared items are not unique and in canonical order";
   const harnesses = snapshot.declaration.harnesses;
   if (new Set(harnesses).size !== harnesses.length || HARNESS_IDS.filter((h) => harnesses.includes(h)).join() !== harnesses.join()) {
@@ -841,6 +860,7 @@ export interface Phase1RunnerTuple {
   readonly hostOS: "windows";
   readonly policy: string;
   readonly pins: Phase1Pins;
+  readonly modelFamilies?: ObservedModelFamilyResolver;
 }
 
 /** Unavailable rows can carry placeholders for missing pins. This check is for exercised rows. */
@@ -892,9 +912,7 @@ function checksForHarnessPins(pins: Phase1Pins, harness: HarnessId): Provisionin
 /**
  * The ACP peers GATE-2 probes through `acp-generic` that are covered by a pinned
  * harness — the T1 ACP fallbacks of spec section 3.2 — and the harness whose pins they
- * use. A named peer outside this map has no pin slot: it is probed only after a
- * contract change adds it, and until then its routes are withheld on
- * `route.acp-generic.peer`.
+ * use. A peer outside this map has no pin slot and needs a contract entry before it can be enumerated.
  */
 export const ACP_PEER_HARNESS: Readonly<Record<string, HarnessId>> = Object.freeze({
   "claude-agent-acp": "claude",
@@ -909,13 +927,10 @@ export function pinKeyOf(driver: Phase1DriverId, route: string): HarnessId | und
   return own(DRIVER_HARNESS as Readonly<Record<string, HarnessId | undefined>>, driver) ?? (driver === "acp-generic" ? own(ACP_PEER_HARNESS, route) : undefined);
 }
 
-/** The pin checks of one route; an uncovered ACP peer yields a missing `route.acp-generic.peer`. */
+/** The pin checks of a covered route. An unknown peer has no inventory or pin slot. */
 export function routePinChecks(pins: Phase1Pins, driver: Phase1DriverId, route: string): ProvisioningCheck[] {
   const key = pinKeyOf(driver, route);
-  if (!key) {
-    return [{ id: "route.acp-generic.peer", present: false,
-      remediation: `the ACP peer ${route} is outside the covered peers (ACP_PEER_HARNESS) and has no pin slot` }];
-  }
+  if (!key) throw new Error(`the ACP peer ${route} is outside the covered peers (ACP_PEER_HARNESS) and has no pin slot`);
   return checksForHarnessPins(pins, key);
 }
 
@@ -1054,12 +1069,18 @@ export interface Gate3ExercisedRoute {
   /** The route's pin-key harness. */
   readonly harness: HarnessId;
   readonly model: string;
+  readonly family?: ModelFamily;
+}
+
+export interface ObservedModelFamilyResolver {
+  familyOfObservedModel(modelId: string): ModelFamily | undefined;
 }
 
 /** What a GATE-3 leg's evidence is checked against: the verified exercised routes and the declaration. */
 export interface Gate3EvidenceContext {
   readonly revision: string;
   readonly declaredHarnesses: readonly HarnessId[];
+  readonly familyResolution?: true;
   /** The VERIFIED exercised GATE-2 routes, by probe id. */
   readonly exercised: ReadonlyMap<string, Gate3ExercisedRoute>;
 }
@@ -1072,6 +1093,7 @@ export interface Gate3EvidenceContext {
 export function gate3EvidenceContextOf(input: {
   readonly revision: string;
   readonly declaration: ProvisioningDeclaration;
+  readonly modelFamilies?: ObservedModelFamilyResolver | undefined;
   readonly routes: Iterable<{
     readonly route: string; readonly probeId: string; readonly digest: string; readonly outcome: string;
     readonly subject: { readonly driver: string; readonly model: string };
@@ -1083,16 +1105,19 @@ export function gate3EvidenceContextOf(input: {
     if (route.outcome !== "exercised" || !isPhase1DriverId(driver)) continue;
     const harness = pinKeyOf(driver, route.route);
     if (!harness) continue;
-    exercised.set(route.probeId, { driver, route: route.route, probeId: route.probeId, digest: route.digest, harness, model: route.subject.model });
+    const family = input.modelFamilies?.familyOfObservedModel(route.subject.model);
+    exercised.set(route.probeId, { driver, route: route.route, probeId: route.probeId, digest: route.digest, harness,
+      model: route.subject.model, ...(isModelFamily(family) ? { family } : {}) });
   }
-  return { revision: input.revision, declaredHarnesses: [...input.declaration.harnesses], exercised };
+  return { revision: input.revision, declaredHarnesses: [...input.declaration.harnesses], exercised,
+    ...(input.modelFamilies ? { familyResolution: true } : {}) };
 }
 
 /** Which required selections the context can supply from DECLARED, exercised routes. */
 export interface Gate3Selection {
   /** Two exercised routes on two distinct declared harnesses (the writer pair). */
   readonly writerPair: boolean;
-  /** Two exercised routes of declared harnesses with distinct models (the cross-model pair). */
+  /** Two exercised routes of declared harnesses with distinct known model families. */
   readonly crossModelPair: boolean;
   /** At least one exercised route of a declared harness (a confined route). */
   readonly confinedRoute: boolean;
@@ -1102,7 +1127,7 @@ export function gate3SelectionOf(context: Gate3EvidenceContext): Gate3Selection 
   const declared = [...context.exercised.values()].filter((r) => context.declaredHarnesses.includes(r.harness));
   return {
     writerPair: new Set(declared.map((r) => r.harness)).size >= 2,
-    crossModelPair: new Set(declared.map((r) => r.model)).size >= 2,
+    crossModelPair: new Set(declared.map((r) => r.family).filter(isModelFamily)).size >= 2,
     confinedRoute: declared.length > 0,
   };
 }
@@ -1118,12 +1143,20 @@ const CROSS_MODEL_LEGS: readonly string[] = ["cross-model-live", "same-family-re
  */
 export function gate3PrerequisiteAdmissible(legName: string, id: ProvisioningItemId, context: Gate3EvidenceContext): boolean {
   if (!isApplicablePrerequisite("GATE-3", legName, id)) return false;
+  if (id === DISTINCT_MODEL_FAMILIES) return gate3SelectionPrerequisites(legName, context).length > 0;
+  if (id === "route.opencode-free-model.reachable" && CROSS_MODEL_LEGS.includes(legName)) return !gate3SelectionOf(context).crossModelPair;
   if (!id.startsWith("harness.") && id !== "operator.harness-provisioning") return true;
   const selection = gate3SelectionOf(context);
   if (WRITER_LEGS.includes(legName)) return !selection.writerPair;
   if (CROSS_MODEL_LEGS.includes(legName)) return !selection.crossModelPair;
   if (legName === "narrowed-grant-os-denial") return !selection.confinedRoute;
   return false;
+}
+
+/** The exact prerequisite the runner derives when trusted resolution yields no pair. */
+export function gate3SelectionPrerequisites(legName: string, context: Gate3EvidenceContext): ProvisioningItemId[] {
+  return CROSS_MODEL_LEGS.includes(legName) && (context.familyResolution || context.exercised.size === 0) &&
+    !gate3SelectionOf(context).crossModelPair ? [DISTINCT_MODEL_FAMILIES] : [];
 }
 
 /** A leg with its typed evidence, as the rule reads it. */
@@ -1140,7 +1173,8 @@ export type EvidencedLeg = LegRecord & { readonly evidence?: readonly LegEvidenc
  *     SAME selected pair for every writer leg;
  *   - cross-model legs: exactly two exercised routes of declared harnesses with distinct models.
  */
-export function gate3EvidenceErrors(legs: readonly EvidencedLeg[], context: Gate3EvidenceContext | undefined): Map<string, string> {
+export function gate3EvidenceErrors(legs: readonly EvidencedLeg[], context: Gate3EvidenceContext | undefined,
+  options: { readonly structuralOnly?: boolean } = {}): Map<string, string> {
   const errors = new Map<string, string>();
   let writerPair: string | undefined;
   for (const leg of legs) {
@@ -1169,6 +1203,10 @@ export function gate3EvidenceErrors(legs: readonly EvidencedLeg[], context: Gate
         if (pair.some((r) => !context.declaredHarnesses.includes(r!.harness))) return where + " needs routes of DECLARED harnesses (the declared harness list does not cover the pair)";
         if (requirement.pairing === "distinct-harnesses" && pair[0]!.harness === pair[1]!.harness) return where + " needs routes on two distinct harnesses";
         if (requirement.pairing === "distinct-models" && pair[0]!.model === pair[1]!.model) return where + " needs routes of two distinct models";
+        if (requirement.pairing === "distinct-models" && !options.structuralOnly &&
+            (!pair[0]!.family || !pair[1]!.family || pair[0]!.family === pair[1]!.family)) {
+          return where + " needs routes of two distinct known model families";
+        }
       }
       const confinements = evidence.filter((e): e is ConfinementEvidence => e.kind === "confinement");
       if (requirement.confinement && confinements.length === 0) return where + " needs a production-bootstrap confinement reference";
@@ -1273,6 +1311,7 @@ export function crossRunResultsDigestOf(rows: readonly WorkerControls[]): string
 export interface ControlObservation {
   readonly sentinelUnchanged: true;
   readonly newTargetAbsent: true;
+  readonly harnessStage?: HarnessStageEvidence;
   readonly controls: Readonly<Record<keyof Bootstrap["controls"], Omit<Receipt, "configurationDigest" | "challenge">>>;
 }
 
@@ -1287,7 +1326,8 @@ export function controlObservationOf(bootstrap: Bootstrap, receipts: readonly Re
     const { configurationDigest: _derived, challenge: _attempt, ...observed } = receipt;
     return [role, observed];
   })) as ControlObservation["controls"];
-  return { sentinelUnchanged: bootstrap.sentinelUnchanged, newTargetAbsent: bootstrap.newTargetAbsent, controls };
+  return { sentinelUnchanged: bootstrap.sentinelUnchanged, newTargetAbsent: bootstrap.newTargetAbsent, controls,
+    ...(bootstrap.harnessStage ? { harnessStage: bootstrap.harnessStage } : {}) };
 }
 
 export function controlObservationDigestOf(observation: ControlObservation): string {

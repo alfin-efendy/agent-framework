@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:ad0592322be7fd5e0e7af7c8937562a91a4641618664f52062ef108bd3ccfbc6",
+  "evidenceDigest": "sha-256:04dc33f3d48bfedd30e6348708b95860a2a19220c7f913b0cc8ff4b4c3398541",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,8 +76,8 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:ad0592322be7fd5e0e7af7c8937562a91a4641618664f52062ef108bd3ccfbc6",
-    "receiptDigest": "sha-256:26f8ab8e602780e7631f4443fb9d945df2e9307119a3cea5c2963d64dcf9a9d6"
+    "boundEvidenceDigest": "sha-256:04dc33f3d48bfedd30e6348708b95860a2a19220c7f913b0cc8ff4b4c3398541",
+    "receiptDigest": "sha-256:0a76021fce5de71579ae9e4c907b461a4097cd8e8b27ea2db05128c114a0bd33"
   },
   "phase": "phase-1",
   "gates": [
@@ -1011,7 +1011,7 @@
           "requires": {
             "paid": true,
             "routeItems": [
-              "route.acp-generic.peer"
+              "route.acp-generic.claude-agent-acp.peer"
             ]
           },
           "probeId": "gate-2/acp-generic/claude-agent-acp",
@@ -1034,7 +1034,7 @@
           "requires": {
             "paid": true,
             "routeItems": [
-              "route.acp-generic.peer"
+              "route.acp-generic.codex-acp.peer"
             ]
           },
           "probeId": "gate-2/acp-generic/codex-acp",
@@ -2142,7 +2142,23 @@
         "present": false
       },
       {
-        "id": "route.acp-generic.peer",
+        "id": "route.acp-generic.claude-agent-acp.peer",
+        "present": true
+      },
+      {
+        "id": "route.acp-generic.codex-acp.peer",
+        "present": true
+      },
+      {
+        "id": "route.acp-generic.agy-acp.peer",
+        "present": true
+      },
+      {
+        "id": "route.acp-generic.copilot-acp.peer",
+        "present": true
+      },
+      {
+        "id": "route.acp-generic.cursor-agent-acp.peer",
         "present": true
       },
       {
@@ -2159,5 +2175,5 @@
       }
     ]
   },
-  "routeInventoryDigest": "sha-256:163428070c5b17a3bfe7192d95c47fddafea8a03eca72ba12cc5fed7a6fbf2d8"
+  "routeInventoryDigest": "sha-256:2a94251b25e8875fe22e9f4d07b7c08a505d0b03569a2d4bb194585e4956e35f"
 }

@@ -1,7 +1,7 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
 import {
   controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
-  prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest,
+  prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CrossRunIssuance, type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -39,6 +39,7 @@ interface Genuine { probe: ProbeReport; record: Report; issuances: Map<string, L
 export function genuinePair(
   driver: string, route: string, harness: string, mutate?: (probe: Report, record: Report) => void, subjectOverrides?: Partial<ProbeReport["subject"]>,
   issuanceChange?: { readonly change: (issued: LaunchIssuanceRecord) => LaunchIssuanceRecord; readonly rebindConfiguration?: boolean },
+  staged?: true,
 ): Genuine {
   const revision = "r1";
   const subject = { ...probeGood.subject, driver, harness, mode: route, adapterVersion: "1.0.0",
@@ -52,6 +53,14 @@ export function genuinePair(
   for (const r of probe.receipts) r.challenge = challenge;
   probe.bootstrap.challenge = challenge;
   const boundary = probe.dimensions.executionBoundary.value;
+  const harnessStage = { ...probe.bootstrap.harnessStage, route, transcriptDigest: evidenceDigest([challenge, "fixture transcript"]) };
+  if (staged) {
+    harnessStage.kind = "protocol-handshake";
+    harnessStage.denialPerformer = "probe-program";
+    boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
+  }
+  probe.bootstrap.harnessStage = harnessStage;
+  boundary.harnessStage = harnessStage;
   const controlObservationDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
   const issuances = new Map<string, LaunchIssuanceRecord>();
   const workers = probe.bootstrap.workers.map((w: Report, i: number) => {
@@ -116,7 +125,9 @@ export function unavailablePair(row: Report, revision = "r1") {
   return { probe, record };
 }
 
-export const FIXTURE_RUNNER: Phase1RunnerTuple = { revision: "r1", host: PASS.host, hostOS: "windows", policy: "probe-default", pins: PINS };
+export const FIXTURE_RUNNER: Phase1RunnerTuple = { revision: "r1", host: PASS.host, hostOS: "windows", policy: "probe-default", pins: PINS,
+  modelFamilies: { familyOfObservedModel: (model) => model === PINS.models.claude ? "anthropic"
+    : model === PINS.models.codex || model === PINS.models.opencode ? "openai" : undefined } };
 
 export const fixtureInstallRun = (digest: string) =>
   digest === codexConformance.resultDigest ? { runId: "offline-install-fixture", resultDigest: codexConformance.resultDigest } : undefined;

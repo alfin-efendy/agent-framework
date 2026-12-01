@@ -26,6 +26,7 @@ export class JournalAdmissionStore implements AdmissionStore {
 
   append(identity: string, expectedLength: number, observation: BudgetObservation) {
     if (identity !== this.identity || observation.order !== expectedLength) throw new Error("Invalid budget append");
+    if (observation.kind === "read" && !observation.runId?.trim()) throw new Error("A durable budget read requires the reading run");
     this.journal.append({ kind: "budget-observation", format: "afw-journal/phase-1", observation });
   }
 }
@@ -115,8 +116,9 @@ export class SharedAdmissionAuthority implements AdmissionAuthority {
   }
 
   private read(metric: "spent" | "remaining", runId?: string) {
-    if (runId !== undefined && this.options.resolveRun(runId).identity !== this.options.identity) {
-      throw new Error("Run outside admission authority");
+    if (runId !== undefined) {
+      if (typeof runId !== "string" || !runId.trim()) throw new Error("A budget read requires the reading run");
+      if (this.options.resolveRun(runId).identity !== this.options.identity) throw new Error("Run outside admission authority");
     }
     const reading = { kind: "read" as const, metric, ...(runId !== undefined && { runId }) };
     const fault = this.state.fault;

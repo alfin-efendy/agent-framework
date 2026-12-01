@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:6f1ea335c3427f2d9a695ffb67d64658b9d364e93bc6b562cd930a4a2bd094e6",
+  "evidenceDigest": "sha-256:c6b7610c9f41fbab5dff15391edc96d05dd9d6442fda09ccec1f3737a7cea235",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,7 +76,7 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:6f1ea335c3427f2d9a695ffb67d64658b9d364e93bc6b562cd930a4a2bd094e6",
+    "boundEvidenceDigest": "sha-256:c6b7610c9f41fbab5dff15391edc96d05dd9d6442fda09ccec1f3737a7cea235",
     "receiptDigest": "sha-256:86149874a90e47a84751fb7f22c51e829380eec7518775ca6dc97165e762f38f"
   },
   "phase": "phase-1",
@@ -404,7 +404,7 @@
           "name": "probe:acp-generic/claude-agent-acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, route.acp-generic.peer, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, route.acp-generic.claude-agent-acp.peer, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -412,7 +412,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "harness.claude.model-pinned",
-            "route.acp-generic.peer",
+            "route.acp-generic.claude-agent-acp.peer",
             "operator.live-spend-consent"
           ]
         },
@@ -420,7 +420,7 @@
           "name": "probe:acp-generic/codex-acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.codex.version-pinned, harness.codex.model-pinned, route.acp-generic.peer, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.codex.version-pinned, harness.codex.model-pinned, route.acp-generic.codex-acp.peer, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -429,7 +429,7 @@
             "os.egress-rule-group",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
-            "route.acp-generic.peer",
+            "route.acp-generic.codex-acp.peer",
             "operator.live-spend-consent"
           ]
         }
@@ -1148,7 +1148,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, route.acp-generic.peer, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, route.acp-generic.claude-agent-acp.peer, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -1166,7 +1166,7 @@
           "requires": {
             "paid": true,
             "routeItems": [
-              "route.acp-generic.peer"
+              "route.acp-generic.claude-agent-acp.peer"
             ]
           },
           "probeId": "gate-2/acp-generic/claude-agent-acp",
@@ -1180,7 +1180,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "harness.claude.model-pinned",
-            "route.acp-generic.peer",
+            "route.acp-generic.claude-agent-acp.peer",
             "operator.live-spend-consent"
           ]
         },
@@ -1199,7 +1199,7 @@
           "requires": {
             "paid": true,
             "routeItems": [
-              "route.acp-generic.peer"
+              "route.acp-generic.codex-acp.peer"
             ]
           },
           "probeId": "gate-2/acp-generic/codex-acp",
@@ -1214,7 +1214,7 @@
             "os.egress-rule-group",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
-            "route.acp-generic.peer",
+            "route.acp-generic.codex-acp.peer",
             "operator.live-spend-consent"
           ]
         }
@@ -2307,7 +2307,23 @@
         "present": false
       },
       {
-        "id": "route.acp-generic.peer",
+        "id": "route.acp-generic.claude-agent-acp.peer",
+        "present": false
+      },
+      {
+        "id": "route.acp-generic.codex-acp.peer",
+        "present": false
+      },
+      {
+        "id": "route.acp-generic.agy-acp.peer",
+        "present": false
+      },
+      {
+        "id": "route.acp-generic.copilot-acp.peer",
+        "present": false
+      },
+      {
+        "id": "route.acp-generic.cursor-agent-acp.peer",
         "present": false
       },
       {
@@ -2324,5 +2340,5 @@
       }
     ]
   },
-  "routeInventoryDigest": "sha-256:163428070c5b17a3bfe7192d95c47fddafea8a03eca72ba12cc5fed7a6fbf2d8"
+  "routeInventoryDigest": "sha-256:2a94251b25e8875fe22e9f4d07b7c08a505d0b03569a2d4bb194585e4956e35f"
 }

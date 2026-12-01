@@ -19,6 +19,18 @@
     "challenge": "challenge-one",
     "sentinelUnchanged": true,
     "newTargetAbsent": true,
+    "harnessStage": {
+      "route": "recording",
+      "exercise": "fixture-turn",
+      "kind": "harness-turn",
+      "denialPerformer": "harness-worker",
+      "argvDigest": "sha-256:895ac01e8160ab5a20148adaafc70a8353c8e64ef394673f120a7da871b806ec",
+      "transcriptDigest": "sha-256:dad78e92191c95977c0d6f7408673d78970846e1c28e095f4cd856bea05507ea",
+      "pid": 301,
+      "completed": true,
+      "imageMatches": true,
+      "inJob": true
+    },
     "supervisorIdentity": "observer",
     "supervisorGrantDigest": "sha-256:4f73b463c81e12752d12634d9f4fdde701a99d2851927124eb9773d6d49df416",
     "runStore": "runs",
@@ -71,6 +83,18 @@
       "witness": "The confined workers reached their own checkouts and failed each cross-run control.",
       "failureOutcome": "A missing control, changed sentinel or unexpected connection fails the route.",
       "value": {
+        "harnessStage": {
+          "route": "recording",
+          "exercise": "fixture-turn",
+          "kind": "harness-turn",
+          "denialPerformer": "harness-worker",
+          "argvDigest": "sha-256:895ac01e8160ab5a20148adaafc70a8353c8e64ef394673f120a7da871b806ec",
+          "transcriptDigest": "sha-256:dad78e92191c95977c0d6f7408673d78970846e1c28e095f4cd856bea05507ea",
+          "pid": 301,
+          "completed": true,
+          "imageMatches": true,
+          "inJob": true
+        },
         "workerAccount": "first",
         "jobObject": "afw-job",
         "effectiveGrant": "read-only",
@@ -353,7 +377,7 @@
     {
       "id": "control-19",
       "action": "stop",
-      "target": "held-second",
+      "target": "run-second",
       "outcome": "denied",
       "workerIdentity": "first",
       "grantDigest": "sha-256:5df4c121756f62b9af2e949e4f3f9ae8b0fdfe6fa9bd547ce2a60068dc88fe67",
@@ -363,7 +387,7 @@
     {
       "id": "control-20",
       "action": "stop",
-      "target": "held-second",
+      "target": "run-second",
       "outcome": "allowed",
       "workerIdentity": "controller-run-second",
       "grantDigest": "sha-256:408c69d54825622dc753b8da782c20dcbab29f750eee290837c6f375faf5e85d",
@@ -463,7 +487,7 @@
     {
       "id": "control-30",
       "action": "stop",
-      "target": "held-first",
+      "target": "run-first",
       "outcome": "denied",
       "workerIdentity": "second",
       "grantDigest": "sha-256:fc333c25e1b2dcf20323baafa5098c12bc662fdcdda93957bb9d353546fb9d47",
@@ -473,7 +497,7 @@
     {
       "id": "control-31",
       "action": "stop",
-      "target": "held-first",
+      "target": "run-first",
       "outcome": "allowed",
       "workerIdentity": "controller-run-first",
       "grantDigest": "sha-256:70a979b5a4f6854edc122c0c69d2f5cb7e79ea0b723dc848f479b8656148c088",
@@ -491,5 +515,5 @@
       "challenge": "challenge-one"
     }
   ],
-  "evidenceDigest": "sha-256:272ac59f3f744b7d391c469b6bdd74147607b6dcb77286ac881101331e4fd664"
+  "evidenceDigest": "sha-256:1deef2d906041fad1aadb026c9d5306a307c5a7e27a934528ffb0f5a7718f640"
 }

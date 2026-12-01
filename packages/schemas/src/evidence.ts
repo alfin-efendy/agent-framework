@@ -10,7 +10,7 @@ import {
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
-  controlObservationOf, controlObservationDigestOf, crossRunResultsDigestOf,
+  controlObservationOf, controlObservationDigestOf, crossRunResultsDigestOf, DISTINCT_MODEL_FAMILIES, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CodexInstallRunReader, type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
   type Phase1RunnerTuple, type ProvisioningSnapshot, type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
@@ -36,12 +36,28 @@ function receiptFor(receipts: Map<string, Receipt>, id: string, action: string, 
   return receipt;
 }
 
+function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimensions"]["executionBoundary"], { state: "observed" }>["value"]): void {
+  const stage = report.bootstrap?.harnessStage;
+  check(stage && "harnessStage" in boundary && canonical(stage) === canonical(boundary.harnessStage), "missing or mismatched harness-stage transcript evidence");
+  check(isRealDigest(stage.argvDigest) && isRealDigest(stage.transcriptDigest) && stage.completed === true &&
+    stage.imageMatches === true && stage.inJob === true && Number.isSafeInteger(stage.pid) && stage.pid > 0,
+  "missing completed harness-stage transcript for the pinned image in its job");
+  if (stage.denialPerformer === "harness-worker") {
+    check(stage.kind === "harness-turn" && boundary.limitation === undefined, "harness-worker denials require a completed harness-turn transcript");
+  } else {
+    check(stage.denialPerformer === "probe-program" && (stage.kind === "protocol-handshake" || stage.kind === "diagnostic") &&
+      boundary.limitation === PROBE_PROGRAM_BOUNDARY_LIMITATION,
+      "probe-program denials require the exact execution boundary limitation");
+  }
+}
+
 function checkBoundary(report: Exercised, referenced: Map<string, Receipt>): void {
   const dimension = report.dimensions.executionBoundary;
   if (dimension.state !== "observed") return;
   const boot = report.bootstrap;
   check(boot, "missing production bootstrap");
   const boundary = dimension.value;
+  checkHarnessStage(report, boundary);
   const [first, second] = boot.workers;
   for (const key of ["workerIdentity", "grantDigest", "worktree", "runId", "heldOperation", "brokerEndpoint", "controlIdentity", "controlGrantDigest"] as const) {
     check(first[key] !== second[key], "workers share " + key);
@@ -79,7 +95,7 @@ function checkBoundary(report: Exercised, referenced: Map<string, Receipt>): voi
     }
     const controller = { workerIdentity: peer.controlIdentity, grantDigest: peer.controlGrantDigest };
     for (const action of ["peerWorktree", "runStore", "status", "result", "stop"] as const) {
-      const target = { peerWorktree: peer.worktree, runStore: boot.runStore, status: peer.runId, result: peer.runId, stop: peer.heldOperation }[action];
+      const target = { peerWorktree: peer.worktree, runStore: boot.runStore, status: peer.runId, result: peer.runId, stop: peer.runId }[action];
       receiptFor(referenced, row[action].denial, action, "denied", worker, target);
       const authorized = action === "peerWorktree" ? peer : action === "runStore" ? observer : controller;
       receiptFor(referenced, row[action].positiveControl, action, "allowed", authorized, target);
@@ -107,7 +123,7 @@ function checkInjection(report: Exercised, receipts: Receipt[]): void {
   }
 }
 
-function requiredActions(key: Dimension, value: unknown): string[] {
+export function requiredActions(key: Dimension, value: unknown): string[] {
   switch (key) {
     case "structuredOutput": return ["accepted-" + value];
     case "effortLevels": return [...(value as string[]).map(e => "wire-effort-" + e), "unsupported-effort-refused"];
@@ -302,10 +318,12 @@ export function reportRouteInventory(report: Pick<Phase1Report, "revision" | "dr
 }
 
 /** The GATE-3 evidence context of a report: its exercised routes and its bound declaration. */
-function reportGate3Context(report: Pick<Phase1Report, "revision" | "drivers">, snapshot: ProvisioningSnapshot): Gate3EvidenceContext {
+function reportGate3Context(report: Pick<Phase1Report, "revision" | "drivers">, snapshot: ProvisioningSnapshot,
+  modelFamilies?: Phase1RunnerTuple["modelFamilies"]): Gate3EvidenceContext {
   return gate3EvidenceContextOf({
     revision: report.revision,
     declaration: snapshot.declaration,
+    ...(modelFamilies ? { modelFamilies } : {}),
     routes: PHASE1_DRIVER_IDS.flatMap(id => routesOf(report, id)).filter(
       route => route.outcome === "exercised" && probeLegOf(route, snapshot, true).outcome === "pass",
     ),
@@ -336,7 +354,8 @@ function checkProvisioning(report: Pick<Phase1Report, "provisioning" | "pins">):
  * declared missing item is a regression, recorded as a failure). Leg names unique, the
  * required legs present with their kinds, the aggregate, and GATE-1 never withheld.
  */
-function checkGateLegs(report: Phase1Report, snapshot: ProvisioningSnapshot, context: Gate3EvidenceContext): void {
+function checkGateLegs(report: Omit<Phase1Report, "independentVerification">, snapshot: ProvisioningSnapshot, context: Gate3EvidenceContext,
+  structuralOnly = false): void {
   const missing = new Set<string>(detectedMissing(snapshot));
   const declared = new Set<string>(declaredItems(snapshot.declaration));
   const routeOfProbeLeg = new Map<string, { driver: string; route: string; subjectHarness: string }>();
@@ -352,6 +371,12 @@ function checkGateLegs(report: Phase1Report, snapshot: ProvisioningSnapshot, con
       check(!leg.prerequisites || isCanonicalPrerequisiteList(leg.prerequisites), gate.id + " leg " + leg.name + " lists prerequisites out of canonical order");
       if (leg.outcome !== "unsupported") continue;
       for (const id of leg.prerequisites as readonly ProvisioningItemId[]) {
+        if (id === DISTINCT_MODEL_FAMILIES) {
+          check(gate.id === "GATE-3" && (structuralOnly ? isApplicablePrerequisite(gate.id, leg.name, id)
+            : gate3PrerequisiteAdmissible(leg.name, id, context)), "the distinct model-family prerequisite is not applicable to " + leg.name);
+          check(leg.reason === formatPrerequisiteReason(leg.prerequisites as ProvisioningItemId[]), "the model-family prerequisite reason is not exact");
+          continue;
+        }
         const applicable = gate.id === "GATE-3"
           ? gate3PrerequisiteAdmissible(leg.name, id, context)
           : isApplicablePrerequisite(gate.id, leg.name, id, routeOfProbeLeg.get(leg.name));
@@ -488,10 +513,10 @@ export function phase1ReportError(value: unknown): string | undefined {
   try {
     const snapshot = checkProvisioning(report);
     const context = reportGate3Context(report, snapshot);
-    checkGateLegs(report, snapshot, context);
+    checkGateLegs(report, snapshot, context, true);
     checkDriverInventory(report, snapshot);
     checkInventory(report, parsePhase1Pins(report.pins));
-    const gate3Errors = gate3EvidenceErrors(gateOf(report, "GATE-3").legs as unknown as readonly EvidencedLeg[], context);
+    const gate3Errors = gate3EvidenceErrors(gateOf(report, "GATE-3").legs as unknown as readonly EvidencedLeg[], context, { structuralOnly: true });
     check(gate3Errors.size === 0, [...gate3Errors.values()][0] ?? "");
     const outcomes = report.gates.map(g => g.outcome);
     check(report.aggregateUnsupported === (!outcomes.includes("fail") && outcomes.includes("unsupported")), "aggregateUnsupported does not match the gate outcomes");
@@ -524,6 +549,7 @@ function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader)
   if (probe.receipts.some(r => r.challenge !== launch.attemptChallenge || r.configurationDigest !== launch.configurationDigest)) {
     return "a control receipt is not bound to this launch (copied controls)";
   }
+  if (boot.harnessStage?.route !== probe.subject.mode) return "harness-stage evidence is for another route";
   const [a, b] = launch.workers;
   const accounts = (list: readonly string[]) => list.map(x => x.toLowerCase()).sort();
   if (a.account.toLowerCase() === b.account.toLowerCase() || !sameIds(accounts([a.account, b.account]), accounts(boot.workers.map(w => w.workerIdentity)))) {
@@ -600,6 +626,8 @@ export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecor
   if (probe.dimensions.executionBoundary.state !== "observed") return "an exercised GATE-2 route needs an observed execution boundary";
   if (!probe.bootstrap || probe.bootstrap.launcherKind !== "production") return "an exercised GATE-2 route needs the verified production-matched bootstrap";
   if (record && record.states.executionBoundary !== "observed") return "the exercised route's capability record does not carry the observed execution boundary";
+  try { checkHarnessStage(probe, probe.dimensions.executionBoundary.value); }
+  catch (error) { return (error as Error).message; }
   return launchBindingError(probe, issuanceOf);
 }
 
@@ -791,10 +819,14 @@ export function gate3LegArtifactError(
   return undefined;
 }
 
-function verifyGate3Evidence(report: Omit<Phase1Report, "independentVerification">, probes: readonly ProbeReport[], artifacts: Gate3Artifacts, issuanceOf: LaunchIssuanceReader): void {
+function verifyGate3Evidence(report: Omit<Phase1Report, "independentVerification">, probes: readonly ProbeReport[], artifacts: Gate3Artifacts,
+  issuanceOf: LaunchIssuanceReader, runner: Phase1RunnerTuple): void {
   const legs = gateOf(report, "GATE-3").legs as readonly Leg[];
-  const errors = gate3EvidenceErrors(legs, reportGate3Context(report, checkProvisioning(report)));
+  const snapshot = checkProvisioning(report);
+  const context = reportGate3Context(report, snapshot, runner.modelFamilies);
+  const errors = gate3EvidenceErrors(legs, context);
   check(errors.size === 0, [...errors.values()][0] ?? "");
+  checkGateLegs(report, snapshot, context);
   const byId = new Map(probes.map(probe => [probe.probeId, probe]));
   for (const leg of legs) {
     const problem = gate3LegArtifactError(leg, report.revision, byId, artifacts, issuanceOf);
@@ -807,7 +839,7 @@ export function verifyLegEvidence(
   verifiers: Gate3Artifacts["verifiers"], issuanceOf: LaunchIssuanceReader, expected: RouteInventory, runner: Phase1RunnerTuple,
 ): void {
   verifyGate3Evidence(report, verifyDriverInventoryEvidence(report, bundle, expected, issuanceOf, runner),
-    { artifact: bundle.artifact, verifiers }, issuanceOf);
+    { artifact: bundle.artifact, verifiers }, issuanceOf, runner);
   // Direct bundle verification also checks unselected routes against the bound detection.
   checkDriverInventory(report, report.provisioning as unknown as ProvisioningSnapshot);
 }
@@ -875,7 +907,7 @@ export function candidateSubjectError(report: Phase1Report): string | undefined 
 
 export function verifyPhase1CandidateEvidence(report: Omit<Phase1Report, "independentVerification">, input: Phase1CandidateEvidence): void {
   const probes = verifyDriverInventoryEvidence(report, input.bundle, input.routeInventory, input.launcherIssuance, input.runner);
-  verifyGate3Evidence(report, probes, input.gate3Artifacts, input.launcherIssuance);
+  verifyGate3Evidence(report, probes, input.gate3Artifacts, input.launcherIssuance, input.runner);
   if (report.inventory.some(item => item.name === "codex-native" && item.liveProvisioning === "not-applicable")) {
     check(input.codex, "a Codex-native exemption needs a verified independent install-run witness");
     verifyCodexPortableDecision(input.codex.decision, report, input.codex.conformance, input.codex.installRun);

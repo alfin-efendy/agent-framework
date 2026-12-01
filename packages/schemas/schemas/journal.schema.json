@@ -32,6 +32,7 @@
   },
   "oneOf": [
     { "$ref": "#/$defs/runOpen" },
+    { "$ref": "#/$defs/runOpenWithMinima" },
     { "$ref": "#/$defs/dispatch" },
     { "$ref": "#/$defs/settle" },
     { "$ref": "#/$defs/reconcile" },
@@ -584,6 +585,31 @@
         "total": { "$ref": "budget.schema.json#/properties/total" },
         "identity": { "type": "string", "minLength": 1 }
       },
+      "additionalProperties": false
+    },
+    "runOpenWithMinima": {
+      "type": "object",
+      "description": "Phase-1 run header for the live journal that still uses untagged operation rows. At least one grant must carry Phase-1 enforcement minima.",
+      "required": ["kind", "runId", "script", "args", "argsIdentity", "callerGrant", "projectPolicy", "resolvedGrant", "runCapabilityDigest"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/runOpen/properties/kind" },
+        "runId": { "$ref": "#/$defs/runOpen/properties/runId" },
+        "script": { "$ref": "#/$defs/scriptIdentity" },
+        "args": { "$ref": "#/$defs/runOpen/properties/args" },
+        "argsIdentity": { "$ref": "#/$defs/runOpen/properties/argsIdentity" },
+        "callerGrant": { "$ref": "grant.schema.json" },
+        "projectPolicy": { "$ref": "grant.schema.json" },
+        "resolvedGrant": { "$ref": "grant.schema.json" },
+        "runCapabilityDigest": { "$ref": "#/$defs/runOpen/properties/runCapabilityDigest" },
+        "parentRunId": { "$ref": "#/$defs/runOpen/properties/parentRunId" },
+        "childCredentialDigest": { "$ref": "#/$defs/runOpen/properties/childCredentialDigest" }
+      },
+      "anyOf": [
+        { "properties": { "callerGrant": { "type": "object", "properties": { "enforcement": true }, "required": ["enforcement"] } } },
+        { "properties": { "projectPolicy": { "type": "object", "properties": { "enforcement": true }, "required": ["enforcement"] } } },
+        { "properties": { "resolvedGrant": { "type": "object", "properties": { "enforcement": true }, "required": ["enforcement"] } } }
+      ],
+      "dependentRequired": { "parentRunId": ["childCredentialDigest"], "childCredentialDigest": ["parentRunId"] },
       "additionalProperties": false
     },
     "runOpen1": {

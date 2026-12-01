@@ -11,7 +11,7 @@
 // `RouteEntry` values (driver, harness, mode, adapter version, primary first) and
 // checked with `checkRouteList`.
 
-import { checkRouteList, pinKeyOf, ROUTE_NAME_PATTERN } from "@afw/schemas";
+import { checkRouteList, pinKeyOf, routeProvisioningItemOf, ROUTE_NAME_PATTERN } from "@afw/schemas";
 import type { Phase1DriverId, ProvisioningItemId, RouteEntry } from "@afw/schemas";
 import type { AcpRoute } from "../drivers/acp-generic.ts";
 
@@ -32,7 +32,7 @@ export interface ConfinedRouteRequirements {
  * fallbacks keep their table order. The requirements come from the table: a
  * `loginFree` route is not paid (the OpenCode free-model route then needs
  * `route.opencode-free-model.reachable`); an acp-generic peer needs
- * `route.acp-generic.peer`. Throws when the table has no single primary or a row is
+ * its named peer's item. Throws when the table has no single primary or a row is
  * not a valid shipped route-table row.
  */
 export function routeEntriesFromAcpRoutes(
@@ -53,7 +53,7 @@ export function routeEntriesFromAcpRoutes(
       // The table's own spend policy: a documented login-free route spends no paid quota.
       requires: {
         paid: route.loginFree !== true,
-        routeItems: identity.driver === "acp-generic" ? ["route.acp-generic.peer"]
+        routeItems: identity.driver === "acp-generic" ? [routeProvisioningItemOf(identity.driver, route.name)!]
           : identity.driver === "opencode" && route.loginFree === true ? ["route.opencode-free-model.reachable"] : [],
       },
     };

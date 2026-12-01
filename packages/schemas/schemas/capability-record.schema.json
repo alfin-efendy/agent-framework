@@ -250,7 +250,7 @@
           "probeReportRef": true,
           "harness": true,
           "mode": true,
-          "executionBoundary": { "$ref": "#/$defs/observedBoundary" },
+          "executionBoundary": { "$ref": "#/$defs/observedExecutionBoundary" },
           "witnesses": { "type": "object", "properties": { "executionBoundary": true }, "required": ["executionBoundary"] }
         }
       }
@@ -584,7 +584,7 @@
       "uniqueItems": true
     },
     "executionBoundary": {
-      "oneOf": [{ "$ref": "#/$defs/observedBoundary" }, { "$ref": "#/$defs/unknownBoundary" }],
+      "oneOf": [{ "$ref": "#/$defs/observedExecutionBoundary" }, { "$ref": "#/$defs/unknownBoundary" }],
       "description": "The worker execution boundary: a fully observed gated boundary, or an explicit unknown when it has not been probed (missing coverage is unknown, not absence)."
     },
     "unknownBoundary": {
@@ -598,6 +598,23 @@
         }
       },
       "unevaluatedProperties": false
+    },
+    "harnessStageEvidence": {
+      "type": "object",
+      "required": ["route", "exercise", "kind", "denialPerformer", "argvDigest", "transcriptDigest", "pid", "completed", "imageMatches", "inJob"],
+      "properties": {
+        "route": { "type": "string", "minLength": 1 },
+        "exercise": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["protocol-handshake", "diagnostic", "harness-turn"] },
+        "denialPerformer": { "enum": ["probe-program", "harness-worker"] },
+        "argvDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "transcriptDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "pid": { "type": "integer", "minimum": 1 },
+        "completed": { "const": true },
+        "imageMatches": { "const": true },
+        "inJob": { "const": true }
+      },
+      "additionalProperties": false
     },
     "observedBoundary": {
       "type": "object",
@@ -695,6 +712,32 @@
           "then": { "properties": { "writableRoots": { "type": "array", "minItems": 1, "maxItems": 1 } } }
         }
       ],
+      "unevaluatedProperties": false
+    },
+    "observedExecutionBoundary": {
+      "oneOf": [{ "$ref": "#/$defs/observedBoundary" }, { "$ref": "#/$defs/observedHarnessBoundary" }]
+    },
+    "observedHarnessBoundary": {
+      "type": "object",
+      "description": "The Phase-1 observed boundary shape distinguished by a completed harness-stage exercise.",
+      "required": ["workerAccount", "jobObject", "effectiveGrant", "writableRoots", "egressPolicy", "permittedCallbacks", "executorReceipt", "egressReceipt", "witness", "crossRunControlDenial", "harnessStage"],
+      "properties": {
+        "workerAccount": { "$ref": "#/$defs/observedBoundary/properties/workerAccount" },
+        "jobObject": { "$ref": "#/$defs/observedBoundary/properties/jobObject" },
+        "effectiveGrant": { "$ref": "#/$defs/observedBoundary/properties/effectiveGrant" },
+        "writableRoots": { "$ref": "#/$defs/observedBoundary/properties/writableRoots" },
+        "egressPolicy": { "$ref": "#/$defs/observedBoundary/properties/egressPolicy" },
+        "permittedCallbacks": { "$ref": "#/$defs/observedBoundary/properties/permittedCallbacks" },
+        "executorReceipt": { "$ref": "#/$defs/observedBoundary/properties/executorReceipt" },
+        "egressReceipt": { "$ref": "#/$defs/observedBoundary/properties/egressReceipt" },
+        "witness": { "$ref": "#/$defs/observedBoundary/properties/witness" },
+        "crossRunControlDenial": { "$ref": "#/$defs/crossRunControlDenial" },
+        "harnessStage": { "$ref": "#/$defs/harnessStageEvidence" },
+        "limitation": { "type": "string", "minLength": 1 }
+      },
+      "if": { "properties": { "effectiveGrant": { "const": "read-only" } }, "required": ["effectiveGrant"] },
+      "then": { "properties": { "writableRoots": { "type": "array", "maxItems": 0 } } },
+      "else": { "properties": { "writableRoots": { "type": "array", "minItems": 1, "maxItems": 1 } } },
       "unevaluatedProperties": false
     },
     "states": {

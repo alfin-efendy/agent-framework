@@ -42,7 +42,7 @@ export interface CapOverrun extends BudgetOperation {
 type WithoutOrder<T> = T extends BudgetObservation ? Omit<T, "order"> : never;
 export type BudgetEvent = WithoutOrder<BudgetObservation>;
 
-/** Run-bound script reads journal the run that observed the shared budget. */
+/** Pass the reading run for durable script reads. Unscoped reads are for transient callers. */
 export interface BudgetAuthority {
   spent(runId?: string): number;
   /** Script-visible balance, excluding spent only. Holds are deducted at admission. */

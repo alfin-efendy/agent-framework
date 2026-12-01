@@ -3,7 +3,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync 
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { controlObservationDigestOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest,
-  type ControlObservation, type CrossRunIssuance, type LaunchIssuanceRecord } from "@afw/schemas";
+  type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
@@ -14,7 +14,7 @@ import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.t
 import { registryRoot } from "../contracts/run-registry.ts";
 import { defaultIdentitySource, type WorkerIdentity, type WorkerIdentitySource } from "./identity.ts";
 import { bootstrapConfigDigest, crossRunEntriesError, verifyTrustedBootstrapObservation,
-  type ConfinedBootstrapRunner, type CrossRunControlEntry, type CrossRunTrustedObservation, type OsBootstrapObservation } from "./bootstrap-probe.ts";
+  type ConfinedBootstrapRunner, type CrossRunControlEntry as ProbeCrossRunEntry, type CrossRunTrustedObservation, type OsBootstrapObservation } from "./bootstrap-probe.ts";
 import { fenceBindingDigest, LauncherFenceSource, type ProcessFenceObserver } from "./fence-witness.ts";
 import { claimWorkerBroker, type BrokerLease } from "./broker-endpoint.ts";
 import { createWorkerProfile, type InheritedConfiguration, type LaunchProfile } from "./worker-profile.ts";
@@ -79,7 +79,32 @@ export interface ConfinedChildCreator {
   releaseUnopened?(descriptor: EffectiveLaunchDescriptor): boolean;
 }
 /** The collector's report-ready bootstrap results accompany the verified OS observation. */
-export type LauncherBootstrapObservation = OsBootstrapObservation & { readonly controlObservation?: ControlObservation };
+export type LauncherBootstrapObservation = OsBootstrapObservation & {
+  readonly controlObservation?: ControlObservation;
+  readonly harnessStage?: HarnessStageEvidence;
+};
+
+/** Optional receiver targets for mapping the denial and positive-control receipts. */
+export type LauncherCrossRunControlEntry = ProbeCrossRunEntry & {
+  readonly targets?: Readonly<Partial<Record<"ownWorktreeAccess" | "peerWorktree" | "peerWorktreeRead" | "runStore" | "status" | "result" | "stop", string>>>;
+};
+
+function bindHarnessStage(receipts: OsBootstrapObservation): LauncherBootstrapObservation {
+  const h = receipts.trusted?.stages.harness.harness;
+  if (!h || !receipts.controlObservation) throw new Error("Missing launcher harness-stage transcript evidence");
+  const performer = "denialPerformer" in h ? h.denialPerformer : undefined;
+  const denialPerformer = performer ?? "probe-program";
+  const kind = h.kind === "no-model-interaction" || h.kind === "offline-handshake" ? "protocol-handshake" : h.kind;
+  if ((kind !== "protocol-handshake" && kind !== "diagnostic" && kind !== "harness-turn") ||
+      (denialPerformer !== "probe-program" && denialPerformer !== "harness-worker") ||
+      (kind === "harness-turn") !== (denialPerformer === "harness-worker") ||
+      !isRealDigest(h.transcriptDigest) || !isRealDigest(h.argvDigest) || !h.completed || !h.imageMatches || !h.inJob) {
+    throw new Error("Harness-stage denial performer does not match the independently observed harness transcript");
+  }
+  const harnessStage: HarnessStageEvidence = { route: h.route, exercise: h.exercise, kind, denialPerformer,
+    argvDigest: h.argvDigest, transcriptDigest: h.transcriptDigest, pid: h.pid, completed: true, imageMatches: true, inJob: true };
+  return { ...receipts, harnessStage, controlObservation: { ...receipts.controlObservation, harnessStage } };
+}
 
 export interface EstablishedConfinement {
   readonly established: true;
@@ -199,7 +224,7 @@ export function readLauncherIssuance(issuanceDigest: string, workRoot: string = 
  */
 export function bindLauncherCrossRunObservations(
   confinements: readonly [EstablishedConfinement, EstablishedConfinement],
-  entries: readonly CrossRunControlEntry[],
+  entries: readonly LauncherCrossRunControlEntry[],
   observations: readonly [CrossRunTrustedObservation, CrossRunTrustedObservation],
 ): CrossRunIssuance {
   const [a, b] = confinements;
@@ -235,6 +260,20 @@ export function bindLauncherCrossRunObservations(
       throw new Error("The cross-run observations do not match the issued checkouts, own write or run controls");
     }
     const deniedRead = observation.replies.some(r => r.op === "read" && r.target === deniedCheckout && "denied" in r.reply);
+    if (observation.readPeerCheckout !== undefined && observation.readPeerCheckout !== deniedRead) {
+      throw new Error("The peer checkout read does not match the receiver's explicit opt-in");
+    }
+    const storeTarget = observation.replies.find(r => r.op === "read" && r.target !== deniedCheckout && "denied" in r.reply)?.target;
+    const observedTargets: NonNullable<LauncherCrossRunControlEntry["targets"]> = {
+      ownWorktreeAccess: own.target, peerWorktree: deniedCheckout,
+      ...(deniedRead ? { peerWorktreeRead: deniedCheckout } : {}),
+      ...(storeTarget ? { runStore: storeTarget } : {}),
+      status: peer.assignment.runId, result: peer.assignment.runId, stop: peer.assignment.runId,
+    };
+    if (Object.entries(entries[i]?.targets ?? {}).some(([action, target]) =>
+      !Object.hasOwn(observedTargets, action) || observedTargets[action as keyof typeof observedTargets] !== target)) {
+      throw new Error("A cross-run entry names a target that does not match the receiver's observation");
+    }
     if (deniedRead && !observations[1 - i]!.replies.some(r => r.op === "read" && r.target === deniedCheckout &&
         "value" in r.reply && r.reply.value === peer.assignment.runId)) {
       throw new Error("The peer checkout read has no observed owner readback");
@@ -253,7 +292,7 @@ export function bindLauncherCrossRunObservations(
   const binding: CrossRunIssuance = immutable({
     format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
     workers: left.issuanceDigest < right.issuanceDigest ? [left, right] : [right, left],
-    readPeerCheckout: readOpts[0] === true, resultsDigest: crossRunResultsDigestOf(entries),
+    readPeerCheckout: readOpts[0] === true, resultsDigest: crossRunResultsDigestOf(entries.map(({ targets: _targets, ...entry }) => entry)),
   });
   const workRoot = resolveWorkRoot().workRoot;
   mkdirSync(crossRunDirectory(workRoot), { recursive: true });
@@ -387,7 +426,7 @@ export class OsBoundaryLauncher {
           probeMayBeLive = false;
         }
       }
-      const receipts: LauncherBootstrapObservation = immutable(verifyTrustedBootstrapObservation(raw, descriptor));
+      const receipts = immutable(bindHarnessStage(verifyTrustedBootstrapObservation(raw, descriptor)));
       if (!this.#creator || !this.backends.fenceObserver) return refused("unsupported", missing ?? CONFINED_CREATION_PREREQUISITE);
       if (!observedStages.has("probe") || !observedStages.has("harness")) return refused("failed", "Both controls must use the confined child creator");
       const binding: FenceBinding = { assignment: descriptor.assignment, checkout: descriptor.checkout,

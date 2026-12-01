@@ -225,17 +225,21 @@ describe("the driver inventory is linked to probe evidence", () => {
   test("an absent peer of an undeclared harness passes; covered peers of declared harnesses are withheld", () => {
     // The pi ACP route of the all-pass fixture: pi undeclared, its peer absent → pass.
     expect(leg(PASS, "GATE-2", "probe:pi-rpc/acp")).toEqual({ name: "probe:pi-rpc/acp", kind: "real", outcome: "pass" });
-    // Both acp-generic peers cover DECLARED harnesses (claude, codex): a missing peer withholds both.
+    // Both peers cover declared harnesses. Each independently withholds its own row.
     const peerMissing = (r: Report) => {
-      for (const route of r.drivers["acp-generic"].routes) Object.assign(route, { outcome: "unavailable", prerequisites: ["route.acp-generic.peer"] });
-      r.drivers["acp-generic"].probe = { state: "unsupported", reason: "missing prerequisites: route.acp-generic.peer" };
-      r.provisioning.detection.find((d: Report) => d.id === "route.acp-generic.peer").present = false;
+      for (const route of r.drivers["acp-generic"].routes) {
+        const item = `route.acp-generic.${route.route}.peer`;
+        Object.assign(route, { outcome: "unavailable", prerequisites: [item] });
+        r.provisioning.detection.find((d: Report) => d.id === item).present = false;
+      }
+      r.drivers["acp-generic"].probe = { state: "unsupported", reason: "missing prerequisites: route.acp-generic.claude-agent-acp.peer" };
     };
     rejects(PASS, peerMissing, "probe-leg rule yields (unsupported)");
     accepts(PASS, (r) => {
       peerMissing(r);
-      for (const name of ["probe:acp-generic/claude-agent-acp", "probe:acp-generic/codex-acp"]) {
-        Object.assign(leg(r, "GATE-2", name), { outcome: "unsupported", prerequisites: ["route.acp-generic.peer"], reason: "missing prerequisites: route.acp-generic.peer" });
+      for (const peer of ["claude-agent-acp", "codex-acp"] as const) {
+        const item = `route.acp-generic.${peer}.peer` as const;
+        Object.assign(leg(r, "GATE-2", `probe:acp-generic/${peer}`), { outcome: "unsupported", prerequisites: [item], reason: formatPrerequisiteReason([item]) });
       }
       Object.assign(gate(r, "GATE-2"), { outcome: "unsupported", reason: "x" });
       r.aggregateUnsupported = true;
@@ -359,7 +363,7 @@ describe("the unsigned candidate (two-pass sign-off)", () => {
 describe("the vocabulary constants and the schema enums are one source", () => {
   const schema = loadSchema("gate-report") as { $defs: Record<string, any> };
   test("provisioning items, model families, leg kinds, drivers and inventory names agree", () => {
-    expect(schema.$defs.provisioningItem.enum).toEqual([...PROVISIONING_ITEM_IDS]);
+    expect(schema.$defs.provisioningItem.enum).toEqual([...PROVISIONING_ITEM_IDS, "selection.distinct-model-families"]);
     expect(schema.$defs.modelFamily.enum).toEqual([...MODEL_FAMILIES]);
     expect(schema.$defs.phase1Leg.properties.kind.enum).toEqual([...LEG_KINDS]);
     expect(schema.$defs.phase1.properties.drivers.required).toEqual([...PHASE1_DRIVER_IDS]);
@@ -529,8 +533,9 @@ describe("THE probe-leg rule (probeLegOf) — every branch, with DERIVED missing
     expect(routeHarness("acp-generic", "some-acp-agent")).toBeUndefined();
     expect(routeHarness("codex-exec", "anything")).toBe("codex");
     expect(routeHarness("constructor", "constructor")).toBeUndefined();
-    const peer = { paid: true, routeItems: ["route.acp-generic.peer"] as ProvisioningItemId[] };
-    expect(probeLegOf(route("acp-generic", "claude", "unavailable", ["route.acp-generic.peer"], peer, "claude-agent-acp"), snap(["route.acp-generic.peer"], ["claude"]), true).outcome)
+    const item = "route.acp-generic.claude-agent-acp.peer";
+    const peer = { paid: true, routeItems: [item] as ProvisioningItemId[] };
+    expect(probeLegOf(route("acp-generic", "claude", "unavailable", [item], peer, "claude-agent-acp"), snap([item], ["claude"]), true).outcome)
       .toBe("unsupported");
   });
   test("a malformed route requirement or driver fails or throws", () => {

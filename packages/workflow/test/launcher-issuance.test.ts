@@ -107,6 +107,24 @@ function launcherOf(accounts = 4, options: { idle?: boolean; busy?: () => boolea
 describe("launcher issuance regressions", () => {
   const fixtureOf = () => ({ ...launchFixture(`issuance-${RUN}-${++unique}`, configOf("regression")), ...launchRoute() });
 
+  test("FIX8-9 the launcher binds staged denials to the transcript and rejects a worker label on a handshake", async () => {
+    const launcher = launcherOf(1);
+    const good = await launcher.establish(fixtureOf());
+    expect(good.established).toBe(true);
+    if (!good.established) throw new Error(good.reason);
+    expect(good.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program", transcriptDigest: sha("transcript") });
+    expect(launcherIssuanceOf(good)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(good.receipts.controlObservation!));
+    expect(launcher.releaseUnopened(good)).toBe(true);
+    const relabelled = launcherOf(1, { runner: { ...bootstrapRunner,
+      async runConfinedBootstrap(...args) {
+        const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+        Object.assign(raw.trusted.stages.harness.harness!, { denialPerformer: "harness-worker" });
+        return raw;
+      },
+    } });
+    expect(await relabelled.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("denial performer") });
+  });
+
   test("CONTRACT-B1 refuses missing trusted bootstrap before durable issuance", async () => {
     const root = resolveWorkRoot().workRoot;
     const files = (dir: string) => {
@@ -223,11 +241,17 @@ describe("launcher issuance regressions", () => {
       principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true, replies: replies[i],
     });
     const observations = [observed(0), observed(1)] as const;
+    const incorrectOptIn = observations.map(observation => ({ ...observation, readPeerCheckout: false }));
+    expect(() => bindLauncherCrossRunObservations(pair, entries, [incorrectOptIn[0]!, incorrectOptIn[1]!]))
+      .toThrow("receiver's explicit opt-in");
+    const wrongTarget = { ...entries[0]!, targets: { stop: views[1].issuance.assignment.opId } };
+    expect(() => bindLauncherCrossRunObservations(pair, [wrongTarget, entries[1]!], observations)).toThrow("does not match the receiver's observation");
     const { peerWorktreeRead: _omitted, ...missingRead } = entries[0]!;
     expect(() => bindLauncherCrossRunObservations(pair, [missingRead, entries[1]!], observations)).toThrow("observed peer checkout reads");
     const edited = { ...entries[0]!, peerWorktree: { ...entries[0]!.peerWorktree, denial: sha("edited peer denial") } };
     expect(() => bindLauncherCrossRunObservations(pair, [edited, entries[1]!], observations)).toThrow("not derived");
-    const binding = bindLauncherCrossRunObservations(pair, entries, observations);
+    const withTarget = { ...entries[0]!, targets: { stop: views[1].issuance.assignment.runId } };
+    const binding = bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations);
     expect(binding.readPeerCheckout).toBe(true);
     for (const [i, c] of pair.entries()) {
       expect(launcherIssuanceOf(c)?.issuance.crossRun).toEqual(binding);

@@ -12,6 +12,18 @@
   "mcpInjectionScope": "per-run",
   "enforcement": { "write": "os-sandbox", "network": "tool-policy" },
   "executionBoundary": {
+    "harnessStage": {
+      "route": "recording",
+      "exercise": "fixture-turn",
+      "kind": "harness-turn",
+      "denialPerformer": "harness-worker",
+      "argvDigest": "sha-256:895ac01e8160ab5a20148adaafc70a8353c8e64ef394673f120a7da871b806ec",
+      "transcriptDigest": "sha-256:dad78e92191c95977c0d6f7408673d78970846e1c28e095f4cd856bea05507ea",
+      "pid": 301,
+      "completed": true,
+      "imageMatches": true,
+      "inJob": true
+    },
     "workerAccount": "first",
     "jobObject": "afw-job",
     "effectiveGrant": "read-only",
@@ -80,7 +92,7 @@
   "probeReportRef": {
     "probeId": "probe-1",
     "revision": "rev-1",
-    "digest": "sha-256:272ac59f3f744b7d391c469b6bdd74147607b6dcb77286ac881101331e4fd664"
+    "digest": "sha-256:1deef2d906041fad1aadb026c9d5306a307c5a7e27a934528ffb0f5a7718f640"
   },
   "harness": "fake",
   "mode": "recording",

@@ -171,7 +171,7 @@ aggregateUnsupported: boolean
 /**
  * The closed provisioning vocabulary (plan section 2.2); an unsupported reason outside it is a failure.
  */
-export type ProvisioningItem = ("os.windows-host" | "os.worker-accounts" | "os.worker-sids" | "os.worker-credential-refs" | "os.process-creation-right" | "os.egress-rule-group" | "harness.claude.installed" | "harness.claude.version-pinned" | "harness.claude.model-pinned" | "harness.claude.auth" | "harness.codex.installed" | "harness.codex.version-pinned" | "harness.codex.model-pinned" | "harness.codex.auth" | "harness.agy.installed" | "harness.agy.version-pinned" | "harness.agy.model-pinned" | "harness.agy.auth" | "harness.opencode.installed" | "harness.opencode.version-pinned" | "harness.opencode.model-pinned" | "harness.opencode.auth" | "harness.pi.installed" | "harness.pi.version-pinned" | "harness.pi.model-pinned" | "harness.pi.auth" | "harness.hermes.installed" | "harness.hermes.version-pinned" | "harness.hermes.model-pinned" | "harness.hermes.auth" | "harness.copilot.installed" | "harness.copilot.version-pinned" | "harness.copilot.model-pinned" | "harness.copilot.auth" | "harness.cursor.installed" | "harness.cursor.version-pinned" | "harness.cursor.model-pinned" | "harness.cursor.auth" | "route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable" | "operator.live-spend-consent" | "operator.harness-provisioning")
+export type ProvisioningItem = ("os.windows-host" | "os.worker-accounts" | "os.worker-sids" | "os.worker-credential-refs" | "os.process-creation-right" | "os.egress-rule-group" | "harness.claude.installed" | "harness.claude.version-pinned" | "harness.claude.model-pinned" | "harness.claude.auth" | "harness.codex.installed" | "harness.codex.version-pinned" | "harness.codex.model-pinned" | "harness.codex.auth" | "harness.agy.installed" | "harness.agy.version-pinned" | "harness.agy.model-pinned" | "harness.agy.auth" | "harness.opencode.installed" | "harness.opencode.version-pinned" | "harness.opencode.model-pinned" | "harness.opencode.auth" | "harness.pi.installed" | "harness.pi.version-pinned" | "harness.pi.model-pinned" | "harness.pi.auth" | "harness.hermes.installed" | "harness.hermes.version-pinned" | "harness.hermes.model-pinned" | "harness.hermes.auth" | "harness.copilot.installed" | "harness.copilot.version-pinned" | "harness.copilot.model-pinned" | "harness.copilot.auth" | "harness.cursor.installed" | "harness.cursor.version-pinned" | "harness.cursor.model-pinned" | "harness.cursor.auth" | "route.pi-acp.peer" | "route.acp-generic.claude-agent-acp.peer" | "route.acp-generic.codex-acp.peer" | "route.acp-generic.agy-acp.peer" | "route.acp-generic.copilot-acp.peer" | "route.acp-generic.cursor-agent-acp.peer" | "route.opencode-free-model.reachable" | "operator.live-spend-consent" | "operator.harness-provisioning" | "selection.distinct-model-families")
 export type HarnessId = ("claude" | "codex" | "agy" | "opencode" | "pi" | "hermes" | "copilot" | "cursor")
 export type Phase1Gate = ({
 id: ("GATE-1" | "GATE-2" | "GATE-3")
@@ -318,7 +318,7 @@ paid: boolean
 /**
  * The route-level items the route needs.
  */
-routeItems: ("route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable")[]
+routeItems: ("route.pi-acp.peer" | "route.acp-generic.claude-agent-acp.peer" | "route.acp-generic.codex-acp.peer" | "route.acp-generic.agy-acp.peer" | "route.acp-generic.copilot-acp.peer" | "route.acp-generic.cursor-agent-acp.peer" | "route.opencode-free-model.reachable")[]
 }
 /**
  * The route name from the driver's shipped route table.
@@ -356,7 +356,7 @@ paid: boolean
 /**
  * The route-level items the route needs.
  */
-routeItems: ("route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable")[]
+routeItems: ("route.pi-acp.peer" | "route.acp-generic.claude-agent-acp.peer" | "route.acp-generic.codex-acp.peer" | "route.acp-generic.agy-acp.peer" | "route.acp-generic.copilot-acp.peer" | "route.acp-generic.cursor-agent-acp.peer" | "route.opencode-free-model.reachable")[]
 }
 /**
  * The route name from the driver's shipped route table.

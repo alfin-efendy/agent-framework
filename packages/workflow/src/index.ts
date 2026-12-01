@@ -347,6 +347,7 @@ export type {
   RouteSubjectBase,
   ConfinedRouteRequirements,
   CrossRunTrustedObservation,
+  CrossRunControlEntry,
   ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
   ProbeHandoffVerdict, IssuanceView, IssuanceOf, LauncherIssuance,
   IpcMergeParams, IpcMergeReply, IpcMergeRefusalCode,

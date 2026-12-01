@@ -4,10 +4,12 @@
 // operation at the channel, and the Phase-1 acceptance library's anti-laundering rules.
 // Protocol agreement tests exercise the concrete adapters.
 import { describe, expect, expectTypeOf, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
   loadFixture, phase1GateExit, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf, validateGateReportCandidate,
-  verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, type SupervisorHandlerRequest } from "@afw/schemas";
+  verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, gate3SelectionOf, routeMissingItems,
+  type SupervisorHandlerRequest } from "@afw/schemas";
 import type { Grant, HarnessToolsRegistry, IpcRequestEnvelope } from "@afw/schemas";
 import {
   MAX_NESTING_DEPTH,
@@ -31,6 +33,7 @@ import {
   observeCrossModelReply,
   routeEntriesFromAcpRoutes,
   SharedAdmissionAuthority,
+  JournalAdmissionStore,
   driverRouteName,
   probeWorkerPair,
   OPENCODE_ROUTES,
@@ -59,6 +62,7 @@ import {
   normalizeLeg, parsePhase1Pins, pinChecks, PROBE_DIMENSIONS, readPhase1Pins, redactWorkRoot, REQUIRED_REAL_LEGS,
   toReportGate, gateEvidenceDir, printableEvidencePath, liveSpendGranted, liveSpendCheck,
   probeLegOf, probeLegsOf, PHASE1_DRIVER_IDS, probeSessionFromAttempt, gate3EvidenceContextOf, gate3EvidenceContextFromSummary,
+  DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, gate3SelectionPrerequisites, inspectedTools, phase1ProbePolicy, requiredActions,
   type LegProvider, type Phase1Context, type Phase1Leg, type Gate2Summary, type RouteOutcome, type RouteEnumerator,
   type LegRecord, type ProvisioningDeclaration, type ProvisioningItemId, type ProvisioningSnapshot, type ProbeLegRoute, type RouteRequirements,
   type Gate3EvidenceContext,
@@ -66,9 +70,38 @@ import {
 import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
 import { FIXTURE_RUNNER, fullBundle, substituteSentinel, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
-import { workspaceWriteGrant } from "../src/permissions/grant.ts";
+import { grantCanonicalString, workspaceWriteGrant } from "../src/permissions/grant.ts";
+import { budgetObservationsOf, replayBudget } from "../src/journal/replay.ts";
+import { Journal } from "../src/journal/journal.ts";
+import { BudgetLedger } from "../src/budget/ledger.ts";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
+import type { JournalRecord } from "@afw/schemas";
 
 describe("Round-B contract addendum", () => {
+  test("FIX8-1 the live run-open preserves enforcement minima without widening Phase-0 grants", () => {
+    const grant = workspaceWriteGrant();
+    const row = { kind: "run-open", runId: "run", script: { id: "script", hash: "hash" }, args: null,
+      argsIdentity: "args", runCapabilityDigest: "digest", callerGrant: grant, projectPolicy: grant, resolvedGrant: grant };
+    const minimum = { ...grant, enforcement: { write: "os-sandbox" as const } };
+    const opened = { ...row, callerGrant: minimum };
+    expect(validate("journal", row).ok).toBe(true);
+    expect(validate("journal", opened).ok).toBe(true);
+    const directory = mkdtempSync(path.join(resolveWorkRoot().workRoot, "fix8-run-open-"));
+    try {
+      const file = path.join(directory, "journal.jsonl");
+      new Journal(file).append(opened);
+      const [roundTrip] = new Journal(file).readAll();
+      expect(roundTrip).toEqual(opened as never);
+      if (roundTrip?.kind !== "run-open") throw new Error("Missing run-open");
+      expect(validate("grant", roundTrip.callerGrant).ok).toBe(true);
+      expect(grantCanonicalString(roundTrip.callerGrant)).toBe(grantCanonicalString(minimum));
+      expect(grantCanonicalString(roundTrip.callerGrant)).not.toBe(grantCanonicalString(grant));
+    } finally {
+      rmSync(directory, { recursive: true });
+    }
+    expect(validate("journal", { ...row, callerGrant: { ...grant, enforcement: { write: "arbitrary-layer" } } }).ok).toBe(false);
+    expect(validate("journal", { ...row, callerGrant: { ...grant, enforcement: {} } }).ok).toBe(false);
+  });
   test("ADD-1 a writer rung excludes text and arbitrary sources", () => {
     type Rung = ReturnType<NonNullable<AgentDriver["writerOutputSource"]>>;
     expectTypeOf<Rung>().toEqualTypeOf<"native" | "result-tool" | "repair" | undefined>();
@@ -86,6 +119,48 @@ describe("Round-B contract addendum", () => {
     ]);
     expect([a?.subject.harness, b?.subject.harness]).toEqual(["claude", "codex"]);
     expect(() => routeEntriesFromAcpRoutes(identity, [{ ...base, name: "unknown-peer", primary: true }])).toThrow("no pin slot");
+  });
+
+  test("FIX8-4 a context or engine policy that differs from the runner is structurally refused", () => {
+    const context = { policy: "trusted-windows-policy" };
+    expect(phase1ProbePolicy(context, context)).toBe(context.policy);
+    expect(() => phase1ProbePolicy({ policy: "probe-default" }, context)).toThrow("policy differs");
+    expect(() => phase1ProbePolicy(context, context, "probe-default")).toThrow("policy differs");
+    expect(() => phase1ProbePolicy({ policy: "" }, { policy: "" })).toThrow("policy differs");
+  });
+
+  test("FIX8-5 one missing named peer withholds only its own route", () => {
+    const { summary, snapshot } = standaloneFixture();
+    const rows = summary.drivers["acp-generic"].routes;
+    const item = "route.acp-generic.claude-agent-acp.peer";
+    const detection = snapshot.detection.map(check => check.id === item ? { ...check, present: false } : check);
+    const scoped = { ...snapshot, detection };
+    const [claude, codex] = rows;
+    expect(routeMissingItems(claude!, scoped)).toEqual([item]);
+    expect(routeMissingItems(codex!, scoped)).toEqual([]);
+    expect(probeLegOf({ ...claude!, outcome: "unavailable", prerequisites: [item] }, scoped, true)).toMatchObject({
+      outcome: "unsupported", reason: formatPrerequisiteReason([item]), prerequisites: [item],
+    });
+    expect(probeLegOf(codex!, scoped, true).outcome).toBe("pass");
+    expect(probeLegOf({ ...codex!, outcome: "unavailable", prerequisites: [item] }, scoped, true).outcome).toBe("fail");
+    expect(PHASE1_DRIVER_IDS).toHaveLength(8);
+  });
+
+  test("FIX8-6 empty tool inspection reports its reason and observed controls require the exported actions", () => {
+    expect(() => inspectedTools({ tools: [], reason: "listing failed", receipts: [] })).toThrow("listing failed");
+    const probe = loadFixture("probe-report", "good") as Record<string, any>;
+    expect(inspectedTools({ tools: probe.tools, receipts: probe.receipts })).toEqual(probe.tools);
+    const [action] = requiredActions("structuredOutput", "native");
+    expect(action).toBe("accepted-native");
+    probe.dimensions.structuredOutput = { state: "observed", value: "native", witness: "Accepted", failureOutcome: "Rejected", controls: ["structure"] };
+    probe.receipts.push({ ...probe.receipts[0], id: "structure", outcome: "pass", action });
+    const validation = () => {
+      const { evidenceDigest: _old, ...payload } = probe;
+      return validate("probe-report", { ...payload, evidenceDigest: evidenceDigest(payload) });
+    };
+    expect(validation().ok).toBe(true);
+    probe.receipts.at(-1).action = "accepted-other";
+    expect(formatErrors(validation().errors)).toContain("unexercised control: " + action);
   });
 
   test("ADD-3 connection reader authority is live and is never tool argument data", () => {
@@ -134,6 +209,36 @@ describe("Round-B contract addendum", () => {
       { kind: "read", metric: "spent", value: 0, runId: "owner", order: 0 },
       { kind: "read", metric: "remaining", value: 10, runId: "owner", order: 1 },
     ]);
+  });
+
+  test("FIX8-3 a bound read is replay evidence only for its reading run", () => {
+    const grant = workspaceWriteGrant();
+    const rows: JournalRecord[] = [{ kind: "run-open", format: "afw-journal/phase-1", runId: "reader",
+      script: { id: "budget", hash: evidenceDigest("budget") }, args: null, argsIdentity: evidenceDigest(null),
+      callerGrant: grant, projectPolicy: grant, resolvedGrant: grant, runCapabilityDigest: evidenceDigest("run"),
+      budget: { identity: "turn", mode: "standalone", total: 10 } } as JournalRecord];
+    const options = { identity: "turn", mode: "standalone" as const, total: 10,
+      store: new JournalAdmissionStore({ readAll: () => rows, append: (row: unknown) => { rows.push(row as JournalRecord); } }),
+      resolveRun: () => ({ identity: "turn", treeId: "tree", aborted: false }),
+      authenticate: () => ({ source: "host", counter: 4, evidenceRef: evidenceDigest("host reading") }),
+    };
+    const authority = new SharedAdmissionAuthority(options);
+    expect(() => authority.spent(" ")).toThrow("reading run");
+    expect(() => authority.spent()).toThrow("durable budget read");
+    authority.spent("reader");
+    authority.remaining("sibling");
+    authority.debit(null);
+    expect(budgetObservationsOf(rows, "reader")).toEqual([{ kind: "read", metric: "spent", value: 0, runId: "reader", order: 0 }]);
+    expect(budgetObservationsOf(rows, "sibling")).toEqual([{ kind: "read", metric: "remaining", value: 10, runId: "sibling", order: 1 }]);
+    expect(budgetObservationsOf(rows, "unrelated")).toEqual([]);
+    const ledger = new BudgetLedger(options);
+    const owner = { ledger, generation: "replay", current: [], authorizeRead: () => true,
+      ownsRun: (run: string) => ["reader", "sibling"].includes(run) };
+    expect(replayBudget(rows, owner).spent()).toBe(0);
+    const sibling = replayBudget(rows, { ...owner, runId: "sibling" });
+    expect(sibling.remaining()).toBe(10);
+    expect(ledger.readsBoundTo("sibling", () => sibling.spent())).toBe(4);
+    expect(rows.at(-1)).toMatchObject({ observation: { kind: "read", metric: "spent", runId: "sibling", value: 4 } });
   });
 
   test("ADD-7 launch requirements use the provisioning vocabulary", () => {
@@ -524,6 +629,57 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     gate3EvidenceContextOf({ revision: report.revision, declaration: { items: report.provisioning.declaration.items, harnesses }, routes });
   const flipped = () => gate3Of(WITHHELD).map((l): Phase1Leg => (l.outcome === "unsupported" ? { name: l.name, kind: l.kind, outcome: "pass" } : l));
   const writer = (gate: { legs: readonly Phase1Leg[] }) => gate.legs.find((l) => l.name === "writers-two-harnesses");
+
+  test("FIX8-2 GATE-3 selects distinct known families and withholds a same-family pair on the exact prerequisite", () => {
+    const { summary, inventory, snapshot, issuanceOf, runner, context, report, candidateEvidence } = standaloneFixture();
+    const sameRunner = { ...runner, modelFamilies: { familyOfObservedModel: () => "anthropic" as const } };
+    const same = gate3EvidenceContextFromSummary(summary, issuanceOf, sameRunner, inventory, snapshot);
+    expect(gate3SelectionOf(same).crossModelPair).toBe(false);
+    expect(gate3SelectionOf(context.gate3).crossModelPair).toBe(true);
+    const passed = gate3Of(report);
+    const withheld = passed.map((leg): Phase1Leg => {
+      const prerequisites = gate3SelectionPrerequisites(leg.name, same);
+      return prerequisites.length ? { name: leg.name, kind: "real", outcome: "unsupported", prerequisites,
+        reason: formatPrerequisiteReason(prerequisites) } : leg;
+    });
+    const sameContext = { ...context, gate3: same };
+    expect(aggregatePhase1("GATE-3", passed, undefined, sameContext).legs.find(l => l.name === "cross-model-live")?.reason).toContain("distinct known model families");
+    const result = aggregatePhase1("GATE-3", withheld, undefined, sameContext);
+    for (const name of ["cross-model-live", "same-family-rejected-live"]) {
+      expect(result.legs.find(l => l.name === name)).toMatchObject({ outcome: "unsupported", prerequisites: [DISTINCT_MODEL_FAMILIES],
+        reason: "missing prerequisites: selection.distinct-model-families" });
+    }
+    expect(result.outcome).toBe("unsupported");
+    expect(aggregatePhase1("GATE-3", withheld, undefined, context).outcome).toBe("fail");
+    const { independentVerification: _review, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, { ...candidateEvidence, runner: sameRunner }).errors)).toContain("distinct known model families");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, { ...candidateEvidence, runner: sameRunner })).toEqual({ exit: 2 });
+    const { evidenceDigest: _previous, ...payload } = candidate;
+    payload.gates = payload.gates.map((gate: { id: string }) => gate.id === "GATE-3" ? toReportGate(result) : gate);
+    payload.aggregateUnsupported = true;
+    const honest = { ...payload, evidenceDigest: evidenceDigest(payload) };
+    expect(phase1GateExit(honest, { stage: "initial" }, { ...candidateEvidence, runner: sameRunner })).toEqual({ exit: 3 });
+    expect(phase1GateExit(honest, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+
+  test("FIX8-7 only a verified zero-route summary admits the four route-independent mechanism legs", () => {
+    const { summary, report, context, candidateEvidence } = standaloneFixture({ base: unsupportedExemplar });
+    expect(PHASE1_DRIVER_IDS.flatMap(id => summary.drivers[id].routes).every(row => row.outcome === "unavailable")).toBe(true);
+    expect(context.gate3.exercised.size).toBe(0);
+    const legs = gate3Of(report);
+    const result = aggregatePhase1("GATE-3", legs, undefined, context);
+    expect(result.legs.filter(l => l.kind === "real" && l.outcome === "pass").map(l => l.name)).toEqual([
+      "detached-client-cli", "detached-client-mcp", "detached-client-library", "narrowed-grant-receiver",
+    ]);
+    expect(result.legs.filter(l => l.kind === "real" && l.outcome === "unsupported")).toHaveLength(REQUIRED_REAL_LEGS.length - 4);
+    expect(result.outcome).toBe("unsupported");
+    const { independentVerification: _review, ...candidate } = report;
+    expect(phase1GateExit(candidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 3 });
+    const callerMade = { ...context, gate3: structuredClone(context.gate3) };
+    const refused = aggregatePhase1("GATE-3", legs, undefined, callerMade);
+    expect(refused.outcome).toBe("fail");
+    expect(refused.legs.find(l => l.name === "narrowed-grant-receiver")?.reason).toContain("no verified GATE-2 evidence context");
+  });
 
   test("the flipped withheld fixture FAILS through aggregatePhase1 — with no context and with its own context", () => {
     const noContext = aggregatePhase1("GATE-3", flipped());

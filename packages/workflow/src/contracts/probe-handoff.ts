@@ -54,7 +54,7 @@ export interface ProbeAttemptWorker {
   readonly brokerEndpoint: string;
   /** The run of the worker's issued assignment. */
   readonly runId: string;
-  /** The operation the worker holds for the stop control (its issued assignment's operation). */
+  /** The issued held operation. The stop receiver addresses the containing run by `runId`. */
   readonly heldOperation: string;
   /** The authority entitled to control the worker's run (the positive control). */
   readonly controlIdentity: string;

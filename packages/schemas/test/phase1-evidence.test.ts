@@ -18,7 +18,7 @@ import {
   checkRouteList, evidenceDigest, formatErrors, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, validate, validateGateReportCandidate, validateGateReportCandidateShape,
-  verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS,
+  verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
   type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
@@ -397,6 +397,39 @@ describe("copied controls: a launch binding ties every control to the concrete s
 });
 
 describe("an exercised GATE-2 route needs an observed boundary, the production bootstrap and its launch binding", () => {
+  test("FIX8-6 stop addresses the peer run and refuses the held operation id", () => {
+    const probe = clone(probeGood) as Report;
+    expect(validate("probe-report", probe).ok).toBe(true);
+    const boundary = probe.dimensions.executionBoundary.value;
+    const stop = boundary.crossRunControlDenial[0].stop;
+    const peer = probe.bootstrap.workers[1];
+    expect(probe.receipts.find((row: Report) => row.id === stop.denial).target).toBe(peer.runId);
+    for (const row of probe.receipts.filter((row: Report) => [stop.denial, stop.positiveControl].includes(row.id))) row.target = peer.heldOperation;
+    const { evidenceDigest: _previous, ...payload } = probe;
+    expect(formatErrors(validate("probe-report", { ...payload, evidenceDigest: evidenceDigest(payload) }).errors)).toContain("control target mismatch: stop");
+  });
+
+  test("FIX8-9 staged denials expose their limitation and cannot be relabelled as harness-worker denials", () => {
+    const staged = (mutate?: Parameters<typeof genuinePair>[3]) => genuinePair("codex-exec", "app-server", "codex", mutate, undefined, undefined, true);
+    const weaker = staged();
+    expect(gate2ExercisedError(weaker.probe, weaker.record as never, d => weaker.issuances.get(d))).toBeUndefined();
+    expect(weaker.record.executionBoundary.limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
+    const relabel = (kind: string, transcript: boolean) => staged((probe, record) => {
+      const stage = { ...probe.bootstrap.harnessStage, kind, denialPerformer: "harness-worker" };
+      if (!transcript) delete stage.transcriptDigest;
+      probe.bootstrap.harnessStage = stage;
+      const boundary = probe.dimensions.executionBoundary.value;
+      boundary.harnessStage = stage;
+      delete boundary.limitation;
+      record.executionBoundary = clone(boundary);
+    });
+    for (const attempt of [relabel("protocol-handshake", true), relabel("harness-turn", false)]) {
+      expect(validate("probe-report", attempt.probe).ok).toBe(false);
+    }
+    const forged = relabel("harness-turn", true);
+    expect(validate("probe-report", forged.probe).ok).toBe(true);
+    expect(gate2ExercisedError(forged.probe, forged.record as never, d => forged.issuances.get(d))).toContain("differ from the launcher observation");
+  });
   test("a re-digested, correctly linked pair with the boundary downgraded and the bootstrap removed is rejected", () => {
     const downgrade = (probe: Report, record: Report) => {
       probe.dimensions.executionBoundary = { state: "untested", failureOutcome: "not exercised" };
@@ -621,12 +654,12 @@ describe("the ACP peer pin keys use own properties only", () => {
     expect(pinKeyOf("acp-generic", "some-acp-agent")).toBeUndefined();
     for (const inherited of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
       expect(pinKeyOf("acp-generic", inherited)).toBeUndefined();
-      expect(routePinChecks(pins, "acp-generic", inherited)).toMatchObject([{ id: "route.acp-generic.peer", present: false }]);
+      expect(() => routePinChecks(pins, "acp-generic", inherited)).toThrow("no pin slot");
     }
     expect(routePinChecks(pins, "acp-generic", "claude-agent-acp").map((c) => c.id)).toEqual(["harness.claude.version-pinned", "harness.claude.model-pinned"]);
   });
   test("route lists carry the pin-key harness; an uncovered peer is not enumerable", () => {
-    const peer = { paid: true, routeItems: ["route.acp-generic.peer"] as never };
+    const peer = { paid: true, routeItems: ["route.acp-generic.claude-agent-acp.peer"] as never };
     const entry = (driver: string, route: string, harness: string, requires: unknown = peer) =>
       ({ route, primary: true, subject: { driver: driver as never, harness, mode: route, adapterVersion: "1" }, requires: requires as never });
     expect(() => checkRouteList("acp-generic", [entry("acp-generic", "claude-agent-acp", "claude")])).not.toThrow();

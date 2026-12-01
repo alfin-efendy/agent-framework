@@ -50,6 +50,7 @@ import {
   gate3EvidenceContextOf,
   gate3EvidenceErrors,
   gate3PrerequisiteAdmissible,
+  DISTINCT_MODEL_FAMILIES,
   verifyRouteEvidence,
   gate3LegArtifactError,
   exercisedSubjectError,
@@ -115,6 +116,10 @@ export {
   RUNNER_PROVISIONING_ITEMS,
   ROUTE_PROVISIONING_ITEMS,
   OPERATOR_PROVISIONING_ITEMS,
+  DISTINCT_MODEL_FAMILIES,
+  gate3SelectionPrerequisites,
+  routeProvisioningItemOf,
+  requiredActions,
   harnessItems,
   isProvisioningItemId,
   canonicalPrerequisites,
@@ -407,12 +412,15 @@ export function aggregatePhase1(
     if (normalized.outcome === "unsupported") {
       const route = context?.routeOf?.(normalized.name);
       const ids = normalized.prerequisites ?? [];
-      const inapplicable = ids.filter((item) => id === "GATE-3" && evidenceContext
+      const inapplicable = ids.filter((item) => item === DISTINCT_MODEL_FAMILIES && !verified || (id === "GATE-3" && evidenceContext
         ? !gate3PrerequisiteAdmissible(normalized.name, item, evidenceContext)
-        : !isApplicablePrerequisite(id, normalized.name, item, route));
-      const undetected = missing ? ids.filter((item) => !missing.has(item)) : [];
+        : !isApplicablePrerequisite(id, normalized.name, item, route)));
+      const undetected = missing ? ids.filter((item) => item !== DISTINCT_MODEL_FAMILIES && !missing.has(item)) : [];
       if (inapplicable.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) not applicable to this leg: ${inapplicable.join(", ")}`);
       else if (undetected.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) detection did not find missing: ${undetected.join(", ")}`);
+      else if (ids.includes(DISTINCT_MODEL_FAMILIES) && normalized.reason !== formatPrerequisiteReason(ids)) {
+        normalized = failLeg(normalized.name, normalized.kind, "the model-family prerequisite reason is not exact");
+      }
     }
     const at = index.get(normalized.name);
     if (at !== undefined) {
@@ -543,7 +551,8 @@ export function gate3EvidenceContextFromSummary(
         probes.set(probe.probeId, structuredClone(probe));
       }
     }
-    const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: snapshot.declaration, routes: verified });
+    const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: snapshot.declaration, routes: verified,
+      ...(runner.modelFamilies ? { modelFamilies: runner.modelFamilies } : {}) });
     gate3Verified.set(context, { context: structuredClone(context), snapshot, probes, issuanceOf });
     return context;
   } catch {
@@ -809,9 +818,16 @@ export interface RecoveryMappingExerciser {
 }
 
 /** The `tool-inspected` evidence that feeds the registry: the tools plus one passing inspection receipt each. */
-export interface ToolInspection {
-  readonly tools: ExercisedReport["tools"];
+export type ToolInspection = {
   readonly receipts: readonly ProbeReceipt[];
+} & ({ readonly tools: ExercisedReport["tools"]; readonly reason?: never }
+  | { readonly tools: readonly []; readonly reason: string });
+
+/** GATE-2 may serialize an exercised route only after a nonempty inspection. */
+export function inspectedTools(inspection: ToolInspection): ExercisedReport["tools"] {
+  const [first, ...rest] = inspection.tools;
+  if (first === undefined) throw new Error(inspection.reason?.trim() || "no harness tool was inspected on an exercised route");
+  return [first, ...rest];
 }
 export interface ToolInspector {
   inspect(session: ProbeSession): Promise<ToolInspection>;
@@ -856,6 +872,8 @@ export interface Phase1Context {
   /** The clean HEAD revision every evidence artifact binds. */
   readonly revision: string;
   readonly hostOS: string;
+  /** The probe policy copied from the trusted runner tuple by composition. */
+  readonly policy: string;
   /** The merged detection report (OS items, harness items, pins, operator items). */
   readonly provisioning: ProvisioningReport;
   /** The operator declaration (`<AFW_WORK_ROOT>/runner/provisioning.json`). */
@@ -878,6 +896,15 @@ export interface Phase1Context {
   /** The GATE-2 summary (GATE-3 selects two exercised writer routes on distinct harnesses from it). */
   readonly gate2?: Gate2Summary;
   readonly signal?: AbortSignal;
+}
+
+/** Resolve the only policy a probe subject can carry, before any probe is launched. */
+export function phase1ProbePolicy(context: Pick<Phase1Context, "policy">, runner: Pick<Phase1RunnerTuple, "policy">,
+  requested?: string): string {
+  if (!context.policy?.trim() || context.policy !== runner.policy || (requested !== undefined && requested !== context.policy)) {
+    throw new Error("probe policy differs from the designated runner");
+  }
+  return context.policy;
 }
 
 /**

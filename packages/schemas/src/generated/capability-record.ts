@@ -44,7 +44,8 @@ harnessVersion?: string
 /**
  * The worker execution boundary: a fully observed gated boundary, or an explicit unknown when it has not been probed (missing coverage is unknown, not absence).
  */
-export type ExecutionBoundary = (ObservedBoundary | UnknownBoundary)
+export type ExecutionBoundary = (ObservedExecutionBoundary | UnknownBoundary)
+export type ObservedExecutionBoundary = (ObservedBoundary | ObservedHarnessBoundary)
 export type ObservedBoundary = {
 /**
  * The separate low-privilege local account the worker runs under.
@@ -58,34 +59,11 @@ jobObject: string
  * The effective grant the boundary was observed under; it decides whether any root is writable.
  */
 effectiveGrant: ("read-only" | "workspace-write" | "full")
-/**
- * Grant-conditioned writable roots: none under read-only, exactly the bound worktree under a write-enabling grant.
- */
-writableRoots: string[]
-egressPolicy: {
-/**
- * Default-deny outbound.
- */
-mode: "default-deny"
-/**
- * The single allow-listed loopback broker endpoint (localhost/127.0.0.1/[::1] plus a port) holding the authenticated provider connection.
- */
-brokerEndpoint: string
-}
-/**
- * Brokered callbacks: the agent() callback and the scoped result tool, distinct from the provider connection.
- */
-permittedCallbacks: ("agent" | "result-tool")[]
-executorReceipt: {
-probe: "execution-boundary"
-denied: true
-digest: string
-}
-egressReceipt: {
-probe: "network-denial"
-denied: true
-digest: string
-}
+writableRoots: WritableRoots
+egressPolicy: EgressPolicy
+permittedCallbacks: PermittedCallbacks
+executorReceipt: ExecutorReceipt
+egressReceipt: EgressReceipt
 /**
  * What the boundary probe observed, bound to the launcher-owned bootstrap (section 12.2).
  */
@@ -93,12 +71,25 @@ witness: string
 crossRunControlDenial: CrossRunControlDenial
 }
 /**
+ * Grant-conditioned writable roots: none under read-only, exactly the bound worktree under a write-enabling grant.
+ */
+export type WritableRoots = string[]
+/**
+ * Brokered callbacks: the agent() callback and the scoped result tool, distinct from the provider connection.
+ */
+export type PermittedCallbacks = ("agent" | "result-tool")[]
+/**
  * Cross-run control-denial receipts from the real two-worker probe (section 7.2).
  *
  * @minItems 2
  * @maxItems 2
  */
 export type CrossRunControlDenial = [WorkerControls, WorkerControls]
+/**
+ * @minItems 2
+ * @maxItems 2
+ */
+export type CrossRunControlDenial1 = [WorkerControls, WorkerControls]
 export type State = ("observed" | "unsupported" | "auth-required" | "untested")
 
 /**
@@ -110,6 +101,26 @@ filesystem?: ("none" | "tool-policy" | "os-sandbox")
 network?: ("none" | "tool-policy" | "os-sandbox")
 tool?: ("none" | "tool-policy" | "os-sandbox")
 write?: ("none" | "tool-policy" | "os-sandbox")
+}
+export interface EgressPolicy {
+/**
+ * Default-deny outbound.
+ */
+mode: "default-deny"
+/**
+ * The single allow-listed loopback broker endpoint (localhost/127.0.0.1/[::1] plus a port) holding the authenticated provider connection.
+ */
+brokerEndpoint: string
+}
+export interface ExecutorReceipt {
+probe: "execution-boundary"
+denied: true
+digest: string
+}
+export interface EgressReceipt {
+probe: "network-denial"
+denied: true
+digest: string
 }
 export interface WorkerControls {
 workerIdentity: string
@@ -143,6 +154,47 @@ positiveControl: string
 export interface PeerWorktree {
 denial: string
 positiveControl: string
+}
+/**
+ * The Phase-1 observed boundary shape distinguished by a completed harness-stage exercise.
+ */
+export interface ObservedHarnessBoundary {
+/**
+ * The separate low-privilege local account the worker runs under.
+ */
+workerAccount: string
+/**
+ * The restricted Windows Job Object the worker is spawned into.
+ */
+jobObject: string
+/**
+ * The effective grant the boundary was observed under; it decides whether any root is writable.
+ */
+effectiveGrant: ("read-only" | "workspace-write" | "full")
+writableRoots: WritableRoots
+egressPolicy: EgressPolicy
+permittedCallbacks: PermittedCallbacks
+executorReceipt: ExecutorReceipt
+egressReceipt: EgressReceipt
+/**
+ * What the boundary probe observed, bound to the launcher-owned bootstrap (section 12.2).
+ */
+witness: string
+crossRunControlDenial: CrossRunControlDenial1
+harnessStage: HarnessStageEvidence
+limitation?: string
+}
+export interface HarnessStageEvidence {
+route: string
+exercise: string
+kind: ("protocol-handshake" | "diagnostic" | "harness-turn")
+denialPerformer: ("probe-program" | "harness-worker")
+argvDigest: string
+transcriptDigest: string
+pid: number
+completed: true
+imageMatches: true
+inJob: true
 }
 export interface UnknownBoundary {
 /**

@@ -27,7 +27,7 @@ export {
 
 export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
 export {
-  verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest,
+  verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest, requiredActions,
   gate2ExercisedError, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
   type Gate2EvidenceBundle, type Gate3Artifacts, type Phase1CandidateEvidence,
 } from "./evidence.ts";
@@ -128,6 +128,7 @@ export {
   ACP_PEER_HARNESS,
   pinKeyOf,
   routePinChecks,
+  routeProvisioningItemOf,
   exercisedSubjectError,
   routeInventoryOf,
   routeInventoryDigest,
@@ -140,6 +141,9 @@ export {
   routeRequiredItems,
   routeMissingItems,
   gate3EvidenceContextOf,
+  gate3SelectionPrerequisites,
+  DISTINCT_MODEL_FAMILIES,
+  PROBE_PROGRAM_BOUNDARY_LIMITATION,
   gate3SelectionOf,
   gate3PrerequisiteAdmissible,
   gate3EvidenceErrors,
@@ -201,6 +205,7 @@ export type {
   LaunchIssuanceRecord,
   CrossRunIssuance,
   ControlObservation,
+  HarnessStageEvidence,
   LaunchIssuanceReader,
   CodexPortableConformance,
   CodexInstallRunReceipt,

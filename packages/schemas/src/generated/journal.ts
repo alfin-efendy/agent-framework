@@ -7,7 +7,7 @@
  */
 export type JournalRecord = ({
 kind: ("run-open" | "dispatch" | "settle" | "reconcile" | "scaffold-base" | "scaffold-text" | "replay-invocation" | "handle-checkpoint" | "candidate" | "receipt" | "verification-denied" | "publication" | "revocation" | "cancellation-request" | "writer-fenced" | "effect-disposition" | "budget-observation" | "human-decision" | "group-outcome")
-} & (RunOpen | Dispatch | Settle | Reconcile | ScaffoldBase | ScaffoldText | RunOpen1 | Dispatch1 | ReplayInvocation | ReconcileDone | ReconcileBlocked | HandleCheckpoint | Candidate | Receipt | Denial | Publication | Revocation | CancellationRequest | WriterFenced | EffectDisposition | BudgetObservation | HumanDecision | GroupOutcome))
+} & (RunOpen | RunOpenWithMinima | Dispatch | Settle | Reconcile | ScaffoldBase | ScaffoldText | RunOpen1 | Dispatch1 | ReplayInvocation | ReconcileDone | ReconcileBlocked | HandleCheckpoint | Candidate | Receipt | Denial | Publication | Revocation | CancellationRequest | WriterFenced | EffectDisposition | BudgetObservation | HumanDecision | GroupOutcome))
 /**
  * Any JSON value (object, array, string, number, boolean or null).
  */
@@ -15,6 +15,52 @@ export type JsonValue = (string | number | boolean | null | JsonValue[] | {
 [k: string]: JsonValue
 })
 export type GrantLevel = ("read-only" | "workspace-write" | "full")
+/**
+ * Phase-1 run header for the live journal that still uses untagged operation rows. At least one grant must carry Phase-1 enforcement minima.
+ */
+export type RunOpenWithMinima = (RunOpenWithMinima1 & {
+kind: "run-open"
+runId: string
+script: ScriptIdentity
+/**
+ * The args passed verbatim to the script, recorded so replay reproduces them (F9).
+ */
+args: (string | number | boolean | null | JsonValue[] | {
+[k: string]: JsonValue
+})
+/**
+ * Hash identity of the args passed to the script.
+ */
+argsIdentity: string
+callerGrant: Grant3
+projectPolicy: Grant3
+resolvedGrant: Grant3
+/**
+ * Digest of the minted run capability; cannot be derived from the run id.
+ */
+runCapabilityDigest: string
+/**
+ * For a child run: the parent run id bound to the child credential (required together with childCredentialDigest).
+ */
+parentRunId?: string
+/**
+ * For a child run: digest of the supervisor-issued, parent-bound child credential (required together with parentRunId).
+ */
+childCredentialDigest?: string
+})
+export type RunOpenWithMinima1 = ({
+callerGrant?: {
+enforcement: unknown
+}
+} | {
+projectPolicy?: {
+enforcement: unknown
+}
+} | {
+resolvedGrant?: {
+enforcement: unknown
+}
+})
 export type Settle = (LegacySettle | TextSuccess | StructuredSuccess | ToolSuccess | Failure1)
 export type LegacySettle = ({
 kind: "settle"
@@ -349,6 +395,39 @@ deny: string[]
  */
 network: ("off" | "broker-only" | "on")
 }
+/**
+ * Validates a resolved grant (section 7.6): a level plus the tool allow/deny, the network mode, and the per-permission required-enforcement minima. A grant is never a bare level; the enforcement field is the Phase-1 addition that binds each permission to the strongest required minimum (none < tool-policy < os-sandbox) observed on the selected route.
+ */
+export interface Grant3 {
+/**
+ * The least-privileged level after intersecting caller ceiling, project policy, requested and any parent/step restrictions.
+ */
+level: ("read-only" | "workspace-write" | "full")
+tools: {
+/**
+ * Intersected tool allows (explicit empty array when none are added).
+ */
+allow: string[]
+/**
+ * Unioned tool denies (explicit empty array when none are removed).
+ */
+deny: string[]
+}
+/**
+ * The least-privileged network mode of the grant (section 7.6).
+ */
+network: ("off" | "broker-only" | "on")
+/**
+ * Per-permission required-enforcement minima. Each key names a permission (e.g. write, delegation, network) and maps to the strongest required minimum across the inputs, in the order none < tool-policy < os-sandbox (section 7.6). A tool-policy denial cannot attest to an os-sandbox minimum; the required minimum must be observed on the selected route before dispatch.
+ */
+enforcement?: {
+delegation?: ("none" | "tool-policy" | "os-sandbox")
+filesystem?: ("none" | "tool-policy" | "os-sandbox")
+network?: ("none" | "tool-policy" | "os-sandbox")
+tool?: ("none" | "tool-policy" | "os-sandbox")
+write?: ("none" | "tool-policy" | "os-sandbox")
+}
+}
 export interface Dispatch {
 kind: "dispatch"
 opId: string
@@ -509,39 +588,6 @@ mode: ("workflow-compatible" | "standalone")
  */
 total: (number | null)
 identity: string
-}
-/**
- * Validates a resolved grant (section 7.6): a level plus the tool allow/deny, the network mode, and the per-permission required-enforcement minima. A grant is never a bare level; the enforcement field is the Phase-1 addition that binds each permission to the strongest required minimum (none < tool-policy < os-sandbox) observed on the selected route.
- */
-export interface Grant3 {
-/**
- * The least-privileged level after intersecting caller ceiling, project policy, requested and any parent/step restrictions.
- */
-level: ("read-only" | "workspace-write" | "full")
-tools: {
-/**
- * Intersected tool allows (explicit empty array when none are added).
- */
-allow: string[]
-/**
- * Unioned tool denies (explicit empty array when none are removed).
- */
-deny: string[]
-}
-/**
- * The least-privileged network mode of the grant (section 7.6).
- */
-network: ("off" | "broker-only" | "on")
-/**
- * Per-permission required-enforcement minima. Each key names a permission (e.g. write, delegation, network) and maps to the strongest required minimum across the inputs, in the order none < tool-policy < os-sandbox (section 7.6). A tool-policy denial cannot attest to an os-sandbox minimum; the required minimum must be observed on the selected route before dispatch.
- */
-enforcement?: {
-delegation?: ("none" | "tool-policy" | "os-sandbox")
-filesystem?: ("none" | "tool-policy" | "os-sandbox")
-network?: ("none" | "tool-policy" | "os-sandbox")
-tool?: ("none" | "tool-policy" | "os-sandbox")
-write?: ("none" | "tool-policy" | "os-sandbox")
-}
 }
 export interface Dispatch1 {
 kind: "dispatch"
