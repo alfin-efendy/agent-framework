@@ -108,6 +108,11 @@ export interface WriterResponse {
    * then return the settlement LATE — after the step deadline when one is armed.
    */
   readonly hold?: boolean;
+  /**
+   * Extra worker-authored fields merged into the settlement's `raw` evidence (for example
+   * a FORGED pass receipt the worker claims) — never trusted by the supervisor.
+   */
+  readonly raw?: Record<string, unknown>;
 }
 
 /**
@@ -168,7 +173,7 @@ export class RecordingWriterDriver implements AgentDriver {
       usage: { driver: this.id },
       sideEffect: response.sideEffect ?? "written",
       outputSource: response.outputSource ?? "text",
-      raw: { writer: true, prompt: req.prompt },
+      raw: { ...(response.raw ?? {}), writer: true, prompt: req.prompt },
     };
   }
 

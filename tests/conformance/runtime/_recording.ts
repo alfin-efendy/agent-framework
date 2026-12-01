@@ -75,7 +75,7 @@ export async function runClaudeRoute(
 export async function runAcpRoute(
   label: string,
   script: string,
-  opts: { mode?: FakeAcpMode; result?: unknown } = {},
+  opts: { mode?: FakeAcpMode; result?: unknown; text?: string } = {},
 ): Promise<RouteRef<SubprocessAcpTransport>> {
   const workRoot = freshRoot(label);
   const stateDir = mkdtempSync(path.join(suiteRoot(), `${label}-acp-state-`));
@@ -83,6 +83,7 @@ export async function runAcpRoute(
     stateDir,
     ...(opts.mode ? { mode: opts.mode } : {}),
     ...(opts.result !== undefined ? { result: opts.result } : {}),
+    ...(opts.text !== undefined ? { text: opts.text } : {}),
   });
   const supervisor = new Supervisor({
     workRoot,

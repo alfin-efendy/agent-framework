@@ -164,12 +164,15 @@ export class SubprocessAcpTransport implements AcpTransport {
   private readonly result: unknown;
   /** The directory the fake peer persists per-session installed-tool state under. */
   private readonly stateDir: string;
+  /** The exact terminal text a tool-less (schema-less) turn returns, when set. */
+  private readonly text: string | undefined;
 
-  constructor(opts: { cliPath?: string; mode?: FakeAcpMode; result?: unknown; stateDir: string }) {
+  constructor(opts: { cliPath?: string; mode?: FakeAcpMode; result?: unknown; stateDir: string; text?: string }) {
     this.cliPath = opts.cliPath ?? fakeHarnessPath("opencode-acp.mjs");
     this.mode = opts.mode ?? "good";
     this.result = opts.result;
     this.stateDir = opts.stateDir;
+    this.text = opts.text;
   }
 
   private env(extra: Record<string, string> = {}): Record<string, string> {
@@ -224,6 +227,7 @@ export class SubprocessAcpTransport implements AcpTransport {
       AFW_FAKE_ACP_SESSION_ID: sessionId,
       AFW_FAKE_ACP_PROMPT: req.prompt,
       ...(this.result !== undefined ? { AFW_FAKE_ACP_RESULT: JSON.stringify(this.result) } : {}),
+      ...(this.text !== undefined ? { AFW_FAKE_ACP_TEXT: this.text } : {}),
     });
     const { stdout } = runCli(this.cliPath, ["prompt"], { env });
     const reply = JSON.parse(stdout.trim()) as AcpPromptReply & {endpoint?:string};

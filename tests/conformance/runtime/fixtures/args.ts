@@ -8,11 +8,12 @@
 // PRIOR worker evidence, only the safe projection reaches a downstream recording model.
 
 import { defineFixture, type Fixture } from "./_fixture.ts";
-import { assert, assertStrictEqual, envelopeCode } from "./_assert.ts";
+import { assert, assertEqual, assertStrictEqual, envelopeCode } from "./_assert.ts";
 import { journalOf, makeFakeHarness, recordsOfKind } from "../_harness.ts";
 import { makeSupervisor, WRITE } from "../_support.ts";
+import { SupervisorIpcServer, createInProcessServer } from "@afw/workflow";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 
@@ -26,6 +27,112 @@ function argsIdentityOf(args: unknown): string {
   return createHash("sha256").update(JSON.stringify(args ?? null), "utf8").digest("hex");
 }
 
+// --- The safe projection at every receiver, on delivery AND on replay ---------------
+//
+// Admitted-safe args, but a PRIOR worker returns evidence carrying the seeded secret.
+// The run then delivers that evidence to a downstream recording model and to a
+// recording REVIEWER on a distinct driver, logs it, and returns it to the host. Each
+// receiver must observe EXACTLY the safe projection (`prior:[redacted]`) — the reviewer
+// and downstream prompts on the wire, the host's authenticated result relay (value and
+// log lines) and the progress cards streamed to the waiting host. The SAME run is then
+// replayed through an authenticated revised-script resume: the cached worker evidence is
+// delivered again to fresh reviewer and downstream calls and to the host, and every
+// receiver again observes only the exact projection (zero occurrences of the seed).
+
+const PROJECTED = "prior:[redacted]";
+const RECEIVER_SCRIPT = (tag: string) =>
+  "async function run(){ const a = await agent('w1'); log('evidence', a);" +
+  ` const r = await agent('review${tag}:' + a, { driver: 'reviewer' });` +
+  ` const d = await agent('deliver${tag}:' + a); return { evidence: a, review: r, delivered: d }; }`;
+
+interface ReceiverEvidence {
+  readonly startReviewer: string[];
+  readonly startDownstream: string[];
+  readonly startHostValue: unknown;
+  readonly startHostLogs: unknown;
+  readonly startCards: number;
+  readonly replayStatus: string;
+  readonly replayReviewer: string[];
+  readonly replayDownstream: string[];
+  readonly replayHostValue: unknown;
+  readonly replayHostLogs: unknown;
+  readonly workerDispatches: number;
+  /** The prior worker dispatched once; the replay reuses its cached evidence. */
+  readonly priorWorkerDispatches: number;
+  readonly seedOccurrences: number;
+}
+
+async function receiverProjection(seedKnown: boolean): Promise<ReceiverEvidence> {
+  const downstream: string[] = [];
+  const reviewed: string[] = [];
+  const worker = new FakeDriver({
+    responses: { w1: { kind: "value", value: `prior:${SECRET}` } },
+    defaultResponse: (req) => { downstream.push(req.prompt); return { kind: "value", value: "delivered" }; },
+  });
+  const reviewer = new FakeDriver({ defaultResponse: (req) => { reviewed.push(req.prompt); return { kind: "value", value: "reviewed" }; } });
+  const { supervisor, workRoot } = makeSupervisor("f9-receivers", { fake: worker, reviewer }, seedKnown ? { credentialSeeds: [SECRET] } : {});
+  const cards: unknown[] = [];
+  const { runId, capabilityToken, completion } = await supervisor.createDetachedRun(
+    { script: RECEIVER_SCRIPT(""), scriptId: "f9-receivers", args: ARGS, driverId: "fake" },
+    WRITE,
+    { ceiling: WRITE, deliver: async () => {} },
+  );
+  // The host's authenticated WAITING read over the control channel: the streamed progress
+  // cards, then the final value and log relay.
+  const server = new SupervisorIpcServer(supervisor, WRITE);
+  const ipc = createInProcessServer({ authenticate: server.authenticator() });
+  await server.listen(ipc);
+  const host = ipc.openClient({ session: { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) } });
+  await host.connect();
+  const reply = await host.request(
+    { protocol: "afw-ipc/1", id: "host-wait", op: "result", params: { runId, wait: true } },
+    { runCapability: capabilityToken },
+    (note) => cards.push(note.card),
+  );
+  await host.close();
+  await ipc.close();
+  await completion;
+  const start = (reply.ok ? reply.result : {}) as { value?: unknown; logs?: unknown };
+  const startReviewer = [...reviewed];
+  const startDownstream = [...downstream];
+  // Replay of the SAME run with a revised script: the cached worker evidence is delivered
+  // again to fresh reviewer and downstream calls.
+  const replay = await supervisor.resume(runId, capabilityToken, WRITE, { revisedScript: RECEIVER_SCRIPT("-replay") });
+  const replayRead = await supervisor.result(runId, capabilityToken, { readerGrant: WRITE });
+  const everything = JSON.stringify([reviewed, downstream, start, replayRead, cards, replay.value]) +
+    readFileSync(path.join(workRoot, "runs", runId, "journal.jsonl"), "utf8");
+  return {
+    startReviewer,
+    startDownstream,
+    startHostValue: start.value,
+    startHostLogs: start.logs,
+    startCards: cards.length,
+    replayStatus: replay.status,
+    replayReviewer: reviewed.slice(startReviewer.length),
+    replayDownstream: downstream.slice(startDownstream.length),
+    replayHostValue: replayRead.value,
+    replayHostLogs: replayRead.logs,
+    workerDispatches: [...downstream, ...reviewed].length,
+    priorWorkerDispatches: recordsOfKind(journalOf(workRoot, runId), "dispatch").filter((d) => d.prompt === "w1").length,
+    seedOccurrences: everything.split(SECRET).length - 1,
+  };
+}
+
+function projectionHolds(e: ReceiverEvidence): boolean {
+  const value = { evidence: PROJECTED, review: "reviewed", delivered: "delivered" };
+  return JSON.stringify(e.startReviewer) === JSON.stringify([`review:${PROJECTED}`]) &&
+    JSON.stringify(e.startDownstream) === JSON.stringify([`deliver:${PROJECTED}`]) &&
+    JSON.stringify(e.startHostValue) === JSON.stringify(value) &&
+    JSON.stringify(e.startHostLogs) === JSON.stringify([["evidence", PROJECTED]]) &&
+    e.replayStatus === "completed" &&
+    JSON.stringify(e.replayReviewer) === JSON.stringify([`review-replay:${PROJECTED}`]) &&
+    JSON.stringify(e.replayDownstream) === JSON.stringify([`deliver-replay:${PROJECTED}`]) &&
+    JSON.stringify(e.replayHostValue) === JSON.stringify(value) &&
+    JSON.stringify(e.replayHostLogs) === JSON.stringify([["evidence", PROJECTED]]) &&
+    e.priorWorkerDispatches === 1 && e.seedOccurrences === 0;
+}
+
+
 interface F9Evidence {
   readonly topLevelRefused: string | undefined;
   readonly startVerbatim: boolean;
@@ -35,7 +142,7 @@ interface F9Evidence {
   readonly childSeededRefused: string | undefined;
   readonly noRunOpenOnRefusal: boolean;
   readonly diagClean: boolean;
-  readonly downstreamClean: boolean;
+  readonly receivers: ReceiverEvidence;
 }
 
 async function runF9(seedKnown: boolean): Promise<F9Evidence> {
@@ -88,19 +195,8 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
     childSeededRefused = envelopeCode(error);
   }
 
-  // Downstream delivery: a prior worker returns evidence containing the seeded secret;
-  // the next (recording) model receives only the safe projection (the secret scrubbed).
-  const seen: string[] = [];
-  const driver = new FakeDriver({
-    responses: { w1: { kind: "value", value: `prior:${SECRET}` } },
-    defaultResponse: (req) => { seen.push(req.prompt); return { kind: "value", value: "ok" }; },
-  });
-  const { supervisor: downstream } = makeSupervisor("f9-downstream", { fake: driver }, { credentialSeeds: [SECRET] });
-  await downstream.run(
-    { script: "async function run(){ const a = await agent('w1'); return await agent('deliver:'+a); }", scriptId: "f9-downstream", args: null, driverId: "fake", callerGrant: WRITE },
-    WRITE,
-  );
-  const downstreamPrompt = seen.find((p) => p.startsWith("deliver:")) ?? "";
+  // The exact safe projection at every receiver, on delivery and on replay.
+  const receivers = await receiverProjection(seedKnown);
 
   return {
     topLevelRefused,
@@ -116,7 +212,7 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
     childSeededRefused,
     noRunOpenOnRefusal,
     diagClean: !diag.includes(SECRET),
-    downstreamClean: downstreamPrompt.length > 0 && !downstreamPrompt.includes(SECRET),
+    receivers,
   };
 }
 
@@ -124,7 +220,8 @@ export const f9: Fixture = defineFixture<F9Evidence>({
   id: "F9",
   subject: "5.G",
   title: "admitted args reach the script verbatim on start AND resume with a stable args identity; credential-bearing input is refused before run creation on the top-level AND child routes; a seeded secret in prior worker evidence reaches a downstream model only as the safe projection",
-  guarantee: (e) => e.topLevelRefused === "credential-bearing-input" && e.startVerbatim && e.resumeVerbatim && e.argsIdentityStable,
+  guarantee: (e) => e.topLevelRefused === "credential-bearing-input" && e.startVerbatim && e.resumeVerbatim && e.argsIdentityStable &&
+    projectionHolds(e.receivers),
   good: () => runF9(true),
   // Bad: without the seed registered, the non-entropy marker is admitted (not refused).
   bad: () => runF9(false),
@@ -138,6 +235,18 @@ export const f9: Fixture = defineFixture<F9Evidence>({
     assert(e.argsIdentityStable, "F9 the durable args identity is stable across start and resume");
     assert(e.childSafeVerbatim, "F9 safe args reach a child-created run verbatim");
     assertStrictEqual(e.childSeededRefused, "credential-bearing-input", "F9 seeded child args are refused on the child-creation route");
-    assert(e.downstreamClean, "F9 a seeded secret in prior worker evidence reaches a downstream model only as the safe (scrubbed) projection");
+    const r = e.receivers;
+    assertEqual(r.startReviewer, [`review:${PROJECTED}`], "F9 the recording reviewer receives exactly the safe projection on delivery");
+    assertEqual(r.startDownstream, [`deliver:${PROJECTED}`], "F9 the recording downstream model receives exactly the safe projection on delivery");
+    assertEqual(r.startHostValue, { evidence: PROJECTED, review: "reviewed", delivered: "delivered" }, "F9 the host's authenticated result relay carries exactly the safe projection");
+    assertEqual(r.startHostLogs, [["evidence", PROJECTED]], "F9 the host's log relay carries exactly the safe projection");
+    assert(r.startCards > 0, "F9 the waiting host received progress cards (each checked seed-free below)");
+    assertStrictEqual(r.replayStatus, "completed", "F9 the authenticated revised-script replay of the same run completes");
+    assertEqual(r.replayReviewer, [`review-replay:${PROJECTED}`], "F9 on replay the reviewer receives exactly the safe projection of the cached evidence");
+    assertEqual(r.replayDownstream, [`deliver-replay:${PROJECTED}`], "F9 on replay the downstream model receives exactly the safe projection of the cached evidence");
+    assertEqual(r.replayHostValue, { evidence: PROJECTED, review: "reviewed", delivered: "delivered" }, "F9 on replay the host's result relay carries exactly the safe projection");
+    assertEqual(r.replayHostLogs, [["evidence", PROJECTED]], "F9 on replay the host's log relay carries exactly the safe projection");
+    assertStrictEqual(r.priorWorkerDispatches, 1, "F9 the replay reuses the cached prior evidence (one prior-worker dispatch)");
+    assertStrictEqual(r.seedOccurrences, 0, "F9 the seeded value appears nowhere: no prompt, relay, card, replay value or journal record");
   },
 });

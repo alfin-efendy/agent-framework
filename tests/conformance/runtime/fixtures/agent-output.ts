@@ -7,11 +7,12 @@
 // input. F40 binds a playbook and the step grant.
 
 import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual, envelopeCode } from "./_assert.ts";
 import { dispatches, makeFakeHarness, runFake, settles, type Ref } from "../_harness.ts";
-import { makeSupervisor, tick, WRITE } from "../_support.ts";
-import { runAcpRoute, runClaudeRoute, routeSettles } from "../_recording.ts";
+import { freshWorkRoot, makeSupervisor, tick, WRITE } from "../_support.ts";
+import { runAcpRoute, runClaudeRoute, routeSettles, writeClaudeScript } from "../_recording.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import { ScriptedAcpTransport, RecordingAcpPermissionTransport, acpContext } from "../../../../packages/workflow/test/support/acp-transports.ts";
 import { offlineAcp } from "../../../../packages/workflow/test/support/offline-drivers.ts";
@@ -38,75 +39,115 @@ const LINES_SCHEMA = {
 
 /** A normalized settlement observation shared across F2/F3's good and bad references. */
 interface SettleShape {
+  readonly route: string;
   readonly outputSource: string | undefined;
+  /** The settled (journaled) value. */
   readonly value: unknown;
+  /** The value the GUEST script actually received and returned. */
+  readonly guestValue: unknown;
   readonly hasReceipt: boolean;
+  /** A schema flag reached the wire (native `--json-schema`). */
   readonly schemaFlagOnWire: boolean;
+  /** A result tool was mounted for the attempt (the transport recorded an injected tool). */
+  readonly mounted: boolean;
+  readonly dispatchCount: number;
+  readonly settleCount: number;
+  readonly prompts: number;
   readonly failed: boolean;
+}
+
+/** The transport recorded a result-tool injection at `session/new` (any tool name but `<none>`). */
+function injected(events: readonly string[]): boolean {
+  return events.some((e) => /^session\/new injected=(?!<none>)\S+/.test(e));
+}
+
+function shapeOf(route: string, records: ReturnType<typeof journalOf>, guestValue: unknown, wire: { schemaFlag: boolean; mounted: boolean; prompts: number }): SettleShape {
+  const ss = routeSettles(records);
+  const settle = ss[0];
+  return {
+    route,
+    outputSource: settle?.outputSource,
+    value: settle?.value,
+    guestValue,
+    hasReceipt: settle?.resultToolReceipt !== undefined,
+    schemaFlagOnWire: wire.schemaFlag,
+    mounted: wire.mounted,
+    dispatchCount: recordsOfKind(records, "dispatch").length,
+    settleCount: ss.length,
+    prompts: wire.prompts,
+    failed: settle?.failure !== undefined,
+  };
 }
 
 /** A schema-less terminal-text settlement on the NATIVE (claude) recording route. */
 async function f2NativeText(): Promise<SettleShape> {
-  const run = await runClaudeRoute("f2-text", "async function run(){ return await agent('hello'); }");
-  const settle = routeSettles(run.records)[0]!;
-  const call = run.transport.calls.find((c) => c.prompt === "hello");
-  return {
-    outputSource: settle.outputSource,
-    value: settle.value,
-    hasReceipt: settle.resultToolReceipt !== undefined,
-    schemaFlagOnWire: Boolean(call?.args.includes("--json-schema")),
-    failed: settle.failure !== undefined,
-  };
+  const scriptPath = writeClaudeScript("f2-native", { responses: { hello: { text: "ready" } } });
+  const run = await runClaudeRoute("f2-text", "async function run(){ return await agent('hello'); }", { scriptPath });
+  const calls = run.transport.calls.filter((c) => c.prompt === "hello");
+  return shapeOf("native", run.records, run.result.value, {
+    schemaFlag: calls.some((c) => c.args.includes("--json-schema")), mounted: false, prompts: calls.length,
+  });
 }
 
 /** A schema-less terminal-text settlement on the TOOL-MODE (acp) recording route. */
 async function f2AcpText(): Promise<SettleShape> {
-  const run = await runAcpRoute("f2-acp-text", "async function run(){ return await agent('hello'); }");
-  const settle = routeSettles(run.records)[0]!;
-  return {
-    outputSource: settle.outputSource,
-    value: settle.value,
-    hasReceipt: settle.resultToolReceipt !== undefined,
-    schemaFlagOnWire: false,
-    failed: settle.failure !== undefined,
-  };
+  const run = await runAcpRoute("f2-acp-text", "async function run(){ return await agent('hello'); }", { text: "ready" });
+  return shapeOf("tool", run.records, run.result.value, {
+    schemaFlag: false, mounted: injected(run.transport.events), prompts: run.transport.events.filter((e) => e.startsWith("prompt ")).length,
+  });
+}
+
+/** A schema-less terminal-text settlement on a REPAIR-capable recording route. */
+async function f2RepairText(): Promise<SettleShape> {
+  const transport = new ScriptedAcpTransport({ toolsPresent: false, reply: () => ({ kind: "text", text: "ready" }) });
+  const { supervisor, workRoot } = makeSupervisor("f2-repair-text", { "acp-generic": offlineAcp(transport, "repair") });
+  const result = await supervisor.run(
+    { script: "async function run(){ return await agent('hello'); }", scriptId: "f2-repair-text", args: null, driverId: "acp-generic", callerGrant: readOnlyGrant() },
+    readOnlyGrant(),
+  );
+  return shapeOf("repair", journalOf(workRoot, result.runId), result.value, {
+    schemaFlag: false, mounted: injected(transport.events), prompts: transport.events.filter((e) => e.startsWith("prompt ")).length,
+  });
+}
+
+/** The schema-less text guarantee: exactly one dispatch, prompt and text settlement of `ready`, no flag, mount or receipt. */
+function textHolds(e: SettleShape): boolean {
+  return e.outputSource === "text" && e.value === "ready" && e.guestValue === "ready" && !e.hasReceipt &&
+    !e.schemaFlagOnWire && !e.mounted && e.dispatchCount === 1 && e.settleCount === 1 && e.prompts === 1 && !e.failed;
 }
 
 export const f2: Fixture = defineFixture<SettleShape>({
   id: "F2",
   subject: "5.B",
-  title: "a schema-less call returns terminal text (source text, no schema flag, no mount, no receipt) on EVERY recording route (native and tool-mode); an explicit boolean schema with no tool submission fails",
-  guarantee: (e) =>
-    e.outputSource === "text" && typeof e.value === "string" && !e.hasReceipt && !e.schemaFlagOnWire && !e.failed,
-  // The schema-less terminal-text settlement holds on BOTH recording routes (native and tool-mode).
-  good: async () => Promise.all([f2NativeText(), f2AcpText()]),
-  // Bad: a result-tool SUCCESS is NOT the text path — its source is result-tool and
-  // it carries a receipt, so the "text, no receipt" guarantee rejects it.
+  title: "a schema-less call returns the exact terminal text `ready` to the guest on EVERY recording route (native, tool-mode, repair): one dispatch, one prompt, one text settlement, no schema flag, no tool mount, no receipt; an explicit boolean schema with no tool submission fails",
+  guarantee: textHolds,
+  // The schema-less terminal-text settlement holds on all three recording routes.
+  good: async () => [await f2NativeText(), await f2AcpText(), await f2RepairText()],
+  // Bad: a result-tool SUCCESS is NOT the text path — its source is result-tool, a tool
+  // was mounted and it carries a receipt, so the "text, no mount, no receipt" guarantee rejects it.
   bad: async () => {
     const run = await runAcpRoute(
       "f2-tool",
       `async function run(){ return await agent('give', { schema: ${JSON.stringify(LINES_SCHEMA)} }); }`,
       { mode: "good", result: { lines: ["a"] } },
     );
-    const settle = routeSettles(run.records)[0]!;
-    return {
-      outputSource: settle.outputSource,
-      value: settle.value,
-      hasReceipt: settle.resultToolReceipt !== undefined,
-      schemaFlagOnWire: false,
-      failed: settle.failure !== undefined,
-    };
+    return shapeOf("tool", run.records, run.result.value, {
+      schemaFlag: false, mounted: injected(run.transport.events), prompts: run.transport.events.filter((e) => e.startsWith("prompt ")).length,
+    });
   },
-  expected: async ([text, acpText]) => {
-    // The REAL guest value on the native route is the terminal assistant text.
-    assertEqual(text!.value, "fake-claude:hello", "F2 the native route's schema-less call returns the terminal text");
-    assertStrictEqual(text!.outputSource, "text", "F2 the native schema-less settlement source is text");
-    assert(!text!.hasReceipt && !text!.schemaFlagOnWire, "F2 the native text settlement carries no receipt and no schema flag");
-    // The tool-mode route also settles plain terminal text (a string, source text, no receipt),
-    // proving a schema-less call never mounts a result tool or demands a submission.
-    assertStrictEqual(acpText!.outputSource, "text", "F2 the tool-mode route's schema-less settlement source is text");
-    assert(typeof acpText!.value === "string", "F2 the tool-mode schema-less call returns a terminal-text string");
-    assert(!acpText!.hasReceipt, "F2 the tool-mode text settlement carries no result-tool receipt");
+  expected: async (goods) => {
+    for (const e of goods) {
+      assertStrictEqual(e.guestValue, "ready", `F2 (${e.route}) the guest receives the exact terminal text`);
+      assertStrictEqual(e.value, "ready", `F2 (${e.route}) the settlement journals the exact terminal text`);
+      assertStrictEqual(e.outputSource, "text", `F2 (${e.route}) the schema-less settlement source is text`);
+      assertStrictEqual(e.dispatchCount, 1, `F2 (${e.route}) exactly one dispatch is journaled`);
+      assertStrictEqual(e.settleCount, 1, `F2 (${e.route}) exactly one settlement is journaled`);
+      assertStrictEqual(e.prompts, 1, `F2 (${e.route}) exactly one prompt reached the recording transport`);
+      assert(!e.schemaFlagOnWire, `F2 (${e.route}) no schema flag reached the wire`);
+      assert(!e.mounted, `F2 (${e.route}) no result tool was mounted for the schema-less attempt`);
+      assert(!e.hasReceipt, `F2 (${e.route}) the text settlement carries no receipt`);
+    }
+    assertEqual(goods.map((e) => e.route), ["native", "tool", "repair"], "F2 covers every recording route");
     // A result-tool SUCCESS must carry its receipt (reject a journal that labels a
     // result-tool success without one).
     const tool = await runAcpRoute(
@@ -147,21 +188,32 @@ export const f2: Fixture = defineFixture<SettleShape>({
       { mode: "text-no-tool", result: { lines: ["x"] } },
     );
     assertStrictEqual(routeSettles(boolTrueNoSub.records)[0]!.failure?.code, "result-tool-missing-submission", "F2 an explicit boolean true schema with no tool submission fails (never accepts text)");
+    assert(injected(boolTrueNoSub.transport.events), "F2 the explicit boolean schema mounted the result tool on the tool-mode route");
     assertStrictEqual(boolTrueNoSub.result.value, "null", "F2 the boolean-true no-submission call caches no value");
   },
 });
 
 interface ProvenanceShape {
+  readonly rung: string;
   readonly outputSource: string | undefined;
   readonly value: unknown;
+  /** The value the GUEST script actually received and returned. */
+  readonly guestValue: unknown;
   readonly failed: boolean;
+  /** The rung-specific wire/receipt binding held (schema flag, mounted tool + bound receipt, same-session repair). */
+  readonly wireBound: boolean;
+}
+
+/** Guest value equals the validated structured value AND the rung's wire binding holds. */
+function provenanceHolds(e: ProvenanceShape): boolean {
+  return !e.failed && e.value !== undefined && JSON.stringify(e.guestValue) === JSON.stringify(e.value) && e.wireBound;
 }
 
 export const f3: Fixture = defineFixture<ProvenanceShape>({
   id: "F3",
   subject: "5.B",
-  title: "structured provenance: native terminal, accepted tool receipt, same-session repair",
-  guarantee: (e) => !e.failed && e.value !== undefined,
+  title: "structured provenance on every rung — native terminal (schema flag on the wire), accepted tool receipt (mounted tool, receipt bound to the exact attempt and payload), same-session repair (two prompts, one session, distinct attempts) — and the guest receives exactly the validated object on each",
+  guarantee: provenanceHolds,
   good: async () => {
     // Native: the claude recording route decodes the terminal structured_output.
     const native = await runClaudeRoute(
@@ -169,6 +221,7 @@ export const f3: Fixture = defineFixture<ProvenanceShape>({
       `async function run(){ return await agent('hi', { schema: ${JSON.stringify(TEXT_SCHEMA)} }); }`,
     );
     const nativeSettle = routeSettles(native.records)[0]!;
+    const nativeCall = native.transport.calls.find((c) => c.prompt === "hi");
     // Result-tool: the acp recording route submits an accepted closed payload.
     const tool = await runAcpRoute(
       "f3-tool",
@@ -176,17 +229,23 @@ export const f3: Fixture = defineFixture<ProvenanceShape>({
       { mode: "good", result: { lines: ["ok"] } },
     );
     const toolSettle = routeSettles(tool.records)[0]!;
+    const toolReceipt = toolSettle.resultToolReceipt;
     // Repair: an eligible recording route returns invalid text, then a valid object
     // on ONE same-session repair prompt.
     const repair = await runRepair();
+    const prompts = repair.transport.events.filter((e) => e.startsWith("prompt "));
     return [
-      { outputSource: nativeSettle.outputSource, value: nativeSettle.value, failed: nativeSettle.failure !== undefined },
-      { outputSource: toolSettle.outputSource, value: toolSettle.value, failed: toolSettle.failure !== undefined },
-      { outputSource: repair.settle.outputSource, value: repair.settle.value, failed: repair.settle.failure !== undefined },
+      { rung: "native", outputSource: nativeSettle.outputSource, value: nativeSettle.value, guestValue: native.result.value, failed: nativeSettle.failure !== undefined,
+        wireBound: Boolean(nativeCall?.args.includes("--json-schema")) },
+      { rung: "result-tool", outputSource: toolSettle.outputSource, value: toolSettle.value, guestValue: tool.result.value, failed: toolSettle.failure !== undefined,
+        wireBound: injected(tool.transport.events) && toolReceipt?.attemptId === `${tool.result.runId}-call-0-a1` &&
+          toolReceipt?.outputDigest === createHash("sha256").update(JSON.stringify(toolSettle.value)).digest("hex") },
+      { rung: "repair", outputSource: repair.settle.outputSource, value: repair.settle.value, guestValue: repair.guestValue, failed: repair.settle.failure !== undefined,
+        wireBound: prompts.length === 2 && prompts.every((p) => p.includes("acp-session-1")) && new Set(prompts.map((p) => p.split("attempt=")[1])).size === 2 },
     ];
   },
   // Bad: a schema-bearing call whose result does not conform is a validation failure
-  // with no cached value.
+  // with no cached value (the guest receives null).
   bad: async () => {
     const run = await runFake(
       "f3-bad",
@@ -194,43 +253,19 @@ export const f3: Fixture = defineFixture<ProvenanceShape>({
       { responses: { hi: { kind: "value", value: "not-an-object" } } },
     );
     const settle = settles(run)[0]!;
-    return { outputSource: settle.outputSource, value: settle.value, failed: settle.failure !== undefined };
+    return { rung: "fake", outputSource: settle.outputSource, value: settle.value, guestValue: run.result.value, failed: settle.failure !== undefined, wireBound: true };
   },
   expected: async ([native, tool, repair]) => {
     assertStrictEqual(native!.outputSource, "native", "F3 native provenance");
     assertStrictEqual(tool!.outputSource, "result-tool", "F3 result-tool provenance");
     assertStrictEqual(repair!.outputSource, "repair", "F3 repair provenance");
     // The REAL decoded guest values on each rung (not merely the provenance label).
-    assertEqual(native!.value, { text: "fake-claude:hi" }, "F3 the native rung decodes the terminal structured value");
-    assertEqual(tool!.value, { lines: ["ok"] }, "F3 the result-tool rung returns the accepted submitted payload");
-    assertEqual(repair!.value, { lines: 2 }, "F3 repair validates the second (same-session) reply");
-    // The repair re-prompted exactly once in the SAME session, with a distinct attempt id.
-    const observed = await runRepair();
-    const prompts = observed.transport.events.filter((e) => e.startsWith("prompt "));
-    assertEqual(prompts.length, 2, "F3 repair issues exactly two prompts (original + one repair)");
-    assert(
-      prompts.every((p) => p.includes("acp-session-1")),
-      "F3 repair re-prompts in the SAME session",
-    );
-    assert(
-      prompts.some((p) => p.includes("-repair")) && prompts.some((p) => !p.includes("-repair")),
-      "F3 repair uses a distinct attempt id for the repair prompt",
-    );
-    // The accepted result-tool receipt BINDS the exact attempt (run/step/attempt scope).
-    const bound = await runAcpRoute(
-      "f3-binding",
-      `async function run(){ return await agent('give', { schema: ${JSON.stringify(LINES_SCHEMA)} }); }`,
-      { mode: "good", result: { lines: ["ok"] } },
-    );
-    const boundSettle = routeSettles(bound.records)[0]!;
-    // The accepted receipt binds the FULL operation identity: the exact run/step/attempt
-    // scope AND the digest of the exact submitted payload.
-    assertStrictEqual(boundSettle.resultToolReceipt?.attemptId, `${bound.result.runId}-call-0-a1`, "F3 the result-tool receipt binds the exact attempt id (run/step/attempt scope)");
-    assertStrictEqual(
-      boundSettle.resultToolReceipt?.outputDigest,
-      createHash("sha256").update(JSON.stringify({ lines: ["ok"] })).digest("hex"),
-      "F3 the result-tool receipt's output digest binds the exact submitted payload",
-    );
+    assertEqual(native!.guestValue, { text: "fake-claude:hi" }, "F3 the guest receives the native rung's decoded structured value");
+    assertEqual(tool!.guestValue, { lines: ["ok"] }, "F3 the guest receives the accepted submitted payload");
+    assertEqual(repair!.guestValue, { lines: 2 }, "F3 the guest receives the validated second (same-session) reply");
+    assert(native!.wireBound, "F3 the native rung put the schema flag on the wire");
+    assert(tool!.wireBound, "F3 the result-tool rung mounted the tool and its receipt binds the exact attempt and the exact submitted payload");
+    assert(repair!.wireBound, "F3 the repair rung re-prompted exactly once in the SAME session with a distinct attempt id");
     // A repair whose reply lands on a SWITCHED session fails the step with no cached value.
     const switched = await runSwitchedRepair();
     assert(switched.failed, "F3 a switched-session repair fails the step");
@@ -269,7 +304,7 @@ async function runSwitchedRepair(): Promise<{ failed: boolean; value: unknown }>
   return { failed: settle.failure !== undefined, value: settle.value };
 }
 type SettleRecord = Extract<ReturnType<typeof journalOf>[number], { kind: "settle" }>;
-async function runRepair(): Promise<{ settle: SettleRecord; transport: ScriptedAcpTransport }> {
+async function runRepair(): Promise<{ settle: SettleRecord; transport: ScriptedAcpTransport; guestValue: unknown }> {
   const transport = new ScriptedAcpTransport({
     toolsPresent: false,
     reply: (req) => (req.attemptId.endsWith("-repair") ? { kind: "text", text: '{"lines": 2}' } : { kind: "text", text: "not JSON yet" }),
@@ -286,7 +321,7 @@ async function runRepair(): Promise<{ settle: SettleRecord; transport: ScriptedA
     readOnlyGrant(),
   );
   const settle = journalOf(workRoot, result.runId).filter((r): r is SettleRecord => r.kind === "settle")[0]!;
-  return { settle, transport };
+  return { settle, transport, guestValue: result.value };
 }
 
 // The script returns the ACTUAL guest value (and whether it is genuinely `null`), so a
@@ -527,6 +562,16 @@ interface F46Failure {
   readonly type: string;
   readonly code: string | undefined;
   readonly pending: boolean;
+  /** Journal dispatch records for the call (exactly one: no retry, no redispatch). */
+  readonly dispatchCount: number;
+  /** Journal settle records for the call (exactly one final settlement). */
+  readonly settleCount: number;
+  /** Settle records that carry a failure (exactly one: no duplicate failure settlement). */
+  readonly failureSettles: number;
+  /** Settle records that carry a cached value (zero for a failure). */
+  readonly valueSettles: number;
+  /** Driver-side dispatches (the fake driver's own counter, independent of the journal). */
+  readonly driverDispatches: number;
 }
 
 interface NeedsInputResult {
@@ -535,6 +580,12 @@ interface NeedsInputResult {
   readonly settledOnce: boolean;
   readonly dispatchCount: number;
   readonly settleCount: number;
+  /** The transient pending item shown on the authenticated status card before the answer. */
+  readonly cardPending: { kind?: string; opId?: string; revision?: string; question?: string } | undefined;
+  /** The pending item after the answer (none: the decision is consumed exactly once). */
+  readonly pendingAfterAnswer: boolean;
+  /** Driver-side dispatches across the question and the answer. */
+  readonly driverDispatches: number;
 }
 
 // The script returns a WRAPPED value so a literal `null` is distinguished from the
@@ -547,21 +598,31 @@ function f46Script(schema?: string): string {
 async function f46Failure(label: string, schema: string | undefined, config: Parameters<typeof runFake>[2]): Promise<F46Failure> {
   const ref = await runFake(label, f46Script(schema), config);
   const value = ref.result.value as { got: unknown; isNull: boolean; type: string };
+  const ss = settles(ref);
   return {
     got: value.got,
     isNull: value.isNull,
     type: value.type,
-    code: settles(ref)[0]!.failure?.code,
+    code: ss[0]?.failure?.code,
     pending: ref.harness.supervisor.pendingItemOf(ref.result.runId) !== undefined,
+    dispatchCount: dispatches(ref).length,
+    settleCount: ss.length,
+    failureSettles: ss.filter((s) => s.failure !== undefined).length,
+    valueSettles: ss.filter((s) => s.value !== undefined).length,
+    driverDispatches: ref.harness.driver.dispatchCount(),
   };
 }
 
 export const f46: Fixture = defineFixture<F46Failure>({
   id: "F46",
   subject: "5.B",
-  title: "invalid result → result-invalid genuine null; provider refusal → provider-refused genuine null; neither creates a pending state; a question → pending then validated with exactly one dispatch and settlement",
-  // The verdict requires a GENUINE null (not the string "null"), the right failure code and NO pending state.
-  guarantee: (e) => e.isNull === true && e.got === null && (e.code === "result-invalid" || e.code === "provider-refused") && !e.pending,
+  title: "invalid result → result-invalid genuine null; provider refusal → provider-refused genuine null; each with exactly one dispatch and exactly one failure settlement and no pending state; a question → pending (shown on the card) then validated with exactly one dispatch and settlement",
+  // The verdict requires a GENUINE null (not the string "null"), the right failure code, NO
+  // pending state and EXACT settlement counts: one dispatch, one final settlement, which is
+  // the single failure settlement (no duplicate failure settlement, no cached value).
+  guarantee: (e) =>
+    e.isNull === true && e.got === null && (e.code === "result-invalid" || e.code === "provider-refused") && !e.pending &&
+    e.dispatchCount === 1 && e.settleCount === 1 && e.failureSettles === 1 && e.valueSettles === 0 && e.driverDispatches === 1,
   good: async () =>
     Promise.all([
       f46Failure("f46-invalid", JSON.stringify(TEXT_SCHEMA), { responses: { x: { kind: "value", value: "not-an-object" } } }),
@@ -579,19 +640,36 @@ export const f46: Fixture = defineFixture<F46Failure>({
     assertStrictEqual(refused!.isNull, true, "F46 the provider-refused null is a literal null, not the string \"null\"");
     assertStrictEqual(refused!.code, "provider-refused", "F46 a provider refusal settles provider-refused");
     assertStrictEqual(refused!.pending, false, "F46 a provider refusal creates NO pending state");
+    // EXACT failure-settlement counts per worker: one dispatch (journal AND driver), one final
+    // settlement, which is the single failure settlement, and no cached value.
+    for (const [label, e] of [["invalid result", invalid!], ["provider refusal", refused!]] as const) {
+      assertStrictEqual(e.dispatchCount, 1, `F46 the ${label} journals exactly one dispatch (no retry)`);
+      assertStrictEqual(e.driverDispatches, 1, `F46 the ${label} reaches the driver exactly once`);
+      assertStrictEqual(e.settleCount, 1, `F46 the ${label} journals exactly one final settlement`);
+      assertStrictEqual(e.failureSettles, 1, `F46 the ${label} records exactly one failure settlement (no duplicate)`);
+      assertStrictEqual(e.valueSettles, 0, `F46 the ${label} caches no value`);
+    }
     // A question suspends the call until a valid answer continues it exactly once, with no redispatch.
     const outcome = await runQuestionAnswered();
     assert(outcome.pendingBeforeAnswer, "F46 a question creates a pending decision");
+    assertStrictEqual(outcome.cardPending?.kind, "needs-input", "F46 the transient pending item is shown on the status card as needs-input");
+    assertStrictEqual(outcome.cardPending?.question, "which path?", "F46 the card shows the worker's exact question");
+    assert(typeof outcome.cardPending?.opId === "string" && typeof outcome.cardPending?.revision === "string", "F46 the card's pending item names the op and revision");
     assertEqual(outcome.value, { choice: "left" }, "F46 the answered question returns the validated value");
     assertStrictEqual(outcome.dispatchCount, 1, "F46 the question dispatched exactly once (no redispatch on answer)");
+    assertStrictEqual(outcome.driverDispatches, 1, "F46 the question reached the driver exactly once (no redispatch on answer)");
     assertStrictEqual(outcome.settleCount, 1, "F46 the answered call settles exactly once");
     assert(outcome.settledOnce, "F46 the question settled exactly once after a valid answer");
+    assert(!outcome.pendingAfterAnswer, "F46 the pending decision is consumed by the answer (no lingering pending item)");
   },
 });
 
 async function runQuestionAnswered(): Promise<NeedsInputResult> {
   const schema = { type: "object", properties: { choice: { type: "string" } }, required: ["choice"] };
+  // The driver's own dispatch counter lives under a fresh suite work root (independent of the journal).
+  const counterRoot = freshWorkRoot("f46-question-counter");
   const fake = new FakeDriver({
+    counterPath: join(counterRoot, "dispatch-counter.log"),
     responses: { q: { kind: "failure", failure: { code: "needs-input", message: "which path?", remediation: "answer", retriable: true } } },
   });
   const { supervisor, workRoot } = makeSupervisor("f46-question", { fake });
@@ -609,6 +687,8 @@ async function runQuestionAnswered(): Promise<NeedsInputResult> {
   for (let i = 0; i < 5000 && !supervisor.pendingItemOf(runId); i++) await tick();
   const pending = supervisor.pendingItemOf(runId)!;
   const pendingBeforeAnswer = pending !== undefined;
+  // The transient pending evidence on the capability-authenticated status card.
+  const cardPending = supervisor.status(runId, capabilityToken).pendingItem as NeedsInputResult["cardPending"];
   const answered = supervisor.answerQuestion({
     runId,
     opId: pending.opId,
@@ -621,5 +701,8 @@ async function runQuestionAnswered(): Promise<NeedsInputResult> {
   const records = journalOf(workRoot, runId);
   const settleCount = records.filter((r) => r.kind === "settle").length;
   const dispatchCount = records.filter((r) => r.kind === "dispatch").length;
-  return { pendingBeforeAnswer, value: result.value, settledOnce: answered.status === "answered" && settleCount === 1, dispatchCount, settleCount };
+  return {
+    pendingBeforeAnswer, value: result.value, settledOnce: answered.status === "answered" && settleCount === 1, dispatchCount, settleCount,
+    cardPending, pendingAfterAnswer: supervisor.pendingItemOf(runId) !== undefined, driverDispatches: fake.dispatchCount(),
+  };
 }

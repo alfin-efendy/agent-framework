@@ -5,13 +5,13 @@
 // DISTINCT values per source, asserted on the precedence record, the journal AND the
 // actual transport wire — on BOTH the `fake` driver seam and a recording ACP protocol
 // transport (so an adapter, not only the fake seam, observes the matrix). F23 selects a
-// project profile DISTINCT from the configured default while the host supplies different
-// values: the selected profile wins over the host unoverridden, a matching qualified
-// model wins over the profile and routes to a peer DISTINCT from the run default, and a
-// conflicting harness/qualifier pair throws routing-conflict before dispatch. F24 routes
-// a qualified selection AWAY from the run default through the supervisor to TWO recording
-// transports (acp-generic and opencode), asserts the negotiated model/effort on each
-// wire, and refuses an unsupported effort (setting-unsupported) before prompting.
+// NAMED project profile that names its own harness, model and effort while the host and
+// the default supply other values: unoverridden it routes to its harness, a matching
+// explicit harness + qualified model wins over it (on its harness and on another one),
+// and a conflicting pair throws routing-conflict with zero prompts at every peer. F24
+// routes a qualified selection AWAY from the run default to EACH applicable recording
+// route (acp-generic, opencode, claude-cli), asserts the protocol fields or argv on that
+// route alone, and refuses an unsupported effort (setting-unsupported) before prompting.
 
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual, envelopeCode } from "./_assert.ts";
@@ -19,7 +19,8 @@ import { journalOf, recordsOfKind } from "../_harness.ts";
 import { makeSupervisor, WRITE } from "../_support.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import { OpenCodeDriver, readOnlyGrant, type DispatchRequest, type DriverContext } from "@afw/workflow";
-import { offlineAcp } from "../../../../packages/workflow/test/support/offline-drivers.ts";
+import { offlineAcp, offlineClaude } from "../../../../packages/workflow/test/support/offline-drivers.ts";
+import { SubprocessClaudeTransport } from "../../../fixtures/fake-harness/transports.ts";
 import { acpContext, RecordingAcpTransport, RecordingOpenCodeTransport } from "../../../../packages/workflow/test/support/acp-transports.ts";
 
 /** An offline OpenCode driver that supplies the in-process ACP context (mirrors offlineAcp). */
@@ -165,156 +166,217 @@ export const f7: Fixture = defineFixture<Resolved>({
 });
 
 // --- F23 ------------------------------------------------------------------------
+//
+// A NAMED project profile (`reviewer`) selects its own harness (acp-generic), model and
+// effort — distinct from the run default harness (fake), the configured default profile
+// and the host-inherited values. Unoverridden, the selected profile wins over the host
+// and routes to its harness. A matching explicit harness + qualified model wins over the
+// profile (on the profile's harness, and on a DIFFERENT harness, opencode). A conflicting
+// explicit harness/qualifier pair throws routing-conflict with zero dispatches and zero
+// prompts at every peer.
 
-// Three DISTINCT sources: the configured default profile, the selected project profile
-// and the inherited host. The selected profile must differ from BOTH the default and the host.
-const DEFAULT_P23 = { model: "def-m" };
-const SELECTED_P23 = { model: "sel-m" };
-const HOST_P23 = { model: "host-m" };
+const DEFAULT_P23 = { model: "def-m", effort: "def-e" };
+const HOST_P23 = { model: "host-m", effort: "host-e" };
+const NAMED_P23 = { reviewer: { driverId: "acp-generic", model: "sel-m", effort: "low" } };
+const OFFER_P23 = { models: ["sel-m", "m-1", "m-2"], efforts: ["low"] };
 
 interface RoutingEvidence {
+  readonly label: string;
   readonly status: string;
   readonly modelRule: string | undefined;
   readonly model: string | undefined;
+  readonly effortRule: string | undefined;
+  readonly effort: string | undefined;
   readonly driver: string | undefined;
-  readonly wireModelFake: string | undefined;
+  readonly journalModel: string | undefined;
   readonly wireAcp: string[];
+  readonly wireOpenCode: string[];
+  readonly prompts: { readonly fake: number; readonly acp: number; readonly opencode: number };
   readonly conflictCode: string | undefined;
   readonly dispatchCount: number;
 }
 
-/**
- * Route `agent('p', <callOpts>)` with a selected profile DISTINCT from the configured
- * default, while the host supplies a third value. Two peers are registered: `fake` (the
- * run default) and `acp-generic` (a DISTINCT peer a qualified model can select). Capture
- * the resolved + wire model on whichever peer dispatched, or the routing conflict.
- */
+/** Route `agent('p', <callOpts>)` with the named profile declared, the host and the default supplying other values. */
 async function route(label: string, callOpts: string): Promise<RoutingEvidence> {
-  const fakeWire = { model: "" };
-  const fake = new FakeDriver({ defaultResponse: (req) => { fakeWire.model = req.model; return { kind: "value", value: "ok" }; } });
-  const acpTransport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: "ok" }) });
-  const { supervisor, workRoot } = makeSupervisor(label, { fake, "acp-generic": offlineAcp(acpTransport, "tool") }, { defaultProfile: DEFAULT_P23 });
+  const fake = new FakeDriver({});
+  let fakePrompts = 0;
+  const fakeDispatch = fake.dispatch.bind(fake);
+  fake.dispatch = (req) => { fakePrompts += 1; return fakeDispatch(req); };
+  const acp = new RecordingAcpTransport({ offer: OFFER_P23, reply: () => ({ kind: "text", text: "ok" }) });
+  const oc = new RecordingOpenCodeTransport({ route: "opencode-acp", offer: OFFER_P23, reply: () => ({ kind: "text", text: "ok" }) });
+  const { supervisor, workRoot } = makeSupervisor(label, { fake, "acp-generic": offlineAcp(acp, "tool"), opencode: offlineOpenCode(oc) }, { defaultProfile: DEFAULT_P23 });
+  const wire = () => ({ wireAcp: acp.wireControls, wireOpenCode: oc.wireControls, prompts: { fake: fakePrompts, acp: acp.prompts, opencode: oc.prompts } });
   try {
     const result = await supervisor.run(
-      { script: `async function run(){ return await agent('p'${callOpts ? `, ${callOpts}` : ""}); }`, scriptId: label, args: null, driverId: "fake", callerGrant: readOnlyGrant(), profile: SELECTED_P23, hostInherited: HOST_P23 },
+      { script: `async function run(){ return await agent('p', ${callOpts}); }`, scriptId: label, args: null, driverId: "fake", callerGrant: readOnlyGrant(),
+        profiles: NAMED_P23, hostInherited: HOST_P23 },
       readOnlyGrant(),
     );
     const dispatches = recordsOfKind(journalOf(workRoot, result.runId), "dispatch");
     const resolved = Object.keys(result.precedence).length > 0 ? result.precedence[Object.keys(result.precedence)[0]!]! : undefined;
     return {
-      status: result.status, modelRule: resolved?.model.rule, model: resolved?.model.value, driver: dispatches[0]?.driver,
-      wireModelFake: fakeWire.model || undefined, wireAcp: acpTransport.wireControls, conflictCode: undefined, dispatchCount: dispatches.length,
+      label, status: result.status, modelRule: resolved?.model.rule, model: resolved?.model.value, effortRule: resolved?.effort.rule, effort: resolved?.effort.value,
+      driver: dispatches[0]?.driver, journalModel: dispatches[0]?.model, ...wire(), conflictCode: undefined, dispatchCount: dispatches.length,
     };
   } catch (error) {
     return {
-      status: "failed", modelRule: undefined, model: undefined, driver: undefined, wireModelFake: undefined, wireAcp: acpTransport.wireControls,
-      conflictCode: envelopeCode(error), dispatchCount: recordsOfKind(journalOf(workRoot, "run-0001"), "dispatch").length,
+      label, status: "refused", modelRule: undefined, model: undefined, effortRule: undefined, effort: undefined, driver: undefined, journalModel: undefined,
+      ...wire(), conflictCode: envelopeCode(error), dispatchCount: recordsOfKind(journalOf(workRoot, "run-0001"), "dispatch").length,
     };
   }
+}
+
+const F23_SELECTED = "{ profile: 'reviewer' }";
+const F23_MATCH = "{ profile: 'reviewer', harness: 'acp-generic', model: 'acp-generic:m-1' }";
+const F23_MATCH_OTHER = "{ profile: 'reviewer', harness: 'opencode', model: 'opencode:m-2' }";
+const F23_CONFLICT = "{ profile: 'reviewer', harness: 'acp-generic', model: 'opencode:m-1' }";
+
+function selectedHolds(e: RoutingEvidence): boolean {
+  return e.status === "completed" && e.driver === "acp-generic" && e.modelRule === "profile" && e.model === "sel-m" &&
+    e.effortRule === "profile" && e.effort === "low" && e.journalModel === "sel-m" &&
+    e.wireAcp.some((c) => c.includes("model=sel-m") && c.includes("effort=low")) &&
+    e.prompts.acp === 1 && e.prompts.fake === 0 && e.prompts.opencode === 0;
 }
 
 export const f23: Fixture = defineFixture<RoutingEvidence>({
   id: "F23",
   subject: "5.I",
-  title: "a matching qualified model wins over the selected profile and routes to a peer DISTINCT from the run default (reaching that peer's wire); the selected profile wins over the host unoverridden; a conflicting harness/qualifier pair throws routing-conflict before dispatch",
-  guarantee: (e) =>
-    e.status === "completed" && e.modelRule === "explicit" && e.model === "m-1" && e.driver === "acp-generic" &&
-    e.wireAcp.some((c) => c.includes("model=m-1")) && e.conflictCode === undefined,
-  // Matching: explicit harness 'acp-generic' + qualified model 'acp-generic:m-1' routes to
-  // the acp-generic peer (NOT the fake default), the explicit selector winning over the profile.
-  good: () => route("f23-match", "{ harness: 'acp-generic', model: 'acp-generic:m-1' }"),
-  // Bad: a conflicting harness/qualifier pair (harness 'acp-generic' vs qualifier 'other').
-  bad: () => route("f23-conflict", "{ harness: 'acp-generic', model: 'other:m-1' }"),
-  expected: async () => {
-    // Unoverridden: the selected profile wins over the host (and the default), on the default peer.
-    const selected = await route("f23-selected", "");
-    assertStrictEqual(selected.status, "completed", "F23 the unoverridden selected-profile call completes");
-    assertStrictEqual(selected.modelRule, "profile", "F23 the selected profile wins over the host and default");
-    assertStrictEqual(selected.model, "sel-m", "F23 the selected profile's model is resolved");
-    assertStrictEqual(selected.driver, "fake", "F23 the unoverridden call runs on the run default peer");
-    assertStrictEqual(selected.wireModelFake, "sel-m", "F23 the selected profile's model reaches the default peer's wire");
+  title: "a NAMED project profile selects its own harness, model and effort over the host and the default (routing to its harness, not the run default); a matching explicit harness + qualified model wins over the profile on its harness and on a different harness; a conflicting pair throws routing-conflict with zero dispatches and zero prompts at every peer",
+  guarantee: selectedHolds,
+  good: () => route("f23-selected", F23_SELECTED),
+  // Bad (measured): the conflicting explicit pair — refused before dispatch, so the
+  // selected profile's harness never receives the call.
+  bad: () => route("f23-conflict", F23_CONFLICT),
+  expected: async ([selected]) => {
+    const s = selected!;
+    assertStrictEqual(s.driver, "acp-generic", "F23 the selected named profile routes to ITS harness (not the run default)");
+    assertStrictEqual(s.modelRule, "profile", "F23 the selected profile's model wins over the host and default");
+    assertStrictEqual(s.model, "sel-m", "F23 the selected profile's model is resolved");
+    assertStrictEqual(s.effortRule, "profile", "F23 the selected profile's effort wins over the host and default");
+    assertStrictEqual(s.effort, "low", "F23 the selected profile's effort is resolved");
+    assert(s.wireAcp.some((c) => c.includes("model=sel-m") && c.includes("effort=low")), `F23 the profile's model and effort reach the profile harness's wire, got ${JSON.stringify(s.wireAcp)}`);
+    assertEqual(s.prompts, { fake: 0, acp: 1, opencode: 0 }, "F23 exactly the profile's harness is prompted once");
 
-    // Matching qualified model wins over the profile and routes to the DISTINCT acp-generic peer.
-    const match = await route("f23-match-chk", "{ harness: 'acp-generic', model: 'acp-generic:m-1' }");
+    const match = await route("f23-match", F23_MATCH);
+    assertStrictEqual(match.status, "completed", "F23 the matching qualified selection completes");
     assertStrictEqual(match.modelRule, "explicit", "F23 the qualified model wins over the selected profile");
     assertStrictEqual(match.model, "m-1", "F23 the stripped qualified model is resolved");
-    assertStrictEqual(match.driver, "acp-generic", "F23 the matching selection routes to the peer distinct from the run default");
-    assert(match.wireAcp.some((c) => c.includes("model=m-1")), `F23 the stripped model reaches the acp-generic wire, got ${JSON.stringify(match.wireAcp)}`);
-    assertStrictEqual(match.dispatchCount, 1, "F23 the matching selection dispatches once");
+    assertStrictEqual(match.effortRule, "profile", "F23 the effort independently stays with the selected profile");
+    assertStrictEqual(match.driver, "acp-generic", "F23 the matching explicit harness dispatches");
+    assert(match.wireAcp.some((c) => c.includes("model=m-1") && c.includes("effort=low")), `F23 the explicit model reaches the wire, got ${JSON.stringify(match.wireAcp)}`);
+    assertEqual(match.prompts, { fake: 0, acp: 1, opencode: 0 }, "F23 only the explicit harness is prompted");
 
-    // A conflicting harness/qualifier pair throws routing-conflict before any dispatch.
-    const conflict = await route("f23-conflict-chk", "{ harness: 'acp-generic', model: 'other:m-1' }");
+    const other = await route("f23-match-other", F23_MATCH_OTHER);
+    assertStrictEqual(other.status, "completed", "F23 a matching explicit selection of a DIFFERENT harness completes");
+    assertStrictEqual(other.driver, "opencode", "F23 the explicit harness wins over the profile's harness");
+    assertStrictEqual(other.modelRule, "explicit", "F23 the explicit qualified model wins over the profile model");
+    assertStrictEqual(other.model, "m-2", "F23 the stripped qualified model is resolved on the other harness");
+    assert(other.wireOpenCode.some((c) => c.includes("opencode-acp") && c.includes("model=m-2") && c.includes("effort=low")), `F23 the explicit selection reaches the other harness's wire, got ${JSON.stringify(other.wireOpenCode)}`);
+    assertEqual(other.prompts, { fake: 0, acp: 0, opencode: 1 }, "F23 only the explicitly selected harness is prompted (the profile's harness is not)");
+
+    const conflict = await route("f23-conflict-chk", F23_CONFLICT);
     assertStrictEqual(conflict.conflictCode, "routing-conflict", "F23 a conflicting harness/qualifier pair throws routing-conflict");
     assertStrictEqual(conflict.dispatchCount, 0, "F23 a routing conflict writes zero dispatch");
-    assertEqual(conflict.wireAcp, [], "F23 a routing conflict negotiates no wire control");
+    assertEqual(conflict.prompts, { fake: 0, acp: 0, opencode: 0 }, "F23 a routing conflict prompts no peer");
+    assertEqual([...conflict.wireAcp, ...conflict.wireOpenCode], [], "F23 a routing conflict negotiates no wire control");
   },
 });
 
 // --- F24 ------------------------------------------------------------------------
+//
+// A matching explicit harness + qualified model on EACH applicable recording route
+// (acp-generic and opencode over the ACP protocol, claude-cli over its argv), always
+// selected AWAY from the run default (fake): the named harness alone is prompted, once,
+// with the stripped model and the effort on its wire; every other peer is untouched (the
+// wrong-route controls). An unavailable effort on each ACP route is setting-unsupported
+// before prompting (zero prompts anywhere). (The offline claude route confirms any
+// requested pair, so its unsupported-effort case is a GATE-2 probe outcome.)
 
 interface WireEvidence {
+  readonly harness: string;
   readonly status: string;
-  readonly prompts: number;
-  readonly wireControls: string[];
-  readonly settleFailure: string | undefined;
   readonly driver: string | undefined;
+  readonly settleFailure: string | undefined;
+  readonly prompts: { readonly fake: number; readonly acp: number; readonly opencode: number; readonly claude: number };
+  readonly acpWire: string[];
+  readonly openCodeWire: string[];
+  readonly claudeArgs: string[][];
 }
 
-/**
- * Route a QUALIFIED model/effort through the supervisor to a recording ACP transport,
- * SELECTING acp-generic AWAY from the run default (`fake`). Observe the negotiated wire
- * controls, the selected peer and any pre-prompt refusal.
- */
-async function runAcpWire(opts: { offer: { models: string[]; efforts: string[] }; model: string; effort: string }): Promise<WireEvidence> {
-  const transport = new RecordingAcpTransport({ offer: opts.offer, reply: () => ({ kind: "text", text: "ok" }) });
-  const { supervisor, workRoot } = makeSupervisor("f24-acp", { fake: new FakeDriver({}), "acp-generic": offlineAcp(transport, "tool") });
+const OFFER_P24 = { models: ["m-1"], efforts: ["low"] };
+
+async function runWire(harness: "acp-generic" | "opencode" | "claude-cli", effort: string): Promise<WireEvidence> {
+  const fake = new FakeDriver({});
+  let fakePrompts = 0;
+  const fakeDispatch = fake.dispatch.bind(fake);
+  fake.dispatch = (req) => { fakePrompts += 1; return fakeDispatch(req); };
+  const acp = new RecordingAcpTransport({ offer: OFFER_P24, reply: () => ({ kind: "text", text: "ok" }) });
+  const oc = new RecordingOpenCodeTransport({ route: "opencode-acp", offer: OFFER_P24, reply: () => ({ kind: "text", text: "ok" }) });
+  const claude = new SubprocessClaudeTransport();
+  const { supervisor, workRoot } = makeSupervisor(`f24-${harness}-${effort}`, {
+    fake, "acp-generic": offlineAcp(acp, "tool"), opencode: offlineOpenCode(oc), "claude-cli": offlineClaude(claude),
+  });
   const result = await supervisor.run(
-    { script: `async function run(){ return await agent('p', { harness: 'acp-generic', model: 'acp-generic:${opts.model}', effort: '${opts.effort}' }); }`, scriptId: "f24-acp", args: null, driverId: "fake", callerGrant: readOnlyGrant() },
+    { script: `async function run(){ return await agent('p', { harness: '${harness}', model: '${harness}:m-1', effort: '${effort}' }); }`, scriptId: `f24-${harness}`, args: null, driverId: "fake", callerGrant: readOnlyGrant() },
     readOnlyGrant(),
   );
-  const dispatch = recordsOfKind(journalOf(workRoot, result.runId), "dispatch")[0];
-  const settle = recordsOfKind(journalOf(workRoot, result.runId), "settle")[0];
-  return { status: result.status, prompts: transport.prompts, wireControls: transport.wireControls, settleFailure: settle?.failure?.code, driver: dispatch?.driver };
+  const records = journalOf(workRoot, result.runId);
+  return {
+    harness,
+    status: result.status,
+    driver: recordsOfKind(records, "dispatch")[0]?.driver,
+    settleFailure: recordsOfKind(records, "settle")[0]?.failure?.code,
+    prompts: { fake: fakePrompts, acp: acp.prompts, opencode: oc.prompts, claude: claude.calls.length },
+    acpWire: acp.wireControls,
+    openCodeWire: oc.wireControls,
+    claudeArgs: claude.calls.map((c) => c.args),
+  };
 }
 
-/** Route the SAME qualified selection through a SECOND transport (opencode) to assert its route-specific wire encoding. */
-async function runOpenCodeWire(opts: { offer: { models: string[]; efforts: string[] }; model: string; effort: string }): Promise<WireEvidence> {
-  const transport = new RecordingOpenCodeTransport({ route: "opencode-acp", offer: opts.offer, reply: () => ({ kind: "text", text: "ok" }) });
-  const { supervisor, workRoot } = makeSupervisor("f24-oc", { opencode: offlineOpenCode(transport) });
-  const result = await supervisor.run(
-    { script: `async function run(){ return await agent('p', { harness: 'opencode', model: 'opencode:${opts.model}', effort: '${opts.effort}' }); }`, scriptId: "f24-oc", args: null, driverId: "opencode", callerGrant: readOnlyGrant() },
-    readOnlyGrant(),
-  );
-  const dispatch = recordsOfKind(journalOf(workRoot, result.runId), "dispatch")[0];
-  const settle = recordsOfKind(journalOf(workRoot, result.runId), "settle")[0];
-  return { status: result.status, prompts: transport.prompts, wireControls: transport.wireControls, settleFailure: settle?.failure?.code, driver: dispatch?.driver };
+/** The named harness alone was prompted once, with the stripped model and effort on ITS wire. */
+function wireHolds(e: WireEvidence): boolean {
+  const others = Object.entries(e.prompts).filter(([peer]) => peer !== { "acp-generic": "acp", opencode: "opencode", "claude-cli": "claude" }[e.harness]);
+  const onWire = e.harness === "acp-generic" ? e.acpWire.some((c) => c.includes("model=m-1") && c.includes("effort=low"))
+    : e.harness === "opencode" ? e.openCodeWire.some((c) => c.includes("opencode-acp") && c.includes("model=m-1") && c.includes("effort=low"))
+      : e.claudeArgs.length === 1 && argPair(e.claudeArgs[0]!, "--model") === "m-1" && argPair(e.claudeArgs[0]!, "--effort") === "low";
+  return e.status === "completed" && e.driver === e.harness && e.settleFailure === undefined && onWire &&
+    others.every(([, n]) => n === 0) && Object.values(e.prompts).reduce((a, b) => a + b, 0) === 1;
+}
+
+function argPair(args: readonly string[], flag: string): string | undefined {
+  const i = args.indexOf(flag);
+  return i >= 0 ? args[i + 1] : undefined;
 }
 
 export const f24: Fixture = defineFixture<WireEvidence>({
   id: "F24",
   subject: "5.I",
-  title: "a qualified model routed through the supervisor AWAY from the run default negotiates the stripped model/effort on the ACP wire (one prompt); an unavailable effort is setting-unsupported before prompting (zero prompts)",
-  guarantee: (e) => e.status === "completed" && e.prompts === 1 && e.driver === "acp-generic" && e.wireControls.some((c) => c.includes("model=m-1") && c.includes("effort=low")),
-  good: () => runAcpWire({ offer: { models: ["m-1"], efforts: ["low"] }, model: "m-1", effort: "low" }),
-  // Bad: the requested effort is not advertised, so the route refuses before prompting.
-  bad: () => runAcpWire({ offer: { models: ["m-1"], efforts: ["low"] }, model: "m-1", effort: "high" }),
-  expected: async ([good]) => {
-    // Selection away from the run default (`fake`): the qualified selection dispatches on acp-generic.
-    assertStrictEqual(good!.driver, "acp-generic", "F24 the qualified selection routes away from the run default to acp-generic");
-    assertStrictEqual(good!.prompts, 1, "F24 the confirmed control dispatches exactly one prompt");
-    assert(good!.wireControls.some((c) => c.includes("model=m-1") && c.includes("effort=low")), "F24 the stripped qualified model and the effort are negotiated on the acp-generic wire");
-
-    // A SECOND applicable transport (opencode) negotiates the same pair with its route-specific encoding.
-    const oc = await runOpenCodeWire({ offer: { models: ["m-1"], efforts: ["low"] }, model: "m-1", effort: "low" });
-    assertStrictEqual(oc.status, "completed", "F24 the opencode route completes");
-    assertStrictEqual(oc.prompts, 1, "F24 the opencode route dispatches exactly one prompt");
-    assertStrictEqual(oc.driver, "opencode", "F24 the opencode selection routes to the opencode peer");
-    assert(oc.wireControls.some((c) => c.includes("opencode-acp") && c.includes("model=m-1") && c.includes("effort=low")), `F24 the opencode route negotiates its route-specific wire control, got ${JSON.stringify(oc.wireControls)}`);
-
-    // An unavailable effort on a capable route is setting-unsupported before prompting.
-    const refused = await runAcpWire({ offer: { models: ["m-1"], efforts: ["low"] }, model: "m-1", effort: "high" });
-    assertStrictEqual(refused.settleFailure, "setting-unsupported", "F24 an unavailable effort is setting-unsupported");
-    assertStrictEqual(refused.prompts, 0, "F24 a refused setting writes zero prompts");
-    assertEqual(refused.wireControls, [], "F24 a refused setting records no confirmed wire control");
+  title: "a matching explicit harness + qualified model on EACH applicable recording route (acp-generic, opencode, claude-cli) dispatches on the named harness away from the run default with the stripped model and effort on its own wire (protocol fields or argv) — one prompt there, zero at every other peer; an unavailable effort on each ACP route is setting-unsupported before prompting (zero prompts anywhere)",
+  guarantee: wireHolds,
+  good: async () => [await runWire("acp-generic", "low"), await runWire("opencode", "low"), await runWire("claude-cli", "low")],
+  // Bad (measured): the requested effort is not advertised, so the route refuses before prompting.
+  bad: async () => [await runWire("acp-generic", "high"), await runWire("opencode", "high")],
+  expected: async (goods) => {
+    for (const e of goods) {
+      assertStrictEqual(e.driver, e.harness, `F24 (${e.harness}) the qualified selection dispatches on the named harness, away from the run default`);
+      assertStrictEqual(e.status, "completed", `F24 (${e.harness}) the confirmed control completes`);
+      assertStrictEqual(e.prompts.fake, 0, `F24 (${e.harness}) the run default peer is never prompted`);
+      assertStrictEqual(Object.values(e.prompts).reduce((a, b) => a + b, 0), 1, `F24 (${e.harness}) exactly one prompt across all peers`);
+    }
+    const [acp, oc, claude] = goods;
+    assert(acp!.acpWire.some((c) => c.includes("model=m-1") && c.includes("effort=low")), `F24 the acp-generic protocol carries the stripped model and the effort, got ${JSON.stringify(acp!.acpWire)}`);
+    assertEqual(acp!.openCodeWire, [], "F24 the acp-generic selection touches no other ACP peer's wire");
+    assert(oc!.openCodeWire.some((c) => c.includes("opencode-acp") && c.includes("model=m-1") && c.includes("effort=low")), `F24 the opencode route negotiates its route-specific control, got ${JSON.stringify(oc!.openCodeWire)}`);
+    assertEqual(oc!.acpWire, [], "F24 the opencode selection touches no other ACP peer's wire");
+    assertStrictEqual(argPair(claude!.claudeArgs[0] ?? [], "--model"), "m-1", "F24 the claude-cli argv carries the stripped model");
+    assertStrictEqual(argPair(claude!.claudeArgs[0] ?? [], "--effort"), "low", "F24 the claude-cli argv carries the effort");
+    assertEqual([...claude!.acpWire, ...claude!.openCodeWire], [], "F24 the claude-cli selection touches no ACP peer's wire");
+    // An unavailable effort on each ACP route is refused before prompting.
+    for (const harness of ["acp-generic", "opencode"] as const) {
+      const refused = await runWire(harness, "high");
+      assertStrictEqual(refused.settleFailure, "setting-unsupported", `F24 (${harness}) an unavailable effort is setting-unsupported`);
+      assertEqual(refused.prompts, { fake: 0, acp: 0, opencode: 0, claude: 0 }, `F24 (${harness}) a refused setting prompts no peer`);
+      assertEqual([...refused.acpWire, ...refused.openCodeWire], [], `F24 (${harness}) a refused setting records no confirmed wire control`);
+    }
   },
 });

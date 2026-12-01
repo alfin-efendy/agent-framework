@@ -123,8 +123,10 @@ if (subcommand === "prompt") {
 
   if (!session.installed) {
     // No tool was installed for this session: the agent can only produce text, which
-    // the tool rung must reject.
-    emit({ kind: "text", sessionId, turnId:"turn-1", text: JSON.stringify(result) });
+    // the tool rung must reject. An explicit AFW_FAKE_ACP_TEXT sets the exact terminal
+    // text (for a schema-less call, whose text IS the settled value).
+    const text = process.env.AFW_FAKE_ACP_TEXT;
+    emit({ kind: "text", sessionId, turnId:"turn-1", text: text !== undefined ? text : JSON.stringify(result) });
     process.exit(0);
   }
   const scope = session.scope;

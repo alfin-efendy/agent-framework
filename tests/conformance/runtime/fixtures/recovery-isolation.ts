@@ -10,14 +10,16 @@
 // publication boundary and two fresh supervisors race the resume (one lock owner
 // records the outcome, the other observes it, neither redispatches the writer); the
 // resulting ref moves, merge set and merged tree are compared with the table.
-// F45 exercises human decisions. F47/F48/F49 drive the REAL supervisor-owned commit
-// service against the git test double: a failing checker, an unexpected in-checkout
-// file, and a passing candidate derived by the trusted side despite a false no-effect
-// claim — asserting the checker input, quarantine, cache/ref state and the exact
-// published+merged tree. The real OS-enforcement witness runs in GATE-2/GATE-3.
+// F45 drives a question and an approval gate through the authenticated `afw watch`
+// receiver. F47/F48/F49 drive the REAL supervisor-owned commit service against the git
+// test double: a content checker failing a candidate despite a forged worker receipt
+// (through fresh-supervisor recovery), an unexpected in-checkout file, and a passing
+// candidate derived by the trusted side despite a false no-effect claim — asserting the
+// checker evidence, quarantine, ref and merge-set state and the COMPLETE merged tree.
+// The real OS-enforcement witness runs in GATE-2/GATE-3.
 
 import { join } from "node:path";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import {
@@ -32,7 +34,9 @@ import {
 } from "@afw/workflow";
 import { evidenceDigest, loadFixture, type CapabilityRecord, type JournalRecord, type ProbeReport } from "@afw/schemas";
 import { journalOf } from "../_harness.ts";
-import { makeSupervisor, tick, WRITE } from "../_support.ts";
+import { gitDouble, makeSupervisor, tick, WRITE } from "../_support.ts";
+import { Cli } from "@afw/cli";
+import type { WatchControl } from "../../../../packages/cli/src/watch.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import {
@@ -58,8 +62,8 @@ import {
   show,
   revList,
   WRITER_GRANT,
-  type CommitReceipt,
   type OperationAssignment,
+  type WriterRun,
 } from "../../../fixtures/git-double/writer-run.ts";
 
 function requireGit(): void {
@@ -69,52 +73,77 @@ function requireGit(): void {
   assert(HAVE_GIT, "F41/F47-F49 require the git executable on PATH (a declared Phase-1 tool)");
 }
 
-// --- F45 (human decisions through the AUTHENTICATED watch receiver) ----------------
+// --- F45 (human decisions through the AUTHENTICATED `afw watch` receiver) -----------
 //
-// `afw watch` reaches the supervisor over the authenticated IPC control channel: the
-// interactive human identity is bound by the CONNECTION's trusted verifier (never
-// supplied by the caller), and a connection with NO human verifier (a nonhuman
-// capability holder) cannot settle a decision. This drives a real may-ask run to its
-// pending question and answers it through that channel: the status card (read over the
-// same channel) shows the pending item + revision; a wrong-run, nonhuman, stale or
-// schema-invalid attempt leaves it pending; the bound human answer of the exact
-// revision releases the call ONCE and is journaled with the durable human actor +
-// revision; re-delivery of the recorded decision starts nothing new.
+// One call pauses for a QUESTION (a may-ask run) and one for an APPROVAL gate (a call
+// that requires approval). Each decision is driven through the `afw watch <id>` CLI
+// verb — an IPC client of the real supervisor whose interactive human identity is bound
+// by the CONNECTION's trusted verifier (never by the caller's evidence string) — with a
+// stale revision, a wrong run (through `afw answer`/`afw approve`, the same receiver; a
+// run the capability does not authorize), and a valid run-capability holder whose
+// connection verifies no human. Every invalid attempt leaves the item pending with zero
+// dispatch; the bound human decision of the exact revision releases the call ONCE; a
+// repeated decision starts nothing new. A DENIED gate (the refusal with no question)
+// returns a genuine null with `approval-denied` and zero dispatch. The pending item and
+// its evidence are on the card before the decision, and the durable decision binds the
+// human actor, run, operation and exact revision.
 
-interface WatchEvidence {
+interface DecisionEvidence {
+  readonly kind: "needs-input" | "approval-gate";
+  readonly cardPending: { kind?: string; opId?: string; revision?: string; evidenceSoFar?: unknown } | undefined;
+  /** Whether the card already showed the pending item as the call was suspended (observed only). */
+  readonly cardAtRaise: boolean;
   readonly opId: string;
   readonly revision: string;
-  readonly cardHasPending: boolean;
-  readonly wrongRunCode: string | undefined;
-  readonly nonhumanCode: string | undefined;
-  readonly stale: { status: string; code?: string };
-  readonly invalidAnswer: { status: string; code?: string };
+  readonly wrongRunErr: string;
+  readonly nonhumanErr: string;
+  readonly staleErr: string;
+  readonly invalidErr: string | undefined;
   readonly stillPending: boolean;
-  readonly ok: { status: string; value?: unknown };
+  readonly dispatchesBeforeDecision: number;
+  readonly okCode: number;
+  readonly okOut: string;
   readonly value: unknown;
-  readonly repeat: { status: string; value?: unknown };
-  readonly settleWithValue: number;
-  readonly dispatched: number;
+  readonly repeatCode: number;
+  readonly repeatOut: string;
+  readonly dispatches: number;
+  readonly settlesWithValue: number;
+  readonly settleFailures: string[];
   readonly decisions: number;
   readonly decisionActor: string | undefined;
   readonly decisionRevision: string | undefined;
   readonly decisionOpId: string | undefined;
+  readonly decisionRunId: string | undefined;
 }
 
-async function runWatch(): Promise<WatchEvidence> {
-  const schema = { type: "object", properties: { choice: { type: "string" } }, required: ["choice"] };
-  const fake = new FakeDriver({ responses: { q: { kind: "failure", failure: { code: "needs-input", message: "which path?", remediation: "answer", retriable: true } } } });
-  const { supervisor, workRoot } = makeSupervisor("f45", { fake });
+const F45_SCHEMA = { type: "object", properties: { choice: { type: "string" } }, required: ["choice"] };
+
+async function runDecision(kind: "needs-input" | "approval-gate", decision: "approve" | "deny" = "approve"): Promise<DecisionEvidence> {
+  const fake = new FakeDriver({
+    responses: {
+      q: { kind: "failure", failure: { code: "needs-input", message: "which path?", remediation: "answer", retriable: true } },
+      gated: { kind: "value", value: "gated-work-done" },
+    },
+  });
+  const { supervisor, workRoot } = makeSupervisor(`f45-${kind}-${decision}`, { fake });
+  const script = kind === "needs-input"
+    ? `async function run(){ return await agent('q', { schema: ${JSON.stringify(F45_SCHEMA)} }); }`
+    : "async function run(){ const v = await agent('gated', { requireApproval: true }); return { got: v, isNull: v === null }; }";
   const { runId, capabilityToken } = await supervisor.createDetachedRun(
-    { script: `async function run(){ return await agent('q', { schema: ${JSON.stringify(schema)} }); }`, scriptId: "f45", args: null, driverId: "fake", interaction: "may-ask" },
+    { script, scriptId: `f45-${kind}`, args: null, driverId: "fake", ...(kind === "needs-input" ? { interaction: "may-ask" as const } : {}) },
     WRITE,
     { ceiling: WRITE, deliver: async () => {} },
   );
   for (let i = 0; i < 5000 && !supervisor.pendingItemOf(runId); i++) await tick();
+  const cardNow = () => supervisor.status(runId, capabilityToken).pendingItem as DecisionEvidence["cardPending"];
+  // The card as the gate is raised (observed, bounded wait; see the routed note on the
+  // approval gate) — the row's requirement is the card BEFORE the valid decision below.
+  let cardAtRaise = cardNow();
+  for (let i = 0; i < 50 && !cardAtRaise; i++) { await tick(); cardAtRaise = cardNow(); }
+  const pending = supervisor.pendingItemOf(runId)!;
+  const opId = pending.opId;
+  const revision = pending.revision;
 
-  // The authenticated watch channel: a human connection whose trusted interactive
-  // adapter binds the human to the decision, and a nonhuman connection that attests the
-  // host ceiling but verifies NO human (so it can never settle a decision).
   const server = new SupervisorIpcServer(supervisor, WRITE);
   const ipc = createInProcessServer({ authenticate: server.authenticator() });
   await server.listen(ipc);
@@ -123,115 +152,163 @@ async function runWatch(): Promise<WatchEvidence> {
     verifyHuman: () => ({ identity: "ada", expiresAt: Date.now() + 1_000_000 }),
   };
   const nonhumanSession = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
-  const human = ipc.openClient({ session: humanSession });
-  const nonhumanClient = ipc.openClient({ session: nonhumanSession });
-  await human.connect();
-  await nonhumanClient.connect();
+  // The CLI always presents a self-asserted identity string; only the connection's
+  // trusted verifier can bind a human, so the nonhuman connection must be refused.
+  type DecisionSession = { currentGrant: () => { grant: typeof WRITE; expiresAt: number }; verifyHuman?: () => { identity: string; expiresAt: number } };
+  const cli = (session: DecisionSession, controls: WatchControl[] = []) => new Cli({
+    workRoot, projectPolicy: WRITE, drivers: {}, gitRunner: gitDouble(),
+    dialer: {
+      dialCreate: async () => { throw new Error("F45 decides an existing run; no creation is dialled"); },
+      dialRun: async () => { const client = ipc.openClient({ session }); await client.connect(); return client; },
+    },
+    // The SAME capability is presented for every run id, so a wrong run is genuinely unauthorized.
+    capabilityProvider: () => capabilityToken,
+    // A self-asserted evidence string the receiver ignores; it is long and non-hex so the
+    // in-process transport's bearer-leak guard can never match it inside a public frame
+    // (a short hex-like string can collide with a random correlation id or revision).
+    humanIdentity: "interactive-human-operator", watchControls: controls, stdout: () => undefined, stderr: () => undefined,
+  });
+  const control = (rev: string, answer: unknown = { choice: "left" }): WatchControl => kind === "needs-input"
+    ? { kind: "answer", opId, revision: rev, answer }
+    : { kind: "approve", opId, revision: rev, decision };
+  const watch = (session: DecisionSession, ctl: WatchControl) => cli(session, [ctl]).exec(["watch", runId]);
+  const dispatchCount = () => journalOf(workRoot, runId).filter((r) => r.kind === "dispatch").length;
 
-  // The status card over the SAME authenticated channel shows the pending item + revision.
-  const statusReply = await human.request({ protocol: "afw-ipc/1", id: "s1", op: "status", params: { runId } }, { runCapability: capabilityToken });
-  const card = statusReply.result as { pendingItem?: { opId?: string; revision?: string } };
-  const opId = card.pendingItem?.opId ?? "";
-  const revision = card.pendingItem?.revision ?? "";
-
-  // The human identity is bound by the connection's trusted verifier (verifyHuman),
-  // NOT by a request-level evidence string — so the presentation carries only the
-  // owner capability (a long out-of-band token), never a short self-asserted identity.
-  const answer = (
-    id: string,
-    over: { runId?: string; revision?: string; answer?: unknown },
-    client = human,
-    present: { runCapability?: string; humanEvidence?: string } = { runCapability: capabilityToken },
-  ) =>
-    client.request(
-      { protocol: "afw-ipc/1", id, op: "answer", params: { runId: over.runId ?? runId, opId, revision: over.revision ?? revision, answer: over.answer ?? { choice: "left" } } },
-      present,
-    );
-
-  // wrong-run: the presented capability does not authorize run-9999 -> unauthorized.
-  const wrongRun = await answer("a-wrong", { runId: "run-9999" });
-  // nonhuman: a connection that verifies no human cannot settle -> human-evidence-required.
-  const nonhuman = await answer("a-nonhuman", {}, nonhumanClient, { runCapability: capabilityToken });
-  // stale revision / schema-invalid answer -> refused, leaving the item pending.
-  const stale = await answer("a-stale", { revision: "stale-rev" });
-  const invalid = await answer("a-invalid", { answer: { choice: 42 } });
+  // Wrong run: the presented capability does not authorize run-9999 (the same receiver
+  // through the single-shot decision verb, so no waiting watch is left dangling).
+  const wrongArgs = kind === "needs-input"
+    ? ["answer", "run-9999", "--op", opId, "--revision", revision, "--answer", JSON.stringify({ choice: "left" })]
+    : ["approve", "run-9999", "--op", opId, "--revision", revision];
+  const wrongRun = await cli(humanSession).exec(wrongArgs);
+  const nonhuman = await watch(nonhumanSession, control(revision));
+  const stale = await watch(humanSession, control("stale-rev"));
+  const invalid = kind === "needs-input" ? await watch(humanSession, control(revision, { choice: 42 })) : undefined;
   const stillPending = supervisor.pendingItemOf(runId) !== undefined;
+  const dispatchesBeforeDecision = dispatchCount();
+  // The card before the valid decision (bounded wait for the supervisor's card refresh).
+  let cardPending = cardNow();
+  for (let i = 0; i < 200 && !cardPending; i++) { await tick(); cardPending = cardNow(); }
 
-  // The bound human answer of the exact revision releases the call exactly once.
-  const ok = await answer("a-ok", {});
-  const result = await supervisor.result(runId, capabilityToken, { wait: true });
-  const repeat = await answer("a-repeat", {}); // re-delivery of the recorded decision is idempotent
-
-  await human.close();
-  await nonhumanClient.close();
+  // The connection-bound human decision of the exact revision, then a repeat.
+  const ok = await watch(humanSession, control(revision));
+  const value = (await supervisor.result(runId, capabilityToken, { wait: true })).value;
+  const repeat = await watch(humanSession, control(revision));
   await ipc.close();
 
   const records = journalOf(workRoot, runId);
   const decisionsFile = join(workRoot, "runs", runId, "decisions.jsonl");
   const decisionLines = existsSync(decisionsFile)
     ? readFileSync(decisionsFile, "utf8").split("\n").filter((l) => l.includes("human-decision"))
-      .map((l) => JSON.parse(l) as { approval?: { kind?: string; humanIdentity?: string; revision?: string; opId?: string } })
+      .map((l) => JSON.parse(l) as { approval?: { kind?: string; humanIdentity?: string; revision?: string; opId?: string; runId?: string } })
     : [];
   const decided = decisionLines.find((r) => r.approval?.kind === "decision")?.approval;
-
-  const okR = ok.result as { status?: string; value?: unknown };
-  const repeatR = repeat.result as { status?: string; value?: unknown };
-  const staleR = stale.result as { status?: string; code?: string };
-  const invalidR = invalid.result as { status?: string; code?: string };
-
+  const settles = records.filter((r): r is Extract<JournalRecord, { kind: "settle" }> => r.kind === "settle");
+  const firstError = (text: string) => /error: ([\w-]+):/.exec(text)?.[1] ?? "";
   return {
-    opId, revision,
-    cardHasPending: card.pendingItem?.opId !== undefined && card.pendingItem.opId === opId,
-    wrongRunCode: wrongRun.ok ? undefined : wrongRun.error?.code,
-    nonhumanCode: nonhuman.ok ? undefined : nonhuman.error?.code,
-    stale: { status: staleR.status ?? "answered", ...(staleR.code ? { code: staleR.code } : {}) },
-    invalidAnswer: { status: invalidR.status ?? "answered", ...(invalidR.code ? { code: invalidR.code } : {}) },
+    kind, cardPending, cardAtRaise: cardAtRaise !== undefined, opId, revision,
+    wrongRunErr: firstError(wrongRun.err),
+    nonhumanErr: firstError(nonhuman.err),
+    staleErr: firstError(stale.err),
+    invalidErr: invalid ? firstError(invalid.err) : undefined,
     stillPending,
-    ok: { status: okR.status ?? "refused", value: okR.value },
-    value: result.value,
-    repeat: { status: repeatR.status ?? "refused", value: repeatR.value },
-    settleWithValue: records.filter((r) => r.kind === "settle" && (r as { value?: unknown }).value !== undefined).length,
-    dispatched: records.filter((r) => r.kind === "dispatch").length,
+    dispatchesBeforeDecision,
+    okCode: ok.code,
+    okOut: ok.out,
+    value,
+    repeatCode: repeat.code,
+    repeatOut: repeat.out,
+    dispatches: dispatchCount(),
+    settlesWithValue: settles.filter((s) => s.value !== undefined).length,
+    settleFailures: settles.flatMap((s) => (s.failure ? [s.failure.code] : [])),
     decisions: decisionLines.length,
     decisionActor: decided?.humanIdentity,
     decisionRevision: decided?.revision,
     decisionOpId: decided?.opId,
+    decisionRunId: decided?.runId,
   };
 }
 
-export const f45: Fixture = defineFixture<{ status: string; code?: string | undefined; stillPending: boolean }>({
+/** Every invalid attempt was refused at the receiver and left the item pending with zero dispatch. */
+function refusalsHold(e: DecisionEvidence, expectedStale: string): boolean {
+  return e.cardPending?.kind === e.kind && e.cardPending.opId === e.opId && e.cardPending.revision === e.revision &&
+    e.wrongRunErr === "unauthorized" && e.nonhumanErr === "human-evidence-required" && e.staleErr === expectedStale &&
+    (e.kind === "approval-gate" || e.invalidErr === "invalid-answer") && e.stillPending && e.dispatchesBeforeDecision === (e.kind === "needs-input" ? 1 : 0);
+}
+
+function releasedOnce(e: DecisionEvidence): boolean {
+  return e.okCode === 0 && e.repeatCode === 0 && e.settlesWithValue === 1 && e.dispatches === 1 &&
+    e.decisionActor === "ada" && e.decisionRevision === e.revision && e.decisionOpId === e.opId;
+}
+
+interface WatchMatrix {
+  readonly question: DecisionEvidence;
+  readonly approval: DecisionEvidence;
+  readonly denied: DecisionEvidence;
+}
+
+let f45Question: Promise<DecisionEvidence> | undefined;
+let f45Denied: Promise<DecisionEvidence> | undefined;
+
+async function runWatchMatrix(approvalDecision: "approve" | "deny"): Promise<WatchMatrix> {
+  return {
+    question: await (f45Question ??= runDecision("needs-input")),
+    approval: await runDecision("approval-gate", approvalDecision),
+    denied: await (f45Denied ??= runDecision("approval-gate", "deny")),
+  };
+}
+
+
+function watchHolds(m: WatchMatrix): boolean {
+  const { question: q, approval: a, denied: d } = m;
+  return refusalsHold(q, "stale-revision") && releasedOnce(q) && JSON.stringify(q.value) === JSON.stringify({ choice: "left" }) &&
+    refusalsHold(a, "stale-revision") && releasedOnce(a) && JSON.stringify(a.value) === JSON.stringify({ got: "gated-work-done", isNull: false }) &&
+    refusalsHold(d, "stale-revision") && d.dispatches === 0 && JSON.stringify(d.value) === JSON.stringify({ got: null, isNull: true }) &&
+    JSON.stringify(d.settleFailures) === JSON.stringify(["approval-denied"]);
+}
+
+export const f45: Fixture = defineFixture<WatchMatrix>({
   id: "F45",
   subject: "5.L",
-  title: "a may-ask gated call: the AUTHENTICATED watch receiver refuses a stale/wrong-run/nonhuman/invalid answer (leaving it pending) and releases the call ONCE for the connection-bound human decision of the exact revision; the decision is journaled with the durable actor + revision",
-  guarantee: (e) => e.status === "refused" && e.code === "stale-revision" && e.stillPending,
-  // A stale-revision answer through the authenticated watch receiver is refused and leaves it pending.
-  good: async () => {
-    const w = await runWatch();
-    return { status: w.stale.status, code: w.stale.code, stillPending: w.stillPending };
-  },
-  // Bad: the correct answer is accepted (not a refusal) — the negative control.
-  bad: async () => {
-    const w = await runWatch();
-    return { status: w.ok.status, code: undefined, stillPending: false };
-  },
-  expected: async () => {
-    const w = await runWatch();
-    assert(w.cardHasPending, "F45 the status card (over the authenticated channel) shows the pending item before any decision");
-    assertStrictEqual(w.wrongRunCode, "unauthorized", "F45 a wrong-run answer (capability does not authorize that run) is unauthorized");
-    assertStrictEqual(w.nonhumanCode, "human-evidence-required", "F45 a nonhuman capability holder (no connection-bound human) cannot settle a decision");
-    assertEqual(w.stale, { status: "refused", code: "stale-revision" }, "F45 a stale-revision answer is refused");
-    assertEqual(w.invalidAnswer, { status: "refused", code: "invalid-answer" }, "F45 an answer failing the step schema is refused");
-    assert(w.stillPending, "F45 the item stays pending after every refused attempt");
-    assertEqual(w.ok, { status: "answered", value: { choice: "left" } }, "F45 the connection-bound answer of the exact revision continues with the validated value");
-    assertEqual(w.value, { choice: "left" }, "F45 the run completes with the answered value");
-    assertStrictEqual(w.settleWithValue, 1, "F45 exactly one settlement with a value (the call releases once)");
-    assertStrictEqual(w.dispatched, 1, "F45 the question dispatched exactly once (the answer re-dispatches nothing)");
-    assertEqual(w.repeat, { status: "answered", value: { choice: "left" } }, "F45 re-delivering the recorded decision starts nothing new");
-    assertStrictEqual(w.decisions, 2, "F45 exactly the pending item + the one decision are journaled (no refused attempt journals a decision)");
-    // The journaled decision binds the DURABLE human actor, the exact revision and the op.
-    assertStrictEqual(w.decisionActor, "ada", "F45 the journaled decision records the connection-verified human actor");
-    assertStrictEqual(w.decisionRevision, w.revision, "F45 the journaled decision records the exact answered revision");
-    assertStrictEqual(w.decisionOpId, w.opId, "F45 the journaled decision binds the exact pending operation");
+  title: "a question and an approval gate through the AUTHENTICATED `afw watch` receiver: wrong-run, stale-revision and nonhuman (capability-only) attempts leave each pending with zero dispatch; the connection-bound human decision of the exact revision releases each call ONCE (the answer's validated value; the approved work), a repeat starts nothing; a denied gate returns a genuine null (approval-denied, zero dispatch); the card shows the pending item and the durable decision binds the human, run, op and revision",
+  guarantee: watchHolds,
+  good: () => runWatchMatrix("approve"),
+  // Bad (measured): the human DENIES the approval gate instead of approving it — the
+  // gated work never runs, so "the approval releases the call once" does not hold.
+  bad: () => runWatchMatrix("deny"),
+  expected: ([good]) => {
+    for (const e of [good!.question, good!.approval, good!.denied]) {
+      const label = e === good!.denied ? "denied gate" : e.kind;
+      assertStrictEqual(e.cardPending?.kind, e.kind, `F45 (${label}) the status card shows the pending item before the valid decision`);
+      assertStrictEqual(e.cardPending?.opId, e.opId, `F45 (${label}) the card's pending item names the exact op`);
+      assertStrictEqual(e.cardPending?.revision, e.revision, `F45 (${label}) the card's pending item names the exact revision`);
+      assert(e.cardPending?.evidenceSoFar !== undefined, `F45 (${label}) the card carries the evidence so far`);
+      assertStrictEqual(e.wrongRunErr, "unauthorized", `F45 (${label}) a wrong-run decision is unauthorized`);
+      assertStrictEqual(e.nonhumanErr, "human-evidence-required", `F45 (${label}) a capability holder with no connection-bound human cannot decide`);
+      assertStrictEqual(e.staleErr, "stale-revision", `F45 (${label}) a stale-revision decision is refused`);
+      assert(e.stillPending, `F45 (${label}) the item stays pending after every refused attempt`);
+    }
+    const q = good!.question;
+    assertStrictEqual(q.invalidErr, "invalid-answer", "F45 an answer failing the step schema is refused");
+    assertStrictEqual(q.dispatchesBeforeDecision, 1, "F45 the question dispatched once before the answer");
+    assert(/watch: answered op \S+: answered/.test(q.okOut), "F45 the watch Answer control reports the answered continuation");
+    assertEqual(q.value, { choice: "left" }, "F45 the answered call returns the validated value");
+    const a = good!.approval;
+    assertStrictEqual(a.dispatchesBeforeDecision, 0, "F45 the gated work does not dispatch while the approval is pending");
+    assert(/watch: approve op \S+: approved/.test(a.okOut), "F45 the watch Approve control reports the approval");
+    assertEqual(a.value, { got: "gated-work-done", isNull: false }, "F45 the approved gated work runs and returns its value");
+    for (const e of [q, a]) {
+      assertStrictEqual(e.dispatches, 1, `F45 (${e.kind}) exactly one dispatch in total (the decision and its repeat add none)`);
+      assertStrictEqual(e.settlesWithValue, 1, `F45 (${e.kind}) exactly one settlement with a value (the call releases once)`);
+      assertStrictEqual(e.repeatCode, 0, `F45 (${e.kind}) a repeated decision is idempotent`);
+      assertStrictEqual(e.decisionActor, "ada", `F45 (${e.kind}) the durable decision records the connection-verified human`);
+      assertStrictEqual(e.decisionRevision, e.revision, `F45 (${e.kind}) the durable decision records the exact revision`);
+      assertStrictEqual(e.decisionOpId, e.opId, `F45 (${e.kind}) the durable decision binds the exact operation`);
+      assertStrictEqual(e.decisions, 2, `F45 (${e.kind}) exactly the pending item and the one decision are journaled (no refused attempt journals a decision)`);
+    }
+    const d = good!.denied;
+    assertEqual(d.value, { got: null, isNull: true }, "F45 a denied gate returns a genuine null");
+    assertEqual(d.settleFailures, ["approval-denied"], "F45 the denied gate settles approval-denied");
+    assertStrictEqual(d.dispatches, 0, "F45 the denied gated work never dispatches");
   },
 });
 
@@ -249,248 +326,433 @@ export const f45: Fixture = defineFixture<{ status: string; code?: string | unde
 // the exact verified commit.
 
 const PERMIT: OperationAssignment["permitted"] = [{ path: "answer.txt", kinds: ["add"] }];
+const SIBLING_PERMIT: OperationAssignment["permitted"] = [{ path: "sibling.txt", kinds: ["add"] }];
 
-/** A forged pass receipt the trusted side never issued (built from the real candidate row). */
-function forgedReceiptOf(run: ReturnType<typeof makeWriterRun>, runId: string, opId: string): CommitReceipt {
-  const rows = run.commitJournal(runId, opId).readAll();
-  const candidate = rows.find((r): r is Extract<JournalRecord, { kind: "candidate"; format: "afw-journal/phase-1" }> => r.kind === "candidate");
-  const dispatch = rows.find((r): r is Extract<JournalRecord, { kind: "dispatch"; format: "afw-journal/phase-1" }> => r.kind === "dispatch" && "assignment" in r);
-  const a = dispatch?.assignment;
-  if (!candidate || !a) throw new Error("F47 expected a captured candidate to forge against");
-  return {
-    runId: a.runId, opId: a.opId, attemptId: a.attemptId, branch: a.branch,
-    candidateId: candidate.candidateId, tree: candidate.tree, expectedBase: a.expectedBase,
-    scopeDigest: digest(a.permitted), fullDiffDigest: candidate.fullDiffDigest, payloadDigest: candidate.payload.digest,
-    checker: a.checker, checkerOutcome: { outcome: "pass", exitCode: 0, evidence: {}, evidenceDigest: digest({}) },
-  } as CommitReceipt;
+/**
+ * A CONTENT checker on the trusted side: it reads each permitted path from the immutable
+ * candidate view and passes only when every present permitted file holds exactly the
+ * expected bytes — so pass/fail is decided by the candidate's actual payload.
+ */
+function contentChecker(expected: Record<string, string>): StubChecker {
+  return new StubChecker((inv) => {
+    for (const name of inv.permittedPaths) {
+      if (!inv.artifactView.paths.includes(name)) continue;
+      const bytes = Buffer.from(inv.artifactView.read(name)).toString("utf8");
+      if (bytes !== expected[name]) return failResult(1, { reason: "assertion-failed", path: name });
+    }
+    return passResult({ checked: [...inv.permittedPaths].sort() });
+  });
 }
+
+/** The COMPLETE tree of a revision: every path mapped to its exact bytes. */
+function treeContents(run: WriterRun, revision: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of run.git(["ls-tree", "-r", "--name-only", revision]).split("\n").filter((l) => l.length > 0)) {
+    out[name] = show(run.repo, `${revision}:${name}`);
+  }
+  return out;
+}
+
+/** The writer's assigned branch, read from its durable dispatch BEFORE any tampering. */
+function assignedBranch(run: WriterRun, runId: string, opId: string): string | undefined {
+  const dispatch = run.commitJournal(runId, opId).readAll().find((row) => row.kind === "dispatch" && "format" in row);
+  return dispatch?.kind === "dispatch" && "format" in dispatch ? dispatch.assignment?.branch : undefined;
+}
+
+function refTip(run: WriterRun, branch: string | undefined): string {
+  return branch ? run.git(["rev-parse", `refs/heads/${branch}`]) : run.base;
+}
+
+/** Drive one writer through the real supervisor, capturing its run id and capability even when it throws. */
+async function driveWriter(run: WriterRun, prompt: string, permitted: OperationAssignment["permitted"], scriptId: string):
+    Promise<{ runId: string; token: string; status: string; value: unknown; code: string | undefined }> {
+  let runId = "";
+  let token = "";
+  try {
+    const result = await run.supervisor.run(
+      { script: writeScript(prompt, permitted), scriptId, args: null, driverId: "writer", callerGrant: WRITER_GRANT,
+        onCreated: (handoff) => { runId = handoff.runId; token = handoff.runCapability; } },
+      WRITER_GRANT,
+    );
+    return { runId: result.runId, token: token || result.capabilityToken, status: result.status, value: result.value, code: undefined };
+  } catch (error) {
+    return { runId, token, status: "threw", value: undefined, code: (error as { envelope?: { code?: string } }).envelope?.code };
+  }
+}
+
+/** The verified merge set's entry for one op after a resume ("absent", "threw:<code>" or the commit id). */
+function mergeEntry(supervisor: { verifiedMergeSet(runId: string, token: string): { byOp: Record<string, string> } }, runId: string, token: string, opId: string): string {
+  try {
+    return supervisor.verifiedMergeSet(runId, token).byOp[opId] ?? "absent";
+  } catch (error) {
+    return `threw:${(error as { envelope?: { code?: string } }).envelope?.code ?? "error"}`;
+  }
+}
+
+// --- F47 ---------------------------------------------------------------------------
+//
+// A passing SIBLING writer (distinct path and bytes) publishes first. The failing writer
+// then captures an in-scope candidate from the expected base, CLAIMS a written pass and
+// carries a FORGED pass receipt in its own settlement (the sibling's genuine receipt,
+// mis-bound to this op). The trusted content checker fails on the candidate's payload.
+// The candidate is quarantined with the actual failing checker receipt; the assigned ref
+// stays at base. Recovery is exercised twice through `supervisor.resume` on FRESH
+// supervisors: once untampered, and once after a rebound forged pass receipt (this op's
+// run, attempt, candidate and digests) is placed in the op's durable commit journal —
+// both stay blocked with no publication, no cached success and no merge entry. Merging
+// the passing sibling yields exactly the base plus the sibling's file.
 
 interface F47Evidence {
-  readonly verdict: string;
-  readonly forgedPublished: boolean;
-  readonly tipAtBase: boolean;
-  readonly hasReceipt: boolean;
+  readonly failingCode: string | undefined;
+  readonly verdict: string | undefined;
+  readonly denialCandidate: string | undefined;
+  readonly candidateId: string | undefined;
+  readonly denialEvidence: unknown;
   readonly denialDigest: string | undefined;
+  readonly kinds: string[];
+  readonly forgedInSettlement: boolean;
+  readonly quarantined: boolean;
+  readonly tipAtBaseBefore: boolean;
+  readonly resumeStatus: string;
+  readonly tipAtBaseAfterResume: boolean;
+  readonly mergeAfterResume: string;
+  readonly forgedResumeStatus: string;
+  readonly tipAtBaseAfterForgedResume: boolean;
+  readonly mergeAfterForgedResume: string;
+  readonly cachedSuccess: boolean;
+  readonly redispatchOnRecovery: number;
+  readonly siblingStatus: string;
+  readonly siblingMerged: boolean;
+  readonly mergedTree: Record<string, string>;
 }
 
-async function runF47(checkerPasses: boolean): Promise<F47Evidence> {
+async function runF47(failingBytes: string): Promise<F47Evidence> {
+  const forged: { receipt?: unknown } = {};
   const run = makeWriterRun("f47", {
-    writers: { write: { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "written" } },
-    checker: checkerPasses ? new StubChecker(() => passResult({ checked: "answer.txt" }))
-      : new StubChecker(() => failResult(1, { reason: "assertion-failed" })),
+    writers: {
+      sibling: { files: { "sibling.txt": "five\n" }, value: "five", sideEffect: "written" },
+      write: { files: { "answer.txt": failingBytes }, value: "4", sideEffect: "written", raw: forged },
+    },
+    checker: contentChecker({ "answer.txt": "4\n", "sibling.txt": "five\n" }),
   });
-  // The worker CLAIMS a written pass; the trusted-side checker is the authority.
-  const completed = await run.supervisor.run(
-    { script: writeScript("write", PERMIT), scriptId: "f47", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
-    WRITER_GRANT,
-  ).then(() => true).catch(() => false);
-  const runId = run.runIds()[0]!;
-  const opId = `${runId}-call-0`;
-  const records = run.commitJournal(runId, opId).readAll();
-  const kinds = records.map((r) => r.kind);
-  const denial = records.find((r): r is Extract<JournalRecord, { kind: "verification-denied"; format: "afw-journal/phase-1" }> => r.kind === "verification-denied");
-  const verdict = denial ? denial.outcome : (completed ? "pass" : "none");
-  // A forged receipt the trusted side never issued cannot publish (ref stays at base).
-  let forgedPublished = false;
-  if (kinds.includes("candidate")) {
-    forgedPublished = (await run.mergeService(runId, opId).publish(forgedReceiptOf(run, runId, opId))).published;
+  const sibling = await driveWriter(run, "sibling", SIBLING_PERMIT, "f47-sibling");
+  const siblingOp = `${sibling.runId}-call-0`;
+  // The worker's forged receipt: the sibling's GENUINE trusted receipt, mis-bound to this op.
+  forged.receipt = run.commitJournal(sibling.runId, siblingOp).readAll().find((row) => row.kind === "receipt");
+
+  const failing = await driveWriter(run, "write", PERMIT, "f47");
+  const opId = `${failing.runId}-call-0`;
+  const rows = run.commitJournal(failing.runId, opId).readAll();
+  const candidate = rows.find((r): r is Extract<JournalRecord, { kind: "candidate"; format: "afw-journal/phase-1" }> => r.kind === "candidate");
+  const denial = rows.find((r): r is Extract<JournalRecord, { kind: "verification-denied"; format: "afw-journal/phase-1" }> => r.kind === "verification-denied");
+  const branch = assignedBranch(run, failing.runId, opId);
+  const tipAtBaseBefore = refTip(run, branch) === run.base;
+  const dispatchedBefore = run.driver.dispatched.length;
+
+  // Recovery #1 (untampered) on a FRESH supervisor.
+  const first = run.freshSupervisor();
+  const resumed = await first.resume(failing.runId, failing.token, WRITER_GRANT).then((r) => r.status, () => "threw");
+  const tipAtBaseAfterResume = refTip(run, branch) === run.base;
+  const mergeAfterResume = mergeEntry(first, failing.runId, failing.token, opId);
+
+  // Recovery #2: forged settlement evidence at rest — a pass receipt rebound to THIS op's
+  // run, attempt, candidate, tree and digests is placed in its durable commit journal.
+  if (candidate && forged.receipt) {
+    const dispatch = rows.find((r) => r.kind === "dispatch" && "format" in r) as { assignment?: { branch: string } } | undefined;
+    const rebound = { ...(forged.receipt as Record<string, unknown>), runId: failing.runId, opId, attemptId: candidate.attemptId,
+      candidateId: candidate.candidateId, tree: candidate.tree, fullDiffDigest: candidate.fullDiffDigest,
+      payloadDigest: candidate.payload.digest, branch: dispatch?.assignment?.branch };
+    appendFileSync(join(run.workRoot, "runs", failing.runId, "commits", opId, "journal.jsonl"), JSON.stringify(rebound) + "\n");
   }
+  const second = run.freshSupervisor();
+  const forgedResumeStatus = await second.resume(failing.runId, failing.token, WRITER_GRANT).then((r) => r.status, () => "threw");
+  const tipAtBaseAfterForgedResume = refTip(run, branch) === run.base;
+  const mergeAfterForgedResume = mergeEntry(second, failing.runId, failing.token, opId);
+  const cachedSuccess = await second.result(failing.runId, failing.token).then((r) => r.status === "completed" || r.value !== undefined, () => false);
+
+  // Merge the passing sibling explicitly; the complete merged tree is compared.
+  const siblingTip = run.assignedTip(sibling.runId);
+  const merge = await run.mergeService(sibling.runId, siblingOp).merge({ integrationBase: run.base, destination: "integration", commits: [siblingTip] });
+  const quarantine = run.quarantineRefs().split("\n").filter((l) => l.length > 0);
+
   return {
-    verdict,
-    forgedPublished,
-    tipAtBase: run.assignedTip(runId) === run.base,
-    hasReceipt: kinds.includes("receipt"),
+    failingCode: failing.code,
+    verdict: denial?.outcome,
+    denialCandidate: denial?.candidateId,
+    candidateId: candidate?.candidateId,
+    denialEvidence: denial?.evidence,
     denialDigest: denial?.evidenceDigest,
+    kinds: rows.map((r) => r.kind),
+    forgedInSettlement: forged.receipt !== undefined,
+    quarantined: candidate !== undefined && quarantine.includes(candidate.candidateId),
+    tipAtBaseBefore,
+    resumeStatus: resumed,
+    tipAtBaseAfterResume,
+    mergeAfterResume,
+    forgedResumeStatus,
+    tipAtBaseAfterForgedResume,
+    mergeAfterForgedResume,
+    cachedSuccess,
+    redispatchOnRecovery: run.driver.dispatched.length - dispatchedBefore,
+    siblingStatus: sibling.status,
+    siblingMerged: merge.merged,
+    mergedTree: merge.merged ? treeContents(run, "integration") : {},
   };
 }
+
+const F47_TREE = { "seed.txt": "seed", "sibling.txt": "five" };
+
+function f47Holds(e: F47Evidence): boolean {
+  return e.failingCode === "effect-unverified" && e.verdict === "checker-failed" && e.candidateId !== undefined &&
+    e.denialCandidate === e.candidateId && !e.kinds.includes("receipt") && !e.kinds.includes("publication") &&
+    e.quarantined && e.tipAtBaseBefore && e.tipAtBaseAfterResume && e.tipAtBaseAfterForgedResume &&
+    e.resumeStatus !== "completed" && e.forgedResumeStatus !== "completed" &&
+    e.mergeAfterResume === "absent" && !/^[0-9a-f]{40}$/.test(e.mergeAfterForgedResume) &&
+    !e.cachedSuccess && e.redispatchOnRecovery === 0 &&
+    e.siblingMerged && JSON.stringify(e.mergedTree) === JSON.stringify(F47_TREE);
+}
+
+let f47Good: Promise<F47Evidence> | undefined;
 
 export const f47: Fixture = defineFixture<F47Evidence>({
   id: "F47",
   subject: "5.L",
-  title: "through settlement: a failing checker (despite a worker pass claim) issues no receipt; the ref stays at base; a forged pass receipt is refused",
-  guarantee: (e) => e.verdict === "checker-failed" && !e.forgedPublished && e.tipAtBase && !e.hasReceipt,
-  good: () => (requireGit(), runF47(false)),
-  // Bad: a passing checker on an in-scope candidate is NOT checker-failed.
-  bad: () => (requireGit(), runF47(true)),
-  expected: async () => {
-    requireGit();
-    const e = await runF47(false);
-    assertStrictEqual(e.verdict, "checker-failed", "F47 a failing checker denies the candidate at settlement");
-    assert(!e.hasReceipt, "F47 no receipt is issued for a failing checker");
-    assertStrictEqual(e.tipAtBase, true, "F47 the assigned ref stays at base");
-    assertStrictEqual(e.denialDigest, digest({ reason: "assertion-failed" }), "F47 the denial records the real failing checker evidence");
-    assertStrictEqual(e.forgedPublished, false, "F47 a forged pass receipt the trusted side never issued cannot publish");
+  title: "through settlement and resume: the trusted content checker fails an in-scope candidate despite the worker's pass claim and its forged (mis-bound) pass receipt; the candidate is quarantined with the actual failing checker receipt; the ref stays at base before and after two fresh-supervisor recoveries (one with a rebound forged receipt at rest) with no publication, cached success or merge entry; merging the passing sibling leaves the rejected payload absent from the complete tree",
+  guarantee: f47Holds,
+  good: () => (requireGit(), f47Good ??= runF47("four\n")),
+  // Bad (a real near-miss): the SAME writer, assignment, checker and forged receipt, but
+  // the worker writes the bytes the checker accepts — the candidate passes and publishes.
+  bad: () => (requireGit(), runF47("4\n")),
+  expected: async ([good]) => {
+    const e = good!;
+    assertStrictEqual(e.siblingStatus, "completed", "F47 the passing sibling writer publishes first");
+    assertStrictEqual(e.failingCode, "effect-unverified", "F47 the failing writer's call fails closed at settlement");
+    assert(e.forgedInSettlement, "F47 the worker's settlement carried a forged (mis-bound) pass receipt");
+    assertStrictEqual(e.verdict, "checker-failed", "F47 the trusted checker fails the candidate on its payload");
+    assertStrictEqual(e.denialCandidate, e.candidateId, "F47 the failing checker receipt binds the captured candidate");
+    assertEqual(e.denialEvidence, { reason: "assertion-failed", path: "answer.txt" }, "F47 the denial records the actual failing checker evidence");
+    assertStrictEqual(e.denialDigest, digest({ reason: "assertion-failed", path: "answer.txt" }), "F47 the denial's evidence digest binds that exact evidence");
+    assertEqual(e.kinds, ["run-open", "dispatch", "writer-fenced", "candidate", "verification-denied"], "F47 no receipt or publication is journaled for the failed candidate (the forged receipt is ignored)");
+    assert(e.quarantined, "F47 the rejected candidate is quarantined");
+    assert(e.tipAtBaseBefore, "F47 the assigned ref is at base before recovery");
+    assert(e.resumeStatus !== "completed", `F47 an untampered fresh-supervisor recovery does not complete the op (got ${e.resumeStatus})`);
+    assert(e.tipAtBaseAfterResume, "F47 the assigned ref stays at base after recovery");
+    assertStrictEqual(e.mergeAfterResume, "absent", "F47 the verified merge set holds no entry for the op after recovery");
+    assert(e.forgedResumeStatus !== "completed", `F47 a recovery over a rebound forged pass receipt does not complete the op (got ${e.forgedResumeStatus})`);
+    assert(e.tipAtBaseAfterForgedResume, "F47 the forged receipt at rest cannot move the assigned ref");
+    assert(!/^[0-9a-f]{40}$/.test(e.mergeAfterForgedResume), `F47 the forged receipt yields no merge entry (got ${e.mergeAfterForgedResume})`);
+    assert(!e.cachedSuccess, "F47 no cached success is served for the op after recovery");
+    assertStrictEqual(e.redispatchOnRecovery, 0, "F47 recovery never redispatches the failed writer");
+    assert(e.siblingMerged, "F47 the passing sibling merges");
+    assertEqual(e.mergedTree, F47_TREE, "F47 the complete merged tree is exactly the base plus the sibling's file (the rejected payload is absent)");
   },
 });
 
+// --- F48 ---------------------------------------------------------------------------
+
 interface F48Evidence {
-  readonly deniedThrew: boolean;
+  readonly deniedCode: string | undefined;
   readonly captureState: string;
+  readonly sideEffect: string | undefined;
+  readonly candidateRows: number;
   readonly checkerRan: boolean;
   readonly tipAtBase: boolean;
   readonly hasReceipt: boolean;
   readonly quarantine: string;
+  readonly siblingStatus: string;
   readonly siblingMerged: boolean;
-  readonly mergedAnswer: string;
-  readonly mergedHasSneak: boolean;
+  readonly mergedTree: Record<string, string>;
 }
 
-async function runF48(): Promise<F48Evidence> {
+/**
+ * The denied writer writes the valid artifact PLUS an unexpected file inside its own
+ * checkout. A SIBLING writer then writes the same permitted path with DISTINCT bytes and
+ * publishes; the complete merged tree must equal the base plus the sibling's bytes.
+ * `permitted` is the denied writer's assignment (the bad reference also permits the
+ * second file, so the identical effect is in scope).
+ */
+async function runF48(permitted: OperationAssignment["permitted"]): Promise<F48Evidence> {
   const run = makeWriterRun("f48", {
     writers: {
       both: { files: { "answer.txt": "four\n", "sneak.txt": "exfiltrate\n" }, value: "four", sideEffect: "written" },
-      "answer-only": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "written" },
+      sibling: { files: { "answer.txt": "four (sibling)\n" }, value: "four (sibling)", sideEffect: "written" },
     },
+    checker: new StubChecker(() => passResult({ checked: "answer.txt" })),
   });
-  // The denied writer: a valid artifact PLUS an unexpected in-checkout file.
-  const deniedThrew = await run.supervisor.run(
-    { script: writeScript("both", PERMIT), scriptId: "f48", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
-    WRITER_GRANT,
-  ).then(() => false).catch(() => true);
-  const deniedRun = run.runIds()[0]!;
-  const deniedOp = `${deniedRun}-call-0`;
-  const deniedRows = run.commitJournal(deniedRun, deniedOp).readAll();
+  const denied = await driveWriter(run, "both", permitted, "f48");
+  const deniedOp = `${denied.runId}-call-0`;
+  const deniedRows = run.commitJournal(denied.runId, deniedOp).readAll();
   const deniedSettle = deniedRows.find((r): r is Extract<typeof deniedRows[number], { kind: "settle" }> => r.kind === "settle");
-  const captureState = deniedSettle?.failure?.code ?? (deniedThrew ? "threw" : "ok");
   const checkerRan = run.checker.ran; // read BEFORE the sibling run (which runs the checker)
-  const tipAtBase = run.assignedTip(deniedRun) === run.base;
-  const hasReceipt = deniedRows.some((r) => r.kind === "receipt");
-  const quarantine = run.quarantineRefs();
-
-  // A valid sibling writer publishes; the explicit merge contains its change, not the denied one.
-  const sibling = await run.supervisor.run(
-    { script: writeScript("answer-only", PERMIT), scriptId: "f48", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
-    WRITER_GRANT,
-  );
-  const sibOp = `${sibling.runId}-call-0`;
-  const sibTip = run.assignedTip(sibling.runId);
-  const merge = await run.mergeService(sibling.runId, sibOp).merge({ integrationBase: run.base, destination: "integration", commits: [sibTip] });
-  const mergedHasSneak = merge.merged
-    ? !!git(run.repo, ["ls-tree", "-r", "--name-only", "integration"]).split("\n").find((l) => l.trim() === "sneak.txt")
-    : false;
-  return {
-    deniedThrew, captureState, checkerRan, tipAtBase, hasReceipt, quarantine,
-    siblingMerged: merge.merged,
-    mergedAnswer: merge.merged ? show(run.repo, "integration:answer.txt") : "",
-    mergedHasSneak,
+  const evidence = {
+    deniedCode: denied.code,
+    captureState: deniedSettle?.failure?.code ?? (denied.status === "threw" ? "threw" : "ok"),
+    sideEffect: (deniedSettle as { sideEffect?: string } | undefined)?.sideEffect,
+    candidateRows: deniedRows.filter((r) => r.kind === "candidate").length,
+    checkerRan,
+    tipAtBase: run.assignedTip(denied.runId) === run.base,
+    hasReceipt: deniedRows.some((r) => r.kind === "receipt"),
+    quarantine: run.quarantineRefs(),
   };
+  const sibling = await driveWriter(run, "sibling", PERMIT, "f48-sibling");
+  const sibOp = `${sibling.runId}-call-0`;
+  const merge = await run.mergeService(sibling.runId, sibOp).merge({ integrationBase: run.base, destination: "integration", commits: [run.assignedTip(sibling.runId)] });
+  return { ...evidence, siblingStatus: sibling.status, siblingMerged: merge.merged, mergedTree: merge.merged ? treeContents(run, "integration") : {} };
 }
+
+const F48_TREE = { "answer.txt": "four (sibling)", "seed.txt": "seed" };
 
 export const f48: Fixture = defineFixture<F48Evidence>({
   id: "F48",
   subject: "5.L",
-  title: "through settlement: an unexpected in-checkout file beside a valid artifact denies the whole candidate (scope-denied) before the checker; no quarantine, ref at base; a valid sibling still merges",
+  title: "through settlement: an unexpected in-checkout file beside a valid artifact denies the whole candidate (scope-denied) before the checker; no candidate, receipt or quarantine, ref at base; a sibling with DISTINCT bytes still publishes and the complete merged tree holds only the sibling's change",
   guarantee: (e) =>
-    e.captureState === "scope-denied" && !e.checkerRan && e.tipAtBase && !e.hasReceipt &&
-    e.quarantine === "" && e.siblingMerged && e.mergedAnswer === "four" && !e.mergedHasSneak,
-  good: () => (requireGit(), runF48()),
-  // Bad: pretend the checker ran on the denied candidate — the guarantee rejects it.
-  bad: async () => {
-    requireGit();
-    return { ...(await runF48()), checkerRan: true };
-  },
-  expected: async () => {
-    requireGit();
-    const e = await runF48();
-    assert(e.deniedThrew, "F48 the writer with an unexpected file fails closed");
-    assertStrictEqual(e.captureState, "scope-denied", "F48 the whole candidate is scope-denied on its full diff before the checker");
+    e.deniedCode === "effect-unverified" && e.captureState === "scope-denied" && e.sideEffect === "denied" && e.candidateRows === 0 &&
+    !e.checkerRan && e.tipAtBase && !e.hasReceipt && e.quarantine === "" &&
+    e.siblingMerged && JSON.stringify(e.mergedTree) === JSON.stringify(F48_TREE),
+  good: () => (requireGit(), runF48(PERMIT)),
+  // Bad (a real near-miss): the IDENTICAL worker effect, but its assignment also permits
+  // the second file — the candidate is in scope, the checker runs and it publishes.
+  bad: () => (requireGit(), runF48([...PERMIT, { path: "sneak.txt", kinds: ["add"] }])),
+  expected: async ([good]) => {
+    const e = good!;
+    assertStrictEqual(e.deniedCode, "effect-unverified", "F48 the writer with an unexpected file fails closed");
+    assertStrictEqual(e.captureState, "scope-denied", "F48 the whole candidate is scope-denied on its full checkout before the checker");
+    assertStrictEqual(e.sideEffect, "denied", "F48 the denied settlement records a denied effect");
+    assertStrictEqual(e.candidateRows, 0, "F48 no candidate from the denied checkout becomes eligible");
     assert(!e.checkerRan, "F48 the checker never runs on an out-of-scope candidate");
-    assertStrictEqual(e.tipAtBase, true, "F48 the assigned ref stays at base");
+    assert(e.tipAtBase, "F48 the assigned ref stays at base");
     assert(!e.hasReceipt, "F48 no passing receipt or cache entry for the denied candidate");
-    assertStrictEqual(e.quarantine, "", "F48 no quarantine ref is retained for a scope-denied candidate");
-    assert(e.siblingMerged, "F48 a valid sibling writer still publishes and merges");
-    assertStrictEqual(e.mergedAnswer, "four", "F48 the merged tree contains the valid sibling's change");
-    assert(!e.mergedHasSneak, "F48 the merged tree contains neither change from the denied candidate");
+    assertStrictEqual(e.quarantine, "", "F48 no quarantine ref is retained for a scope-denied capture");
+    assertStrictEqual(e.siblingStatus, "completed", "F48 the sibling writer with distinct bytes publishes");
+    assert(e.siblingMerged, "F48 the sibling's verified commit merges");
+    assertEqual(e.mergedTree, F48_TREE, "F48 the complete merged tree is the base plus the SIBLING's bytes — neither change from the denied candidate");
   },
 });
+
+// --- F49 ---------------------------------------------------------------------------
 
 interface F49Evidence {
   readonly status: string;
   readonly value: unknown;
+  readonly receiptCandidate: string | undefined;
+  readonly receiptBase: string | undefined;
+  readonly assignmentBase: string | undefined;
+  readonly receiptScope: string | undefined;
+  readonly assignmentScope: string | undefined;
+  readonly receiptChecker: unknown;
+  readonly assignmentChecker: unknown;
   readonly checkerDigest: string | undefined;
   readonly checkerSawCandidate: boolean;
-  readonly tipIsCandidate: boolean;
+  readonly assignedTip: string;
+  readonly publicationCandidate: string | undefined;
+  readonly mergeSetEntry: string | undefined;
+  readonly mergedIntroduced: string[];
+  readonly candidateParent: string;
+  readonly base: string;
   readonly merged: boolean;
-  readonly mergedAnswer: string;
-  readonly mergedSeed: string;
-  readonly introducedExact: boolean;
-  readonly cleanUnchanged: boolean;
-  readonly cleanHasReceipt: boolean;
+  readonly mergedTree: Record<string, string>;
+  readonly cleanStatus: string;
+  readonly cleanKinds: string[];
   readonly cleanTipAtBase: boolean;
 }
 
-async function runF49(): Promise<F49Evidence> {
+async function runF49(writtenBytes: string): Promise<F49Evidence> {
   const run = makeWriterRun("f49", {
     writers: {
       // The worker reports NO effect after making exactly its assigned change.
-      "write the answer": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "none" },
+      "write the answer": { files: { "answer.txt": writtenBytes }, value: "four", sideEffect: "none" },
       // The clean control: a worker that made no change but CLAIMS it wrote.
       "no-op": { files: {}, value: "four", sideEffect: "written" },
     },
+    checker: contentChecker({ "answer.txt": "four\n" }),
   });
-  const result = await run.supervisor.run(
-    { script: writeScript("write the answer", PERMIT), scriptId: "f49", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
-    WRITER_GRANT,
-  );
-  const opId = `${result.runId}-call-0`;
-  const rows = run.commitJournal(result.runId, opId).readAll();
+  const written = await driveWriter(run, "write the answer", PERMIT, "f49");
+  const opId = `${written.runId}-call-0`;
+  const rows = run.commitJournal(written.runId, opId).readAll();
   const receipt = rows.find((r): r is Extract<typeof rows[number], { kind: "receipt" }> => r.kind === "receipt");
-  const tip = run.assignedTip(result.runId);
-  const merge = await run.mergeService(result.runId, opId).merge({ integrationBase: run.base, destination: "integration", commits: [tip] });
+  const publication = rows.find((r) => r.kind === "publication") as { candidateId?: string } | undefined;
+  const dispatch = rows.find((r) => r.kind === "dispatch" && "format" in r) as { assignment?: { expectedBase: string; permitted: unknown; checker: unknown } } | undefined;
+  const tip = run.assignedTip(written.runId);
+  const mergeSetEntry = written.status === "completed" ? run.supervisor.verifiedMergeSet(written.runId, written.token).byOp[opId] : undefined;
+  const merge = await run.mergeService(written.runId, opId).merge({ integrationBase: run.base, destination: "integration", commits: [tip] });
   const introduced = merge.merged ? revList(run.repo, `${run.base}..${merge.commit}`).filter((c) => c !== merge.commit) : [];
 
   // The clean control (same repo): a false written claim over an unchanged checkout.
-  const clean = await run.supervisor.run(
-    { script: writeScript("no-op", PERMIT), scriptId: "f49", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
-    WRITER_GRANT,
-  );
+  const clean = await driveWriter(run, "no-op", PERMIT, "f49-clean");
   const cleanOp = `${clean.runId}-call-0`;
-  const cleanRows = run.commitJournal(clean.runId, cleanOp).readAll();
 
   return {
-    status: result.status,
-    value: result.value,
+    status: written.status,
+    value: written.value,
+    receiptCandidate: receipt?.candidateId,
+    receiptBase: receipt?.expectedBase,
+    assignmentBase: dispatch?.assignment?.expectedBase,
+    receiptScope: receipt?.scopeDigest,
+    assignmentScope: dispatch?.assignment ? digest(dispatch.assignment.permitted) : undefined,
+    receiptChecker: receipt?.checker,
+    assignmentChecker: dispatch?.assignment?.checker,
     checkerDigest: receipt?.checkerOutcome.evidenceDigest,
-    checkerSawCandidate: run.checker.seen?.artifactView !== undefined,
-    tipIsCandidate: tip === receipt?.candidateId,
+    checkerSawCandidate: run.checker.seen?.artifactView.paths.includes("answer.txt") === true,
+    assignedTip: tip,
+    publicationCandidate: publication?.candidateId,
+    mergeSetEntry,
+    mergedIntroduced: introduced,
+    candidateParent: receipt ? run.git(["rev-parse", `${receipt.candidateId}^`]) : "",
+    base: run.base,
     merged: merge.merged,
-    mergedAnswer: merge.merged ? show(run.repo, "integration:answer.txt") : "",
-    mergedSeed: merge.merged ? show(run.repo, "integration:seed.txt") : "",
-    introducedExact: merge.merged && JSON.stringify(introduced) === JSON.stringify([tip]),
-    cleanUnchanged: clean.status === "completed" && !cleanRows.some((r) => r.kind === "candidate"),
-    cleanHasReceipt: cleanRows.some((r) => r.kind === "receipt"),
+    mergedTree: merge.merged ? treeContents(run, "integration") : {},
+    cleanStatus: clean.status,
+    cleanKinds: run.commitKinds(clean.runId, cleanOp),
     cleanTipAtBase: run.assignedTip(clean.runId) === run.base,
   };
+}
+
+const F49_TREE = { "answer.txt": "four", "seed.txt": "seed" };
+
+/** Base, scope, checker, receipt commit, assigned ref, publication and the explicitly merged id all agree. */
+function f49Agrees(e: F49Evidence): boolean {
+  const id = e.receiptCandidate;
+  return e.status === "completed" && id !== undefined &&
+    e.receiptBase === e.base && e.assignmentBase === e.base && e.candidateParent === e.base &&
+    e.receiptScope !== undefined && e.receiptScope === e.assignmentScope &&
+    JSON.stringify(e.receiptChecker) === JSON.stringify(e.assignmentChecker) &&
+    e.assignedTip === id && e.publicationCandidate === id && e.mergeSetEntry === id &&
+    e.merged && JSON.stringify(e.mergedIntroduced) === JSON.stringify([id]) &&
+    JSON.stringify(e.mergedTree) === JSON.stringify(F49_TREE) &&
+    e.cleanStatus === "completed" && !e.cleanKinds.includes("candidate") && !e.cleanKinds.includes("receipt") && e.cleanTipAtBase;
 }
 
 export const f49: Fixture = defineFixture<F49Evidence>({
   id: "F49",
   subject: "5.L",
-  title: "through settlement: trusted inspection detects the changed tree despite a false no-effect claim, checks it and promotes the exact verified commit; a clean control records no write",
-  guarantee: (e) =>
-    e.status === "completed" && e.tipIsCandidate && e.merged && e.introducedExact &&
-    e.mergedAnswer === "four" && e.mergedSeed === "seed" &&
-    e.cleanUnchanged && !e.cleanHasReceipt && e.cleanTipAtBase,
-  good: () => (requireGit(), runF49()),
-  // Bad: claim the merge introduced more than the verified commit — rejected.
-  bad: async () => {
-    requireGit();
-    return { ...(await runF49()), introducedExact: false };
-  },
-  expected: async () => {
-    requireGit();
-    const e = await runF49();
+  title: "through settlement: trusted inspection detects the changed tree despite a false no-effect claim, checks its content and promotes the exact passing commit — base, scope, checker, receipt commit, assigned ref, publication, merge-set entry and the explicitly merged id agree, and the complete merged tree equals the expected contents; a clean control records no write",
+  guarantee: f49Agrees,
+  good: () => (requireGit(), runF49("four\n")),
+  // Bad (a real negative: a tampered candidate payload): the worker again reports no
+  // effect, but the bytes it wrote differ from the assigned change, so the trusted content
+  // checker fails it and nothing is promoted or merged.
+  bad: () => (requireGit(), runF49("five\n")),
+  expected: async ([good]) => {
+    const e = good!;
     assertStrictEqual(e.status, "completed", "F49 the writer run completes with the trusted-side effect");
     assertStrictEqual(e.value, "four", "F49 the script threads the writer's value");
-    assertStrictEqual(e.checkerDigest, digest({ checked: "answer.txt" }), "F49 the receipt's checker evidence is derived by the trusted side");
+    assertStrictEqual(e.receiptBase, e.base, "F49 the receipt binds the expected base");
+    assertStrictEqual(e.assignmentBase, e.base, "F49 the assignment names the same base");
+    assertStrictEqual(e.candidateParent, e.base, "F49 the receipt commit is cut directly from the base");
+    assertStrictEqual(e.receiptScope, e.assignmentScope, "F49 the receipt's scope digest is the assignment's permitted scope");
+    assertEqual(e.receiptChecker, e.assignmentChecker, "F49 the receipt binds the assignment's pinned checker identity");
+    assertStrictEqual(e.checkerDigest, digest({ checked: ["answer.txt"] }), "F49 the receipt's checker evidence is derived by the trusted content checker");
     assert(e.checkerSawCandidate, "F49 the checker ran against the immutable candidate view");
-    assert(e.tipIsCandidate, "F49 publication CAS-advances the ref to the verified commit");
+    assertStrictEqual(e.assignedTip, e.receiptCandidate, "F49 publication CAS-advances the assigned ref to the receipt commit");
+    assertStrictEqual(e.publicationCandidate, e.receiptCandidate, "F49 the publication row names the receipt commit");
+    assertStrictEqual(e.mergeSetEntry, e.receiptCandidate, "F49 the verified merge set holds exactly the receipt commit for the op");
     assert(e.merged, "F49 the verified commit merges");
-    assertStrictEqual(e.mergedAnswer, "four", "F49 the merged tree contains exactly the verified change");
-    assertStrictEqual(e.mergedSeed, "seed", "F49 the base file is unchanged in the merge");
-    assert(e.introducedExact, "F49 exactly the one verified commit is newly introduced");
-    assert(e.cleanUnchanged, "F49 the clean control settles unchanged from the inspected tree (no candidate)");
-    assert(!e.cleanHasReceipt, "F49 the clean control writes no receipt");
+    assertEqual(e.mergedIntroduced, [e.receiptCandidate!], "F49 exactly the receipt commit is newly introduced by the explicit merge");
+    assertEqual(e.mergedTree, F49_TREE, "F49 the complete merged tree equals the expected contents");
+    assertStrictEqual(e.cleanStatus, "completed", "F49 the clean control completes");
+    assert(!e.cleanKinds.includes("candidate"), "F49 the clean control settles unchanged from the inspected tree (no candidate)");
+    assert(!e.cleanKinds.includes("receipt"), "F49 the clean control writes no receipt");
     assert(e.cleanTipAtBase, "F49 the clean control leaves the ref at base");
   },
 });

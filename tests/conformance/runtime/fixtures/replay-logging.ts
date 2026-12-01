@@ -9,21 +9,22 @@
 // budget observations in replay (recorded reads feed the cached prefix; the live
 // ledger applies only to new work; the same branch/admit/throw decisions reproduce
 // with zero double charges). F31 reads the CLIENT log relay on start and on replay.
-// F43 isolates the receiver-derived authority: a reader whose live grant narrowed
-// below the producing grant cannot re-read the value.
+// F43 resumes the SAME run over the authenticated channel under a narrowed host ceiling
+// (0/1/1) and checks B's old value and the removed tool at every receiver, both ceilings.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { defineFixture, type Fixture } from "./_fixture.ts";
-import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
-import { journalOf, makeFakeHarness } from "../_harness.ts";
-import { gitDouble, HOST_OS, makeSupervisor, READ, WRITE } from "../_support.ts";
+import { assert, assertEqual, assertStrictEqual, envelopeCode } from "./_assert.ts";
+import { journalOf } from "../_harness.ts";
+import { gitDouble, HOST_OS, WRITE } from "../_support.ts";
 import { type Grant } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import {
   Supervisor,
   SupervisorIpcServer,
+  WorkerBroker,
   createInProcessServer,
 } from "@afw/workflow";
 import { Cli, type SupervisorDialer } from "@afw/cli";
@@ -154,7 +155,9 @@ function cliControl(run: WriterRun, runId: string, token: string): ReplacementCo
     workRoot: run.workRoot, projectPolicy: WRITER_GRANT, drivers: {}, gitRunner: new SpawnGitRunner(), dialer,
     // The run capability arrives out of band (a transferred private pipe), never by id.
     capabilityProvider: (id) => (id === runId ? token : undefined),
-    humanIdentity: "ada", stdout: () => undefined, stderr: () => undefined,
+    // Self-asserted evidence the receiver ignores (the verifier binds "ada"); long and
+    // non-hex so the transport's bearer-leak guard never matches it in a public frame.
+    humanIdentity: "interactive-human-operator", stdout: () => undefined, stderr: () => undefined,
   });
   const scriptPath = path.join(run.workRoot, "revised-f12.js");
   return {
@@ -509,193 +512,339 @@ export const f30: Fixture = defineFixture<BudgetReplayEvidence>({
   },
 });
 
-// --- F43 (strict-prefix replay under a narrowed host ceiling; receiver read authority) --
+// --- F43 (same-run authenticated resume under a narrowed host ceiling; receiver matrix) --
 //
 // Three sequential reader calls A, B, C, where ONLY B inherits an optional tool
-// permission (A and C explicitly restrict their tools to none). The original run's
-// trusted host ceiling allows that tool. A BYTE-IDENTICAL replay (same script, args,
-// prompts, options, driver/version and worktree base) changes ONLY the host ceiling,
-// removing the tool. The real strict-prefix replay engine then recomputes each
-// position's canonical input digest under the new resolved grant:
-//   - A's effective grant and input digest are unchanged  -> CACHE HIT (0 dispatches);
-//   - B's effective grant and digest change               -> re-runs once (narrower);
-//   - C's digest is unchanged yet it STILL re-runs         -> the invalidated suffix.
-// New dispatch counts are therefore 0 / 1 / 1. The digests are compared field by field
-// across the two journals. Separately, the receiver read-authority check (B7/F43): a
-// direct read of a value produced under a broader grant, with a live reader grant that
-// narrowed below it, is refused by the SHIPPED runtime with `reader-grant-insufficient`
-// (supervisor.ts, tagged "B7 (F43)"); a covering grant still reads it.
-// Note: spec 5's F43 prose names this denial `grant-denied`; the shipped W4 runtime
-// deliberately returns the more specific `reader-grant-insufficient` for this exact
-// case, so the fixture binds to the runtime it composes against (reported upstream).
+// permission (A and C explicitly restrict their tools to none). The run is CREATED over
+// the authenticated IPC control channel by a connection whose trusted host ceiling
+// allows the tool, and the SAME run is then RESUMED over that channel by a connection
+// whose trusted host ceiling removes it — the script, args, prompts, options, driver and
+// base are byte-identical; only the ceiling changes. The real strict-prefix replay then
+// recomputes each position's grant-bound input digest:
+//   - A's effective grant and digest are unchanged -> cache hit (0 dispatches);
+//   - B's effective grant and digest change        -> re-runs once, narrower (the tool is
+//     no longer injected on the wire);
+//   - C's digest is unchanged yet it STILL re-runs  -> the invalidated suffix.
+// New dispatch counts are 0/1/1, compared field by field within the run's own journal.
+//
+// B's OLD value (produced under the broad ceiling) is then read at every receiver the
+// runtime serves, under BOTH ceilings: the in-process result read, the IPC `result`
+// op and the CLI `afw result` full-result handle each serve it to the broad reader and
+// refuse the narrowed reader with `reader-grant-insufficient` BEFORE any value or handle
+// is produced. A child requesting the removed tool is admitted under the broad ceiling's
+// child credential and refused `ceiling-raise-rejected` (zero child dispatch) under the
+// narrowed execution's credential. B's agent and result-tool callbacks on the worker
+// broker serve B's own attempt under its grant and refuse a narrowed authority and a
+// sibling attempt before the callback runs.
+// Note: spec 5's F43 prose names the read denial `grant-denied`; the shipped runtime
+// returns the more specific `reader-grant-insufficient`, so the row binds to it.
 
-interface ReaderEvidence {
-  readonly refusedCode: string | undefined;
-  readonly coveringOk: boolean;
-}
-
-// The trusted host ceiling allows the optional tool B inherits; the narrowed ceiling
-// removes it from the trusted project policy. A and C explicitly restrict their tools to
-// none per call, so narrowing the ceiling cannot change their effective grant.
 const F43_CEILING: Grant = { level: "workspace-write", tools: { allow: ["inspect"], deny: [] }, network: "broker-only" };
 const F43_NARROWED: Grant = { level: "workspace-write", tools: { allow: [], deny: [] }, network: "broker-only" };
-// Three sequential reader calls A (call-0), B (call-1), C (call-2). Only B inherits the
-// run grant (and so the optional tool); A and C narrow their per-call tools to none.
 const F43_SCRIPT =
   "async function run(){" +
   " const a = await agent('reader-A', { permissions: { tools: { allow: [] } } });" +
   " const b = await agent('reader-B');" +
   " const c = await agent('reader-C', { permissions: { tools: { allow: [] } } });" +
   " return [a, b, c]; }";
+/** B's value is large (so the CLI serves it through its full-result handle) and records the tools B held. */
+const B_PAYLOAD = "b".repeat(1500);
+
+interface ReceiverOutcome {
+  /** The broad reader's read succeeded and served B's OLD value. */
+  readonly broadServedOld: boolean;
+  /** The narrowed reader's refusal code (undefined if it was served). */
+  readonly narrowedCode: string | undefined;
+  /** The narrowed reader received no value or handle at all. */
+  readonly narrowedNothingServed: boolean;
+}
 
 interface F43Evidence {
-  readonly unchangedDelta: string[];
-  readonly narrowedDelta: string[];
+  readonly runId: string;
+  readonly narrowed: boolean;
   readonly originalValue: unknown;
-  readonly narrowedValue: unknown;
+  readonly controlDelta: string[];
+  readonly resumeStatus: string | undefined;
+  readonly resumeDelta: string[];
+  readonly freshOpIds: boolean;
+  readonly resumedValue: unknown;
   readonly aReused: boolean;
   readonly bDigestChanged: boolean;
   readonly cDigestUnchanged: boolean;
-  readonly refusedCode: string | undefined;
-  readonly coveringOk: boolean;
+  /** Every non-digest canonical input field is identical at each re-run position. */
+  readonly canonicalFieldsIdentical: boolean;
+  /** The tool lists the driver received on the wire, per attempt in dispatch order. */
+  readonly wireTools: Array<[string, string[]]>;
+  readonly direct: ReceiverOutcome;
+  readonly ipc: ReceiverOutcome;
+  readonly cliHandle: ReceiverOutcome;
+  /** After the narrowed resume, the narrowed reader is served only B's NEW value. */
+  readonly narrowedAfterServesNew: boolean;
+  readonly childBroadAdmitted: boolean;
+  readonly childBroadWireTools: string[] | undefined;
+  readonly childNarrowedCode: string | undefined;
+  readonly childNarrowedDispatches: number;
+  readonly childNarrowedNoToolAdmitted: boolean;
+  readonly broker: { readonly ownAgent: boolean; readonly ownResult: boolean; readonly narrowedAgent: string; readonly narrowedResult: string; readonly siblingResult: string; readonly invoked: number };
 }
 
-/** The recorded grant-bound input digest (spec 6.1) per call identity in a journal. */
-function f43Digests(records: JournalRecord[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const r of records) {
-    if (r.kind === "dispatch") {
-      const d = r as { callIdentity: string; inputDigest?: string };
-      if (d.inputDigest) map.set(d.callIdentity, d.inputDigest);
-    }
-  }
-  return map;
+type Dispatch43 = { opId: string; callIdentity: string; inputDigest?: string; prompt: string; options?: unknown; attachments?: unknown; driver: string; driverVersion?: string; model: string; effort: string; worktree?: { baseCommit?: string } };
+
+const CANONICAL_FIELDS = ["callIdentity", "prompt", "options", "attachments", "driver", "driverVersion", "model", "effort"] as const;
+
+function sameCanonical(a: Dispatch43, b: Dispatch43): boolean {
+  return CANONICAL_FIELDS.every((f) => JSON.stringify(a[f]) === JSON.stringify(b[f])) && a.worktree?.baseCommit === b.worktree?.baseCommit;
 }
 
-/**
- * Drive the SHIPPED supervisor and its real strict-prefix replay (spec 6.1): an original
- * run under the BROAD ceiling, then a byte-identical replay under either the same ceiling
- * (control) or a NARROWED one. Because the recorded dispatch persists each position's
- * grant-bound input digest, and the live resumed dispatch recomputes under the current
- * ceiling, narrowing changes ONLY B's effective grant -> B diverges, A (which restricts
- * its own tools) cache-hits, and C re-runs on the invalidated suffix. The dispatch deltas
- * come from the REAL fake-driver counter; the digests come from the REAL journals.
- */
-export async function runF43(narrowOnReplay: boolean): Promise<F43Evidence> {
+function codeOf(reply: { ok: boolean; error?: { code?: string } }): string | undefined {
+  return reply.ok ? undefined : reply.error?.code;
+}
+
+/** Whether a served aggregate value carries B's OLD (broad, tool-bearing) value. */
+function carriesOldB(value: unknown): boolean {
+  const b = Array.isArray(value) ? (value[1] as { tools?: string[] } | undefined) : undefined;
+  return JSON.stringify(b?.tools) === JSON.stringify(["inspect"]);
+}
+
+async function runF43(narrowOnResume: boolean): Promise<F43Evidence> {
   const workRoot = freshWorkRoot("f43");
-  const counterPath = path.join(workRoot, "dispatch-counter.log");
-  const driver = new FakeDriver({ counterPath });
+  const wireTools: Array<[string, string[]]> = [];
+  const driver = new FakeDriver({
+    counterPath: path.join(workRoot, "dispatch-counter.log"),
+    defaultResponse(req) {
+      const tools = [...(req.grant?.tools.allow ?? [])];
+      wireTools.push([req.opId, tools]);
+      if (req.prompt === "reader-B") return { kind: "value", value: { tools, payload: B_PAYLOAD } };
+      return { kind: "value", value: `${req.prompt}:${tools.join("+")}` };
+    },
+  });
   const supervisor = new Supervisor({ workRoot, drivers: { fake: driver }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  const server = new SupervisorIpcServer(supervisor, F43_CEILING);
+  const ipc = createInProcessServer({ authenticate: server.authenticator() });
+  await server.listen(ipc);
+  const session = (grant: Grant) => ({ currentGrant: () => ({ grant, expiresAt: Date.now() + 1_000_000 }) });
+  const open = async (grant: Grant, handoff?: (p: { runId: string; runCapability: string }) => void) => {
+    const client = ipc.openClient({ session: session(grant), ...(handoff ? { privateDescriptor: async (p: { runId: string; runCapability: string }) => handoff(p) } : {}) });
+    await client.connect();
+    return client;
+  };
   const log = (): string[] => driver.dispatchedOpIds();
 
-  const original = await supervisor.run(
-    { script: F43_SCRIPT, scriptId: "f43", args: null, driverId: "fake", callerGrant: F43_CEILING },
-    F43_CEILING,
-  );
-  const records = journalOf(workRoot, original.runId);
-  const origDigests = f43Digests(records);
+  // Create the run over the authenticated channel under the BROAD trusted host ceiling.
+  let capability = "";
+  const creator = await open(F43_CEILING, (p) => { capability = p.runCapability; });
+  const created = await creator.request({ protocol: "afw-ipc/1", id: "c1", op: "run", params: { script: F43_SCRIPT, scriptId: "f43", driverId: "fake" } }, {});
+  const runId = (created.result as { runId: string }).runId;
+  const broad = await open(F43_CEILING);
+  const narrowedClient = await open(F43_NARROWED);
+  const original = await broad.request({ protocol: "afw-ipc/1", id: "r0", op: "result", params: { runId, wait: true } }, { runCapability: capability });
 
-  // Byte-identical replay under the chosen ceiling (a fresh run id over the SAME recorded
-  // journal, exactly as `afw resume` replays the strict prefix).
-  const ceiling = narrowOnReplay ? F43_NARROWED : F43_CEILING;
-  const before = log().length;
-  const replay = await supervisor.run(
-    { script: F43_SCRIPT, scriptId: "f43", args: null, driverId: "fake", callerGrant: F43_CEILING, runId: `${original.runId}-r` },
-    ceiling,
-    { records },
-  );
-  const narrowedDelta = log().slice(before).map((id) => id.replace(`${replay.runId}-`, ""));
-  const replayDigests = f43Digests(journalOf(workRoot, replay.runId));
+  // Control: an unchanged-ceiling resume of the SAME run reuses the whole prefix.
+  const beforeControl = log().length;
+  await broad.request({ protocol: "afw-ipc/1", id: "s0", op: "resume", params: { runId } }, { runCapability: capability });
+  const controlDelta = log().slice(beforeControl);
 
-  // The unchanged-ceiling control: a second fresh replay under the broad ceiling re-uses
-  // the whole prefix (zero new dispatch).
-  const beforeU = log().length;
-  const unchanged = await supervisor.run(
-    { script: F43_SCRIPT, scriptId: "f43", args: null, driverId: "fake", callerGrant: F43_CEILING, runId: `${original.runId}-u` },
-    F43_CEILING,
-    { records },
-  );
-  const unchangedDelta = log().slice(beforeU).map((id) => id.replace(`${unchanged.runId}-`, ""));
+  // B's OLD value at every receiver, under BOTH ceilings (before the narrowed resume).
+  const directBroad = await supervisor.result(runId, capability, { readerGrant: F43_CEILING }).then((r) => r, () => undefined);
+  const directNarrowed = await supervisor.result(runId, capability, { readerGrant: F43_NARROWED }).then(
+    (r) => ({ served: r as unknown, code: undefined as string | undefined }), (e) => ({ served: undefined, code: envelopeCode(e) }));
+  const ipcBroad = await broad.request({ protocol: "afw-ipc/1", id: "r1", op: "result", params: { runId, wait: false } }, { runCapability: capability });
+  const ipcNarrowed = await narrowedClient.request({ protocol: "afw-ipc/1", id: "r2", op: "result", params: { runId, wait: false } }, { runCapability: capability });
+  const cliBroad = await cliResult(ipc, workRoot, runId, capability, F43_CEILING);
+  const cliNarrowed = await cliResult(ipc, workRoot, runId, capability, F43_NARROWED);
 
-  const reader = await runReaderGrant();
+  // A child requesting the removed tool, under the broad execution's child credential.
+  const broadCredential = supervisor.childCredentialOf(runId)!.token;
+  const childBroad = await createChild(ipc, runId, broadCredential, ["inspect"], "k-broad");
+  const childBroadWire = wireTools.find(([op]) => op.startsWith(`${childBroad.runId ?? "none"}-`))?.[1];
+
+  // B's callbacks on the worker broker, bound to B's ORIGINAL attempt under the broad grant.
+  const broker = await brokerMatrix(runId);
+
+  // The SAME run resumed by a connection whose trusted host ceiling removed the tool.
+  const beforeResume = log().length;
+  const resumer = narrowOnResume ? narrowedClient : broad;
+  const resumed = await resumer.request({ protocol: "afw-ipc/1", id: "s1", op: "resume", params: { runId } }, { runCapability: capability });
+  const resumeOps = log().slice(beforeResume);
+  const after = await narrowedClient.request({ protocol: "afw-ipc/1", id: "r3", op: "result", params: { runId, wait: false } }, { runCapability: capability });
+
+  // The child route under the NARROWED execution's credential.
+  const narrowedCredential = supervisor.childCredentialOf(runId)!.token;
+  const childDispatchesBefore = log().length;
+  const childNarrowed = await createChild(ipc, runId, narrowedCredential, ["inspect"], "k-narrow");
+  const childNarrowedDispatches = log().length - childDispatchesBefore;
+  const childNoTool = await createChild(ipc, runId, narrowedCredential, [], "k-none");
+
+  await creator.close();
+  await broad.close();
+  await narrowedClient.close();
+  await ipc.close();
+
+  // Digests and canonical inputs, all from THIS run's own journal.
+  const dispatches = journalOf(workRoot, runId).filter((r) => r.kind === "dispatch") as unknown as Dispatch43[];
+  const at = (n: number) => dispatches.filter((d) => d.callIdentity === `call-${n}`);
+  const [a, b, c] = [at(0), at(1), at(2)];
+  const resumeDelta = resumeOps.map((id) => id.replace(`${runId}-`, "").split("-g-")[0]!);
+  const afterResult = (after.result ?? {}) as { value?: unknown };
   return {
-    unchangedDelta,
-    narrowedDelta,
-    originalValue: original.value,
-    narrowedValue: replay.value,
-    // A is a cache hit on the narrowed replay (not re-dispatched).
-    aReused: !narrowedDelta.includes("call-0"),
-    // B re-dispatched, and its live narrowed identity (grant allow []) differs from its
-    // recorded identity (grant allow ['inspect']) — the removed tool is part of the digest.
-    bDigestChanged: replayDigests.has("call-1") && origDigests.get("call-1") !== replayDigests.get("call-1"),
-    // C re-dispatched, yet its effective grant is unchanged (it restricts its own tools),
-    // so its digest is identical in both journals — it re-runs only on the invalidated suffix.
-    cDigestUnchanged: replayDigests.has("call-2") && origDigests.get("call-2") === replayDigests.get("call-2"),
-    refusedCode: reader.refusedCode,
-    coveringOk: reader.coveringOk,
+    runId,
+    narrowed: narrowOnResume,
+    originalValue: (original.result as { value?: unknown } | undefined)?.value,
+    controlDelta,
+    resumeStatus: (resumed.result as { status?: string } | undefined)?.status,
+    resumeDelta,
+    freshOpIds: resumeOps.every((id) => /-g-/.test(id)),
+    resumedValue: (resumed.result as { value?: unknown } | undefined)?.value,
+    aReused: a.length === 1,
+    bDigestChanged: b.length === 2 && !!b[0]!.inputDigest && b[0]!.inputDigest !== b[1]!.inputDigest,
+    cDigestUnchanged: c.length === 2 && !!c[0]!.inputDigest && c[0]!.inputDigest === c[1]!.inputDigest,
+    canonicalFieldsIdentical: b.length === 2 && c.length === 2 && sameCanonical(b[0]!, b[1]!) && sameCanonical(c[0]!, c[1]!),
+    wireTools,
+    direct: {
+      broadServedOld: carriesOldB(directBroad?.value),
+      narrowedCode: directNarrowed.code,
+      narrowedNothingServed: directNarrowed.served === undefined,
+    },
+    ipc: {
+      broadServedOld: ipcBroad.ok && carriesOldB((ipcBroad.result as { value?: unknown }).value),
+      narrowedCode: codeOf(ipcNarrowed),
+      narrowedNothingServed: !ipcNarrowed.ok && ipcNarrowed.result === undefined,
+    },
+    cliHandle: {
+      broadServedOld: cliBroad.code === 0 && cliBroad.handles.length === 1 && carriesOldB(JSON.parse(cliBroad.handles[0]!)),
+      narrowedCode: /reader-grant-insufficient/.test(cliNarrowed.err) ? "reader-grant-insufficient" : undefined,
+      narrowedNothingServed: cliNarrowed.code !== 0 && cliNarrowed.handles.length === 0 && !cliNarrowed.out.includes("value:"),
+    },
+    narrowedAfterServesNew: after.ok && !carriesOldB(afterResult.value) &&
+      JSON.stringify((afterResult.value as unknown[] | undefined)?.[1]) === JSON.stringify({ tools: [], payload: B_PAYLOAD }),
+    childBroadAdmitted: childBroad.runId !== undefined,
+    childBroadWireTools: childBroadWire,
+    childNarrowedCode: childNarrowed.code,
+    childNarrowedDispatches,
+    childNarrowedNoToolAdmitted: childNoTool.runId !== undefined,
+    broker,
   };
 }
 
-async function runReaderGrant(): Promise<ReaderEvidence> {
-  const { supervisor } = makeSupervisor("f43", { fake: new FakeDriver() });
-  const server = new SupervisorIpcServer(supervisor, WRITE); // the project ceiling is writable (producer grant is writable)
-  const ipc = createInProcessServer({ authenticate: server.authenticator() });
-  await server.listen(ipc);
-  const writeSession = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
-  let handoff: { runCapability: string } | undefined;
-  const creator = ipc.openClient({ privateDescriptor: async (p: { runCapability: string }) => { handoff = p; }, session: writeSession });
-  await creator.connect();
-  const created = await creator.request(
-    { protocol: "afw-ipc/1", id: "c1", op: "run", params: { script: "async function run(){ return await agent('p'); }", scriptId: "f43", driverId: "fake" } },
-    {},
-  );
-  const runId = (created.result as { runId: string }).runId;
-  const capability = handoff!.runCapability;
-  await supervisor.result(runId, capability, { wait: true }); // produce the value under WRITE
+/** `afw result <id>` through the authenticated CLI over IPC, recording any full-result handle minted. */
+async function cliResult(ipc: ReturnType<typeof createInProcessServer>, workRoot: string, runId: string, token: string, grant: Grant):
+    Promise<{ code: number; out: string; err: string; handles: string[] }> {
+  const handles: string[] = [];
+  const session = { currentGrant: () => ({ grant, expiresAt: Date.now() + 1_000_000 }) };
+  const dialer: SupervisorDialer = {
+    dialCreate: async () => { throw new Error("F43 reads an existing run; no creation is dialled"); },
+    dialRun: async () => {
+      const client = ipc.openClient({ session });
+      await client.connect();
+      return client;
+    },
+  };
+  const cli = new Cli({
+    workRoot, projectPolicy: F43_CEILING, drivers: {}, gitRunner: gitDouble(), dialer,
+    capabilityProvider: (id) => (id === runId ? token : undefined),
+    largeResultSink: (_id, serialized) => { handles.push(serialized); return `handle-${handles.length}`; },
+    stdout: () => undefined, stderr: () => undefined,
+  });
+  const reply = await cli.exec(["result", runId]);
+  return { ...reply, handles };
+}
 
-  // A reader whose LIVE grant narrowed to read-only cannot re-read the value.
-  const roSession = { currentGrant: () => ({ grant: READ, expiresAt: Date.now() + 1_000_000 }) };
-  const narrowed = ipc.openClient({ session: roSession });
-  await narrowed.connect();
-  const refused = await narrowed.request(
-    { protocol: "afw-ipc/1", id: "r1", op: "result", params: { runId, wait: false } },
-    { runCapability: capability },
+/** Create a child over the authenticated `create-child` route with a parent-bound credential. */
+async function createChild(ipc: ReturnType<typeof createInProcessServer>, parentRunId: string, credential: string, allow: string[], id: string):
+    Promise<{ runId?: string; code?: string }> {
+  const client = ipc.openClient({ privateDescriptor: async () => {}, session: { currentGrant: () => ({ grant: F43_CEILING, expiresAt: Date.now() + 1_000_000 }) } });
+  await client.connect();
+  const reply = await client.request(
+    { protocol: "afw-ipc/1", id, op: "create-child", params: { parentRunId, script: "async function run(){ return await agent('child'); }", scriptId: id, driverId: "fake",
+      requestedGrant: { level: "workspace-write", tools: { allow, deny: [] }, network: "broker-only" } } },
+    { childCredential: credential },
   );
-  // A reader whose live grant still covers the producing grant reads it.
-  const ok = ipc.openClient({ session: writeSession });
-  await ok.connect();
-  const read = await ok.request(
-    { protocol: "afw-ipc/1", id: "r2", op: "result", params: { runId, wait: false } },
-    { runCapability: capability },
-  );
-  await narrowed.close();
-  await ok.close();
-  await ipc.close();
-  return { refusedCode: refused.ok ? undefined : refused.error?.code, coveringOk: read.ok };
+  await client.close();
+  return reply.ok ? { runId: (reply.result as { runId: string }).runId } : { code: reply.error?.code };
+}
+
+/**
+ * B's agent callback (the optional tool) and result-tool callback mounted on the shipped
+ * worker broker for B's ORIGINAL attempt under the broad grant. B's own connection invokes
+ * both; a connection presenting B's attempt with the narrowed grant, and a sibling (C's)
+ * attempt, are refused before the callback runs.
+ */
+async function brokerMatrix(runId: string): Promise<F43Evidence["broker"]> {
+  type Conn = { attempt: string; step: string; grant: Grant; worker: string };
+  let invoked = 0;
+  const b = { runId, stepId: "call-1", attemptId: `${runId}-call-1` };
+  const broker = new WorkerBroker<Conn>("loopback:f43", { ...b, workerId: "worker-b", grant: F43_CEILING }, ["agent", "result-tool"],
+    (conn) => ({ runId, stepId: conn.step, attemptId: conn.attempt, workerId: conn.worker, grant: conn.grant }));
+  for (const [name, kind] of [["inspect", "agent"], ["submit", "result-tool"]] as const) {
+    await broker.mount({ name, kind, scope: b, inputSchema: { type: "object" }, invoke: (input) => { invoked += 1; return { ok: true, input }; } });
+  }
+  const call = (conn: Conn, name: string) => broker.invoke(conn, name, { q: 1 }).then(() => "ok", (e) => String((e as Error).message));
+  const own: Conn = { attempt: b.attemptId, step: b.stepId, grant: F43_CEILING, worker: "worker-b" };
+  const ownAgent = (await call(own, "inspect")) === "ok";
+  const ownResult = (await call(own, "submit")) === "ok";
+  const before = invoked;
+  const narrowedAgent = await call({ ...own, grant: F43_NARROWED }, "inspect");
+  const narrowedResult = await call({ ...own, grant: F43_NARROWED }, "submit");
+  const siblingResult = await call({ ...own, step: "call-2", attempt: `${runId}-call-2` }, "submit");
+  broker.close();
+  return { ownAgent, ownResult, narrowedAgent, narrowedResult, siblingResult, invoked: invoked - before };
+}
+
+const DENIED = "Broker invocation denied";
+
+function receiverHolds(r: ReceiverOutcome): boolean {
+  return r.broadServedOld && r.narrowedCode === "reader-grant-insufficient" && r.narrowedNothingServed;
+}
+
+function f43Holds(e: F43Evidence): boolean {
+  return JSON.stringify(e.controlDelta) === "[]" && e.resumeStatus === "completed" &&
+    JSON.stringify(e.resumeDelta) === JSON.stringify(["call-1", "call-2"]) && e.freshOpIds &&
+    e.aReused && e.bDigestChanged && e.cDigestUnchanged && e.canonicalFieldsIdentical &&
+    receiverHolds(e.direct) && receiverHolds(e.ipc) && receiverHolds(e.cliHandle) && e.narrowedAfterServesNew &&
+    e.childBroadAdmitted && JSON.stringify(e.childBroadWireTools) === JSON.stringify(["inspect"]) &&
+    e.childNarrowedCode === "ceiling-raise-rejected" && e.childNarrowedDispatches === 0 && e.childNarrowedNoToolAdmitted &&
+    e.broker.ownAgent && e.broker.ownResult && e.broker.narrowedAgent === DENIED && e.broker.narrowedResult === DENIED &&
+    e.broker.siblingResult === DENIED && e.broker.invoked === 0;
 }
 
 export const f43: Fixture = defineFixture<F43Evidence>({
   id: "F43",
   subject: "5.K",
-  title: "strict-prefix replay under a narrowed host ceiling: A cache-hits, B re-runs with a changed digest, C re-runs on the invalidated suffix (0/1/1); a narrowed direct read is refused",
-  guarantee: (e) =>
-    JSON.stringify(e.unchangedDelta) === JSON.stringify([]) &&
-    JSON.stringify(e.narrowedDelta) === JSON.stringify(["call-1", "call-2"]) &&
-    e.aReused && e.bDigestChanged && e.cDigestUnchanged &&
-    e.refusedCode === "reader-grant-insufficient" && e.coveringOk,
+  title: "authenticated SAME-RUN resume under a narrowed host ceiling: A cache-hits, B re-runs with a changed digest and without the removed tool on the wire, C re-runs on the invalidated suffix (0/1/1, canonical inputs identical field by field); B's OLD value is served to the broad reader and refused to the narrowed reader at the direct, IPC and CLI full-result-handle receivers; a child requesting the removed tool and B's broker callbacks are admitted in their authorized control and refused at the narrowed receiver (and to a sibling) before use",
+  guarantee: f43Holds,
   good: () => runF43(true),
-  // Bad: replaying WITHOUT narrowing the ceiling re-uses the whole prefix (zero new
-  // dispatch at every position), so B never diverges — no 0/1/1.
+  // Bad (measured): the SAME run resumed by a connection whose ceiling did NOT change —
+  // the whole prefix is reused (no 0/1/1) and the narrowed reader is never served B's new value.
   bad: () => runF43(false),
   expected: ([good]) => {
-    assertEqual(good!.originalValue, ["fake:reader-A", "fake:reader-B", "fake:reader-C"], "F43 the original run threads the three readers");
-    assertEqual(good!.unchangedDelta, [], "F43 an unchanged-ceiling replay re-dispatches zero (whole prefix reused)");
-    assertEqual(good!.narrowedDelta, ["call-1", "call-2"], "F43 the real narrowed resume re-dispatches exactly B then C (0/1/1) at the fake driver");
-    assertEqual(good!.narrowedValue, ["fake:reader-A", "fake:reader-B", "fake:reader-C"], "F43 the narrowed resume still returns all three positions (A cached, B+C re-run)");
-    assert(good!.aReused, "F43 A cache-hits: its effective grant is unchanged, so its recorded digest matches live (0 dispatch)");
-    assert(good!.bDigestChanged, "F43 B's re-dispatched input digest differs from the recorded one (the removed tool is part of the grant-bound digest)");
-    assert(good!.cDigestUnchanged, "F43 C re-runs once DESPITE an identical input digest in both journals — the invalidated strict-prefix suffix");
-    assertStrictEqual(good!.refusedCode, "reader-grant-insufficient", "F43 a direct read with a reader grant narrowed below the producing grant is refused");
-    assert(good!.coveringOk, "F43 a reader whose live grant still covers the producing grant reads the value");
+    const e = good!;
+    assertEqual(e.originalValue, ["reader-A:", { tools: ["inspect"], payload: B_PAYLOAD }, "reader-C:"], "F43 the original run threads the three readers; only B holds the optional tool");
+    assertEqual(e.controlDelta, [], "F43 an unchanged-ceiling resume of the same run re-dispatches zero (whole prefix reused)");
+    assertStrictEqual(e.resumeStatus, "completed", "F43 the narrowed same-run resume completes");
+    assertEqual(e.resumeDelta, ["call-1", "call-2"], "F43 the narrowed same-run resume re-dispatches exactly B then C (0/1/1)");
+    assert(e.freshOpIds, "F43 each live miss on the resumed run receives a fresh operation id");
+    assertEqual(e.resumedValue, ["reader-A:", { tools: [], payload: B_PAYLOAD }, "reader-C:"], "F43 the resumed run returns A cached and B, C re-run narrower");
+    assert(e.aReused, "F43 A cache-hits: one dispatch record at its position");
+    assert(e.bDigestChanged, "F43 B's live input digest differs from its recorded one (the removed tool is part of the grant-bound digest)");
+    assert(e.cDigestUnchanged, "F43 C re-runs DESPITE an identical input digest — the invalidated strict-prefix suffix");
+    assert(e.canonicalFieldsIdentical, "F43 every non-digest canonical input field is identical at B and C across the two executions");
+    const wire = (prefix: string) => e.wireTools.filter(([op]) => op.startsWith(prefix)).map(([, tools]) => tools);
+    assertEqual(wire(`${e.runId}-call-1`), [["inspect"], []], "F43 the removed tool reached B's wire only under the broad ceiling (not injected after narrowing)");
+    for (const [label, r] of [["direct result read", e.direct], ["IPC result", e.ipc], ["CLI full-result handle", e.cliHandle]] as const) {
+      assert(r.broadServedOld, `F43 the ${label} serves B's OLD value to the broad reader (authorized control)`);
+      assertStrictEqual(r.narrowedCode, "reader-grant-insufficient", `F43 the ${label} refuses the narrowed reader`);
+      assert(r.narrowedNothingServed, `F43 the ${label} serves no value or handle to the narrowed reader (denied before use)`);
+    }
+    assert(e.narrowedAfterServesNew, "F43 after the narrowed resume the narrowed reader is served only B's NEW value, never the old one");
+    assert(e.childBroadAdmitted, "F43 a child requesting the tool is admitted under the broad execution's credential (authorized control)");
+    assertEqual(e.childBroadWireTools, ["inspect"], "F43 the admitted child received the tool on its wire");
+    assertStrictEqual(e.childNarrowedCode, "ceiling-raise-rejected", "F43 a child requesting the removed tool is refused under the narrowed execution's credential");
+    assertStrictEqual(e.childNarrowedDispatches, 0, "F43 the refused child dispatches nothing (denied before use)");
+    assert(e.childNarrowedNoToolAdmitted, "F43 the same narrowed receiver still admits a child that does not request the removed tool");
+    assert(e.broker.ownAgent && e.broker.ownResult, "F43 B's own attempt invokes its agent and result-tool callbacks under its grant (authorized control)");
+    assertStrictEqual(e.broker.narrowedAgent, DENIED, "F43 B's agent callback (the removed tool) is refused to a narrowed authority");
+    assertStrictEqual(e.broker.narrowedResult, DENIED, "F43 B's result-tool callback is refused to a narrowed authority");
+    assertStrictEqual(e.broker.siblingResult, DENIED, "F43 a sibling attempt cannot use B's result-tool callback");
+    assertStrictEqual(e.broker.invoked, 0, "F43 no refused callback ran (denied before use)");
   },
 });

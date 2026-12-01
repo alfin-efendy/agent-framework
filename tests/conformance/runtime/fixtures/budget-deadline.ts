@@ -23,6 +23,7 @@ import {
   type SourceReading,
 } from "@afw/workflow";
 import { validate } from "@afw/schemas";
+import { formatProgressCard } from "../../../../packages/cli/src/progress-view.ts";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import * as path from "node:path";
 import { controllableTimer, HoldDriver, makeSupervisor, tick, WRITE } from "../_support.ts";
@@ -196,9 +197,43 @@ interface StandaloneCard {
   readonly total: number | null;
   readonly remaining: number;
   readonly durable?: { readonly mode: string; readonly total: number | null; readonly remaining: number | null };
+  /** The ledger projection the REAL status card carries is schema-valid (budget + every observation). */
+  readonly cardSchemaValid?: boolean;
+  /** The ledger projection the REAL durable run report carries is schema-valid. */
+  readonly durableSchemaValid?: boolean;
+  /** The whole rendered status card validates against the progress-card schema. */
+  readonly cardValid?: boolean;
+  /** Neither the card nor the report carries a fault or an outstanding (unreconciled) source. */
+  readonly cardNoFault?: boolean;
+  readonly durableNoFault?: boolean;
+  /** The budget line the CLI renders from the REAL card. */
+  readonly renderedBudget?: string;
 }
 
-/** Drive a REAL standalone run and read the exact mode/total/remaining off its status card. */
+type LedgerProjection = { mode?: string; total?: number | null; remaining?: number | null; fault?: unknown; outstandingSources?: unknown[]; observations?: unknown[] } | null;
+
+/**
+ * A ledger projection is schema-valid: the projection is exactly the budget-schema ledger
+ * state plus ONE derived field, `remaining` (= total - spent, floored at 0; null with no
+ * target); the ledger state validates against the budget schema and each ordered
+ * observation validates as a journal budget observation.
+ */
+function projectionSchemaValid(budget: LedgerProjection): boolean {
+  if (!budget) return false;
+  const { remaining, ...ledgerState } = budget as Record<string, unknown> & { remaining?: unknown };
+  const total = ledgerState["total"] as number | null;
+  const spent = ledgerState["spent"] as number;
+  const derivedOk = remaining === (total === null ? null : Math.max(0, total - spent));
+  return derivedOk && validate("budget", ledgerState).ok && (budget.observations ?? []).every((observation) =>
+    validate("journal", { kind: "budget-observation", format: "afw-journal/phase-1", observation }).ok);
+}
+
+/** No fault: no fault field and no outstanding (unreconciled) usage source. */
+function projectionNoFault(budget: LedgerProjection): boolean {
+  return !!budget && budget.fault === undefined && Array.isArray(budget.outstandingSources) && budget.outstandingSources.length === 0;
+}
+
+/** Drive a REAL standalone run and read the exact mode/total/remaining off its status card and durable report. */
 async function runF26Card(): Promise<StandaloneCard> {
   const hold = new HoldDriver("hold");
   const { supervisor, workRoot } = makeSupervisor("f26-card", { hold });
@@ -210,24 +245,34 @@ async function runF26Card(): Promise<StandaloneCard> {
   await hold.whenDispatched();
   for (let i = 0; i < 5000 && supervisor.activeOpIds(runId).length === 0; i++) await tick();
   const card = supervisor.status(runId, capabilityToken);
-  const snap = card.budget as { mode?: string; total?: number | null; remaining?: number } | null;
+  const snap = card.budget as LedgerProjection;
+  const renderedBudget = formatProgressCard(card).split("\n").find((line) => line.trim().startsWith("budget")) ?? "";
   hold.releaseWith("done");
   await completion;
-  const report = JSON.parse(readFileSync(path.join(workRoot, "runs", runId, "report.json"), "utf8")) as { budget: NonNullable<StandaloneCard["durable"]> };
+  const report = JSON.parse(readFileSync(path.join(workRoot, "runs", runId, "report.json"), "utf8")) as { budget: NonNullable<StandaloneCard["durable"]> & LedgerProjection };
   return {
     mode: snap?.mode ?? "none",
     total: snap?.total ?? null,
     remaining: snap?.remaining ?? -1,
     durable: report.budget,
+    cardSchemaValid: projectionSchemaValid(snap),
+    durableSchemaValid: projectionSchemaValid(report.budget),
+    cardValid: validate("progress", card).ok,
+    cardNoFault: projectionNoFault(snap),
+    durableNoFault: projectionNoFault(report.budget),
+    renderedBudget: renderedBudget.trim(),
   };
 }
 
 export const f26: Fixture = defineFixture<StandaloneCard>({
   id: "F26",
   subject: "5.J",
-  title: "a standalone run owns its ledger; the run report AND the status card show the EXACT standalone mode/total/remaining, never null",
+  title: "a standalone run owns its ledger; the REAL run report AND status card show the EXACT standalone mode/total/remaining (never null), each ledger projection is schema-valid with no fault or outstanding source, and the rendered card line shows no fault",
   guarantee: (e) => e.mode === "standalone" && e.total === 100 && e.remaining === 100 &&
-    e.durable?.mode === "standalone" && e.durable.total === 100 && e.durable.remaining === 100,
+    e.durable?.mode === "standalone" && e.durable.total === 100 && e.durable.remaining === 100 &&
+    e.cardSchemaValid === true && e.durableSchemaValid === true && e.cardValid === true &&
+    e.cardNoFault === true && e.durableNoFault === true &&
+    typeof e.renderedBudget === "string" && e.renderedBudget.startsWith("budget[standalone]: spent 0/100") && !e.renderedBudget.includes("fault"),
   // The real supervisor status card exposes the configured standalone ledger exactly.
   good: () => runF26Card(),
   // Bad: a workflow-compatible ledger reports a different mode (not standalone).
@@ -245,6 +290,14 @@ export const f26: Fixture = defineFixture<StandaloneCard>({
     assertStrictEqual(good!.durable?.mode, "standalone", "F26 the durable run report mode is standalone");
     assertStrictEqual(good!.durable?.total, 100, "F26 the durable run report total is exactly 100");
     assertStrictEqual(good!.durable?.remaining, 100, "F26 the durable run report remaining is exactly 100");
+    // Schema validity and no fault, on the REAL card and the REAL durable report.
+    assert(good!.cardSchemaValid, "F26 the status card's ledger projection is schema-valid (budget and every observation)");
+    assert(good!.durableSchemaValid, "F26 the durable run report's ledger projection is schema-valid (budget and every observation)");
+    assert(good!.cardValid, "F26 the rendered status card validates against the progress-card schema");
+    assert(good!.cardNoFault, "F26 the status card carries no fault and no outstanding source");
+    assert(good!.durableNoFault, "F26 the durable run report carries no fault and no outstanding source");
+    assert(good!.renderedBudget!.startsWith("budget[standalone]: spent 0/100"), `F26 the CLI-rendered card line shows the standalone ledger exactly (got ${JSON.stringify(good!.renderedBudget)})`);
+    assert(!good!.renderedBudget!.includes("fault"), "F26 the CLI-rendered card line shows no fault");
   },
 });
 

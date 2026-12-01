@@ -7,7 +7,7 @@
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import { dispatches, journalOf, runFake, settles, type Ref } from "../_harness.ts";
-import { makeSupervisor, WRITE } from "../_support.ts";
+import { engineGroupOutcomes, makeSupervisor, WRITE, type GroupOutcome } from "../_support.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import type { AgentDriver, CancelResult, DispatchRequest, DriverContext, Settlement } from "@afw/workflow";
 
@@ -26,16 +26,33 @@ const F16_BAD =
   " function(prev, orig){ return agent('s2:' + orig); }" +
   " ]); }";
 
+/** The engine's per-stage outcome records as sorted `kind:item:stage:outcome` keys. */
+function outcomeKeys(outcomes: readonly GroupOutcome[]): string[] {
+  return outcomes.map((o) => `${o.kind}:${o.index}:${o.stage ?? "-"}:${o.outcome}`).sort();
+}
+
+/** A supervised run plus the shipped engine's per-item, per-stage outcome records for the same script. */
+type StageRef = Ref & { readonly stageOutcomes: string[] };
+
+async function withStages(label: string, script: string): Promise<StageRef> {
+  const ref = await runFake(label, script);
+  return { ...ref, stageOutcomes: outcomeKeys((await engineGroupOutcomes(script)).outcomes) };
+}
+
+const F16_STAGES = ["pipeline:0:0:value", "pipeline:0:1:value", "pipeline:1:0:value", "pipeline:1:1:value"];
+const F17_STAGES = ["pipeline:0:0:value", "pipeline:0:1:value", "pipeline:1:0:failed"];
+
 /** The stage-2 dispatch prompts in recorded order (the threaded (prev.s, orig, index)). */
 const f16Prompts = (r: Ref): string[] => dispatches(r).map((d) => d.prompt).filter((p) => p.startsWith("s2:")).sort();
 
-export const f16: Fixture = defineFixture<Ref>({
+export const f16: Fixture = defineFixture<StageRef>({
   id: "F16",
   subject: "5.D",
   title: "each stage sees (prev, original, index); the stage-2 dispatch RECORDS the threaded values per item",
-  guarantee: (r) => JSON.stringify(f16Prompts(r)) === JSON.stringify(["s2:1:10:0", "s2:1:20:1"]),
-  good: () => runFake("f16-good", F16_SCRIPT),
-  bad: () => runFake("f16-bad", F16_BAD),
+  guarantee: (r) => JSON.stringify(f16Prompts(r)) === JSON.stringify(["s2:1:10:0", "s2:1:20:1"]) &&
+    JSON.stringify(r.stageOutcomes) === JSON.stringify(F16_STAGES),
+  good: () => withStages("f16-good", F16_SCRIPT),
+  bad: () => withStages("f16-bad", F16_BAD),
   expected: ([good]) => {
     const ds = dispatches(good!);
     const ss = settles(good!);
@@ -55,6 +72,8 @@ export const f16: Fixture = defineFixture<Ref>({
     assertEqual(settleFor("s2:1:10:0")?.value, "fake:s2:1:10:0", "F16 item 0's stage-2 settle records its threaded result");
     assertEqual(settleFor("s2:1:20:1")?.value, "fake:s2:1:20:1", "F16 item 1's stage-2 settle records its threaded result");
     assertEqual(good!.result.value, ["fake:s2:1:10:0", "fake:s2:1:20:1"], "F16 each threaded dispatch result returns in item order");
+    // The runtime's per-item, per-stage outcome RECORDS, including the PURE first stage.
+    assertEqual(good!.stageOutcomes, F16_STAGES, "F16 every item records both stage outcomes, including the pure first stage");
   },
 });
 
@@ -74,16 +93,17 @@ const F17_BAD =
 
 const f17AddPrompts = (r: Ref): string[] => dispatches(r).map((d) => d.prompt).filter((p) => p.startsWith("add:"));
 
-export const f17: Fixture = defineFixture<Ref>({
+export const f17: Fixture = defineFixture<StageRef>({
   id: "F17",
   subject: "5.D",
   title: "a stage that throws skips only that item's remaining stages (its stage 2 never dispatches), leaving a TYPED error marker; the sibling completes",
   guarantee: (r) => {
     const out = r.result.value as [unknown, { __afwPipelineError?: boolean }] | undefined;
-    return Array.isArray(out) && out[0] === "fake:add:10" && out[1]?.__afwPipelineError === true && f17AddPrompts(r).length === 1;
+    return Array.isArray(out) && out[0] === "fake:add:10" && out[1]?.__afwPipelineError === true && f17AddPrompts(r).length === 1 &&
+      JSON.stringify(r.stageOutcomes) === JSON.stringify(F17_STAGES);
   },
-  good: () => runFake("f17-good", F17_SCRIPT),
-  bad: () => runFake("f17-bad", F17_BAD),
+  good: () => withStages("f17-good", F17_SCRIPT),
+  bad: () => withStages("f17-bad", F17_BAD),
   expected: ([good]) => {
     const out = good!.result.value as [string, { __afwPipelineError: boolean; item: number; stage: number }];
     const ds = dispatches(good!);
@@ -99,6 +119,9 @@ export const f17: Fixture = defineFixture<Ref>({
     // The sole dispatch's settle is bound to it and records the surviving item's real result.
     const settle = ss.find((s) => s.opId === ds[0]?.opId);
     assertEqual(settle?.value, "fake:add:10", "F17 the surviving item's stage-2 settle records its real result");
+    // The runtime's stage RECORDS: item 1's first stage is recorded FAILED and its later stage
+    // has NO record (the skip), while item 0 records both stages.
+    assertEqual(good!.stageOutcomes, F17_STAGES, "F17 the thrown stage is recorded failed and the skipped later stage has no record; the sibling records both stages");
   },
 });
 

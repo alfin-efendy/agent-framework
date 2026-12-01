@@ -6,6 +6,8 @@
 
 import {
   Supervisor,
+  runSandbox,
+  type SandboxHost,
   type AgentDriver,
   type CancelResult,
   type DispatchRequest,
@@ -23,6 +25,9 @@ import { FakeDriver, type FakeResponse } from "../../../packages/workflow/src/dr
 /** A deadline-timer cancel handle (the shape the supervisor's `timer` option returns). */
 type TimerCancel = () => void;
 import type { CapabilityRecord } from "@afw/schemas";
+// The redactor is the shipped compaction package source (the conformance workspace does
+// not depend on @afw/compaction by name; the workflow runtime does).
+import { createRedactor } from "../../../packages/compaction/src/index.ts";
 import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { freshWorkRoot, journalOf } from "./_harness.ts";
 
@@ -294,6 +299,37 @@ export function controllableTimer(): {
     fireDue();
   };
   return { timer, advance, fireWhenArmed, armedCount: () => armed.filter((a) => !a.cancelled).length, now: () => now };
+}
+
+/** One ordered group-member outcome the shipped sandbox engine reports (parallel slot or pipeline stage). */
+export interface GroupOutcome {
+  readonly kind: "parallel" | "pipeline" | undefined;
+  readonly index: number | undefined;
+  readonly stage: number | undefined;
+  readonly outcome: "value" | "null" | "failed";
+  readonly order: number;
+}
+
+/**
+ * Run a script through the SHIPPED sandbox engine (the same prelude and engine the
+ * supervisor evaluates scripts with) and collect its ordered group-member outcome
+ * events — the per-slot and per-stage records, INCLUDING pure members that make no agent
+ * call. Each `agent(p)` settles `fake:<p>`. (The supervisor does not yet persist these
+ * events in the run journal; this observes the runtime's own outcome stream directly.)
+ */
+export async function engineGroupOutcomes(script: string): Promise<{ value: unknown; failed: boolean; outcomes: GroupOutcome[] }> {
+  const outcomes: GroupOutcome[] = [];
+  const host: SandboxHost = {
+    redactor: createRedactor(),
+    admit: () => {},
+    dispatch: async (call) => ({ ok: true, value: `fake:${call.prompt}` }),
+    groupOutcome: (event) => {
+      const group = event.position.group as { kind?: "parallel" | "pipeline"; index?: number; stage?: number } | undefined;
+      outcomes.push({ kind: group?.kind, index: group?.index, stage: group?.stage, outcome: event.outcome, order: event.order });
+    },
+  };
+  const result = await runSandbox(script, null, host);
+  return { value: result.value, failed: result.failed, outcomes };
 }
 
 export type { RunResult };

@@ -8,7 +8,7 @@ import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual } from "./_assert.ts";
 import { dispatches, runFake, settles, type Ref } from "../_harness.ts";
 import { journalOf } from "../_harness.ts";
-import { GatedDriver, makeSupervisor, WRITE, type RunResult } from "../_support.ts";
+import { engineGroupOutcomes, GatedDriver, makeSupervisor, WRITE, type GroupOutcome, type RunResult } from "../_support.ts";
 import type { FakeResponse } from "../../../../packages/workflow/src/drivers/fake.ts";
 import type { JournalRecord } from "@afw/schemas";
 
@@ -66,19 +66,39 @@ export const f5: Fixture = defineFixture<GatedRun>({
   },
 });
 
-export const f15: Fixture = defineFixture<Ref>({
+/** The engine's per-member outcome records as sorted `kind:index:stage:outcome` keys. */
+function outcomeKeys(outcomes: readonly GroupOutcome[]): string[] {
+  return outcomes.map((o) => `${o.kind}:${o.index}:${o.stage ?? "-"}:${o.outcome}`).sort();
+}
+
+/** A supervised run plus the shipped engine's per-member outcome records for the same script. */
+type GroupRef = Ref & { readonly memberOutcomes: string[] };
+
+async function withOutcomes(label: string, script: string, config: Parameters<typeof runFake>[2] = {}): Promise<GroupRef> {
+  const ref = await runFake(label, script, config);
+  return { ...ref, memberOutcomes: outcomeKeys((await engineGroupOutcomes(script)).outcomes) };
+}
+
+const F15_SCRIPT = "async function run(){ return await parallel([()=>agent('a'), ()=>{ throw new Error('boom'); }]); }";
+const F36_SCRIPT = "async function run(){ return await parallel([()=>agent('a'), ()=>Promise.reject(new Error('r')), ()=>agent('c')]); }";
+
+export const f15: Fixture = defineFixture<GroupRef>({
   id: "F15",
   subject: "5.C",
-  title: "parallel with a thunk that throws synchronously resolves that slot to null (no dispatch, no settle) while the sibling dispatches; the barrier never rejects",
+  title: "parallel with a thunk that throws synchronously resolves that slot to null (no dispatch, no settle) while the sibling dispatches; the barrier never rejects; the runtime records the pure member's FAILED outcome and the sibling's value outcome",
   guarantee: (r) =>
     r.result.status === "completed" && Array.isArray(r.result.value) &&
     (r.result.value as unknown[])[0] === "fake:a" && (r.result.value as unknown[])[1] === null &&
-    dispatches(r).length === 1 && settles(r).length === 1,
-  good: () => runFake("f15-good", "async function run(){ return await parallel([()=>agent('a'), ()=>{ throw new Error('boom'); }]); }"),
-  // Bad: both members are agent calls, so slot 1 is a value, not null.
-  bad: () => runFake("f15-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b')]); }"),
+    dispatches(r).length === 1 && settles(r).length === 1 &&
+    JSON.stringify(r.memberOutcomes) === JSON.stringify(["parallel:0:-:value", "parallel:1:-:failed"]),
+  good: () => withOutcomes("f15-good", F15_SCRIPT),
+  // Bad: both members are agent calls, so slot 1 is a value, not null (and no failed record).
+  bad: () => withOutcomes("f15-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b')]); }"),
   expected: async ([good]) => {
     assertEqual(good!.result.value, ["fake:a", null], "F15 the throwing thunk's slot is null, slot 0 unaffected");
+    // The runtime's per-member outcome RECORDS (the shipped engine's ordered group events):
+    // the pure throwing member is recorded FAILED at slot 1, the agent member as a value at slot 0.
+    assertEqual(good!.memberOutcomes, ["parallel:0:-:value", "parallel:1:-:failed"], "F15 the pure throwing member's failure is recorded at its slot (not inferred from the null)");
     // The group's RECORDED outcome: the live sibling dispatched AND settled with its real
     // value, while the throwing thunk contributed NEITHER a dispatch NOR a settle (a
     // synchronous thunk failure makes no agent call, so it leaves no journal entry).
@@ -99,23 +119,22 @@ export const f15: Fixture = defineFixture<Ref>({
   },
 });
 
-export const f36: Fixture = defineFixture<Ref>({
+export const f36: Fixture = defineFixture<GroupRef>({
   id: "F36",
   subject: "5.C",
-  title: "parallel with a rejecting-promise thunk resolves to null; a held sibling proves the barrier is not a race",
+  title: "parallel with a rejecting-promise thunk resolves to null; a held sibling proves the barrier is not a race; the runtime records the rejecting member's FAILED outcome and both siblings' value outcomes",
   guarantee: (r) =>
-    r.result.status === "completed" && JSON.stringify(r.result.value) === JSON.stringify(["fake:a", null, "fake:c"]),
+    r.result.status === "completed" && JSON.stringify(r.result.value) === JSON.stringify(["fake:a", null, "fake:c"]) &&
+    JSON.stringify(r.memberOutcomes) === JSON.stringify(["parallel:0:-:value", "parallel:1:-:failed", "parallel:2:-:value"]),
   // `c` is held (delayed) until after `a` settles, so the held sibling cannot win a race.
   good: () =>
-    runFake(
-      "f36-good",
-      "async function run(){ return await parallel([()=>agent('a'), ()=>Promise.reject(new Error('r')), ()=>agent('c')]); }",
-      { responses: { a: { kind: "value", value: "fake:a", delayMs: 2 }, c: { kind: "value", value: "fake:c", delayMs: 30 } } },
-    ),
+    withOutcomes("f36-good", F36_SCRIPT,
+      { responses: { a: { kind: "value", value: "fake:a", delayMs: 2 }, c: { kind: "value", value: "fake:c", delayMs: 30 } } }),
   // Bad: all three members are agent calls, so slot 1 is a value, not null.
-  bad: () => runFake("f36-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b'), ()=>agent('c')]); }"),
+  bad: () => withOutcomes("f36-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b'), ()=>agent('c')]); }"),
   expected: ([good]) => {
     assertEqual(good!.result.value, ["fake:a", null, "fake:c"], "F36 the rejecting thunk's slot is null; held sibling still fills its slot");
+    assertEqual(good!.memberOutcomes, ["parallel:0:-:value", "parallel:1:-:failed", "parallel:2:-:value"], "F36 the rejecting member's failure is recorded at its slot (not inferred from the null)");
     // The group's RECORDED outcome: exactly the two agent members dispatched AND settled;
     // the rejecting member recorded NO settle value (a rejecting promise makes no agent
     // call, so its slot is null with no journal entry).

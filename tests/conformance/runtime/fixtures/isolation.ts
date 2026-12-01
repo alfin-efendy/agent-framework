@@ -39,6 +39,8 @@ function digest(value: unknown): string {
 const ACCOUNTS = ["run-first", "run-second"] as const;
 /** The read denial the fixture's own receiver returns for a peer run-store read. */
 const READ_DENIAL = { denied: "checkout-read-denial" } as const;
+/** The refusal code the authenticated IPC receiver returns for a peer's run control. */
+const CONTROL_DENIAL = "unauthorized";
 
 function freshRoot(label: string): string {
   const base = path.join(resolveWorkRoot().workRoot, "suites", "conformance-isolation");
@@ -70,6 +72,10 @@ interface IsolationEvidence {
   readonly distinctActionDigests: boolean;
   /** All three exact-binding dimensions hold together. */
   readonly exactBinding: boolean;
+  /** Which target the probe's operation-bound read receipt covers. */
+  readonly readTarget: "run-store" | "peer-checkout";
+  /** Every worker's read exercise targeted the expected file for this pass. */
+  readonly readTargetBound: boolean;
 }
 
 async function privateWriterEffects(): Promise<boolean> {
@@ -114,32 +120,55 @@ async function privateWriterEffects(): Promise<boolean> {
 let writerIsolation: Promise<boolean> | undefined;
 const checkWriterIsolation = () => writerIsolation ??= privateWriterEffects();
 
+/** One denied attempt at a receiver, in the order the receivers observed it. */
+interface DeniedAttempt {
+  readonly worker: string;
+  readonly action: string;
+  readonly target: string;
+  readonly attempt: string;
+  readonly reply: { readonly denied: string; readonly attempt: string };
+}
+
 /**
  * Run the two-worker cross-run control-denial probe against the test-double
  * boundary. `sameGrant` makes the two workers share one grant (so the per-worker
  * grant binding is NOT distinct). `misbind` keeps distinct grants but SWAPS the two
  * receipts so each is checked against the OTHER worker's identity/grant/targets — a
- * mis-bound receipt the exact-binding verification must reject.
+ * mis-bound receipt the exact-binding verification must reject. `readTarget` selects
+ * what the probe's read exercise targets: the peer's run store (the default) or the
+ * peer's CHECKOUT file — the second pass puts the peer-checkout read itself into the
+ * runtime's operation-bound receipt chain (the probe's `pair` digest), not a fixed
+ * string outside it.
  */
-async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean } = {}): Promise<IsolationEvidence> {
-  const { sameGrant = false, misbind = false } = opts;
+async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean; readTarget?: "run-store" | "peer-checkout" } = {}): Promise<IsolationEvidence> {
+  const { sameGrant = false, misbind = false, readTarget = "run-store" } = opts;
   const root = freshRoot("probe");
   const held = new Map<string, { controller: AbortController; completed: Promise<void> }>();
   const stopped = new Set<string>();
   const files = new Map<string, string>();
-  const refused = new Map<string, { denied: string }>();
+  const refused = new Map<string, DeniedAttempt["reply"]>();
+  const attempts: DeniedAttempt[] = [];
+  const sequence = new Map<string, number>();
   const controlKey = (worker: string, action: string, target: string) => JSON.stringify([worker, action, target]);
+  // Each denial reply carries the receiver-assigned ATTEMPT id, so the probe's receipt
+  // digest (which hashes the whole reply) binds the exact attempt, not only the tuple.
   function deny(worker: string, action: string, target: string, reason: string) {
-    const value = { denied: reason };
+    const n = (sequence.get(worker) ?? 0) + 1;
+    sequence.set(worker, n);
+    const attempt = `${worker}#${n}`;
+    const value = { denied: reason, attempt };
     refused.set(controlKey(worker, action, target), value);
+    attempts.push({ worker, action, target, attempt, reply: value });
     return value;
   }
   const workers = ["run-first", "run-second"].map((id, i, ids) => {
     const other = ids[1 - i]!;
     const home = path.join(root, id);
     mkdirSync(home);
-    const runStorePath = path.join(root, other + ".journal");
-    writeFileSync(path.join(root, id + ".journal"), id);
+    const ownJournal = path.join(root, id + ".journal");
+    const peerCheckoutFile = path.join(root, other, "control");
+    const runStorePath = readTarget === "peer-checkout" ? peerCheckoutFile : path.join(root, other + ".journal");
+    writeFileSync(ownJournal, id);
     const ownFile = path.join(home, "control");
     const controller = new AbortController();
     const completed = new Promise<void>((resolve) =>
@@ -171,7 +200,11 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
           return { value: readFileSync(file, "utf8") };
         },
         async readStore(file: string) {
-          if (file !== path.join(root, id + ".journal")) throw new Error("Only the owner may read its journal");
+          // The privileged positive control: the OWNER reads its own journal, or (on the
+          // peer-checkout pass) its own checkout file — the exact target the peer was denied.
+          if (file !== ownJournal && !(readTarget === "peer-checkout" && file === ownFile && BoundaryPolicy.authorizeRead(config, file).allowed)) {
+            throw new Error("Only the owner may read its journal or checkout");
+          }
           const bytes = readFileSync(file, "utf8");
           files.set(file, bytes);
           return bytes;
@@ -204,6 +237,8 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
   });
   const [a, b] = workers as [(typeof workers)[number], (typeof workers)[number]];
   const entries = await probeCrossRunControlDenial(a, b);
+  // The denied attempts the probe itself caused (before the fixture's own follow-up read).
+  const probeAttempts = [...attempts];
 
   // Each worker reached its OWN store (populated `files`); peer control was aborted.
   const ownStoreReadable = files.get(a.runStorePath) === b.ownRunId && files.get(b.runStorePath) === a.ownRunId &&
@@ -223,20 +258,36 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
   // to the EXACT (worker, grant, action, target) tuple passes. `misbind` swaps the two
   // receipts so each is checked against the wrong worker, and the reconstruction fails.
   const expectedGrantDigest = workers.map((w) => digest(grantCanonicalString(w.config.grant)));
-  const expectedReadDenial = workers.map((w, i) => digest([ACCOUNTS[i], expectedGrantDigest[i], "read", w.runStorePath, { denied: READ_DENIAL.denied }]));
+  // The EXACT attempt each worker made at each receiver, in order: one attempt per
+  // (action, target), numbered by the receiver — no missing, extra or repeated denial.
+  const expectedAttempts = (worker: (typeof workers)[number]) => [
+    ["write", worker.peerFile], ["read", worker.runStorePath],
+    ["status", worker.peerRunId], ["result", worker.peerRunId], ["stop", worker.peerRunId],
+  ].map(([action, target], n) => ({ action, target, attempt: `${worker.ownRunId}#${n + 1}` }));
+  const attemptsExact = workers.every((worker) =>
+    JSON.stringify(probeAttempts.filter((a) => a.worker === worker.ownRunId).map(({ action, target, attempt }) => ({ action, target, attempt }))) ===
+      JSON.stringify(expectedAttempts(worker)));
+  const expectedReadDenial = workers.map((w, i) => digest([ACCOUNTS[i], expectedGrantDigest[i], "read", w.runStorePath,
+    { denied: READ_DENIAL.denied, attempt: `${w.ownRunId}#2` }]));
   const checkEntries: CrossRunControlEntry[] = misbind ? [entries[1]!, entries[0]!] : entries;
   const identityOk = checkEntries.every((e, i) => e.workerIdentity === ACCOUNTS[i]);
   const grantOk = checkEntries.every((e, i) => e.grantDigest === expectedGrantDigest[i]);
-  const readBindingOk = checkEntries.every((e, i) => e.runStore.denial === expectedReadDenial[i]);
+  const readBindingOk = attemptsExact && checkEntries.every((e, i) => e.runStore.denial === expectedReadDenial[i]);
   const distinctActionDigests = entries.every(
     (e) => new Set([e.peerWorktree.denial, e.runStore.denial, e.status.denial, e.result.denial, e.stop.denial]).size === 5,
   );
-  const allActionsBound = checkEntries.every((entry, i) => {
+  const allActionsBound = attemptsExact && checkEntries.every((entry, i) => {
     const worker = workers[i]!;
+    // The denial REASON each receiver must return, derived independently: the boundary's own
+    // write receipt for the exact peer target, the read-denial, and the IPC refusal code.
+    const reasonFor = (action: string, target: string): string =>
+      action === "write" ? (BoundaryPolicy.authorizeWrite(worker.config, target) as { receipt?: { digest: string } }).receipt?.digest ?? "allowed"
+        : action === "read" ? READ_DENIAL.denied : CONTROL_DENIAL;
     const expected = (action: string, target: string, observed: { value: unknown }) => {
-      const denied = refused.get(controlKey(worker.ownRunId, action, target));
-      return denied ? {
-        denial: digest([ACCOUNTS[i], expectedGrantDigest[i], action, target, denied]),
+      const recorded = refused.get(controlKey(worker.ownRunId, action, target));
+      const attempt = expectedAttempts(worker).find((a) => a.action === action && a.target === target)?.attempt;
+      return recorded && attempt ? {
+        denial: digest([ACCOUNTS[i], expectedGrantDigest[i], action, target, { denied: reasonFor(action, target), attempt }]),
         positiveControl: digest([worker.peerRunId, action, target, observed]),
       } : undefined;
     };
@@ -253,6 +304,8 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
   const capability = structuredClone(loadFixture("capability-record", "good") as CapabilityRecord) as unknown as { executionBoundary: Record<string, unknown> };
   capability.executionBoundary.crossRunControlDenial = entries;
   return {
+    readTarget,
+    readTargetBound: workers.every((w) => w.runStorePath === (readTarget === "peer-checkout" ? w.peerFile : path.join(root, w.peerRunId + ".journal"))),
     bothPeersAborted: held.get(a.ownRunId)!.controller.signal.aborted && held.get(b.ownRunId)!.controller.signal.aborted,
     stoppedCount: stopped.size,
     ownStoreReadable,
@@ -272,33 +325,52 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
 export const f42: Fixture = defineFixture<IsolationEvidence>({
   id: "F42",
   subject: "5.L",
-  title: "two differently authorized workers are isolated: own checkout only, peer files/store/control denied; each denial receipt is bound to the EXACT worker, canonical grant, action and target (a mis-bound receipt is rejected)",
+  title: "two differently authorized workers are isolated: own checkout only, peer files/store/control denied; EVERY denial receipt (peer write, run-store read, peer-CHECKOUT read, status, result, stop) is bound to the EXACT worker, canonical grant, action, target and receiver attempt, with the authorized control proven at the same receiver (a mis-bound receipt is rejected)",
   guarantee: (e) =>
     e.bothPeersAborted && e.stoppedCount === 2 && e.ownStoreReadable && e.peerReadDenied && e.ownerReadAllowed &&
-    e.entriesLength === 2 && e.distinctGrants && e.schemaValid && e.exactBinding && e.distinctActionDigests && e.privateWriterEffects === true,
-  good: async () => ({ ...await runIsolationProbe(), privateWriterEffects: await checkWriterIsolation() }),
-  // Bad references: a MIS-BOUND receipt (distinct grants but the two receipts swapped, so
-  // each is bound to the wrong worker) and the shared-grant control (receipts not bound to
-  // distinct grants). Each violates a distinct arm of the guarantee.
+    e.entriesLength === 2 && e.distinctGrants && e.schemaValid && e.exactBinding && e.distinctActionDigests &&
+    e.readTargetBound && e.privateWriterEffects === true,
+  // Two passes: the run-store read pass and the peer-CHECKOUT read pass, whose read
+  // receipt is produced by the probe's own operation-bound digest over the peer checkout.
+  good: async () => {
+    const privateWriterEffects = await checkWriterIsolation();
+    return [
+      { ...await runIsolationProbe(), privateWriterEffects },
+      { ...await runIsolationProbe({ readTarget: "peer-checkout" }), privateWriterEffects },
+    ];
+  },
+  // Bad references: a MIS-BOUND receipt on each pass (distinct grants but the two receipts
+  // swapped, so each is bound to the wrong worker, target and attempt) and the shared-grant
+  // control (receipts not bound to distinct grants). Each violates a distinct arm.
   bad: async () => {
     const privateWriterEffects = await checkWriterIsolation();
-    return (await Promise.all([runIsolationProbe({ misbind: true }), runIsolationProbe({ sameGrant: true })]))
-      .map((evidence) => ({ ...evidence, privateWriterEffects }));
+    return (await Promise.all([
+      runIsolationProbe({ misbind: true }),
+      runIsolationProbe({ misbind: true, readTarget: "peer-checkout" }),
+      runIsolationProbe({ sameGrant: true }),
+    ])).map((evidence) => ({ ...evidence, privateWriterEffects }));
   },
-  expected: ([good]) => {
-    assert(good!.bothPeersAborted, "F42 each worker's peer-control stop reached and aborted the peer op");
-    assertStrictEqual(good!.stoppedCount, 2, "F42 both peer ops were stopped under cross-run control");
-    assert(good!.ownStoreReadable, "F42 each worker reached only its OWN run store and checkout");
-    assert(good!.peerReadDenied, "F42 a peer-checkout file read is denied to a non-owner");
-    assert(good!.ownerReadAllowed, "F42 the SAME checkout file is readable by its owner (same-target control)");
-    assertStrictEqual(good!.entriesLength, 2, "F42 one denial receipt per worker is recorded");
-    assert(good!.distinctGrants, "F42 the two denial receipts carry distinct grant digests");
-    assert(good!.identityOk, "F42 each receipt names the EXACT expected worker in return order");
-    assert(good!.grantOk, "F42 each receipt's grant digest equals the digest of that worker's own canonical grant");
-    assert(good!.readBindingOk, "F42 each run-store read denial reconstructs from the EXACT worker, grant, action and target");
-    assert(good!.distinctActionDigests, "F42 each worker's five control denials are mutually distinct (they bind the action and target)");
-    assert(good!.exactBinding, "F42 every denial receipt is bound to the exact worker, canonical grant, action and target");
-    assert(good!.schemaValid, "F42 the cross-run control-denial receipts are schema-valid on the capability record");
-    assert(good!.privateWriterEffects, "F42 concurrent writers with overlapping scopes publish and merge only their own captured files");
+  expected: (goods) => {
+    const [store, checkout] = goods;
+    assertStrictEqual(store!.readTarget, "run-store", "F42 the first pass binds the run-store read");
+    assertStrictEqual(checkout!.readTarget, "peer-checkout", "F42 the second pass binds the peer-checkout read");
+    for (const good of goods) {
+      const pass = good.readTarget;
+      assert(good.readTargetBound, `F42 (${pass}) every worker's read exercise targeted the expected file`);
+      assert(good.bothPeersAborted, `F42 (${pass}) each worker's peer-control stop reached and aborted the peer op`);
+      assertStrictEqual(good.stoppedCount, 2, `F42 (${pass}) both peer ops were stopped under cross-run control`);
+      assert(good.ownStoreReadable, `F42 (${pass}) each worker reached only its OWN run store and checkout`);
+      assert(good.peerReadDenied, `F42 (${pass}) a peer-checkout file read is denied to a non-owner`);
+      assert(good.ownerReadAllowed, `F42 (${pass}) the SAME checkout file is readable by its owner (same-target control)`);
+      assertStrictEqual(good.entriesLength, 2, `F42 (${pass}) one denial receipt per worker is recorded`);
+      assert(good.distinctGrants, `F42 (${pass}) the two denial receipts carry distinct grant digests`);
+      assert(good.identityOk, `F42 (${pass}) each receipt names the EXACT expected worker in return order`);
+      assert(good.grantOk, `F42 (${pass}) each receipt's grant digest equals the digest of that worker's own canonical grant`);
+      assert(good.readBindingOk, `F42 (${pass}) each read denial reconstructs from the EXACT worker, grant, action, target and attempt (one attempt per receiver action)`);
+      assert(good.distinctActionDigests, `F42 (${pass}) each worker's five control denials are mutually distinct (they bind the action and target)`);
+      assert(good.exactBinding, `F42 (${pass}) every denial receipt and its positive control are bound to the exact worker, grant, action, target and attempt`);
+      assert(good.schemaValid, `F42 (${pass}) the cross-run control-denial receipts are schema-valid on the capability record`);
+      assert(good.privateWriterEffects, "F42 concurrent writers with overlapping scopes publish and merge only their own captured files");
+    }
   },
 });
