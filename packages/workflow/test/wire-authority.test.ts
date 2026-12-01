@@ -73,14 +73,20 @@ async function until(predicate: () => boolean, label: string): Promise<void> {
 describe("P0 (a): a narrowed same-run resume revokes the previous execution's child credentials", () => {
   test("the broad credential minted before the resume can no longer create a child requesting the removed tool", async () => {
     const driver = new HoldDriver();
-    const supervisor = supervisorWith("p0a-revoke", driver);
-    const run = await supervisor.run({ script: ONE_CALL, scriptId: "p0a", args: null, driverId: "fake", callerGrant: BROAD }, BROAD);
+    const supervisor = supervisorWith("p0a-revoke", driver, 4);
+    // The run's one call is HELD in each execution, so the narrowed execution is LIVE while
+    // its credential is presented (a credential creates a child only while its parent runs).
+    const held = "async function run(){ return await agent('hold-work'); }";
+    const origin = supervisor.run({ script: held, scriptId: "p0a", args: null, driverId: "fake", callerGrant: BROAD }, BROAD);
+    await until(() => driver.holding() === 1, "the original held dispatch");
+    driver.release();
+    const run = await origin;
     expect(run.status).toBe("completed");
     const broad = supervisor.childCredentialOf(run.runId)!;
     expect(broad.ceiling.tools.allow).toEqual(["inspect"]);
 
-    const resumed = await supervisor.resume(run.runId, run.capabilityToken, BROAD, { readerGrant: NARROW });
-    expect(resumed.status).toBe("completed");
+    const resuming = supervisor.resume(run.runId, run.capabilityToken, BROAD, { readerGrant: NARROW });
+    await until(() => driver.holding() === 1, "the narrowed resume's held re-dispatch");
     const narrowed = supervisor.childCredentialOf(run.runId)!;
     expect(narrowed.token).not.toBe(broad.token);
     expect(narrowed.ceiling.tools.allow).toEqual([]);
@@ -96,6 +102,8 @@ describe("P0 (a): a narrowed same-run resume revokes the previous execution's ch
     // The narrowed credential still admits a child within its ceiling.
     const admitted = await supervisor.createChildRun(narrowed.token, { ...child, requestedGrant: NARROW }, BROAD);
     expect(admitted.status).toBe("completed");
+    driver.release();
+    expect((await resuming).status).toBe("completed");
   });
 
   test("a refused (locked) resume revokes nothing: the live execution keeps its credential", async () => {
@@ -202,12 +210,19 @@ describe("P0 (c): credential-created children join the parent's run tree", () =>
 
   test("a credential child's tree is the parent's even when the request names another tree", async () => {
     const driver = new HoldDriver();
-    const supervisor = supervisorWith("p0c-override", driver, 1);
-    const parent = await supervisor.run({ script: ONE_CALL, scriptId: "p0c-o", args: null, driverId: "fake", callerGrant: BROAD }, BROAD);
+    const supervisor = supervisorWith("p0c-override", driver, 2);
+    // The parent EXECUTES (its call is held) while the child is created.
+    const parentRunId = "run-p0c-override-parent";
+    const parentRun = supervisor.run({ script: "async function run(){ return await agent('hold-parent'); }", scriptId: "p0c-o", args: null,
+      driverId: "fake", callerGrant: BROAD, runId: parentRunId }, BROAD);
+    await until(() => driver.holding() === 1, "the parent's held dispatch");
+    const parent = { runId: parentRunId };
     const credential = supervisor.childCredentialOf(parent.runId)!;
     const child = await supervisor.createChildRun(credential.token,
       { script: ONE_CALL, scriptId: "p0c-o-child", args: null, driverId: "fake", treeId: "attacker-tree" }, BROAD);
     expect(child.status).toBe("completed");
+    driver.release();
+    expect((await parentRun).status).toBe("completed");
     // The child joined the PARENT's tree: stopping the child's tree id is the parent's tree.
     const childState = (supervisor as unknown as { runs: Map<string, { treeId: string }> }).runs.get(child.runId)!;
     const parentState = (supervisor as unknown as { runs: Map<string, { treeId: string }> }).runs.get(parent.runId)!;

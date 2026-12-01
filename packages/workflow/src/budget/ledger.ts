@@ -32,12 +32,17 @@ import type {
 import { BudgetRefusalError } from "./errors.ts";
 
 /**
- * The ledger's durable adapter over the injected observation store (spec 6.4, 6.6). A
- * script-visible `spent()` / `remaining()` read recorded while a run is bound is
- * persisted with that run in its observation (`readObservation.runId`), so a replay
- * cursor matches the read to the same run on a shared turn tape. The shared authority
- * folds the read into its in-memory state unchanged: the reading run never changes a
- * balance, only the durable attribution. Every other observation passes through as is.
+ * The ledger's durable adapter over the injected observation store (spec 6.4, 6.6), and
+ * the ledger half of the contract's ONE read rule (`BudgetAuthority.spent(runId)` /
+ * `remaining(runId)`): every script-visible read names its reading run in its durable
+ * observation (`readObservation.runId`), so a replay cursor matches it to exactly that
+ * run on a shared turn tape. A direct read passes the run to the shared authority, which
+ * records it and refuses a run outside the authority; a read a replay cursor hands off to
+ * the live ledger is bound with `readsBoundTo`, which supplies the same run. A read that
+ * names a run other than the bound reader is refused, never misattributed; a read with no
+ * run reaches the store unbound (a durable journal store refuses it). The shared
+ * authority folds the read into its in-memory state unchanged — the reading run never
+ * changes a balance. Every other observation passes through as is.
  */
 class RunBoundReadStore implements AdmissionStore {
   reader: string | undefined;
@@ -46,8 +51,12 @@ class RunBoundReadStore implements AdmissionStore {
     return this.inner.read(binding);
   }
   append(identity: string, expectedLength: number, event: BudgetObservation): void {
-    this.inner.append(identity, expectedLength,
-      event.kind === "read" && this.reader !== undefined ? { ...event, runId: this.reader } : event);
+    if (event.kind !== "read" || this.reader === undefined) {
+      this.inner.append(identity, expectedLength, event);
+      return;
+    }
+    if (event.runId !== undefined && event.runId !== this.reader) throw new Error("A budget read names a run other than its bound reader");
+    this.inner.append(identity, expectedLength, { ...event, runId: this.reader });
   }
 }
 
@@ -90,7 +99,7 @@ export class BudgetLedger implements AdmissionAuthority {
    * 6.3, 6.4). With `runId` the durable read observation names the reading run.
    */
   spent(runId?: string): number {
-    return runId === undefined ? this.authority.spent() : this.readsBoundTo(runId, () => this.authority.spent());
+    return runId === undefined ? this.authority.spent() : this.readsBoundTo(runId, () => this.authority.spent(runId));
   }
 
   /**
@@ -98,7 +107,7 @@ export class BudgetLedger implements AdmissionAuthority {
    * throws on fault. With `runId` the durable read observation names the reading run.
    */
   remaining(runId?: string): number {
-    return runId === undefined ? this.authority.remaining() : this.readsBoundTo(runId, () => this.authority.remaining());
+    return runId === undefined ? this.authority.remaining() : this.readsBoundTo(runId, () => this.authority.remaining(runId));
   }
 
   /**

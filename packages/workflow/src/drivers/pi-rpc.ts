@@ -1,7 +1,7 @@
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { attestWriterRung, authorizedFallback, type WriterOutputSource } from "./dispatch-policy.ts";
 import { ToolProcessOperations, toolFailure, type ToolProcessTransport, type ToolReply } from "./tool-process.ts";
-import { DRIVER_ADAPTER_VERSION, type DriverRouteRow } from "./route-table.ts";
+import { DRIVER_ADAPTER_VERSION, type DriverRouteRow, type SelectedRouteRowAdapter } from "./route-table.ts";
 import type { AgentDriver, DispatchRequest, DriverContext, Settlement } from "./types.ts";
 import { makeErrorEnvelope, type ErrorEnvelope } from "@afw/mcp-kit";
 
@@ -50,7 +50,7 @@ export function buildPiArgs(req: DispatchRequest, mode: PiMode): string[] {
 }
 
 
-export class PiRpcDriver implements AgentDriver {
+export class PiRpcDriver implements AgentDriver, SelectedRouteRowAdapter {
   readonly requiresFencedCapture = true;
   readonly id = "pi-rpc";
   readonly version = DRIVER_ADAPTER_VERSION;
@@ -63,6 +63,16 @@ export class PiRpcDriver implements AgentDriver {
     this.useFallback = primary.available === false;
     this.owner = this.useFallback && fallback ? fallback : primary;
     this.launch = this.owner.launch === "scripted" ? "in-process" : "os-process";
+  }
+
+  /**
+   * The shipped row this instance runs (review M7): the `rpc` primary, or the `json` row
+   * when it runs its JSON fallback; `undefined` when the selected Pi mode is unavailable.
+   */
+  selectedRouteRow(): DriverRouteRow | undefined {
+    const mode = this.useFallback ? "json" : "rpc";
+    if (this.owner.mode !== mode || this.owner.available === false) return undefined;
+    return PI_RPC_ROUTES.find((row) => row.name === mode);
   }
 
   async capability(ctx: DriverContext) {

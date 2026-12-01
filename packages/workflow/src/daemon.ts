@@ -45,13 +45,16 @@
 import { ClaudeCliDriver } from "./drivers/claude-cli.ts";
 import { CodexExecDriver } from "./drivers/codex-exec.ts";
 import { AgyCliDriver } from "./drivers/agy-cli.ts";
-import { OpenCodeDriver } from "./drivers/opencode.ts";
-import { HermesDriver } from "./drivers/hermes.ts";
+import { OpenCodeDriver, type OpenCodeDriverOptions } from "./drivers/opencode.ts";
+import { HermesDriver, type HermesDriverOptions } from "./drivers/hermes.ts";
 import { PiRpcDriver } from "./drivers/pi-rpc.ts";
 import { CopilotDriver } from "./drivers/copilot.ts";
-import { AcpGenericDriver, type AcpTransport } from "./drivers/acp-generic.ts";
-import type { AgentDriver, DispatchRequest } from "./drivers/types.ts";
+import { AcpDriverBase, AcpGenericDriver, type AcpTransport } from "./drivers/acp-generic.ts";
+import { driverRouteName, type AgentDriver, type RouteLookupRequest } from "./drivers/types.ts";
+import { driverRouteTables, listDriverRoutes } from "./drivers/route-enumerator.ts";
+import { selectedRouteRowOf } from "./drivers/route-table.ts";
 import { RealGitRunner } from "./transports.ts";
+import { createRedactor } from "@afw/compaction";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { OsBoundaryLauncher } from "./boundary/os-launcher.ts";
@@ -60,7 +63,7 @@ import type { CommitServiceFactory, SupervisorOptions } from "./supervisor/super
 import type { CheckerRunner } from "./checker-runner.ts";
 import type { ModelFamilyResolver } from "./contracts/model-family.ts";
 import type { SupervisorMcpFamilyOptions } from "./supervisor/mcp-handlers.ts";
-import { HARNESS_IDS, type ProvisioningItemId } from "@afw/schemas";
+import { HARNESS_IDS, type Phase1DriverId, type ProvisioningItemId, type RouteEntry } from "@afw/schemas";
 import { CLAUDE_CLI_ROUTES } from "./drivers/claude-cli.ts";
 import { CODEX_EXEC_ROUTES } from "./drivers/codex-exec.ts";
 import { AGY_CLI_ROUTES } from "./drivers/agy-cli.ts";
@@ -149,6 +152,34 @@ export function buildProductionDrivers(
   };
 }
 
+/**
+ * A SHIPPING adapter for one shipped route over the trusted launcher (probe-scoped
+ * composition only; review RB-B02): the daemon registers one instance per driver (its
+ * primary mode), so a probe of an alternate route — the Codex app-server, an OpenCode or
+ * Hermes named route — needs the adapter configured for that route. `undefined` for a
+ * route this composition cannot build an adapter for (the probe then fails honestly
+ * unless the registered instance already drives that route).
+ */
+export function productionRouteDriver(driverId: string, route: string,
+  opts: { readonly launcher: OsBoundaryLauncher; readonly acpPeers?: ProductionAcpPeers }): AgentDriver | undefined {
+  const launch = { launcher: opts.launcher };
+  switch (`${driverId}/${route}`) {
+    case "claude-cli/stream": return new ClaudeCliDriver(new RealClaudeTransport("claude", launch));
+    case "codex-exec/exec": return new CodexExecDriver(new RealCodexTransport(launch));
+    case "codex-exec/app-server": return new CodexExecDriver(new RealCodexTransport({ ...launch, mode: "app-server" }));
+    case "agy-cli/stream": return new AgyCliDriver(new RealAgyTransport(launch));
+    case "pi-rpc/rpc": return new PiRpcDriver(new RealPiTransport("rpc", opts.launcher));
+    case "copilot/json": return new CopilotDriver(new RealCopilotTransport(opts.launcher));
+  }
+  if (driverId === "opencode" && OPENCODE_ROUTES.some((row) => row.name === route)) {
+    return new OpenCodeDriver(opts.acpPeers?.opencode, { route: route as OpenCodeDriverOptions["route"] & string, ...launch });
+  }
+  if (driverId === "hermes" && HERMES_ROUTES.some((row) => row.name === route)) {
+    return new HermesDriver(opts.acpPeers?.hermes, { route: route as HermesDriverOptions["route"] & string, ...launch });
+  }
+  return undefined;
+}
+
 /** The real ACP peer transports per named ACP route owner (spec 3.2, section 7.6). */
 export interface ProductionAcpPeers {
   /** `opencode acp`: the OpenCode primary route. */
@@ -176,22 +207,65 @@ const ACP_ROUTE_TABLES: Readonly<Record<string, { readonly routes: readonly AcpR
 
 /**
  * The executable each named ACP peer of the generic client runs (spec 3.2: the T1 ACP
- * fallbacks `claude-agent-acp`, `codex-acp`, `agy-acp`, `copilot-acp`).
+ * fallbacks `claude-agent-acp`, `codex-acp`, `agy-acp`, `copilot-acp`, and the Cursor
+ * agent's `cursor-agent acp`, a covered peer with no dedicated driver).
  */
 export const ACP_PEER_EXECUTABLES: Readonly<Record<string, { readonly executable: string; readonly harness: string }>> = Object.freeze({
   "claude-agent-acp": { executable: "claude-agent-acp", harness: "claude" },
   "codex-acp": { executable: "codex-acp", harness: "codex" },
   "agy-acp": { executable: "agy", harness: "agy" },
   "copilot-acp": { executable: "copilot", harness: "copilot" },
+  "cursor-agent-acp": { executable: "cursor-agent", harness: "cursor" },
 });
 
-/** The route requirements an ACP route row carries (as `routeEntriesFromAcpRoutes` derives them). */
-function acpRequires(driverId: string, route: AcpRoute): { readonly paid: boolean; readonly routeItems: readonly ProvisioningItemId[] } {
-  return {
-    paid: route.loginFree !== true,
-    routeItems: driverId === "acp-generic" ? ["route.acp-generic.peer" as ProvisioningItemId]
-      : driverId === "opencode" && route.loginFree === true ? ["route.opencode-free-model.reachable" as ProvisioningItemId] : [],
-  };
+/** One shipped route as the production transports launch it (the route resolver's single source). */
+export interface ProductionRouteLaunch {
+  readonly driver: Phase1DriverId;
+  /** The shipped route-table name. */
+  readonly route: string;
+  /** The launch route: the probed subject's mode, exactly as the driver opens it. */
+  readonly launch: string;
+  /** The executable the transport opens (its name, never a path). */
+  readonly executable: string;
+  /** The pin-key harness whose installation the route needs. */
+  readonly harness: string;
+  /** The route's trusted requirements, as the contract derives them from the shipped table. */
+  readonly requires: { readonly paid: boolean; readonly routeItems: readonly ProvisioningItemId[] };
+}
+
+/** The executable a route of `driver` opens, by its table row (undefined when the composition knows none). */
+function executableOf(driver: Phase1DriverId, route: string): { readonly executable: string } | undefined {
+  if (driver === "acp-generic") return Object.hasOwn(ACP_PEER_EXECUTABLES, route) ? ACP_PEER_EXECUTABLES[route] : undefined;
+  return NATIVE_ROUTE_TABLES[driver] ?? ACP_ROUTE_TABLES[driver];
+}
+
+let launches: readonly ProductionRouteLaunch[] | undefined;
+
+/**
+ * Every shipped route of every Phase-1 driver as the production transports launch it,
+ * built from the drivers' shipped route tables (`driverRouteTables`): the launch mode and
+ * requirements come from the table entry, the executable from this composition. A shipped
+ * route this composition cannot launch is a composition defect (it throws).
+ */
+export function productionRouteLaunches(): readonly ProductionRouteLaunch[] {
+  if (!launches) {
+    const built: ProductionRouteLaunch[] = [];
+    for (const [driver, entries] of Object.entries(driverRouteTables()) as [Phase1DriverId, readonly RouteEntry[]][]) {
+      for (const entry of entries) {
+        const launch = executableOf(driver, entry.route);
+        if (!launch) throw new Error(`the production composition cannot launch the ${driver} route ${entry.route}`);
+        built.push(Object.freeze({ driver, route: entry.route, launch: entry.subject.mode, executable: launch.executable,
+          harness: entry.subject.harness, requires: entry.requires }));
+      }
+    }
+    launches = Object.freeze(built);
+  }
+  return launches;
+}
+
+/** The launch of one shipped route by driver and table name. */
+function launchOf(driver: string, route: string): ProductionRouteLaunch | undefined {
+  return productionRouteLaunches().find((candidate) => candidate.driver === driver && candidate.route === route);
 }
 
 /**
@@ -217,7 +291,7 @@ export function executableRevisionOf(executable: string, which: (name: string) =
 export function productionRouteResolver(
   which: (name: string) => string | null = (name) => Bun.which(name),
 ): ConfinedWorkerLauncher["route"] {
-  const resolve = (route: string, executable: string, harness: string,
+  const resolve = (route: string, tableRoute: string, executable: string, harness: string,
     requires: { readonly paid: boolean; readonly routeItems: readonly ProvisioningItemId[] }): ConfinedRoute | ConfinedRouteUnavailable => {
     // The ACTUAL binary is digested at every resolution (each launch), never cached by
     // name (review M1): a replaced or newly installed executable is seen at its next launch.
@@ -226,38 +300,54 @@ export function productionRouteResolver(
       return { unavailable: [("harness." + harness + ".installed") as ProvisioningItemId, ...requires.routeItems],
         reason: "the " + harness + " executable is not installed on this runner" };
     }
-    return { route, executable, executableRevision: revision, requires };
+    return { route, tableRoute, executable, executableRevision: revision, requires };
   };
-  return (driver: AgentDriver, _request: DispatchRequest): ConfinedRoute | ConfinedRouteUnavailable | undefined => {
-    const native = NATIVE_ROUTE_TABLES[driver.id];
-    if (native) {
-      // The instance's dispatch mode when it exposes one, else the table's primary row.
-      const mode = (driver as { readonly mode?: unknown }).mode;
-      const row = native.rows.find((candidate) => candidate.mode === mode) ?? native.rows.find((candidate) => candidate.primary === true);
-      if (!row) return undefined;
-      if ((row.routeItems ?? []).length > 0) {
-        return { unavailable: [...(row.routeItems ?? [])], reason: "the " + row.name + " route needs its configured peer" };
-      }
-      return resolve(row.mode, native.executable, native.harness, { paid: row.paid, routeItems: [...(row.routeItems ?? [])] });
+  return (driver: AgentDriver, _request: RouteLookupRequest): ConfinedRoute | ConfinedRouteUnavailable | undefined => {
+    const selected = selectedRouteName(driver);
+    if (selected === "unconfigured-peer") {
+      // The generic client drives exactly ONE configured named peer; none is configured.
+      const items = [...new Set(listDriverRoutes("acp-generic").flatMap((entry) => entry.requires.routeItems))];
+      return { unavailable: items, reason: "the generic ACP client has no configured named peer route" };
     }
-    const acp = ACP_ROUTE_TABLES[driver.id];
-    if (acp) {
-      const named = (driver as { readonly route?: unknown }).route;
-      const route = acp.routes.find((candidate) => candidate.name === named) ?? acp.routes.find((candidate) => candidate.primary === true);
-      return route ? resolve(route.name, acp.executable, acp.harness, acpRequires(driver.id, route)) : undefined;
+    // An instance whose selected route cannot be read through its typed accessor, or that
+    // names a route its shipped table does not carry, has NO trusted resolution (a `failed`
+    // establishment, never `unavailable`, and never silently the table's primary — M7).
+    const launch = selected && launchOf(driver.id, selected);
+    if (!launch) return undefined;
+    if (NATIVE_ROUTE_TABLES[driver.id] && launch.requires.routeItems.length > 0) {
+      return { unavailable: [...launch.requires.routeItems], reason: "the " + launch.route + " route needs its configured peer" };
     }
-    if (driver.id === "acp-generic") {
-      // The generic client drives exactly ONE configured named peer: its transport's route.
-      const peer = driver.routeIdentity?.peer;
-      const row = ACP_GENERIC_PEER_ROUTES.find((candidate) => candidate.name === peer);
-      const launch = peer ? ACP_PEER_EXECUTABLES[peer] : undefined;
-      if (!row || !launch) {
-        return { unavailable: ["route.acp-generic.peer" as ProvisioningItemId], reason: "the generic ACP client has no configured named peer route" };
-      }
-      return resolve(row.name, launch.executable, launch.harness, acpRequires(driver.id, row));
-    }
-    return undefined;
+    return resolve(launch.launch, launch.route, launch.executable, launch.harness, launch.requires);
   };
+}
+
+/**
+ * The shipped route-table name an adapter instance ACTUALLY drives (review M7), read only
+ * through typed accessors: a native or tool-process adapter's `selectedRouteRow()` (the
+ * Codex app-server and Pi JSON alternates included), an ACP adapter's published route
+ * (`driverRouteName`, which must agree with its `selectedRoute()`), the generic client's
+ * configured peer. `undefined` when none resolves to a row of the driver's own table.
+ */
+function selectedRouteName(driver: AgentDriver): string | "unconfigured-peer" | undefined {
+  const native = NATIVE_ROUTE_TABLES[driver.id];
+  if (native) {
+    const row = selectedRouteRowOf(driver);
+    return row && native.rows.includes(row) ? row.name : undefined;
+  }
+  const acp = ACP_ROUTE_TABLES[driver.id];
+  if (acp) {
+    const named = driverRouteName(driver);
+    const chosen = driver instanceof AcpDriverBase ? driver.selectedRoute().name : undefined;
+    if (named !== undefined && chosen !== undefined && named !== chosen) return undefined;
+    const name = named ?? chosen ?? acp.routes.find((candidate) => candidate.primary === true)?.name;
+    return acp.routes.some((candidate) => candidate.name === name) ? name : undefined;
+  }
+  if (driver.id === "acp-generic") {
+    const peer = driver.routeIdentity?.peer;
+    return peer && ACP_GENERIC_PEER_ROUTES.some((candidate) => candidate.name === peer) && Object.hasOwn(ACP_PEER_EXECUTABLES, peer)
+      ? peer : "unconfigured-peer";
+  }
+  return undefined;
 }
 
 /**
@@ -595,7 +685,14 @@ export async function createProbeScopedDaemon(
     launcher: options.launcher,
     drivers: daemonDrivers.get(daemon) ?? {},
     route: options.routeResolver ?? productionRouteResolver(),
+    // The shipping adapter of an alternate route the registered instance does not drive.
+    routeDriver: (driverId, route) => productionRouteDriver(driverId, route,
+      { launcher: options.launcher, ...(options.acpPeers ? { acpPeers: options.acpPeers } : {}) }),
     ...(options.brokerPeer ? { brokerPeer: options.brokerPeer } : {}),
+    // The SAME production context inputs a live confined dispatch uses (review M4): the
+    // routes' operator evidence and the daemon's credential redactor.
+    ...(options.routeEvidence ? { evidence: options.routeEvidence } : {}),
+    redactor: createRedactor({ secrets: [...(options.credentialSeeds ?? [])] }),
     workRoot: options.workRoot,
     ...(options.repoDir !== undefined ? { repoDir: options.repoDir } : {}),
     hostOS: options.hostOS ?? (process.platform === "win32" ? "windows" : process.platform),

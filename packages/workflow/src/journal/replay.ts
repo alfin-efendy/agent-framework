@@ -438,7 +438,10 @@ export function replayBudget(records: readonly JournalRecord[], owner: BudgetRep
       return event.value ?? Infinity;
     }
     handoff();
-    return ledger[metric]();
+    // A read past the cached prefix is the replayed run's OWN live read: it names the run
+    // in its durable observation (the one read rule), so a later replay matches it to
+    // exactly this run and never to a sibling or child on the shared tape.
+    return ledger[metric](runId);
   }
   /**
    * Match a request against this run's next recorded admission decision: the same run,

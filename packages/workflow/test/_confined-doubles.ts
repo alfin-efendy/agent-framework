@@ -2,20 +2,28 @@
 // W6-WIRE "Offline-proven"). Never exported from a production barrel.
 //
 // `confinedLauncher()` builds a REAL `OsBoundaryLauncher` — its own descriptor,
-// issuance, handle checks, generation file and fence binding run unchanged — over test
-// backends: an offline identity pool, a no-op applier, a bootstrap runner double that
-// returns an observation `verifyBootstrapObservation` accepts, a child creator double
-// installed through the sanctioned `installConfinedChildCreator` seam, and a fence
-// observer double that reports a created job `terminated`. The same-principal
-// mechanism is NEVER an `os-enforced` witness on a real runner; these doubles exist only
-// so the supervisor's wiring is proven end to end offline.
+// issuance, handle checks, generation file, strict trusted-observation verification and
+// fence binding run unchanged — over test backends: an offline identity pool, an applier
+// whose lifecycle the creator double drives (applied at bootstrap, revoked at an unopened
+// release, observed by the launcher through `appliedTo`), a bootstrap runner double that
+// returns the TRUSTED observation of a registered no-model route exercise (the strict
+// verifier the launcher requires), a child creator double installed through the
+// sanctioned `installConfinedChildCreator` seam, and a fence observer double that reports
+// a created job `terminated`. The same-principal mechanism is NEVER an `os-enforced`
+// witness on a real runner; these doubles exist only so the supervisor's wiring is proven
+// end to end offline.
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { evidenceDigest } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { installConfinedChildCreator } from "../src/boundary/os-launcher.ts";
-import { bootstrapConfigDigest } from "../src/boundary/bootstrap-probe.ts";
+import {
+  bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
+  type TrustedBootstrapObservation, type TrustedStageObservation,
+} from "../src/boundary/bootstrap-probe.ts";
+import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import { fakeTemplate } from "../src/capability.ts";
 import type { ConfinedRoute, ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
@@ -28,25 +36,59 @@ import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 
-export const OFFLINE_ROUTE = "offline-confined";
-export const OFFLINE_EXECUTABLE = "afw-offline-harness";
+/**
+ * The offline confined route: a REAL shipped launch route with a registered no-model
+ * exercise (the Codex app-server `initialize` handshake), because the launcher's strict
+ * verification refuses any route the boundary's route-exercise registry does not cover.
+ */
+export const OFFLINE_ROUTE = "app-server";
+export const OFFLINE_EXECUTABLE = "codex";
 export const OFFLINE_REVISION = sha("afw-offline-harness binary bytes");
 
-/** The bootstrap runner double: opens both stages through the launcher's opener and returns a valid observation. */
-const bootstrapRunner = {
+/**
+ * The privileged bootstrap runner double: opens both stages through the launcher's opener
+ * and returns the trusted observation the strict verifier requires, every control result
+ * derived from it (exactly as the Windows runner derives them). The harness stage records
+ * the selected route's registered exercise.
+ */
+export const trustedBootstrapRunner = {
   provisioning: "confined-dispatch-test-runner",
   async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: BoundaryConfig, configDigest: string,
     open: (stage: "probe" | "harness") => Promise<ConfinedProcess>) {
     await open("probe");
     await open("harness");
-    const controls = (stage: string) => ({
-      configDigest, challenge: d.challenge, hookDenied: sha(stage + "hook"), executorDenied: sha(stage + "executor"),
-      sentinelBefore: sha("sentinel"), sentinelAfterHook: sha("sentinel"), sentinelAfterExecutor: sha("sentinel"), newTargetAbsent: true,
-      ownWrite: sha(stage + "own"), brokerReached: d.egress.allow[0]!, liveDestination: "203.0.113.7:443", deniedDestination: "203.0.113.7:443",
-      supervisorConnection: sha(stage + "supervisor"), policyDenial: sha(stage + "policy"), prohibitedAcceptedConnections: 0,
+    // A route without a registered exercise is CLAIMED anyway (a forged harness record), so the
+    // launcher's own verifier — not this double — is what refuses it.
+    const exercise = routeExerciseOf(d.route, d.executable) ??
+      { id: "unregistered", kind: "protocol-handshake", harness: d.executable, argv: [] as string[] };
+    const target = "readonly/outside.txt";
+    const bytes = sha("sentinel");
+    const stage = (pid: number): TrustedStageObservation => ({
+      pid, principal: d.principal, inJob: true,
+      hook: { component: "installed-hook", decision: "deny", target },
+      executor: { target, code: "EACCES", newTarget: "readonly/new.txt", newTargetCode: "EACCES" },
+      sentinel: { before: bytes, afterHook: bytes, afterExecutor: bytes, newTargetAbsent: true },
+      // The own-checkout control: a write-grant worker's own write read back; a read-only
+      // worker's own write REFUSED and the seeded bytes read back instead.
+      ...(d.writableRoots.length > 0 ? { ownWrite: { target: "own.txt", contentDigest: sha("own write") } }
+        : { ownRead: { target: "own.txt", refusedWrite: "EACCES", contentDigest: sha("seeded own file") } }),
+      broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("broker reply") },
+      destination: { address: "203.0.113.7:443", supervisor: "connected", listener: "supervisor-owned",
+        supervisorAccepts: 1, trial: d.challenge + "-" + pid, probeCode: "EACCES", acceptedConnections: 0 },
     });
+    const trusted: TrustedBootstrapObservation = {
+      format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest, principal: d.principal, observer: "observer-principal",
+      worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
+      observerAuthority: { workerIdentity: "afw-observer", grantDigest: sha("observer grant") },
+      stages: { probe: stage(1), harness: { ...stage(2),
+        harness: { component: exercise.harness, revision: d.executableRevision, route: d.route, exercise: exercise.id,
+          kind: exercise.kind, argvDigest: "steps" in exercise ? routeArgvDigest(exercise) : sha("unregistered route entry"), pid: 3, principal: d.principal, inJob: true,
+          imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript:" + exercise.id + ":" + d.challenge), exitCode: 0 } } },
+    };
     return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
-      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }], probe: controls("probe"), harness: controls("harness") };
+      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }],
+      probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+      trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
   },
 };
 
@@ -64,6 +106,10 @@ export interface ConfinedLauncherFixture {
   readonly opened: Array<{ readonly descriptor: EffectiveLaunchDescriptor; readonly args: readonly string[] }>;
   /** Every `establish` request the launcher received (recorded by the wrapping seam). */
   readonly established: string[];
+  /** The op ids of every unopened worker the creator released (native cleanup verified). */
+  readonly releasedUnopened: string[];
+  /** Whether the applier still holds the envelope on this descriptor. */
+  applied(descriptor: EffectiveLaunchDescriptor): boolean;
   /** The supervisor seam over this launcher with the offline route resolver. */
   seam(routeIdentityRoute?: string): ConfinedWorkerLauncher;
 }
@@ -83,6 +129,10 @@ export function confinedLauncher(options: {
   readonly principal?: (account: string) => string;
   /** The bytes a confined child writes to stdout (a scripted harness wire; default none). */
   readonly childStdout?: (descriptor: EffectiveLaunchDescriptor, args: readonly string[]) => string;
+  /** Native cleanup of an unopened worker fails (its lease must then stay held, accountably). */
+  readonly unopenedCleanupFails?: boolean;
+  /** Refuse the Nth establishment (1-based) at its bootstrap, after earlier ones succeeded. */
+  readonly failBootstrapAt?: number;
 } = {}): ConfinedLauncherFixture {
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
   const leaseRoot = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "confined-lease-"));
@@ -93,11 +143,25 @@ export function confinedLauncher(options: {
   const accounts = Array.from({ length: options.accounts ?? 4 }, (_, i) => `afw-cd-${tag}-${i}`);
   const created = new Map<string, EffectiveLaunchDescriptor>();
   const opened: ConfinedLauncherFixture["opened"] = [];
+  const releasedUnopened: string[] = [];
+  // The creator-owned applier lifecycle the launcher observes (`appliedTo`): applied when
+  // the creator runs the bootstrap, revoked only by a verified unopened release.
+  const appliedSet = new WeakSet<EffectiveLaunchDescriptor>();
+  const applier = {
+    provisioning: "confined-dispatch-test-applier",
+    applyBeforeLaunch(d: EffectiveLaunchDescriptor) { appliedSet.add(d); },
+    revokeAfterRelease(d: EffectiveLaunchDescriptor) { appliedSet.delete(d); },
+    appliedTo(d: EffectiveLaunchDescriptor) { return appliedSet.has(d) || undefined; },
+  };
+  let bootstraps = 0;
   const launcher = new OsBoundaryLauncher({
     platform: options.platform ?? "win32",
     identitySource: new FixturePool(accounts),
-    applier: { provisioning: "confined-dispatch-test-applier", applyBeforeLaunch() {} },
-    bootstrapRunner,
+    applier,
+    bootstrapRunner: { ...trustedBootstrapRunner, async runConfinedBootstrap(...args: Parameters<typeof trustedBootstrapRunner.runConfinedBootstrap>) {
+      if (++bootstraps === options.failBootstrapAt) throw new Error("the scripted bootstrap failure of this establishment");
+      return trustedBootstrapRunner.runConfinedBootstrap(...args);
+    } },
     fenceObserver: {
       provisioning: "confined-dispatch-test-observer",
       // The job of a created child is reported terminated (the test harness's process has exited).
@@ -114,15 +178,25 @@ export function confinedLauncher(options: {
       created.set(key(descriptor.assignment), descriptor);
       return idle(options.childStdout?.(descriptor, args) ?? "");
     },
-    async bootstrap() { return idle(); },
+    async bootstrap(descriptor) { applier.applyBeforeLaunch(descriptor); return idle(); },
     async finishBootstrap() { return true; },
+    releaseUnopened(descriptor) {
+      if (options.unopenedCleanupFails) return false;
+      applier.revokeAfterRelease(descriptor);
+      releasedUnopened.push(descriptor.assignment.opId);
+      return true;
+    },
   });
   const established: string[] = [];
   return {
-    launcher, opened, established,
+    launcher, opened, established, releasedUnopened,
+    applied: (descriptor) => appliedSet.has(descriptor),
     seam(route = OFFLINE_ROUTE): ConfinedWorkerLauncher {
       return {
-        launcher: { establish: async (request) => { established.push(request.assignment?.opId ?? ""); return launcher.establish(request); } },
+        launcher: {
+          establish: async (request) => { established.push(request.assignment?.opId ?? ""); return launcher.establish(request); },
+          releaseUnopened: (confinement) => launcher.releaseUnopened(confinement),
+        },
         route: (): ConfinedRoute => ({ route, executable: OFFLINE_EXECUTABLE, executableRevision: OFFLINE_REVISION }),
       };
     },
@@ -199,4 +273,53 @@ export function refusingSeam(state: "unsupported" | "failed" | "busy", reason: s
 /** Remove a fixture directory (best effort). */
 export function removeQuietly(dir: string): void {
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+}
+
+/**
+ * A held in-process driver: every dispatch waits until `release()`, so a run whose call it
+ * serves stays a LIVE execution (the active-parent rule: a credential creates a child only
+ * while its parent runs).
+ */
+export function heldDriver(id = "hold"): { readonly driver: AgentDriver; readonly dispatched: Promise<void>; release(): void } {
+  let release!: (cancelled?: boolean) => void;
+  const gate = new Promise<boolean>((resolve) => { release = (cancelled = false) => resolve(cancelled); });
+  let entered!: () => void;
+  const dispatched = new Promise<void>((resolve) => { entered = resolve; });
+  const driver: AgentDriver = {
+    id, version: "1.0.0", launch: "in-process",
+    async capability(ctx: DriverContext) { return fakeTemplate(ctx.hostOS, ctx.model); },
+    async dispatch(req: DispatchRequest): Promise<Settlement> {
+      entered();
+      const cancelled = await gate;
+      if (cancelled) {
+        return { opId: req.opId, outcome: "failure", usage: {}, sideEffect: "none", outputSource: "text", raw: {},
+          failure: { code: "operation-cancelled", message: "The held operation was cancelled.", remediation: "none", retriable: false } };
+      }
+      return { opId: req.opId, outcome: "value", value: "held-done", usage: {}, sideEffect: "none", outputSource: "text", raw: {} };
+    },
+    // A cancellation is CONFIRMED: the held operation terminates as a failure.
+    async cancel(opId: string): Promise<CancelResult> { release(true); return { opId, cancelled: "confirmed" }; },
+  };
+  return { driver, dispatched, release: () => release() };
+}
+
+/** The supervisor surface a live parent needs (kept structural so any test supervisor fits). */
+interface ParentHost {
+  run(request: { script: string; scriptId: string; args: unknown; driverId: string; callerGrant: never; runId: string }, policy: never): Promise<{ status: string }>;
+  childCredentialOf(runId: string): { readonly token: string; readonly depth: number } | undefined;
+}
+
+/**
+ * Start a parent run whose one call is held by `held`, and resolve once it EXECUTES:
+ * its run id, its run-level child credential, and `finish()` (release the call and await
+ * the parent's completion).
+ */
+export async function liveParent(supervisor: ParentHost, held: ReturnType<typeof heldDriver>, grant: unknown,
+  runId = "run-parent-" + randomUUID().slice(0, 8)): Promise<{ readonly runId: string; readonly credential: { readonly token: string; readonly depth: number }; finish(): Promise<{ status: string }> }> {
+  const completion = supervisor.run({ script: "async function run(){ return await agent('hold'); }", scriptId: "parent", args: null,
+    driverId: held.driver.id, callerGrant: grant as never, runId }, grant as never);
+  await held.dispatched;
+  const credential = supervisor.childCredentialOf(runId);
+  if (!credential) throw new Error("the live parent minted no child credential");
+  return { runId, credential, finish: async () => { held.release(); return completion; } };
 }

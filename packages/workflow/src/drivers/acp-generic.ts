@@ -271,7 +271,17 @@ export const ACP_GENERIC_PEER_ROUTES: readonly AcpRoute[] = Object.freeze([
     name: "copilot-acp", kind: "acp", credentialRoute: "per agent/peer",
     transport: "copilot --acp over ACP stdio (the Copilot CLI fallback peer)",
   } as const),
+  Object.freeze({
+    name: "cursor-agent-acp", kind: "acp", credentialRoute: "per agent/peer",
+    transport: "cursor-agent acp over ACP stdio (the Cursor generic ACP peer; Cursor has no dedicated driver)",
+  } as const),
 ]);
+
+/**
+ * The covered peers reached ONLY through `acp-generic` (no dedicated Phase-1 driver owns
+ * them, so they are no driver's named fallback): the Cursor agent.
+ */
+export const ACP_GENERIC_ONLY_PEERS: readonly string[] = Object.freeze(["cursor-agent-acp"]);
 
 /** The named ACP fallback peer of each driver that has one (a row name of `ACP_GENERIC_PEER_ROUTES`). */
 export const ACP_FALLBACK_PEERS = Object.freeze({

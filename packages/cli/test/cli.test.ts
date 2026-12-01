@@ -208,13 +208,26 @@ describe("afw CLI", () => {
     const env: Record<string, string | undefined> = {};
     // The CLI's channel is established EXPLICITLY (child-worker), not inferred from
     // the presence of an env var (review acceptance #7).
-    const { cli, dir } = makeCli("worker", { workerEnv: env, callerChannel: "child-worker" });
+    // The parent's own call is HELD so the parent execution is live while its worker creates
+    // children: a credential creates a child only while its parent runs (active parent).
+    let releaseParent!: () => void;
+    const held = new Promise<void>((resolve) => { releaseParent = resolve; });
+    let parentDispatched!: () => void;
+    const dispatched = new Promise<void>((resolve) => { parentDispatched = resolve; });
+    const fake = new FakeDriver();
+    const holding = Object.assign(Object.create(fake) as FakeDriver, {
+      id: "hold", async dispatch(req: Parameters<FakeDriver["dispatch"]>[0]) { parentDispatched(); await held; return fake.dispatch(req); },
+    });
+    const { cli, dir } = makeCli("worker", { workerEnv: env, callerChannel: "child-worker", drivers: { fake, hold: holding } });
     // A parent run on the SAME supervisor mints the child credential at dispatch.
-    const parent = await cli.supervisorInstance().run(
-      { script: "async function run(){ return await agent('x'); }", scriptId: "parent", args: null, driverId: "fake", callerGrant: readOnlyGrant(), requestedGrant: readOnlyGrant() },
+    const parentRun = cli.supervisorInstance().run(
+      { script: "async function run(){ return await agent('x'); }", scriptId: "parent", args: null, driverId: "hold", callerGrant: readOnlyGrant(), requestedGrant: readOnlyGrant() },
       workspaceWriteGrant(),
     );
-    const cred = cli.supervisorInstance().childCredentialOf(parent.runId)!;
+    await dispatched;
+    const supervisor = cli.supervisorInstance();
+    const parentRunId = (await supervisor.runRegistry().list()).map((entry) => entry.runId).find((id) => supervisor.activeOpIds(id).length > 0)!;
+    const cred = supervisor.childCredentialOf(parentRunId)!;
     env.AFW_CHILD_CREDENTIAL = cred.token; // injected into the worker environment
 
     const scriptPath = writeScript(dir, "child.js", "async function run(){ return await agent('x'); }");
@@ -228,6 +241,13 @@ describe("afw CLI", () => {
     const narrow = await cli.exec(["run", scriptPath, "--grant", "read-only", "--driver", "fake"]);
     expect(narrow.code).toBe(0);
     expect(narrow.out).toContain("grant read-only");
+
+    // Once the parent execution has ENDED its credential creates nothing (parent-not-active).
+    releaseParent();
+    expect((await parentRun).status).toBe("completed");
+    const afterParent = await cli.exec(["run", scriptPath, "--grant", "read-only", "--driver", "fake"]);
+    expect(afterParent.code).toBe(1);
+    expect(afterParent.err).toContain("parent execution has ended");
   });
 
   test("a credential-less child-worker `afw run` is refused fail-closed with ZERO dispatch (does NOT become a fresh top-level caller)", async () => {

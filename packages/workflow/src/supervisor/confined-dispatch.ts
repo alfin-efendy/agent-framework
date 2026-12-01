@@ -26,8 +26,8 @@
 // composition; nothing here imports a concrete backend, and nothing here is reachable
 // from a client route. A client can neither supply a launcher nor a confinement.
 
-import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import { isProvisioningItemId } from "@afw/schemas";
@@ -37,7 +37,9 @@ import type { BackendHandle } from "../contracts/backend-handle.ts";
 import type {
   BrokerAuthority, BrokeredCallbackKind, BrokeredMount, BrokeredToolDescriptor, McpBrokerTransport,
 } from "../contracts/broker.ts";
-import type { OperationAssignment, WriterFenceSource } from "../contracts/commit-service.ts";
+import { readOnlyLaunchAssignment, type OperationAssignment, type WriterFenceSource } from "../contracts/commit-service.ts";
+import { registryRoot } from "../contracts/run-registry.ts";
+import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import {
   NON_WINDOWS_BACKEND_PREREQUISITE, observeIssuedFence,
   type EstablishedConfinement, type LaunchOutcome, type LaunchRequest,
@@ -46,22 +48,16 @@ import { PerWorkerBrokerEndpoint, type BrokerPeer } from "../boundary/broker-end
 import { IDENTITY_POOL_PREREQUISITE } from "../boundary/identity.ts";
 import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import type { Redactor } from "@afw/compaction";
-import type { AgentDriver, DispatchRequest, DriverContext, OutputSource } from "../drivers/types.ts";
+import type { AgentDriver, DispatchRequest, DriverContext, OutputSource, RouteIdentity, RouteLookupRequest } from "../drivers/types.ts";
 
-/** The route requirements a route table carries (spec 3.2; plan 1.1 item 8). */
-export interface ConfinedRouteRequirements {
-  /** The route spends the operator's paid quota. */
-  readonly paid?: boolean;
-  /** The route-level provisioning items the route needs (e.g. `route.acp-generic.peer`). */
-  readonly routeItems?: readonly ProvisioningItemId[];
-  /**
-   * The tools the route's peer requires to operate (spec 7.6, F43 "a fallback requiring
-   * it"): a route (typically a named fallback peer) that cannot run without a tool. Every
-   * named tool must be carried by the STEP grant (allowed and not denied); otherwise the
-   * route is refused before any worker is established or dispatched.
-   */
-  readonly tools?: readonly string[];
-}
+/**
+ * The route requirements a route table carries (spec 3.2; plan 1.1 item 8) — the
+ * contract's shape (`contracts/route-enumeration.ts`): `paid`, the route-level
+ * provisioning items, and the tools the route's peer requires (spec 7.6, F43 "a fallback
+ * requiring it": every named tool must be carried by the STEP grant, allowed and not
+ * denied, or the route is refused before any worker is established or dispatched).
+ */
+export type { ConfinedRouteRequirements };
 
 /**
  * A route's VERIFIED provider-recovery evidence (spec 3.1, F41): the GATE-2 capability
@@ -88,6 +84,21 @@ function contextEvidence(evidence: ConfinedRouteEvidence | undefined): Pick<Driv
   return rest;
 }
 
+/**
+ * The structured-output rung a trusted route attests for one schema-bearing request
+ * (spec 7.3, 7.4; the contract's `AgentDriver.writerOutputSource`). It is read from the
+ * trusted adapter object (never from a worker); a route that declares nothing — or a
+ * non-function where the contract declares the method — or that answers with anything
+ * other than a known structured rung has no verified rung. With a context the rung must
+ * match the route's probe evidence.
+ */
+export function structuredRungOf(driver: AgentDriver, request: DispatchRequest, ctx?: DriverContext):
+    "native" | "result-tool" | "repair" | undefined {
+  const attest = driver.writerOutputSource;
+  const rung = typeof attest === "function" ? (ctx ? attest.call(driver, request, ctx) : attest.call(driver, request)) : undefined;
+  return rung === "native" || rung === "result-tool" || rung === "repair" ? rung : undefined;
+}
+
 /** The required tools the step grant does not carry (allowed and not denied). */
 export function missingRouteTools(requires: ConfinedRouteRequirements | undefined, grant: Grant): string[] {
   return [...new Set(requires?.tools ?? [])].filter((tool) => !grant.tools.allow.includes(tool) || grant.tools.deny.includes(tool));
@@ -97,6 +108,12 @@ export function missingRouteTools(requires: ConfinedRouteRequirements | undefine
 export interface ConfinedRoute {
   /** The launch route: the probed subject's mode, exactly as the driver opens it. */
   readonly route: string;
+  /**
+   * The shipped route-table key of the selected route (e.g. `rpc` for the Pi launch mode
+   * `pi --mode rpc`), carried separately from the launch mode (review RB-B02). Absent, a
+   * resolver's launch route doubles as its key.
+   */
+  readonly tableRoute?: string;
   /** The executable the transport opens (its name, e.g. `claude`). */
   readonly executable: string;
   /** The content digest of the resolved binary (`sha-256:<hex>`), never a path. */
@@ -122,9 +139,21 @@ export interface ConfinedWorkerLauncher {
    * SAME instance the production transports open through, so the issued descriptor
    * is the one the transport's `open` admits.
    */
-  readonly launcher: { establish(request: LaunchRequest): Promise<LaunchOutcome> };
-  /** Resolve the selected route of an `os-process` driver for one dispatch. */
-  route(driver: AgentDriver, request: DispatchRequest): ConfinedRoute | ConfinedRouteUnavailable | undefined;
+  readonly launcher: {
+    establish(request: LaunchRequest): Promise<LaunchOutcome>;
+    /**
+     * The launcher's release of an established worker whose child was never created
+     * (`OsBoundaryLauncher.releaseUnopened`): native cleanup must verify before the
+     * identity and broker leases are reusable. It is never a fence witness; it refuses
+     * (false) an opened or still-live worker, which is then released only on its fence.
+     */
+    releaseUnopened?(confinement: EstablishedConfinement): boolean;
+  };
+  /**
+   * Resolve the selected route of an `os-process` driver: for one dispatch, or for a
+   * binding-only lookup (`RouteLookupRequest`, e.g. a probe attempt before any dispatch).
+   */
+  route(driver: AgentDriver, request: RouteLookupRequest): ConfinedRoute | ConfinedRouteUnavailable | undefined;
   /**
    * The runner's broker principal resolver: a loopback peer → the worker authority the
    * OS reports it is leased to (process → token user → leased worker). Absent, every
@@ -175,8 +204,11 @@ export interface ConfinedAttempt {
   readonly fenceSource: WriterFenceSource;
   readonly context: DriverContext;
   readonly abort: AbortController;
-  /** After settlement: observe the issued fence (releasing the lease once terminated), then close. */
-  finish(): Promise<void>;
+  /**
+   * After settlement: abort the context and return the worker's leases accountably — an
+   * unopened worker through the launcher's unopened release, an opened one on its fence.
+   */
+  finish(): Promise<ConfinedRelease>;
 }
 
 /** The refusal of a confined establishment, already typed. */
@@ -230,16 +262,43 @@ export function launchRefusal(outcome: Extract<LaunchOutcome, { established: fal
  * The read-only launch assignment of a NON-writer operation: bound to the same run,
  * operation, attempt, branch and base as the dispatch, with no permitted change, so the
  * launcher's handle and fence bind exactly this attempt. It is never a commit
- * assignment (no commit journal binds it; a non-writer never publishes).
+ * assignment (no commit journal binds it; a non-writer never publishes). Built through
+ * the contract's `readOnlyLaunchAssignment`; `runIncarnation` is the supervisor's durable
+ * run-registry namespace, so an equal run/op/attempt tuple issued by another registry
+ * incarnation never collides with this one while a duplicate within it still fails.
  */
 export function readOnlyAssignment(input: {
   runId: string; opId: string; attemptId: string; branch: string; base: string; inputDigest: string; deadlineAt: number;
+  runIncarnation?: string;
 }): OperationAssignment {
-  return Object.freeze({
+  return readOnlyLaunchAssignment({
     runId: input.runId, opId: input.opId, attemptId: input.attemptId, branch: input.branch, expectedBase: input.base,
-    permitted: [], checker: { id: "read-only-operation", revision: 1, digest: "sha-256:" + "0".repeat(64) },
     inputDigest: input.inputDigest, deadlineAt: input.deadlineAt,
-  }) as unknown as OperationAssignment;
+    ...(input.runIncarnation !== undefined ? { runIncarnation: input.runIncarnation } : {}),
+  });
+}
+
+/**
+ * The supervisor's durable run-registry incarnation (`OperationAssignment.runIncarnation`):
+ * a digest of a random identity created ONCE beside the run registry
+ * (`<work root>/runs.incarnation`, never inside the registry, whose entries are runs) and
+ * read back afterwards. A registry that is removed and recreated (so run ids can repeat)
+ * gets a new incarnation; the same registry always yields the same one. Never
+ * caller-supplied.
+ */
+export function runRegistryIncarnation(workRoot: string): string {
+  const root = registryRoot(workRoot);
+  const file = root + ".incarnation";
+  mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    const fd = openSync(file, "wx", 0o600);
+    try { writeFileSync(fd, randomBytes(32).toString("hex") + "\n"); fsyncSync(fd); } finally { closeSync(fd); }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const identity = readFileSync(file, "utf8").trim();
+  if (!/^[0-9a-f]{64}$/.test(identity)) throw new Error("The run registry incarnation record is malformed");
+  return "sha-256:" + createHash("sha256").update("afw-run-registry-incarnation\n" + identity).digest("hex");
 }
 
 /**
@@ -262,17 +321,82 @@ export class GrantCheckedBroker implements McpBrokerTransport {
   }
 }
 
-/** Durably record a backend handle for one attempt before it is acknowledged (spec 3.1). */
-function recordHandle(dir: string, opId: string, attemptId: string, handle: BackendHandle): void {
-  const file = path.join(dir, "handles", `${opId}.jsonl`);
+/** Durably append one JSON line under the run directory, fsync'd before returning. */
+function appendDurable(file: string, value: unknown): void {
   mkdirSync(path.dirname(file), { recursive: true });
   const fd = openSync(file, "a");
   try {
-    writeFileSync(fd, JSON.stringify({ opId, attemptId, handle }) + "\n");
+    writeFileSync(fd, JSON.stringify(value) + "\n");
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
+}
+
+/** Durably record a backend handle for one attempt before it is acknowledged (spec 3.1). */
+function recordHandle(dir: string, opId: string, attemptId: string, handle: BackendHandle): void {
+  appendDurable(path.join(dir, "handles", `${opId}.jsonl`), { opId, attemptId, handle });
+}
+
+/**
+ * The PRODUCTION `DriverContext` of one confined worker (spec 7.2, 7.5, 7.6). It is the
+ * single construction both the supervisor's confined dispatch and the operator-only
+ * probe session use (review M4), so a probe exercises a shipping adapter under exactly
+ * the context a live dispatch would give it: the host, work root, policy and model; the
+ * route's operator-supplied probe evidence (harness, version, probe revision, observed
+ * rung selection — never its recovery evidence); the per-worker broker behind the
+ * per-tool grant check; the abort signal; the durable backend-handle callback; the run's
+ * credential redactor; and, for a named fallback peer, the fallback authorization bound
+ * to the route identity, this attempt and the step grant.
+ */
+export function productionDriverContext(input: {
+  readonly hostOS: string;
+  readonly workRoot: string;
+  readonly policy?: string;
+  readonly model: string;
+  readonly evidence?: ConfinedRouteEvidence;
+  readonly broker: McpBrokerTransport;
+  readonly grant: Grant;
+  readonly signal: AbortSignal;
+  readonly onBackendHandle?: (handle: BackendHandle) => void;
+  readonly redactor?: Redactor;
+  readonly routeIdentity?: RouteIdentity;
+  readonly binding: { readonly runId: string; readonly stepId: string; readonly attemptId: string; readonly opId: string };
+}): DriverContext {
+  const { routeIdentity, binding } = input;
+  return {
+    hostOS: input.hostOS, workRoot: input.workRoot, policy: input.policy ?? "dispatch", model: input.model,
+    ...contextEvidence(input.evidence),
+    broker: new GrantCheckedBroker(input.broker, input.grant), signal: input.signal,
+    ...(input.onBackendHandle ? { onBackendHandle: input.onBackendHandle } : {}),
+    ...(input.redactor ? { redactor: input.redactor } : {}),
+    ...(routeIdentity ? {
+      fallbackAuthorization: {
+        peer: routeIdentity.peer, credentialSource: routeIdentity.credentialSource, billingPrincipal: routeIdentity.billingPrincipal,
+        runId: binding.runId, stepId: binding.stepId, attemptId: binding.attemptId, opId: binding.opId,
+        launch: "os-process" as const, grant: input.grant,
+      },
+    } : {}),
+  };
+}
+
+/** How a confined worker's leases were returned (never a fence claim for an unopened one). */
+export type ConfinedRelease = "unopened-released" | "fenced" | "held";
+
+/**
+ * Return one established worker's leases, accountably (spec 7.2; review M4, CONTRACT-M2):
+ * a worker whose child was never created is released through the launcher's unopened
+ * release (native cleanup verified; never a fence witness); an opened worker only on the
+ * launcher's own fence witness. Anything else stays `held` and is reported, never
+ * assumed released.
+ */
+export async function releaseConfinedWorker(launcher: ConfinedWorkerLauncher["launcher"], confinement: EstablishedConfinement,
+  assignment: OperationAssignment, checkout: string, grant: Grant): Promise<ConfinedRelease> {
+  let unopened = false;
+  try { unopened = launcher.releaseUnopened?.(confinement) === true; } catch { unopened = false; }
+  if (unopened) return "unopened-released";
+  const witness = await observeIssuedFence(confinement.fenceSource, assignment, checkout, grantCanonicalString(grant)).catch(() => undefined);
+  return witness ? "fenced" : "held";
 }
 
 /** Everything the establishment needs from the dispatch path. */
@@ -355,6 +479,7 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
       },
       assignment, stepId: request.stepId, broker, route: resolved.route,
       executable: resolved.executable, executableRevision: resolved.executableRevision, outputSource: input.outputSource,
+      ...(resolved.requires ? { requires: resolved.requires } : {}),
     });
   } catch (err) {
     outcome = { established: false, state: "failed", reason: (err as Error).message, prerequisite: (err as Error).message };
@@ -368,9 +493,7 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
   // COMPLETE issued binding is confirmed before any dispatch (review M1): the route, the
   // executable name and its binary digest, the grant, the step, the exact durable
   // assignment, the checkout and the per-worker broker as the only egress destination.
-  const spawn = confinement.spawn as typeof confinement.spawn & {
-    readonly executable?: string; readonly stepId?: string; readonly checkout?: string; readonly assignment?: OperationAssignment;
-  };
+  const spawn = confinement.spawn;
   if (confinement.boundary.confinement !== "os-enforced" || spawn.osEnforced !== true ||
       spawn.route !== resolved.route || spawn.executableRevision !== resolved.executableRevision ||
       spawn.executable !== resolved.executable || spawn.stepId !== request.stepId ||
@@ -380,41 +503,49 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
       spawn.egress.allow.length !== 1 || spawn.egress.allow[0] !== broker.endpoint ||
       grantCanonicalString(stepGrant) !== spawn.grantCanonical) {
     try { broker.close(); } catch { /* the launcher claimed it */ }
+    // The mismatched worker was never opened: return its leases through the launcher's
+    // unopened release (accountable; never a fence witness).
+    const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant);
+    recordRelease(input.runDir, request, release, "mismatched-establishment");
     return { established: false, error: refusal("execution-boundary-failed",
       "the launcher returned an establishment that does not bind this route, binary and grant",
       "inspect the launcher; a mismatched establishment is never dispatched", { state: "failed", route: resolved.route }) };
   }
   const abort = new AbortController();
-  const routeIdentity = driver.routeIdentity;
   const evidence = launch.evidence?.(driver, resolved.route);
-  const context: DriverContext = {
-    hostOS: input.hostOS, workRoot: input.workRoot, policy: "dispatch", model: request.model, ...contextEvidence(evidence),
-    broker: new GrantCheckedBroker(broker, stepGrant), signal: abort.signal,
+  const context = productionDriverContext({
+    hostOS: input.hostOS, workRoot: input.workRoot, model: request.model, ...(evidence ? { evidence } : {}),
+    broker, grant: stepGrant, signal: abort.signal,
     onBackendHandle: (handle) => recordHandle(input.runDir, request.opId, request.attemptId, handle),
     ...(input.redactor ? { redactor: input.redactor } : {}),
-    ...(routeIdentity ? {
-      fallbackAuthorization: {
-        peer: routeIdentity.peer, credentialSource: routeIdentity.credentialSource, billingPrincipal: routeIdentity.billingPrincipal,
-        runId: request.runId, stepId: request.stepId, attemptId: request.attemptId, opId: request.opId,
-        launch: "os-process" as const, grant: stepGrant,
-      },
-    } : {}),
-  };
-  let finished = false;
+    ...(driver.routeIdentity ? { routeIdentity: driver.routeIdentity } : {}),
+    binding: { runId: request.runId, stepId: request.stepId, attemptId: request.attemptId, opId: request.opId },
+  });
+  let finished: Promise<ConfinedRelease> | undefined;
   return {
     established: true,
     attempt: {
       confinement, fenceSource: confinement.fenceSource, context, abort,
-      async finish() {
-        if (finished) return;
-        finished = true;
-        abort.abort();
-        // Observe the issued fence once: a terminated job releases the identity and
-        // broker lease through the launcher's own fence source (idempotent; a writer's
-        // capture may already have observed it).
-        await observeIssuedFence(confinement.fenceSource, assignment, request.worktree.path,
-          grantCanonicalString(stepGrant)).catch(() => undefined);
+      finish() {
+        // Once: a worker that was never opened (a late refusal, a driver that refused before
+        // launching) is released through the launcher's unopened release; an opened one on
+        // the launcher's own fence witness (idempotent; a writer's capture may already have
+        // observed it). The outcome is recorded durably, so a lease that stays held is
+        // accountable rather than silently leaked.
+        finished ??= (async () => {
+          abort.abort();
+          const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant);
+          try { recordRelease(input.runDir, request, release, "settled"); } catch { /* the release itself already happened */ }
+          return release;
+        })();
+        return finished;
       },
     },
   };
+}
+
+/** Durably record how one confined attempt's leases were returned. */
+function recordRelease(runDir: string, request: DispatchRequest, release: ConfinedRelease, after: string): void {
+  appendDurable(path.join(runDir, "confined", `${request.opId}.jsonl`),
+    { opId: request.opId, attemptId: request.attemptId, release, after });
 }

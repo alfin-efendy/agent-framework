@@ -155,6 +155,44 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
   }
 
   append(input: unknown): void {
+    const { record, line, row } = this.prepare(input);
+    this.underLock(() => {
+      const durable = this.readDurable();
+      const { state, kept } = this.checkAppend(durable, row);
+      this.flush(record, line + "\n");
+      this.remember(durable, kept, Buffer.from(line + "\n"), state);
+    });
+  }
+
+  /**
+   * Validate and durably append several records as ONE checked, fsync'd write, in order.
+   * Each row is checked exactly as a sequence of single appends would check it (against
+   * the durable prefix and every earlier row of the batch); the first refused row refuses
+   * the whole batch and writes nothing. For bulk evidence (a large group's member
+   * outcomes) whose rows would otherwise cost one locked re-read and fsync each.
+   */
+  appendAll(inputs: readonly unknown[]): void {
+    if (inputs.length === 0) return;
+    const prepared = inputs.map((input) => this.prepare(input));
+    if (prepared.some(({ record }) => record.kind === "run-open" || record.kind === "settle")) {
+      throw new Error("A batch append carries neither a run header nor a settlement");
+    }
+    this.underLock(() => {
+      const durable = this.readDurable();
+      const { state, kept } = this.checkAppend(durable, prepared[0]!.row);
+      for (const { row } of prepared.slice(1)) {
+        checkShape(state.header, row);
+        state.fold(row, true);
+        state.close(row);
+      }
+      const framed = Buffer.from(prepared.map(({ line }) => line + "\n").join(""));
+      this.flush(prepared[prepared.length - 1]!.record, framed.toString("utf8"));
+      this.remember(durable, kept, framed, state);
+    });
+  }
+
+  /** Project, validate and frame one input exactly as an append would, without writing it. */
+  private prepare(input: unknown): { readonly record: JournalRecord; readonly line: string; readonly row: JournalRecord } {
     // Invalid values must not silently turn into missing properties or null on disk.
     const safe = this.projectEvidence(input);
     const record = validated(safe);
@@ -176,12 +214,7 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
     const row = JSON.parse(line) as JournalRecord;
     if (!isDeepStrictEqual(record, row)) throw new Error("Journal input is not losslessly representable as JSON");
     this.admitInput(line);
-    this.underLock(() => {
-      const durable = this.readDurable();
-      const { state, kept } = this.checkAppend(durable, row);
-      this.flush(record, line + "\n");
-      this.remember(durable, kept, Buffer.from(line + "\n"), state);
-    });
+    return { record, line, row };
   }
 
   /**

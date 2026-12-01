@@ -5,7 +5,12 @@
 // evidence); the daemon builds the concrete family resolver from trusted routing only.
 
 import { describe, expect, test } from "bun:test";
+import { HARNESS_IDS } from "@afw/schemas";
 import { committedPinnedModels, createWorkflowDaemon, productionRouteResolver } from "../src/daemon.ts";
+import { ClaudeCliDriver } from "../src/drivers/claude-cli.ts";
+import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
+import { OpenCodeDriver } from "../src/drivers/opencode.ts";
+import { listDriverRoutes } from "../src/drivers/route-enumerator.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
 import { ConfinedRecordingDriver, confinedLauncher } from "./_confined-doubles.ts";
@@ -16,30 +21,44 @@ const WRITE: Grant = workspaceWriteGrant();
 const req = {} as DispatchRequest;
 const installed = (name: string) => (["claude", "opencode", "agy"].includes(name) ? process.execPath : null);
 const driverOf = (id: string, extra: Record<string, unknown> = {}) => ({ id, version: "0.0.0", launch: "os-process", ...extra }) as unknown as AgentDriver;
+/** A scripted native transport: a shipping adapter over it publishes its typed selected route. */
+const scripted = { run: async () => ({ code: 0, stdout: "" }) };
+/** The acp-generic route items of one named peer, exactly as the contract derives them from the shipped table. */
+const peerItems = (peer: string) => [...listDriverRoutes("acp-generic").find((entry) => entry.route === peer)!.requires.routeItems];
 
 describe("the production route resolver reads the shipped route tables", () => {
   const resolve = productionRouteResolver(installed);
   test("a native primary route carries its table mode, a binary content digest and its requires", () => {
-    expect(resolve(driverOf("claude-cli"), req)).toMatchObject({ route: "stream-json", executable: "claude",
+    expect(resolve(new ClaudeCliDriver(scripted), req)).toMatchObject({ route: "stream-json", executable: "claude",
       requires: { paid: true, routeItems: [] } });
-    const resolved = resolve(driverOf("claude-cli"), req) as { executableRevision: string };
+    const resolved = resolve(new ClaudeCliDriver(scripted), req) as { executableRevision: string };
     expect(resolved.executableRevision).toMatch(/^sha-256:[0-9a-f]{64}$/);
   });
   test("an uninstalled harness is the honest harness.<h>.installed prerequisite", () => {
-    expect(resolve(driverOf("codex-exec"), req)).toMatchObject({ unavailable: ["harness.codex.installed"] });
+    expect(resolve(new CodexExecDriver(scripted), req)).toMatchObject({ unavailable: ["harness.codex.installed"] });
+  });
+  test("a native id without the typed selected-route accessor has NO trusted resolution (never the table's primary)", () => {
+    expect(resolve(driverOf("claude-cli"), req)).toBeUndefined();
+    expect(resolve(driverOf("codex-exec", { mode: "exec" }), req)).toBeUndefined();
   });
   test("a named ACP route keeps its table requirements (the OpenCode free-model route needs its reachability item)", () => {
-    expect(resolve(driverOf("opencode", { route: "opencode-free-model" }), req)).toMatchObject({ route: "opencode-free-model",
+    expect(resolve(new OpenCodeDriver(undefined, { route: "opencode-free-model" }), req)).toMatchObject({ route: "opencode-free-model",
       requires: { paid: false, routeItems: ["route.opencode-free-model.reachable"] } });
+    // A published route the shipped table does not carry has no trusted resolution.
+    expect(resolve(driverOf("opencode", { route: "opencode-unshipped" }), req)).toBeUndefined();
   });
   test("the generic ACP client resolves only its configured named peer (agy-acp), else the peer prerequisite", () => {
     expect(resolve(driverOf("acp-generic", { routeIdentity: { peer: "agy-acp", credentialSource: "k", billingPrincipal: "b" } }), req))
-      .toMatchObject({ route: "agy-acp", executable: "agy", requires: { routeItems: ["route.acp-generic.peer"] } });
-    expect(resolve(driverOf("acp-generic"), req)).toMatchObject({ unavailable: ["route.acp-generic.peer"] });
+      .toMatchObject({ route: "agy-acp", executable: "agy", requires: { routeItems: peerItems("agy-acp") } });
+    const anyPeer = [...new Set(listDriverRoutes("acp-generic").flatMap((entry) => [...entry.requires.routeItems]))];
+    expect(anyPeer.length).toBeGreaterThan(0);
+    expect(resolve(driverOf("acp-generic"), req)).toMatchObject({ unavailable: anyPeer });
   });
   test("the committed pins are read by harness id only (unpinned stays null)", () => {
     const pins = committedPinnedModels(process.cwd());
-    expect(Object.keys(pins).every((key) => ["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot"].includes(key))).toBe(true);
+    expect(Object.keys(pins).length).toBeGreaterThan(0);
+    expect(Object.keys(pins).every((key) => (HARNESS_IDS as readonly string[]).includes(key))).toBe(true);
+    expect(Object.values(pins).every((id) => id === null || (typeof id === "string" && id.length > 0))).toBe(true);
   });
 });
 

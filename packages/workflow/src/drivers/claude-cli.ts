@@ -28,7 +28,7 @@ export function buildClaudeArgs(req: DispatchRequest): string[] {
 export class ClaudeCliDriver extends NativeDriver {
   constructor(transport: ClaudeTransport, options: NativeOptions = {}) {
     super(transport, {
-      id: "claude-cli", mode: CLAUDE_CLI_ROUTES[0]!.mode, peer: ACP_FALLBACK_PEERS["claude-cli"],
+      id: "claude-cli", row: CLAUDE_CLI_ROUTES[0]!, mode: CLAUDE_CLI_ROUTES[0]!.mode, peer: ACP_FALLBACK_PEERS["claude-cli"],
       wire: CLAUDE_WIRE_METHOD, sessionField: "session_id",
       sessionLookup: CLAUDE_SESSION_LOOKUP, template: claudeCliTemplate,
       args: buildClaudeArgs,

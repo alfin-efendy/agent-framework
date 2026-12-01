@@ -203,7 +203,16 @@ test("a run created in one process is driven from a SECOND process over the real
   const transport = createOsLocalTransport({ observeFrame: (frame) => publicFrames.push(Buffer.from(frame).toString("utf8")) });
   let client: IpcClientTransport | undefined;
   try {
-    client = await transport.connect({ address: discovery!.controlAddress });
+    // A SESSIONLESS second client holds the capability but no live reader grant: it reads
+    // with the read-only default, which does not cover the producing run, so status is
+    // REFUSED (review B2) — the capability alone never widens the reader.
+    const sessionless = await transport.connect({ address: discovery!.controlAddress });
+    await sessionless.connect();
+    const uncovered = await sessionless.request(req("s0", "status", { runId: a.runId }), { runCapability: a.runCapability });
+    expect(uncovered.ok).toBe(false);
+    expect(uncovered.error?.code).toBe("reader-grant-insufficient");
+    // The attested second client: its connection-bound session's live grant covers the producer.
+    client = await transport.connect({ address: discovery!.controlAddress }, { hostProof });
     await client.connect();
 
     // The still-running run is readable cross-process with the capability.

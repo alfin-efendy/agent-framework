@@ -44,7 +44,7 @@ export function buildAgyArgs(req: DispatchRequest): string[] {
 export class AgyCliDriver extends NativeDriver {
   constructor(transport: AgyTransport, options: NativeOptions = {}) {
     super(transport, {
-      id: "agy-cli", mode: AGY_CLI_ROUTES[0]!.mode, peer: ACP_FALLBACK_PEERS["agy-cli"],
+      id: "agy-cli", row: AGY_CLI_ROUTES[0]!, mode: AGY_CLI_ROUTES[0]!.mode, peer: ACP_FALLBACK_PEERS["agy-cli"],
       wire: AGY_WIRE_METHOD, sessionField: "conversation_id",
       sessionLookup: AGY_SESSION_LOOKUP, template: agyCliTemplate,
       args: buildAgyArgs,

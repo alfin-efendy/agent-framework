@@ -172,6 +172,8 @@ export class SequenceState {
   private readonly inspections: { attempt: Attempt; row: Row<"effect-disposition"> }[] = [];
   /** Budget observations folded since the ledger was last replayed. */
   private readonly observations: Observation[] = [];
+  /** Per run execution: the last recorded completion order and the member positions already recorded. */
+  private readonly groupOutcomes = new Map<string, { last: number; readonly members: Set<string> }>();
   private ledger: BudgetState | undefined;
   private script = "";
   private settlementOrder = 0;
@@ -247,6 +249,20 @@ export class SequenceState {
         this.attempts.set(row.attemptId, attempt);
         this.operations.set(row.opId, attempt);
         if (row.assignment) this.writers.push(attempt);
+        break;
+      }
+      case "group-outcome": {
+        // A group member's completion belongs to one run execution, not to a dispatched
+        // attempt (a pure member makes no agent call). Within an execution the outcomes
+        // keep the engine's completion order (strictly increasing) and each member
+        // position completes once, so a replayed, reordered or duplicated row is refused.
+        const seen = this.groupOutcomes.get(row.execution) ?? { last: -1, members: new Set<string>() };
+        const { parentPath, callSite, occurrence, group } = row.position;
+        const key = JSON.stringify([parentPath, callSite, occurrence, group.kind, group.index, "stage" in group ? group.stage : null]);
+        requireBinding(row.order > seen.last && !seen.members.has(key), "group outcome is out of order or repeats a member");
+        seen.members.add(key);
+        seen.last = row.order;
+        this.groupOutcomes.set(row.execution, seen);
         break;
       }
       default: {

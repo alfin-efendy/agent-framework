@@ -8,6 +8,7 @@ import {
   type WriterOutputSource,
 } from "./dispatch-policy.ts";
 import type { AgentDriver, CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
+import type { DriverRouteRow, SelectedRouteRowAdapter } from "./route-table.ts";
 import { AcpGenericDriver } from "./acp-generic.ts";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
@@ -55,6 +56,8 @@ export function portableSchema(req: DispatchRequest) {
 
 interface NativeRoute {
   readonly id: string;
+  /** The shipped route-table row this instance runs (its mode is `mode`). */
+  readonly row: DriverRouteRow;
   readonly mode: string;
   readonly peer: string;
   readonly wire: string;
@@ -159,7 +162,7 @@ function collectChanges(frame: Frame, pending: Map<string, unknown>, add: (path:
   }
 }
 
-export class NativeDriver implements AgentDriver {
+export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
   readonly requiresFencedCapture = true;
   readonly id: string;
   readonly version: string;
@@ -179,6 +182,15 @@ export class NativeDriver implements AgentDriver {
     if (owner?.routeIdentity) this.routeIdentity = { ...owner.routeIdentity };
     this.launch = this.fallback ? (this.fallback.launch === "in-process" ? "in-process" : "os-process")
       : transport.launch === "scripted" ? "in-process" : "os-process";
+  }
+
+  /**
+   * The shipped row this instance runs (review M7): its own primary or alternate mode
+   * while that route is available; `undefined` when it cannot run its own route (an
+   * unavailable primary, whether or not a named ACP fallback peer owns the dispatch).
+   */
+  selectedRouteRow(): DriverRouteRow | undefined {
+    return this.available ? this.route.row : undefined;
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {

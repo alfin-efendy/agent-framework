@@ -35,9 +35,9 @@ import { compileAuthorValidator, type JournalRecord } from "@afw/schemas";
 import type {
   CandidateCapture, CommitReceipt, CommitService, MergeOutcome, MergeRequest,
   OperationAssignment, PublishOutcome, ValidatedPayload, VerificationVerdict, WriterVerification,
-  CaptureOutcome, WriterCompletion, WriterFenceSource,
+  CaptureOutcome, MergeJournal, WriterCompletion, WriterFenceSource,
 } from "./contracts/commit-service.ts";
-import type { Journal } from "./journal/journal.ts";
+import { Journal } from "./journal/journal.ts";
 import { assignedRefTip, fullDiffDigestOf, noChangeEvidenceDigest } from "./journal/verified-object.ts";
 
 const FORMAT = "afw-journal/phase-1" as const;
@@ -106,14 +106,34 @@ function body<T extends { kind: string; format: string }>({ kind: _kind, format:
   return evidence;
 }
 
-/** The concrete supervisor-owned commit service. */
+/**
+ * A writer completion with the transport-observed model the tagged settlement records.
+ * (The contract's `WriterCompletion` does not carry it yet; an operator's own commit
+ * service simply ignores it.)
+ */
+export interface ObservedWriterCompletion extends WriterCompletion {
+  readonly observedModel?: string;
+}
+
+/**
+ * The concrete supervisor-owned commit service. Over one writer's tagged commit journal it
+ * runs every stage; over the contract's locked read-only `MergeJournal` (the selected
+ * writers' journals, review N2) it runs ONLY the explicit merge — any capture,
+ * verification or publication through a merge view is refused, never cast through.
+ */
 export class SupervisorCommitService implements CommitService {
   constructor(
-    private readonly journal: Journal,
+    private readonly journal: Journal | MergeJournal,
     private readonly repository: string,
     private readonly verification: WriterVerification,
     private readonly launcher?: WriterFenceSource,
   ) {}
+
+  /** The writer's own commit journal; a merge view never captures, verifies or publishes. */
+  private writable(): Journal {
+    if (!(this.journal instanceof Journal)) throw new Error("A merge journal view can only merge");
+    return this.journal;
+  }
 
   private records(): readonly JournalRecord[] {
     return this.journal.readAll();
@@ -135,8 +155,8 @@ export class SupervisorCommitService implements CommitService {
     }
   }
 
-  async captureCandidate(request: OperationAssignment, payload: ValidatedPayload, completion: WriterCompletion = {}): Promise<CaptureOutcome> {
-    return this.journal.withOwner(async journal => {
+  async captureCandidate(request: OperationAssignment, payload: ValidatedPayload, completion: ObservedWriterCompletion = {}): Promise<CaptureOutcome> {
+    return this.writable().withOwner(async journal => {
       const rows = journal.readAll();
       const mine = attemptRows(rows, request);
       const dispatch = mine.find(row => row.kind === "dispatch");
@@ -184,8 +204,13 @@ export class SupervisorCommitService implements CommitService {
       // never be a candidate (a nested `.git`, a special file, credential-bearing bytes)
       // is still refused before any candidate exists.
       const treeResult = captureTree(this.repository, dispatch.worktree.path, assignment, journal, true);
+      // The transport-observed model rides on the tagged settlement (the contract's
+      // optional `observedModel`), so a peer writer's cross-model decision has its
+      // observed identity in the journal itself, not only in the decision record.
+      const observedModel = typeof completion.observedModel === "string" && /\S/.test(completion.observedModel)
+        ? { observedModel: completion.observedModel } : {};
       const settlement = { ...binding, kind: "settle", outputSource: dispatch.outputSource,
-        settlementOrder: rows.filter(row => row.kind === "settle").length, usage: completion.usage ?? {} };
+        settlementOrder: rows.filter(row => row.kind === "settle").length, usage: completion.usage ?? {}, ...observedModel };
       if ("reason" in treeResult) {
         const code = treeResult.reason;
         journal.append({ ...settlement, sideEffect: "denied", failure: { code, message: "Checkout capture refused",
@@ -231,10 +256,11 @@ export class SupervisorCommitService implements CommitService {
       retainCheckpoint(this.repository, assignment, captured.candidateId);
       return { captured: body(captured) };
     };
-    const initial = await this.journal.withOwner(async journal => checkpoint(journal));
+    const own = this.writable();
+    const initial = await own.withOwner(async journal => checkpoint(journal));
     if (initial.recorded) return initial.recorded;
-    const verdict = await this.verification.verify(assignment, initial.captured, this.journal);
-    return this.journal.withOwner(async journal => {
+    const verdict = await this.verification.verify(assignment, initial.captured, own);
+    return own.withOwner(async journal => {
       // The checker reads an immutable candidate without holding the close lock.
       // Its result can become durable only if this attempt still owns the ref.
       const current = checkpoint(journal);
@@ -254,13 +280,13 @@ export class SupervisorCommitService implements CommitService {
 
   /** Step 4: CAS-promote the assigned ref to the receipt's exact commit id, then fsync the publication. */
   async publish(receipt: CommitReceipt): Promise<PublishOutcome> {
-    return this.journal.publish(receipt);
+    return this.writable().publish(receipt);
   }
 
   /** Step 5: an explicit merge of an authorized set of published, passing commit ids only. */
   async merge(request: MergeRequest): Promise<MergeOutcome> {
     try {
-      return await this.journal.withOwner(async journal => this.mergeChecked(request, journal.readAll()));
+      return await this.journal.withOwner(async (journal: { readAll(): readonly JournalRecord[] }) => this.mergeChecked(request, journal.readAll()));
     } catch (error) {
       const reason = error instanceof Error ? error.message : "The checked merge could not complete";
       // A tree that differs from the checked diffs applied to the base is an extra
@@ -355,7 +381,7 @@ export class SupervisorCommitService implements CommitService {
  * whole check-and-publish, and `readAll` returns their verified rows (the first
  * journal's header first). It is read-only: any write through it is refused.
  */
-export class MergeJournalView {
+export class MergeJournalView implements MergeJournal {
   readonly path: string;
   constructor(private readonly journals: readonly Journal[]) {
     if (journals.length === 0) throw new Error("A merge view needs at least one commit journal");
@@ -366,23 +392,18 @@ export class MergeJournalView {
     return this.journals.flatMap(journal => journal.readAll());
   }
 
-  async withOwner<T>(work: (owned: Journal) => Promise<T>): Promise<T> {
+  async withOwner<T>(work: (owned: MergeJournal) => Promise<T>): Promise<T> {
     const ordered = [...this.journals].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     const first = this.journals[0]!;
     const step = async (index: number, owned: Map<Journal, Journal>): Promise<T> => {
       if (index === ordered.length) {
-        const view = new MergeJournalView(this.journals.map(journal => owned.get(journal)!));
         // Keep the original header first so the merge binds the same run.
         if (owned.get(first) === undefined) throw new Error("Missing the merge view header journal");
-        return work(view as unknown as Journal);
+        return work(new MergeJournalView(this.journals.map(journal => owned.get(journal)!)));
       }
       const journal = ordered[index]!;
       return journal.withOwner(async scoped => step(index + 1, new Map(owned).set(journal, scoped)));
     };
     return step(0, new Map());
   }
-
-  append(): never { throw new Error("The merge journal view is read-only"); }
-  appendSync(): never { throw new Error("The merge journal view is read-only"); }
-  async publish(): Promise<never> { throw new Error("The merge journal view is read-only"); }
 }

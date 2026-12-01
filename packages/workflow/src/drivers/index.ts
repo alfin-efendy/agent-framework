@@ -57,6 +57,7 @@ export {
   AcpPermissionBroker,
   RESULT_TOOL_NAME,
   ACP_GENERIC_PEER_ROUTES,
+  ACP_GENERIC_ONLY_PEERS,
   ACP_FALLBACK_PEERS,
 } from "./acp-generic.ts";
 export type {
@@ -110,7 +111,7 @@ export type { CopilotTransport, CopilotReply } from "./copilot.ts";
 
 // --- Shipped route tables and the GATE-2 route enumerator (W6-XMV) ---------------
 
-export { DRIVER_ADAPTER_VERSION, routeEntriesFromRows, routeRowOfMode } from "./route-table.ts";
-export type { DriverRouteRow } from "./route-table.ts";
+export { DRIVER_ADAPTER_VERSION, routeEntriesFromRows, routeRowOfMode, selectedRouteRowOf } from "./route-table.ts";
+export type { DriverRouteRow, SelectedRouteRowAdapter } from "./route-table.ts";
 export { driverRouteEnumerator, driverRouteTables, listDriverRoutes } from "./route-enumerator.ts";
 export type { WriterOutputSource } from "./dispatch-policy.ts";

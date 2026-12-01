@@ -330,15 +330,16 @@ describe("budget ledger", () => {
     const attempts: string[] = [];
     const recording: SandboxHost = {
       redactor: createRedactor(), budgetTotal: () => total,
+      // Every durable script read names its reading run (the contract's run-bound read rule).
       budgetSpent: () => {
-        const original = first.spent();
+        const original = first.spent("ownRun");
         const sibling = { runId: "sibling", opId: "concurrent" };
         first.requireAdmission(sibling);
         first.charge(feed.reading("sibling-worker", exhausted ? 15 : 4, sibling));
         first.release(sibling);
         return original;
       },
-      budgetRemaining: () => first.remaining(),
+      budgetRemaining: () => first.remaining("ownRun"),
       admit(call) {
         attempts.push(call.prompt);
         if (!exhausted) throw new Error("interrupted before dispatch");

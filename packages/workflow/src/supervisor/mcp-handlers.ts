@@ -25,9 +25,10 @@ import type {
   SupervisorHandlerResult,
   SupervisorMcpHandler,
   SupervisorMcpRegistration,
+  SupervisorReaderGrant,
   LegacySupervisorMcpRegistration,
 } from "@afw/schemas";
-import type { Grant } from "../permissions/grant.ts";
+import { intersectGrants, type Grant } from "../permissions/grant.ts";
 import { ControlError } from "../contracts/control-error.ts";
 import type { RunRequest, Supervisor } from "./supervisor.ts";
 import type { IpcOperationName } from "@afw/schemas";
@@ -295,14 +296,33 @@ export function createSupervisorMcpFamily(
 
 /**
  * The live reader grant of one request (plan 1.1 item 9b; review B2). EVERY status,
- * progress and result delivery is authorized against it. A composition that binds no
- * resolver, or a connection with no live grant, fails CLOSED to the read-only default —
- * a direct mount never skips the reader check.
+ * progress and result delivery is authorized against it, and it is re-read on every
+ * delivery. Its sources are both trusted and both consulted: the request's own
+ * `readerGrant` (the contract field the authenticated mount supplies for the connection;
+ * never a request argument) and the composition's resolver. With both, the reader holds
+ * only what BOTH grant (their intersection); a mount that supplies neither, or a source
+ * that reports no live grant, fails CLOSED to the read-only default — a direct mount never
+ * skips the reader check.
  */
 function liveReader(
   supervisor: Supervisor, resolve: SupervisorMcpFamilyOptions["readerGrant"], request: SupervisorHandlerRequest,
 ): { readonly liveReaderGrant: () => Grant } {
-  return { liveReaderGrant: () => resolve?.(request) ?? supervisor.resolvedGrantFallback() };
+  const connection = typeof request.readerGrant === "function" ? request.readerGrant : undefined;
+  return {
+    liveReaderGrant: () => {
+      const sources: (Grant | undefined)[] = [];
+      if (connection) sources.push(readerGrantOf(connection()));
+      if (resolve) sources.push(resolve(request));
+      if (sources.length === 0 || sources.some((grant) => grant === undefined)) return supervisor.resolvedGrantFallback();
+      return sources.length === 1 ? sources[0]! : intersectGrants(sources as Grant[]);
+    },
+  };
+}
+
+/** A live connection grant as a runtime `Grant` (a fresh copy; never shared with the mount). */
+function readerGrantOf(live: SupervisorReaderGrant | undefined): Grant | undefined {
+  if (!live || typeof live !== "object") return undefined;
+  return { ...live, tools: { allow: [...live.tools.allow], deny: [...live.tools.deny] } } as Grant;
 }
 
 type ForwardWorkflow = (

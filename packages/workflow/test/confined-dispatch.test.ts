@@ -132,7 +132,8 @@ describe("outcome mapping (never failed/busy -> unavailable)", () => {
     const failed = launchRefusal({ established: false, state: "failed", reason: "y", prerequisite: "y" }, OFFLINE_ROUTE).envelope;
     expect([busy.code, busy.retriable]).toEqual(["execution-boundary-busy", true]);
     expect([failed.code, failed.retriable]).toEqual(["execution-boundary-failed", false]);
-    expect(prerequisiteIdsOf("unprovisioned", { routeItems: ["route.acp-generic.peer"] })).toEqual(["route.acp-generic.peer"]);
+    // A route-level item the route table carries is always named (one present in every vocabulary revision).
+    expect(prerequisiteIdsOf("unprovisioned", { routeItems: ["route.pi-acp.peer"] })).toEqual(["route.pi-acp.peer"]);
   });
 
   test("Linux is refused: the real launcher on a non-Windows platform reports the os.windows-host prerequisite", async () => {

@@ -181,7 +181,9 @@ class UndeclaredRungWriter implements AgentDriver {
   readonly version = "1.0.0";
   readonly launch = "in-process" as const;
   readonly requiresFencedCapture = true;
-  readonly writerOutputSource = "native";
+  // A plain value where the contract declares the rung method: a structural attack the
+  // typed contract forbids, so it is forced through a cast to reach the runtime check.
+  readonly writerOutputSource = "native" as unknown as NonNullable<AgentDriver["writerOutputSource"]>;
   constructor(private readonly inner: RecordingWriterDriver) {}
   capability(ctx: DriverContext): Promise<CapabilityRecord> {
     return this.inner.capability(ctx);

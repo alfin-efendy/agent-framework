@@ -38,8 +38,11 @@ test("control-init delivers privately and the production daemon requires verifie
   expect(existsSync(verifier)).toBe(false);
   const attempts = Array.from({ length: 2 }, () => spawnPrivateFixture(CLI, ["control-init"], options,
     undefined, (value) => { issued.push((value as { hostProof: string }).hostProof); }));
-  expect((await Promise.all(attempts.map(waitForChild))).sort()).toEqual([0, 1]);
-  expect((await Promise.all(attempts.map((child) => text(child.stdout!)))).every((out) => out === "")).toBe(true);
+  // Each child's output is read WHILE it runs: on Linux an unread pipe's bytes are gone once
+  // the child has exited, so reading afterwards would make the empty-output check vacuous.
+  const settled = await Promise.all(attempts.map((child) => Promise.all([waitForChild(child), text(child.stdout!)])));
+  expect(settled.map(([code]) => code).sort()).toEqual([0, 1]);
+  expect(settled.every(([, out]) => out === "")).toBe(true);
   expect(issued).toHaveLength(1);
   expect(readFileSync(verifier, "utf8").trim() === digestToken(issued[0]!)).toBe(true);
 
@@ -47,8 +50,9 @@ test("control-init delivers privately and the production daemon requires verifie
   try {
     const address = await waitForDaemon(workRoot);
     const duplicate = spawnPrivateFixture(CLI, ["daemon"], options);
-    expect(await waitForChild(duplicate)).toBe(1);
-    expect((await text(duplicate.stderr!))).toContain("daemon-unavailable");
+    const [duplicateCode, duplicateErr] = await Promise.all([waitForChild(duplicate), text(duplicate.stderr!)]);
+    expect(duplicateCode).toBe(1);
+    expect(duplicateErr).toContain("daemon-unavailable");
     expect(readDaemonAddress(workRoot)).toBe(address);
     const refused = spawnPrivateFixture(CLI, ["run", script], options, { hostProof: "local-host-integration" });
     const [code, err] = await Promise.all([waitForChild(refused), text(refused.stderr!)]);

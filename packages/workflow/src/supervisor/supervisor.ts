@@ -100,7 +100,8 @@ import {
   CROSS_MODEL_REFUSAL_PREFIX, CROSS_MODEL_STAMP_FIELDS, type ModelFamilyResolver, type ModelFamily,
 } from "../contracts/model-family.ts";
 import {
-  confinedPreContext, confinedRouteOf, establishConfinedWorker, readOnlyAssignment, type ConfinedAttempt, type ConfinedWorkerLauncher,
+  confinedPreContext, confinedRouteOf, establishConfinedWorker, readOnlyAssignment, runRegistryIncarnation, structuredRungOf,
+  type ConfinedAttempt, type ConfinedWorkerLauncher,
 } from "./confined-dispatch.ts";
 import {
   lookupProviderOperation, prepareProviderRecovery, providerLookupReason, providerRecoveryOf,
@@ -120,7 +121,7 @@ import { DecisionAuthority, type AnswerRequest, type DecisionResult, type GateAc
 import { RegistryWriter, lifecycleOf } from "./registry-writer.ts";
 import { verifyEffectReceipt, type VerifiedEffectReceipt } from "../effect-verifier.ts";
 import { WorktreeManager, type CreatedWorktree, type CreateWorktreeOptions, type GitRunner } from "../worktree.ts";
-import { MergeJournalView, SupervisorCommitService } from "../commit-service.ts";
+import { MergeJournalView, SupervisorCommitService, type ObservedWriterCompletion } from "../commit-service.ts";
 import { mergeReplyFromOutcome, type IpcMergeReply } from "../contracts/ipc.ts";
 import { TrustedWriterVerification } from "../writer-verification.ts";
 import { ProcessCheckerRunner, type CheckerRunner } from "../checker-runner.ts";
@@ -129,6 +130,7 @@ import { latestExecutionLogs, markLogExecution } from "./log-relay.ts";
 import { logicalCallIdentity, effectIdentity, type LogicalPosition } from "../journal/identities.ts";
 import type {
   CommitService,
+  MergeJournal,
   MergeOutcome,
   MergeRefusalCode,
   OperationAssignment,
@@ -308,7 +310,8 @@ export type DeadlineTimer = (ms: number, callback: () => void) => () => void;
  * service in production — and never lets a test double leak into the production barrel.
  */
 export type CommitServiceFactory = (input: {
-  readonly journal: Journal;
+  /** The writer's tagged commit journal, or for an explicit merge the locked read-only view of the selected journals. */
+  readonly journal: Journal | MergeJournal;
   readonly repository: string;
   readonly fenceSource: WriterFenceSource | undefined;
   readonly checkerRunner: CheckerRunner;
@@ -645,32 +648,37 @@ function unstamped(reply: AgentReply): AgentReply {
   return reply.ok ? { ok: true, value: scrubFamilyStamps(reply.value) } : reply;
 }
 
-/** The structured-output rung a trusted writer route attests before dispatch (spec 7.3, 7.4). */
-type WriterOutputRung = "native" | "result-tool" | "repair";
-
 /**
- * The optional capability a fenced-capture writer route declares to attest its
- * structured-output rung for one request. It is read structurally from the trusted
- * adapter object (never from a worker). A route that declares nothing, or answers with
- * anything other than a known rung, has no verified rung and a structured writer on it
- * is refused before dispatch. The `AgentDriver` contract does not declare it yet.
+ * The tagged `group-outcome` record of one sandbox group-member completion (plan 1.1
+ * item 9), or `undefined` for an event whose position is not a well-formed member of a
+ * parallel or pipeline group (nothing is invented for it).
  */
-interface StructuredWriterRoute {
-  writerOutputSource?(request: DispatchRequest, ctx?: DriverContext): unknown;
+function groupOutcomeRecord(runId: string, execution: string,
+  event: { readonly position: LogicalPosition; readonly order: number; readonly outcome: string }): JournalRecord | undefined {
+  const position = event.position as LogicalPosition & { readonly group?: { kind?: unknown; index?: unknown; stage?: unknown } };
+  const group = position.group;
+  const index = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+  if (!group || typeof position.parentPath !== "string" || !position.parentPath || typeof position.callSite !== "string" ||
+      !position.callSite || !index(position.occurrence) || !index(event.order) ||
+      !["value", "null", "failed", "skipped"].includes(event.outcome) || !index(group.index)) return undefined;
+  const member = group.kind === "parallel" ? { kind: "parallel" as const, index: group.index }
+    : group.kind === "pipeline" && index(group.stage) ? { kind: "pipeline" as const, index: group.index, stage: group.stage } : undefined;
+  if (!member) return undefined;
+  return {
+    kind: "group-outcome", format: "afw-journal/phase-1", runId, execution, order: event.order,
+    outcome: event.outcome as "value" | "null" | "failed",
+    position: { parentPath: position.parentPath, callSite: position.callSite, occurrence: position.occurrence, group: member },
+  } as JournalRecord;
 }
 
 /**
- * The writer rung the route attests for one request. On the confined path the
+ * The writer rung the route attests for one request (the contract's
+ * `AgentDriver.writerOutputSource`, through `structuredRungOf`). On the confined path the
  * supervisor passes the pre-dispatch production context (with the route's operator-
  * supplied probe evidence), so the rung must match the probe evidence; an unconfined
  * in-process route is asked without a context, exactly as before.
  */
-function writerOutputRung(driver: AgentDriver, request: DispatchRequest, ctx?: DriverContext): WriterOutputRung | undefined {
-  const route = driver as AgentDriver & StructuredWriterRoute;
-  const rung = typeof route.writerOutputSource === "function"
-    ? (ctx ? route.writerOutputSource(request, ctx) : route.writerOutputSource(request)) : undefined;
-  return rung === "native" || rung === "result-tool" || rung === "repair" ? rung : undefined;
-}
+const writerOutputRung = structuredRungOf;
 
 /**
  * The canonical `sha-256:`-prefixed digest the commit service and the tagged journal
@@ -891,6 +899,35 @@ export class Supervisor {
   private repoDir(): string {
     return this.opts.repoDir ?? this.opts.workRoot;
   }
+
+  /**
+   * The run's tagged group journal (`runs/<id>/groups/journal.jsonl`): its own tagged run
+   * header bound to the run's capability digest, script and resolved grant, then the
+   * `group-outcome` records of every execution. It self-locks its own subdirectory, so it
+   * never contends with the main run journal.
+   */
+  private groupJournal(state: RunState, request: RunRequest): Journal {
+    const file = path.join(state.dir, "groups", "journal.jsonl");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const journal = new Journal(file, undefined, undefined, state.redactor);
+    if (!existsSync(file)) {
+      journal.appendSync({
+        kind: "run-open", format: "afw-journal/phase-1", runId: state.runId,
+        script: { id: request.scriptId, hash: "sha-256:" + state.revision },
+        args: null, argsIdentity: this.taggedDigest(null),
+        callerGrant: state.resolvedGrant, projectPolicy: state.resolvedGrant, resolvedGrant: state.resolvedGrant,
+        runCapabilityDigest: state.capability.digest,
+      } as unknown as JournalRecord);
+    }
+    return journal;
+  }
+
+  /** This supervisor's durable run-registry incarnation (minted once per registry; trusted side only). */
+  private runIncarnation(): string {
+    this.registryIncarnation ??= runRegistryIncarnation(this.opts.workRoot);
+    return this.registryIncarnation;
+  }
+  private registryIncarnation: string | undefined;
 
   private brokerEndpoint(): string {
     return this.opts.brokerEndpoint ?? "127.0.0.1:52001";
@@ -1417,14 +1454,18 @@ export class Supervisor {
     // The client-facing relay of THIS execution's journaled log lines (spec 5 F31).
     const logRelay: unknown[][] = [];
     const logExecution = randomUUID();
-    const groupOutcomes: unknown[] = [];
+    // The sandbox's ordered group-member outcomes (plan 1.1 item 9): recorded as tagged
+    // `group-outcome` journal records of THIS execution in the run's group journal (its own
+    // tagged run header; the sequence check keeps each execution's completion order and
+    // refuses a repeated member), appended as one checked, fsync'd batch when the sandbox
+    // finishes, so a 4,096-member group costs one write, not one per member.
+    const groupOutcomes: JournalRecord[] = [];
     const flushGroupOutcomes = (): void => {
       if (groupOutcomes.length === 0) return;
-      const lines = groupOutcomes.splice(0).map((row) => JSON.stringify(row) + "\n").join("");
+      const rows = groupOutcomes.splice(0);
       try {
-        const fd = openSync(path.join(dir, "groups.jsonl"), "a");
-        try { writeFileSync(fd, lines); fsyncSync(fd); } finally { closeSync(fd); }
-      } catch { /* the group outcome record is best-effort for the run itself */ }
+        this.groupJournal(state, request).appendAll(rows);
+      } catch { /* the group record is evidence of the run, never a reason to fail the run itself */ }
     };
     this.logRelays.set(runId, logRelay);
     markLogExecution(dir, logExecution);
@@ -1486,11 +1527,11 @@ export class Supervisor {
         } catch { /* the owned-log sink is best-effort */ }
       },
       redactDiagnostic: redact,
-      // The sandbox's group outcomes (pure-member failure, stage outcomes, skips) are
-      // collected per execution and recorded DURABLY (one fsync'd append) when the
-      // sandbox finishes, so a 4,096-member group costs one write, not one per member.
+      // The sandbox's group outcomes (pure-member failure, stage outcomes) are collected per
+      // execution as tagged records and recorded DURABLY when the sandbox finishes.
       groupOutcome(event) {
-        groupOutcomes.push({ execution: logExecution, ...event });
+        const row = groupOutcomeRecord(runId, logExecution, event);
+        if (row) groupOutcomes.push(row);
       },
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
         if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
@@ -2054,7 +2095,7 @@ export class Supervisor {
             const deadlineAt = writerBinding?.assignment.deadlineAt ?? Date.now() + (timeoutMs ?? 6 * 60 * 60 * 1000);
             const assignment = writerBinding?.assignment ?? readOnlyAssignment({
               runId, opId, attemptId: req.attemptId, branch, base: checkout.baseCommit,
-              inputDigest: "sha-256:" + inputsHash, deadlineAt,
+              inputDigest: "sha-256:" + inputsHash, deadlineAt, runIncarnation: this.runIncarnation(),
             });
             const outputSource = writeRequest?.outputSource ?? (schema === undefined ? "text" : writerOutputRung(driver, req) ?? "native");
             const refuseConfined = (envelope: ErrorEnvelope): never => {
@@ -3180,7 +3221,7 @@ export class Supervisor {
    * reaches this through the production barrel — it is supplied only via the injected
    * `commitServiceFactory`.
    */
-  private commitServiceFor(journal: Journal, repository: string, fenceSource: WriterFenceSource | undefined): CommitService {
+  private commitServiceFor(journal: Journal | MergeJournal, repository: string, fenceSource: WriterFenceSource | undefined): CommitService {
     const checkerRunner = this.opts.checkerRunner ?? new ProcessCheckerRunner({ resolve: () => ({ command: undefined }) });
     if (this.opts.commitServiceFactory) return this.opts.commitServiceFactory({ journal, repository, fenceSource, checkerRunner });
     return new SupervisorCommitService(journal, repository, new TrustedWriterVerification(repository, checkerRunner), fenceSource);
@@ -3287,6 +3328,10 @@ export class Supervisor {
     } as unknown as JournalRecord);
     const permitted = write.permitted;
     const checker = write.checker;
+    // A confined writer's assignment carries the supervisor's durable run-registry
+    // incarnation, so the launcher's create-once key never collides with an equal
+    // run/op/attempt tuple a recreated registry issues (the unconfined path is unchanged).
+    const incarnation = this.opts.launcher ? { runIncarnation: this.runIncarnation() } : {};
     const draft = {
       format: "afw-journal/phase-1", kind: "dispatch", runId, opId, attemptId,
       callIdentity: logicalCallIdentity(position), effectIdentity: effectIdentity(runId, position, 0),
@@ -3294,10 +3339,10 @@ export class Supervisor {
       options: write.schema === undefined ? {} : { schema: write.schema }, attachments: [],
       worktree: { path: worktree.path, owner: runId, baseCommit: base }, resolvedGrant: stepGrant,
       outputSource, deadlineAt, admissionOrder: 0, inputDigest: "",
-      assignment: { runId, opId, attemptId, branch, expectedBase: base, permitted, checker, inputDigest: "", deadlineAt },
+      assignment: { runId, opId, attemptId, branch, expectedBase: base, ...incarnation, permitted, checker, inputDigest: "", deadlineAt },
     };
     const inputDigest = Journal.inputDigest(argsIdentity, draft as never);
-    const assignment = { runId, opId, attemptId, branch, expectedBase: base, permitted, checker, inputDigest, deadlineAt } as OperationAssignment;
+    const assignment: OperationAssignment = { runId, opId, attemptId, branch, expectedBase: base, ...incarnation, permitted: [...permitted], checker, inputDigest, deadlineAt };
     const dispatch = { ...draft, inputDigest, assignment } as unknown as JournalRecord;
     journal.appendSync(dispatch);
     // The run's established OS-confinement fence source wires here on the real Windows
@@ -3457,11 +3502,12 @@ export class Supervisor {
     }
     const payload: ValidatedPayload = { value: value as never, digest: valueDigest, ...(toolReceipt ? { resultToolReceipt: toolReceipt } : {}) };
     const service = this.commitServiceFor(writer.journal, writer.repository, writer.fenceSource);
-    const completion: WriterCompletion = {
+    const completion: ObservedWriterCompletion = {
       reportedEffect: settlement.sideEffect === "written" ? "written" : "none",
       usage: settlement.usage,
       ...(settlement.nativeSessionId ? { nativeSessionId: settlement.nativeSessionId } : {}),
       ...(settlement.resultToolReceipt ? { resultToolReceipt: settlement.resultToolReceipt } : {}),
+      ...(typeof settlement.observedModel === "string" && /\S/.test(settlement.observedModel) ? { observedModel: settlement.observedModel } : {}),
     };
 
     // Step 2: capture the fenced checkout delta into an immutable quarantined candidate.
@@ -4140,7 +4186,7 @@ export class Supervisor {
       journals.push(journal);
     }
     const view = new MergeJournalView(journals);
-    const service = this.commitServiceFor(view as unknown as Journal, repository, undefined);
+    const service = this.commitServiceFor(view, repository, undefined);
     let outcome: MergeOutcome;
     try {
       outcome = await service.merge({ integrationBase: request.expectedIntegrationBase, destination: request.destination, commits: ids });
@@ -4300,12 +4346,15 @@ export class Supervisor {
   private renderObserved(state: RunState): ProgressCard {
     const o = state.observed;
     const elapsed = Math.max(0, Math.round((o.endedAt ?? now()) - o.startedAt));
+    // Each active task line carries its call's named phase (plan 1.1 item 9; the progress
+    // contract's optional `task.phase`), rendered and validated by `renderProgressCard`.
     const activeTasks = [...o.activeOps.values()].map((op) => ({
       harness: op.driverId,
       model: op.model,
       effort: op.effort,
       elapsedMs: elapsed,
       state: "running",
+      ...(op.phase !== undefined ? { phase: op.phase } : {}),
       currentAction: "delegate" as ProgressAction,
     }));
     const tasks =
@@ -4356,6 +4405,17 @@ export class Supervisor {
    * a confirmation only when the owning driver reports observed termination. Stopping
    * also aborts the run tree's scheduler, so queued work never starts (F21). A
    * terminal run has nothing to cancel, so `stopped` is false — never an invented true.
+   *
+   * The run's TERMINAL STATUS after a stop is the script's own outcome, deliberately: the
+   * spec defines stop as a cancellation REQUEST routed to the owning drivers (6.6; 8.2
+   * `stop`, 8.3 `workflow_stop` "cancellation", 8.4 "`stop` requests cancellation while
+   * the promise is pending") and defines no stopped run status. Each cancelled call
+   * settles as a terminal failure that returns a genuine `null` to the guest (spec 5.B),
+   * so the guest runs to its end and the run reports `completed` with whatever the script
+   * returned (typically `value: null`), or `failed` if the script throws. The stop itself
+   * is evidenced by this reply (`stopped: true`) and the per-op cancellation outcomes
+   * (requested vs confirmed); the IPC `result`, MCP `workflow_result` and library
+   * surfaces all read the same terminal report.
    */
   async stop(runId: string, capabilityToken: string): Promise<{ stopped: boolean }> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
@@ -5037,7 +5097,14 @@ export class Supervisor {
    * creates through a credential, exactly as for a `workflow()` child — and the
    * parent's shared turn, so the child's token admissions count against the same
    * tree-wide budget. Always the PARENT's values, overriding anything the request
-   * carries; a credential whose parent is not live in this supervisor is refused.
+   * carries — the trusted turn fields included, and their ABSENCE included (a parent with
+   * no turn yields a child with none, whatever the request supplied).
+   *
+   * The parent must be an ACTIVE execution (orchestrator decision on review M2; spec 6.6,
+   * 7.6): a credential whose parent is unknown to this supervisor, or whose execution has
+   * ended (completed, failed, interrupted, blocked or stopped), creates nothing — honouring
+   * a terminal parent's credential would create a child after the parent's authority and
+   * shared resources ended. Refused with the typed `parent-not-active`.
    */
   private parentTreeOf(cred: ChildCredential): Pick<RunRequest, "treeId" | "scheduler" | "turnIdentity" | "budgetTotal"> {
     const parent = this.runs.get(cred.parentRunId);
@@ -5045,6 +5112,11 @@ export class Supervisor {
       throw controlError("no-child-credential",
         "the child credential's parent run is not live in this supervisor; the child is refused",
         "create the child from the live parent run");
+    }
+    if (parent.observed.phase !== "running" || parent.observed.endedAt !== undefined || parent.scheduler.isAborted(parent.treeId)) {
+      throw controlError("parent-not-active",
+        "the child credential's parent execution has ended; a child is created only while its parent runs",
+        "create the child from the parent run while it is still executing");
     }
     return {
       treeId: parent.treeId,

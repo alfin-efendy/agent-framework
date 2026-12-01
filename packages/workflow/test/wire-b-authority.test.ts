@@ -8,13 +8,14 @@ import { MergeJournalView } from "../src/commit-service.ts";
 import { HAVE_GIT, WRITER_GRANT, makeWriterRun, writeScript } from "../../../tests/fixtures/git-double/writer-run.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
+import { heldDriver, liveParent } from "./_confined-doubles.ts";
 import { Supervisor, workspaceWriteGrant, type Grant } from "../src/index.ts";
 
 const WRITE: Grant = workspaceWriteGrant();
 const ONE = "async function run(){ return await agent('x'); }";
 
-function supervisorFor(label: string) {
-  return new Supervisor({ workRoot: freshWorkRoot(label), drivers: { fake: new FakeDriver() },
+function supervisorFor(label: string, held = heldDriver()) {
+  return new Supervisor({ workRoot: freshWorkRoot(label), drivers: { fake: new FakeDriver(), [held.driver.id]: held.driver },
     gitRunner: new RecordingGitRunner("c".repeat(40)), hostOS: process.platform === "win32" ? "windows" : "linux" });
 }
 
@@ -48,22 +49,38 @@ describe("N2: verified-set membership is rechecked under the merge lock", () => 
 
 describe("M2: a credential child never carries a request-supplied turn", () => {
   test("createChildRun clears a supplied turn when the parent has none", async () => {
-    const supervisor = supervisorFor("wb-m2-child");
-    const parent = await supervisor.run({ script: ONE, scriptId: "p", args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
-    const credential = supervisor.childCredentialOf(parent.runId)!;
-    const child = await supervisor.createChildRun(credential.token,
+    const held = heldDriver();
+    const supervisor = supervisorFor("wb-m2-child", held);
+    // The parent EXECUTES while the child is created (the active-parent rule).
+    const parent = await liveParent(supervisor as never, held, WRITE);
+    const child = await supervisor.createChildRun(parent.credential.token,
       { script: ONE, scriptId: "c", args: null, driverId: "fake", turnIdentity: "foreign-turn", budgetTotal: 5 }, WRITE);
     expect(child.status).toBe("completed");
     expect(supervisor.admissionOwnership().has("foreign-turn")).toBe(false);
+    expect((await parent.finish()).status).toBe("completed");
   });
 
   test("createDetachedChild clears a supplied turn when the parent has none", async () => {
-    const supervisor = supervisorFor("wb-m2-detached");
-    const parent = await supervisor.run({ script: ONE, scriptId: "p", args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
-    const credential = supervisor.childCredentialOf(parent.runId)!;
-    const created = await supervisor.createDetachedChild(credential.token,
+    const held = heldDriver();
+    const supervisor = supervisorFor("wb-m2-detached", held);
+    const parent = await liveParent(supervisor as never, held, WRITE);
+    const created = await supervisor.createDetachedChild(parent.credential.token,
       { script: ONE, scriptId: "c", driverId: "fake", turnIdentity: "foreign-detached-turn", budgetTotal: 5 } as never, WRITE, async () => {});
     await created.completion;
     expect(supervisor.admissionOwnership().has("foreign-detached-turn")).toBe(false);
+    expect((await parent.finish()).status).toBe("completed");
+  });
+
+  test("both child APIs refuse a parent whose execution has ENDED (typed parent-not-active, zero child runs)", async () => {
+    const held = heldDriver();
+    const supervisor = supervisorFor("wb-m2-ended", held);
+    const parent = await liveParent(supervisor as never, held, WRITE);
+    expect((await parent.finish()).status).toBe("completed");
+    const before = (await supervisor.runRegistry().list()).length;
+    await expect(supervisor.createChildRun(parent.credential.token, { script: ONE, scriptId: "c", args: null, driverId: "fake" }, WRITE))
+      .rejects.toMatchObject({ envelope: { code: "parent-not-active" } });
+    await expect(supervisor.createDetachedChild(parent.credential.token, { script: ONE, scriptId: "c", driverId: "fake" } as never, WRITE,
+      async () => {})).rejects.toMatchObject({ envelope: { code: "parent-not-active" } });
+    expect((await supervisor.runRegistry().list()).length).toBe(before);
   });
 });

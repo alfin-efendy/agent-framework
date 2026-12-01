@@ -12,12 +12,13 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import {
-  ACP_PEER_HARNESS, PHASE1_DRIVER_IDS, ROUTE_NAME_PATTERN, checkRouteList, exercisedSubjectError, parsePhase1Pins, pinKeyOf,
+  ACP_PEER_HARNESS, DRIVER_HARNESS, PHASE1_DRIVER_IDS, ROUTE_NAME_PATTERN, checkRouteList, exercisedSubjectError, isProvisioningItemId,
+  parsePhase1Pins, pinKeyOf,
   routeInventoryOf, routeRequiredItems, routeSubject, type Phase1DriverId,
 } from "@afw/schemas";
 import { readPhase1PinsAtRevision } from "../../../tests/acceptance/lib/phase1.ts";
 import {
-  ACP_FALLBACK_PEERS, ACP_GENERIC_PEER_ROUTES, AGY_CLI_ROUTES, CLAUDE_CLI_ROUTES, CODEX_EXEC_ROUTES, COPILOT_ROUTES,
+  ACP_FALLBACK_PEERS, ACP_GENERIC_ONLY_PEERS, ACP_GENERIC_PEER_ROUTES, AGY_CLI_ROUTES, CLAUDE_CLI_ROUTES, CODEX_EXEC_ROUTES, COPILOT_ROUTES,
   PI_RPC_ROUTES, driverRouteEnumerator, driverRouteTables, listDriverRoutes, routeEntriesFromRows,
   AcpGenericDriver, AgyCliDriver, ClaudeCliDriver, CodexExecDriver, CopilotDriver, HermesDriver, OpenCodeDriver, PiRpcDriver,
   OPENCODE_ROUTES, HERMES_ROUTES,
@@ -32,10 +33,20 @@ import { piRpcTemplate } from "../src/drivers/pi-rpc.ts";
 import { copilotTemplate } from "../src/drivers/copilot.ts";
 import { capabilityTemplates } from "../src/capability.ts";
 import { readOnlyGrant } from "../src/permissions/grant.ts";
-import type { AgentDriver, DispatchRequest, DriverContext } from "../src/drivers/types.ts";
+import type { AgentDriver, DispatchRequest, DriverContext, WriterOutputSource } from "../src/drivers/types.ts";
 import { RecordingAcpTransport, RecordingHermesTransport, RecordingOpenCodeTransport } from "./support/acp-transports.ts";
 import { RecordingAgyTransport, RecordingClaudeTransport, RecordingCodexTransport } from "./support/native.ts";
 import { routeContext } from "./support/route-evidence.ts";
+
+/**
+ * The provisioning item a named acp-generic peer requires, derived from the VOCABULARY
+ * (independently of the enumerator under test): the peer's own item when the vocabulary
+ * names one, else the generic peer item of a vocabulary that has no per-peer items.
+ */
+function peerItem(peer: string): string {
+  const named = `route.acp-generic.${peer}.peer`;
+  return isProvisioningItemId(named) ? named : "route.acp-generic.peer";
+}
 
 /** The expected spec section 3.2 / plan section 5 rows: [route, subject mode, paid, route items]. */
 const EXPECTED: Record<Phase1DriverId, readonly (readonly [string, string, boolean, readonly string[]])[]> = {
@@ -50,8 +61,9 @@ const EXPECTED: Record<Phase1DriverId, readonly (readonly [string, string, boole
   hermes: [["hermes-acp", "hermes-acp", true, []], ["hermes-oneshot", "hermes-oneshot", true, []]],
   copilot: [["json", "copilot -p --output-format json", true, []]],
   "acp-generic": [
-    ["claude-agent-acp", "claude-agent-acp", true, ["route.acp-generic.peer"]], ["codex-acp", "codex-acp", true, ["route.acp-generic.peer"]],
-    ["agy-acp", "agy-acp", true, ["route.acp-generic.peer"]], ["copilot-acp", "copilot-acp", true, ["route.acp-generic.peer"]],
+    ["claude-agent-acp", "claude-agent-acp", true, [peerItem("claude-agent-acp")]], ["codex-acp", "codex-acp", true, [peerItem("codex-acp")]],
+    ["agy-acp", "agy-acp", true, [peerItem("agy-acp")]], ["copilot-acp", "copilot-acp", true, [peerItem("copilot-acp")]],
+    ["cursor-agent-acp", "cursor-agent-acp", true, [peerItem("cursor-agent-acp")]],
   ],
 };
 
@@ -82,7 +94,15 @@ describe("the concrete route enumerator lists every driver's shipped table", () 
   test("the acp-generic rows are exactly the covered T1 ACP fallback peers, each with its harness's pin key", () => {
     expect(listDriverRoutes("acp-generic").map((r) => [r.route, r.subject.harness])).toEqual(Object.entries(ACP_PEER_HARNESS));
     expect(ACP_GENERIC_PEER_ROUTES.map((r) => r.name)).toEqual(Object.keys(ACP_PEER_HARNESS));
-    expect((Object.values(ACP_FALLBACK_PEERS) as string[]).sort()).toEqual(Object.keys(ACP_PEER_HARNESS).sort());
+    // Every covered peer is either a dedicated driver's named fallback or reached ONLY through
+    // acp-generic (a harness with no dedicated Phase-1 driver: Cursor); the two sets partition it.
+    const generalOnly = [...ACP_GENERIC_ONLY_PEERS].sort();
+    expect(generalOnly).toEqual(["cursor-agent-acp"]);
+    for (const peer of generalOnly) {
+      expect((Object.values(DRIVER_HARNESS) as (string | undefined)[]).includes(ACP_PEER_HARNESS[peer])).toBe(false);
+    }
+    expect([...(Object.values(ACP_FALLBACK_PEERS) as string[]), ...generalOnly].sort()).toEqual(Object.keys(ACP_PEER_HARNESS).sort());
+    expect((Object.values(ACP_FALLBACK_PEERS) as string[]).some((peer) => generalOnly.includes(peer))).toBe(false);
   });
 
   test("the trusted inventory builds from the enumerator, and the lists are immutable", () => {
@@ -188,11 +208,11 @@ describe("the trusted writer-rung attestation (writerOutputSource)", () => {
     grant: readOnlyGrant(), worktree: { path: "checkout", baseCommit: "c".repeat(40), owner: "run-1" }, interaction: "autonomous",
     timeoutMs: 1000, attachments: [], options: {}, ...(over.textOnly ? {} : { schema: { type: "object" } }),
   });
-  type Attesting = AgentDriver & { writerOutputSource(r: DispatchRequest, c?: DriverContext): string | undefined };
+  type Attesting = AgentDriver & Required<Pick<AgentDriver, "writerOutputSource">>;
   const scripted = { launch: "scripted" as const, async connect() { throw new Error("not dispatched"); } };
 
   test("each adapter attests its structural rung for a schema-bearing request and nothing for a text request", () => {
-    const rows: readonly (readonly [Attesting, string | undefined])[] = [
+    const rows: readonly (readonly [Attesting, WriterOutputSource | undefined])[] = [
       [new ClaudeCliDriver(new RecordingClaudeTransport({ reply: () => ({ code: 0, stdout: "" }) })) as Attesting, "native"],
       [new CodexExecDriver(new RecordingCodexTransport({ reply: () => ({ code: 0, stdout: "" }) })) as Attesting, "native"],
       [new AcpGenericDriver(new RecordingAcpTransport()) as Attesting, "result-tool"],

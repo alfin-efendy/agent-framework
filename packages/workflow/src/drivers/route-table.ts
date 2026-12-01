@@ -31,6 +31,27 @@ export interface DriverRouteRow {
   readonly routeItems?: readonly ProvisioningItemId[];
 }
 
+/**
+ * The typed selected-route accessor of a native or tool-process adapter (review M7): the
+ * shipped row the instance ACTUALLY runs — the Codex app-server row for an app-server
+ * adapter, the Pi JSON row for a Pi adapter on its JSON fallback — or `undefined` when the
+ * instance can run none of its own rows (its primary is unavailable, or it delegates to a
+ * named ACP fallback peer, which is a route of `acp-generic`). The trusted route resolver
+ * binds the launch mode from this row, never from the table's primary, so an alternate
+ * adapter is never established under the primary mode. The ACP-based adapters publish
+ * their named route through `driverRouteName` / `selectedRoute()` instead.
+ */
+export interface SelectedRouteRowAdapter {
+  selectedRouteRow(): DriverRouteRow | undefined;
+}
+
+/** The row a native or tool-process adapter publishes through its typed accessor, if it has one. */
+export function selectedRouteRowOf(driver: object): DriverRouteRow | undefined {
+  if (!("selectedRouteRow" in driver) || typeof driver.selectedRouteRow !== "function") return undefined;
+  const row: unknown = (driver as SelectedRouteRowAdapter).selectedRouteRow();
+  return row && typeof row === "object" && typeof (row as DriverRouteRow).mode === "string" ? row as DriverRouteRow : undefined;
+}
+
 /** The row of `rows` whose mode is `mode` (throws when the shipped table has none). */
 export function routeRowOfMode(rows: readonly DriverRouteRow[], mode: string): DriverRouteRow {
   const row = rows.find((candidate) => candidate.mode === mode);

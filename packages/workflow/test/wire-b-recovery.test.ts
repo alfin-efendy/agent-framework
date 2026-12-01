@@ -27,6 +27,7 @@ import type { ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch
 import { refuseTransport } from "../src/boundary/refusal.ts";
 import { writeFileSync } from "node:fs";
 import { productionRouteResolver } from "../src/daemon.ts";
+import { ClaudeCliDriver } from "../src/drivers/claude-cli.ts";
 import type { AgentDriver } from "../src/index.ts";
 import { WRITER_GRANT } from "../../../tests/fixtures/git-double/writer-run.ts";
 import { committedScript, replacementRun } from "../../../tests/fixtures/git-double/writer-replacement.ts";
@@ -181,7 +182,7 @@ describe("M1: binary identity at each launch and the complete issued binding", (
     const binary = path.join(dir, "claude-binary");
     writeFileSync(binary, "first build");
     const resolveRoute = productionRouteResolver((name) => name === "claude" ? binary : null);
-    const driver = { id: "claude-cli" } as unknown as AgentDriver;
+    const driver: AgentDriver = new ClaudeCliDriver({ run: async () => ({ code: 0, stdout: "" }) });
     const first = resolveRoute(driver, {} as DispatchRequest) as { executableRevision: string };
     writeFileSync(binary, "replaced build");
     const second = resolveRoute(driver, {} as DispatchRequest) as { executableRevision: string };

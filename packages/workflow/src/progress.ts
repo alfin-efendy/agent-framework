@@ -30,6 +30,8 @@ export interface ProgressTaskInput {
   readonly effort: string;
   readonly elapsedMs: number;
   readonly state: string;
+  /** The named phase of the active call, when the call declared one (`task.phase`). */
+  readonly phase?: string;
   readonly currentAction: ProgressAction;
 }
 
@@ -70,6 +72,7 @@ export function renderProgressCard(input: ProgressInput): ProgressCard {
       effort: t.effort,
       elapsedMs: t.elapsedMs,
       state: t.state,
+      ...(t.phase === undefined ? {} : { phase: t.phase }),
       currentAction: t.currentAction,
     })),
     stagesRemaining: input.stagesRemaining,

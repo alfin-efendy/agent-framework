@@ -9,6 +9,7 @@ import { validate } from "@afw/schemas";
 import type { Grant } from "@afw/schemas";
 import { makeHarness, workspaceWriteGrant, readOnlyGrant } from "./helpers.ts";
 import { createSupervisorRegistration } from "../src/index.ts";
+import { FakeDriver } from "../src/drivers/fake.ts";
 import { createSupervisorMcpFamily, workflowGuideBytes, WORKFLOW_GUIDE_TOPICS } from "../src/supervisor/mcp-handlers.ts";
 
 const WRITE = workspaceWriteGrant() as unknown as Grant;
@@ -57,20 +58,38 @@ describe("supervisor MCP handlers", () => {
   });
 
   test("workflow_run accepts a valid, narrowing child credential and starts the child", async () => {
-    const harness = makeHarness("mcp-child");
-    const parent = await harness.supervisor.run(
-      { script: "async function run(){ return 1; }", scriptId: "p", args: null, driverId: "fake", callerGrant: workspaceWriteGrant() },
-      workspaceWriteGrant(),
-    );
-    const cred = harness.supervisor.issueChildCredential(parent.runId, parent.capabilityToken);
+    // The parent EXECUTES (its one call is held in flight) while the child is created: a
+    // credential creates a child only while its parent runs (the active-parent decision).
+    let releaseParent!: () => void;
+    const held = new Promise<void>((resolve) => { releaseParent = resolve; });
+    let parentDispatched!: () => void;
+    const dispatched = new Promise<void>((resolve) => { parentDispatched = resolve; });
+    const fake = new FakeDriver();
+    const holding = Object.assign(Object.create(fake) as FakeDriver, {
+      id: "hold", async dispatch(req: Parameters<FakeDriver["dispatch"]>[0]) { parentDispatched(); await held; return fake.dispatch(req); },
+    });
+    const harness = makeHarness("mcp-child", {}, { drivers: { fake, hold: holding } });
+    let handoff: { runId: string; runCapability: string } | undefined;
+    const created = await harness.supervisor.createDetachedRun(
+      { script: "async function run(){ return await agent('p'); }", scriptId: "p", args: null, driverId: "hold" },
+      workspaceWriteGrant(), { ceiling: workspaceWriteGrant(), deliver: async (pair) => { handoff = pair; } });
+    await dispatched;
+    const cred = harness.supervisor.issueChildCredential(handoff!.runId, handoff!.runCapability);
     const reg = createSupervisorRegistration(harness.supervisor, workspaceWriteGrant());
-    const result = await reg.handlers.workflow_run.invoke({
+    const createChild = (scriptId: string) => reg.handlers.workflow_run.invoke({
       name: "workflow_run",
-      args: { script: "async function run(){ return await agent('x'); }", scriptId: "child", driverId: "fake" },
+      args: { script: "async function run(){ return await agent('x'); }", scriptId, driverId: "fake" },
       callerEvidence: cred.token,
     });
+    const result = await createChild("child");
     expect(result.outcome.kind).toBe("evidence");
     expect(validate("outcome", result.outcome).ok).toBe(true);
+    // Once the parent execution has ENDED, the same credential creates nothing (typed refusal).
+    releaseParent();
+    expect((await created.completion).status).toBe("completed");
+    const refused = await createChild("late-child");
+    expect(refused.outcome.kind).toBe("failure");
+    expect(JSON.stringify(refused.outcome)).toContain("parent-not-active");
   });
 
   test("workflow_status requires the run capability and returns the progress card", async () => {
@@ -169,10 +188,23 @@ describe("the full workflow family (spec 8.3)", () => {
       creation: { scope: "top-level", grant: WRITE, privateReply: { deliver: async (p) => { handoff = p; } } },
     });
     const notes: unknown[] = [];
+    // A mount that supplies no live reader grant reads with the read-only default, which
+    // does not cover the workspace-write producer: the result is REFUSED (review B2).
+    const sessionless = await family.handlers.workflow_result.invoke({
+      name: "workflow_result", args: { runId: handoff!.runId, wait: true }, callerEvidence: handoff!.runCapability,
+      onProgress: (note) => notes.push(note),
+    });
+    expect(sessionless.outcome.kind).toBe("failure");
+    expect(JSON.stringify(sessionless.outcome)).toContain("reader-grant-insufficient");
+    expect(JSON.stringify(sessionless.outcome)).not.toContain("\"ok\":true");
+    notes.length = 0;
+    // The authenticated mount's live reader grant (the contract's `readerGrant`, re-read on
+    // every delivery) covers the producer: the result streams progress then the value.
     const res = await family.handlers.workflow_result.invoke({
       name: "workflow_result",
       args: { runId: handoff!.runId, wait: true },
       callerEvidence: handoff!.runCapability,
+      readerGrant: () => WRITE,
       onProgress: (note) => notes.push(note),
     });
     expect(res.outcome.kind).toBe("evidence");
@@ -184,7 +216,10 @@ describe("the full workflow family (spec 8.3)", () => {
 
   test("workflow_status and workflow_stop require the run capability (no evidence → refused)", async () => {
     const harness = makeHarness("fam-auth");
-    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
+    // The trusted composition binds the connection's live reader grant (it covers the
+    // workspace-write producer); the default mount below binds none.
+    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant(), { readerGrant: () => workspaceWriteGrant() });
+    const defaultMount = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
     let handoff: { runId: string; runCapability: string } | undefined;
     await family.handlers.workflow_run.invoke({
       name: "workflow_run",
@@ -194,7 +229,18 @@ describe("the full workflow family (spec 8.3)", () => {
     // No caller evidence: refused (the run id alone is not authority).
     const refused = await family.handlers.workflow_status.invoke({ name: "workflow_status", args: { runId: handoff!.runId } });
     expect(refused.outcome.kind).toBe("failure");
-    // With the transferred capability: allowed.
+    // The capability with NO live reader grant (a default mount): the read-only default does
+    // not cover the producer, so status is REFUSED (review B2).
+    const uncovered = await defaultMount.handlers.workflow_status.invoke({
+      name: "workflow_status", args: { runId: handoff!.runId }, callerEvidence: handoff!.runCapability });
+    expect(uncovered.outcome.kind).toBe("failure");
+    expect(JSON.stringify(uncovered.outcome)).toContain("reader-grant-insufficient");
+    // A narrowed connection grant on the request is intersected with the composition's: refused too.
+    const narrowed = await family.handlers.workflow_status.invoke({
+      name: "workflow_status", args: { runId: handoff!.runId }, callerEvidence: handoff!.runCapability,
+      readerGrant: () => readOnlyGrant() });
+    expect(narrowed.outcome.kind).toBe("failure");
+    // With the transferred capability and a covering live reader grant: allowed.
     const ok = await family.handlers.workflow_status.invoke({
       name: "workflow_status", args: { runId: handoff!.runId }, callerEvidence: handoff!.runCapability });
     expect(ok.outcome.kind).toBe("evidence");

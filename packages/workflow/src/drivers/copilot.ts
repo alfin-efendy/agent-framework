@@ -2,7 +2,7 @@ import { ACP_FALLBACK_PEERS, AcpGenericDriver } from "./acp-generic.ts";
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { attestWriterRung, authorizedFallback, deliveryFailure, type WriterOutputSource } from "./dispatch-policy.ts";
 import { ToolProcessOperations, toolFailure, type ToolProcessTransport, type ToolReply } from "./tool-process.ts";
-import { DRIVER_ADAPTER_VERSION, type DriverRouteRow } from "./route-table.ts";
+import { DRIVER_ADAPTER_VERSION, type DriverRouteRow, type SelectedRouteRowAdapter } from "./route-table.ts";
 import type { AgentDriver, DispatchRequest, DriverContext, Settlement } from "./types.ts";
 import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
 
@@ -24,7 +24,7 @@ export function buildCopilotArgs(req: DispatchRequest): string[] {
   return ["-p", req.prompt, "--output-format", "json", "--model", req.model, "--effort", req.effort];
 }
 
-export class CopilotDriver implements AgentDriver {
+export class CopilotDriver implements AgentDriver, SelectedRouteRowAdapter {
   readonly id: string;
   readonly requiresFencedCapture = true;
   readonly version = DRIVER_ADAPTER_VERSION;
@@ -42,6 +42,15 @@ export class CopilotDriver implements AgentDriver {
     this.id = this.fallback instanceof AcpGenericDriver && this.fallback.routeIdentity?.peer === acpPeer ? this.fallback.id : "copilot";
     this.launch = this.useFallback ? this.fallback?.launch ?? "os-process" :
       primary.launch === "scripted" ? "in-process" : "os-process";
+  }
+
+  /**
+   * The shipped row this instance runs (review M7): the JSON route while it is available;
+   * `undefined` when the dispatch belongs to the named `copilot-acp` fallback peer (a route
+   * of `acp-generic`) or to nothing.
+   */
+  selectedRouteRow(): DriverRouteRow | undefined {
+    return this.useFallback ? undefined : COPILOT_ROUTES[0];
   }
 
   async capability(ctx: DriverContext) {

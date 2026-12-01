@@ -319,15 +319,23 @@ export const f21: Fixture = defineFixture<TreeEvidence>({
 // validation and connection-bound caller evidence on a child-creation connection). On
 // each authenticated route a depth-1 credential creates a child (the positive control at
 // the same receiver) and the child's own depth-2 credential is refused with the
-// maximum-nesting-level rejection — no grandchild run-open is written.
+// maximum-nesting-level rejection — no grandchild run-open is written. A credential
+// creates a child only while its parent EXECUTES (the orchestrator's active-parent
+// decision): the parent holds a live dispatch while the child is created, and the child
+// holds its own while its depth-2 credential is refused, so the refusal is the depth rule
+// itself, never a terminal parent.
 
 interface NestingEvidence {
   readonly guestValue: unknown;
-  readonly cli: { readonly childCreated: boolean; readonly childDepth: number | undefined; readonly refusedCode: number; readonly refusedNesting: boolean; readonly grandchildren: number; readonly inventoryUnchanged: boolean };
-  readonly mcp: { readonly childCreated: boolean; readonly childDepth: number | undefined; readonly refusedKind: string | undefined; readonly refusedNesting: boolean; readonly grandchildren: number; readonly inventoryUnchanged: boolean };
+  readonly cli: { readonly childCreated: boolean; readonly childDepth: number | undefined; readonly refusedCode: number; readonly refusedNesting: boolean; readonly grandchildren: number; readonly inventoryUnchanged: boolean;
+    readonly parentLiveAtCreation: boolean; readonly childLiveAtRefusal: boolean };
+  readonly mcp: { readonly childCreated: boolean; readonly childDepth: number | undefined; readonly refusedKind: string | undefined; readonly refusedNesting: boolean; readonly grandchildren: number; readonly inventoryUnchanged: boolean;
+    readonly parentLiveAtCreation: boolean; readonly childLiveAtRefusal: boolean };
 }
 
 const NEST_CHILD = "async function run(){ return 1; }";
+/** A run that stays LIVE (its one call is held in flight) until its driver is released. */
+const HELD_RUN = "async function run(){ return await agent('hold'); }";
 
 /** Runs under a work root whose run-open binds `parentRunId` (any depth below it). */
 function runsBoundTo(workRoot: string, parentRunId: string): string[] {
@@ -341,9 +349,15 @@ async function waitForCredential(supervisor: { childCredentialOf(runId: string):
 
 /** The authenticated CLI child-worker route over IPC. */
 async function cliNesting(): Promise<NestingEvidence["cli"]> {
-  const { supervisor, workRoot } = makeSupervisor("f22-cli", { fake: new FakeDriver() });
-  const parent = await supervisor.run({ script: NEST_CHILD, scriptId: "p", args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
-  const depth1 = supervisor.childCredentialOf(parent.runId)!;
+  const parentHold = new HoldDriver("hold-parent");
+  const childHold = new HoldDriver("fake");
+  const { supervisor, workRoot } = makeSupervisor("f22-cli", { fake: childHold, "hold-parent": parentHold });
+  // The parent EXECUTES (its call is held in flight) while the child is created.
+  const parentRun = supervisor.run({ script: HELD_RUN, scriptId: "p", args: null, driverId: "hold-parent", callerGrant: WRITE }, WRITE);
+  await parentHold.whenDispatched();
+  const parentRunId = (await supervisor.runRegistry().list()).map((entry) => entry.runId).find((id) => supervisor.activeOpIds(id).length > 0)!;
+  const parent = { runId: parentRunId };
+  const depth1 = (await waitForCredential(supervisor, parent.runId))!;
   const server = new SupervisorIpcServer(supervisor, WRITE);
   const ipc = createInProcessServer({ authenticate: server.authenticator() });
   await server.listen(ipc);
@@ -358,18 +372,25 @@ async function cliNesting(): Promise<NestingEvidence["cli"]> {
     dialRun: async () => { throw new Error("F22 creates children only"); },
   };
   const scriptPath = path.join(workRoot, "child.js");
-  writeFileSync(scriptPath, NEST_CHILD, "utf8");
+  writeFileSync(scriptPath, HELD_RUN, "utf8");
   const cliWith = (credential: string, parentRunId: string) => new Cli({
     workRoot, projectPolicy: WRITE, drivers: {}, gitRunner: new RecordingGitRunner("c".repeat(40)), dialer,
     callerChannel: "child-worker", workerEnv: { AFW_CHILD_CREDENTIAL: credential, AFW_PARENT_RUN_ID: parentRunId },
     stdout: () => undefined, stderr: () => undefined,
   });
+  const parentLiveAtCreation = supervisor.activeOpIds(parent.runId).length > 0;
   const created = await cliWith(depth1.token, parent.runId).exec(["run", scriptPath, "--driver", "fake"]);
   const childRunId = /run (run-\d+): created/.exec(created.out)?.[1];
+  // The child EXECUTES (its own call is held) while its depth-2 credential is presented.
+  if (childRunId) await childHold.whenDispatched();
   const depth2 = childRunId ? await waitForCredential(supervisor, childRunId) : undefined;
+  const childLiveAtRefusal = childRunId !== undefined && supervisor.activeOpIds(childRunId).length > 0;
   const before = (await supervisor.runRegistry().list()).length;
   const refused = depth2 ? await cliWith(depth2.token, childRunId!).exec(["run", scriptPath, "--driver", "fake"]) : { code: 0, out: "", err: "" };
   const after = (await supervisor.runRegistry().list()).length;
+  childHold.releaseWith("child-done");
+  parentHold.releaseWith("parent-done");
+  await parentRun;
   await ipc.close();
   return {
     childCreated: childRunId !== undefined && runsBoundTo(workRoot, parent.runId).includes(childRunId),
@@ -378,6 +399,7 @@ async function cliNesting(): Promise<NestingEvidence["cli"]> {
     refusedNesting: /maximum nesting level/.test(refused.err),
     grandchildren: childRunId ? runsBoundTo(workRoot, childRunId).length : -1,
     inventoryUnchanged: after === before,
+    parentLiveAtCreation, childLiveAtRefusal,
   };
 }
 
@@ -385,22 +407,35 @@ async function cliNesting(): Promise<NestingEvidence["cli"]> {
 async function mcpNesting(): Promise<NestingEvidence["mcp"]> {
   // `claude-cli` is a publicly selectable route id (the test driver id is reserved on the
   // public MCP route); it is backed here by the shipped fake driver.
-  const { supervisor, workRoot } = makeSupervisor("f22-mcp", { fake: new FakeDriver(), "claude-cli": new FakeDriver() });
-  const parent = await supervisor.run({ script: NEST_CHILD, scriptId: "p", args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
-  const depth1 = supervisor.childCredentialOf(parent.runId)!;
+  const parentHold = new HoldDriver("fake");
+  const childHold = new HoldDriver("claude-cli");
+  const { supervisor, workRoot } = makeSupervisor("f22-mcp", { fake: parentHold, "claude-cli": childHold });
+  // The parent EXECUTES (its call is held in flight) while the child is created.
+  const parentRun = supervisor.run({ script: HELD_RUN, scriptId: "p", args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
+  await parentHold.whenDispatched();
+  const parentRunId = (await supervisor.runRegistry().list()).map((entry) => entry.runId).find((id) => supervisor.activeOpIds(id).length > 0)!;
+  const parent = { runId: parentRunId };
+  const depth1 = (await waitForCredential(supervisor, parent.runId))!;
   const server = new AfwServer();
   server.mount(createSupervisorMcpFamily(supervisor, WRITE));
   const createChild = (credential: string, scriptId: string) =>
-    server.callTool("workflow_run", { script: NEST_CHILD, scriptId, driverId: "claude-cli" }, {
+    server.callTool("workflow_run", { script: HELD_RUN, scriptId, driverId: "claude-cli" }, {
       callerEvidence: credential,
       creation: { scope: "child", grant: WRITE as never, privateReply: { deliver: async () => {} } },
     });
+  const parentLiveAtCreation = supervisor.activeOpIds(parent.runId).length > 0;
   const created = await createChild(depth1.token, "c") as { kind: string; value?: { runId?: string } };
   const childRunId = created.kind === "evidence" ? created.value?.runId : undefined;
+  // The child EXECUTES (its own call is held) while its depth-2 credential is presented.
+  if (childRunId) await childHold.whenDispatched();
   const depth2 = childRunId ? await waitForCredential(supervisor, childRunId) : undefined;
+  const childLiveAtRefusal = childRunId !== undefined && supervisor.activeOpIds(childRunId).length > 0;
   const before = (await supervisor.runRegistry().list()).length;
   const refused = depth2 ? await createChild(depth2.token, "gc") as { kind: string; error?: { message?: string } } : undefined;
   const after = (await supervisor.runRegistry().list()).length;
+  childHold.releaseWith("child-done");
+  parentHold.releaseWith("parent-done");
+  await parentRun;
   return {
     childCreated: childRunId !== undefined && runsBoundTo(workRoot, parent.runId).includes(childRunId),
     childDepth: depth2?.depth,
@@ -408,6 +443,7 @@ async function mcpNesting(): Promise<NestingEvidence["mcp"]> {
     refusedNesting: /maximum nesting level/.test(refused?.error?.message ?? ""),
     grandchildren: childRunId ? runsBoundTo(workRoot, childRunId).length : -1,
     inventoryUnchanged: after === before,
+    parentLiveAtCreation, childLiveAtRefusal,
   };
 }
 
@@ -425,7 +461,9 @@ const nestingRoutes = () => (f22Routes ??= (async () => ({ cli: await cliNesting
 function nestingHolds(e: NestingEvidence): boolean {
   return e.guestValue === "child-rejected" &&
     e.cli.childCreated && e.cli.childDepth === 2 && e.cli.refusedCode === 1 && e.cli.refusedNesting && e.cli.grandchildren === 0 && e.cli.inventoryUnchanged &&
-    e.mcp.childCreated && e.mcp.childDepth === 2 && e.mcp.refusedKind === "failure" && e.mcp.refusedNesting && e.mcp.grandchildren === 0 && e.mcp.inventoryUnchanged;
+    e.cli.parentLiveAtCreation && e.cli.childLiveAtRefusal &&
+    e.mcp.childCreated && e.mcp.childDepth === 2 && e.mcp.refusedKind === "failure" && e.mcp.refusedNesting && e.mcp.grandchildren === 0 && e.mcp.inventoryUnchanged &&
+    e.mcp.parentLiveAtCreation && e.mcp.childLiveAtRefusal;
 }
 
 export const f22: Fixture = defineFixture<NestingEvidence>({
@@ -441,7 +479,9 @@ export const f22: Fixture = defineFixture<NestingEvidence>({
     const e = good!;
     assertStrictEqual(e.guestValue, "child-rejected", "F22 a grandchild (a child's own workflow()) is rejected by the guest depth guard");
     for (const [label, r] of [["authenticated CLI child-worker route", e.cli], ["mounted MCP workflow_run endpoint", e.mcp]] as const) {
+      assert(r.parentLiveAtCreation, `F22 the ${label} creates the child while its parent execution is live`);
       assert(r.childCreated, `F22 the ${label} creates a parent-bound child from a depth-1 credential (positive control)`);
+      assert(r.childLiveAtRefusal, `F22 the ${label} refuses the depth-2 credential of a LIVE child (the depth rule, not a terminal parent)`);
       assertStrictEqual(r.childDepth, 2, `F22 the child created through the ${label} holds a depth-2 credential`);
       assert(r.refusedNesting, `F22 the ${label} refuses the depth-2 credential with the maximum-nesting-level rejection (the route cannot reset depth)`);
       assertStrictEqual(r.grandchildren, 0, `F22 the ${label} writes no grandchild run-open`);

@@ -549,8 +549,20 @@ describe("detached-client proof over authenticated IPC (8.1/8.4) and the host ce
     await gated.whenDispatched();
     for (let i = 0; i < 2000 && sup.activeOpIds(runId).length === 0; i++) await tick();
 
-    // A second client with the TRANSFERRED capability reads the running card.
-    const second = ipc.openClient();
+    // A SESSIONLESS second client holding the transferred capability reads with the
+    // read-only default, which does not cover the workspace-write producer: REFUSED
+    // (review B2). The capability authenticates; it never widens the reader.
+    const sessionless = ipc.openClient();
+    await sessionless.connect();
+    const uncovered = await sessionless.request(
+      { protocol: "afw-ipc/1", id: "s0", op: "status", params: { runId } },
+      { runCapability: handoff!.runCapability });
+    expect(uncovered.ok).toBe(false);
+    expect(uncovered.error?.code).toBe("reader-grant-insufficient");
+
+    // A second client with the TRANSFERRED capability and a host session whose live grant
+    // covers the producer reads the running card.
+    const second = ipc.openClient({ session: hostSession });
     await second.connect();
     const ok = await second.request(
       { protocol: "afw-ipc/1", id: "s1", op: "status", params: { runId } },
@@ -1192,21 +1204,35 @@ describe("child workflows share the tree and respect one nesting level (F21/F22)
 
   test("the authenticated child route cannot reset the nesting depth (F22)", async () => {
     const fake = new FakeDriver();
-    const sup = makeSupervisor("depth", { fake });
-    const parent = await sup.run({ script: "async function run(){ return 1; }", scriptId: "p", args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
-    const depth1 = sup.childCredentialOf(parent.runId)!;
+    const parentHold = new GatedDriver("hold-parent");
+    const childHold = new GatedDriver("hold-child");
+    const sup = makeSupervisor("depth", { fake, "hold-parent": parentHold, "hold-child": childHold });
+    // The parent EXECUTES (its call is held) while the child is created, and the child
+    // executes while its own depth-2 credential is refused: the refusal is the depth rule.
+    const parentRunId = "run-depth-parent";
+    const parentRun = sup.run({ script: "async function run(){ return await agent('p'); }", scriptId: "p", args: null, driverId: "hold-parent",
+      callerGrant: WRITE, runId: parentRunId }, WRITE);
+    await parentHold.whenDispatched();
+    const depth1 = sup.childCredentialOf(parentRunId)!;
     expect(depth1.depth).toBe(1);
     // A depth-1 credential is accepted; the resulting child runs AT depth 1.
-    const child = await sup.createChildRun(depth1.token,
-      { script: "async function run(){ return 2; }", scriptId: "c", args: null, driverId: "fake" }, WRITE);
-    expect(child.status).toBe("completed");
+    const child = await sup.createDetachedChild(depth1.token,
+      { script: "async function run(){ return await agent('c'); }", scriptId: "c", driverId: "hold-child" } as never, WRITE, async () => {});
+    await childHold.whenDispatched();
+    expect(sup.activeOpIds(child.runId).length).toBeGreaterThan(0);
     const depth2 = sup.childCredentialOf(child.runId)!;
     expect(depth2.depth).toBe(2);
-    // The child's own depth-2 credential is refused by the authenticated route, so a
+    // The LIVE child's own depth-2 credential is refused by the authenticated route, so a
     // worker inside the child cannot create a grandchild by re-entering the route.
+    const before = (await sup.runRegistry().list()).length;
     await expect(sup.createChildRun(depth2.token,
       { script: "async function run(){ return 3; }", scriptId: "gc", args: null, driverId: "fake" }, WRITE))
       .rejects.toThrow(/maximum nesting level/);
+    expect((await sup.runRegistry().list()).length).toBe(before);
+    childHold.releaseWith("child-done");
+    expect((await child.completion).status).toBe("completed");
+    parentHold.releaseWith("parent-done");
+    expect((await parentRun).status).toBe("completed");
   });
 });
 

@@ -34,9 +34,10 @@ export function buildCodexArgs(req: DispatchRequest, mode: CodexMode, schemaFile
 
 export class CodexExecDriver extends NativeDriver {
   constructor(transport: CodexTransport, options: NativeOptions = {}) {
-    const mode = routeRowOfMode(CODEX_EXEC_ROUTES, transport.mode ?? "exec").mode as CodexMode;
+    const row = routeRowOfMode(CODEX_EXEC_ROUTES, transport.mode ?? "exec");
+    const mode = row.mode as CodexMode;
     super(transport, {
-      id: "codex-exec", mode: mode, peer: ACP_FALLBACK_PEERS["codex-exec"],
+      id: "codex-exec", row, mode: mode, peer: ACP_FALLBACK_PEERS["codex-exec"],
       wire: mode === "exec" ? CODEX_WIRE_METHOD : "codex app-server", sessionField: mode === "exec" ? "thread_id" : "thread.id",
       sessionLookup: CODEX_THREAD_LOOKUP, template: codexExecTemplate,
       args: (req, file) => buildCodexArgs(req, mode, file),

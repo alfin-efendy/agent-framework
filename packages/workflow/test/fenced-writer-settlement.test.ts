@@ -132,9 +132,22 @@ test.if(HAVE_GIT)("an unexpected in-checkout file denies the whole candidate bef
   )).rejects.toThrow(/scope-denied/);
   expect(run.checker.ran).toBe(false);
   const deniedRun = run.runIds()[0]!;
+  const deniedOp = `${deniedRun}-call-0`;
   expect(run.assignedTip(deniedRun)).toBe(run.base);
-  expect(run.quarantineRefs()).toBe("");
-  expect(run.commitKinds(deniedRun, `${deniedRun}-call-0`)).not.toContain("receipt");
+  // The WHOLE delta was captured into one quarantined candidate (spec 7.3 step 2, F48) and
+  // verification denied it as scope-denied, naming the candidate and the violating path;
+  // it is never promoted: no receipt, no publication.
+  const rows = run.commitJournal(deniedRun, deniedOp).readAll();
+  const candidate = rows.find((row) => row.kind === "candidate") as { candidateId?: string } | undefined;
+  expect(candidate?.candidateId).toMatch(/^[0-9a-f]{40,64}$/);
+  expect(run.quarantineRefs()).toBe(candidate!.candidateId!);
+  expect(show(run.repo, `${candidate!.candidateId}:sneak.txt`)).toBe("exfiltrate");
+  const denial = rows.find((row) => row.kind === "verification-denied") as
+    { candidateId?: string; outcome?: string; evidence?: { violations?: { path: string | null }[] } } | undefined;
+  expect(denial).toMatchObject({ candidateId: candidate!.candidateId, outcome: "scope-denied" });
+  expect(denial?.evidence?.violations?.map((v) => v.path)).toEqual(["sneak.txt"]);
+  expect(run.commitKinds(deniedRun, deniedOp)).not.toContain("receipt");
+  expect(run.commitKinds(deniedRun, deniedOp)).not.toContain("publication");
 
   // A valid sibling writer publishes; the merge contains exactly its change, not the denied one.
   const sibling = await run.supervisor.run(
@@ -147,4 +160,6 @@ test.if(HAVE_GIT)("an unexpected in-checkout file denies the whole candidate bef
   const merge = await run.mergeService(sibling.runId, sibOp).merge({ integrationBase: run.base, destination: "integration", commits: [sibTip] });
   expect(merge.merged).toBe(true);
   expect(show(run.repo, "integration:answer.txt")).toBe("four");
+  // The quarantined, denied candidate never reaches the integration tree.
+  expect(run.git(["ls-tree", "-r", "--name-only", "integration"]).split("\n")).not.toContain("sneak.txt");
 });

@@ -10,7 +10,7 @@
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual, envelopeCode } from "./_assert.ts";
 import { journalOf, makeFakeHarness, recordsOfKind } from "../_harness.ts";
-import { makeSupervisor, WRITE } from "../_support.ts";
+import { HoldDriver, makeSupervisor, WRITE } from "../_support.ts";
 import { SupervisorIpcServer, createInProcessServer } from "@afw/workflow";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import { existsSync, readFileSync } from "node:fs";
@@ -180,11 +180,17 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
   const expectedArgsIdentity = argsIdentityOf(ARGS);
 
   // Child-creation route: safe args verbatim; seeded child args refused credential-bearing-input.
-  const childHarness = makeFakeHarness("f9-child", {}, { credentialSeeds: [SECRET] });
-  const parent = await childHarness.supervisor.run(
-    { script: "async function run(){ return 1; }", scriptId: "f9-parent", args: null, driverId: "fake", callerGrant: WRITE },
+  // A credential creates a child only while its parent EXECUTES (the active-parent rule),
+  // so the parent holds a live dispatch while both children are requested.
+  const parentHold = new HoldDriver("hold-parent");
+  const childHarness = makeFakeHarness("f9-child", {}, { credentialSeeds: [SECRET], drivers: { fake: new FakeDriver(), "hold-parent": parentHold } });
+  const parentRun = childHarness.supervisor.run(
+    { script: "async function run(){ return await agent('hold'); }", scriptId: "f9-parent", args: null, driverId: "hold-parent", callerGrant: WRITE },
     WRITE,
   );
+  await parentHold.whenDispatched();
+  const parent = { runId: (await childHarness.supervisor.runRegistry().list()).map((entry) => entry.runId)
+    .find((id) => childHarness.supervisor.activeOpIds(id).length > 0)! };
   const childCred = childHarness.supervisor.childCredentialOf(parent.runId)!;
   const childSafe = await childHarness.supervisor.createChildRun(childCred.token, { script: "async function run(a){ return a; }", scriptId: "f9-child-safe", args: ARGS, driverId: "fake" }, WRITE);
   const childCred2 = childHarness.supervisor.childCredentialOf(parent.runId)!;
@@ -194,6 +200,8 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
   } catch (error) {
     childSeededRefused = envelopeCode(error);
   }
+  parentHold.releaseWith(1);
+  await parentRun;
 
   // The exact safe projection at every receiver, on delivery and on replay.
   const receivers = await receiverProjection(seedKnown);

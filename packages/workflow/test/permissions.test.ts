@@ -10,6 +10,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { makeHarness, workspaceWriteGrant, readOnlyGrant, suitesRoot } from "./helpers.ts";
+import { heldDriver, liveParent } from "./_confined-doubles.ts";
+import { FakeDriver } from "../src/drivers/fake.ts";
 import {
   intersectGrants,
   raisesAbove,
@@ -138,11 +140,11 @@ describe("read-only-caller authority and child runs", () => {
   });
 
   test("a narrowing child request is honoured and the child inherits the parent ceiling", async () => {
-    const harness = makeHarness("perm-child-ok");
-    const parent = await harness.supervisor.run(
-      { script: "async function run(){ return await agent('x'); }", scriptId: "parent", args: null, driverId: "fake", callerGrant: WRITE, requestedGrant: WRITE },
-      WRITE,
-    );
+    // The parent EXECUTES (its call is held) while the child is created (active parent).
+    const held = heldDriver();
+    const harness = makeHarness("perm-child-ok", {}, { drivers: { fake: new FakeDriver(), [held.driver.id]: held.driver } });
+    const live = await liveParent(harness.supervisor as never, held, WRITE);
+    const parent = { runId: live.runId };
     const cred = harness.supervisor.childCredentialOf(parent.runId)!;
     const child = await harness.supervisor.createChildRun(
       cred.token,
@@ -154,6 +156,7 @@ describe("read-only-caller authority and child runs", () => {
     const runOpen = recordsOfKind(new Journal(path.join(harness.workRoot, "runs", child.runId, "journal.jsonl")).readAll(), "run-open")[0]!;
     expect(runOpen.parentRunId).toBe(parent.runId);
     expect(runOpen.childCredentialDigest).toBe(cred.digest);
+    expect((await live.finish()).status).toBe("completed");
   });
 });
 

@@ -230,6 +230,39 @@ async function publishFirst(s: Scene) {
 function kinds(journal: Journal): string[] {
   return journal.readAll().map(row => row.kind);
 }
+
+/**
+ * Spec 7.3 steps 2-3 and F48: the WHOLE fenced delta (the out-of-scope file included) is
+ * captured into one candidate held under quarantine, and verification denies that
+ * candidate as `scope-denied`, naming its candidate id and every violating path before
+ * the checker runs. The candidate is never promoted: no receipt, no publication, no merge
+ * eligibility, and the assigned ref stays at base.
+ */
+async function expectScopeDeniedCandidate(s: Scene, violating: readonly string[]): Promise<void> {
+  const captured = await s.service.captureCandidate(s.assignment, s.payload);
+  if ("state" in captured) throw new Error(`expected a captured candidate, got ${captured.state}`);
+  for (const file of violating) expect(spawnSync("git", ["cat-file", "-e", `${captured.candidateId}:${file}`], { cwd: s.repo }).status).toBe(0);
+  expect(git(s.repo, ["for-each-ref", "--format=%(objectname)", "refs/afw/quarantine"])).toBe(captured.candidateId);
+  const verdict = await s.service.verifyCandidate(s.assignment, captured);
+  expect(verdict.verdict).toBe("scope-denied");
+  if (verdict.verdict !== "scope-denied") throw new Error("unreachable");
+  expect(verdict.denial.candidateId).toBe(captured.candidateId);
+  const evidence = verdict.denial.evidence as { reason: string; violations: { path: string | null }[] };
+  expect(evidence.reason).toBe("scope-denied");
+  expect(evidence.violations.map(v => v.path).sort()).toEqual([...violating].sort());
+  expect(s.checker.ran).toBe(false);
+  expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
+  const recorded = s.journal.readAll();
+  const denied = recorded.find(row => row.kind === "verification-denied") as { candidateId?: string; outcome?: string } | undefined;
+  expect(denied).toMatchObject({ candidateId: captured.candidateId, outcome: "scope-denied" });
+  expect(kinds(s.journal)).toEqual(["run-open", "dispatch", "writer-fenced", "candidate", "verification-denied"]);
+  // Never promoted: there is no receipt to publish, and the candidate is not mergeable.
+  expect((await s.service.merge({ integrationBase: s.base, destination: "integration", commits: [captured.candidateId] })).merged).toBe(false);
+  expect(spawnSync("git", ["rev-parse", "--verify", "integration"], { cwd: s.repo }).status).not.toBe(0);
+  expect(git(s.repo, ["for-each-ref", "--format=%(objectname)", "refs/afw/quarantine"])).toBe(captured.candidateId);
+  expect(kinds(s.journal)).not.toContain("receipt");
+  expect(kinds(s.journal)).not.toContain("publication");
+}
 function reconcileDone(scene: Scene, receipt: CommitReceipt, candidateId: string): JournalRecord {
   const { kind: _k, format: _f, ...receiptBody } = { ...receipt, kind: "receipt", format: FORMAT } as Record<string, unknown>;
   return {
@@ -293,11 +326,7 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
 
   test("an unexpected in-checkout file denies the whole candidate and leaves the ref at base (F48)", async () => {
     const s = scene("unexpected-file", { files: { "answer.txt": "four\n", "sneak.txt": "exfiltrate\n" } });
-    expect(await s.service.captureCandidate(s.assignment, s.payload)).toEqual({ state: "denied", reason: "scope-denied" });
-    expect(s.checker.ran).toBe(false);
-    expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
-    expect(kinds(s.journal)).toContain("settle");
-    expect(kinds(s.journal)).not.toContain("receipt");
+    await expectScopeDeniedCandidate(s, ["sneak.txt"]);
   });
 
   test("the receipt is derived by the trusted side despite a false no-effect claim, and only the verified commit merges (F49)", async () => {
@@ -400,6 +429,16 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(git(s.repo, ["for-each-ref", "refs/afw/quarantine"])).toBe("");
   });
 
+  test("the transport-observed model rides on the tagged settlement (round-7 observedModel); a blank one is never recorded", async () => {
+    const s = scene("observed-model", { files: {} });
+    expect(await s.service.captureCandidate(s.assignment, s.payload, { reportedEffect: "none", observedModel: "peer-model-1" }))
+      .toEqual({ state: "unchanged" });
+    expect(s.journal.readAll().at(-1)).toMatchObject({ kind: "settle", sideEffect: "none", observedModel: "peer-model-1" });
+    const blank = scene("observed-model-blank", { files: {} });
+    await blank.service.captureCandidate(blank.assignment, blank.payload, { reportedEffect: "none", observedModel: "  " });
+    expect(blank.journal.readAll().at(-1)).not.toHaveProperty("observedModel");
+  });
+
   test("no-change evidence must identify the recorded attempt and base tree", () => {
     const s = scene("no-change-evidence", { files: {} });
     const { runId, opId, attemptId } = s.assignment;
@@ -408,11 +447,11 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(() => s.journal.append({ ...binding, kind: "effect-disposition", effect: "none", evidenceDigest: digest("different checkout") })).toThrow(/no-change/);
   });
 
-  test("a permitted artifact alongside an ignored sibling is rejected before staging", async () => {
+  test("a permitted artifact alongside an ignored sibling: the ignored file is captured too and the candidate is denied", async () => {
     const s = scene("ignored", { files: { "answer.txt": "four", "extra.cache": "ignored" } });
     writeFileSync(path.join(s.repo, ".git", "info", "exclude"), "*.cache\n");
-    expect(await s.service.captureCandidate(s.assignment, s.payload)).toEqual({ state: "denied", reason: "scope-denied" });
-    expect(git(s.repo, ["for-each-ref", "refs/afw/quarantine"])).toBe("");
+    // An ignore rule never hides a worker's in-checkout file from the capture.
+    await expectScopeDeniedCandidate(s, ["extra.cache"]);
   });
 
   test("an unsafe artifact never enters Git objects, journal or the checker", async () => {

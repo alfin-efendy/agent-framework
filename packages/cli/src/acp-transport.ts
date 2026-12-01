@@ -59,6 +59,8 @@ class Connection {
   observedSession = "";
   lastResponseId = "";
   settingsConflict = false;
+  /** The model the peer itself reported for the current turn (its last `config_option_update`), if any. */
+  turnModel: string | undefined;
   readonly changes = new Set<string>();
   private readonly waiting = new Map<string, { id: string | number; params: RpcObject }>();
   private turn: { req: DispatchRequest; hooks: AcpPromptHooks | undefined } | undefined;
@@ -93,7 +95,13 @@ class Connection {
         const update = msg.params.update;
         if (update.sessionUpdate === "config_option_update" && this.turn) {
           const { req } = this.turn;
-          if (!confirmedPair(update.configOptions, req)) this.settingsConflict = true;
+          // The peer's own report of the configuration answering this turn (review M3): the
+          // model is FORWARDED with the terminal reply, so a contradictory model reaches the
+          // driver's typed mismatch check; any other unconfirmed setting refuses the turn.
+          const reported = option(update.configOptions, "model")?.currentValue;
+          if (typeof reported === "string" && reported) this.turnModel = reported;
+          if (option(update.configOptions, "effort")?.currentValue !== req.effort ||
+              (typeof reported !== "string" || !reported)) this.settingsConflict = true;
         }
         if (update.toolCallId && update.status === "completed") {
           const initial = this.issued.get(update.toolCallId);
@@ -133,7 +141,7 @@ class Connection {
 
   beginTurn(req: DispatchRequest, hooks?: AcpPromptHooks) {
     this.turn = { req, hooks };
-    this.text = ""; this.observedSession = ""; this.settingsConflict = false;
+    this.text = ""; this.observedSession = ""; this.settingsConflict = false; this.turnModel = undefined;
     this.issued.clear(); this.completed.clear(); this.changes.clear();
   }
 
@@ -216,10 +224,6 @@ function option(options: unknown, dimension: "model" | "effort"): RpcObject | un
   return options.find(o => o && (names.includes(o.id) || names.includes(o.category)));
 }
 
-function confirmedPair(options: unknown, want: AcpConfigWant) {
-  return option(options, "model")?.currentValue === want.model && option(options, "effort")?.currentValue === want.effort;
-}
-
 export abstract class AcpStdioProtocol implements AcpTransport {
   readonly launch = "os-process" as const;
   readonly route: string;
@@ -270,7 +274,12 @@ export abstract class AcpStdioProtocol implements AcpTransport {
       const response = await session.conn.call("session/set_config_option", { sessionId, configId: current.id, value: want[dimension] });
       session.config = response.configOptions;
     }
-    return confirmedPair(session.config, want) ? { applied: true, ...want } : { applied: false, reason: "session did not confirm both settings" };
+    // The ACTUAL confirmed values the peer reports (review M3), never the request echoed:
+    // the driver compares them with the request and records the confirmed model.
+    const model = option(session.config, "model")?.currentValue;
+    const effort = option(session.config, "effort")?.currentValue;
+    return typeof model === "string" && model && typeof effort === "string" && effort
+      ? { applied: true, model, effort } : { applied: false, reason: "session did not confirm both settings" };
   }
 
   async toolsList(sessionId: string) {
@@ -305,7 +314,12 @@ export abstract class AcpStdioProtocol implements AcpTransport {
       // on its notifications or terminal extension must also agree with that binding.
       if (terminal.sessionId !== undefined && (typeof terminal.sessionId !== "string" || !terminal.sessionId)) throw new Error("Invalid terminal session identity.");
       const observed = conn.observedSession && conn.observedSession !== sessionId ? conn.observedSession : terminal.sessionId ?? conn.observedSession ?? sessionId;
-      const identity = { sessionId: observed || sessionId, turnId: conn.lastResponseId, reportedChanges: [...conn.changes] };
+      // The model that answered: the peer's own report during this turn, else the session's
+      // confirmed configuration. Forwarded unchanged; the driver refuses a contradiction.
+      const confirmed = option(session.config, "model")?.currentValue;
+      const answering = conn.turnModel ?? (typeof confirmed === "string" && confirmed ? confirmed : undefined);
+      const identity = { sessionId: observed || sessionId, turnId: conn.lastResponseId, reportedChanges: [...conn.changes],
+        ...(answering !== undefined ? { model: answering } : {}) };
       const accepted = descriptor?.accepted();
       if (!descriptor || !accepted) return { kind: "text", text: conn.text, ...identity };
       const matching = [...conn.completed].filter(([id, result]) => {
@@ -367,10 +381,11 @@ export const PRIMARY_ACP_PEERS: Readonly<Record<"opencode" | "hermes", NamedAcpP
 });
 
 /**
- * The generic client's named fallback peers (spec 3.2), keyed by the shipped peer route
- * names (`ACP_GENERIC_PEER_ROUTES`, matching the pin keys of `ACP_PEER_HARNESS`).
+ * The generic client's named peers (spec 3.2), keyed by the shipped peer route names
+ * (`ACP_GENERIC_PEER_ROUTES`, matching the pin keys of `ACP_PEER_HARNESS`): the T1
+ * harnesses' ACP fallbacks and the Cursor agent (a covered peer with no dedicated driver).
  */
-export const FALLBACK_ACP_PEERS: Readonly<Record<"claude-agent-acp" | "codex-acp" | "agy-acp" | "copilot-acp", NamedAcpPeer>> = Object.freeze({
+export const FALLBACK_ACP_PEERS: Readonly<Record<"claude-agent-acp" | "codex-acp" | "agy-acp" | "copilot-acp" | "cursor-agent-acp", NamedAcpPeer>> = Object.freeze({
   "claude-agent-acp": { identity: { peer: "claude-agent-acp", credentialSource: "own login or API key", billingPrincipal: "harness account" },
     executable: "claude-agent-acp", args: [] },
   "codex-acp": { identity: { peer: "codex-acp", credentialSource: "own login or API key", billingPrincipal: "harness account" },
@@ -379,6 +394,8 @@ export const FALLBACK_ACP_PEERS: Readonly<Record<"claude-agent-acp" | "codex-acp
     executable: "agy", args: ["acp"] },
   "copilot-acp": { identity: { peer: "copilot-acp", credentialSource: "Copilot subscription", billingPrincipal: "subscription account" },
     executable: "copilot", args: ["--acp"] },
+  "cursor-agent-acp": { identity: { peer: "cursor-agent-acp", credentialSource: "own login or API key", billingPrincipal: "harness account" },
+    executable: "cursor-agent", args: ["acp"] },
 });
 
 /**
@@ -386,7 +403,7 @@ export const FALLBACK_ACP_PEERS: Readonly<Record<"claude-agent-acp" | "codex-acp
  * trusted launcher the supervisor establishes workers with (the daemon's `acpPeers`
  * option). `generic` names the generic client's peer (a T1 harness's ACP fallback such
  * as `claude-agent-acp`, or any other ACP agent); absent, the generic client keeps its
- * honest `route.acp-generic.peer` prerequisite. Trusted composition only.
+ * honest per-peer prerequisites (`route.acp-generic.<peer>.peer`). Trusted composition only.
  */
 export function buildAcpPeers(options: {
   readonly launcher: OsBoundaryLauncher;

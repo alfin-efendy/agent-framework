@@ -535,7 +535,10 @@ export const f30: Fixture = defineFixture<BudgetReplayEvidence>({
 // child credential and refused `ceiling-raise-rejected` (zero child dispatch) under the
 // narrowed execution's credential. B's agent and result-tool callbacks on the worker
 // broker serve B's own attempt under its grant and refuse a narrowed authority and a
-// sibling attempt before the callback runs.
+// sibling attempt before the callback runs. A credential creates a child only while its
+// parent EXECUTES (the active-parent rule), so each child is requested while that
+// execution's call C is held in flight: the broad children during the original execution,
+// the narrowed children during the narrowed resume.
 // Note: spec 5's F43 prose names the read denial `grant-denied`; the shipped runtime
 // returns the more specific `reader-grant-insufficient`, so the row binds to it.
 
@@ -618,7 +621,28 @@ async function runF43(narrowOnResume: boolean): Promise<F43Evidence> {
       return { kind: "value", value: `${req.prompt}:${tools.join("+")}` };
     },
   });
-  const supervisor = new Supervisor({ workRoot, drivers: { fake: driver }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  // C's dispatch can be HELD (armed per execution) so the run's execution is live while a
+  // child is requested through that execution's credential; nothing else changes.
+  const hold = { armed: false, entered: () => {}, gate: Promise.resolve() };
+  const arm = () => {
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    Object.assign(hold, { armed: true, entered, gate });
+    return { entered: enteredPromise, release: () => { hold.armed = false; release(); } };
+  };
+  const holding = Object.assign(Object.create(driver) as FakeDriver, {
+    async dispatch(req: Parameters<FakeDriver["dispatch"]>[0]) {
+      if (hold.armed && req.prompt === "reader-C") {
+        hold.armed = false;
+        hold.entered();
+        await hold.gate;
+      }
+      return driver.dispatch(req);
+    },
+  });
+  const supervisor = new Supervisor({ workRoot, drivers: { fake: holding }, gitRunner: gitDouble(), hostOS: HOST_OS });
   const server = new SupervisorIpcServer(supervisor, F43_CEILING);
   const ipc = createInProcessServer({ authenticate: server.authenticator() });
   await server.listen(ipc);
@@ -633,8 +657,19 @@ async function runF43(narrowOnResume: boolean): Promise<F43Evidence> {
   // Create the run over the authenticated channel under the BROAD trusted host ceiling.
   let capability = "";
   const creator = await open(F43_CEILING, (p) => { capability = p.runCapability; });
+  const originalHold = arm();
   const created = await creator.request({ protocol: "afw-ipc/1", id: "c1", op: "run", params: { script: F43_SCRIPT, scriptId: "f43", driverId: "fake" } }, {});
   const runId = (created.result as { runId: string }).runId;
+  // A child requesting the removed tool, under the broad (original) execution's child
+  // credential, requested while that execution is LIVE (its call C is held).
+  await originalHold.entered;
+  const broadCredential = supervisor.childCredentialOf(runId)!.token;
+  const childBroad = await createChild(ipc, runId, broadCredential, ["inspect"], "k-broad");
+  originalHold.release();
+  for (let i = 0; i < 5000 && childBroad.runId !== undefined && !wireTools.some(([op]) => op.startsWith(`${childBroad.runId}-`)); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  const childBroadWire = wireTools.find(([op]) => op.startsWith(`${childBroad.runId ?? "none"}-`))?.[1];
   const broad = await open(F43_CEILING);
   const narrowedClient = await open(F43_NARROWED);
   const original = await broad.request({ protocol: "afw-ipc/1", id: "r0", op: "result", params: { runId, wait: true } }, { runCapability: capability });
@@ -653,27 +688,33 @@ async function runF43(narrowOnResume: boolean): Promise<F43Evidence> {
   const cliBroad = await cliResult(ipc, workRoot, runId, capability, F43_CEILING);
   const cliNarrowed = await cliResult(ipc, workRoot, runId, capability, F43_NARROWED);
 
-  // A child requesting the removed tool, under the broad execution's child credential.
-  const broadCredential = supervisor.childCredentialOf(runId)!.token;
-  const childBroad = await createChild(ipc, runId, broadCredential, ["inspect"], "k-broad");
-  const childBroadWire = wireTools.find(([op]) => op.startsWith(`${childBroad.runId ?? "none"}-`))?.[1];
-
   // B's callbacks on the worker broker, bound to B's ORIGINAL attempt under the broad grant.
   const broker = await brokerMatrix(runId);
 
-  // The SAME run resumed by a connection whose trusted host ceiling removed the tool.
+  // The SAME run resumed by a connection whose trusted host ceiling removed the tool. The
+  // child route is exercised under the NARROWED execution's credential while that
+  // execution is LIVE (its re-run C is held); a resume that re-dispatches nothing (the
+  // unchanged-ceiling bad case) is already over, and its children are requested after it.
   const beforeResume = log().length;
   const resumer = narrowOnResume ? narrowedClient : broad;
-  const resumed = await resumer.request({ protocol: "afw-ipc/1", id: "s1", op: "resume", params: { runId } }, { runCapability: capability });
-  const resumeOps = log().slice(beforeResume);
+  const resumeHold = arm();
+  const resuming = resumer.request({ protocol: "afw-ipc/1", id: "s1", op: "resume", params: { runId } }, { runCapability: capability });
+  const resumeLive = await Promise.race([resumeHold.entered.then(() => true), resuming.then(() => false)]);
+  const childRoute = async () => {
+    const narrowedCredential = supervisor.childCredentialOf(runId)!.token;
+    const childDispatchesBefore = log().length;
+    const childNarrowed = await createChild(ipc, runId, narrowedCredential, ["inspect"], "k-narrow");
+    const childNarrowedDispatches = log().length - childDispatchesBefore;
+    const childNoTool = await createChild(ipc, runId, narrowedCredential, [], "k-none");
+    return { childNarrowed, childNarrowedDispatches, childNoTool };
+  };
+  const liveChildren = resumeLive ? await childRoute() : undefined;
+  resumeHold.release();
+  const resumed = await resuming;
+  const { childNarrowed, childNarrowedDispatches, childNoTool } = liveChildren ?? await childRoute();
+  // The resumed run's OWN operations (a child's dispatch never counts toward the parent's delta).
+  const resumeOps = log().slice(beforeResume).filter((id) => id.startsWith(`${runId}-`));
   const after = await narrowedClient.request({ protocol: "afw-ipc/1", id: "r3", op: "result", params: { runId, wait: false } }, { runCapability: capability });
-
-  // The child route under the NARROWED execution's credential.
-  const narrowedCredential = supervisor.childCredentialOf(runId)!.token;
-  const childDispatchesBefore = log().length;
-  const childNarrowed = await createChild(ipc, runId, narrowedCredential, ["inspect"], "k-narrow");
-  const childNarrowedDispatches = log().length - childDispatchesBefore;
-  const childNoTool = await createChild(ipc, runId, narrowedCredential, [], "k-none");
 
   await creator.close();
   await broad.close();
