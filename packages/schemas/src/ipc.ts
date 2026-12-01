@@ -28,10 +28,96 @@ export type IpcProtocol = typeof IPC_PROTOCOL;
  * The supervisor control operations reachable over the authenticated channel.
  * `run` is the top-level creation path; `create-child` is the distinct
  * child-only path (section 8.3). `resume` (revised-script selection) is
- * CLI-only (section 6.1).
+ * CLI-only (section 6.1). `merge` (the explicit merge of exactly the selected
+ * verified commit ids, section 7.3 step 5) is CLI- and IPC-only: the MCP
+ * `workflow` family keeps its five tools.
  */
-const OPERATIONS = ["run", "create-child", "status", "result", "stop", "resume", "answer", "approve"] as const;
+const OPERATIONS = ["run", "create-child", "status", "result", "stop", "resume", "answer", "approve", "merge"] as const;
 export type IpcOperationName = typeof OPERATIONS[number];
+
+/**
+ * The params of an IPC `merge` request (spec 7.3 step 5). The selection is a set of
+ * published, passing COMMIT IDS — never a branch name or a later tip — applied to the
+ * expected integration base and published by a conditional update of `destination`.
+ * The run capability that authorizes it is presented out of band like every owner
+ * operation; the receiver additionally derives write authority (`grant-denied`).
+ */
+export interface IpcMergeParams {
+  readonly runId: string;
+  /** The exact verified commit ids to merge: non-empty, unique, full object ids. */
+  readonly commitIds: readonly string[];
+  /** The destination branch: `refs/heads/<name>` or a bare branch name. */
+  readonly destination: string;
+  /** The integration base every selected commit was verified against (a full object id). */
+  readonly expectedIntegrationBase: string;
+}
+
+/**
+ * The typed refusals of an IPC `merge` (spec 7.3 step 5):
+ *   - `merge-unverified`: a selected id has no passing receipt, durable publication,
+ *     matching base, or no longer matches its verified diff;
+ *   - `merge-destination-moved`: the destination is no longer at the expected base;
+ *   - `merge-extra-change`: the merge would introduce ancestors or tree changes beyond
+ *     the selected verified commits;
+ *   - `merge-conflict`: the checked diffs do not apply together on the base;
+ *   - `grant-denied`: the receiver-derived authority does not permit the write.
+ */
+export const IPC_MERGE_REFUSAL_CODES = [
+  "merge-unverified", "merge-destination-moved", "merge-extra-change", "merge-conflict", "grant-denied",
+] as const;
+export type IpcMergeRefusalCode = typeof IPC_MERGE_REFUSAL_CODES[number];
+
+/** The reply of an IPC `merge`: the published checked merge, or a typed refusal. */
+export type IpcMergeReply =
+  | { readonly merged: true; readonly destination: string; readonly commit: string }
+  | { readonly merged: false; readonly code: IpcMergeRefusalCode; readonly reason: string };
+
+const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const BRANCH_SEGMENT = /^(?!\.)(?!.*\.lock$)[A-Za-z0-9._-]+$/;
+
+/** A full git object id (SHA-1 or SHA-256 hex, lower case). */
+export function isObjectId(value: unknown): value is string {
+  return typeof value === "string" && OBJECT_ID.test(value);
+}
+
+/** A merge destination: `refs/heads/<name>` or a bare branch name; no other ref namespace. */
+export function isMergeDestination(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 255) return false;
+  const name = value.startsWith("refs/") ? (value.startsWith("refs/heads/") ? value.slice("refs/heads/".length) : "") : value;
+  if (name.length === 0 || name.includes("..") || name === "HEAD" || name.startsWith("-")) return false;
+  return name.split("/").every((segment) => BRANCH_SEGMENT.test(segment));
+}
+
+/** True only for well-formed merge params (exact keys, valid run id, ids and destination). */
+export function isIpcMergeParams(value: unknown): value is IpcMergeParams {
+  if (!object(value) || !keys(value, ["runId", "commitIds", "destination", "expectedIntegrationBase"])) return false;
+  const ids = value.commitIds;
+  return isRunId(value.runId) && Array.isArray(ids) && ids.length > 0 && ids.every(isObjectId) &&
+    new Set(ids).size === ids.length && isMergeDestination(value.destination) &&
+    isObjectId(value.expectedIntegrationBase) && !ids.includes(value.expectedIntegrationBase);
+}
+
+/** Parse merge params, throwing on anything malformed (never defaulted or coerced). */
+export function parseIpcMergeParams(value: unknown): IpcMergeParams {
+  if (!isIpcMergeParams(value)) throw new Error("invalid merge request");
+  return value;
+}
+
+/**
+ * Parse a merge reply into the validated shape. An unrecognized reply THROWS: a
+ * mismatched receiver can never present a refusal (or garbage) as a merge.
+ */
+export function parseIpcMergeReply(result: unknown): IpcMergeReply {
+  if (object(result) && result.merged === true && keys(result, ["merged", "destination", "commit"]) &&
+      isMergeDestination(result.destination) && isObjectId(result.commit)) {
+    return result as unknown as IpcMergeReply;
+  }
+  if (object(result) && result.merged === false && keys(result, ["merged", "code", "reason"]) &&
+      IPC_MERGE_REFUSAL_CODES.some((code) => code === result.code) && nonempty(result.reason)) {
+    return result as unknown as IpcMergeReply;
+  }
+  throw new Error("unrecognized merge reply");
+}
 
 /**
  * A request envelope sent from a client to the detached supervisor. `params`

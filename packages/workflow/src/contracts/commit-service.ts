@@ -1,5 +1,5 @@
 import type { Journal } from "../journal/journal.ts";
-import type { JournalRecord } from "@afw/schemas";
+import type { IpcMergeRefusalCode, JournalRecord } from "@afw/schemas";
 
 type Tagged<K extends JournalRecord["kind"]> = Extract<JournalRecord, { kind: K; format: "afw-journal/phase-1" }>;
 type Fields<K extends JournalRecord["kind"]> = Omit<Tagged<K>, "kind" | "format">;
@@ -68,10 +68,21 @@ export interface MergeRequest {
   readonly commits: readonly string[];
 }
 
-/** The outcome of an explicit merge. */
+/**
+ * The typed refusal of an explicit merge (the IPC `merge` refusal codes, spec 7.3
+ * step 5): an unverified selection, a moved destination, an extra change, a conflict,
+ * or insufficient receiver-derived authority.
+ */
+export type MergeRefusalCode = IpcMergeRefusalCode;
+
+/**
+ * The outcome of an explicit merge. A refusal MAY carry its typed `code` (optional so
+ * existing producers stay valid); a refusal without one is reported as
+ * `merge-unverified` at the IPC surface, never as a merge.
+ */
 export type MergeOutcome =
   | { readonly merged: true; readonly destination: string; readonly commit: string }
-  | { readonly merged: false; readonly reason: string };
+  | { readonly merged: false; readonly reason: string; readonly code?: MergeRefusalCode };
 
 /**
  * Trusted-side writer verification (spec 7.4): check the entire base-to-candidate

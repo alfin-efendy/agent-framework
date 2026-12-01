@@ -1,0 +1,1966 @@
+{
+  "revision": "r1",
+  "evidenceDigest": "sha-256:a08fdaf70e645ae019855af7204dde911d07cb47f8cfb29206a6640c87c5e0f2",
+  "host": "windows-local",
+  "workRoot": "<AFW_WORK_ROOT>",
+  "pins": {
+    "harnesses": {
+      "claude": "pinned",
+      "opencode": "pinned"
+    },
+    "models": {
+      "claude": "pinned",
+      "opencode": "pinned"
+    }
+  },
+  "independentVerification": {
+    "reviewerModelFamily": "alibaba",
+    "observedReviewerIdentity": "third-family-reviewer-model-01",
+    "observedReviewerFamily": "alibaba",
+    "producerIdentity": "phase-1-producers",
+    "producerFamilies": [
+      "anthropic",
+      "openai"
+    ],
+    "verdict": "pass",
+    "boundRevision": "r1",
+    "boundEvidenceDigest": "sha-256:a08fdaf70e645ae019855af7204dde911d07cb47f8cfb29206a6640c87c5e0f2"
+  },
+  "phase": "phase-1",
+  "gates": [
+    {
+      "id": "GATE-1",
+      "outcome": "pass",
+      "evidenceLevel": "local-verified",
+      "legs": [
+        {
+          "name": "fixtures-windows",
+          "kind": "real",
+          "outcome": "pass"
+        },
+        {
+          "name": "fixtures-linux",
+          "kind": "real",
+          "outcome": "pass"
+        }
+      ]
+    },
+    {
+      "id": "GATE-2",
+      "outcome": "unsupported",
+      "evidenceLevel": "local-verified",
+      "reason": "every route is withheld for missing runner items: missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group",
+      "legs": [
+        {
+          "name": "claude-cli-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "codex-exec-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "agy-cli-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "opencode-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "pi-rpc-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "hermes-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "copilot-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "acp-generic-launch-path",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "runner-provisioning",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group"
+          ]
+        },
+        {
+          "name": "registry",
+          "kind": "real",
+          "outcome": "pass"
+        },
+        {
+          "name": "inventory",
+          "kind": "deliverable",
+          "outcome": "pass"
+        },
+        {
+          "name": "probe:claude-cli/stream",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.claude.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:codex-exec/exec",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.codex.version-pinned",
+            "harness.codex.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:codex-exec/app-server",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.codex.version-pinned",
+            "harness.codex.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:agy-cli/stream",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.agy.installed",
+            "harness.agy.version-pinned",
+            "harness.agy.model-pinned"
+          ]
+        },
+        {
+          "name": "probe:opencode/acp",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.opencode.model-pinned, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:opencode/standalone",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.opencode.model-pinned, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:opencode/http",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.opencode.model-pinned, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:opencode/free-model",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.opencode.model-pinned, route.opencode-free-model.reachable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "route.opencode-free-model.reachable"
+          ]
+        },
+        {
+          "name": "probe:pi-rpc/rpc",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned"
+          ]
+        },
+        {
+          "name": "probe:pi-rpc/json",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned"
+          ]
+        },
+        {
+          "name": "probe:pi-rpc/acp",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, route.pi-acp.peer",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned",
+            "route.pi-acp.peer"
+          ]
+        },
+        {
+          "name": "probe:hermes/acp",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.hermes.installed",
+            "harness.hermes.version-pinned",
+            "harness.hermes.model-pinned"
+          ]
+        },
+        {
+          "name": "probe:hermes/oneshot",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.hermes.installed",
+            "harness.hermes.version-pinned",
+            "harness.hermes.model-pinned"
+          ]
+        },
+        {
+          "name": "probe:copilot/json",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.copilot.installed",
+            "harness.copilot.version-pinned",
+            "harness.copilot.model-pinned"
+          ]
+        },
+        {
+          "name": "probe:acp-generic/claude-agent-acp",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, route.acp-generic.peer",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "route.acp-generic.peer"
+          ]
+        },
+        {
+          "name": "probe:acp-generic/codex-acp",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, route.acp-generic.peer",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "route.acp-generic.peer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "GATE-3",
+      "outcome": "unsupported",
+      "evidenceLevel": "local-verified",
+      "reason": "the confinement-dependent legs are withheld: missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group",
+      "legs": [
+        {
+          "name": "detached-client-cli",
+          "kind": "real",
+          "outcome": "pass"
+        },
+        {
+          "name": "detached-client-mcp",
+          "kind": "real",
+          "outcome": "pass"
+        },
+        {
+          "name": "detached-client-library",
+          "kind": "real",
+          "outcome": "pass"
+        },
+        {
+          "name": "narrowed-grant-receiver",
+          "kind": "real",
+          "outcome": "pass"
+        },
+        {
+          "name": "narrowed-grant-os-denial",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group"
+          ]
+        },
+        {
+          "name": "writers-two-harnesses",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "git-admin-denied",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group"
+          ]
+        },
+        {
+          "name": "cross-run-denials",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group"
+          ]
+        },
+        {
+          "name": "negative-writers",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "interrupt-race-resumers",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "exact-two-commit-merge",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "cross-model-live",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "same-family-rejected-live",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "commit-service-rehearsal",
+          "kind": "rehearsal",
+          "outcome": "pass"
+        },
+        {
+          "name": "cross-model-rehearsal",
+          "kind": "rehearsal",
+          "outcome": "pass"
+        }
+      ]
+    }
+  ],
+  "drivers": {
+    "claude-cli": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, operator.live-spend-consent"
+      },
+      "routes": [
+        {
+          "route": "stream",
+          "subject": {
+            "driver": "claude-cli",
+            "harness": "claude",
+            "mode": "stream",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/claude-cli/stream",
+          "revision": "r1",
+          "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.claude.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        }
+      ]
+    },
+    "codex-exec": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent"
+      },
+      "routes": [
+        {
+          "route": "exec",
+          "subject": {
+            "driver": "codex-exec",
+            "harness": "codex",
+            "mode": "exec",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/codex-exec/exec",
+          "revision": "r1",
+          "digest": "sha-256:4d856d4dd70de1c4c85f2422d617922cb8b724a25fbf066e43ac9c1c514d7799",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.codex.version-pinned",
+            "harness.codex.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "route": "app-server",
+          "subject": {
+            "driver": "codex-exec",
+            "harness": "codex",
+            "mode": "app-server",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/codex-exec/app-server",
+          "revision": "r1",
+          "digest": "sha-256:ab0ed284aac8d9ace6392496e57e8e25bd9a75a815bddb2bf1a3f1bea109ad52",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.codex.version-pinned",
+            "harness.codex.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        }
+      ]
+    },
+    "agy-cli": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned"
+      },
+      "routes": [
+        {
+          "route": "stream",
+          "subject": {
+            "driver": "agy-cli",
+            "harness": "agy",
+            "mode": "stream",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/agy-cli/stream",
+          "revision": "r1",
+          "digest": "sha-256:5561cb04929b1809acf243fbe20cc1b3a403fffaf6b01f3a2c5c5657f472ee69",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.agy.installed",
+            "harness.agy.version-pinned",
+            "harness.agy.model-pinned"
+          ]
+        }
+      ]
+    },
+    "opencode": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.opencode.model-pinned, operator.live-spend-consent"
+      },
+      "routes": [
+        {
+          "route": "acp",
+          "subject": {
+            "driver": "opencode",
+            "harness": "opencode",
+            "mode": "acp",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/opencode/acp",
+          "revision": "r1",
+          "digest": "sha-256:00744e5dc7f11acd7e7fb37440c5ab75b87cd6cbec240fe4b95b44f71b1ab631",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "route": "standalone",
+          "subject": {
+            "driver": "opencode",
+            "harness": "opencode",
+            "mode": "standalone",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/opencode/standalone",
+          "revision": "r1",
+          "digest": "sha-256:c87d4a9d7278776b523f64e9a691df2170dff688823998b9458da557d31dbfa6",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "route": "http",
+          "subject": {
+            "driver": "opencode",
+            "harness": "opencode",
+            "mode": "http",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/opencode/http",
+          "revision": "r1",
+          "digest": "sha-256:9f55314f9c46a6fec6e3481c19bee43286d70030e0a635416b60ee912822cd07",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "route": "free-model",
+          "subject": {
+            "driver": "opencode",
+            "harness": "opencode",
+            "mode": "free-model",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/opencode/free-model",
+          "revision": "r1",
+          "digest": "sha-256:712cde9784995eaaac6ee07f76e5cda351fd0cf862466559d9bf5a7342be4aa5",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.opencode.model-pinned",
+            "route.opencode-free-model.reachable"
+          ]
+        }
+      ]
+    },
+    "pi-rpc": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned"
+      },
+      "routes": [
+        {
+          "route": "rpc",
+          "subject": {
+            "driver": "pi-rpc",
+            "harness": "pi",
+            "mode": "rpc",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/pi-rpc/rpc",
+          "revision": "r1",
+          "digest": "sha-256:b01b08e7c897d15a4c692d7ee5370f0d38000dfaddd0bad6f26fdc7272a2ddb3",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned"
+          ]
+        },
+        {
+          "route": "json",
+          "subject": {
+            "driver": "pi-rpc",
+            "harness": "pi",
+            "mode": "json",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/pi-rpc/json",
+          "revision": "r1",
+          "digest": "sha-256:684f4c99bc57282abe878d010539f0ff4dc0ed43e00782c5d97820e99f9db7b9",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned"
+          ]
+        },
+        {
+          "route": "acp",
+          "subject": {
+            "driver": "pi-rpc",
+            "harness": "pi",
+            "mode": "acp",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/pi-rpc/acp",
+          "revision": "r1",
+          "digest": "sha-256:86575975e852d8d93aac0711731f1e24f75543d0399c3f31a787736218cbd7b3",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned",
+            "route.pi-acp.peer"
+          ]
+        }
+      ]
+    },
+    "hermes": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned"
+      },
+      "routes": [
+        {
+          "route": "acp",
+          "subject": {
+            "driver": "hermes",
+            "harness": "hermes",
+            "mode": "acp",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/hermes/acp",
+          "revision": "r1",
+          "digest": "sha-256:20a0b54abba5063bff020f7808a6415f555bf51af5034194373ba87ffc89a73f",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.hermes.installed",
+            "harness.hermes.version-pinned",
+            "harness.hermes.model-pinned"
+          ]
+        },
+        {
+          "route": "oneshot",
+          "subject": {
+            "driver": "hermes",
+            "harness": "hermes",
+            "mode": "oneshot",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/hermes/oneshot",
+          "revision": "r1",
+          "digest": "sha-256:2a936ec919fce97efa1753596cc7b5ed8a385133c3a7d154ac43f8556ff84f52",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.hermes.installed",
+            "harness.hermes.version-pinned",
+            "harness.hermes.model-pinned"
+          ]
+        }
+      ]
+    },
+    "copilot": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned"
+      },
+      "routes": [
+        {
+          "route": "json",
+          "subject": {
+            "driver": "copilot",
+            "harness": "copilot",
+            "mode": "json",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/copilot/json",
+          "revision": "r1",
+          "digest": "sha-256:7a21c16d06d68533b6ff60fa9f7b33559f44764dd22fae528688f9f68a3468f2",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.copilot.installed",
+            "harness.copilot.version-pinned",
+            "harness.copilot.model-pinned"
+          ]
+        }
+      ]
+    },
+    "acp-generic": {
+      "delivered": true,
+      "probe": {
+        "state": "unsupported",
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, route.acp-generic.peer"
+      },
+      "routes": [
+        {
+          "route": "claude-agent-acp",
+          "subject": {
+            "driver": "acp-generic",
+            "harness": "acp-peer",
+            "mode": "claude-agent-acp",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/acp-generic/claude-agent-acp",
+          "revision": "r1",
+          "digest": "sha-256:e5e575c44d30d4ccb68e62c2d929f31d1d5eb926abbaf0203ba245c60c0c42b7",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "route.acp-generic.peer"
+          ]
+        },
+        {
+          "route": "codex-acp",
+          "subject": {
+            "driver": "acp-generic",
+            "harness": "acp-peer",
+            "mode": "codex-acp",
+            "adapterVersion": "1.0.0",
+            "model": "pinned-probe-model",
+            "hostOS": "windows",
+            "policy": "probe-default",
+            "harnessVersion": "pinned-harness-version"
+          },
+          "probeId": "gate-2/acp-generic/codex-acp",
+          "revision": "r1",
+          "digest": "sha-256:9536167a4ca480416518d1e2748502b3b931bfd3caf66466a28a80bc8bae1d53",
+          "outcome": "unavailable",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "route.acp-generic.peer"
+          ]
+        }
+      ]
+    }
+  },
+  "inventory": [
+    {
+      "name": "portable",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "opencode",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "provisioned"
+    },
+    {
+      "name": "hermes",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "hermes-loader",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "hermes-validator",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "hermes-install-scanner",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "antigravity",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "antigravity-loader",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "antigravity-validator",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "pi",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "pi-loader",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "pi-validator",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "codex-native-hook",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "codex-native",
+      "implemented": false,
+      "offlineValidated": false,
+      "liveProvisioning": "not-applicable"
+    },
+    {
+      "name": "codex-portable-install",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "cursor-portable-install",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "cursor-generic-acp",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "copilot-cli-portable-install",
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
+    },
+    {
+      "name": "gemini",
+      "implemented": false,
+      "offlineValidated": false,
+      "liveProvisioning": "deferred"
+    },
+    {
+      "name": "kimi",
+      "implemented": false,
+      "offlineValidated": false,
+      "liveProvisioning": "deferred"
+    },
+    {
+      "name": "skills",
+      "implemented": false,
+      "offlineValidated": false,
+      "liveProvisioning": "deferred"
+    }
+  ],
+  "gate1Evidence": {
+    "windows": {
+      "revision": "r1",
+      "evidenceDigest": "sha-256:11c88fc6e67ea9ab94c134ce4ec8d1c0fbbd19138bb46b673894f4e87103bdbd",
+      "resultCount": 49,
+      "allPassed": true,
+      "artifact": {
+        "platform": "windows",
+        "revision": "r1",
+        "results": [
+          {
+            "id": "F1",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F2",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F3",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F4",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F5",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F6",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F7",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F8",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F9",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F10",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F11",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F12",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F13",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F14",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F15",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F16",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F17",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F18",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F19",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F20",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F21",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F22",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F23",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F24",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F25",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F26",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F27",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F28",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F29",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F30",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F31",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F32",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F33",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F34",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F35",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F36",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F37",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F38",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F39",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F40",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F41",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F42",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F43",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F44",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F45",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F46",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F47",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F48",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F49",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          }
+        ]
+      }
+    },
+    "linux": {
+      "revision": "r1",
+      "evidenceDigest": "sha-256:ea1a820f9eb7d5c8ce3a1b1ec5417eade771ca43457ac6ecd00cba331ea75c5e",
+      "resultCount": 49,
+      "allPassed": true,
+      "artifact": {
+        "platform": "linux",
+        "revision": "r1",
+        "results": [
+          {
+            "id": "F1",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F2",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F3",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F4",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F5",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F6",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F7",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F8",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F9",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F10",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F11",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F12",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F13",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F14",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F15",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F16",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F17",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F18",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F19",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F20",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F21",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F22",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F23",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F24",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F25",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F26",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F27",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F28",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F29",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F30",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F31",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F32",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F33",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F34",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F35",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F36",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F37",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F38",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F39",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F40",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F41",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F42",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F43",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F44",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F45",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F46",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F47",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F48",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          },
+          {
+            "id": "F49",
+            "outcome": "pass",
+            "selfTest": {
+              "acceptedGood": true,
+              "rejectedBad": true
+            }
+          }
+        ]
+      }
+    }
+  },
+  "aggregateUnsupported": true
+}

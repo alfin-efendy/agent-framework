@@ -17,15 +17,23 @@
     "execa": { "version": "10.2.1", "note": "Cross-platform process-spawn helper for the harness-CLI drivers (env injection, cwd, stdio control) on Windows and Linux." }
   },
   "harnesses": {
-    "$note": "Harness CLI versions. `claude` and `opencode` are pinned now because they are provisioned and version-checked by CI: `claude` supplies the offline manifest validator (`claude plugin validate`) that the hosted aggregate runs over the committed targets on both platforms, and both drive the harness-dependent loader and acceptance suites on the self-hosted Windows nightly runner. The install source is npm. `codex` stays unpinned: it is off the five-gate critical path (a separate capability-record probe) and is pinned in the phase that first provisions its lane. OQ2 tracks the fast model ids per harness.",
+    "$note": "Harness CLI versions, one slot per Phase-1 harness (claude, codex, agy, opencode, pi, hermes, copilot). `claude` and `opencode` are pinned now because they are provisioned and version-checked by CI: `claude` supplies the offline manifest validator (`claude plugin validate`) that the hosted aggregate runs over the committed targets on both platforms, and both drive the harness-dependent loader and acceptance suites on the self-hosted Windows nightly runner. The install source is npm. A `null` version is an operator input still to fill (OQ-2) and makes `harness.<h>.version-pinned` a missing GATE-2 probe prerequisite for that harness; it is never guessed.",
     "claude": { "version": "2.1.314", "package": "@anthropic-ai/claude-code", "note": "Claude Code CLI (native driver, portable loader reference, and the offline `claude plugin validate` manifest validator provisioned and version-checked in hosted CI)." },
     "opencode": { "version": "2.2.5", "package": "@opencode/cli", "note": "OpenCode CLI (ACP driver and opencode-target loader); provisioned on the self-hosted Windows nightly runner for the loader and acceptance suites." },
-    "codex": { "version": null, "note": "Codex CLI (second native-driver capability-record fixture, off the gate critical path); pinned in the phase that provisions its lane." }
+    "codex": { "version": null, "note": "Codex CLI (codex-exec driver: exec and app-server routes); slot filled by the operator when its lane is provisioned (OQ-2)." },
+    "agy": { "version": null, "note": "Antigravity CLI (agy-cli driver: stream route); slot filled by the operator when its lane is provisioned (OQ-2)." },
+    "pi": { "version": null, "note": "Pi CLI (pi-rpc driver: rpc and json routes); slot filled by the operator when its lane is provisioned (OQ-2)." },
+    "hermes": { "version": null, "note": "Hermes CLI (hermes driver: acp and oneshot routes); slot filled by the operator when its lane is provisioned (OQ-2)." },
+    "copilot": { "version": null, "note": "Copilot CLI (copilot driver: json route); slot filled by the operator when its lane is provisioned (OQ-2)." }
   },
   "models": {
-    "$note": "One cheap/fast model id per harness for the proof, pinned on the first green gate; exact ids change and are confirmed under OQ2 before any paid run.",
-    "claude": { "id": null, "note": "Fast tier for Claude Code; confirm exact id (OQ2)." },
-    "opencode": { "id": null, "note": "Fast tier for the OpenCode ACP provider; confirm exact id (OQ2)." },
-    "codex": { "id": null, "note": "Fast tier for Codex; confirm exact id (OQ2)." }
+    "$note": "One cheap capable model id per harness for the GATE-2/GATE-3 probes (the OpenCode pin is one of its no-login free models, read from the installed harness at provisioning and then fixed). Exact ids change and are an operator input confirmed under OQ-2 before any paid run; a `null` id makes `harness.<h>.model-pinned` a missing probe prerequisite for that harness and is never guessed.",
+    "claude": { "id": null, "note": "Cheap capable tier for Claude Code probes; operator input (OQ-2)." },
+    "opencode": { "id": null, "note": "A no-login free model of the OpenCode free-model route; operator input read from the installed harness (OQ-2)." },
+    "codex": { "id": null, "note": "Cheap capable tier for Codex probes; operator input (OQ-2)." },
+    "agy": { "id": null, "note": "Cheap capable tier for Antigravity probes; operator input (OQ-2)." },
+    "pi": { "id": null, "note": "Cheap capable model for Pi probes (provider-key route); operator input (OQ-2)." },
+    "hermes": { "id": null, "note": "Cheap capable model for Hermes probes (provider-key route); operator input (OQ-2)." },
+    "copilot": { "id": null, "note": "Cheap capable model for Copilot CLI probes; operator input (OQ-2)." }
   }
 }

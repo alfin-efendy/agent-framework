@@ -1,6 +1,12 @@
-// Runtime limits and registry path invariants. Protocol agreement tests exercise the concrete adapters.
+// Runtime limits and registry path invariants, plus the Wave 6/7 Round-A contract
+// (plan phase-1-wave-6-7 section 3): the route metering hoisted onto AgentDriver, the
+// observed model on a settlement, the cross-model family contract, the IPC merge
+// operation at the channel, and the Phase-1 acceptance library's anti-laundering rules.
+// Protocol agreement tests exercise the concrete adapters.
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors } from "@afw/schemas";
+import type { Grant, IpcRequestEnvelope } from "@afw/schemas";
 import {
   MAX_NESTING_DEPTH,
   PER_TREE_AGENT_CAP,
@@ -11,8 +17,33 @@ import {
   isGcProtected,
   runDir,
   runRegistryEntryPath,
+  receiveIpcRequest,
+  mergeRequestFromIpc,
+  mergeReplyFromOutcome,
+  MODEL_FAMILIES,
+  CROSS_MODEL_STAMP_FIELDS,
+  UNKNOWN_FAMILY_STAMP,
+  CROSS_MODEL_REFUSAL_PREFIX,
+  crossModelRefusalMessage,
+  admitCrossModelPair,
+  observeCrossModelReply,
+  routeEntriesFromAcpRoutes,
+  OPENCODE_ROUTES,
+  HERMES_ROUTES,
 } from "../src/index.ts";
-import type { RunLifecycle } from "../src/index.ts";
+import type {
+  RunLifecycle, AgentDriver, MeteredRoute, RouteUsageReading, Settlement, IpcRequestChannel, IpcRequestHandler,
+  ModelFamily, ModelFamilyResolver, IpcMergeParams,
+} from "../src/index.ts";
+import {
+  ACCEPTANCE_SELFTEST_FILES, acceptanceSelftestArgs, aggregatePhase1, collectLegs, CONDITIONAL, DEFERRED, MUST_DELIVER,
+  normalizeLeg, parsePhase1Pins, pinChecks, PROBE_DIMENSIONS, readPhase1Pins, redactWorkRoot, REQUIRED_REAL_LEGS,
+  toReportGate, gateEvidenceDir, printableEvidencePath, liveSpendGranted, liveSpendCheck,
+  probeLegOf, probeLegsOf, PHASE1_DRIVER_IDS,
+  type LegProvider, type Phase1Context, type Phase1Leg, type Gate2Summary, type RouteOutcome, type RouteEnumerator,
+  type LegRecord, type ProvisioningDeclaration, type ProvisioningItemId,
+} from "../../../tests/acceptance/lib/phase1.ts";
+import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 
 describe("fixed runtime limits (spec 4.1, 6.6)", () => {
   test("one nesting level, the per-tree agent cap and the pure-item limit are fixed", () => {
@@ -41,5 +72,255 @@ describe("on-disk run registry (spec 8.1, 10)", () => {
       expect(isGcProtected(s)).toBe(false);
     }
     expect(GC_PROTECTED_LIFECYCLES).toContain("awaiting-reconciliation");
+  });
+});
+
+// ---- Wave 6/7 Round-A contract ------------------------------------------------------
+
+describe("route metering is declared on AgentDriver by contract (spec 4.3, 6.3)", () => {
+  test("a driver declares metered / enforcesOutputCap / usageOf as optional AgentDriver members", async () => {
+    const reading: RouteUsageReading = { opId: "op-1", outputTokens: 7, final: true };
+    const driver: AgentDriver = {
+      id: "metered-route", version: "1", launch: "in-process",
+      metered: true, enforcesOutputCap: true,
+      usageOf: async (opId) => (opId === "op-1" ? reading : undefined),
+      capability: async () => { throw new Error("not probed"); },
+      dispatch: async () => { throw new Error("not dispatched"); },
+      cancel: async (opId) => ({ opId, cancelled: "unknown" }),
+    };
+    const route: MeteredRoute = driver; // the hoisted shape is a structural part of the seam
+    expect(route.metered).toBe(true);
+    expect(await route.usageOf?.("op-1")).toEqual(reading);
+    const { metered: _m, enforcesOutputCap: _e, usageOf: _u, ...rest } = driver;
+    const undeclared: AgentDriver = rest; // a driver that declares nothing still satisfies the seam
+    expect(undeclared.metered === true).toBe(false);
+  });
+  test("a settlement carries the transport-observed model, absent when not reported", () => {
+    const base: Settlement = { opId: "op-1", outcome: "value", value: "ok", usage: {}, sideEffect: "none", outputSource: "text", raw: {} };
+    const observed: Settlement = { ...base, observedModel: "transport-reported-model" };
+    expect(base.observedModel).toBeUndefined();
+    expect(observed.observedModel).toBe("transport-reported-model");
+  });
+});
+
+describe("the cross-model family contract (spec 11)", () => {
+  const families: Record<string, ModelFamily> = { "tier-strong": "anthropic", "tier-fast": "anthropic", "tier-wide": "alibaba" };
+  const models: Record<string, ModelFamily> = { "observed-a": "anthropic", "observed-b": "alibaba" };
+  const resolver: ModelFamilyResolver = {
+    familyOfLabel: (label) => families[label],
+    familyOfObservedModel: (model) => models[model],
+  };
+  test("pre-dispatch: unknown and same-family pairs are refused, distinct known families admitted", () => {
+    expect(admitCrossModelPair(resolver, "tier-strong", "tier-wide")).toEqual({ admitted: true, family: "anthropic", peerFamily: "alibaba" });
+    expect(admitCrossModelPair(resolver, "tier-strong", "tier-fast")).toEqual({ admitted: false, refusal: "same-model-family" });
+    expect(admitCrossModelPair(resolver, "tier-strong", "unknown-label")).toEqual({ admitted: false, refusal: "missing-model-family" });
+    // A resolver that leaks an out-of-vocabulary family is treated as unknown, never compared by spelling.
+    const leaky: ModelFamilyResolver = { familyOfLabel: (l) => (l === "x" ? ("custom" as ModelFamily) : "anthropic"), familyOfObservedModel: () => undefined };
+    expect(admitCrossModelPair(leaky, "x", "y")).toEqual({ admitted: false, refusal: "missing-model-family" });
+  });
+  test("post-settlement: the observed (never requested) model decides; absent or unknown is refused", () => {
+    expect(observeCrossModelReply(resolver, "anthropic", "observed-a")).toEqual({
+      stamp: { __resolvedFamily: "anthropic", __observedFamily: "anthropic", __observedModel: "observed-a" } });
+    expect(observeCrossModelReply(resolver, "anthropic", "observed-b").refusal).toBe("observed-family-mismatch");
+    expect(observeCrossModelReply(resolver, "anthropic", undefined)).toEqual({
+      stamp: { __resolvedFamily: "anthropic", __observedFamily: UNKNOWN_FAMILY_STAMP }, refusal: "observed-family-unknown" });
+    expect(observeCrossModelReply(resolver, "anthropic", "never-seen").refusal).toBe("observed-family-unknown");
+  });
+  test("the stamp field names and the refusal prefix are the pattern library's", () => {
+    expect(CROSS_MODEL_STAMP_FIELDS).toEqual({ resolvedFamily: "__resolvedFamily", observedFamily: "__observedFamily", observedModel: "__observedModel" });
+    expect(crossModelRefusalMessage("same-model-family")).toBe("cross-model:same-model-family");
+    expect(CROSS_MODEL_REFUSAL_PREFIX).toBe("cross-model:");
+    expect(MODEL_FAMILIES).toContain("anthropic");
+    expect(MODEL_FAMILIES).toContain("openai");
+  });
+});
+
+describe("the IPC merge operation at the authenticated channel (spec 7.3 step 5)", () => {
+  const grant: Grant = { level: "workspace-write", tools: { allow: [], deny: [] }, network: "off" };
+  const params: IpcMergeParams = { runId: "run-1", commitIds: ["a".repeat(40), "b".repeat(40)], destination: "integration", expectedIntegrationBase: "c".repeat(40) };
+  function frame(op: IpcRequestEnvelope["op"], body: unknown) {
+    return encodeIpcFrame({ protocol: IPC_PROTOCOL, id: "m1", op, params: body });
+  }
+  function channel(overrides: Partial<IpcRequestChannel>): IpcRequestChannel {
+    return { peer: { sameUser: true, user: "local" }, verify: async () => ({ kind: "owner", runId: "run-1", grant }),
+      prepareHandoff: async () => undefined, send: async () => {}, ...overrides };
+  }
+  test("an owner of the run with well-formed params reaches the handler; anything else is refused before it", async () => {
+    const seen: unknown[] = [];
+    const handler: IpcRequestHandler = async (req) => {
+      seen.push(req.params);
+      return { protocol: IPC_PROTOCOL, id: req.id, ok: true, result: { merged: false, code: "merge-unverified", reason: "not yet" } };
+    };
+    expect(decodeIpcFrame(await receiveIpcRequest(frame("merge", params), channel({}), handler))).toMatchObject({ ok: true });
+    expect(seen).toEqual([params]);
+    const malformed = decodeIpcFrame(await receiveIpcRequest(frame("merge", { ...params, commitIds: [] }), channel({}), handler));
+    expect(malformed).toMatchObject({ ok: false, error: { code: "invalid-merge-request" } });
+    const otherRun = decodeIpcFrame(await receiveIpcRequest(frame("merge", { ...params, runId: "run-2" }), channel({}), handler));
+    expect(otherRun).toMatchObject({ ok: false, error: { code: "unauthorized" } });
+    const creator = channel({ verify: async () => ({ kind: "creator", grant }) });
+    expect(decodeIpcFrame(await receiveIpcRequest(frame("merge", params), creator, handler))).toMatchObject({ ok: false, error: { code: "unauthorized" } });
+    expect(seen.length).toBe(1);
+  });
+  test("the params map onto the commit service; a refusal never widens to a merge", () => {
+    expect(mergeRequestFromIpc(params)).toEqual({ integrationBase: "c".repeat(40), destination: "integration", commits: params.commitIds });
+    expect(mergeReplyFromOutcome({ merged: false, reason: "moved" })).toEqual({ merged: false, code: "merge-unverified", reason: "moved" });
+    expect(mergeReplyFromOutcome({ merged: false, reason: "moved", code: "merge-destination-moved" }).merged).toBe(false);
+    expect(mergeReplyFromOutcome({ merged: true, destination: "refs/heads/integration", commit: "d".repeat(40) }))
+      .toEqual({ merged: true, destination: "refs/heads/integration", commit: "d".repeat(40) });
+  });
+});
+
+describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () => {
+  const realPass = (name: string): Phase1Leg => ({ name, kind: "real", outcome: "pass" });
+  const allRealPass = () => REQUIRED_REAL_LEGS.map(realPass);
+
+  test("GATE-3 passes only when every required real leg passes", () => {
+    expect(aggregatePhase1("GATE-3", allRealPass()).outcome).toBe("pass");
+    const missing = aggregatePhase1("GATE-3", allRealPass().filter((l) => l.name !== "exact-two-commit-merge"));
+    expect(missing.outcome).toBe("fail");
+    expect(missing.legs.find((l) => l.name === "exact-two-commit-merge")).toMatchObject({ kind: "real", outcome: "fail" });
+  });
+  test("a rehearsal or self-test offered as a required real leg is never counted as real", () => {
+    for (const kind of ["rehearsal", "self-test", "deliverable"] as const) {
+      const legs = allRealPass().map((l) => (l.name === "writers-two-harnesses" ? { ...l, kind } : l));
+      const result = aggregatePhase1("GATE-3", legs);
+      expect(result.outcome).toBe("fail");
+      expect(result.legs.find((l) => l.name === "writers-two-harnesses")).toMatchObject({ kind: "real", outcome: "fail" });
+    }
+    // Extra passing rehearsals never lift a withheld real leg.
+    const withheld = allRealPass().map((l) => (l.name === "git-admin-denied"
+      ? { ...l, outcome: "unsupported" as const, prerequisites: ["os.worker-sids", "os.worker-accounts"] as const } : l));
+    const result = aggregatePhase1("GATE-3", [...withheld, { name: "commit-service-rehearsal", kind: "rehearsal", outcome: "pass" }]);
+    expect(result.outcome).toBe("unsupported");
+    expect(result.legs.find((l) => l.name === "git-admin-denied")?.prerequisites).toEqual(["os.worker-accounts", "os.worker-sids"]);
+  });
+  test("an unsupported leg must be real, in-vocabulary and undeclared; otherwise it fails", () => {
+    expect(normalizeLeg({ name: "r", kind: "rehearsal", outcome: "unsupported", prerequisites: ["os.worker-sids"] }).outcome).toBe("fail");
+    expect(normalizeLeg({ name: "r", kind: "real", outcome: "unsupported" }).outcome).toBe("fail");
+    expect(normalizeLeg({ name: "r", kind: "real", outcome: "unsupported", prerequisites: ["creator not implemented" as never] }).outcome).toBe("fail");
+    const declared = normalizeLeg({ name: "r", kind: "real", outcome: "unsupported", prerequisites: ["harness.claude.installed"] },
+      { items: [], harnesses: ["claude"] });
+    expect(declared).toMatchObject({ outcome: "fail", prerequisites: ["harness.claude.installed"] });
+    expect(declared.reason).toContain("regression");
+    const honest = normalizeLeg({ name: "r", kind: "real", outcome: "unsupported", prerequisites: ["harness.agy.installed"] }, { items: [], harnesses: ["claude"] });
+    expect(honest).toEqual({ name: "r", kind: "real", outcome: "unsupported", reason: "missing prerequisites: harness.agy.installed", prerequisites: ["harness.agy.installed"] });
+    expect(normalizeLeg({ name: "r", kind: "real", outcome: "pass", prerequisites: ["os.worker-sids"] }).outcome).toBe("fail");
+    expect(() => normalizeLeg({ name: "Bad Name", kind: "real", outcome: "pass" })).toThrow();
+  });
+  test("GATE-1 is never withheld and a duplicated leg fails", () => {
+    const gate1 = aggregatePhase1("GATE-1", [realPass("fixtures-windows"),
+      { name: "fixtures-linux", kind: "real", outcome: "unsupported", prerequisites: ["os.windows-host"] }]);
+    expect(gate1.outcome).toBe("fail");
+    const twice = aggregatePhase1("GATE-1", [realPass("fixtures-windows"), realPass("fixtures-linux"), realPass("fixtures-linux")]);
+    expect(twice.outcome).toBe("fail");
+  });
+  test("an aggregated gate drops into the report and validates with the full schema", () => {
+    const report = structuredClone(unsupportedExemplar) as Record<string, any>;
+    const gate3 = report.gates.find((g: { id: string }) => g.id === "GATE-3");
+    const result = aggregatePhase1("GATE-3", gate3.legs as Phase1Leg[]);
+    report.gates[report.gates.indexOf(gate3)] = toReportGate(result);
+    const { independentVerification, evidenceDigest: _old, ...evidence } = report;
+    const digest = evidenceDigest(evidence);
+    const signed = { ...report, evidenceDigest: digest, independentVerification: { ...independentVerification, boundEvidenceDigest: digest } };
+    const validation = validate("gate-report", signed);
+    expect(formatErrors(validation.errors)).toBe("no errors");
+    expect(result.outcome).toBe("unsupported");
+  });
+  test("a leg provider that throws, yields nothing or yields another kind fails, with the work root redacted", async () => {
+    const workRoot = path.resolve("synthetic-work-root");
+    const ctx = { workRoot, declaration: { items: [], harnesses: [] } } as unknown as Phase1Context;
+    const providers: LegProvider[] = [
+      { gate: "GATE-3", kind: "real", name: "cross-run-denials", provide: async () => { throw new Error(`cannot open ${workRoot}/runs/x`); } },
+      { gate: "GATE-3", kind: "real", name: "git-admin-denied", provide: async () => [] },
+      { gate: "GATE-3", kind: "real", name: "negative-writers", provide: async () => [{ name: "negative-writers", kind: "rehearsal", outcome: "pass" }] },
+      { gate: "GATE-2", kind: "real", name: "registry", provide: async () => [realPass("registry")] },
+    ];
+    const legs = await collectLegs("GATE-3", providers, ctx);
+    expect(legs.map((l) => [l.name, l.kind, l.outcome])).toEqual([
+      ["cross-run-denials", "real", "fail"], ["git-admin-denied", "real", "fail"], ["negative-writers", "real", "fail"],
+    ]);
+    expect(legs[0]!.reason).toContain("<AFW_WORK_ROOT>/runs/x");
+    expect(legs[0]!.reason).not.toContain(workRoot);
+    expect(redactWorkRoot(`a ${workRoot} b`, workRoot)).toBe("a <AFW_WORK_ROOT> b");
+  });
+  test("the dimensions are exactly the probe report's fifteen", () => {
+    const schema = loadSchema("probe-report") as { $defs: { dimensions: { required: string[] } } };
+    expect([...PROBE_DIMENSIONS] as string[]).toEqual(schema.$defs.dimensions.required);
+  });
+  test("pins: all seven harness and model slots exist; model ids stay operator inputs (null)", () => {
+    const pins = readPhase1Pins(path.resolve(import.meta.dir, "..", "..", ".."));
+    expect(Object.keys(pins.harnesses)).toEqual(["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot"]);
+    for (const harness of ["agy", "pi", "hermes", "copilot", "codex"] as const) expect(pins.harnesses[harness]).toBeNull();
+    expect(Object.values(pins.models).every((id) => id === null)).toBe(true);
+    const missing = pinChecks(pins).filter((c) => !c.present).map((c) => c.id);
+    expect(missing).toContain("harness.copilot.model-pinned");
+    expect(missing).not.toContain("harness.claude.version-pinned");
+    expect(() => parsePhase1Pins({ harnesses: {}, models: {} })).toThrow();
+  });
+  test("route enumeration: built from the shipped AcpRoute tables, primary first, table order kept", () => {
+    const opencode = routeEntriesFromAcpRoutes({ driver: "opencode", adapterVersion: "1.0.0", harness: "opencode" }, OPENCODE_ROUTES);
+    expect(opencode.map((e) => [e.route, e.primary])).toEqual([
+      ["opencode-acp", true], ["opencode-standalone", false], ["opencode-http", false], ["opencode-free-model", false]]);
+    expect(opencode[0]!.subject).toEqual({ driver: "opencode", harness: "opencode", mode: "opencode-acp", adapterVersion: "1.0.0" });
+    const hermes = routeEntriesFromAcpRoutes({ driver: "hermes", adapterVersion: "1.0.0", harness: "hermes" }, HERMES_ROUTES);
+    expect(hermes.map((e) => e.route)).toEqual(["hermes-acp", "hermes-oneshot"]);
+    // A primary listed later in the table is moved first; the fallbacks keep their order.
+    const shuffled = [OPENCODE_ROUTES[1]!, OPENCODE_ROUTES[0]!, OPENCODE_ROUTES[2]!];
+    expect(routeEntriesFromAcpRoutes({ driver: "opencode", adapterVersion: "1", harness: "opencode" }, shuffled).map((e) => e.route))
+      .toEqual(["opencode-acp", "opencode-standalone", "opencode-http"]);
+    expect(() => routeEntriesFromAcpRoutes({ driver: "opencode", adapterVersion: "1", harness: "opencode" }, OPENCODE_ROUTES.slice(1))).toThrow("exactly one primary");
+    const enumerator: RouteEnumerator = { listRoutes: (driver) => (driver === "opencode" ? opencode : driver === "hermes" ? hermes : []) };
+    const ctx = { routes: enumerator } as Partial<Phase1Context>;
+    expect(ctx.routes?.listRoutes("hermes").length).toBe(2);
+  });
+  test("probe legs of a summary come from the one rule; the normalizer leaves every rule output unchanged", () => {
+    const subject = (driver: string, harness: string, mode: string) =>
+      ({ driver, harness, mode, adapterVersion: "1", model: "m", hostOS: "windows", policy: "p", harnessVersion: "v" });
+    const outcome = (driver: string, harness: string, route: string, primary: boolean, o: RouteOutcome["outcome"], prerequisites?: ProvisioningItemId[]) =>
+      ({ driver, route, primary, subject: subject(driver, harness, route), probeId: `${driver}/${route}`, revision: "r", digest: "sha-256:" + "0".repeat(64),
+        outcome: o, ...(prerequisites ? { prerequisites } : {}), report: {} as never, reportPath: `${driver}/${route}.json` }) as RouteOutcome;
+    const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map((driver) => [driver, { driver, delivered: true, routes: [] as RouteOutcome[] }])) as unknown as Gate2Summary["drivers"];
+    (drivers["claude-cli"].routes as RouteOutcome[]).push(outcome("claude-cli", "claude", "stream", true, "unavailable", ["operator.live-spend-consent"]));
+    (drivers["agy-cli"].routes as RouteOutcome[]).push(outcome("agy-cli", "agy", "stream", true, "unavailable", ["harness.agy.installed"]));
+    (drivers["opencode"].routes as RouteOutcome[]).push(outcome("opencode", "opencode", "opencode-acp", true, "exercised"));
+    (drivers["copilot"].routes as RouteOutcome[]).push(outcome("copilot", "copilot", "json", true, "unavailable", ["os.worker-sids", "harness.copilot.installed"]));
+    const declaration: ProvisioningDeclaration = { items: [], harnesses: ["claude", "opencode"] };
+    const legs = probeLegsOf({ drivers }, declaration, (route) => route.driver !== "opencode" || route.outcome === "exercised");
+    expect(legs.map((l) => [l.name, l.outcome])).toEqual([
+      ["probe:claude-cli/stream", "unsupported"], ["probe:agy-cli/stream", "pass"],
+      ["probe:opencode/opencode-acp", "pass"], ["probe:copilot/json", "unsupported"]]);
+    // Bad evidence on the exercised route fails its leg.
+    expect(probeLegsOf({ drivers }, declaration, (route) => route.driver !== "opencode").find((l) => l.name === "probe:opencode/opencode-acp")?.outcome).toBe("fail");
+    // The acceptance normalizer agrees with the rule on every branch (same regression semantics).
+    const route = (o: RouteOutcome["outcome"], prerequisites?: ProvisioningItemId[], harness = "claude", driver = "claude-cli") =>
+      ({ route: "stream", outcome: o, ...(prerequisites ? { prerequisites } : {}), subject: { driver, harness } });
+    const outputs: LegRecord[] = [];
+    for (const d of [{ items: [], harnesses: [] }, declaration, { items: ["os.worker-sids"], harnesses: [] }] as ProvisioningDeclaration[]) {
+      for (const ok of [true, false]) {
+        for (const r of [route("exercised"), route("failed"), route("failed", ["harness.claude.installed"]), route("unavailable", ["operator.live-spend-consent"]),
+          route("unavailable", ["harness.claude.model-pinned"]), route("unavailable", ["os.worker-sids"], "agy", "agy-cli"), route("unavailable", ["harness.agy.auth"], "agy", "agy-cli"),
+          route("unavailable", ["route.acp-generic.peer"], "some-agent", "acp-generic"), route("unavailable")]) {
+          const leg = probeLegOf(r, d, ok);
+          outputs.push(leg);
+          expect(normalizeLeg(leg, d)).toEqual(leg);
+        }
+      }
+    }
+    expect(new Set(outputs.map((l) => l.outcome))).toEqual(new Set(["pass", "fail", "unsupported"]));
+  });
+  test("inventory classes, live-spend consent, evidence layout and the self-test file list", () => {
+    expect([...CONDITIONAL]).toEqual(["codex-native"]);
+    expect([...DEFERRED]).toEqual(["gemini", "kimi", "skills"]);
+    expect(MUST_DELIVER.length).toBe(17);
+    expect(liveSpendGranted({})).toBe(false);
+    expect(liveSpendGranted({ AFW_ACCEPTANCE_LIVE_MODELS: "1" })).toBe(true);
+    expect(liveSpendCheck(false)).toMatchObject({ id: "operator.live-spend-consent", present: false });
+    expect(gateEvidenceDir("gate-2", "abc123")).toBe("suites/gate-2/abc123");
+    expect(() => gateEvidenceDir("gate-3", "../escape")).toThrow();
+    expect(printableEvidencePath("suites/gate-2/abc/report.json")).toBe("<AFW_WORK_ROOT>/suites/gate-2/abc/report.json");
+    expect(ACCEPTANCE_SELFTEST_FILES).toContain("tests/acceptance/offline-selftest.test.ts");
+    expect(ACCEPTANCE_SELFTEST_FILES.every((f) => f.startsWith("tests/acceptance/") && f.endsWith("-selftest.test.ts"))).toBe(true);
+    expect(acceptanceSelftestArgs(["tests/acceptance/offline-selftest.test.ts"]))
+      .toEqual(["test", "--path-ignore-patterns=**/node_modules/**", "./tests/acceptance/offline-selftest.test.ts"]);
   });
 });

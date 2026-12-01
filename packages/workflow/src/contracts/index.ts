@@ -56,14 +56,42 @@ export type {
   PublishOutcome,
   MergeRequest,
   MergeOutcome,
+  MergeRefusalCode,
 } from "./commit-service.ts";
+
+// The cross-model family contract (spec 11): resolver interface, closed vocabulary,
+// trusted reply stamp fields, refusal codes and the two shared decision rules.
+export {
+  MODEL_FAMILIES,
+  isModelFamily,
+  CROSS_MODEL_STAMP_FIELDS,
+  UNKNOWN_FAMILY_STAMP,
+  CROSS_MODEL_REFUSAL_PREFIX,
+  CROSS_MODEL_REFUSALS,
+  crossModelRefusalMessage,
+  admitCrossModelPair,
+  observeCrossModelReply,
+} from "./model-family.ts";
+// GATE-2 route enumeration: the builder from the shipped `AcpRoute` table shape.
+export { routeEntriesFromAcpRoutes, checkRouteList, ROUTE_NAME_PATTERN } from "./route-enumeration.ts";
+export type { RouteEntry, RouteEnumerator, RouteSubjectBase } from "./route-enumeration.ts";
+
+export type {
+  ModelFamily,
+  ModelFamilyResolver,
+  CrossModelStamp,
+  CrossModelRefusal,
+  CrossModelAdmission,
+  CrossModelObservation,
+} from "./model-family.ts";
 
 // The redaction boundary: the canonical `Redactor` lives in `@afw/compaction`
 // (spec §13.1); wave-2 write sites import it directly from there.
 
 // The authenticated local control channel (IPC).
-export { receiveIpcRequest } from "./ipc.ts";
+export { receiveIpcRequest, mergeRequestFromIpc, mergeReplyFromOutcome } from "./ipc.ts";
 export type {
+  IpcMergeParams, IpcMergeReply, IpcMergeRefusalCode,
   IpcPresentation, IpcAuthority, IpcVerification, IpcRequestChannel, IpcRequestContext,
   AddressableIpcTransport,
   IpcClientTransport,

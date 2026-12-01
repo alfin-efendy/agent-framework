@@ -13,7 +13,7 @@
 
 import { createHash } from "node:crypto";
 import { budgetStateError } from "./budget-state.ts";
-import { gate1EvidenceError, routeEvidenceError } from "./evidence.ts";
+import { phase1ReportError, routeEvidenceError } from "./evidence.ts";
 import type { JournalRecord } from "./types.ts";
 import { compileAuthorValidator } from "./author-validator.ts";
 import type { ErrorObject } from "ajv";
@@ -124,7 +124,7 @@ export function validate(schemaId: SchemaKey, instance: unknown): ValidationResu
     extra = catalogUniquenessErrors(instance);
   }
   if (key === "probe-report" || key === "gate-report") {
-    const error = key === "probe-report" ? routeEvidenceError(instance) : gate1EvidenceError(instance);
+    const error = key === "probe-report" ? routeEvidenceError(instance) : phase1ReportError(instance);
     if (error) extra.push(syntheticError("evidenceBinding", "", error));
   }
   if (key === "budget") {
@@ -153,6 +153,38 @@ export function validate(schemaId: SchemaKey, instance: unknown): ValidationResu
     }
   }
   return { ok: extra.length === 0, errors: extra };
+}
+
+/**
+ * Validate an UNSIGNED Phase-1 gate-report candidate: the report minus its
+ * independent review (the two-pass sign-off writes the candidate first and adds the
+ * review at `--finalize`). Every structural and semantic rule of the final report
+ * applies, including the recomputed evidence digest; only the review is replaced by
+ * a well-formed placeholder bound to the candidate's own revision and digest. A
+ * candidate that already carries a review, or is not a Phase-1 report, is refused.
+ */
+export function validateGateReportCandidate(candidate: unknown): ValidationResult {
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+    return { ok: false, errors: [syntheticError("candidate", "", "the gate-report candidate must be a JSON object")] };
+  }
+  const record = candidate as Record<string, unknown>;
+  if ("independentVerification" in record) {
+    return { ok: false, errors: [syntheticError("candidate", "/independentVerification", "an unsigned candidate carries no review")] };
+  }
+  if (record["phase"] !== "phase-1") {
+    return { ok: false, errors: [syntheticError("candidate", "/phase", "only a Phase-1 report is signed in two passes")] };
+  }
+  const placeholder = {
+    reviewerModelFamily: "google",
+    observedReviewerIdentity: "unsigned-candidate",
+    observedReviewerFamily: "google",
+    producerIdentity: "unsigned-candidate",
+    producerFamilies: ["anthropic"],
+    verdict: "fail",
+    boundRevision: record["revision"],
+    boundEvidenceDigest: record["evidenceDigest"],
+  };
+  return validate("gate-report", { ...record, independentVerification: placeholder });
 }
 
 /** Human-readable one-line summary of validation errors, for diagnostics. */

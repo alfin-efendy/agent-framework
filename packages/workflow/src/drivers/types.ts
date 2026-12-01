@@ -184,6 +184,15 @@ export interface Settlement {
   /** The result-tool receipt, required when `outputSource` is `result-tool`. */
   readonly resultToolReceipt?: ResultToolReceipt;
 
+  /**
+   * The model id the TRANSPORT itself reported for this turn (its init, session or
+   * terminal evidence), never an echo of `DispatchRequest.model`. Absent when the
+   * transport reported nothing. The supervisor resolves its family through the
+   * trusted `ModelFamilyResolver` to stamp the delivered reply and to refuse a
+   * cross-model acceptance whose observed family differs (spec section 11).
+   */
+  readonly observedModel?: string;
+
   /** The raw driver payload, retained for diagnostics. */
   readonly raw: unknown;
 }
@@ -234,12 +243,37 @@ export interface DriverContext extends DispatchContext {
 /** A capability record, re-exported through the capability module. */
 import type { CapabilityRecord } from "@afw/schemas";
 
+/** The route's trusted cumulative output-token reading for one operation (spec 6.3). */
+export interface RouteUsageReading {
+  readonly opId: string;
+  readonly outputTokens: number;
+  /** True only for the route's terminal (final) cumulative count for the operation. */
+  readonly final: boolean;
+}
+
+/**
+ * The optional metering capability a driver (route) declares by contract (spec 4.3,
+ * 6.3, 6.4). A driver that declares nothing keeps the unmetered, cap-refusing
+ * behaviour: its usage-less settlement charges nothing and a per-call cap is refused
+ * before dispatch. A metered route's usage-less settlement is telemetry LOSS (the
+ * source faults until a verified final reading recovers it), never zero.
+ */
+export interface MeteredRoute {
+  /** The route reports a numeric cumulative `usage.outputTokens` on every terminal settlement. */
+  readonly metered?: boolean;
+  /** The route enforces the per-call output cap carried on the wire as `DispatchRequest.outputCap`. */
+  readonly enforcesOutputCap?: boolean;
+  /** Look up the route's trusted cumulative reading for one operation (telemetry recovery, spec 6.3). */
+  usageOf?(opId: string): Promise<RouteUsageReading | undefined>;
+}
+
 /**
  * The seam between the supervisor and one agent harness. `capability()` is
  * probed, never filled from documentation; `dispatch()` runs one `agent()` call;
- * `cancel()` requests cancellation of an in-flight operation.
+ * `cancel()` requests cancellation of an in-flight operation. The optional
+ * `MeteredRoute` members declare the route's metering by contract.
  */
-export interface AgentDriver {
+export interface AgentDriver extends MeteredRoute {
   readonly requiresFencedCapture?: boolean;
   preflight?(req: DispatchRequest, ctx?: DriverContext): ErrorEnvelope | undefined;
   readonly routeIdentity?: RouteIdentity | undefined;

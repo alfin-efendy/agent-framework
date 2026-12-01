@@ -26,5 +26,27 @@ export type { ProbeReport } from "./generated/probe-report.ts";
 export type { HarnessToolsRegistry } from "./generated/harness-tools-registry.ts";
 
 import type { GateReport } from "./generated/gate-report.ts";
+import type { ProbeReport } from "./generated/probe-report.ts";
 export type Phase0GateReport = Extract<GateReport, { checks: unknown }>;
 export type Phase1GateReport = Exclude<GateReport, Phase0GateReport>;
+
+// Named views of the Phase-1 report parts, derived from the root type so no
+// file-scoped generated helper name is re-exported.
+/** One Phase-1 gate result (GATE-1..GATE-3) as the report carries it. */
+export type Phase1Gate = Phase1GateReport["gates"][number];
+/** One kinded leg of a Phase-1 gate. */
+export type Phase1GateLeg = Phase1Gate["legs"][number];
+/** One driver-inventory entry (delivery + derived probe state + linked routes). */
+export type Phase1DriverOutcome = Phase1GateReport["drivers"]["claude-cli"];
+/** One driver route entry linked to its probe report. */
+export type Phase1DriverRoute = Phase1DriverOutcome["routes"][number];
+/** One emitter/validator inventory item. */
+export type Phase1InventoryItem = Phase1GateReport["inventory"][number];
+/** One platform's revision-bound GATE-1 fixture evidence (the `run.ts --evidence-out` object). */
+export type Phase1FixtureEvidence = Phase1GateReport["gate1Evidence"]["windows"];
+/** The Phase-1 independent cross-model verification record. */
+export type Phase1ReviewRecord = Extract<GateReport["independentVerification"], { producerFamilies: unknown }>;
+/** The concrete route tuple a probe report is keyed by. */
+export type ProbeSubject = ProbeReport["subject"];
+/** One bound control receipt of an exercised probe report. */
+export type ProbeReceipt = Extract<ProbeReport, { outcome: "exercised" }>["receipts"][number];

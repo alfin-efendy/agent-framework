@@ -1,0 +1,41 @@
+// Route enumeration for GATE-2 (plan phase-1-wave-6-7 section 5): every row is
+// enumerated from a driver's SHIPPED route table, so no route can be skipped
+// silently. The `RouteEnumerator` interface and its validator live in `@afw/schemas`;
+// the driver owner exports the concrete enumerator built from its own tables, and
+// the composition root injects it into the GATE-2 engine.
+//
+// The one shipped route-table shape `@afw/workflow` already exports is `AcpRoute`
+// (`OPENCODE_ROUTES`, `HERMES_ROUTES`); `routeEntriesFromAcpRoutes` builds the entries
+// from it. The native routes (Claude Code, Codex, Antigravity) and the Pi and Copilot
+// CLI modes have no exported table shape, so their entries are built directly as
+// `RouteEntry` values (driver, harness, mode, adapter version, primary first) and
+// checked with `checkRouteList`.
+
+import { checkRouteList, ROUTE_NAME_PATTERN } from "@afw/schemas";
+import type { Phase1DriverId, RouteEntry } from "@afw/schemas";
+import type { AcpRoute } from "../drivers/acp-generic.ts";
+
+export { checkRouteList, ROUTE_NAME_PATTERN };
+export type { RouteEntry, RouteEnumerator, RouteSubjectBase } from "@afw/schemas";
+
+/**
+ * Build a driver's route entries from its shipped `AcpRoute` table. The route name is
+ * the table's `name`, the subject mode is the route name (as the ACP capability
+ * template records it), the single `primary` route is listed first and the named
+ * fallbacks keep their table order. Throws when the table has no single primary or a
+ * name is not a route-table name.
+ */
+export function routeEntriesFromAcpRoutes(
+  identity: { readonly driver: Phase1DriverId; readonly adapterVersion: string; readonly harness: string },
+  routes: readonly AcpRoute[],
+): readonly RouteEntry[] {
+  const primaries = routes.filter((route) => route.primary === true);
+  if (primaries.length !== 1) throw new Error(`driver ${identity.driver} route table must have exactly one primary route`);
+  const ordered = [primaries[0]!, ...routes.filter((route) => route.primary !== true)];
+  const entries = ordered.map((route): RouteEntry => ({
+    route: route.name,
+    primary: route.primary === true,
+    subject: { driver: identity.driver, harness: identity.harness, mode: route.name, adapterVersion: identity.adapterVersion },
+  }));
+  return checkRouteList(identity.driver, entries);
+}

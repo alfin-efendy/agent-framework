@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "GateReport",
-  "description": "Validates gate-report.json (sections 15.4, 16): a phase-discriminated union. The Phase-0 shape (five checks G-A..G-E) is preserved unchanged, and a Phase-1 shape is added requiring exactly GATE-1..GATE-3, the driver inventory (the eight delivery/probe outcomes), the emitter/validator inventory with per-item implementation/offline-validation/live-provisioning status, revision-bound Windows and Linux GATE-1 fixture evidence, the aggregate unsupported exit, and the independent cross-model verification record. The gate runner additionally enforces revision/digest freshness, reviewer independence and the verdict; loosening the schema generically is not permitted.",
+  "description": "Validates gate-report.json (sections 15.4, 16): a phase-discriminated union. The Phase-0 shape (five checks G-A..G-E) is preserved unchanged, and a Phase-1 shape is added requiring exactly GATE-1..GATE-3 (each built from kinded legs: only a real leg may be unsupported, and only with provisioning-vocabulary prerequisites), the driver inventory (the eight delivery/probe outcomes, each linked to its route probe reports), the emitter/validator inventory with per-item implementation/offline-validation/live-provisioning status, revision-bound Windows and Linux GATE-1 fixture evidence, the aggregate unsupported exit, and the independent cross-model verification record (closed model-family vocabulary; the reviewer family equals the family resolved from its observed identity and is outside the producer family set). The gate runner additionally enforces revision/digest freshness, the resolver-observed reviewer identity and the verdict; loosening the schema generically is not permitted.",
   "type": "object",
   "required": [
     "revision",
@@ -32,11 +32,34 @@
       "type": "object",
       "description": "The pinned versions and model ids used (from scripts/pins.json)."
     },
-    "independentVerification": { "$ref": "#/$defs/independentVerification" }
+    "independentVerification": {
+      "anyOf": [
+        { "$ref": "#/$defs/independentVerification" },
+        { "$ref": "#/$defs/phase1Verification" }
+      ],
+      "description": "The independent cross-model verification record; which shape applies is fixed by the report phase (the Phase-0 record is unchanged)."
+    }
   },
   "oneOf": [
     { "$ref": "#/$defs/phase0" },
     { "$ref": "#/$defs/phase1" }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": { "phase": { "const": "phase-1" } },
+        "required": ["phase"]
+      },
+      "then": {
+        "type": "object",
+        "properties": { "independentVerification": { "$ref": "#/$defs/phase1Verification" } }
+      },
+      "else": {
+        "type": "object",
+        "properties": { "independentVerification": { "$ref": "#/$defs/independentVerification" } }
+      }
+    }
   ],
   "unevaluatedProperties": false,
   "$defs": {
@@ -138,6 +161,10 @@
         "phase": {
           "const": "phase-1",
           "description": "The Phase-1 discriminator."
+        },
+        "evidenceDigest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "The digest over the report minus evidenceDigest and independentVerification; recomputed by the semantic check."
         },
         "gates": {
           "type": "array",
@@ -463,15 +490,25 @@
     },
     "phase1Gate": {
       "type": "object",
-      "required": ["id", "outcome", "evidenceLevel"],
+      "required": ["id", "outcome", "evidenceLevel", "legs"],
       "properties": {
         "id": { "type": "string", "enum": ["GATE-1", "GATE-2", "GATE-3"] },
-        "outcome": { "type": "string", "enum": ["pass", "fail", "unsupported"] },
+        "outcome": {
+          "type": "string",
+          "enum": ["pass", "fail", "unsupported"],
+          "description": "The aggregate of the gate's legs (fail > unsupported > pass); the semantic check recomputes it."
+        },
         "evidenceLevel": { "type": "string", "enum": ["local-verified", "remote-verified"] },
         "reason": {
           "type": "string",
           "minLength": 1,
           "description": "The named external prerequisite; required when outcome is unsupported (exit 3)."
+        },
+        "legs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/phase1Leg" },
+          "description": "The gate's legs. Every required leg of the gate occurs exactly once with its required kind; leg names are unique within the gate."
         }
       },
       "allOf": [
@@ -482,13 +519,56 @@
       ],
       "unevaluatedProperties": false
     },
+    "phase1Leg": {
+      "type": "object",
+      "required": ["name", "kind", "outcome"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9:/._-]*$",
+          "description": "A short, stable leg name, unique within its gate."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["real", "rehearsal", "deliverable", "self-test"],
+          "description": "real: the spec's mechanism on the designated runner; rehearsal: an offline stand-in that never satisfies a real leg; deliverable: code exists and works offline; self-test: the evaluator rejects a known-bad input."
+        },
+        "outcome": { "type": "string", "enum": ["pass", "fail", "unsupported"] },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A one-line human reason for a fail or unsupported outcome."
+        },
+        "prerequisites": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/provisioningItem" },
+          "description": "The missing provisioning items, in canonical vocabulary order."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "outcome": { "const": "unsupported" } }, "required": ["outcome"] },
+          "then": {
+            "properties": { "kind": { "const": "real" }, "prerequisites": true },
+            "required": ["kind", "prerequisites"]
+          }
+        },
+        {
+          "if": { "properties": { "outcome": { "const": "pass" } }, "required": ["outcome"] },
+          "then": { "not": { "properties": { "prerequisites": true }, "required": ["prerequisites"] } }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
     "driverOutcome": {
       "type": "object",
-      "required": ["delivered", "probe"],
+      "required": ["delivered", "probe", "routes"],
       "properties": {
         "delivered": {
           "type": "boolean",
-          "description": "The driver's shipping launch path is delivered (a deliverable, independent of the live probe)."
+          "description": "The driver's shipping launch path is delivered (a deliverable, independent of the live probe); equals the outcome of its GATE-2 launch-path deliverable leg."
         },
         "probe": {
           "type": "object",
@@ -496,7 +576,8 @@
           "properties": {
             "state": {
               "type": "string",
-              "enum": ["observed", "unsupported", "auth-required", "untested"]
+              "enum": ["observed", "unsupported", "auth-required", "untested", "failed"],
+              "description": "Derived from the routes: failed if any route failed, else observed if any route was exercised, else the primary route's prerequisite state."
             },
             "reason": {
               "type": "string",
@@ -506,14 +587,186 @@
           },
           "allOf": [
             {
-              "if": { "properties": { "state": { "enum": ["unsupported", "auth-required"] } }, "required": ["state"] },
+              "if": { "properties": { "state": { "enum": ["unsupported", "auth-required", "failed"] } }, "required": ["state"] },
               "then": { "required": ["reason"], "properties": { "reason": true } }
             }
           ],
           "unevaluatedProperties": false
+        },
+        "routes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/driverRoute" },
+          "description": "One entry per primary and named-fallback route of the shipped route table, in table order (the first entry is the primary route), each linked to its probe report."
         }
       },
       "unevaluatedProperties": false
+    },
+    "driverRoute": {
+      "type": "object",
+      "required": ["route", "subject", "probeId", "revision", "digest", "outcome"],
+      "properties": {
+        "route": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "description": "The route name from the driver's shipped route table."
+        },
+        "subject": {
+          "$ref": "probe-report.schema.json#/$defs/subject",
+          "description": "The linked probe report's subject (its driver equals the inventory key)."
+        },
+        "probeId": { "type": "string", "minLength": 1 },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The linked probe report's revision; equals the report revision."
+        },
+        "digest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "The linked probe report's evidenceDigest."
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["exercised", "unavailable", "failed"],
+          "description": "The linked probe report's outcome."
+        },
+        "prerequisites": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/provisioningItem" },
+          "description": "The missing provisioning items, in canonical order; required for an unavailable route, absent for an exercised one."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "outcome": { "const": "unavailable" } }, "required": ["outcome"] },
+          "then": { "properties": { "prerequisites": true }, "required": ["prerequisites"] }
+        },
+        {
+          "if": { "properties": { "outcome": { "const": "exercised" } }, "required": ["outcome"] },
+          "then": { "not": { "properties": { "prerequisites": true }, "required": ["prerequisites"] } }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "phase1Verification": {
+      "type": "object",
+      "required": [
+        "reviewerModelFamily",
+        "observedReviewerIdentity",
+        "observedReviewerFamily",
+        "producerIdentity",
+        "producerFamilies",
+        "verdict",
+        "boundRevision",
+        "boundEvidenceDigest"
+      ],
+      "properties": {
+        "reviewerModelFamily": {
+          "$ref": "#/$defs/modelFamily",
+          "description": "The reviewer's declared model family (closed vocabulary; an unknown family is not representable)."
+        },
+        "observedReviewerIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The model id the reviewer's transport itself reported for the review (never a declared label)."
+        },
+        "observedReviewerFamily": {
+          "$ref": "#/$defs/modelFamily",
+          "description": "The family the trusted resolver assigned to observedReviewerIdentity; must equal reviewerModelFamily."
+        },
+        "producerIdentity": { "type": "string", "minLength": 1 },
+        "producerFamilies": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/modelFamily" },
+          "description": "Every model family that contributed to the phase range (from the commit trailers); the reviewer family must be outside this set."
+        },
+        "verdict": {
+          "type": "string",
+          "enum": ["pass", "fail"]
+        },
+        "boundRevision": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The revision the review is bound to; the gate runner rejects a mismatch (stale)."
+        },
+        "boundEvidenceDigest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "The candidate evidence digest the review is bound to; the gate runner rejects a mismatch (stale)."
+        }
+      },
+      "allOf": [
+        { "if": { "properties": { "reviewerModelFamily": { "const": "anthropic" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "anthropic" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "anthropic" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "openai" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "openai" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "openai" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "google" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "google" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "google" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "xai" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "xai" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "xai" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "meta" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "meta" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "meta" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "mistral" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "mistral" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "mistral" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "deepseek" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "deepseek" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "deepseek" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "moonshot" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "moonshot" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "moonshot" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "alibaba" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "alibaba" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "alibaba" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "zhipu" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "zhipu" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "zhipu" } } } } } },
+        { "if": { "properties": { "reviewerModelFamily": { "const": "minimax" } }, "required": ["reviewerModelFamily"] }, "then": { "properties": { "observedReviewerFamily": { "const": "minimax" }, "producerFamilies": { "type": "array", "not": { "contains": { "const": "minimax" } } } } } }
+      ],
+      "unevaluatedProperties": false,
+      "description": "The Phase-1 independent cross-model verification record: a reviewer of a known family, verified by the family of its observed identity, outside every producer family (spec 1.1, 15.4; plan 1.1 item 3)."
+    },
+    "modelFamily": {
+      "type": "string",
+      "enum": ["anthropic", "openai", "google", "xai", "meta", "mistral", "deepseek", "moonshot", "alibaba", "zhipu", "minimax"],
+      "description": "The closed canonical model-family vocabulary; an unresolvable family is not representable."
+    },
+    "provisioningItem": {
+      "type": "string",
+      "enum": [
+        "os.windows-host",
+        "os.worker-accounts",
+        "os.worker-sids",
+        "os.worker-credential-refs",
+        "os.process-creation-right",
+        "os.egress-rule-group",
+        "harness.claude.installed",
+        "harness.claude.version-pinned",
+        "harness.claude.model-pinned",
+        "harness.claude.auth",
+        "harness.codex.installed",
+        "harness.codex.version-pinned",
+        "harness.codex.model-pinned",
+        "harness.codex.auth",
+        "harness.agy.installed",
+        "harness.agy.version-pinned",
+        "harness.agy.model-pinned",
+        "harness.agy.auth",
+        "harness.opencode.installed",
+        "harness.opencode.version-pinned",
+        "harness.opencode.model-pinned",
+        "harness.opencode.auth",
+        "harness.pi.installed",
+        "harness.pi.version-pinned",
+        "harness.pi.model-pinned",
+        "harness.pi.auth",
+        "harness.hermes.installed",
+        "harness.hermes.version-pinned",
+        "harness.hermes.model-pinned",
+        "harness.hermes.auth",
+        "harness.copilot.installed",
+        "harness.copilot.version-pinned",
+        "harness.copilot.model-pinned",
+        "harness.copilot.auth",
+        "route.pi-acp.peer",
+        "route.acp-generic.peer",
+        "route.opencode-free-model.reachable",
+        "operator.live-spend-consent",
+        "operator.harness-provisioning"
+      ],
+      "description": "The closed provisioning vocabulary (plan section 2.2); an unsupported reason outside it is a failure."
+    },
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha-256:[a-f0-9]{64}$"
     },
     "inventoryItem": {
       "type": "object",

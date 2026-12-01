@@ -83,6 +83,8 @@ export type {
   CopilotTransport,
   CopilotReply,
 } from "./drivers/index.ts";
+// The route metering capability a driver declares by contract (spec 4.3, 6.3).
+export type { MeteredRoute, RouteUsageReading } from "./drivers/types.ts";
 
 // Capability records (every production template is aggregated in capability.ts —
 // the single place the barrel sources templates — plus the in-process `fake`).
@@ -256,6 +258,20 @@ export type { RunHandle, LibraryRunOptions } from "./library.ts";
 // Runtime contracts and their validating adapters.
 export {
   receiveIpcRequest,
+  mergeRequestFromIpc,
+  mergeReplyFromOutcome,
+  MODEL_FAMILIES,
+  isModelFamily,
+  CROSS_MODEL_STAMP_FIELDS,
+  UNKNOWN_FAMILY_STAMP,
+  CROSS_MODEL_REFUSAL_PREFIX,
+  CROSS_MODEL_REFUSALS,
+  crossModelRefusalMessage,
+  admitCrossModelPair,
+  observeCrossModelReply,
+  routeEntriesFromAcpRoutes,
+  checkRouteList,
+  ROUTE_NAME_PATTERN,
   RunRegistry,
   MAX_NESTING_DEPTH,
   PER_TREE_AGENT_CAP,
@@ -304,6 +320,17 @@ export type {
   PublishOutcome,
   MergeRequest,
   MergeOutcome,
+  MergeRefusalCode,
+  ModelFamily,
+  ModelFamilyResolver,
+  CrossModelStamp,
+  CrossModelRefusal,
+  CrossModelAdmission,
+  CrossModelObservation,
+  RouteEntry,
+  RouteEnumerator,
+  RouteSubjectBase,
+  IpcMergeParams, IpcMergeReply, IpcMergeRefusalCode,
   IpcPresentation, IpcAuthority, IpcVerification, IpcRequestChannel, IpcRequestContext,
   AddressableIpcTransport,
   IpcClientTransport,

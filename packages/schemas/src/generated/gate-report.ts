@@ -3,7 +3,7 @@
 // Run `bun run generate` to regenerate; `bun run check:types` fails on drift.
 
 /**
- * Validates gate-report.json (sections 15.4, 16): a phase-discriminated union. The Phase-0 shape (five checks G-A..G-E) is preserved unchanged, and a Phase-1 shape is added requiring exactly GATE-1..GATE-3, the driver inventory (the eight delivery/probe outcomes), the emitter/validator inventory with per-item implementation/offline-validation/live-provisioning status, revision-bound Windows and Linux GATE-1 fixture evidence, the aggregate unsupported exit, and the independent cross-model verification record. The gate runner additionally enforces revision/digest freshness, reviewer independence and the verdict; loosening the schema generically is not permitted.
+ * Validates gate-report.json (sections 15.4, 16): a phase-discriminated union. The Phase-0 shape (five checks G-A..G-E) is preserved unchanged, and a Phase-1 shape is added requiring exactly GATE-1..GATE-3 (each built from kinded legs: only a real leg may be unsupported, and only with provisioning-vocabulary prerequisites), the driver inventory (the eight delivery/probe outcomes, each linked to its route probe reports), the emitter/validator inventory with per-item implementation/offline-validation/live-provisioning status, revision-bound Windows and Linux GATE-1 fixture evidence, the aggregate unsupported exit, and the independent cross-model verification record (closed model-family vocabulary; the reviewer family equals the family resolved from its observed identity and is outside the producer family set). The gate runner additionally enforces revision/digest freshness, the resolver-observed reviewer identity and the verdict; loosening the schema generically is not permitted.
  */
 export type GateReport = ({
 /**
@@ -25,8 +25,48 @@ workRoot: string
 pins: {
 
 }
-independentVerification: IndependentVerification
+/**
+ * The independent cross-model verification record; which shape applies is fixed by the report phase (the Phase-0 record is unchanged).
+ */
+independentVerification: (IndependentVerification | Phase1Verification)
 } & (Phase0 | Phase1))
+/**
+ * The Phase-1 independent cross-model verification record: a reviewer of a known family, verified by the family of its observed identity, outside every producer family (spec 1.1, 15.4; plan 1.1 item 3).
+ */
+export type Phase1Verification = {
+/**
+ * The reviewer's declared model family (closed vocabulary; an unknown family is not representable).
+ */
+reviewerModelFamily: ("anthropic" | "openai" | "google" | "xai" | "meta" | "mistral" | "deepseek" | "moonshot" | "alibaba" | "zhipu" | "minimax")
+/**
+ * The model id the reviewer's transport itself reported for the review (never a declared label).
+ */
+observedReviewerIdentity: string
+/**
+ * The family the trusted resolver assigned to observedReviewerIdentity; must equal reviewerModelFamily.
+ */
+observedReviewerFamily: ("anthropic" | "openai" | "google" | "xai" | "meta" | "mistral" | "deepseek" | "moonshot" | "alibaba" | "zhipu" | "minimax")
+producerIdentity: string
+/**
+ * Every model family that contributed to the phase range (from the commit trailers); the reviewer family must be outside this set.
+ *
+ * @minItems 1
+ */
+producerFamilies: [ModelFamily, ...(ModelFamily)[]]
+verdict: ("pass" | "fail")
+/**
+ * The revision the review is bound to; the gate runner rejects a mismatch (stale).
+ */
+boundRevision: string
+/**
+ * The candidate evidence digest the review is bound to; the gate runner rejects a mismatch (stale).
+ */
+boundEvidenceDigest: string
+}
+/**
+ * The closed canonical model-family vocabulary; an unresolvable family is not representable.
+ */
+export type ModelFamily = ("anthropic" | "openai" | "google" | "xai" | "meta" | "mistral" | "deepseek" | "moonshot" | "alibaba" | "zhipu" | "minimax")
 export type Phase0Check = ({
 id: ("G-A" | "G-B" | "G-C" | "G-D" | "G-E")
 outcome: ("pass" | "fail" | "unsupported")
@@ -77,6 +117,10 @@ export type Phase1 = {
  */
 phase: "phase-1"
 /**
+ * The digest over the report minus evidenceDigest and independentVerification; recomputed by the semantic check.
+ */
+evidenceDigest?: string
+/**
  * Exactly one result per gate GATE-1..GATE-3 (section 15).
  *
  * @minItems 3
@@ -117,28 +161,151 @@ aggregateUnsupported: boolean
 }
 export type Phase1Gate = ({
 id: ("GATE-1" | "GATE-2" | "GATE-3")
+/**
+ * The aggregate of the gate's legs (fail > unsupported > pass); the semantic check recomputes it.
+ */
 outcome: ("pass" | "fail" | "unsupported")
 evidenceLevel: ("local-verified" | "remote-verified")
 /**
  * The named external prerequisite; required when outcome is unsupported (exit 3).
  */
 reason?: string
+/**
+ * The gate's legs. Every required leg of the gate occurs exactly once with its required kind; leg names are unique within the gate.
+ *
+ * @minItems 1
+ */
+legs: [Phase1Leg, ...(Phase1Leg)[]]
 } & {
 id: ("GATE-1" | "GATE-2" | "GATE-3")
+/**
+ * The aggregate of the gate's legs (fail > unsupported > pass); the semantic check recomputes it.
+ */
 outcome: ("pass" | "fail" | "unsupported")
 evidenceLevel: ("local-verified" | "remote-verified")
 /**
  * The named external prerequisite; required when outcome is unsupported (exit 3).
  */
 reason?: string
+/**
+ * The gate's legs. Every required leg of the gate occurs exactly once with its required kind; leg names are unique within the gate.
+ *
+ * @minItems 1
+ */
+legs: [Phase1Leg, ...(Phase1Leg)[]]
 } & {
 id: ("GATE-1" | "GATE-2" | "GATE-3")
+/**
+ * The aggregate of the gate's legs (fail > unsupported > pass); the semantic check recomputes it.
+ */
 outcome: ("pass" | "fail" | "unsupported")
 evidenceLevel: ("local-verified" | "remote-verified")
 /**
  * The named external prerequisite; required when outcome is unsupported (exit 3).
  */
 reason?: string
+/**
+ * The gate's legs. Every required leg of the gate occurs exactly once with its required kind; leg names are unique within the gate.
+ *
+ * @minItems 1
+ */
+legs: [Phase1Leg, ...(Phase1Leg)[]]
+})
+export type Phase1Leg = ({
+/**
+ * A short, stable leg name, unique within its gate.
+ */
+name: string
+/**
+ * real: the spec's mechanism on the designated runner; rehearsal: an offline stand-in that never satisfies a real leg; deliverable: code exists and works offline; self-test: the evaluator rejects a known-bad input.
+ */
+kind: ("real" | "rehearsal" | "deliverable" | "self-test")
+outcome: ("pass" | "fail" | "unsupported")
+/**
+ * A one-line human reason for a fail or unsupported outcome.
+ */
+reason?: string
+/**
+ * The missing provisioning items, in canonical vocabulary order.
+ *
+ * @minItems 1
+ */
+prerequisites?: [ProvisioningItem, ...(ProvisioningItem)[]]
+} & {
+/**
+ * A short, stable leg name, unique within its gate.
+ */
+name: string
+/**
+ * real: the spec's mechanism on the designated runner; rehearsal: an offline stand-in that never satisfies a real leg; deliverable: code exists and works offline; self-test: the evaluator rejects a known-bad input.
+ */
+kind: ("real" | "rehearsal" | "deliverable" | "self-test")
+outcome: ("pass" | "fail" | "unsupported")
+/**
+ * A one-line human reason for a fail or unsupported outcome.
+ */
+reason?: string
+/**
+ * The missing provisioning items, in canonical vocabulary order.
+ *
+ * @minItems 1
+ */
+prerequisites?: [ProvisioningItem, ...(ProvisioningItem)[]]
+})
+/**
+ * The closed provisioning vocabulary (plan section 2.2); an unsupported reason outside it is a failure.
+ */
+export type ProvisioningItem = ("os.windows-host" | "os.worker-accounts" | "os.worker-sids" | "os.worker-credential-refs" | "os.process-creation-right" | "os.egress-rule-group" | "harness.claude.installed" | "harness.claude.version-pinned" | "harness.claude.model-pinned" | "harness.claude.auth" | "harness.codex.installed" | "harness.codex.version-pinned" | "harness.codex.model-pinned" | "harness.codex.auth" | "harness.agy.installed" | "harness.agy.version-pinned" | "harness.agy.model-pinned" | "harness.agy.auth" | "harness.opencode.installed" | "harness.opencode.version-pinned" | "harness.opencode.model-pinned" | "harness.opencode.auth" | "harness.pi.installed" | "harness.pi.version-pinned" | "harness.pi.model-pinned" | "harness.pi.auth" | "harness.hermes.installed" | "harness.hermes.version-pinned" | "harness.hermes.model-pinned" | "harness.hermes.auth" | "harness.copilot.installed" | "harness.copilot.version-pinned" | "harness.copilot.model-pinned" | "harness.copilot.auth" | "route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable" | "operator.live-spend-consent" | "operator.harness-provisioning")
+export type DriverRoute = ({
+/**
+ * The route name from the driver's shipped route table.
+ */
+route: string
+subject: Subject
+probeId: string
+/**
+ * The linked probe report's revision; equals the report revision.
+ */
+revision: string
+/**
+ * The linked probe report's evidenceDigest.
+ */
+digest: string
+/**
+ * The linked probe report's outcome.
+ */
+outcome: ("exercised" | "unavailable" | "failed")
+/**
+ * The missing provisioning items, in canonical order; required for an unavailable route, absent for an exercised one.
+ *
+ * @minItems 1
+ */
+prerequisites?: [ProvisioningItem, ...(ProvisioningItem)[]]
+} & {
+/**
+ * The route name from the driver's shipped route table.
+ */
+route: string
+subject: Subject
+probeId: string
+/**
+ * The linked probe report's revision; equals the report revision.
+ */
+revision: string
+/**
+ * The linked probe report's evidenceDigest.
+ */
+digest: string
+/**
+ * The linked probe report's outcome.
+ */
+outcome: ("exercised" | "unavailable" | "failed")
+/**
+ * The missing provisioning items, in canonical order; required for an unavailable route, absent for an exercised one.
+ *
+ * @minItems 1
+ */
+prerequisites?: [ProvisioningItem, ...(ProvisioningItem)[]]
 })
 
 export interface IndependentVerification {
@@ -189,16 +356,38 @@ checks: [Phase0Check, Phase0Check, Phase0Check, Phase0Check, Phase0Check]
 }
 export interface DriverOutcome {
 /**
- * The driver's shipping launch path is delivered (a deliverable, independent of the live probe).
+ * The driver's shipping launch path is delivered (a deliverable, independent of the live probe); equals the outcome of its GATE-2 launch-path deliverable leg.
  */
 delivered: boolean
 probe: {
-state: ("observed" | "unsupported" | "auth-required" | "untested")
+/**
+ * Derived from the routes: failed if any route failed, else observed if any route was exercised, else the primary route's prerequisite state.
+ */
+state: ("observed" | "unsupported" | "auth-required" | "untested" | "failed")
 /**
  * The exact missing prerequisite; required when the probe state is not observed.
  */
 reason?: string
 }
+/**
+ * One entry per primary and named-fallback route of the shipped route table, in table order (the first entry is the primary route), each linked to its probe report.
+ *
+ * @minItems 1
+ */
+routes: [DriverRoute, ...(DriverRoute)[]]
+}
+/**
+ * The linked probe report's subject (its driver equals the inventory key).
+ */
+export interface Subject {
+driver: string
+harness: string
+mode: string
+adapterVersion: string
+model: string
+hostOS: string
+policy: string
+harnessVersion: string
 }
 export interface InventoryItem {
 name: ("portable" | "opencode" | "hermes" | "hermes-loader" | "hermes-validator" | "hermes-install-scanner" | "antigravity" | "antigravity-loader" | "antigravity-validator" | "pi" | "pi-loader" | "pi-validator" | "codex-native-hook" | "codex-native" | "codex-portable-install" | "cursor-portable-install" | "cursor-generic-acp" | "copilot-cli-portable-install" | "gemini" | "kimi" | "skills")

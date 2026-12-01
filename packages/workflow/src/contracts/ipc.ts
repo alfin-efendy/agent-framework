@@ -1,16 +1,38 @@
 // Request-scoped authentication is supplied by the local transport. Frames only
 // contain public data. Private presentations and verified identities stay in-process.
-import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, isRunId } from "@afw/schemas";
+import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, isIpcMergeParams, isRunId } from "@afw/schemas";
 import type {
-  IpcCreationHandoff, IpcDecision, IpcProgressNotification, IpcRequestEnvelope, IpcResponseEnvelope, ProgressCard, PrivateControlChannel,
+  IpcCreationHandoff, IpcDecision, IpcMergeParams, IpcMergeReply, IpcProgressNotification, IpcRequestEnvelope, IpcResponseEnvelope,
+  ProgressCard, PrivateControlChannel,
 } from "@afw/schemas";
 import type { Grant } from "../permissions/grant.ts";
 import type { ServerAuthenticator } from "../ipc/identity.ts";
+import type { MergeOutcome, MergeRequest } from "./commit-service.ts";
 
 export type IpcRequest = IpcRequestEnvelope;
 export type IpcReply = IpcResponseEnvelope;
 export type IpcNotification = IpcProgressNotification;
 export type RunHandoff = IpcCreationHandoff;
+export type { IpcMergeParams, IpcMergeReply };
+export type { IpcMergeRefusalCode } from "@afw/schemas";
+
+/**
+ * Map validated IPC `merge` params onto the commit service's merge request (spec 7.3
+ * step 5): the selection is exactly the supplied commit ids, on the expected base.
+ */
+export function mergeRequestFromIpc(params: IpcMergeParams): MergeRequest {
+  return { integrationBase: params.expectedIntegrationBase, destination: params.destination, commits: [...params.commitIds] };
+}
+
+/**
+ * Map a commit-service merge outcome onto the IPC reply. A refusal that carries no
+ * typed code is reported as `merge-unverified` — a refusal is never presented as a
+ * merge, and an unclassified refusal never widens to success.
+ */
+export function mergeReplyFromOutcome(outcome: MergeOutcome): IpcMergeReply {
+  if (outcome.merged) return { merged: true, destination: outcome.destination, commit: outcome.commit };
+  return { merged: false, code: outcome.code ?? "merge-unverified", reason: outcome.reason.trim() || "the merge was refused" };
+}
 
 /**
  * The connection-bound authority a transport installs AFTER it has independently
@@ -126,6 +148,9 @@ export async function receiveIpcRequest(
   if (!creating && (scope.kind !== "owner" || !isRunId(params?.runId) || params.runId !== scope.runId)) return fail("unauthorized");
   if ((request.op === "answer" || request.op === "approve") &&
       (scope.kind !== "owner" || !scope.humanIdentity?.trim())) return fail("human-evidence-required");
+  // An explicit merge names exactly the verified commit ids, the destination branch
+  // and the expected base; a malformed selection is refused before any handler runs.
+  if (request.op === "merge" && !isIpcMergeParams(request.params)) return fail("invalid-merge-request");
   const privateChannel = creating ? await channel.prepareHandoff() : undefined;
   if (creating && !privateChannel) return fail("private-handoff-unavailable");
   let active = true;

@@ -192,6 +192,8 @@ describe("GATE-1 consumes revision-bound platform artifacts", () => {
   test("an incomplete run is representable with its actual failure evidence", () => {
     const report = structuredClone(phase1Example);
     report.gates[0]!.outcome = "fail";
+    // The gate outcome is the aggregate of its legs: the Windows platform leg fails too.
+    Object.assign(report.gates[0]!.legs[0]!, { outcome: "fail", reason: "the Windows fixture table did not run" });
     const summary = report.gate1Evidence.windows;
     summary.artifact.results = [];
     summary.evidenceDigest = evidenceDigest(summary.artifact);

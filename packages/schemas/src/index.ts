@@ -26,9 +26,88 @@ export {
 } from "./registry.ts";
 
 export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
-export { verifyCapabilityEvidence, verifyHarnessToolsEvidence, evidenceDigest } from "./evidence.ts";
+export { verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest } from "./evidence.ts";
 export { compileAuthorValidator } from "./author-validator.ts";
-export { validate, formatErrors, type ValidationResult } from "./validate.ts";
+export { validate, validateGateReportCandidate, formatErrors, type ValidationResult } from "./validate.ts";
+
+// The Phase-1 exit-gate vocabulary (spec 11, 12, 14, 15, 16.3): the closed sets the
+// gate report, the legs, the provisioning declaration and the review rely on.
+export {
+  PHASE1_GATE_IDS,
+  LEG_KINDS,
+  LEG_OUTCOMES,
+  aggregateOutcome,
+  PHASE1_DRIVER_IDS,
+  HARNESS_IDS,
+  DRIVER_HARNESS,
+  RUNNER_PROVISIONING_ITEMS,
+  HARNESS_ITEM_SUFFIXES,
+  ROUTE_PROVISIONING_ITEMS,
+  OPERATOR_PROVISIONING_ITEMS,
+  PROVISIONING_ITEM_IDS,
+  harnessItems,
+  isProvisioningItemId,
+  canonicalPrerequisites,
+  isCanonicalPrerequisiteList,
+  prerequisiteStateOf,
+  formatPrerequisiteReason,
+  EMPTY_PROVISIONING_DECLARATION,
+  provisioningDeclarationPath,
+  parseProvisioningDeclaration,
+  readProvisioningDeclaration,
+  declaredItems,
+  mergeProvisioningReports,
+  classifyProvisioning,
+  MODEL_FAMILIES,
+  isModelFamily,
+  PHASE1_INVENTORY_ITEMS,
+  CONDITIONAL_INVENTORY,
+  DEFERRED_INVENTORY,
+  MUST_DELIVER_INVENTORY,
+  inventoryTag,
+  inventoryTagsOf,
+  fixtureLeg,
+  launchPathLeg,
+  probeLeg,
+  RUNNER_PROVISIONING_LEG,
+  REGISTRY_LEG,
+  INVENTORY_LEG,
+  REQUIRED_REAL_LEGS,
+  GATE3_REHEARSAL_LEGS,
+  REQUIRED_LEGS,
+  deriveDriverState,
+  ROUTE_NAME_PATTERN,
+  checkRouteList,
+  routeSubject,
+  routeHarness,
+  declaredRegressions,
+  probeLegOf,
+  probeLegAdmissible,
+} from "./phase1-gate.ts";
+export type {
+  Phase1GateId,
+  LegKind,
+  LegOutcome,
+  Phase1DriverId,
+  HarnessId,
+  HarnessItemSuffix,
+  HarnessProvisioningItem,
+  ProvisioningItemId,
+  ProvisioningDeclaration,
+  ProvisioningCheck,
+  ProvisioningReport,
+  ProvisioningClassification,
+  ModelFamily,
+  InventoryItemName,
+  RequiredRealLeg,
+  RequiredLeg,
+  DriverRouteOutcome,
+  RouteSubjectBase,
+  RouteEntry,
+  RouteEnumerator,
+  LegRecord,
+  ProbeLegRoute,
+} from "./phase1-gate.ts";
 
 export { loadYaml, parseYaml } from "./load-yaml.ts";
 
@@ -59,6 +138,8 @@ export type {
 // The IPC control-channel message shapes and the on-disk run-registry format
 // (spec section 8.1), shared by the detached supervisor and its clients.
 export { IPC_PROTOCOL, MAX_IPC_PAYLOAD_BYTES, encodeIpcFrame, decodeIpcFrame, parseRegistryEntry, serializeRegistryEntry, isRunId, isIpcGateAction, parseDecisionReply } from "./ipc.ts";
+export { IPC_MERGE_REFUSAL_CODES, isObjectId, isMergeDestination, isIpcMergeParams, parseIpcMergeParams, parseIpcMergeReply } from "./ipc.ts";
+export type { IpcMergeParams, IpcMergeReply, IpcMergeRefusalCode } from "./ipc.ts";
 export type {
   IpcFrame,
   IpcProtocol,
@@ -94,6 +175,15 @@ export type {
   GateReport,
   Phase0GateReport,
   Phase1GateReport,
+  Phase1Gate,
+  Phase1GateLeg,
+  Phase1DriverOutcome,
+  Phase1DriverRoute,
+  Phase1InventoryItem,
+  Phase1FixtureEvidence,
+  Phase1ReviewRecord,
+  ProbeSubject,
+  ProbeReceipt,
   ErrorEnvelope,
   Outcome,
   Grant,

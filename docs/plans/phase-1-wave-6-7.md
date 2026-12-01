@@ -191,6 +191,34 @@ this section and a later section follows this section and raises the conflict.
      MCP `workflow_result` already carry them, redacted).
    - **W6-X / GATE-3:** the F41 two-resumer race is proven in-process (two `Supervisor`
      instances sharing the SQLite run lock); the cross-PROCESS race is a GATE-3 leg.
+   - **W67-CONTRACT / W67-INT (optional, low priority):** the journal append is now
+     incremental (the O(n^2) is gone), but each append still pays ~3.4 ms to reopen and
+     re-scan the file on this host; a persistent read handle would remove it but needs a
+     public `Journal.dispose()`/close contract and care on Windows (an open handle blocks
+     deleting the run directory). Decide at the contract owner; do not add it ad hoc.
+6. **Round-B briefing notes from the Round-A hand-back** (binding where they name a task):
+   - **Route enumeration:** W6-PROBE codes only against the injected `RouteEnumerator` on
+     `Phase1Context` (Round-A seam); W6-XMV exports the concrete enumerator from its own
+     `drivers/index.ts` (shipped-table order, `routes[0]` primary, names matching
+     `^[a-z0-9][a-z0-9._-]*$`); W67-INT wires it. No Round-B task imports another's code.
+   - **One probe-leg rule:** W6-PROBE builds legs and W7-GATE validates them through the
+     single exported `probeLegOf(...)` (Round-A); neither re-implements the mapping.
+   - **The required GATE-2 `inventory` leg** is produced by W7-GATE / Round C; W6-PROBE
+     self-tests that aggregate GATE-2 stub it explicitly (never silently omit it).
+   - **W7-GATE at finalize:** re-resolve `observedReviewerIdentity` through the W6-XMV
+     resolver and require it to equal `observedReviewerFamily` (the schema cannot run the
+     resolver); derive `producerFamilies` from the `Produced-By-Family:` commit trailers over
+     the phase range (plus the attested backfill in §1.1 item 3); compute `evidenceDigest`
+     with `evidenceDigest()` over the report minus `evidenceDigest` and
+     `independentVerification`.
+   - **`supervisor/cross-model.ts`** (added by the Wave-5b authority fix) uses plain-string
+     families: W6-WIRE moves the call site onto `ModelFamilyResolver`, `admitCrossModelPair`
+     and `observeCrossModelReply`; W6-XMV supplies the concrete resolver. Stamp names already
+     agree (`__resolvedFamily`, `__observedFamily`, `__observedModel`).
+   - **Docs:** the IPC/CLI `merge` operation and the new Phase-1 report fields (legs, routes,
+     `phase1Verification`, provisioning vocabulary) are not yet described in any spec/README
+     text; **W67-INT** owns that documentation update in Round C (same commit as the wiring),
+     under the instruction-contract lint.
 
 ---
 
