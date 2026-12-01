@@ -1,16 +1,13 @@
 // Library-embedded control processes of the detached-client proof (spec 8.4).
 //
-// One entry, four roles, each a SEPARATE process started by the proof:
+// One entry, three roles, each a SEPARATE process started by the proof (the second
+// client is `second-client.ts`):
 //
 //   creator          — the library CREATOR: `run(script, opts)` over the real OS-local
 //                      transport with the private host proof it read on its inherited
 //                      pipe; the handle's private `handoff` writes each (id, capability)
 //                      pair to that pipe. It then keeps its creating connections open
 //                      until the proof kills it.
-//   second <runId>   — a FRESH second client holding ONLY the transferred pair: it
-//                      attaches by run discovery (`attachRegisteredRun`), reads the card,
-//                      waits on the result while receiving progress, stops the run and
-//                      reads the terminal outcome.
 //   negative <runId> — the id alone, then (when the private input holds one) another
 //                      run's capability, against the target run.
 //   refuse <driver>  — a library creation that selects a test driver on the public route.
@@ -27,12 +24,11 @@ import {
   type LibraryRunOptions,
   type OsLocalTransport,
 } from "@afw/workflow";
-import type { ProgressCard } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { readDaemonAddress } from "../../../scripts/daemon-address.ts";
 import { inheritedPrivateControl, type PrivateControl, type PrivateControlInput } from "../../../scripts/private-control.ts";
 import { SERVICE_DRIVER } from "./artifact.ts";
-import { once, probeNegatives, refusalCode, taskStates, type Dial } from "./ipc-probe.ts";
+import { probeNegatives, type Dial } from "./ipc-probe.ts";
 
 /** The workflow every proof run executes: one agent call the recording driver holds open. */
 export const HELD_SCRIPT = "async function run(){ return await agent('detached-client proof: hold this call'); }";
@@ -98,43 +94,6 @@ function dialByDiscovery(transport: OsLocalTransport, runId: string): Dial {
   return () => attachRegisteredRun(registry, runId, transport);
 }
 
-async function second(input: PrivateControlInput): Promise<void> {
-  const runId = input.runId;
-  const capability = input.runCapability;
-  if (!runId || !capability) throw new Error("the second client needs the transferred pair");
-  const transport = createOsLocalTransport();
-  const dial = dialByDiscovery(transport, runId);
-  try {
-    const status = await once(dial, "status", { runId }, capability);
-    say({ kind: "status", ok: status.ok, code: refusalCode(status),
-      runId: status.ok ? (status.result as { runId?: unknown }).runId : undefined, states: status.ok ? taskStates(status.result) : [] });
-
-    const progress: ProgressCard[] = [];
-    let noted: (() => void) | undefined;
-    const firstProgress = new Promise<void>((resolve) => { noted = resolve; });
-    const waiting = once(dial, "result", { runId, wait: true }, capability, (card) => {
-      progress.push(card);
-      say({ kind: "progress", runId: card.runId, states: taskStates(card) });
-      noted?.();
-    });
-    waiting.catch(() => undefined);
-    await Promise.race([firstProgress, waiting.then(() => undefined), new Promise((r) => setTimeout(r, 15_000))]);
-
-    const stop = await once(dial, "stop", { runId }, capability);
-    say({ kind: "stop", ok: stop.ok, code: refusalCode(stop), stopped: stop.ok && (stop.result as { stopped?: unknown }).stopped === true });
-
-    const final = await waiting;
-    say({ kind: "result-wait", ok: final.ok, code: refusalCode(final),
-      status: final.ok ? (final.result as { status?: unknown }).status : undefined });
-
-    const read = await once(dial, "result", { runId, wait: false }, capability);
-    say({ kind: "result-read", ok: read.ok, code: refusalCode(read),
-      status: read.ok ? (read.result as { status?: unknown }).status : undefined });
-  } finally {
-    await transport.close();
-  }
-}
-
 async function negative(input: PrivateControlInput, target: string): Promise<void> {
   const transport = createOsLocalTransport();
   try {
@@ -152,7 +111,6 @@ async function start(): Promise<void> {
   const pipe = inheritedPrivateControl();
   const input: PrivateControlInput = pipe ? await pipe.input() : {};
   if (role === "creator") return creator(pipe, input);
-  if (role === "second") return second(input);
   if (role === "negative" && argument) return negative(input, argument);
   if (role === "refuse" && argument) return refuse(input, argument);
   throw new Error(`unknown library client role ${JSON.stringify(role)}`);

@@ -64,13 +64,20 @@ export const INSTALLED_MCP = Object.freeze({
 /**
  * The proof milestones, in the order they must have happened. The other run is created
  * first, so the proof run's creator is the most recent creation when it is terminated.
+ * The handoff is creator → second client: the second client is started with the pair
+ * on its own private pipe and ACKNOWLEDGES it there (`second-client-acknowledged`, its
+ * own receipt frame naming the proof run) while the creator is still alive; only then
+ * is the creator killed (spec 8.4 "hand them to a fresh second client and disconnect the
+ * creator process"; plan W6-DETACH step 3 "Hand both to a fresh second client, then
+ * kill the creator").
  */
 export const DETACHED_MILESTONES = [
   "service-ready",
   "other-run-created",
   "proof-run-created",
   "dispatch-held",
-  "handoff-delivered",
+  "second-client-staged",
+  "second-client-acknowledged",
   "creator-terminated",
   "negatives-checked",
   "second-client-status",
@@ -157,14 +164,24 @@ export interface DetachedProofArtifact {
     readonly cancelledByStop: boolean;
   };
   readonly creatorProcess: {
-    /** `killed`: terminated by the proof while alive; `exited`: the one-shot creator verb ended first. */
+    /** `killed`: terminated by the proof while alive (required); `exited`: it ended on its own first. */
     readonly terminated: "killed" | "exited";
     readonly aliveAtTermination: boolean;
-    /** The exit the OS reported for the creator (a kill ends it with SIGKILL; a finished verb with code 0). */
+    /** The exit the OS reported for the creator (a kill ends it with SIGKILL). */
     readonly exit: { readonly code: number | null; readonly signal: string | null };
+    /**
+     * CLI only: the one-shot `afw run` verb completed (acknowledged creation, closed its
+     * control connection, reached `process.exit`) and was parked there by an exit-time
+     * hold, so the kill finds the creator process alive after the handoff.
+     */
+    readonly parkedAtExit: boolean;
   };
   readonly secondClient: {
-    /** Fresh processes started after the creator was observed dead. */
+    /** The surface the second client drives (the creator's own surface). */
+    readonly surface: DetachedCreator;
+    /** The run id in the second client's own private receipt acknowledgment (before the kill). */
+    readonly acknowledgedRunId: string;
+    /** The second client's processes (its control process and the surface processes it launched). */
     readonly processes: number;
     readonly status: { readonly runId: string; readonly runningTasks: number };
     readonly progress: { readonly notifications: number; readonly runId: string; readonly runningObserved: boolean };
@@ -238,12 +255,27 @@ export function bytesDigest(bytes: Uint8Array): string {
   return "sha-256:" + createHash("sha256").update(bytes).digest("hex");
 }
 
+/** A launch entry of an MCP manifest (`mcpServers.<name>`). */
+export interface McpLaunch {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+}
+
 /** Reads committed objects at a revision, independently of the artifact (`undefined` when unreadable). */
 export interface CommittedReader {
   /** `sha-256:<hex>` over a committed file's bytes. */
   fileDigest(revision: string, repoRelativePath: string): string | undefined;
   /** The git object id of a committed directory tree. */
   treeId(revision: string, repoRelativePath: string): string | undefined;
+  /** The committed launch entry of the installed MCP server (`<root>/.mcp.json`). */
+  mcpLaunch(revision: string): McpLaunch | undefined;
+}
+
+/** A portable working directory: relative, forward slashes, no drive, no parent segment. */
+export function isPortableCwd(cwd: unknown): cwd is string {
+  return typeof cwd === "string" && cwd.length > 0 && !cwd.startsWith("/") && !cwd.includes("\\") &&
+    !/^[A-Za-z]:/.test(cwd) && !cwd.split("/").includes("..");
 }
 
 /** A git environment that inherits no operator `GIT_*` redirection. */
@@ -319,20 +351,32 @@ export const committedFromGit: CommittedReader = {
   treeId(revision, repoRelativePath) {
     try { return readCommittedTreeId(revision, repoRelativePath); } catch { return undefined; }
   },
+  mcpLaunch(revision) {
+    try { return committedMcpLaunch(revision); } catch { return undefined; }
+  },
 };
 
-/** The committed MCP launch entry (`<root>/.mcp.json` → `mcpServers.afw`) at a revision. */
-export function committedMcpLaunch(revision: string, root = repoRoot()): { command: string; args: string[]; cwd: string } {
-  const config = JSON.parse(readCommittedBytes(revision, `${INSTALLED_MCP.root}/${INSTALLED_MCP.launchConfig}`, root).toString("utf8")) as {
-    mcpServers?: Record<string, { command?: unknown; args?: unknown; cwd?: unknown }>;
-  };
+/** Parse the `afw` launch entry of an MCP manifest's text. */
+export function parseMcpLaunch(text: string): { command: string; args: string[]; cwd: string } {
+  const config = JSON.parse(text) as { mcpServers?: Record<string, { command?: unknown; args?: unknown; cwd?: unknown }> };
   const entry = config.mcpServers?.[INSTALLED_MCP.serverName];
   const args = entry?.args;
   if (!entry || typeof entry.command !== "string" || !Array.isArray(args) || !args.every((a) => typeof a === "string") ||
       typeof entry.cwd !== "string") {
-    throw new Error("the committed MCP launch configuration has no usable afw entry");
+    throw new Error("the MCP launch configuration has no usable afw entry");
   }
   return { command: entry.command, args: args as string[], cwd: entry.cwd };
+}
+
+/** The committed MCP launch entry (`<root>/.mcp.json` → `mcpServers.afw`) at a revision. */
+export function committedMcpLaunch(revision: string, root = repoRoot()): { command: string; args: string[]; cwd: string } {
+  return parseMcpLaunch(readCommittedBytes(revision, `${INSTALLED_MCP.root}/${INSTALLED_MCP.launchConfig}`, root).toString("utf8"));
+}
+
+/** Two launch entries are the same: command, the exact argv in order, and cwd. */
+export function sameLaunch(a: unknown, b: McpLaunch): boolean {
+  if (!isRecord(a) || Object.keys(a).sort().join(",") !== "args,command,cwd") return false;
+  return a.command === b.command && a.cwd === b.cwd && Array.isArray(a.args) && sameList(a.args as string[], b.args);
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
@@ -387,20 +431,20 @@ export function verifyDetachedArtifact(
   if (h.pendingAfterNegatives !== true) return "a negative control disturbed the held dispatch";
   if (h.cancelledByStop !== true) return "the stop did not reach the held dispatch";
 
+  // Every creator — the one-shot CLI verb included — is KILLED while alive, after the
+  // second client acknowledged the pair (plan W6-DETACH step 3; spec 8.4). A creator
+  // that ended on its own is a failure, never a substitute for the kill.
   const c = a.creatorProcess;
-  if (!isRecord(c) || (c.terminated !== "killed" && c.terminated !== "exited") || !isRecord(c.exit)) return "the creator process was not terminated";
-  if (a.creator !== "cli" && (c.terminated !== "killed" || c.aliveAtTermination !== true)) {
-    return "a long-lived creator must be killed while alive";
+  if (!isRecord(c) || !isRecord(c.exit)) return "the creator process was not terminated";
+  if (c.terminated !== "killed" || c.aliveAtTermination !== true || c.exit.signal !== "SIGKILL" || c.exit.code !== null) {
+    return "the creator was not killed while alive (a natural exit never substitutes for the kill)";
   }
-  if (c.terminated === "killed" && (c.aliveAtTermination !== true || c.exit.signal !== "SIGKILL" || c.exit.code !== null)) {
-    return "a creator reported killed was not alive or did not end by the kill";
-  }
-  if (c.terminated === "exited" && (c.aliveAtTermination !== false || c.exit.code !== 0 || c.exit.signal !== null)) {
-    return "a creator reported exited did not finish its creation verb successfully";
-  }
+  if (c.parkedAtExit !== (a.creator === "cli")) return "only the one-shot CLI creator is parked at its exit for the kill";
 
   const sc = a.secondClient;
   if (!isRecord(sc) || typeof sc.processes !== "number" || sc.processes < 1) return "no fresh second client ran";
+  if (sc.surface !== a.creator) return "the second client drives another surface than its creator";
+  if (sc.acknowledgedRunId !== a.runs.proof) return "the second client did not acknowledge the proof run's pair on its private pipe";
   if (!isRecord(sc.status) || sc.status.runId !== a.runs.proof || typeof sc.status.runningTasks !== "number" || sc.status.runningTasks < 1) {
     return "the second client did not observe the still-running operation on its card";
   }
@@ -445,8 +489,11 @@ export function verifyDetachedArtifact(
     if (!committedTree || committedTree !== i.treeId) return "the materialized install root is not the committed one at this revision";
     const committedServer = committed.fileDigest(a.revision, `${INSTALLED_MCP.root}/${INSTALLED_MCP.server}`);
     if (!committedServer || committedServer !== i.serverDigest) return "the launched MCP server is not the committed install root at this revision";
-    if (i.launch.command !== "bun" || !Array.isArray(i.launch.args) || !i.launch.args.includes(INSTALLED_MCP.server)) {
-      return "the server was not started by the committed launch entry";
+    // The EXACT committed launch entry: command, argv in order, and a portable cwd.
+    const committedLaunch = committed.mcpLaunch(a.revision);
+    if (!committedLaunch || !sameLaunch(i.launch, committedLaunch)) return "the server was not started by the exact committed launch entry";
+    if (i.launch.command !== "bun" || !isPortableCwd(i.launch.cwd) || !i.launch.args.includes(INSTALLED_MCP.server)) {
+      return "the committed launch entry is not a portable bun launch of the installed server";
     }
     if (!Array.isArray(a.mcpTools)) return "the installed server's tool list is missing";
     const workflowTools = a.mcpTools.filter((name) => name.startsWith("workflow_")).sort();

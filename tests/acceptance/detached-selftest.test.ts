@@ -8,11 +8,16 @@
 //      verifier AND by the contract's own finalize check (`gate3LegArtifactError`). The
 //      provider is handed a context that records every field it reads: it reads no
 //      provisioning snapshot or declaration (it needs none).
-//   2. THE verifier rejects every known-bad variation of each real artifact.
+//   2. THE verifier rejects every known-bad variation of each real artifact — including a
+//      second-client acknowledgment after the creator's kill, a natural exit in place of
+//      the kill, and a launch entry other than the exact committed one.
 //   3. Each runtime guard behind a negative control is removed in a deliberately
 //      regressed entry (`detached/mutants/`), and the control catches it; the same step
 //      against the shipped entry is denied.
-//   4. A broken leg FAILS (never `unsupported`), its reason carries no physical path, and
+//   4. The handoff and the kill cannot be laundered with real processes: a CLI creator
+//      left to exit on its own, and a second client handed the pair only after the
+//      creator died, each fail the leg.
+//   5. A broken leg FAILS (never `unsupported`), its reason carries no physical path, and
 //      every process and scratch directory is cleaned up.
 //
 // Run with: bun test '--path-ignore-patterns=**/node_modules/**' ./tests/acceptance/detached-selftest.test.ts
@@ -36,6 +41,7 @@ import {
 import {
   CHILD_CREATION_TOOL,
   committedFromGit,
+  committedMcpLaunch,
   DETACHED_MILESTONES,
   detachedArtifactPath,
   MOUNTED_WORKFLOW_FAMILY,
@@ -58,8 +64,10 @@ import {
   cliNegatives,
   cliTestDriverRefusals,
   defaultEntries,
+  libraryCreator,
   ProofSession,
   removeTree,
+  stageSecondClient,
 } from "./detached/proof.ts";
 import { probeNegatives } from "./detached/ipc-probe.ts";
 import { poll } from "./detached/process.ts";
@@ -145,12 +153,21 @@ describe("each creator's detached-client leg runs for real and passes (spec 8.4)
       expect(artifact.bearers.findings).toBe(0);
       if (creator === "mcp") {
         expect(artifact.mcpTools!.filter((t) => t.startsWith("workflow_")).sort()).toEqual([...MOUNTED_WORKFLOW_FAMILY, CHILD_CREATION_TOOL].sort());
-      } else {
-        expect(artifact.creatorProcess.terminated === "killed" || creator === "cli").toBe(true);
+        // The exact committed launch entry (argv in order and a portable cwd).
+        expect(artifact.install!.launch).toEqual(committedMcpLaunch(REVISION));
       }
-      if (creator !== "cli") {
-        expect(artifact.creatorProcess).toEqual({ terminated: "killed", aliveAtTermination: true, exit: { code: null, signal: "SIGKILL" } });
-      }
+      // RB-M06: the handoff is creator -> second client. The second client acknowledged the
+      // proof run's pair on its own private pipe BEFORE the creator was killed, and every
+      // creator — the one-shot CLI verb included — was killed while alive (SIGKILL).
+      const at = (m: string) => artifact.timeline.indexOf(m as never);
+      expect(at("second-client-staged")).toBeLessThan(at("second-client-acknowledged"));
+      expect(at("second-client-acknowledged")).toBeLessThan(at("creator-terminated"));
+      expect(at("creator-terminated")).toBeLessThan(at("second-client-status"));
+      expect(artifact.secondClient.acknowledgedRunId).toBe(artifact.runs.proof);
+      expect(artifact.secondClient.surface).toBe(creator);
+      expect(artifact.creatorProcess).toEqual({
+        terminated: "killed", aliveAtTermination: true, exit: { code: null, signal: "SIGKILL" }, parkedAtExit: creator === "cli",
+      });
 
       // The injected verifier and the contract's own finalize check both accept the leg.
       expect(DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS[name](artifact, { revision: REVISION, leg: name, routes: [] })).toBeUndefined();
@@ -209,10 +226,31 @@ const COMMON_MUTATIONS: Mutation[] = [
   ["the dispatch released by a negative control", (a) => { a.held.pendingAfterNegatives = false; }],
   ["the stop never reaching the held dispatch", (a) => { a.held.cancelledByStop = false; }],
   ["a creator that was not terminated", (a) => { a.creatorProcess.terminated = "running"; }],
-  ["a killed creator that was not alive", (a) => { a.creatorProcess = { terminated: "killed", aliveAtTermination: false, exit: { code: null, signal: "SIGKILL" } }; }],
-  ["a killed creator that ended cleanly", (a) => { a.creatorProcess = { terminated: "killed", aliveAtTermination: true, exit: { code: 0, signal: null } }; }],
+  ["a killed creator that was not alive", (a) => { a.creatorProcess = { ...a.creatorProcess, aliveAtTermination: false }; }],
+  ["a killed creator that ended cleanly", (a) => { a.creatorProcess = { ...a.creatorProcess, exit: { code: 0, signal: null } }; }],
   ["a creator without its exit status", (a) => { delete a.creatorProcess.exit; }],
-  ["an exited creator whose verb failed", (a) => { a.creatorProcess = { terminated: "exited", aliveAtTermination: false, exit: { code: 1, signal: null } }; }],
+  ["a natural exit substituted for the kill", (a) => {
+    a.creatorProcess = { ...a.creatorProcess, terminated: "exited", aliveAtTermination: false, exit: { code: 0, signal: null } };
+  }],
+  ["an exited creator whose verb failed", (a) => {
+    a.creatorProcess = { ...a.creatorProcess, terminated: "exited", aliveAtTermination: false, exit: { code: 1, signal: null } };
+  }],
+  ["the exit-time hold claimed for the wrong creator", (a) => { a.creatorProcess.parkedAtExit = !a.creatorProcess.parkedAtExit; }],
+  ["the second client acknowledged the pair only after the creator was killed", (a) => {
+    const t = a.timeline as string[];
+    const ack = t.indexOf("second-client-acknowledged");
+    const staged = t.indexOf("second-client-staged");
+    const killed = t.indexOf("creator-terminated");
+    t.splice(killed + 1, 0, "second-client-staged", "second-client-acknowledged");
+    t.splice(ack, 1);
+    t.splice(staged, 1);
+  }],
+  ["the handoff credited to the proof (no second-client acknowledgment)", (a) => {
+    a.timeline = (a.timeline as string[]).filter((m) => m !== "second-client-staged" && m !== "second-client-acknowledged");
+  }],
+  ["the second client acknowledged another run", (a) => { a.secondClient.acknowledgedRunId = a.runs.other; }],
+  ["no second-client acknowledgment recorded", (a) => { delete a.secondClient.acknowledgedRunId; }],
+  ["a second client on another surface", (a) => { a.secondClient.surface = a.creator === "cli" ? "mcp" : "cli"; }],
   ["no second client", (a) => { a.secondClient.processes = 0; }],
   ["a card of another run", (a) => { a.secondClient.status.runId = a.runs.other; }],
   ["a card without the running operation", (a) => { a.secondClient.status.runningTasks = 0; }],
@@ -237,7 +275,17 @@ const MCP_MUTATIONS: Mutation[] = [
   ["no install record", (a) => { delete a.install; }],
   ["an extra workflow tool on the installed server", (a) => { a.mcpTools = [...a.mcpTools, "workflow_extra"]; }],
   ["a missing workflow tool on the installed server", (a) => { a.mcpTools = a.mcpTools.filter((t: string) => t !== "workflow_stop"); }],
-  ["a long-lived creator that exited instead of being killed", (a) => { a.creatorProcess = { terminated: "exited", aliveAtTermination: false, exit: { code: 0, signal: null } }; }],
+  // RB-N01: the committed tree and server digests stay correct; only the launch differs.
+  ["an extra argument after the committed argv", (a) => { a.install.launch = { ...a.install.launch, args: [...a.install.launch.args, "--inspect"] }; }],
+  ["a flag before the committed argv", (a) => { a.install.launch = { ...a.install.launch, args: ["--smol", ...a.install.launch.args] }; }],
+  ["another server path in the argv", (a) => { a.install.launch = { ...a.install.launch, args: ["mcp/other.mjs", "mcp/server.mjs"] }; }],
+  ["the argv reordered", (a) => { a.install.launch = { ...a.install.launch, args: [...a.install.launch.args, "x"].reverse() }; }],
+  ["a parent-directory cwd", (a) => { a.install.launch = { ...a.install.launch, cwd: ".." }; }],
+  ["an absolute cwd", (a) => { a.install.launch = { ...a.install.launch, cwd: "/opt/afw" }; }],
+  ["a drive-letter cwd", (a) => { a.install.launch = { ...a.install.launch, cwd: "D:/afw" }; }],
+  ["another relative cwd", (a) => { a.install.launch = { ...a.install.launch, cwd: "mcp" }; }],
+  ["another command", (a) => { a.install.launch = { ...a.install.launch, command: "node" }; }],
+  ["an extra launch field", (a) => { a.install.launch = { ...a.install.launch, env: { X: "1" } }; }],
 ];
 
 describe("THE detached-client verifier rejects every known-bad variation of each real artifact", () => {
@@ -252,9 +300,6 @@ describe("THE detached-client verifier rejects every known-bad variation of each
       if (creator === "mcp") mutations.push(...MCP_MUTATIONS);
       else {
         mutations.push(["an install record on a non-MCP creator", (a) => { a.install = real.get("mcp")?.install ?? {}; }]);
-        if (creator === "library") {
-          mutations.push(["a long-lived creator that exited", (a) => { a.creatorProcess = { terminated: "exited", aliveAtTermination: false, exit: { code: 0, signal: null } }; }]);
-        }
       }
       const accepted: string[] = [];
       for (const [label, mutate] of mutations) {
@@ -275,7 +320,10 @@ describe("THE detached-client verifier rejects every known-bad variation of each
   test("an unreadable committed install fails the MCP artifact closed", () => {
     const base = real.get("mcp");
     if (!base) throw new Error("the real MCP leg did not produce an artifact");
-    const unreadable: CommittedReader = { fileDigest: () => undefined, treeId: () => undefined };
+    const unreadable: CommittedReader = { fileDigest: () => undefined, treeId: () => undefined, mcpLaunch: () => undefined };
+    // The committed tree and server read correctly, but the launch entry differs from the recorded one.
+    const otherLaunch: CommittedReader = { ...committedFromGit, mcpLaunch: () => ({ command: "bun", args: ["mcp/server.mjs", "--x"], cwd: "." }) };
+    expect(verifyDetachedArtifact(base, { revision: REVISION, leg: "detached-client-mcp" }, otherLaunch)).toContain("exact committed launch entry");
     expect(verifyDetachedArtifact(base, { revision: REVISION, leg: "detached-client-mcp" }, unreadable)).toBeDefined();
     expect(verifyDetachedArtifact(base, { revision: REVISION, leg: "detached-client-mcp" }, committedFromGit)).toBeUndefined();
   });
@@ -387,6 +435,56 @@ describe("each negative control catches its guard being removed (revert -> the c
         const broken = { ...structuredClone(base), testDrivers: [...s.testDrivers] };
         expect(verifyDetachedArtifact(broken, { revision: REVISION, leg: "detached-client-cli" })).toBeDefined();
       }
+    } finally {
+      expect(await s.dispose()).toBe(true);
+    }
+  }, LEG_MS);
+});
+
+describe("the handoff and the kill cannot be laundered (RB-M06)", () => {
+  test("a natural exit is not the kill: the CLI creator run without its exit-time hold ends on its own and fails the leg", async () => {
+    const s = new ProofSession("cli", { workRoot: EVIDENCE, repoRoot: REPO, revision: REVISION }, { ...defaultEntries(REPO), exitHold: "" });
+    try {
+      await s.controlInit();
+      await s.startService();
+      const outcome = await cliCreator(s);
+      await poll(() => s.heldDispatch(outcome.proof.runId), 30_000, "the held dispatch");
+      await stageSecondClient(s, outcome.proof);
+      // Without the hold, `afw run` exits by itself once creation is acknowledged.
+      await outcome.creator.waitExit(30_000);
+      const natural = await outcome.terminate();
+      expect(natural).toEqual({ terminated: "exited", aliveAtTermination: false, exit: { code: 0, signal: null }, parkedAtExit: false });
+      const base = real.get("cli");
+      if (!base) throw new Error("the real CLI leg did not produce an artifact");
+      expect(verifyDetachedArtifact({ ...structuredClone(base), creatorProcess: natural }, { revision: REVISION, leg: "detached-client-cli" }))
+        .toContain("not killed while alive");
+    } finally {
+      expect(await s.dispose()).toBe(true);
+    }
+  }, LEG_MS);
+
+  test("a second client handed the pair only after the creator died fails the leg", async () => {
+    const s = new ProofSession("library", { workRoot: EVIDENCE, repoRoot: REPO, revision: REVISION });
+    try {
+      await s.controlInit();
+      await s.startService();
+      const outcome = await libraryCreator(s);
+      await poll(() => s.heldDispatch(outcome.proof.runId), 30_000, "the held dispatch");
+      s.mark("dispatch-held");
+      // THE LAUNDERING: the creator is killed first, the second client receives the pair after.
+      const termination = await outcome.terminate();
+      s.mark("creator-terminated");
+      const staged = await stageSecondClient(s, outcome.proof);
+      expect(staged.acknowledgedRunId).toBe(outcome.proof.runId);
+      expect(s.timeline.indexOf("creator-terminated")).toBeLessThan(s.timeline.indexOf("second-client-acknowledged"));
+      const base = real.get("library");
+      if (!base) throw new Error("the real library leg did not produce an artifact");
+      const rest = DETACHED_MILESTONES.slice(DETACHED_MILESTONES.indexOf("negatives-checked"));
+      const laundered = { ...structuredClone(base), creatorProcess: termination, timeline: [...s.timeline, ...rest] };
+      expect(verifyDetachedArtifact(laundered, { revision: REVISION, leg: "detached-client-library" })).toContain("milestones");
+      // The same observations in the proven order are accepted.
+      expect(verifyDetachedArtifact({ ...laundered, timeline: [...DETACHED_MILESTONES] }, { revision: REVISION, leg: "detached-client-library" }))
+        .toBeUndefined();
     } finally {
       expect(await s.dispose()).toBe(true);
     }

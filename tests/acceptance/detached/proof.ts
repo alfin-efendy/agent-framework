@@ -8,16 +8,21 @@
 //      driver pre-registered behind the public `claude-cli` id;
 //   2. the creator — the `afw` executable, the COMMITTED installed MCP server, or a
 //      library-embedded process — creates two runs; the private (id, capability) pair
-//      reaches this proof only on the creator's inherited private pipe, and the proof
-//      run's single dispatch is HELD open by the recording driver;
-//   3. the creator process is terminated (killed while alive; the one-shot `afw run`
-//      verb ends on its own as soon as creation is acknowledged, and is killed if still
-//      alive) and observed dead;
+//      reaches this proof (the trusted launcher) only on the creator's inherited private
+//      pipe, and the proof run's single dispatch is HELD open by the recording driver;
+//   3. the pair is handed to a FRESH second client on ITS inherited private pipe, and the
+//      second client acknowledges it there (its own receipt frame naming the run) while
+//      the creator is still alive; only then is the creator KILLED while alive and
+//      observed dead by SIGKILL (spec 8.4 "hand them to a fresh second client and
+//      disconnect the creator process"; plan W6-DETACH step 3 "then kill the creator").
+//      The one-shot `afw run` verb, which returns as soon as creation is acknowledged
+//      (spec 8.2), is parked at `process.exit` by an exit-time hold so the kill finds it
+//      alive — a natural exit fails the leg;
 //   4. the negative controls run against the still-held run (the id alone, another
 //      run's capability or pair, the removed owner-token path, client-selected test
-//      drivers), then a FRESH second client — given only the transferred pair on its own
-//      private pipe — reads the card, waits on the result while receiving progress,
-//      stops the run and reads the terminal outcome.
+//      drivers), then the second client is released: holding only the pair, it reads the
+//      card, waits on the result while receiving progress, stops the run and reads the
+//      terminal outcome through the creator's own surface.
 //
 // The observations become the leg's artifact; the leg passes only when THE verifier
 // (`verifyDetachedArtifact`) accepts the persisted artifact. Every captured process
@@ -41,6 +46,7 @@ import {
   OPERATOR_ONLY_DRIVER,
   readCommittedTree,
   readCommittedTreeId,
+  sameLaunch,
   SERVICE_DRIVER,
   type ControlOp,
   type DetachedCreator,
@@ -49,7 +55,7 @@ import {
   type DetachedProofArtifact,
   type DetachedTestDriverRefusal,
 } from "./artifact.ts";
-import { probeNegatives, taskStates } from "./ipc-probe.ts";
+import { probeNegatives } from "./ipc-probe.ts";
 import { HELD_SCRIPT } from "./library-client.ts";
 import { McpStdioClient } from "./mcp-client.ts";
 import { ChildPool, delay, isolatedEnv, poll, spawnPlain, spawnPrivate, type TrackedChild } from "./process.ts";
@@ -72,15 +78,21 @@ export interface DetachedEntries {
   readonly cli: string;
   readonly daemon: string;
   readonly library: string;
+  readonly second: string;
+  /** The exit-time hold preloaded into the CLI creator ("" runs it without one: self-test laundering only). */
+  readonly exitHold: string;
 }
 // The leg run (`runDetachedProof`) always uses `defaultEntries`; only the self-test's
-// single-step mutation checks construct a session with a regressed entry.
+// single-step laundering and mutation checks construct a session with other entries.
 
 export function defaultEntries(repoRoot: string): DetachedEntries {
+  const here = path.join(repoRoot, "tests", "acceptance", "detached");
   return {
     cli: path.join(repoRoot, "packages", "cli", "src", "cli.ts"),
-    daemon: path.join(repoRoot, "tests", "acceptance", "detached", "daemon.ts"),
-    library: path.join(repoRoot, "tests", "acceptance", "detached", "library-client.ts"),
+    daemon: path.join(here, "daemon.ts"),
+    library: path.join(here, "library-client.ts"),
+    second: path.join(here, "second-client.ts"),
+    exitHold: path.join(here, "exit-hold.ts"),
   };
 }
 
@@ -93,7 +105,6 @@ export interface DetachedProofResult {
 }
 
 const STEP_MS = 30_000;
-const PROGRESS_TOKEN = "afw-detached-proof-progress";
 const CREATOR_LETTER: Readonly<Record<DetachedCreator, string>> = { cli: "c", mcp: "m", library: "l" };
 
 function isPair(value: unknown): value is RunHandoff {
@@ -304,19 +315,22 @@ function observations(child: TrackedChild): Array<Record<string, unknown>> {
 export interface CreatorOutcome {
   readonly proof: RunHandoff;
   readonly other: RunHandoff;
-  /** Terminate the creator (after the dispatch is held and the pair handed off) and observe its exit. */
+  /** The creator process. */
+  readonly creator: TrackedChild;
+  /** Kill the creator (after the second client acknowledged the pair) and observe its exit. */
   terminate(): Promise<DetachedProofArtifact["creatorProcess"]>;
 }
 
 /**
  * Kill a creator and report what the OS observed. It counts as killed only when the kill
  * found it alive AND it ended by that kill (SIGKILL); a creator that finished on its own
- * just before the kill landed is reported as exited, with its own exit status.
+ * before the kill landed is reported as exited, with its own exit status (and fails the
+ * leg: a natural exit never substitutes for the kill).
  */
-async function killCreator(creator: TrackedChild): Promise<DetachedProofArtifact["creatorProcess"]> {
+async function killCreator(creator: TrackedChild, parkedAtExit: boolean): Promise<DetachedProofArtifact["creatorProcess"]> {
   const { wasAlive, exit } = await creator.kill();
   const killed = wasAlive && exit.signal === "SIGKILL";
-  return { terminated: killed ? "killed" : "exited", aliveAtTermination: killed, exit: { code: exit.code, signal: exit.signal } };
+  return { terminated: killed ? "killed" : "exited", aliveAtTermination: killed, exit: { code: exit.code, signal: exit.signal }, parkedAtExit };
 }
 
 /** Record one client-selected test-driver attempt with exact before/after counts. */
@@ -356,16 +370,17 @@ export async function cliCreator(s: ProofSession): Promise<CreatorOutcome> {
   const other = s.pairFrom(otherCreator.child);
   if (otherCreator.code !== 0 || !otherCreator.stdout.includes(`run ${other.runId}: created`)) throw new Error("afw run did not create the other run");
   s.mark("other-run-created");
-  const creator = s.cli("cli-creator-proof", ["run", script], { hostProof: s.hostProof });
+  // `afw run` returns as soon as creation is acknowledged (spec 8.2). The exit-time hold
+  // parks the finished verb at `process.exit` so the creator is still alive when the
+  // proof kills it after the second client acknowledged the pair.
+  const hold = s.entries.exitHold ? ["--preload", s.entries.exitHold] : [];
+  const creator = spawnPrivate(s.pool, "cli-creator-proof", [s.bun, "--no-env-file", ...hold, s.entries.cli, "run", script],
+    { cwd: s.root, env: s.env }, { hostProof: s.hostProof });
   await creator.waitFor(() => creator.received.some(isPair) && /^run \S+: created$/m.test(creator.stdout), STEP_MS, "the creation acknowledgement");
   const proof = s.pairFrom(creator);
   if (!creator.stdout.includes(`run ${proof.runId}: created`)) throw new Error("afw run acknowledged another run than it handed off");
   s.mark("proof-run-created");
-  return {
-    proof, other,
-    // `afw run` returns as soon as creation is acknowledged (spec 8.2); kill it if it is still alive.
-    terminate: () => killCreator(creator),
-  };
+  return { proof, other, creator, terminate: () => killCreator(creator, hold.length > 0) };
 }
 
 async function mcpCreator(s: ProofSession, tools: { creator?: string[] }): Promise<CreatorOutcome> {
@@ -392,12 +407,12 @@ async function mcpCreator(s: ProofSession, tools: { creator?: string[] }): Promi
   const proof = await created("detached-mcp-proof");
   s.mark("proof-run-created");
   return {
-    proof, other,
-    terminate: () => killCreator(child),
+    proof, other, creator: child,
+    terminate: () => killCreator(child, false),
   };
 }
 
-async function libraryCreator(s: ProofSession): Promise<CreatorOutcome> {
+export async function libraryCreator(s: ProofSession): Promise<CreatorOutcome> {
   for (const selection of [CLIENT_TEST_DRIVER, OPERATOR_ONLY_DRIVER]) {
     await refusal(s, selection, async () => {
       const probe = s.library(`library-refuse-${selection}`, ["refuse", selection], { hostProof: s.hostProof });
@@ -417,8 +432,8 @@ async function libraryCreator(s: ProofSession): Promise<CreatorOutcome> {
   const proof = s.pairFrom(creator, String(createdLine("proof")!.runId));
   s.mark("proof-run-created");
   return {
-    proof, other,
-    terminate: () => killCreator(creator),
+    proof, other, creator,
+    terminate: () => killCreator(creator, false),
   };
 }
 
@@ -494,106 +509,76 @@ async function libraryNegatives(s: ProofSession, proof: RunHandoff, other: RunHa
 
 type SecondClient = DetachedProofArtifact["secondClient"];
 
-function cardLines(stdout: string, runId: string): { cards: number; running: boolean } {
-  const head = stdout.split(/^result /m)[0] ?? "";
-  return { cards: head.split(`run ${runId} — `).length - 1, running: /^\s+- \[running\] /m.test(head) };
+/** A staged second client: started with the pair on its private pipe, its receipt acknowledged. */
+export interface StagedSecondClient {
+  readonly child: TrackedChild;
+  readonly acknowledgedRunId: string;
 }
 
-async function cliSecond(s: ProofSession, pair: RunHandoff): Promise<SecondClient> {
-  const input = { runId: pair.runId, runCapability: pair.runCapability };
-  const status = await s.cliOnce("cli-second-status", ["status", pair.runId], input);
-  if (status.code !== 0) throw new Error(`the second client could not read the card (${cliErrorCode(status.stderr)})`);
-  const statusCard = cardLines(status.stdout, pair.runId);
-  s.mark("second-client-status");
-  const waiting = s.cli("cli-second-result-wait", ["result", pair.runId, "--wait"], input);
-  await waiting.waitFor(() => cardLines(waiting.stdout, pair.runId).cards > 0, STEP_MS, "progress on the waiting result");
-  const progress = cardLines(waiting.stdout, pair.runId);
-  s.mark("second-client-progress");
-  const stop = await s.cliOnce("cli-second-stop", ["stop", pair.runId], input);
-  const stopped = stop.code === 0 && stop.stdout.includes(`stop ${pair.runId}: stopped`);
-  s.mark("second-client-stop");
-  await waiting.waitExit(STEP_MS);
-  const viaWait = new RegExp(`^result ${pair.runId}: (\\S+)$`, "m").exec(waiting.stdout)?.[1] ?? "";
-  s.mark("second-client-terminal");
-  const read = await s.cliOnce("cli-second-read", ["result", pair.runId], input);
-  const viaRead = new RegExp(`^result ${pair.runId}: (\\S+)$`, "m").exec(read.stdout)?.[1] ?? "";
-  s.mark("second-client-read");
-  return {
-    processes: 4,
-    status: { runId: statusCard.cards > 0 ? pair.runId : "", runningTasks: (status.stdout.match(/^\s+- \[running\] /gm) ?? []).length },
-    progress: { notifications: progress.cards, runId: progress.cards > 0 ? pair.runId : "", runningObserved: progress.running },
-    stop: { stopped },
-    terminal: { viaWait, viaRead },
-  };
+/**
+ * Start the fresh second client with ONLY the pair on its own private pipe and wait for
+ * its own receipt acknowledgment there (a frame naming the run, never the capability).
+ * The proof calls this while the creator is still alive: the handoff is proven creator
+ * -> second client, not creator -> proof.
+ */
+export async function stageSecondClient(s: ProofSession, pair: RunHandoff): Promise<StagedSecondClient> {
+  const args = s.creator === "mcp" ? ["mcp", s.installRoot] : [s.creator];
+  const child = spawnPrivate(s.pool, `${s.creator}-second-client`, [s.bun, "--no-env-file", s.entries.second, ...args],
+    { cwd: s.root, env: s.env }, { runId: pair.runId, runCapability: pair.runCapability });
+  s.mark("second-client-staged");
+  const acknowledged = () => child.received.some((v) => (v as { acknowledged?: unknown } | null)?.acknowledged === pair.runId);
+  await child.waitFor(() => acknowledged() && observations(child).some((o) => o.kind === "staged"), STEP_MS,
+    "the second client's private receipt acknowledgment");
+  s.mark("second-client-acknowledged");
+  return { child, acknowledgedRunId: pair.runId };
 }
 
-async function mcpSecond(s: ProofSession, pair: RunHandoff, tools: { second?: string[] }): Promise<SecondClient> {
-  const { child, client } = s.mcp("mcp-second", { runId: pair.runId, runCapability: pair.runCapability });
-  try {
-    await client.initialize();
-    tools.second = await client.listTools();
-    const status = await client.callTool("workflow_status", { runId: pair.runId });
-    if (status.code) throw new Error(`the second client could not read the card (${status.code})`);
-    s.mark("second-client-status");
-    const waiting = client.callTool("workflow_result", { runId: pair.runId, wait: true }, PROGRESS_TOKEN, 60_000);
-    waiting.catch(() => undefined);
-    await child.waitFor(() => client.progressFor(PROGRESS_TOKEN).length > 0, STEP_MS, "progress on the waiting result");
-    const notes = client.progressFor(PROGRESS_TOKEN);
-    const meta = (note: Record<string, unknown>) => (note._meta ?? {}) as Record<string, unknown>;
-    s.mark("second-client-progress");
-    const stop = await client.callTool("workflow_stop", { runId: pair.runId });
-    s.mark("second-client-stop");
-    const final = await waiting;
-    s.mark("second-client-terminal");
-    const read = await client.callTool("workflow_result", { runId: pair.runId });
-    s.mark("second-client-read");
-    const ownNotes = notes.filter((note) => meta(note)["afw/runId"] === pair.runId);
-    return {
-      processes: 1,
-      status: { runId: String((status.value as { runId?: unknown } | undefined)?.runId ?? ""),
-        runningTasks: taskStates(status.value).filter((state) => state === "running").length },
-      progress: { notifications: ownNotes.length, runId: ownNotes.length > 0 ? pair.runId : "",
-        runningObserved: ownNotes.some((note) => taskStates(meta(note)["afw/card"]).includes("running")) },
-      stop: { stopped: (stop.value as { stopped?: unknown } | undefined)?.stopped === true },
-      terminal: {
-        viaWait: String((final.value as { status?: unknown } | undefined)?.status ?? ""),
-        viaRead: String((read.value as { status?: unknown } | undefined)?.status ?? ""),
-      },
-    };
-  } finally {
-    await child.kill();
-  }
-}
-
-async function librarySecond(s: ProofSession, pair: RunHandoff): Promise<SecondClient> {
-  const second = s.library("library-second", ["second"], { runId: pair.runId, runCapability: pair.runCapability });
+/**
+ * Release the staged second client (only after the creator was observed dead) and record
+ * what it observed through the creator's surface, milestone by milestone.
+ */
+export async function runSecondClient(
+  s: ProofSession, staged: StagedSecondClient, tools: { second?: string[]; launch?: unknown },
+): Promise<{ readonly secondClient: SecondClient; readonly streams: number; readonly findings: number }> {
+  const second = staged.child;
+  const runId = staged.acknowledgedRunId;
+  second.process.stdin?.write("go\n");
   const seen = (kind: string) => observations(second).some((o) => o.kind === kind);
   const order: Array<[string, DetachedMilestone]> = [
     ["status", "second-client-status"], ["progress", "second-client-progress"], ["stop", "second-client-stop"],
     ["result-wait", "second-client-terminal"], ["result-read", "second-client-read"],
   ];
   for (const [kind, milestone] of order) {
-    await second.waitFor(() => seen(kind), STEP_MS, `the library second client's ${kind}`);
+    await second.waitFor(() => seen(kind), STEP_MS, `the second client's ${kind}`);
     s.mark(milestone);
   }
   const exit = await second.waitExit(STEP_MS);
-  if (exit.code !== 0) throw new Error("the library second client failed");
+  if (exit.code !== 0) throw new Error(`the second client failed: ${second.stderr.trim().slice(0, 300)}`);
   const lines = observations(second);
-  const first = (kind: string) => lines.find((o) => o.kind === kind) ?? {};
-  // Every observation must have arrived in the proof order (status, progress, stop, wait, read).
   const kinds = lines.map((o) => String(o.kind)).filter((k) => order.some(([kind]) => kind === k));
   const firstIndex = (kind: string) => kinds.indexOf(kind);
-  if (order.some(([kind], i) => i > 0 && firstIndex(kind) < firstIndex(order[i - 1]![0]))) throw new Error("the library second client ran out of order");
+  if (order.some(([kind], i) => i > 0 && firstIndex(kind) < firstIndex(order[i - 1]![0]))) throw new Error("the second client ran out of order");
+  const first = (kind: string) => lines.find((o) => o.kind === kind) ?? {};
+  const toolsLine = first("tools");
+  if (Array.isArray(toolsLine.tools)) tools.second = (toolsLine.tools as unknown[]).map(String);
+  if (toolsLine.launch !== undefined) tools.launch = toolsLine.launch;
+  const streams = first("streams");
   const status = first("status");
-  const progress = lines.filter((o) => o.kind === "progress" && o.runId === pair.runId);
+  const progress = lines.filter((o) => o.kind === "progress" && o.runId === runId);
+  const states = (o: Record<string, unknown>) => (Array.isArray(o.states) ? o.states.map(String) : []);
   return {
-    processes: 1,
-    status: { runId: String(status.runId ?? ""),
-      runningTasks: Array.isArray(status.states) ? status.states.filter((x) => x === "running").length : 0 },
-    progress: { notifications: progress.length, runId: progress.length > 0 ? pair.runId : "",
-      runningObserved: progress.some((o) => Array.isArray(o.states) && o.states.includes("running")) },
-    stop: { stopped: first("stop").stopped === true },
-    terminal: { viaWait: String(first("result-wait").status ?? ""), viaRead: String(first("result-read").status ?? "") },
+    secondClient: {
+      surface: s.creator,
+      acknowledgedRunId: staged.acknowledgedRunId,
+      processes: 1 + (typeof streams.processes === "number" ? streams.processes : 0),
+      status: { runId: String(status.runId ?? ""), runningTasks: states(status).filter((x) => x === "running").length },
+      progress: { notifications: progress.length, runId: progress.length > 0 ? runId : "",
+        runningObserved: progress.some((o) => states(o).includes("running")) },
+      stop: { stopped: first("stop").stopped === true },
+      terminal: { viaWait: String(first("result-wait").status ?? ""), viaRead: String(first("result-read").status ?? "") },
+    },
+    streams: typeof streams.streams === "number" ? streams.streams : 0,
+    findings: typeof streams.findings === "number" ? streams.findings : 1,
   };
 }
 
@@ -634,7 +619,7 @@ export async function runDetachedProof(creator: DetachedCreator, ctx: DetachedPr
     await s.controlInit();
     s.checkAbort();
     const service = await s.startService();
-    const tools: { creator?: string[]; second?: string[] } = {};
+    const tools: { creator?: string[]; second?: string[]; launch?: unknown } = {};
 
     // 1-2. The creator creates the runs; the pairs arrive on its private pipe.
     const outcome = creator === "cli" ? await cliCreator(s) : creator === "mcp" ? await mcpCreator(s, tools) : await libraryCreator(s);
@@ -643,10 +628,11 @@ export async function runDetachedProof(creator: DetachedCreator, ctx: DetachedPr
     const proofDispatches = s.events().filter((e) => e.event === "dispatch" && e.runId === proof.runId).length;
     s.mark("dispatch-held");
     if (!isPair(proof) || !isPair(other)) throw new Error("the private handoff did not carry both pairs");
-    s.mark("handoff-delivered");
     s.checkAbort();
 
-    // 3. Terminate the creator and observe it dead.
+    // 3. Hand the pair to the fresh second client, which acknowledges it on its own
+    //    private pipe while the creator is still alive; THEN kill the creator.
+    const staged = await stageSecondClient(s, proof);
     const termination = await outcome.terminate();
     s.mark("creator-terminated");
     // Give a disconnect-triggered cancellation time to surface before observing the hold.
@@ -664,9 +650,8 @@ export async function runDetachedProof(creator: DetachedCreator, ctx: DetachedPr
     const pendingAfterNegatives = s.heldDispatch(proof.runId) !== undefined;
     s.checkAbort();
 
-    // 4b. The fresh second client, with only the transferred pair.
-    const secondClient = creator === "cli" ? await cliSecond(s, proof)
-      : creator === "mcp" ? await mcpSecond(s, proof, tools) : await librarySecond(s, proof);
+    // 4b. Release the second client: it drives the creator's surface with only the pair it holds.
+    const { secondClient, streams: secondStreams, findings: secondFindings } = await runSecondClient(s, staged, tools);
     const held = s.events().find((e) => e.event === "dispatch" && e.runId === proof.runId);
     const cancelledByStop = held !== undefined &&
       s.events().some((e) => e.event === "cancel" && e.opId === held.opId && e.held === true);
@@ -675,11 +660,14 @@ export async function runDetachedProof(creator: DetachedCreator, ctx: DetachedPr
     await service.kill();
     const streams = s.pool.streams();
     const secrets = [...s.secrets];
-    const streamFindings = streams.filter((text) => secrets.some((secret) => text.includes(secret))).length;
+    const streamFindings = streams.filter((text) => secrets.some((secret) => text.includes(secret))).length + secondFindings;
     const files = scanFiles(s.scratch, secrets);
 
-    if (creator === "mcp" && tools.creator && tools.second && tools.creator.join(",") !== tools.second.join(",")) {
-      throw new Error("the creator and the second client saw different installed tool lists");
+    if (creator === "mcp") {
+      if (!tools.creator || !tools.second || tools.creator.join(",") !== tools.second.join(",")) {
+        throw new Error("the creator and the second client saw different installed tool lists");
+      }
+      if (!sameLaunch(tools.launch, s.launch!)) throw new Error("the second client launched the server by another entry than the committed one");
     }
     artifact = {
       format: DETACHED_PROOF_FORMAT,
@@ -708,7 +696,7 @@ export async function runDetachedProof(creator: DetachedCreator, ctx: DetachedPr
       secondClient,
       negatives: [...s.negatives],
       testDrivers: [...s.testDrivers],
-      bearers: { streamsScanned: streams.length, filesScanned: files.files, findings: streamFindings + files.findings },
+      bearers: { streamsScanned: streams.length + secondStreams, filesScanned: files.files, findings: streamFindings + files.findings },
     };
     const text = JSON.stringify(artifact, null, 2) + "\n";
     if (secrets.some((secret) => text.includes(secret))) throw new Error("the artifact would carry bearer material");
