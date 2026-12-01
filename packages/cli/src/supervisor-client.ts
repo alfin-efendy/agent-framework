@@ -13,10 +13,11 @@
 // client only transmits what it holds and renders what comes back.
 
 import { randomUUID } from "node:crypto";
-import { IPC_PROTOCOL, parseDecisionReply } from "@afw/schemas";
+import { IPC_PROTOCOL, parseDecisionReply, parseIpcMergeParams, parseIpcMergeReply } from "@afw/schemas";
 import type {
   ErrorEnvelope,
   IpcCreationHandoff,
+  IpcMergeReply,
   IpcOperationName,
   IpcRequestEnvelope,
   ProgressCard,
@@ -56,6 +57,8 @@ export interface RunResultView {
   readonly meta?: unknown;
   readonly error?: string;
   readonly blockedOps?: readonly string[];
+  /** The run's relayed `log(...)` lines of its latest execution (redacted at the receiver). */
+  readonly logs?: readonly (readonly unknown[])[];
 }
 
 /** The outcome of an authenticated human answer. */
@@ -320,6 +323,27 @@ export class SupervisorClient {
     }
   }
 
+  /**
+   * The explicit merge of exactly the selected verified commit ids into `destination`
+   * at the expected integration base (spec 7.3 step 5). The run capability is presented
+   * out of band; the receiver derives write authority from this connection and returns
+   * the published merge or a typed refusal. The selection is never a branch name.
+   */
+  async merge(args: {
+    readonly runId: string; readonly commitIds: readonly string[]; readonly destination: string; readonly expectedIntegrationBase: string;
+  }): Promise<IpcMergeReply> {
+    const params = parseIpcMergeParams({ runId: args.runId, commitIds: [...args.commitIds], destination: args.destination,
+      expectedIntegrationBase: args.expectedIntegrationBase });
+    const capability = this.presentedCapability(args.runId);
+    const client = await this.dialer.dialRun(args.runId);
+    try {
+      const reply = await client.request(envelope("merge", params), { runCapability: capability });
+      return parseIpcMergeReply(requireResult(reply));
+    } finally {
+      await client.close();
+    }
+  }
+
   private parseRunResult(runId: string, result: unknown): RunResultView {
     const record = asRecord(result);
     const status = typeof record["status"] === "string" ? record["status"] : "unknown";
@@ -333,6 +357,9 @@ export class SupervisorClient {
       ...("meta" in record ? { meta: record["meta"] } : {}),
       ...(typeof record["error"] === "string" ? { error: record["error"] } : {}),
       ...(blocked ? { blockedOps: blocked } : {}),
+      ...(Array.isArray(record["logs"])
+        ? { logs: (record["logs"] as unknown[]).filter((line): line is unknown[] => Array.isArray(line)) }
+        : {}),
     };
   }
 }

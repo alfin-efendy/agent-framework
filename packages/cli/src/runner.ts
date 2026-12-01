@@ -139,6 +139,8 @@ export interface ParsedArgs {
   readonly command: string;
   readonly positionals: string[];
   readonly flags: Record<string, string | boolean>;
+  /** Every value a repeatable flag received, in order (e.g. `--commit a --commit b`). */
+  readonly repeated: Record<string, string[]>;
 }
 
 /** Parse argv (after the program name). */
@@ -146,6 +148,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   const [command = "", ...rest] = argv;
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const repeated: Record<string, string[]> = {};
   for (let i = 0; i < rest.length; i++) {
     const token = rest[i]!;
     if (token.startsWith("--")) {
@@ -153,6 +156,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       const next = rest[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
         flags[name] = next;
+        (repeated[name] ??= []).push(next);
         i += 1;
       } else {
         flags[name] = true;
@@ -161,7 +165,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       positionals.push(token);
     }
   }
-  return { command, positionals, flags };
+  return { command, positionals, flags, repeated };
 }
 
 /** The `afw` CLI core, holding one supervisor across control verbs. */
@@ -344,10 +348,12 @@ export class Cli {
         return this.cmdApprove(parsed, this.ipcChannel());
       case "watch":
         return this.cmdWatch(parsed, this.ipcChannel());
+      case "merge":
+        return this.cmdMerge(parsed, this.ipcChannel());
       default:
         this.writeErr(
           `unknown command "${parsed.command}". Commands: build, control-init, run, status, ` +
-            `result, stop, resume, answer, approve, watch, doctor, gc, probe:capabilities`,
+            `result, stop, resume, answer, approve, watch, merge, doctor, gc, probe:capabilities`,
         );
         return 2;
     }
@@ -659,16 +665,57 @@ export class Cli {
       write: (line: string) => this.write(line),
       ...(this.deps.humanIdentity ? { humanIdentity: this.deps.humanIdentity } : {}),
     });
-    // Stream the live tree; the waiting result resolves when the run settles.
+    // Stream the live tree; the waiting result resolves when the run settles. The waiting
+    // promise is OBSERVED immediately, so a control that throws (for example a decision
+    // for the wrong run) never leaves its rejection unhandled; the control's error is
+    // what the command reports.
     const waiting = client.result(runId, { wait: true, onProgress: (card) => controller.renderCard(card) });
+    waiting.catch(() => undefined);
     for (const control of this.deps.watchControls ?? []) await controller.dispatch(control);
     const view = await waiting;
     this.write(`watch ${runId}: ${view.status}`);
     return view.status === "completed" || view.status === "blocked" ? 0 : 1;
   }
 
+  /**
+   * `afw merge <run> --commit <id> [--commit <id> ...] --into <ref> [--base <commit>]`
+   * (spec 7.3 step 5): the explicit merge of EXACTLY the named verified commit ids into
+   * the destination branch. The integration base defaults to the destination's current
+   * tip (the receiver publishes only by a conditional update from that base and rechecks
+   * every receipt against it); a new destination needs `--base`. Never a branch name.
+   */
+  private async cmdMerge(parsed: ParsedArgs, _channel: CallerChannel): Promise<number> {
+    const runId = parsed.positionals[0];
+    const commits = parsed.repeated["commit"] ?? [];
+    const into = parsed.flags["into"];
+    if (!runId || commits.length === 0 || typeof into !== "string" || parsed.positionals.length !== 1) {
+      this.writeErr("Usage: afw merge <run> --commit <id> [--commit <id> ...] --into <ref> [--base <commit>]");
+      return 2;
+    }
+    let base = typeof parsed.flags["base"] === "string" ? parsed.flags["base"] : undefined;
+    if (base === undefined) {
+      const ref = into.startsWith("refs/") ? into : `refs/heads/${into}`;
+      const tip = await this.deps.gitRunner.run(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+        this.deps.repoDir ?? this.deps.workRoot).catch(() => undefined);
+      base = tip && tip.code === 0 ? tip.stdout.trim() : undefined;
+    }
+    if (!base) {
+      this.writeErr("afw merge requires --base <commit> when the destination branch does not exist yet");
+      return 2;
+    }
+    const reply = await this.requireIpc().merge({ runId, commitIds: commits, destination: into, expectedIntegrationBase: base });
+    if (reply.merged) {
+      this.write(`merge ${runId}: merged ${commits.length} verified commit(s) into ${reply.destination} at ${reply.commit}`);
+      return 0;
+    }
+    this.writeErr(`merge ${runId}: refused (${reply.code}): ${reply.reason}`);
+    return 1;
+  }
+
   private renderResult(view: RunResultView): number {
     this.write(`result ${view.runId}: ${view.status}`);
+    // The run's relayed log lines (spec 5 F31), already redacted at the receiver.
+    for (const line of view.logs ?? []) this.write(`  log: ${line.map((part) => typeof part === "string" ? part : JSON.stringify(part)).join(" ")}`);
     if (view.error !== undefined) {
       this.writeErr(`result error: ${view.error}`);
     } else {

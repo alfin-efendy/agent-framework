@@ -27,9 +27,11 @@
 //     receipt (done / blocked);
 //   - renders status/stop from the state it actually observed.
 //
-// The Windows worker execution boundary is injected as a `WorkerExecutionBoundary`
-// (the test double in unit tests; the real Job Object boundary on the Windows
-// acceptance runner, task T11).
+// The run-level execution boundary is injected as a `WorkerExecutionBoundary` (the
+// in-process policy boundary offline). An `os-process` driver is dispatched ONLY
+// through the operator's trusted launcher (`SupervisorOptions.launcher`), which
+// establishes one confined worker per attempt (`confined-dispatch.ts`); without it the
+// dispatch is refused fail-closed.
 
 import { createRedactor, type Redactor, type RedactionSink, type RedactionOutcome } from "@afw/compaction";
 import { isRunId, validate } from "@afw/schemas";
@@ -61,6 +63,7 @@ import {
 import { Journal, InjectedFault } from "../journal/journal.ts";
 import { validateAgainstAuthorSchema } from "../structured/author-schema.ts";
 import {
+  grantAllowsWrite,
   intersectGrants,
   raisesAbove,
   readOnlyGrant,
@@ -92,7 +95,13 @@ import { AgentCapExceeded, Scheduler, SchedulerAborted } from "./scheduler.ts";
 import { AdmissionOwner } from "./admission-owner.ts";
 import { BudgetMetering, routeMetering, type TelemetryReconciliation, type UsageReadingFields } from "./budget-metering.ts";
 import { BudgetRefusalError } from "../budget/errors.ts";
-import { resolveFamilyPair, scrubFamilyStamps, stampFamily } from "./cross-model.ts";
+import { resolveFamilyPair, scrubFamilyStamps, stampFamily, admitPeerCall, stampObservedReply } from "./cross-model.ts";
+import type { ModelFamilyResolver, ModelFamily } from "../contracts/model-family.ts";
+import {
+  confinedPreContext, establishConfinedWorker, readOnlyAssignment, type ConfinedAttempt, type ConfinedWorkerLauncher,
+} from "./confined-dispatch.ts";
+import { recordTurnObservation, reviewReceiptPath } from "./review-receipt.ts";
+import type { ReviewReceipt } from "@afw/schemas";
 import { WriterDeadlines, type FencedWriterAttemptReport, type LateRefusal, type WriterReconciliation } from "./writer-deadline.ts";
 import { BudgetLedger } from "../budget/index.ts";
 import { JournalAdmissionStore } from "../contracts/budget-authority.ts";
@@ -103,7 +112,8 @@ import { DecisionAuthority, type AnswerRequest, type DecisionResult, type GateAc
 import { RegistryWriter, lifecycleOf } from "./registry-writer.ts";
 import { verifyEffectReceipt, type VerifiedEffectReceipt } from "../effect-verifier.ts";
 import { WorktreeManager, type CreatedWorktree, type CreateWorktreeOptions, type GitRunner } from "../worktree.ts";
-import { SupervisorCommitService } from "../commit-service.ts";
+import { MergeJournalView, SupervisorCommitService } from "../commit-service.ts";
+import { mergeReplyFromOutcome, type IpcMergeReply } from "../contracts/ipc.ts";
 import { TrustedWriterVerification } from "../writer-verification.ts";
 import { ProcessCheckerRunner, type CheckerRunner } from "../checker-runner.ts";
 import * as writerRecovery from "./writer-recovery.ts";
@@ -111,6 +121,8 @@ import { latestExecutionLogs, markLogExecution } from "./log-relay.ts";
 import { logicalCallIdentity, effectIdentity, type LogicalPosition } from "../journal/identities.ts";
 import type {
   CommitService,
+  MergeOutcome,
+  MergeRefusalCode,
   OperationAssignment,
   PermittedChange,
   ChangeKind,
@@ -130,6 +142,7 @@ import { TransportBoundaryError } from "../transports.ts";
 import type {
   AgentDriver,
   DispatchRequest,
+  DriverContext,
   InteractionPolicy,
   Settlement,
   WorktreeBinding,
@@ -250,6 +263,26 @@ export interface SupervisorOptions {
     resolve(profile: string): string | undefined;
     observe(operation: { runId: string; opId: string; driverId: string }): string | undefined;
   };
+  /**
+   * The operator-only confined launch seam (spec 7.2, Decision 5): the trusted
+   * `OsBoundaryLauncher` (with its injected backends), the trusted route resolver and
+   * the runner's broker principal resolver. When set, an `os-process` driver is
+   * dispatched through a per-attempt confined worker the launcher establishes; absent,
+   * every `os-process` dispatch is refused fail-closed (the offline default). Supplied
+   * only by trusted composition — never by a client request.
+   */
+  readonly launcher?: ConfinedWorkerLauncher;
+  /**
+   * The trusted cross-model family resolver (spec 11). A call that declares `peer`
+   * resolves both labels through it before dispatch and its delivered reply is stamped
+   * from the transport-observed model. Absent, a `peer` call is refused (unknown family).
+   */
+  readonly modelFamilyResolver?: ModelFamilyResolver;
+  /**
+   * The CPU count the default concurrency cap is computed from (`min(16, CPUs-2)`);
+   * defaults to the host's reported count. A test seam for synthetic counts (F10).
+   */
+  readonly cpuCount?: number;
 }
 
 /** Schedule a deadline callback after `ms`; returns a cancel function. */
@@ -489,7 +522,10 @@ interface ObservedState {
   phase: "running" | RunStatus;
   readonly startedAt: number;
   endedAt?: number;
-  readonly activeOps: Map<string, { driver: AgentDriver; driverId: string; model: string; effort: string }>;
+  readonly activeOps: Map<string, { driver: AgentDriver; driverId: string; model: string; effort: string; abort?: AbortController;
+    phase?: string }>;
+  /** The phases the run's calls declared, in first-seen order (the card's plan, spec 9.2). */
+  readonly phases?: string[];
   lastResolved?: { driverId: string; model: string; effort: string };
   blockedOps: string[];
   /** Cancellation outcome per op: a request recorded immediately, confirmation on termination (6.6). */
@@ -584,12 +620,19 @@ type WriterOutputRung = "native" | "result-tool" | "repair";
  * is refused before dispatch. The `AgentDriver` contract does not declare it yet.
  */
 interface StructuredWriterRoute {
-  writerOutputSource?(request: DispatchRequest): unknown;
+  writerOutputSource?(request: DispatchRequest, ctx?: DriverContext): unknown;
 }
 
-function writerOutputRung(driver: AgentDriver, request: DispatchRequest): WriterOutputRung | undefined {
+/**
+ * The writer rung the route attests for one request. On the confined path the
+ * supervisor passes the pre-dispatch production context (with the route's operator-
+ * supplied probe evidence), so the rung must match the probe evidence; an unconfined
+ * in-process route is asked without a context, exactly as before.
+ */
+function writerOutputRung(driver: AgentDriver, request: DispatchRequest, ctx?: DriverContext): WriterOutputRung | undefined {
   const route = driver as AgentDriver & StructuredWriterRoute;
-  const rung = typeof route.writerOutputSource === "function" ? route.writerOutputSource(request) : undefined;
+  const rung = typeof route.writerOutputSource === "function"
+    ? (ctx ? route.writerOutputSource(request, ctx) : route.writerOutputSource(request)) : undefined;
   return rung === "native" || rung === "result-tool" || rung === "repair" ? rung : undefined;
 }
 
@@ -847,7 +890,7 @@ export class Supervisor {
   }
 
   private cap(): number {
-    return this.opts.maxConcurrency ?? defaultConcurrencyCap(navigatorCpus());
+    return this.opts.maxConcurrency ?? defaultConcurrencyCap(this.opts.cpuCount ?? navigatorCpus());
   }
 
   /** Resolve the project policy once. Tests may inject a grant directly. */
@@ -1078,6 +1121,14 @@ export class Supervisor {
       });
     }
 
+    // A same-run re-execution (a resume) SUPERSEDES the previous execution's
+    // child-creation authority (spec 9.4, plan 1.1 item 9a): its run-level child
+    // credential and every still-live per-attempt credential are revoked BEFORE this
+    // execution mints its own under the newly resolved grant, so a broader credential
+    // minted before a narrowed resume can never create a child that requests a removed
+    // tool. Revoked under the run lock, so a refused (locked) resume revokes nothing.
+    if (sameRun) this.revokeExecutionCredentials(runId);
+
     // The run-level child-creation authority (spec 9.4): the depth-bound credential
     // the trusted owner route (`issueChildCredential` / `createChildRun`) resolves. It
     // is NOT injected into any worker environment — each worker instead receives a
@@ -1144,6 +1195,7 @@ export class Supervisor {
       phase: "running",
       startedAt: now(),
       activeOps: new Map(),
+      phases: [],
       blockedOps: [],
       cancellations: new Map(),
     };
@@ -1315,10 +1367,20 @@ export class Supervisor {
     let runRefusal: ControlError | undefined;
     let diverged = !replay; // a fresh run is always "live"
     const families = this.opts.modelFamilies;
+    const familyResolver = this.opts.modelFamilyResolver;
     const resolvedFamilies = new Map<number, string>();
     // The client-facing relay of THIS execution's journaled log lines (spec 5 F31).
     const logRelay: unknown[][] = [];
     const logExecution = randomUUID();
+    const groupOutcomes: unknown[] = [];
+    const flushGroupOutcomes = (): void => {
+      if (groupOutcomes.length === 0) return;
+      const lines = groupOutcomes.splice(0).map((row) => JSON.stringify(row) + "\n").join("");
+      try {
+        const fd = openSync(path.join(dir, "groups.jsonl"), "a");
+        try { writeFileSync(fd, lines); fsyncSync(fd); } finally { closeSync(fd); }
+      } catch { /* the group outcome record is best-effort for the run itself */ }
+    };
     this.logRelays.set(runId, logRelay);
     markLogExecution(dir, logExecution);
 
@@ -1338,9 +1400,14 @@ export class Supervisor {
         // The scheduler enforces the per-tree agent cap across the whole run tree,
         // atomically (spec 6.6, F19/F21); a refusal throws before any dispatch.
         scheduler.admitAgent({ runId, treeId });
-        if (Object.hasOwn(call.opts, "peer")) {
-          resolvedFamilies.set(call.callIndex, resolveFamilyPair(call.opts["profile"], call.opts["peer"],
-            (profile) => families?.resolve(profile)));
+        if (call.peer !== undefined || Object.hasOwn(call.opts, "peer")) {
+          // Spec 11: both labels resolve through the TRUSTED resolver before any
+          // dispatch; an unknown or same-family pair throws here (zero dispatch). The
+          // peer is the sandbox-validated label (`call.peer`, equal to `opts.peer`).
+          const peer = call.peer ?? call.opts["peer"];
+          resolvedFamilies.set(call.callIndex, familyResolver
+            ? admitPeerCall(familyResolver, call.opts["profile"], peer)
+            : resolveFamilyPair(call.opts["profile"], peer, (profile) => families?.resolve(profile)));
         }
       },
       // #3: expose the SAME shared-turn balance to scripts (the `budget` global reads
@@ -1370,6 +1437,12 @@ export class Supervisor {
         } catch { /* the owned-log sink is best-effort */ }
       },
       redactDiagnostic: redact,
+      // The sandbox's group outcomes (pure-member failure, stage outcomes, skips) are
+      // collected per execution and recorded DURABLY (one fsync'd append) when the
+      // sandbox finishes, so a 4,096-member group costs one write, not one per member.
+      groupOutcome(event) {
+        groupOutcomes.push({ execution: logExecution, ...event });
+      },
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
         if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
         const callIdentity = `call-${call.callIndex}`;
@@ -1456,7 +1529,13 @@ export class Supervisor {
         // silently exempted (spec section 9.6, review T11 finding B1 / issue 5).
         const launchKind = driver.launch;
         const exemptInProcess = launchKind === "in-process";
-        if (!exemptInProcess) {
+        // An EXPLICIT `os-process` driver is dispatched through the operator's trusted
+        // launcher when one is configured: a per-attempt confined worker is established
+        // below, after the durable assignment is bound and before the driver is called
+        // (spec 7.2, Decision 5). An omitted or unknown launch kind is never confined —
+        // it stays refused.
+        const confinedLaunch = launchKind === "os-process" ? this.opts.launcher : undefined;
+        if (!exemptInProcess && !confinedLaunch) {
           const declared = launchKind ?? "<omitted>";
           const refusal = controlError(
             "execution-boundary-unavailable",
@@ -1515,7 +1594,9 @@ export class Supervisor {
           if (err instanceof ControlError) { runRefusal = new ControlError(redactEnvelope(err.envelope, redact)); throw runRefusal; }
           throw err;
         }
-        const routeEnforcement = observedEnforcement(state.boundary.confinement);
+        // A confined route is dispatched ONLY through a verified `os-enforced`
+        // establishment (refused otherwise, below), so it attests OS enforcement.
+        const routeEnforcement = observedEnforcement(confinedLaunch ? "os-enforced" : state.boundary.confinement);
         if (!enforcementMeetsAll(routeEnforcement, stepGrant.enforcement)) {
           runRefusal = controlError("enforcement-unmet",
             redact(`the selected route does not meet the step's required enforcement for ${callIdentity}`),
@@ -1624,7 +1705,11 @@ export class Supervisor {
           try {
             writeRequest = this.resolveWriteRequest(call, stepGrant, callIdentity, redact);
             if (schema !== undefined) {
-              const selection = writerOutputRung(driver, req);
+              const selection = writerOutputRung(driver, req, confinedLaunch
+                ? confinedPreContext(confinedLaunch, driver, req, {
+                    hostOS: this.opts.hostOS ?? (process.platform === "win32" ? "windows" : process.platform), workRoot: this.opts.workRoot,
+                  })
+                : undefined);
               if (selection === undefined) {
                 throw controlError("writer-output-unverified", "The writer route has no verified structured output rung.",
                   "Select a route that attests the structured output rung before dispatch.");
@@ -1777,7 +1862,7 @@ export class Supervisor {
         // LIVE call (after the replay cache check), so a replayed prefix never re-gates.
         if (call.opts["requireApproval"] === true) {
           const gateId = `${opId}-gate`;
-          const outcome = await this.pendingDecisions.suspend({
+          const raised = this.pendingDecisions.suspend({
             runId, opId, revision: state.revision,
             target: { kind: "approval-gate", gateId },
             evidence: this.safeEvidence(state, { opId, outcome: "failure", usage: {}, sideEffect: "none",
@@ -1785,7 +1870,11 @@ export class Supervisor {
                 message: `the call ${callIdentity} requires approval before dispatch`, remediation: "approve or deny the gate", retriable: false }) }),
             capabilityDigest: state.capability.digest,
           });
+          // Show the gate on the card when it is RAISED (spec 9.2/9.3), before the
+          // decision arrives, and notify any live waiting `result` of it.
           state.observed.pending = this.pendingDecisions.pendingItem(opId);
+          this.notifyWatchers(state);
+          const outcome = await raised;
           this.refreshPending(state);
           if (outcome.kind !== "approved") {
             // Denied (or stopped): zero dispatch. Settle the call as denied and revoke
@@ -1808,6 +1897,7 @@ export class Supervisor {
         const release = await scheduler.acquire(treeId);
         const startedAt = now();
         timings.push({ opId, queuedAt, startedAt });
+        let confined: ConfinedAttempt | undefined;
         try {
           if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
           if (!writeRequest && !assigned.checkoutPresent) {
@@ -1856,6 +1946,11 @@ export class Supervisor {
             if (writeRequest) this.metering.holdForInspection(opId);
           }
 
+          const nextPosition = () => {
+            settlementOrder.push(opId);
+            return settlementCounter++;
+          };
+
           // A fenced-capture writer: bind its assignment durably BEFORE dispatch (spec
           // 7.3 step 1) in a tagged commit journal over the trusted repository, so the
           // supervisor — never the worker — owns the permitted scope and pinned checker.
@@ -1867,23 +1962,56 @@ export class Supervisor {
               write: writeRequest, worktree: checkout, branch, repository: this.repoDir(),
               position: call.position, redactor: this.writerRedactor(state), ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             });
+          }
+
+          // Confined dispatch (spec 7.2, Decision 5): establish this attempt's worker
+          // through the trusted launcher AFTER its durable assignment is bound and
+          // BEFORE the driver is called. A refusal is recorded as this op's settled
+          // failure and rejects the run fail-closed (zero workers launched).
+          let driverContext: DriverContext | undefined;
+          if (confinedLaunch) {
+            const assignment = writerBinding?.assignment ?? readOnlyAssignment({
+              runId, opId, attemptId: req.attemptId, branch, base: checkout.baseCommit,
+              inputDigest: "sha-256:" + inputsHash, deadlineAt: Date.now() + (timeoutMs ?? 6 * 60 * 60 * 1000),
+            });
+            const established = await establishConfinedWorker({
+              launch: confinedLaunch, driver, request: req, assignment, stepGrant,
+              outputSource: writeRequest?.outputSource ?? (schema === undefined ? "text" : writerOutputRung(driver, req) ?? "native"),
+              runDir: dir, hostOS: this.opts.hostOS ?? (process.platform === "win32" ? "windows" : process.platform),
+              workRoot: this.opts.workRoot, redactor: state.redactor,
+            });
+            if (!established.established) {
+              this.writeSettleFailure(state, { opId, outcome: "failure", usage: {}, sideEffect: "none", outputSource: "text", raw: {} },
+                established.error.envelope, nextPosition());
+              runRefusal = new ControlError(redactEnvelope(established.error.envelope, redact));
+              throw runRefusal;
+            }
+            confined = established.attempt;
+            // Attach the launcher's verified confinement to the request (the transport's
+            // `open` admits only this exact descriptor) and use the returned fence source
+            // as the writer's independent witness (replacing the unestablished `undefined`).
+            req = { ...req, confinement: confined.confinement.spawn };
+            if (writerBinding) writerBinding = { ...writerBinding, fenceSource: confined.fenceSource };
+            driverContext = confined.context;
+          }
+          if (writerBinding) {
             // Register the live attempt with the deadline/stop lifecycle (spec 6.6, F29).
             this.writerDeadlines.register({ runId, opId, driverId: driver.id, binding: writerBinding,
               checkout: checkout.path, grant: stepGrant });
           }
 
-          observed.activeOps.set(opId, { driver, driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value });
+          const callPhase = typeof call.opts["phase"] === "string" && call.opts["phase"].trim() !== "" ? call.opts["phase"] : undefined;
+          if (callPhase && !observed.phases?.includes(callPhase)) observed.phases?.push(callPhase);
+          observed.activeOps.set(opId, { driver, driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value,
+            ...(confined ? { abort: confined.abort } : {}), ...(callPhase ? { phase: callPhase } : {}) });
+          this.notifyWatchers(state);
           observed.lastResolved = { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value };
-
-          const nextPosition = () => {
-            settlementOrder.push(opId);
-            return settlementCounter++;
-          };
 
           const effectCtx: EffectDispatch = { request, callIdentity, opId, branch,
             ...(writerBinding ? { writer: writerBinding } : {}) };
           if (writerBinding) {
-            return unstamped(await this.dispatchFencedWriter(state, driver, req, timeoutMs, schema, nextPosition, effectCtx, revokeAttempt));
+            return unstamped(await this.dispatchFencedWriter(state, driver, req, timeoutMs, schema, nextPosition, effectCtx, revokeAttempt,
+              driverContext));
           }
 
           // Deadline (spec 6.6, 4.3, F39/F29): race the dispatch against the step
@@ -1892,8 +2020,8 @@ export class Supervisor {
           // result is ignored (never settled, cached or promoted).
           const raced =
             timeoutMs === undefined
-              ? { kind: "settled" as const, settlement: await driver.dispatch(req) }
-              : await this.raceDeadline(driver, req, timeoutMs);
+              ? { kind: "settled" as const, settlement: await dispatchWith(driver, req, driverContext) }
+              : await this.raceDeadline(driver, req, timeoutMs, driverContext);
           if (raced.kind === "error") throw raced.error;
           if (raced.kind === "timeout") {
             await this.onDeadline(state, driver, req, nextPosition, raced.late);
@@ -1912,7 +2040,17 @@ export class Supervisor {
           }
 
           const reply = await this.settle(state, settlement, schema, nextPosition, effectCtx);
+          if (reply.ok) this.recordObservation(state, { opId, callIdentity, driver, route: confined?.confinement.spawn.route,
+            observedModel: settlement.observedModel, options: call.opts });
           if (!reply.ok || !resolvedFamily) return unstamped(reply);
+          if (familyResolver) {
+            // Spec 11: stamp the family of the TRANSPORT-observed model; a missing,
+            // unknown or different observed family refuses the cross-model acceptance
+            // (the value is not delivered as accepted), recorded durably.
+            const stamped = stampObservedReply(reply.value, familyResolver, resolvedFamily as ModelFamily, settlement.observedModel);
+            this.recordCrossModel(state, opId, stamped.observation);
+            return stamped.observation.refusal ? { ok: false } : { ok: true, value: stamped.value };
+          }
           const observedFamily = families?.observe({ runId, opId, driverId });
           return { ok: true, value: stampFamily(reply.value, resolvedFamily, observedFamily) };
         } catch (err) {
@@ -1954,6 +2092,9 @@ export class Supervisor {
           // Revoke this attempt's child credential on settlement/timeout: a finished or
           // timed-out worker can no longer create children (B6, spec 9.4).
           revokeAttempt();
+          // A confined attempt closes its context and observes its issued fence once (a
+          // terminated job releases the launcher's identity and broker lease).
+          if (confined) void confined.finish();
           if (ledger) this.metering.timedOut(ledger, opId);
           // A revoked writer still pending inspection keeps its capacity until it is
           // fenced and inspected (spec 6.6); every other op returns its slot now.
@@ -2025,12 +2166,14 @@ export class Supervisor {
         parentPath: state.nestingDepth > 0 ? (request.parentRunId ?? "parent") : "root",
       });
     } catch (err) {
+      flushGroupOutcomes();
       if (runRefusal) return await this.failClosedRefusal(state, precedence, runRefusal);
       if (err instanceof InjectedFault || faulted) {
         return this.interrupted(state, precedence, settlementOrder, timings);
       }
       throw err;
     }
+    flushGroupOutcomes();
     // A restricted dispatch refused for want of a verified OS confinement rejects
     // the run fail-closed (zero workers launched, terminal state + worktree cleaned),
     // never a soft failed-run result and never retained "running" state.
@@ -2064,6 +2207,69 @@ export class Supervisor {
       resolvedGrant,
       logs: logRelay.map((line) => [...line]),
     };
+  }
+
+  /**
+   * Record the runtime's own observation of a settled turn (spec 11, 15.4): the
+   * TRANSPORT-observed model, the route and the digest of the journaled settle record;
+   * for a reviewing turn, mint its review receipt. Best-effort for the run (an
+   * observation write never fails a settled call), and a no-op when the transport
+   * reported no model.
+   */
+  private recordObservation(state: RunState, input: {
+    opId: string; callIdentity: string; driver: AgentDriver; route: string | undefined;
+    observedModel: string | undefined; options: Readonly<Record<string, unknown>>;
+  }): void {
+    if (typeof input.observedModel !== "string" || input.observedModel.trim() === "") return;
+    try {
+      recordTurnObservation({
+        dir: state.dir, runId: state.runId, opId: input.opId, callIdentity: input.callIdentity,
+        driver: input.driver, route: input.route ?? (input.driver.launch === "in-process" ? "in-process" : input.driver.id),
+        observedModel: input.observedModel, records: state.journal.readAll(),
+        ...(this.opts.modelFamilyResolver ? { resolver: this.opts.modelFamilyResolver } : {}),
+      });
+    } catch { /* the observation is evidence for later verification; its absence verifies nothing */ }
+  }
+
+  /** Durably record one cross-model observation (stamp and refusal) of a settled peer call. */
+  private recordCrossModel(state: RunState, opId: string, observation: { readonly stamp: unknown; readonly refusal?: string }): void {
+    try {
+      writeDurableJson(path.join(state.dir, "cross-model", `${opId}.json`), {
+        opId, stamp: observation.stamp, ...(observation.refusal ? { refusal: observation.refusal } : {}),
+      });
+    } catch { /* the delivered reply already carries (or refuses) the stamp */ }
+  }
+
+  /**
+   * The review receipt the runtime minted for a reviewing turn (spec 15.4), authenticated
+   * by the run capability; `undefined` when the turn minted none (no observed model, no
+   * candidate binding, no verdict, or a family the trusted resolver does not know).
+   */
+  reviewReceiptOf(runId: string, capabilityToken: string, opId: string): ReviewReceipt | undefined {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; the review receipt is refused",
+        "present the run capability delivered at run creation");
+    }
+    if (!/^[A-Za-z0-9._-]+$/.test(opId)) return undefined;
+    return readJsonIfPresent<ReviewReceipt>(reviewReceiptPath(runDir(this.opts.workRoot, runId), opId));
+  }
+
+  /**
+   * Revoke every child-creation credential a previous execution of `runId` minted in
+   * this supervisor: the run-level child credential and any still-live per-attempt
+   * credential (spec 9.4, plan 1.1 item 9a). Idempotent.
+   */
+  private revokeExecutionCredentials(runId: string): void {
+    const previous = this.childCredentialsByRun.get(runId);
+    if (previous) {
+      this.credentials.revokeChildCredential(previous.digest);
+      this.childCredentialsByRun.delete(runId);
+    }
+    const prior = this.runs.get(runId);
+    for (const digest of [...(prior?.attemptCredentials ?? [])]) {
+      this.credentials.revokeChildCredential(digest);
+      prior!.attemptCredentials.delete(digest);
+    }
   }
 
   /**
@@ -2436,13 +2642,14 @@ export class Supervisor {
     driver: AgentDriver,
     req: DispatchRequest,
     timeoutMs: number,
+    ctx?: DriverContext,
   ): Promise<
     | { kind: "settled"; settlement: Settlement }
     | { kind: "error"; error: unknown }
     | { kind: "timeout"; late: Promise<Settlement> }
   > {
     const timer = this.opts.timer ?? realDeadlineTimer;
-    const dispatchP = driver.dispatch(req);
+    const dispatchP = dispatchWith(driver, req, ctx);
     return new Promise((resolve) => {
       let done = false;
       const cancel = timer(timeoutMs, () => {
@@ -2954,9 +3161,10 @@ export class Supervisor {
     nextPosition: () => number,
     ctx: EffectDispatch,
     revokeCredential: () => void,
+    driverContext?: DriverContext,
   ): Promise<AgentReply> {
     const writer = ctx.writer!;
-    const worker = driver.dispatch(req);
+    const worker = dispatchWith(driver, req, driverContext);
     let timeoutDecision: Promise<boolean> | undefined;
     // Exactly one legacy settlement per op: the deadline path and the revoked-writer
     // refusal race for it (a stop can revoke the attempt before the deadline fires).
@@ -3602,6 +3810,90 @@ export class Supervisor {
   }
 
   /**
+   * The explicit merge of exactly the selected verified commit ids (spec 7.3 step 5),
+   * authorized by the run capability AND the receiver-derived write authority (the
+   * caller's LIVE grant, never a request field). The trusted side:
+   *   1. refuses `grant-denied` when that grant does not permit writes or has narrowed
+   *      below the run's producing grant;
+   *   2. takes the eligible ids ONLY from the run's verified merge set — an id outside it
+   *      (unverified, superseded, failed, or merely an ancestor) is `merge-unverified`;
+   *      a branch name or later tip can never enlarge the selection;
+   *   3. rechecks each selected commit's receipt, base and publication record in its own
+   *      writer commit journal, and its assigned ref at exactly the receipted commit;
+   *   4. calls `CommitService.merge` over those journals (every selected journal's lock
+   *      held), which accumulates the checked diffs on the base, requires the introduced
+   *      ancestors to be exactly the selection and publishes by a CONDITIONAL update of
+   *      the destination (a moved destination is `merge-destination-moved`).
+   * The outcome is recorded durably under the run.
+   */
+  async merge(
+    runId: string,
+    capabilityToken: string,
+    request: { readonly commitIds: readonly string[]; readonly destination: string; readonly expectedIntegrationBase: string },
+    opts: { readonly writerGrant?: Grant } = {},
+  ): Promise<IpcMergeReply> {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; the merge is refused",
+        "present the run capability delivered at run creation");
+    }
+    const refuse = (code: MergeRefusalCode, reason: string): IpcMergeReply => this.recordMerge(runId, request, { merged: false, code, reason });
+    const writer = opts.writerGrant;
+    const producer = this.runGrant(runId);
+    if (!writer || !grantAllowsWrite(writer.level) || !producer || raisesAbove(producer, writer)) {
+      return refuse("grant-denied", "the receiver-derived authority does not permit publishing this run's verified effects");
+    }
+    const ids = [...request.commitIds];
+    if (ids.length === 0 || new Set(ids).size !== ids.length || !ids.every((id) => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(id))) {
+      return refuse("merge-unverified", "the merge selects no exact, unique commit ids");
+    }
+    const verified = this.verifiedMergeSet(runId, capabilityToken);
+    const opOf = new Map(Object.entries(verified.byOp).map(([opId, commit]) => [commit, opId]));
+    for (const id of ids) {
+      if (!opOf.has(id)) return refuse("merge-unverified", `commit ${id} is not a published, verified writer commit of this run`);
+    }
+    const repository = this.repoDir();
+    const redactor = this.runs.get(runId)?.redactor;
+    const journals: Journal[] = [];
+    for (const id of ids) {
+      const opId = opOf.get(id)!;
+      const journal = new Journal(this.commitJournalPath(runId, opId), repository, undefined, redactor);
+      let rows: JournalRecord[];
+      try { rows = journal.readAll(); } catch { return refuse("merge-unverified", `the commit journal of ${opId} does not verify`); }
+      const receipt = rows.find((row) => row.kind === "receipt" && "format" in row && row.candidateId === id) as
+        { readonly expectedBase?: string } | undefined;
+      const publication = rows.find((row) => row.kind === "publication" && "format" in row && row.candidateId === id);
+      if (!receipt || !publication) return refuse("merge-unverified", `commit ${id} has no passing receipt and durable publication`);
+      if (receipt.expectedBase !== request.expectedIntegrationBase) {
+        return refuse("merge-unverified", `commit ${id} was verified against a different integration base`);
+      }
+      journals.push(journal);
+    }
+    const view = new MergeJournalView(journals);
+    const service = this.commitServiceFor(view as unknown as Journal, repository, undefined);
+    let outcome: MergeOutcome;
+    try {
+      outcome = await service.merge({ integrationBase: request.expectedIntegrationBase, destination: request.destination, commits: ids });
+    } catch (error) {
+      outcome = { merged: false, reason: error instanceof Error ? error.message : "the checked merge could not complete" };
+    }
+    return this.recordMerge(runId, request, mergeReplyFromOutcome(outcome));
+  }
+
+  /** Durably record one explicit merge outcome under the run (evidence; never authority). */
+  private recordMerge(
+    runId: string,
+    request: { readonly commitIds: readonly string[]; readonly destination: string; readonly expectedIntegrationBase: string },
+    reply: IpcMergeReply,
+  ): IpcMergeReply {
+    try {
+      const record = { at: Date.now(), commitIds: [...request.commitIds], destination: request.destination,
+        expectedIntegrationBase: request.expectedIntegrationBase, reply };
+      writeDurableJson(path.join(runDir(this.opts.workRoot, runId), "merges", `${sha256(JSON.stringify(record))}.json`), record);
+    } catch { /* the merge outcome stands either way */ }
+    return reply;
+  }
+
+  /**
    * Resume a run from DURABLE STATE, independent of the client that started it.
    * The run capability is required (verified against the persisted digest so a
    * fresh supervisor instance can authenticate). Takes a recoverable run lock
@@ -3684,13 +3976,24 @@ export class Supervisor {
    * The progress card for a run, authenticated by the run capability, rendered
    * from the state the supervisor ACTUALLY observed (never an invented outcome).
    */
-  status(runId: string, capabilityToken: string): ProgressCard {
+  status(runId: string, capabilityToken: string,
+    opts: { readonly readerGrant?: Grant; readonly liveReaderGrant?: () => Grant } = {}): ProgressCard {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
       throw controlError(
         "unauthorized",
         "the run capability is missing or wrong; status is refused",
         "present the run capability delivered at run creation",
       );
+    }
+    // A reader whose LIVE authority has narrowed below the run's producing grant is not
+    // served the card (spec 6.1, plan 1.1 item 9b); absent a reader grant the check is a
+    // no-op (a trusted in-process caller), exactly as for `result`.
+    const reader = opts.liveReaderGrant?.() ?? opts.readerGrant;
+    const producer = this.runGrant(runId);
+    if (reader && producer && raisesAbove(producer, reader)) {
+      throw controlError("reader-grant-insufficient",
+        "the run was produced under authority the current reader no longer holds; status is refused",
+        "read with a grant at least as broad as the producing run's resolved grant");
     }
     const state = this.runs.get(runId);
     if (state) return this.renderObserved(state);
@@ -3747,6 +4050,14 @@ export class Supervisor {
               currentAction: "delegate" as ProgressAction,
             },
           ];
+    // The run plan (spec 9.2): the phases the run's calls declared, in order; a phase
+    // with an in-flight call is active (its in-flight calls are its remaining stages).
+    const activePhases = new Map<string, number>();
+    for (const op of o.activeOps.values()) if (op.phase) activePhases.set(op.phase, (activePhases.get(op.phase) ?? 0) + 1);
+    const plan = o.phases && o.phases.length > 0 ? { phases: o.phases.map((name) => ({
+      name, stagesRemaining: activePhases.get(name) ?? 0,
+      state: activePhases.has(name) ? "active" as const : o.phase === "running" ? "pending" as const : "done" as const,
+    })) } : undefined;
     // Show the pending needs-input / approval item on the card (spec 9.2).
     const pending = o.pending;
     const pendingItem = pending
@@ -3763,6 +4074,7 @@ export class Supervisor {
       worktrees: [state.worktree.path],
       blockedCount: o.blockedOps.length,
       ...(pendingItem ? { pendingItem } : {}),
+      ...(plan ? { plan } : {}),
     });
   }
 
@@ -3825,8 +4137,11 @@ export class Supervisor {
               return outcome.revoked;
             })
           : Promise.resolve(true);
-        pending.push({ run, opId, result: closed.then((cancel) => cancel
-          ? active.driver.cancel(opId).catch(() => ({ cancelled: "unknown" })) : { cancelled: "settled" }) });
+        pending.push({ run, opId, result: closed.then((cancel) => {
+          // A confined attempt's dispatch context is aborted with the cancellation request.
+          if (cancel) active.abort?.abort();
+          return cancel ? active.driver.cancel(opId).catch(() => ({ cancelled: "unknown" })) : { cancelled: "settled" };
+        }) });
       }
     }
     const outcomes = await Promise.all(pending.map(async (entry) => ({ ...entry, cancelled: (await entry.result).cancelled })));
@@ -3997,6 +4312,7 @@ export class Supervisor {
     if (this.admitArgs(request.args ?? null).kind !== "admitted") {
       throw controlError("credential-bearing-input", "credential-bearing-input", "supply credential-free args");
     }
+    const tree = this.parentTreeOf(cred);
     const { runId } = this.allocateRunDir();
     const capability = mintRunCapability(runId);
     return this.beginDetached(
@@ -4011,6 +4327,7 @@ export class Supervisor {
         capability,
         nestingDepth: cred.depth,
         publicRoute: true,
+        ...tree,
       },
       projectPolicy,
       capability,
@@ -4337,6 +4654,7 @@ export class Supervisor {
         "request a grant at or below the parent ceiling",
       );
     }
+    const tree = this.parentTreeOf(cred);
     return this.run(
       {
         ...request,
@@ -4347,9 +4665,33 @@ export class Supervisor {
         // The child runs AT the credential's depth, so ITS child credential is one
         // deeper and the authenticated route cannot reset the nesting depth (F22).
         nestingDepth: cred.depth,
+        ...tree,
       },
       projectPolicy,
     );
+  }
+
+  /**
+   * The run tree a credential-created child JOINS (spec 6.6, plan 1.1 item 9c): the
+   * parent's tree id and its shared scheduler — so the concurrency pool, the per-tree
+   * agent cap and the tree-wide abort are atomic across the parent and every child it
+   * creates through a credential, exactly as for a `workflow()` child — and the
+   * parent's shared turn, so the child's token admissions count against the same
+   * tree-wide budget. Always the PARENT's values, overriding anything the request
+   * carries; a credential whose parent is not live in this supervisor is refused.
+   */
+  private parentTreeOf(cred: ChildCredential): Pick<RunRequest, "treeId" | "scheduler" | "turnIdentity" | "budgetTotal"> {
+    const parent = this.runs.get(cred.parentRunId);
+    if (!parent) {
+      throw controlError("no-child-credential",
+        "the child credential's parent run is not live in this supervisor; the child is refused",
+        "create the child from the live parent run");
+    }
+    return {
+      treeId: parent.treeId,
+      scheduler: parent.scheduler,
+      ...(parent.ledger ? { turnIdentity: parent.ledger.identity, budgetTotal: parent.ledger.total } : {}),
+    };
   }
 
   /** The credential registry (for the MCP handlers to share authority checks). */
@@ -4475,6 +4817,14 @@ function observedEnforcement(confinement: "unprovisioned" | "os-enforced" | "tes
   if (confinement === "os-enforced") return { write: "os-sandbox", network: "os-sandbox" };
   if (confinement === "test-double") return { write: "tool-policy", network: "tool-policy" };
   return undefined;
+}
+
+/**
+ * Dispatch one request, handing the production `DriverContext` to the driver only on
+ * the confined path (an unconfined in-process dispatch keeps the one-argument call).
+ */
+function dispatchWith(driver: AgentDriver, req: DispatchRequest, ctx: DriverContext | undefined): Promise<Settlement> {
+  return ctx ? driver.dispatch(req, ctx) : driver.dispatch(req);
 }
 
 /** Monotonic millisecond clock (host-side; sandbox clocks are banned). */

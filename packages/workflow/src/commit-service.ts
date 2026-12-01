@@ -252,31 +252,37 @@ export class SupervisorCommitService implements CommitService {
     try {
       return await this.journal.withOwner(async journal => this.mergeChecked(request, journal.readAll()));
     } catch (error) {
-      return { merged: false, reason: error instanceof Error ? error.message : "The checked merge could not complete" };
+      const reason = error instanceof Error ? error.message : "The checked merge could not complete";
+      // A tree that differs from the checked diffs applied to the base is an extra
+      // change; overlapping approved changes conflict; anything else stays unverified.
+      const code = /differs from the approved changes/.test(reason) ? "merge-extra-change"
+        : /overlap/.test(reason) ? "merge-conflict" : "merge-unverified";
+      return { merged: false, reason, code };
     }
   }
 
   private mergeChecked(request: MergeRequest, rows: readonly JournalRecord[]): MergeOutcome {
     const { integrationBase, destination, commits } = request;
-    if (commits.length === 0) return { merged: false, reason: "No verified commit ids were selected for the merge" };
+    const unverified = (reason: string): MergeOutcome => ({ merged: false, reason, code: "merge-unverified" });
+    if (commits.length === 0) return unverified("No verified commit ids were selected for the merge");
     const unique = new Set(commits);
-    if (unique.size !== commits.length) return { merged: false, reason: "The selected commit set has duplicates" };
+    if (unique.size !== commits.length) return unverified("The selected commit set has duplicates");
 
     // Recheck each selected commit's receipt, base and publication record.
     for (const commit of commits) {
       const receipt = rows.find((row): row is Extract<JournalRecord, { kind: "receipt"; format: "afw-journal/phase-1" }> =>
         row.kind === "receipt" && "format" in row && row.candidateId === commit);
       const publication = rows.some(row => row.kind === "publication" && "format" in row && row.candidateId === commit);
-      if (!receipt) return { merged: false, reason: `No passing receipt for commit ${commit}` };
-      if (!publication) return { merged: false, reason: `No durable publication for commit ${commit}` };
-      if (receipt.expectedBase !== integrationBase) return { merged: false, reason: `Commit ${commit} was verified against a different base` };
+      if (!receipt) return unverified(`No passing receipt for commit ${commit}`);
+      if (!publication) return unverified(`No durable publication for commit ${commit}`);
+      if (receipt.expectedBase !== integrationBase) return unverified(`Commit ${commit} was verified against a different base`);
       // The immutable object must still match its receipt (single parent + full diff).
       const identity = git(this.repository, ["show", "-s", "--format=%T %P", commit, "--"]);
       if (identity.code !== 0 || identity.stdout !== `${receipt.tree} ${integrationBase}`) {
-        return { merged: false, reason: `Commit ${commit} is not a single-parent child of the integration base` };
+        return unverified(`Commit ${commit} is not a single-parent child of the integration base`);
       }
       if (fullDiffDigestOf(this.repository, integrationBase, commit) !== receipt.fullDiffDigest) {
-        return { merged: false, reason: `Commit ${commit} no longer matches its verified diff` };
+        return unverified(`Commit ${commit} no longer matches its verified diff`);
       }
     }
 
@@ -289,7 +295,7 @@ export class SupervisorCommitService implements CommitService {
     let accumulator = integrationBase;
     for (const commit of commits) {
       const merge = git(this.repository, ["merge-tree", "--write-tree", `--merge-base=${integrationBase}`, accumulator, commit]);
-      if (merge.code !== 0) return { merged: false, reason: `Commit ${commit} conflicts with the accumulated merge` };
+      if (merge.code !== 0) return { merged: false, reason: `Commit ${commit} conflicts with the accumulated merge`, code: "merge-conflict" };
       const mergedTree = merge.stdout.split("\n")[0]!.trim();
       accumulator = gitOrThrow(this.repository, ["commit-tree", mergedTree, "-p", accumulator, "-m", "afw merge step"], env);
     }
@@ -306,7 +312,7 @@ export class SupervisorCommitService implements CommitService {
     const introduced = gitOrThrow(this.repository, ["rev-list", `${integrationBase}..${mergeCommit}`])
       .split("\n").map(line => line.trim()).filter(line => line.length > 0 && line !== mergeCommit).sort();
     if (!isDeepStrictEqual(introduced, [...commits].sort())) {
-      return { merged: false, reason: "The merge would introduce ancestors beyond the selected verified commits" };
+      return { merged: false, reason: "The merge would introduce ancestors beyond the selected verified commits", code: "merge-extra-change" };
     }
 
     // Publish by a conditional destination update: a moved destination blocks it.
@@ -314,10 +320,52 @@ export class SupervisorCommitService implements CommitService {
     const current = git(this.repository, ["show-ref", "--verify", "--hash", destRef]);
     const expectedOld = current.code === 0 ? current.stdout : "0".repeat(40);
     if (current.code === 0 && current.stdout !== integrationBase) {
-      return { merged: false, reason: "The destination moved from the expected integration base" };
+      return { merged: false, reason: "The destination moved from the expected integration base", code: "merge-destination-moved" };
     }
     const update = git(this.repository, ["update-ref", destRef, mergeCommit, expectedOld]);
-    if (update.code !== 0) return { merged: false, reason: `The conditional destination update was rejected: ${update.stderr}` };
+    if (update.code !== 0) {
+      return { merged: false, reason: `The conditional destination update was rejected: ${update.stderr}`, code: "merge-destination-moved" };
+    }
     return { merged: true, destination: destRef, commit: mergeCommit };
   }
+}
+
+/**
+ * A view over the commit journals of the SELECTED writer operations of one run, for the
+ * explicit merge (spec 7.3 step 5). Each writer op keeps its own tagged commit journal;
+ * the merge checks every selected commit's receipt and publication across them, so
+ * `withOwner` takes EVERY selected journal's run lock (in a fixed path order) for the
+ * whole check-and-publish, and `readAll` returns their verified rows (the first
+ * journal's header first). It is read-only: any write through it is refused.
+ */
+export class MergeJournalView {
+  readonly path: string;
+  constructor(private readonly journals: readonly Journal[]) {
+    if (journals.length === 0) throw new Error("A merge view needs at least one commit journal");
+    this.path = journals[0]!.path;
+  }
+
+  readAll(): JournalRecord[] {
+    return this.journals.flatMap(journal => journal.readAll());
+  }
+
+  async withOwner<T>(work: (owned: Journal) => Promise<T>): Promise<T> {
+    const ordered = [...this.journals].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    const first = this.journals[0]!;
+    const step = async (index: number, owned: Map<Journal, Journal>): Promise<T> => {
+      if (index === ordered.length) {
+        const view = new MergeJournalView(this.journals.map(journal => owned.get(journal)!));
+        // Keep the original header first so the merge binds the same run.
+        if (owned.get(first) === undefined) throw new Error("Missing the merge view header journal");
+        return work(view as unknown as Journal);
+      }
+      const journal = ordered[index]!;
+      return journal.withOwner(async scoped => step(index + 1, new Map(owned).set(journal, scoped)));
+    };
+    return step(0, new Map());
+  }
+
+  append(): never { throw new Error("The merge journal view is read-only"); }
+  appendSync(): never { throw new Error("The merge journal view is read-only"); }
+  async publish(): Promise<never> { throw new Error("The merge journal view is read-only"); }
 }

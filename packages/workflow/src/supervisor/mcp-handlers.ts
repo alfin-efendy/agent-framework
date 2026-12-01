@@ -265,6 +265,20 @@ function runRequestFromArgs(args: Record<string, unknown>): Omit<RunRequest, "ca
   };
 }
 
+/** Trusted composition options for the in-process `workflow` family. */
+export interface SupervisorMcpFamilyOptions {
+  /**
+   * The connection's LIVE reader grant for one request (spec 6.1, plan 1.1 item 9b),
+   * supplied by the trusted mount that authenticated the connection — never read from
+   * the request's arguments or evidence. Consulted on EVERY read (`workflow_status`,
+   * `workflow_result`, and again when a waiting result completes), so a reader narrowed
+   * mid-wait is refused the broad value. When configured, a connection with no live
+   * grant (`undefined`) fails CLOSED to the read-only default, exactly as the IPC owner
+   * authority does for a sessionless reader.
+   */
+  readonly readerGrant?: (request: SupervisorHandlerRequest) => Grant | undefined;
+}
+
 /**
  * Build the full `workflow` family registration (spec 8.3), validated and frozen by
  * the shared mount point. `projectPolicy` is read by the supervisor, never from a
@@ -274,8 +288,17 @@ function runRequestFromArgs(args: Record<string, unknown>): Omit<RunRequest, "ca
 export function createSupervisorMcpFamily(
   supervisor: Supervisor,
   projectPolicy: Grant | string,
+  options: SupervisorMcpFamilyOptions = {},
 ): SupervisorMcpRegistration {
-  return createWorkflowMcpRegistration({ supervisor, projectPolicy });
+  return createWorkflowMcpRegistration({ supervisor, projectPolicy, ...(options.readerGrant ? { readerGrant: options.readerGrant } : {}) });
+}
+
+/** The live reader grant of one request, or undefined when the composition binds none. */
+function liveReader(
+  supervisor: Supervisor, resolve: SupervisorMcpFamilyOptions["readerGrant"], request: SupervisorHandlerRequest,
+): { readonly liveReaderGrant: () => Grant } | Record<string, never> {
+  if (!resolve) return {};
+  return { liveReaderGrant: () => resolve(request) ?? supervisor.resolvedGrantFallback() };
 }
 
 type ForwardWorkflow = (
@@ -289,7 +312,8 @@ export function createForwardedWorkflowMcpFamily(forward: ForwardWorkflow): Supe
 }
 
 function createWorkflowMcpRegistration(
-  backend: { supervisor: Supervisor; projectPolicy: Grant | string } | { forward: ForwardWorkflow },
+  backend: { supervisor: Supervisor; projectPolicy: Grant | string; readerGrant?: SupervisorMcpFamilyOptions["readerGrant"] } |
+    { forward: ForwardWorkflow },
 ): SupervisorMcpRegistration {
   const topLevelRun: SupervisorMcpHandler = {
     name: "workflow_run",
@@ -367,7 +391,8 @@ function createWorkflowMcpRegistration(
       if (!request.callerEvidence) return failure("unauthorized", "status requires the run capability", "present the run capability");
       try {
         const runId = String((request.args as { runId: unknown }).runId);
-        return evidence(supervisor.status(runId, request.callerEvidence) as unknown as JsonValue);
+        return evidence(supervisor.status(runId, request.callerEvidence,
+          liveReader(supervisor, backend.readerGrant, request)) as unknown as JsonValue);
       } catch (err) {
         return err instanceof ControlError ? { outcome: failureOutcome(err.envelope) }
           : failure("status-failed", `status could not be read: ${String(err)}`, "verify the run id and capability");
@@ -388,14 +413,16 @@ function createWorkflowMcpRegistration(
       const args = (request.args ?? {}) as { runId: unknown; wait?: unknown };
       const runId = String(args.runId);
       const wait = args.wait === true;
+      // The connection's LIVE reader grant, re-read on every authorization (plan 1.1 item 9b).
+      const reader = liveReader(supervisor, backend.readerGrant, request);
       try {
         if (wait && request.onProgress) {
-          try { request.onProgress({ runId, card: supervisor.status(runId, request.callerEvidence) }); }
+          try { request.onProgress({ runId, card: supervisor.status(runId, request.callerEvidence, reader) }); }
           catch { /* progress is best-effort */ }
         }
         const onProgress = request.onProgress;
         const outcome = await supervisor.result(runId, request.callerEvidence, {
-          wait,
+          wait, ...reader,
           // Subscribe to LIVE run changes so a later phase/question/approval reaches this
           // waiting result (#8); the card is identity-checked to this run in result().
           ...(wait && onProgress ? { onProgress: (card) => { try { onProgress({ runId, card }); } catch { /* best-effort */ } } } : {}),

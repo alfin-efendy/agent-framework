@@ -337,3 +337,68 @@ export abstract class AcpStdioProtocol implements AcpTransport {
 export class OpenCodeAcpTransport extends AcpStdioProtocol {
   protected openHost(req: DispatchRequest, source: OutputSource) { return confinedHost(req, source, this.peer); }
 }
+
+/**
+ * A real ACP peer for any named ACP route (spec 3.2, 7.6): the child is created ONLY by
+ * the established worker launcher (`open` admits exactly the issued descriptor, route
+ * and executable), and the result tool reaches the model through the per-worker broker
+ * endpoint the driver mounts it on (`resultServerMount`), never a per-session mount.
+ */
+export class ConfinedAcpTransport extends AcpStdioProtocol {
+  constructor(receiptRoot: string, peer: AcpPeer, observe?: (event: AcpObservation) => void) {
+    super(receiptRoot, observe, peer);
+  }
+  protected openHost(req: DispatchRequest, source: OutputSource) { return confinedHost(req, source, this.peer); }
+}
+
+/** One configured named ACP peer: its route identity, executable name and argv. */
+export interface NamedAcpPeer {
+  readonly identity: NonNullable<AcpTransport["routeIdentity"]>;
+  readonly executable: string;
+  readonly args: readonly string[];
+}
+
+/** The two shipped primary ACP routes (spec 3.2): `opencode acp` and `hermes acp`. */
+export const PRIMARY_ACP_PEERS: Readonly<Record<"opencode" | "hermes", NamedAcpPeer>> = Object.freeze({
+  opencode: { identity: { peer: "opencode-acp", credentialSource: "provider keys or supported subscription", billingPrincipal: "provider account" },
+    executable: "opencode", args: ["acp"] },
+  hermes: { identity: { peer: "hermes-acp", credentialSource: "provider keys", billingPrincipal: "provider account" },
+    executable: "hermes", args: ["acp"] },
+});
+
+/**
+ * The generic client's named fallback peers (spec 3.2), keyed by the shipped peer route
+ * names (`ACP_GENERIC_PEER_ROUTES`, matching the pin keys of `ACP_PEER_HARNESS`).
+ */
+export const FALLBACK_ACP_PEERS: Readonly<Record<"claude-agent-acp" | "codex-acp" | "agy-acp" | "copilot-acp", NamedAcpPeer>> = Object.freeze({
+  "claude-agent-acp": { identity: { peer: "claude-agent-acp", credentialSource: "own login or API key", billingPrincipal: "harness account" },
+    executable: "claude-agent-acp", args: [] },
+  "codex-acp": { identity: { peer: "codex-acp", credentialSource: "own login or API key", billingPrincipal: "harness account" },
+    executable: "codex-acp", args: [] },
+  "agy-acp": { identity: { peer: "agy-acp", credentialSource: "API key or eligible Enterprise login", billingPrincipal: "harness account" },
+    executable: "agy", args: ["acp"] },
+  "copilot-acp": { identity: { peer: "copilot-acp", credentialSource: "Copilot subscription", billingPrincipal: "subscription account" },
+    executable: "copilot", args: ["--acp"] },
+});
+
+/**
+ * Build the real ACP peers for every named ACP route, all opening through the SAME
+ * trusted launcher the supervisor establishes workers with (the daemon's `acpPeers`
+ * option). `generic` names the generic client's peer (a T1 harness's ACP fallback such
+ * as `claude-agent-acp`, or any other ACP agent); absent, the generic client keeps its
+ * honest `route.acp-generic.peer` prerequisite. Trusted composition only.
+ */
+export function buildAcpPeers(options: {
+  readonly launcher: OsBoundaryLauncher;
+  readonly receiptRoot: string;
+  readonly generic?: NamedAcpPeer | keyof typeof FALLBACK_ACP_PEERS;
+  readonly observe?: (event: AcpObservation) => void;
+}): { readonly opencode: AcpTransport; readonly hermes: AcpTransport; readonly "acp-generic"?: AcpTransport } {
+  const peer = (named: NamedAcpPeer) => new ConfinedAcpTransport(options.receiptRoot,
+    { identity: { ...named.identity }, executable: named.executable, args: [...named.args], launcher: options.launcher }, options.observe);
+  return {
+    opencode: peer(PRIMARY_ACP_PEERS.opencode),
+    hermes: peer(PRIMARY_ACP_PEERS.hermes),
+    ...(options.generic ? { "acp-generic": peer(typeof options.generic === "string" ? FALLBACK_ACP_PEERS[options.generic] : options.generic) } : {}),
+  };
+}

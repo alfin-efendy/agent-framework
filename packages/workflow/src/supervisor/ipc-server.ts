@@ -24,7 +24,7 @@
 // Bearer material never enters a reply body, a log or model-visible content; the
 // run capability is delivered only on the private handoff channel.
 
-import { IPC_PROTOCOL, isIpcGateAction } from "@afw/schemas";
+import { IPC_PROTOCOL, isIpcGateAction, parseIpcMergeParams } from "@afw/schemas";
 import type { Grant as SchemaGrant, IpcDecision } from "@afw/schemas";
 import { raisesAbove, type Grant } from "../permissions/grant.ts";
 
@@ -231,6 +231,19 @@ export class SupervisorIpcServer {
             ...(result.error ? { error: result.error } : {}),
             ...(result.blockedOps.length ? { blockedOps: result.blockedOps } : {}),
           });
+        }
+        case "merge": {
+          // The explicit merge (spec 7.3 step 5): the run capability (owner authority) AND
+          // the receiver-derived write authority — the connection's LIVE grant (a
+          // sessionless reader fails closed to read-only, so it is `grant-denied`). The
+          // params were validated by `receiveIpcRequest`; the selection is exactly the
+          // supplied commit ids, never a branch name or a later tip.
+          if (authority.kind !== "owner") return this.unauthorized(message);
+          const merge = parseIpcMergeParams(message.params);
+          const result = await this.supervisor.merge(authority.runId, authority.runCapability!, {
+            commitIds: merge.commitIds, destination: merge.destination, expectedIntegrationBase: merge.expectedIntegrationBase,
+          }, { writerGrant: this.readerGrant(context.peer) });
+          return reply(message.id, result);
         }
         case "answer": {
           // receiveIpcRequest already enforced a verified human for this op.
