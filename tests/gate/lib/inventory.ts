@@ -25,15 +25,18 @@ import {
   CODEX_PORTABLE_INSTALL_ROUTE,
   CONDITIONAL_INVENTORY,
   DEFERRED_INVENTORY,
+  HARNESS_IDS,
   INVENTORY_LEG,
   MUST_DELIVER_INVENTORY,
   PHASE1_INVENTORY_ITEMS,
   codexDecisionRefOf,
+  harnessItems,
   inventoryTagsOf,
   parseCodexPortableDecision,
   verifyCodexPortableDecision,
   type CodexDecisionRef,
   type CodexInstallRunReader,
+  type HarnessId,
   type InventoryItemName,
   type Phase1InventoryItem,
   type ProvisioningItemId,
@@ -43,33 +46,48 @@ import type { InventoryTally, LegProvider, Phase1Leg } from "../../acceptance/li
 
 // ---- The live host of each item ------------------------------------------------------
 
+/** A harness's live host: installed at a pinned version (its two `harness.<h>.*` items). */
+function liveHostOf(harness: HarnessId): readonly ProvisioningItemId[] {
+  return harnessItems(harness).filter((id) => id.endsWith(".installed") || id.endsWith(".version-pinned"));
+}
+
+/**
+ * Cursor's live host, derived from the vocabulary exactly as the build's live legs
+ * derive it (`cursorHarnessId`): its harness items once the vocabulary carries the
+ * `cursor` harness, else the operator item.
+ */
+const CURSOR_LIVE_HOST: readonly ProvisioningItemId[] = (HARNESS_IDS as readonly string[]).includes("cursor")
+  ? liveHostOf("cursor" as HarnessId)
+  : ["operator.harness-provisioning"];
+
 /**
  * The provisioning items whose detected presence makes an item's live host
  * `provisioned`: the host harness installed at a pinned version (its loader, install
  * and validator legs need no paid turn, so neither the model pin nor the login is part
- * of it). Cursor has no pinned harness slot, so its live provisioning is the operator
- * item (and, for its generic-ACP path, a configured ACP peer). The deferred class has
- * no live host in Phase 1.
+ * of it). Both Cursor items (the portable install and the generic-ACP path through the
+ * covered `cursor-agent-acp` peer) take Cursor's harness items. An item the bound
+ * snapshot does not cover is never provisioned. The deferred class has no live host in
+ * Phase 1.
  */
 export const INVENTORY_LIVE_HOST: Readonly<Record<InventoryItemName, readonly ProvisioningItemId[] | "deferred">> = Object.freeze<Record<InventoryItemName, readonly ProvisioningItemId[] | "deferred">>({
-  portable: ["harness.claude.installed", "harness.claude.version-pinned"],
-  opencode: ["harness.opencode.installed", "harness.opencode.version-pinned"],
-  hermes: ["harness.hermes.installed", "harness.hermes.version-pinned"],
-  "hermes-loader": ["harness.hermes.installed", "harness.hermes.version-pinned"],
-  "hermes-validator": ["harness.hermes.installed", "harness.hermes.version-pinned"],
-  "hermes-install-scanner": ["harness.hermes.installed", "harness.hermes.version-pinned"],
-  antigravity: ["harness.agy.installed", "harness.agy.version-pinned"],
-  "antigravity-loader": ["harness.agy.installed", "harness.agy.version-pinned"],
-  "antigravity-validator": ["harness.agy.installed", "harness.agy.version-pinned"],
-  pi: ["harness.pi.installed", "harness.pi.version-pinned"],
-  "pi-loader": ["harness.pi.installed", "harness.pi.version-pinned"],
-  "pi-validator": ["harness.pi.installed", "harness.pi.version-pinned"],
-  "codex-native-hook": ["harness.codex.installed", "harness.codex.version-pinned"],
-  "codex-native": ["harness.codex.installed", "harness.codex.version-pinned"],
-  "codex-portable-install": ["harness.codex.installed", "harness.codex.version-pinned"],
-  "cursor-portable-install": ["operator.harness-provisioning"],
-  "cursor-generic-acp": ["operator.harness-provisioning", "route.acp-generic.peer"],
-  "copilot-cli-portable-install": ["harness.copilot.installed", "harness.copilot.version-pinned"],
+  portable: liveHostOf("claude"),
+  opencode: liveHostOf("opencode"),
+  hermes: liveHostOf("hermes"),
+  "hermes-loader": liveHostOf("hermes"),
+  "hermes-validator": liveHostOf("hermes"),
+  "hermes-install-scanner": liveHostOf("hermes"),
+  antigravity: liveHostOf("agy"),
+  "antigravity-loader": liveHostOf("agy"),
+  "antigravity-validator": liveHostOf("agy"),
+  pi: liveHostOf("pi"),
+  "pi-loader": liveHostOf("pi"),
+  "pi-validator": liveHostOf("pi"),
+  "codex-native-hook": liveHostOf("codex"),
+  "codex-native": liveHostOf("codex"),
+  "codex-portable-install": liveHostOf("codex"),
+  "cursor-portable-install": CURSOR_LIVE_HOST,
+  "cursor-generic-acp": CURSOR_LIVE_HOST,
+  "copilot-cli-portable-install": liveHostOf("copilot"),
   gemini: "deferred",
   kimi: "deferred",
   skills: "deferred",

@@ -25,6 +25,7 @@ import {
   canonicalPrerequisites,
   controlObservationDigestOf,
   controlObservationOf,
+  crossRunResultsDigestOf,
   evidenceDigest,
   formatPrerequisiteReason,
   launchChallengeOf,
@@ -39,6 +40,7 @@ import {
   routeMissingItems,
   runnerProvisioningLegOf,
   validate,
+  type CrossRunIssuance,
   type HarnessId,
   type InventoryItemName,
   type LaunchIssuanceRecord,
@@ -234,6 +236,15 @@ function buildWorld(options: WorldOptions = {}): World {
     boundary.egressReceipt.digest = evidenceDigest(byId.get(probe.bootstrap.controls.egressDenied));
     probe.launch = { launcherRevision: probe.bootstrap.launcherRevision, revision: REV, subjectDigest: evidenceDigest(subject), nonce,
       attemptChallenge: challenge, configurationDigest, workers };
+    // The launcher seals the paired cross-run attachment onto BOTH worker records after the
+    // two receivers ran (`bindLauncherCrossRunObservations`); it is keyed by the original
+    // issuance digests and is outside the configuration digest.
+    const crossRun: CrossRunIssuance = {
+      format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
+      workers: [0, 1].map((i) => ({ issuanceDigest: workers[i].issuanceDigest, observationDigest: evidenceDigest([driver, route, "receiver", i]) })) as unknown as CrossRunIssuance["workers"],
+      readPeerCheckout: false, resultsDigest: crossRunResultsDigestOf(boundary.crossRunControlDenial),
+    };
+    for (const worker of workers) issuances.set(worker.issuanceDigest, { ...issuances.get(worker.issuanceDigest)!, crossRun });
     const record = clone(recordGood);
     Object.assign(record, subject);
     record.executionBoundary = clone(boundary);

@@ -132,10 +132,24 @@ describe("the derivation reads every flag from its own source", () => {
     for (const item of ["hermes", "hermes-loader", "hermes-validator", "hermes-install-scanner"] as const) expect(itemOf(on, item).liveProvisioning).toBe("provisioned");
     const half = deriveInventory(inputs({ snapshot: snapshot({ "harness.hermes.installed": true }) }));
     expect(itemOf(half, "hermes").liveProvisioning).toBe("unprovisioned");
-    const cursor = deriveInventory(inputs({ snapshot: snapshot({ "operator.harness-provisioning": true }) }));
+    expect(itemOf(off, "gemini").liveProvisioning).toBe("deferred");
+  });
+
+  test("a Cursor item reports Cursor's harness items, not the operator item", () => {
+    for (const item of ["cursor-portable-install", "cursor-generic-acp"] as const) {
+      expect(INVENTORY_LIVE_HOST[item]).toEqual(["harness.cursor.installed", "harness.cursor.version-pinned"]);
+    }
+    const operatorOnly = deriveInventory(inputs({ snapshot: snapshot({ "operator.harness-provisioning": true }) }));
+    expect(itemOf(operatorOnly, "cursor-portable-install").liveProvisioning).toBe("unprovisioned");
+    expect(itemOf(operatorOnly, "cursor-generic-acp").liveProvisioning).toBe("unprovisioned");
+    const installedOnly = deriveInventory(inputs({ snapshot: snapshot({ "harness.cursor.installed": true }) }));
+    expect(itemOf(installedOnly, "cursor-portable-install").liveProvisioning).toBe("unprovisioned");
+    const cursor = deriveInventory(inputs({ snapshot: snapshot({ "harness.cursor.installed": true, "harness.cursor.version-pinned": true }) }));
     expect(itemOf(cursor, "cursor-portable-install").liveProvisioning).toBe("provisioned");
-    expect(itemOf(cursor, "cursor-generic-acp").liveProvisioning).toBe("unprovisioned");
-    expect(itemOf(cursor, "gemini").liveProvisioning).toBe("deferred");
+    expect(itemOf(cursor, "cursor-generic-acp").liveProvisioning).toBe("provisioned");
+    // A snapshot that does not cover the Cursor items (they are optional in the snapshot) never provisions them.
+    const uncovered = deriveInventory(inputs({ snapshot: { declaration: { items: [], harnesses: [] }, detection: snapshot().detection.filter((d) => !d.id.startsWith("harness.cursor.")) } }));
+    expect(itemOf(uncovered, "cursor-portable-install").liveProvisioning).toBe("unprovisioned");
   });
 
   test("every item has a live-host rule, and only the deferred class is deferred", () => {
