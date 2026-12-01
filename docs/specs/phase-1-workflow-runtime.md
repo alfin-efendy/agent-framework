@@ -951,6 +951,8 @@ to the detached supervisor and adds:
 - **`afw doctor`**, **`afw gc`** (section 10), **`afw watch`** (section 9).
 
 The ceiling is derived at the receiver (section 7.6); `--grant` may only narrow.
+The executable starts the service with `afw daemon` and accepts control
+credentials from the trusted launcher's inherited private pipe.
 
 ### 8.3 MCP (the always-on `workflow` family, mounted in the shipped server)
 
@@ -965,7 +967,8 @@ does not mount any workflow handler. The family is (program design 4.7):
   endpoint (a worker presents its parent-bound child credential); Phase 1 adds a **top-level
   run-creation path** authenticated on the trusted control channel, with the ceiling derived
   at the receiver, and keeps the child path distinct (a credential-less request is never a
-  fresh top-level caller).
+  fresh top-level caller). The generated MCP launch advertises the child path as
+  `workflow_create_child` and binds it to the launcher-provided child credential.
 - **`workflow_status`** — the progress card, authenticated by the run capability.
 - **`workflow_result { wait }`** — the result; with `wait`, it holds open and emits
   **progress notifications** then returns the final result.

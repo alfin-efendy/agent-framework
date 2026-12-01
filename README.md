@@ -53,6 +53,28 @@ docs/        the spec, the plan, house style, governance, out-of-scope
 Workspace packages: `@afw/schemas`, `@afw/mcp-kit`, `@afw/build`, `@afw/workflow`,
 `@afw/checks`, `@afw/cli`, `@afw/server`.
 
+## Detached workflow service
+
+Run `afw daemon --host-policy <host-grant.yaml> --project-policy <afw.policy.yaml>`
+under the same OS user as the control clients. The optional project policy path
+defaults to `afw.policy.yaml` at the repository root. The host policy sets the
+integration ceiling. The daemon publishes its listening address under the work
+root, and each created run records that address in its registry row.
+
+A trusted launcher can provision a host proof with `afw control-init`. The
+launcher designates an inherited duplex pipe at descriptor 3 with
+`AFW_CONTROL_FD=3`. The proof is issued on that pipe. For subsequent CLI
+invocations and the installed MCP process, the launcher sends an initial
+newline-delimited JSON object on the pipe with the `hostProof` and, for an
+existing run, the `runId` and `runCapability`. A child MCP launch supplies its
+scoped `childCredential` on the pipe.
+
+Private delivery sends a JSON line containing `receipt` and `value`. The
+launcher acknowledges custody with a JSON line containing the same `receipt`
+before the daemon dispatches a new run. The creation reply reports the run ID.
+Use the transferred pair on the private pipe for `afw status`, `afw result`,
+`afw stop`, or `afw resume` after the creating process exits.
+
 ## Toolchain and the work root
 
 - **Bun** is the runtime, package manager and test runner. Installs are frozen in

@@ -112,15 +112,8 @@ import type {
   WorktreeBinding,
 } from "../drivers/types.ts";
 
-/** A typed control-channel error (uses the kit error envelope). */
-export class ControlError extends Error {
-  readonly envelope: ErrorEnvelope;
-  constructor(envelope: ErrorEnvelope) {
-    super(envelope.message);
-    this.name = "ControlError";
-    this.envelope = envelope;
-  }
-}
+import { ControlError } from "../contracts/control-error.ts";
+export { ControlError };
 
 function controlError(
   code: string,
@@ -514,6 +507,7 @@ export class Supervisor {
    */
   private readonly hostCeilings = new Map<string, { grant: Grant; expiresAt: number }>();
   private readonly registryWriter: RegistryWriter;
+  private boundControlAddress?: string;
 
   constructor(opts: SupervisorOptions) {
     this.opts = opts;
@@ -524,7 +518,13 @@ export class Supervisor {
   }
 
   private controlAddress(): string {
-    return this.opts.controlAddress ?? "in-process";
+    return this.boundControlAddress ?? this.opts.controlAddress ?? "in-process";
+  }
+
+  /** Publish the real endpoint before admitting any detached work. */
+  bindControlEndpoint(address: string): void {
+    if (this.boundControlAddress || this.runs.size !== 0) throw new Error("control endpoint already in use");
+    this.boundControlAddress = address;
   }
 
   /** The admission owner (for the detached daemon / library to open a shared turn). */
@@ -570,9 +570,12 @@ export class Supervisor {
     if (projected.kind !== "admitted") {
       throw new Error("refusing to journal a human-decision whose projection could not be admitted");
     }
-    record = projected.value;
-    const checked = validate("journal", record);
+    const checked = validate("journal", projected.value);
     if (!checked.ok) throw new Error("refusing to journal an invalid human-decision record");
+    const before = (record as { approval?: { answer?: unknown } }).approval?.answer;
+    const after = (projected.value as { approval?: { answer?: unknown } }).approval?.answer;
+    if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error("the admitted human answer changed at the write boundary");
+    record = projected.value;
     const file = path.join(runDir(this.opts.workRoot, runId), "decisions.jsonl");
     mkdirSync(path.dirname(file), { recursive: true });
     const fd = openSync(file, "a");
@@ -644,6 +647,16 @@ export class Supervisor {
   private capabilityPath(runId: string): string {
     return path.join(runDir(this.opts.workRoot, runId), "capability.json");
   }
+
+  /** Digests accepted for durable capabilities issued before this daemon started. */
+  async durableControlDigests(): Promise<ReadonlySet<string>> {
+    const digests = new Set<string>();
+    for (const row of await this.runRegistry().list()) {
+      const digest = readJsonIfPresent<{ digest: string }>(this.capabilityPath(row.runId))?.digest;
+      if (typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest)) digests.add(digest);
+    }
+    return digests;
+  }
   /** Remove a pre-existing persisted owner-token bearer (migration; spec 8.1). */
   private purgeLegacyOwnerToken(runId: string): void {
     try {
@@ -664,8 +677,7 @@ export class Supervisor {
    * directory is claimed, so a rejected creation leaves no run entry behind (F9/13.1).
    */
   private admitArgs(args: unknown): ReturnType<ReturnType<typeof createRedactor>["admitArgs"]> {
-    const known = [...(this.opts.credentialSeeds ?? []), ...Array.from(this.runs.values(), state => state.capability.token),
-      ...Array.from(this.childCredentialsByRun.values(), credential => credential.token)];
+    const known = [...(this.opts.credentialSeeds ?? []), ...this.credentials.liveBearers()];
     return createRedactor({ secrets: known }).admitArgs(args ?? null);
   }
 
@@ -864,7 +876,8 @@ export class Supervisor {
     // secret set, so a per-attempt credential a worker echoes is scrubbed at every
     // framework-owned write (settlement value, needs-input question, decision, card).
     const project = <T>(value: T, sink: RedactionSink): RedactionOutcome<T> =>
-      createRedactor({ secrets: [...(this.opts.credentialSeeds ?? []), ...runSecrets] }).project(value, sink);
+      createRedactor({ secrets: [...(this.opts.credentialSeeds ?? []), ...runSecrets,
+        ...this.credentials.liveBearers()] }).project(value, sink);
 
     const redactor = createRedactor({ secrets: [...(this.opts.credentialSeeds ?? []), capability.token, childCredential.token] });
     const input = redactor.admitArgs(request.args ?? null);
@@ -983,7 +996,7 @@ export class Supervisor {
           const refusal = err instanceof ControlError
             ? err
             : controlError(
-                "private-handoff-unavailable",
+                "private-handoff-undelivered",
                 "the run capability could not be delivered on the private reply channel; " +
                   "creation is refused before dispatch",
                 "designate a verified private control descriptor at creation",
@@ -1844,6 +1857,7 @@ export class Supervisor {
       target: { kind: "needs-input", question },
       evidence,
       capabilityDigest: state.capability.digest,
+      projectAnswer: (answer) => state.project(answer, "journal"),
       ...(schema === undefined
         ? {}
         : {
@@ -1862,19 +1876,7 @@ export class Supervisor {
     const outcome = await outcomePromise;
     this.refreshPending(state);
     if (outcome.kind === "answered") {
-      // Project the human answer before it is journaled as the settle value AND returned
-      // as the continuation (spec 13.1): a credential in the answer never reaches the
-      // journal or the script. A non-admitted answer refuses the continuation (the call
-      // settles as failure) rather than leaking the raw value.
-      const projected = state.project(outcome.value, "journal");
-      if (projected.kind !== "admitted") {
-        const failure = makeErrorEnvelope({ code: "credential-bearing-answer",
-          message: "the human answer could not be admitted credential-free; it is refused",
-          remediation: "answer without an embedded credential", retriable: false });
-        this.writeSettleFailure(state, settlement, failure, nextPosition());
-        return { ok: false };
-      }
-      const value = projected.value;
+      const value = outcome.value;
       const record: JournalRecord = {
         kind: "settle", opId: req.opId, value: value as never, usage: {},
         sideEffect: "none", outputSource: settlement.outputSource, settlementOrder: nextPosition(),
@@ -2568,7 +2570,8 @@ export class Supervisor {
   async result(
     runId: string,
     capabilityToken: string,
-    opts: { readonly wait?: boolean; readonly readerGrant?: Grant; readonly onProgress?: (card: ProgressCard) => void } = {},
+    opts: { readonly wait?: boolean; readonly readerGrant?: Grant; readonly liveReaderGrant?: () => Grant;
+      readonly onProgress?: (card: ProgressCard) => void; readonly signal?: AbortSignal } = {},
   ): Promise<{ status: RunStatus | "running"; value?: unknown; error?: string }> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
       throw controlError("unauthorized", "the run capability is missing or wrong; result is refused",
@@ -2579,14 +2582,15 @@ export class Supervisor {
     // value was produced under cannot retrieve or reuse it, even with a valid
     // capability (spec 6.1); an absent reader grant (no connection session) falls back
     // to the producing grant, so the check is a no-op until a live reader grant is bound.
-    if (opts.readerGrant) {
-      const producer = this.runGrant(runId);
-      if (producer && raisesAbove(producer, opts.readerGrant)) {
+    const authorizeRead = (producer = this.runGrant(runId)) => {
+      const reader = opts.liveReaderGrant?.() ?? opts.readerGrant;
+      if (reader && producer && raisesAbove(producer, reader)) {
         throw controlError("reader-grant-insufficient",
           "the value was produced under authority the current reader no longer holds; the read is refused",
           "read with a grant at least as broad as the producing run's resolved grant");
       }
-    }
+    };
+    authorizeRead();
     const completion = this.completions.get(runId);
     if (opts.wait && completion) {
       // Subscribe the waiting reader to LIVE run changes (#8): a later phase/question/
@@ -2597,11 +2601,17 @@ export class Supervisor {
         ? (card: ProgressCard) => { if (card.runId === runId) opts.onProgress!(card); }
         : undefined;
       if (sink && live) live.watchers.add(sink);
+      const aborted = Promise.withResolvers<never>();
+      const disconnect = () => aborted.reject(new Error("control reader disconnected"));
+      opts.signal?.addEventListener("abort", disconnect, { once: true });
+      if (opts.signal?.aborted) disconnect();
       try {
-        const result = await completion;
+        const result = await (opts.signal ? Promise.race([completion, aborted.promise]) : completion);
+        authorizeRead(result.resolvedGrant);
         return { status: result.status, ...(result.value !== undefined ? { value: result.value } : {}),
           ...(result.error ? { error: result.error } : {}) };
       } finally {
+        opts.signal?.removeEventListener("abort", disconnect);
         if (sink && live) live.watchers.delete(sink);
       }
     }
@@ -2609,6 +2619,7 @@ export class Supervisor {
     // status) when the run has settled, so a terminal read survives process death.
     const report = readJsonIfPresent<DurableReport>(path.join(runDir(this.opts.workRoot, runId), "report.json"));
     if (report) {
+      authorizeRead(report.resolvedGrant);
       return { status: report.status,
         ...(report.value !== undefined ? { value: report.value } : {}),
         ...(report.error ? { error: report.error } : {}) };
@@ -2695,18 +2706,7 @@ export class Supervisor {
   /** Answer a suspended needs-input question (spec 9.3). */
   answerQuestion(req: AnswerRequest): DecisionResult {
     const result = this.decisionAuthority.answer(req);
-    this.afterDecision(req.runId);
-    // Project the answer before it reaches the IPC reply (spec 13.1): the validated
-    // answer value must be scrubbed of any credential before it crosses the control
-    // channel back to the client; a non-admitted answer is refused (zero leak).
-    if (result.status === "answered") {
-      const project = this.runs.get(req.runId)?.project;
-      const projected = project ? project(result.value, "full-result") : undefined;
-      if (!projected || projected.kind !== "admitted") {
-        return { status: "refused", code: "credential-bearing-answer" };
-      }
-      return { status: "answered", value: projected.value };
-    }
+    if (result.status === "answered") this.afterDecision(req.runId);
     return result;
   }
 

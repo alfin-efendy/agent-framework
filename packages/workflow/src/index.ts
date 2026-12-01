@@ -368,6 +368,8 @@ export type {
   OsLocalTransportConfig,
   OsLocalConnectOptions,
   SessionResolver,
+  VerifiedLocalPeer,
+  BoundHumanVerifier,
 } from "./ipc/index.ts";
 
 // Supervisor-owned commit service + trusted-side writer verification.

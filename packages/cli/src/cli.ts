@@ -1,29 +1,22 @@
 #!/usr/bin/env bun
 // The executable `afw` CLI entry (spec section 9.4).
-//
-// Wires the real dependencies — the work-root contract, the drivers (the `fake`
-// driver plus the `claude-cli` and `acp-generic` drivers over real transports),
-// the git-backed worktree runner, the trusted on-disk project policy and the
-// `@afw/build` delegate — and runs the CLI core. The core itself is tested
-// offline with the `fake` driver and a git test double; this entry is the real
-// wiring the Windows acceptance runner exercises.
-
-import { FakeDriver } from "../../workflow/src/drivers/fake.ts";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
-  ClaudeCliDriver,
-  AcpGenericDriver,
   RealGitRunner,
-  RealClaudeTransport,
   RunRegistry,
   digestToken,
-  type Grant,
+  createOsLocalTransport,
+  readProjectPolicy,
+  type WorkflowDaemonOptions,
 } from "@afw/workflow";
 import { bootstrapEnv, repoRoot } from "../../../scripts/env-bootstrap.ts";
-import { Cli, CONTROL_SETUP_GUIDANCE } from "./runner.ts";
-import { OpenCodeAcpTransport } from "./acp-transport.ts";
+import { Cli, parseArgs } from "./runner.ts";
+import { readDaemonAddress } from "../../../scripts/daemon-address.ts";
+import { inheritedPrivateControl, type PrivateControl, type PrivateControlInput } from "../../../scripts/private-control.ts";
+import { OsControlDialer } from "./os-dialer.ts";
+import { localHostAuthority, startDetachedService, verifierPath } from "./service.ts";
 import {
   DefaultDoctorInventory,
   type DoctorFs,
@@ -107,108 +100,115 @@ function buildDoctorInventory(homesRoot: string): DoctorInventory {
   return new DefaultDoctorInventory({ harnesses, fs, version, env: process.env, executableAvailable });
 }
 
-/** Load the operator-provisioned verifier from trusted repository metadata. */
-function readControlCredentialDigest(verifier: string): string | undefined {
-  try {
-    return readFileSync(verifier, "utf8").trim();
-  } catch {
-    return undefined;
-  }
-}
-
-/** Provision once, before the first authenticated run can issue a child credential. */
-function controlInit(verifier: string, worker: boolean): number {
+/** Provision a host integration proof over the inherited private channel. */
+async function controlInit(verifier: string, worker: boolean, pipe: PrivateControl | undefined): Promise<number> {
   if (worker) {
     process.stderr.write("error: control-unauthorized: a worker cannot initialize operator control\n");
     return 1;
   }
-  const secret = randomBytes(32).toString("hex");
-  try {
-    writeFileSync(verifier, `${digestToken(secret)}\n`, { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    process.stderr.write(code === "EEXIST"
-      ? "error: control is already initialized. Present the original credential via AFW_CONTROL_CREDENTIAL.\n"
-      : `error: could not create the control verifier (${code}). Run setup in the writable primary checkout.\n`);
+  if (!pipe?.available()) {
+    process.stderr.write("error: private-handoff-unavailable: designate an inherited private control pipe\n");
     return 1;
   }
-  // Keep stdout suitable for direct capture into the operator's shell environment.
-  process.stderr.write("Keep the credential private and present it via AFW_CONTROL_CREDENTIAL. It is issued only once.\n");
-  process.stdout.write(`${secret}\n`);
+  const secret = randomBytes(32).toString("hex");
+  mkdirSync(path.dirname(verifier), { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(verifier, digestToken(secret) + "\n", { flag: "wx", mode: 0o600 });
+  } catch (err) {
+    process.stderr.write((err as NodeJS.ErrnoException).code === "EEXIST"
+      ? "error: control-already-initialized: present the existing proof using the private pipe\n"
+      : "error: control-verifier-unavailable: verify the service work root is writable\n");
+    return 1;
+  }
+  try {
+    await pipe.deliver({ hostProof: secret });
+  } catch {
+    unlinkSync(verifier);
+    process.stderr.write("error: private-handoff-undelivered: receipt of the host proof could not be verified\n");
+    return 1;
+  }
   return 0;
 }
 
-/**
- * The trusted project policy is ALWAYS the on-disk `afw.policy.yaml` under the
- * repository root. A run requires it: the path is handed to the supervisor, which
- * reads it (fail-closed if missing/malformed). Write authority is never
- * substituted for a missing policy.
- */
-function resolveProjectPolicy(root: string): Grant | string {
-  return path.join(root, "afw.policy.yaml");
-}
-
-async function main(): Promise<void> {
-  // The presentation value is scoped to this receiver and must not reach a
-  // driver, launcher or git subprocess through inheritance.
-  const credential = process.env.AFW_CONTROL_CREDENTIAL;
+/** The executable and trusted offline service composition share this entry. */
+export async function main(
+  argv = process.argv.slice(2),
+  serviceOptions?: Partial<WorkflowDaemonOptions>,
+): Promise<number> {
   delete process.env.AFW_CONTROL_CREDENTIAL;
   const worker = process.env.AFW_PARENT_RUN_ID !== undefined || process.env.AFW_CHILD_CREDENTIAL !== undefined;
-
   const env = bootstrapEnv();
-  // Use the repository-root resolver (physical path, correct on Windows) rather
-  // than a file URL's pathname, which prefixes a drive letter with a slash.
   const root = repoRoot();
-  const verifier = path.join(root, ".git", "afw-control.sha256");
-  const argv = process.argv.slice(2);
+  const projectPolicy = path.join(root, "afw.policy.yaml");
+  const pipe = worker ? undefined : inheritedPrivateControl();
   if (argv[0] === "control-init") {
     if (argv.length !== 1) {
-      process.stderr.write(`Usage: afw control-init\n${CONTROL_SETUP_GUIDANCE}\n`);
-      process.exitCode = 2;
-    } else {
-      process.exitCode = controlInit(verifier, worker);
+      process.stderr.write("Usage: afw control-init\n");
+      return 2;
     }
-    return;
+    return controlInit(verifierPath(env.workRoot), worker, pipe);
   }
-  const controlCredentialDigest = worker || !credential ? undefined : readControlCredentialDigest(verifier);
+  if (argv[0] === "daemon") {
+    const { flags, positionals } = parseArgs(argv);
+    if (worker || positionals.length || Object.entries(flags).some(([key, value]) =>
+      (key !== "project-policy" && key !== "host-policy") || typeof value !== "string")) {
+      process.stderr.write("error: daemon-configuration: use afw daemon [--project-policy path] [--host-policy path]\n");
+      return 1;
+    }
+    try {
+      const hostPolicy = typeof flags["host-policy"] === "string" ? readProjectPolicy(flags["host-policy"]) : undefined;
+      const daemon = await startDetachedService({
+        workRoot: env.workRoot, repoDir: root, defaultDriverId: "claude-cli",
+        projectPolicy: typeof flags["project-policy"] === "string" ? flags["project-policy"] : projectPolicy,
+        ...(hostPolicy ? localHostAuthority(env.workRoot, hostPolicy) : {}),
+        ...serviceOptions,
+      });
+      await new Promise<void>((resolve) => {
+        process.once("SIGINT", resolve);
+        process.once("SIGTERM", resolve);
+      });
+      await daemon.close();
+      return 0;
+    } catch {
+      process.stderr.write("error: daemon-unavailable: the detached supervisor could not start\n");
+      return 1;
+    }
+  }
+  const controls = ["run", "status", "result", "stop", "resume", "answer", "approve", "watch"];
+  let input: PrivateControlInput = {};
+  if (pipe && argv[0] !== undefined && controls.includes(argv[0])) {
+    try { input = await pipe.input(); }
+    catch {
+      process.stderr.write("error: private-control-unavailable: private input could not be read\n");
+      return 1;
+    }
+  }
+  const registry = new RunRegistry(env.workRoot);
+  const transport = createOsLocalTransport();
   const cli = new Cli({
     workRoot: env.workRoot,
     repoDir: root,
-    // Worker hints can narrow the route. This process has no connection to
-    // the supervisor that issued the worker credential.
     ...(worker ? { callerChannel: "child-worker", childReceiverAvailable: false } : {}),
-    ...(controlCredentialDigest === undefined ? {} : { controlCredentialDigest }),
-    projectPolicy: resolveProjectPolicy(root),
-    drivers: {
-      fake: new FakeDriver(),
-      "claude-cli": new ClaudeCliDriver(new RealClaudeTransport()),
-      "acp-generic": new AcpGenericDriver(new OpenCodeAcpTransport(env.dirs.runs)),
-    },
+    projectPolicy,
+    drivers: {},
     gitRunner: new RealGitRunner(),
     defaultDriverId: "claude-cli",
     sourceDir: path.join(root, "plugins", "afw"),
     targetsDir: path.join(root, "targets"),
     tempDir: env.dirs.tmp,
-    // Read-only inventory (`afw doctor`) and run-ownership-protocol collection
-    // (`afw gc`): neither needs the detached daemon. The detached-supervisor IPC
-    // dialer that reroutes run/status/result/stop/resume/answer/approve/watch over
-    // authenticated IPC is the shipped `OsControlDialer` (`./os-dialer.ts`), dialing a
-    // daemon composed via `createWorkflowDaemon` on `createOsLocalTransport` (both proven
-    // cross-process in `packages/cli/test/os-dialer.test.ts` and
-    // `packages/workflow/test/os-local-detached.test.ts`). Wiring it in here is the
-    // detached-service assembly: (1) an `afw daemon` service command that composes the
-    // daemon on the OS transport and publishes its control address; (2) injecting
-    // `{ dialer: new OsControlDialer({ transport, creationAddress, registry, hostEvidence }) }`
-    // here so the control verbs reroute to that daemon; both need the operator's BYOK
-    // host-integration ceiling (a resolved grant for the attested host evidence) and are
-    // exercised only on the Windows acceptance runner. Until that assembly lands the
-    // control verbs use the retained in-process path.
-    gcRegistry: new RunRegistry(env.workRoot),
+    dialer: new OsControlDialer({
+      transport, registry, creationAddress: () => readDaemonAddress(env.workRoot),
+      requirePrivateDescriptor: true,
+      ...(input.hostProof ? { hostProof: input.hostProof } : {}),
+      ...(pipe ? { privateDescriptor: (pair) => pipe.deliver(pair), verifyPrivateDescriptor: () => pipe.available() } : {}),
+    }),
+    capabilityProvider: (runId) => input.runId === runId ? input.runCapability : undefined,
+    gcRegistry: registry,
     retentionMs: Number(process.env.AFW_GC_RETENTION_MS ?? 14 * 24 * 60 * 60 * 1000),
     doctorInventory: buildDoctorInventory(env.dirs.homes),
   });
-  const result = await cli.exec(argv, credential);
-  process.exit(result.code);
+  try { return (await cli.exec(argv)).code; }
+  finally { await transport.close(); }
 }
 
-await main();
+if (import.meta.main) process.exit(await main());

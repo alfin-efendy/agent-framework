@@ -23,7 +23,7 @@ export type { InProcessServer, InProcessServerConfig, InProcessClientOptions } f
 
 export { createOsLocalTransport } from "./os-local.ts";
 export type {
-  OsLocalTransport, OsLocalTransportConfig, OsLocalConnectOptions, SessionResolver,
+  OsLocalTransport, OsLocalTransportConfig, OsLocalConnectOptions, SessionResolver, VerifiedLocalPeer, BoundHumanVerifier,
 } from "./os-local.ts";
 
 import type { AddressableIpcTransport, IpcClientTransport } from "../contracts/ipc.ts";

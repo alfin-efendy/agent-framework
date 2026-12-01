@@ -6,12 +6,13 @@
 // file, so the discovery address is the real endpoint. The process then stays alive on
 // the listening server until the driving test kills it.
 
-import { writeFileSync } from "node:fs";
+import { timingSafeEqual } from "node:crypto";
+import { main as afw } from "../../cli/src/cli.ts";
+import { inheritedPrivateControl } from "../../../scripts/private-control.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { fakeTemplate } from "../src/capability.ts";
 import {
-  createOsLocalTransport,
-  createWorkflowDaemon,
+  digestToken,
   workspaceWriteGrant,
   type AgentDriver,
   type CancelResult,
@@ -21,45 +22,39 @@ import {
 } from "../src/index.ts";
 
 /** A recording driver that holds every dispatch open (the run stays live, never settles). */
-class HoldingDriver implements AgentDriver {
+export class HoldingDriver implements AgentDriver {
   readonly version = "1.0.0";
   readonly launch = "in-process" as const;
+  private readonly pending = new Map<string, (settlement: Settlement) => void>();
   constructor(readonly id = "record") {}
   async capability(ctx: DriverContext): Promise<ReturnType<typeof fakeTemplate>> {
     return fakeTemplate(ctx.hostOS, ctx.model);
   }
-  dispatch(_req: DispatchRequest): Promise<Settlement> {
-    return new Promise<Settlement>(() => { /* held forever; the run outlives its creator */ });
+  dispatch(req: DispatchRequest): Promise<Settlement> {
+    return new Promise<Settlement>((resolve) => { this.pending.set(req.opId, resolve); });
   }
   async cancel(opId: string): Promise<CancelResult> {
-    return { opId, cancelled: "best-effort" };
+    this.pending.get(opId)?.({ opId, outcome: "skipped", usage: {}, sideEffect: "none", outputSource: "text", raw: {} });
+    this.pending.delete(opId);
+    return { opId, cancelled: "confirmed" };
   }
 }
 
 async function main(): Promise<void> {
-  const [workRoot, addressFile, explicitAddress] = process.argv.slice(2);
-  if (!workRoot || !addressFile) throw new Error("usage: _os-daemon.ts <workRoot> <addressFile> [explicitAddress]");
-
-  // When an explicit address is supplied, the registry records it as the discovery
-  // endpoint, so a client can resolve a run's control endpoint and dial it.
-  const transport = createOsLocalTransport(explicitAddress ? { address: explicitAddress } : {});
-  const daemon = await createWorkflowDaemon({
-    workRoot,
+  const input = await inheritedPrivateControl()?.input();
+  if (!input?.hostProof) throw new Error("offline daemon requires private host setup");
+  const verifier = Buffer.from(digestToken(input.hostProof), "hex");
+  process.exitCode = await afw(["daemon"], {
     projectPolicy: workspaceWriteGrant(),
     includeProductionDrivers: false,
-    drivers: { record: new HoldingDriver() },
-    defaultDriverId: "record",
+    drivers: { "claude-cli": new HoldingDriver("claude-cli") },
     gitRunner: new RecordingGitRunner("c".repeat(40)),
     hostOS: process.platform === "win32" ? "windows" : "linux",
     hostIntegrations: { "proof-host": workspaceWriteGrant() },
-    ...(explicitAddress ? { controlAddress: explicitAddress } : {}),
-    serverTransport: transport,
+    authenticateHost: (_peer, proof) => timingSafeEqual(verifier, Buffer.from(digestToken(proof), "hex"))
+      ? { reference: "proof-host", expiresAt: Date.now() + 60_000 }
+      : undefined,
   });
-
-  // Publish the LISTENER's real address (written last, so a reader that sees the file
-  // knows the server is listening).
-  writeFileSync(addressFile, daemon.endpoint.address, "utf8");
-  // The listening server keeps the event loop alive; the driving test kills us.
 }
 
-void main();
+if (import.meta.main) await main();

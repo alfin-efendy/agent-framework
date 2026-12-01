@@ -10,7 +10,7 @@
 // from the environment so no machine-specific path is ever hard-coded.
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { createAfwServer, type AfwServerOptions } from "./app.ts";
+import { createAfwServer, type AfwServerOptions, type AfwServer, type ControlChannelContext } from "./app.ts";
 
 /** Resolve the launch options from the environment (no committed absolute path). */
 export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): AfwServerOptions {
@@ -26,10 +26,12 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): AfwServerO
 
 /** Build the server from the environment and connect it over stdio. */
 export async function main(): Promise<void> {
-  const app = createAfwServer(optionsFromEnv());
-  const transport = new StdioServerTransport();
-  await app.connect(transport);
+  await connectStdio(createAfwServer(optionsFromEnv()));
   // The stdio transport keeps the process alive on stdin; nothing else to do.
+}
+
+export async function connectStdio(app: AfwServer, context?: ControlChannelContext): Promise<void> {
+  await app.connect(new StdioServerTransport(), context);
 }
 
 // Run only when invoked directly as the launch command, not when imported by a test.

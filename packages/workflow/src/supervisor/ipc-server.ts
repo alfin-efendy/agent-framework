@@ -73,13 +73,20 @@ export class SupervisorIpcServer {
   async listen(transport: IpcServerTransport): Promise<IpcEndpointInfo> {
     // Pass the authenticator so an OS-backed transport (which, unlike the in-process
     // pair, is not constructed with it) derives the receiver authority identically.
-    return transport.listen((message, context) => this.handle(message, context), this.authenticator());
+    const endpoint = await transport.listen((message, context) => this.handle(message, context), this.authenticator());
+    if (!endpoint.address.startsWith("afw-ipc-inproc:")) this.supervisor.bindControlEndpoint(endpoint.address);
+    return endpoint;
   }
 
   /** The receiver-side authenticator the transport consults for every request. */
   authenticator() {
     return (request: IpcRequest, presentation: IpcPresentation, peer: IpcPeerIdentity) =>
       this.authenticate(request, presentation, peer);
+  }
+
+  private readerGrant(peer: IpcPeerIdentity): Grant {
+    const bound = peer.session?.currentGrant();
+    return bound && bound.expiresAt > Date.now() ? bound.grant : this.supervisor.resolvedGrantFallback();
   }
 
   /**
@@ -138,10 +145,7 @@ export class SupervisorIpcServer {
     // producing run's authority — it fails closed to the read-only default, so the
     // reader check actually runs (a sessionless reader cannot read a value produced
     // under broader authority than read-only).
-    const bound = peer.session?.currentGrant?.();
-    const grant = bound && bound.expiresAt > Date.now()
-      ? (bound.grant as unknown as Grant)
-      : this.supervisor.resolvedGrantFallback();
+    const grant = this.readerGrant(peer);
 
     let humanIdentity: string | undefined;
     if (request.op === "answer" || request.op === "approve") {
@@ -153,11 +157,14 @@ export class SupervisorIpcServer {
       const action = request.op === "approve"
         ? (isIpcGateAction(params["decision"]) ? params["decision"] : undefined)
         : "answer";
-      if (!action) return { kind: "refused", code: "invalid-decision" };
+      if (!action || typeof params["opId"] !== "string" || typeof params["revision"] !== "string") {
+        return { kind: "refused", code: "invalid-decision" };
+      }
       const decision: IpcDecision = {
         runId, opId: String(params["opId"]), revision: String(params["revision"]), action,
       };
-      const verified = peer.session?.verifyHuman?.(decision, presentation.humanEvidence);
+      const verifyHuman = peer.verifyHuman ?? peer.session?.verifyHuman;
+      const verified = verifyHuman?.(decision, presentation.humanEvidence);
       if (verified && verified.expiresAt > Date.now() && verified.identity.trim()) {
         humanIdentity = verified.identity;
       }
@@ -193,7 +200,8 @@ export class SupervisorIpcServer {
             catch { /* progress is best-effort and only on the waiting route */ }
           }
           const result = await this.supervisor.result(authority.runId, authority.runCapability!, {
-            wait, readerGrant: authority.grant as unknown as Grant,
+            wait, liveReaderGrant: () => this.readerGrant(context.peer),
+            ...(context.signal ? { signal: context.signal } : {}),
             // Subscribe to LIVE changes so a later phase/question/approval reaches this
             // waiter (#8); progress is relayed only on the waiting route for this run.
             ...(wait ? { onProgress: (card) => { void context.progress(card).catch(() => {}); } } : {}),

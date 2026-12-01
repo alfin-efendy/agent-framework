@@ -19,7 +19,7 @@
 //                    independently-expected protocol, client name and client version
 //                    (the client version equals the version probed from the binary).
 //   3. Reachability — Claude: a valid STRUCTURED `proof_ping` evidence result tied to
-//                    its tool call. OpenCode: the host's MCP-connect + three-tool
+//                    its tool call. OpenCode: the host's MCP-connect + exact tool
 //                    enumeration + recorded header (spec 5.2 "the MCP server is
 //                    reachable"); a model-issued ping is not obtainable in OpenCode's
 //                    run mode and is NOT claimed (recorded transparently).

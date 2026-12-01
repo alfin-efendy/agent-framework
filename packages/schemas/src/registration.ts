@@ -80,9 +80,11 @@ export interface SupervisorHandlerRequest {
   /** Supplied by the authenticated receiver after verifying the private descriptor. */
   readonly creation?: {
     readonly scope: "top-level" | "child";
-    readonly grant: Grant;
     readonly privateReply: PrivateControlChannel;
-  };
+  } & (
+    | { readonly grant: Grant; readonly delegated?: never }
+    | { readonly delegated: true; readonly grant?: never }
+  );
   /**
    * The progress sink, supplied by the mount only to a handler whose
    * `emitsProgress` is true (`workflow_result { wait }`). Calling it streams a

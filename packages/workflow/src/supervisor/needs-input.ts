@@ -52,12 +52,14 @@ export type ResolveResult =
 
 /** Validate a question's answer against the step's schema; returns the admitted value. */
 export type AnswerValidator = (answer: unknown) => { ok: true; value: unknown } | { ok: false; error: string };
+type AnswerProjector = (answer: unknown) => { kind: "admitted"; value: unknown } | { kind: "error" | "reference" };
 
 interface Suspended {
   readonly pending: Pending;
   /** The run capability digest the decision must match (never the capability bytes). */
   readonly capabilityDigest: string;
   readonly validate?: AnswerValidator;
+  readonly projectAnswer?: AnswerProjector;
   resolve(outcome: DecisionOutcome): void;
   /** The recorded decision once one has settled this item (for idempotent re-delivery). */
   recorded?: { decision: Decision; outcome: DecisionOutcome };
@@ -74,6 +76,7 @@ export interface SuspendInput {
   readonly capabilityDigest: string;
   /** For a question, validate the human's answer against the step schema. */
   readonly validate?: AnswerValidator;
+  readonly projectAnswer?: AnswerProjector;
 }
 
 /**
@@ -127,6 +130,7 @@ export class PendingDecisions {
         pending,
         capabilityDigest: input.capabilityDigest,
         ...(input.validate ? { validate: input.validate } : {}),
+        ...(input.projectAnswer ? { projectAnswer: input.projectAnswer } : {}),
         resolve,
       });
     });
@@ -144,14 +148,6 @@ export class PendingDecisions {
     const item = this.items.get(decision.opId);
     if (!item) return { status: "refused", code: "unknown-pending" };
 
-    if (item.recorded) {
-      // Idempotent re-delivery: only the identical recorded decision is accepted,
-      // and it starts nothing new (spec 9.3 — repeat delivery cannot start twice).
-      return sameDecision(item.recorded.decision, decision)
-        ? { status: "resolved", outcome: item.recorded.outcome, alreadyRecorded: true }
-        : { status: "refused", code: "already-decided" };
-    }
-
     if (decision.runId !== item.pending.runId) return { status: "refused", code: "wrong-run" };
     if (decision.revision !== item.pending.revision) return { status: "refused", code: "stale-revision" };
     if (!decision.humanIdentity?.trim()) return { status: "refused", code: "human-evidence-required" };
@@ -160,18 +156,29 @@ export class PendingDecisions {
     let outcome: DecisionOutcome;
     if (decision.decision === "answer") {
       if (item.pending.target.kind !== "needs-input") return { status: "refused", code: "target-mismatch" };
-      if (item.validate) {
-        const checked = item.validate(decision.answer);
-        if (!checked.ok) return { status: "refused", code: "invalid-answer" };
-        outcome = { kind: "answered", value: checked.value };
-      } else {
-        outcome = { kind: "answered", value: decision.answer };
+      let value: unknown = decision.answer;
+      if (item.projectAnswer) {
+        const projected = item.projectAnswer(value);
+        if (projected.kind !== "admitted") return { status: "refused", code: "credential-bearing-answer" };
+        value = projected.value;
       }
+      if (item.validate) {
+        const checked = item.validate(value);
+        if (!checked.ok) return { status: "refused", code: "invalid-answer" };
+        value = checked.value;
+      }
+      decision = { ...decision, answer: value as typeof decision.answer };
+      outcome = { kind: "answered", value };
     } else {
       if (item.pending.target.kind !== "approval-gate") return { status: "refused", code: "target-mismatch" };
       outcome = decision.decision === "approve" ? { kind: "approved" } : { kind: "denied" };
     }
 
+    if (item.recorded) {
+      return sameDecision(item.recorded.decision, decision)
+        ? { status: "resolved", outcome: item.recorded.outcome, alreadyRecorded: true }
+        : { status: "refused", code: "already-decided" };
+    }
     // Journal the decision under the run lock BEFORE releasing the suspended call.
     this.record(decision.runId, decision);
     item.recorded = { decision, outcome };

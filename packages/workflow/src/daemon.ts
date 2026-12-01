@@ -62,13 +62,14 @@ import { RealClaudeTransport, RealCodexTransport, RealAgyTransport } from "./dri
 import { RealPiTransport, RealCopilotTransport } from "./drivers/tool-wire.ts";
 import type { GitRunner } from "./worktree.ts";
 import type { WorkerExecutionBoundary } from "./execution-boundary.ts";
-import type { Grant } from "./permissions/grant.ts";
+import { intersectGrants, type Grant } from "./permissions/grant.ts";
 import type { Profile } from "./supervisor/precedence.ts";
 import { Supervisor } from "./supervisor/supervisor.ts";
 import type { AdmissionOwner } from "./supervisor/admission-owner.ts";
 import { SupervisorIpcServer } from "./supervisor/ipc-server.ts";
 import { createSupervisorMcpFamily } from "./supervisor/mcp-handlers.ts";
 import { createInProcessServer } from "./ipc/index.ts";
+import type { BoundHumanVerifier, OsLocalTransport, VerifiedLocalPeer } from "./ipc/os-local.ts";
 import type {
   IpcClientTransport, IpcEndpointInfo, IpcPeerSession, IpcServerTransport, RunHandoff,
 } from "./contracts/ipc.ts";
@@ -172,6 +173,15 @@ export interface WorkflowDaemonOptions {
    * reference to the receiver-derived ceiling it is authorized for (spec 7.6/8.1).
    */
   readonly hostIntegrations?: Readonly<Record<string, Grant>>;
+  /** Verify private host proof against a registered principal for this OS connection. */
+  readonly authenticateHost?: (peer: VerifiedLocalPeer, proof: string) =>
+    { readonly reference: string; readonly expiresAt: number } | undefined;
+  /** Independently verify attendance and intent for the exact decision on this connection. */
+  readonly verifyHuman?: BoundHumanVerifier;
+  /** Live bearer literals held by trusted adapters, for the public-frame boundary. */
+  readonly adapterBearers?: () => Iterable<string>;
+  /** Seed the boundary with verifier digests whose raw proofs are held by a host. */
+  readonly adapterBearerDigests?: readonly string[];
   /**
    * The MCP mount point the `workflow` family is mounted into — the shipped service
    * (`@afw/server`'s `AfwServer`), INJECTED so the core never imports a surface
@@ -211,8 +221,7 @@ export interface WorkflowDaemon {
     readonly privateDescriptor?: (pair: RunHandoff) => Promise<void>;
     /**
      * A connection-level host attestation (spec 7.6): the server resolves it into a
-     * connection-bound session (the attested host ceiling + a trusted interactive human
-     * verifier). The ceiling and the owner reader grant are derived ONLY from this
+     * connection-bound session for trusted in-process code. The ceiling and the owner reader grant are derived from this
      * session — a self-presented host-evidence string on the wire is not trusted.
      */
     readonly hostEvidence?: string;
@@ -227,20 +236,21 @@ export interface WorkflowDaemon {
 
 /**
  * Build the connection-bound session for a host attestation (spec 7.6): the attested
- * ceiling with its expiry, plus a trusted interactive human verifier bound to this
- * (composition-designated) host connection. Returns undefined when no host integration
+ * ceiling with a fixed maximum lifetime. Returns undefined when no host integration
  * is attested for the evidence, so an unattested connection carries no session and is
  * refused a top-level ceiling / producing reader grant.
  */
-function sessionForHost(supervisor: Supervisor, hostEvidence: string | undefined): IpcPeerSession | undefined {
+function sessionForHost(
+  supervisor: Supervisor, hostEvidence: string | undefined, proofExpiry = Number.POSITIVE_INFINITY,
+): IpcPeerSession | undefined {
   const binding = supervisor.hostCeilingBinding(hostEvidence);
-  if (!binding) return undefined;
+  const expiresAt = Math.min(binding?.expiresAt ?? 0, proofExpiry);
+  if (!binding || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return undefined;
   return {
-    currentGrant: () => supervisor.hostCeilingBinding(hostEvidence) ?? undefined,
-    verifyHuman: (_decision, evidence) => ({
-      identity: typeof evidence === "string" && evidence.trim() ? evidence : "operator",
-      expiresAt: binding.expiresAt,
-    }),
+    currentGrant: () => {
+      const live = supervisor.hostCeilingBinding(hostEvidence);
+      return live && { grant: intersectGrants([binding.grant, live.grant]), expiresAt: Math.min(expiresAt, live.expiresAt) };
+    },
   };
 }
 
@@ -303,9 +313,16 @@ export async function createWorkflowDaemon(options: WorkflowDaemonOptions): Prom
   // An OS-local transport is constructed before the supervisor it serves, so bind its
   // session resolver now: a connection's host attestation resolves to the SAME
   // connection-bound session the in-process path installs (spec 7.6), never a wire string.
-  const bindable = transport as Partial<{ bindSessionResolver(resolve: (hostEvidence: string | undefined) => IpcPeerSession | undefined): void }>;
-  if (typeof bindable.bindSessionResolver === "function") {
-    bindable.bindSessionResolver((hostEvidence) => sessionForHost(supervisor, hostEvidence));
+  const bindable = transport as Partial<OsLocalTransport>;
+  if (typeof bindable.bindAuthority === "function") {
+    const digests = new Set([...await supervisor.durableControlDigests(), ...(options.adapterBearerDigests ?? [])]);
+    bindable.bindAuthority((peer, proof) => {
+      const attestation = proof && options.authenticateHost?.(peer, proof);
+      return attestation ? sessionForHost(supervisor, attestation.reference, attestation.expiresAt) : undefined;
+    }, options.verifyHuman, function* () {
+      yield* supervisor.credentialRegistry().liveBearers();
+      yield* options.adapterBearers?.() ?? [];
+    }, digests);
   }
   const endpoint = await ipcServer.listen(transport);
 
@@ -320,9 +337,7 @@ export async function createWorkflowDaemon(options: WorkflowDaemonOptions): Prom
       if (!inProcessServer) {
         throw new Error("openControlClient is available only on the default in-process server; dial the OS-local control address instead");
       }
-      // Resolve a connection-bound session from a host attestation (the attested ceiling
-      // with its expiry + a trusted interactive human verifier for this connection), so
-      // the receiver derives the ceiling/reader grant ONLY from the session.
+      // The trusted in-process composition supplies the ceiling with its expiry.
       const session = clientOptions.session ?? sessionForHost(supervisor, clientOptions.hostEvidence);
       return inProcessServer.openClient({
         ...(clientOptions.privateDescriptor ? { privateDescriptor: clientOptions.privateDescriptor } : {}),

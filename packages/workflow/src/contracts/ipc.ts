@@ -34,6 +34,8 @@ export interface IpcPeerSession {
 export interface IpcPeerIdentity {
   readonly sameUser: boolean;
   readonly user: string;
+  /** The verified interactive adapter for this connection, independent of host grant. */
+  readonly verifyHuman?: IpcPeerSession["verifyHuman"];
   /** Installed by the accepting transport after independently authenticating this connection. */
   readonly session?: IpcPeerSession;
 }

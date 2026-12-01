@@ -8,16 +8,17 @@
 // triggering input and fails on the wrong behaviour.
 
 import { describe, expect, test } from "bun:test";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
-import { createInProcessServer } from "../src/ipc/index.ts";
+import { createInProcessServer, createOsLocalTransport } from "../src/ipc/index.ts";
 import { FakeDriver } from "../src/drivers/fake.ts";
 import { fakeTemplate } from "../src/capability.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot, workspaceWriteGrant, readOnlyGrant } from "./helpers.ts";
 import {
   Supervisor,
+  createWorkflowDaemon,
   runDir,
   type AgentDriver,
   type DispatchRequest,
@@ -29,7 +30,7 @@ import type { DeadlineTimer } from "../src/supervisor/supervisor.ts";
 import { SupervisorIpcServer } from "../src/supervisor/ipc-server.ts";
 import { Scheduler } from "../src/supervisor/scheduler.ts";
 import type { IpcRequest, RunHandoff } from "../src/contracts/ipc.ts";
-import type { ProgressCard } from "@afw/schemas";
+import type { IpcDecision, ProgressCard } from "@afw/schemas";
 
 const WRITE: Grant = workspaceWriteGrant();
 
@@ -75,6 +76,174 @@ class GatedDriver implements AgentDriver {
     return { opId, cancelled: this.cancelOutcome };
   }
 }
+
+function osRequest(op: IpcRequest["op"], params: unknown): IpcRequest {
+  return { protocol: "afw-ipc/1", id: randomUUID(), op, params };
+}
+
+test("the daemon binds independent human evidence and admits projected answers before settling", async () => {
+  const workRoot = freshWorkRoot("os-decisions");
+  const transport = createOsLocalTransport();
+  const hostProof = randomBytes(32).toString("hex");
+  const decisionProof = randomBytes(32).toString("hex");
+  const seed = "synthetic-answer-" + randomUUID();
+  let approvedConnection: string | undefined;
+  let approvedDecision: IpcDecision | undefined;
+  const fake = new FakeDriver({ responses: { q: { kind: "failure", failure: {
+    code: "needs-input", message: "which?", remediation: "answer", retriable: true,
+  } } } });
+  const daemon = await createWorkflowDaemon({
+    workRoot, projectPolicy: WRITE, hostIntegrations: { integration: WRITE },
+    includeProductionDrivers: false, drivers: { fake }, defaultDriverId: "fake",
+    gitRunner: new RecordingGitRunner(), serverTransport: transport, credentialSeeds: [seed],
+    authenticateHost(peer, proof) {
+      if (proof !== hostProof) return undefined;
+      approvedConnection ??= peer.connectionId;
+      return { reference: "integration", expiresAt: Date.now() + 60_000 };
+    },
+    verifyHuman(peer, decision, proof) {
+      if (peer.pid === process.pid && peer.connectionId === approvedConnection && proof === decisionProof &&
+          JSON.stringify(decision) === JSON.stringify(approvedDecision)) {
+        return { identity: "reviewer", expiresAt: Date.now() + 60_000 };
+      }
+      return undefined;
+    },
+  });
+  let capability: RunHandoff | undefined;
+  try {
+    const client = await transport.connect(daemon.endpoint, {
+      hostProof, privateDescriptor: async (pair) => { capability = pair; },
+    });
+    const schema = { anyOf: [{ type: "string", pattern: "^(synthetic-answer-.*|safe)$" }, { type: "object" }] };
+    const created = await client.request(osRequest("run", {
+      script: `async function run(){ return await agent('q', {schema:${JSON.stringify(schema)}}); }`,
+      scriptId: "decisions", interaction: "may-ask",
+    }), {});
+    expect(created.ok).toBe(true);
+    const { runId, runCapability } = capability!;
+    for (let i = 0; i < 2000 && !daemon.supervisor.pendingItemOf(runId); i++) await tick();
+    const { opId, revision } = daemon.supervisor.pendingItemOf(runId)!;
+    approvedDecision = { runId, opId, revision, action: "answer" };
+    const directory = runDir(workRoot, runId);
+    const paths = ["decisions.jsonl", "journal.jsonl"].map((file) => path.join(directory, file));
+    const contents = () => paths.map((file) => readFileSync(file, "utf8"));
+    const before = contents();
+    const answer = (value: unknown, answerRevision = revision) => osRequest("answer", {
+      runId, opId, revision: answerRevision, answer: value,
+    });
+    const presented = { runCapability, humanEvidence: decisionProof };
+    const echoed = await client.request(answer("safe"), { runCapability, humanEvidence: "reviewer" });
+    expect(echoed.error?.code).toBe("human-evidence-required");
+    const unattended = await client.request(answer("safe"), { runCapability });
+    expect(unattended.error?.code).toBe("human-evidence-required");
+    const other = await transport.connect(daemon.endpoint, { hostProof });
+    expect((await other.request(answer("safe"), presented)).error?.code).toBe("human-evidence-required");
+    expect((await client.request(answer("safe", "other-revision"), presented)).error?.code).toBe("human-evidence-required");
+    const ambiguity = await client.request(answer({ [seed]: "left", "[redacted]": "right" }), presented);
+    expect(ambiguity.result).toEqual({ status: "refused", code: "credential-bearing-answer" });
+    const invalid = await client.request(answer(seed), presented);
+    expect(invalid.result).toEqual({ status: "refused", code: "invalid-answer" });
+    expect(contents()).toEqual(before);
+    expect(daemon.supervisor.pendingItemOf(runId)?.opId).toBe(opId);
+    expect((await client.request(answer("safe"), presented)).result).toEqual({ status: "answered", value: "safe" });
+    expect((await client.request(osRequest("result", { runId, wait: true }), { runCapability })).result)
+      .toMatchObject({ status: "completed", value: "safe" });
+  } finally {
+    if (capability) await daemon.supervisor.stop(capability.runId, capability.runCapability);
+    await daemon.close();
+  }
+}, 30_000);
+
+test("an OS waiter whose verified reader grant expires during dispatch cannot receive the terminal value", async () => {
+  const driver = new GatedDriver();
+  const workRoot = freshWorkRoot("os-reader");
+  const transport = createOsLocalTransport();
+  const creatorProof = randomBytes(32).toString("hex");
+  const readerProof = randomBytes(32).toString("hex");
+  let readerExpiry = 0;
+  const daemon = await createWorkflowDaemon({
+    workRoot, projectPolicy: WRITE, hostIntegrations: { integration: WRITE },
+    includeProductionDrivers: false, drivers: { gated: driver }, defaultDriverId: "gated",
+    gitRunner: new RecordingGitRunner(), serverTransport: transport,
+    authenticateHost(_peer, proof) {
+      if (proof === readerProof) readerExpiry = Date.now() + 800;
+      const expiresAt = proof === creatorProof ? Date.now() + 60_000 : proof === readerProof ? readerExpiry : 0;
+      return expiresAt ? { reference: "integration", expiresAt } : undefined;
+    },
+  });
+  let capability: RunHandoff | undefined;
+  try {
+    const creator = await transport.connect(daemon.endpoint, {
+      hostProof: creatorProof, privateDescriptor: async (pair) => { capability = pair; },
+    });
+    expect((await creator.request(osRequest("run", {
+      script: "async function run(){ return await agent('held'); }", scriptId: "os-reader",
+    }), {})).ok).toBe(true);
+    expect(await driver.whenDispatched()).toBeDefined();
+    const reader = await transport.connect(daemon.endpoint, { hostProof: readerProof });
+    const { runId, runCapability } = capability!;
+    const entered = Promise.withResolvers<void>();
+    const result = reader.request(osRequest("result", { runId, wait: true }), { runCapability },
+      () => entered.resolve());
+    await entered.promise;
+    await Bun.sleep(Math.max(0, readerExpiry - Date.now() + 20));
+    driver.releaseWith("produced under workspace authority");
+    expect((await result).error?.code).toBe("reader-grant-insufficient");
+    expect((await creator.request(osRequest("result", { runId }), { runCapability })).result)
+      .toMatchObject({ status: "completed", value: "produced under workspace authority" });
+  } finally {
+    driver.releaseWith(null);
+    await daemon.close();
+  }
+}, 30_000);
+
+test("the OS receiver refuses creation before dispatch without a verified capability receipt", async () => {
+  const workRoot = freshWorkRoot("os-receipt");
+  const hostProof = randomBytes(32).toString("hex");
+  const driver = new FakeDriver({ counterPath: path.join(workRoot, "dispatch-counter.log") });
+  const clientTransport = createOsLocalTransport();
+  const daemon = await createWorkflowDaemon({
+    workRoot, projectPolicy: WRITE, hostIntegrations: { integration: WRITE },
+    includeProductionDrivers: false, drivers: { fake: driver }, defaultDriverId: "fake",
+    gitRunner: new RecordingGitRunner(), serverTransport: createOsLocalTransport({ receiptTimeoutMs: 300 }),
+    authenticateHost: (_peer, proof) => proof === hostProof
+      ? { reference: "integration", expiresAt: Date.now() + 60_000 } : undefined,
+  });
+  const create = () => osRequest("run", {
+    script: "async function run(){ return await agent('p'); }", scriptId: "private-receipt",
+  });
+  try {
+    const unverified = await clientTransport.connect(daemon.endpoint, {
+      hostProof, privateDescriptor: async () => { throw new Error("unverified"); }, verifyPrivateDescriptor: () => false,
+    });
+    expect((await unverified.request(create(), {})).error?.code).toBe("private-handoff-unavailable");
+    expect(await daemon.supervisor.runRegistry().list()).toEqual([]);
+    const rejected = await clientTransport.connect(daemon.endpoint, {
+      hostProof, privateDescriptor: async () => { throw new Error("delivery refused"); },
+    });
+    expect((await rejected.request(create(), {})).error?.code).toBe("private-handoff-undelivered");
+    const timedOut = await clientTransport.connect(daemon.endpoint, {
+      hostProof, privateDescriptor: () => new Promise<void>(() => {}),
+    });
+    expect((await timedOut.request(create(), {})).error?.code).toBe("private-handoff-undelivered");
+    const disconnected = await clientTransport.connect(daemon.endpoint, {
+      hostProof, privateDescriptor: async () => { await disconnected.close(); },
+    });
+    await expect(disconnected.request(create(), {})).rejects.toThrow("connection is closed");
+    expect(driver.dispatchCount()).toBe(0);
+    let handoff: RunHandoff | undefined;
+    const verified = await clientTransport.connect(daemon.endpoint, {
+      hostProof, privateDescriptor: async (pair) => { handoff = pair; },
+    });
+    expect((await verified.request(create(), {})).result).toEqual({ runId: handoff?.runId });
+    const { runId, runCapability } = handoff!;
+    await verified.request(osRequest("result", { runId, wait: true }), { runCapability });
+    expect(driver.dispatchCount()).toBe(1);
+  } finally {
+    await clientTransport.close();
+    await daemon.close();
+  }
+}, 30_000);
 
 /** A controllable deadline timer: fire the armed deadline on demand. */
 function controllableTimer() {
@@ -181,6 +350,50 @@ describe("deadline and cancellation (F39/F29)", () => {
 });
 
 describe("needs-input through the supervisor (F46/F45)", () => {
+  test("a schema-invalid projected answer through IPC leaves the question pending", async () => {
+    const secret = `synthetic-answer-${randomUUID()}`;
+    const workRoot = freshWorkRoot("question-projection");
+    const fake = new FakeDriver({ responses: { q: { kind: "failure", failure: {
+      code: "needs-input", message: "which?", remediation: "answer", retriable: true,
+    } } } });
+    const sup = new Supervisor({
+      workRoot, drivers: { fake }, gitRunner: new RecordingGitRunner("c".repeat(40)),
+      hostOS: process.platform === "win32" ? "windows" : "linux", credentialSeeds: [secret],
+    });
+    const server = new SupervisorIpcServer(sup, WRITE);
+    const ipc = createInProcessServer({ authenticate: server.authenticator() });
+    await server.listen(ipc);
+    const session = {
+      currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 60_000 }),
+      verifyHuman: () => ({ identity: "reviewer", expiresAt: Date.now() + 60_000 }),
+    };
+    const client = ipc.openClient({ session });
+    await client.connect();
+    const schema = { type: "string", pattern: "^synthetic-answer-.*|^safe$" };
+    const { runId, capabilityToken, completion } = await sup.createDetachedRun({
+      script: `async function run(){ return await agent('q', {schema: ${JSON.stringify(schema)}}); }`,
+      scriptId: "question", driverId: "fake", args: null, interaction: "may-ask",
+    }, WRITE, { ceiling: WRITE, deliver: async () => {} });
+    try {
+      for (let i = 0; i < 2000 && !sup.pendingItemOf(runId); i++) await tick();
+      const pending = sup.pendingItemOf(runId)!;
+      const file = path.join(runDir(workRoot, runId), "decisions.jsonl");
+      const before = readFileSync(file, "utf8");
+      const answer = (value: unknown) => client.request({
+        protocol: "afw-ipc/1", id: randomUUID(), op: "answer",
+        params: { runId, opId: pending.opId, revision: pending.revision, answer: value },
+      }, { runCapability: capabilityToken });
+      expect((await answer(secret)).result).toEqual({ status: "refused", code: "invalid-answer" });
+      expect(readFileSync(file, "utf8")).toBe(before);
+      expect(sup.pendingItemOf(runId)?.opId).toBe(pending.opId);
+      expect((await answer("safe")).result).toEqual({ status: "answered", value: "safe" });
+      expect((await completion).value).toBe("safe");
+    } finally {
+      await sup.stop(runId, capabilityToken);
+      await ipc.close();
+    }
+  });
+
   test("a may-ask worker question suspends the call until a bound human answers; autonomous returns null", async () => {
     const schema = { type: "object", properties: { choice: { type: "string" } }, required: ["choice"] };
     const fake = new FakeDriver({ responses: { q: { kind: "failure", failure: { code: "needs-input", message: "which path?", remediation: "answer", retriable: true } } } });

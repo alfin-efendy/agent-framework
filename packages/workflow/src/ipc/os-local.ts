@@ -1,348 +1,451 @@
-// The authenticated OS-local control-channel transport (spec section 8.1/8.4).
-//
-// This is the real cross-PROCESS backing for the detached supervisor: a named pipe
-// on Windows (`\\.\pipe\...`) and a unix-domain socket on Linux, dialed over
-// `node:net` (whose named-pipe/unix-socket support Bun implements). It reuses the
-// ONE framing (`encode/decodeIpcFrame`) and the ONE request session
-// (`serveFramedRequest`) the in-process pair uses, so the same-user gate, the
-// receiver-derived authority, the streamed progress and the private creation handoff
-// are enforced identically on a socket as in memory. No second authority model is
-// introduced.
-//
-// Two lanes are multiplexed on the one connection, each a length-prefixed message
-// `[1 byte lane][4 byte big-endian length][payload]`:
-//
-//   - the PUBLIC lane carries the canonical request/reply/progress frames and is
-//     bearer-free (a wire observer sees only public data), and
-//   - the PRIVATE lane carries the out-of-band material the authenticated channel
-//     is allowed to carry — the per-request `IpcPresentation` (the run capability,
-//     child credential, human and host evidence) and the private creation handoff
-//     (the minted run capability) — so bearer material never enters a public frame,
-//     argv, shell text or a log, exactly as the in-process pair guarantees.
-//
-// SAME-USER GATE: the endpoint is created under the same-user-only namespace (a
-// named-pipe default DACL / a unix socket the owner creates), so an accepted peer is
-// the same OS user; `receiveIpcRequest` still refuses any peer whose `sameUser` is
-// false before a handler runs. OS peer-credential verification beyond the endpoint
-// restriction (SO_PEERCRED / the pipe client token) is a wave-6 hardening item.
-//
-// CONNECTION-BOUND SESSION (spec 7.6/9.3): a connecting client presents its host
-// attestation ONCE at connect; the listener resolves it — through the trusted
-// composition's `resolveSession`, never a self-asserted request string — into the
-// connection-bound `IpcPeerSession` the receiver derives the host ceiling and the
-// interactive human identity from. A connection that attests nothing carries no
-// session and is refused a top-level ceiling / producing reader grant.
+// The authenticated OS control channel uses two bounded lanes on one verified
+// connection. Public envelopes use the shared IPC codec. Private messages carry
+// proof, request presentations, and the capability receipt protocol.
 
-import { randomUUID } from "node:crypto";
-import * as net from "node:net";
-import * as os from "node:os";
-import * as path from "node:path";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { MAX_IPC_PAYLOAD_BYTES } from "@afw/schemas";
+import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { IPC_PROTOCOL, isRunId, MAX_IPC_PAYLOAD_BYTES } from "@afw/schemas";
+import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import type {
   AddressableIpcTransport, IpcClientTransport, IpcEndpointInfo, IpcNotification, IpcPeerIdentity,
-  IpcPeerSession, IpcPresentation, IpcReply, IpcRequest, IpcRequestHandler, PrivateControlChannel, RunHandoff,
+  IpcPeerSession, IpcPresentation, IpcReply, IpcRequestHandler, RunHandoff,
 } from "../contracts/ipc.ts";
 import { decodeIpcFrame, encodeIpcFrame } from "./framing.ts";
-import { localUser } from "./identity.ts";
 import type { ServerAuthenticator } from "./identity.ts";
+import { linuxEndpoint } from "./local-linux.ts";
+import type { LocalEndpoint, LocalStream } from "./local-stream.ts";
+import { windowsEndpoint } from "./local-windows.ts";
 import { serveFramedRequest } from "./session.ts";
 
-const LANE_PUBLIC = 0;
-const LANE_PRIVATE = 1;
-const HEADER_BYTES = 5; // 1 lane byte + 4 big-endian length bytes
+const PUBLIC = 0;
+const PRIVATE = 1;
+const HEADER = 5;
+const PRIVATE_LIMIT = 8 * 1024;
+const MAX_IN_FLIGHT = 32;
+const MAX_CONNECTIONS = 128;
+const HANDSHAKE_TIMEOUT = 3_000;
+const DEFAULT_RECEIPT_TIMEOUT = 5_000;
+const CORRELATION = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const decoder = new TextDecoder("utf-8", { fatal: true });
 
-/** Resolve a connection's host attestation into its connection-bound session (or none). */
-export type SessionResolver = (hostEvidence: string | undefined) => IpcPeerSession | undefined;
+export type VerifiedLocalPeer = Readonly<{ sameUser: true; user: string; pid: number; connectionId: string }>;
+export type SessionResolver = (peer: VerifiedLocalPeer, proof: string | undefined) => IpcPeerSession | undefined;
+export type HumanVerifier = NonNullable<IpcPeerIdentity["verifyHuman"]>;
+export type BoundHumanVerifier = (peer: VerifiedLocalPeer, ...args: Parameters<HumanVerifier>) => ReturnType<HumanVerifier>;
 
 export interface OsLocalTransportConfig {
-  /**
-   * An explicit endpoint address to listen on. When absent the listener CHOOSES one
-   * (a fresh same-user named pipe / unix socket) and publishes it from `listen` — the
-   * registry's discovery address is then the real endpoint, never a pre-guessed name.
-   */
   readonly address?: string;
-  /** The directory unix sockets are created under (Linux); defaults to the OS temp dir. */
   readonly socketDir?: string;
+  /** Observe credential-checked public frames only. */
+  readonly observeFrame?: (frame: Uint8Array) => void;
+  readonly receiptTimeoutMs?: number;
 }
 
-/** The OS-local transport, with a late-bound session resolver (the daemon supplies it). */
 export interface OsLocalTransport extends AddressableIpcTransport {
-  /**
-   * Late-bind the resolver that turns a connection's host attestation into its
-   * connection-bound session. The daemon calls this once the supervisor exists, so the
-   * transport can be constructed (and injected) before the supervisor it serves.
-   */
-  bindSessionResolver(resolve: SessionResolver): void;
+  connect(endpoint: IpcEndpointInfo, options?: OsLocalConnectOptions): Promise<IpcClientTransport>;
+  bindAuthority(
+    resolve: SessionResolver, verifyHuman: BoundHumanVerifier | undefined,
+    liveBearers: () => Iterable<string>, durableDigests?: ReadonlySet<string>,
+  ): void;
 }
 
-/** A client connection's creation-time options (the second client dials without them). */
 export interface OsLocalConnectOptions {
-  /** The connection-level host attestation resolved into the connection-bound session. */
+  /** Private proof of a registered host integration. */
+  readonly hostProof?: string;
+  /** Legacy non-secret reference. It does not authenticate an OS connection. */
   readonly hostEvidence?: string;
-  /** The creating client's private descriptor the minted run capability is delivered on. */
   readonly privateDescriptor?: (pair: RunHandoff) => Promise<void>;
+  readonly verifyPrivateDescriptor?: () => boolean;
 }
 
-/** Frame one lane message: `[lane][4-byte big-endian length][payload]`. */
+function invalid(): never { throw new Error("invalid local control message"); }
+
 function frameLane(lane: number, payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(HEADER_BYTES + payload.length);
+  const limit = lane === PUBLIC ? MAX_IPC_PAYLOAD_BYTES + 4 : PRIVATE_LIMIT;
+  if (payload.length < 1 || payload.length > limit) invalid();
+  const out = new Uint8Array(HEADER + payload.length);
   out[0] = lane;
   new DataView(out.buffer).setUint32(1, payload.length);
-  out.set(payload, HEADER_BYTES);
+  out.set(payload, HEADER);
   return out;
 }
 
-const encodeJson = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
-const decodeJson = (bytes: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(bytes));
-
-/**
- * Reassemble lane messages from an arbitrarily chunked byte stream; `push` returns
- * every message now fully buffered, in order, retaining a partial trailing message.
- */
 class LaneReader {
-  #header = new Uint8Array(HEADER_BYTES);
-  #headerLen = 0;
-  #body: Uint8Array | null = null;
-  #bodyLen = 0;
-  #lane = 0;
+  private readonly header = new Uint8Array(HEADER);
+  private offset = 0;
+  private body: Uint8Array | undefined;
 
-  push(chunk: Uint8Array): Array<{ lane: number; payload: Uint8Array }> {
-    const out: Array<{ lane: number; payload: Uint8Array }> = [];
+  push(chunk: Uint8Array, route: (lane: number, payload: Uint8Array) => void): void {
     let cursor = 0;
     while (cursor < chunk.length) {
-      if (this.#body === null) {
-        const take = Math.min(HEADER_BYTES - this.#headerLen, chunk.length - cursor);
-        this.#header.set(chunk.subarray(cursor, cursor + take), this.#headerLen);
-        this.#headerLen += take;
-        cursor += take;
-        if (this.#headerLen < HEADER_BYTES) break;
-        this.#lane = this.#header[0]!;
-        const length = new DataView(this.#header.buffer).getUint32(1);
-        if (length > MAX_IPC_PAYLOAD_BYTES) throw new Error("invalid IPC lane length");
-        this.#body = new Uint8Array(length);
-        this.#bodyLen = 0;
-        if (length === 0) { out.push({ lane: this.#lane, payload: this.#body }); this.#resetFrame(); }
+      const target = this.body ?? this.header;
+      const take = Math.min(target.length - this.offset, chunk.length - cursor);
+      target.set(chunk.subarray(cursor, cursor + take), this.offset);
+      cursor += take;
+      this.offset += take;
+      if (this.offset < target.length) continue;
+      this.offset = 0;
+      if (this.body) {
+        this.body = undefined;
+        route(this.header[0]!, target);
       } else {
-        const take = Math.min(this.#body.length - this.#bodyLen, chunk.length - cursor);
-        this.#body.set(chunk.subarray(cursor, cursor + take), this.#bodyLen);
-        this.#bodyLen += take;
-        cursor += take;
-        if (this.#bodyLen === this.#body.length) { out.push({ lane: this.#lane, payload: this.#body }); this.#resetFrame(); }
+        const lane = this.header[0];
+        if (lane !== PUBLIC && lane !== PRIVATE) invalid();
+        const length = new DataView(this.header.buffer).getUint32(1);
+        if (length === 0 || length > (lane === PUBLIC ? MAX_IPC_PAYLOAD_BYTES + 4 : PRIVATE_LIMIT)) invalid();
+        this.body = new Uint8Array(length);
       }
     }
-    return out;
-  }
-
-  #resetFrame(): void {
-    this.#headerLen = 0;
-    this.#body = null;
-    this.#bodyLen = 0;
   }
 }
 
-/** Choose a fresh same-user endpoint address when the caller supplied none. */
+function record(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) invalid();
+  return value as Record<string, unknown>;
+}
+
+function shape(value: Record<string, unknown>, allowed: readonly string[]): void {
+  if (Object.keys(value).some((key) => !allowed.includes(key))) invalid();
+}
+
+function correlation(value: unknown): string {
+  if (typeof value !== "string" || !CORRELATION.test(value)) invalid();
+  return value;
+}
+
+function presentationFrom(value: unknown): IpcPresentation {
+  const data = record(value);
+  shape(data, ["runCapability", "childCredential", "humanEvidence", "hostEvidence"]);
+  for (const entry of Object.values(data)) if (typeof entry !== "string" || !entry.length || entry.length > 4096) invalid();
+  return data;
+}
+
+function handoffFrom(value: unknown): RunHandoff {
+  const pair = record(value);
+  shape(pair, ["runId", "runCapability"]);
+  if (!isRunId(pair.runId) || typeof pair.runCapability !== "string" ||
+      !/^[a-f0-9]{64}$/.test(pair.runCapability)) invalid();
+  return { runId: pair.runId, runCapability: pair.runCapability };
+}
+
+// Inspect decoded strings and keys as well as literal wire bytes. JSON escapes
+// must not let a known bearer cross either direction of the public lane.
+function containsBearer(value: unknown, bearers: Iterable<string>, digests?: ReadonlySet<string>): boolean {
+  const secrets = [...new Set(bearers)].filter(Boolean);
+  if (!secrets.length && !digests?.size) return false;
+  const values = [value];
+  while (values.length > 0) {
+    const item = values.pop();
+    if (typeof item === "string") {
+      if (secrets.some((secret) => item.includes(secret))) return true;
+      // An earlier supervisor persisted only digests. Match the 32-byte
+      // lowercase hex tokens even when embedded in a longer string.
+      if (digests?.size) {
+        for (const [hex] of item.matchAll(/[0-9a-f]{64,}/g)) {
+          for (let start = 0; start + 64 <= hex.length; start++) {
+            const candidate = createHash("sha256").update(hex.slice(start, start + 64)).digest("hex");
+            if (digests.has(candidate)) return true;
+          }
+        }
+      }
+    } else if (Array.isArray(item)) {
+      for (const child of item) values.push(child);
+    } else if (item !== null && typeof item === "object") {
+      for (const [key, child] of Object.entries(item)) values.push(key, child);
+    }
+  }
+  return false;
+}
+
+function refusal(id: string, code: string): IpcReply {
+  return { protocol: IPC_PROTOCOL, id, ok: false, error: {
+    code, message: code, remediation: "use the verified private control channel for authority", retriable: false,
+  } };
+}
+
 function defaultAddress(config: OsLocalTransportConfig): string {
   if (config.address) return config.address;
   const id = randomUUID();
-  if (process.platform === "win32") return `\\\\.\\pipe\\afw-ctl-${id}`;
-  const dir = config.socketDir ?? path.join(os.tmpdir(), "afw-ctl");
-  mkdirSync(dir, { recursive: true });
-  return path.join(dir, `afw-${id}.sock`);
+  if (process.platform === "win32") return "\\\\.\\pipe\\afw-ctl-" + id;
+  const directory = config.socketDir ?? join(resolveWorkRoot().workRoot, "control", "s");
+  return join(directory, id.slice(0, 16) + ".sock");
 }
 
-/**
- * Create an OS-local authenticated control transport. The same instance both listens
- * (for the daemon) and dials (for a client), so its framing and authority are one.
- */
+type Receipt = { readonly stage: "probe" | "handoff"; readonly nonce: string; complete(ok: boolean): void };
+
+let localEndpoint: LocalEndpoint | undefined;
+function endpoint(): LocalEndpoint {
+  if (localEndpoint) return localEndpoint;
+  if (process.platform === "win32") localEndpoint = windowsEndpoint();
+  else if (process.platform === "linux") localEndpoint = linuxEndpoint();
+  else throw new Error("local control peer verification is unavailable on this platform");
+  return localEndpoint;
+}
+
+function writePrivate(stream: LocalStream, value: unknown): void {
+  stream.write(frameLane(PRIVATE, Buffer.from(JSON.stringify(value))));
+}
+
 export function createOsLocalTransport(config: OsLocalTransportConfig = {}): OsLocalTransport {
-  let resolveSession: SessionResolver = () => undefined;
-  let server: net.Server | undefined;
-  const openSockets = new Set<net.Socket>();
+  let authority: Parameters<OsLocalTransport["bindAuthority"]> | undefined;
+  let stopListening: (() => void) | undefined;
+  const streams = new Set<LocalStream>();
+  const connectedProofs = new Map<LocalStream, string>();
+  const clientBearers = new Set<string>();
+
+  function* liveBearers(presentation: IpcPresentation): Iterable<string> {
+    yield* authority?.[2]() ?? [];
+    yield* connectedProofs.values();
+    yield* Object.values(presentation);
+  }
+
+  function serve(stream: LocalStream, handler: IpcRequestHandler, authenticate: ServerAuthenticator): void {
+    if (streams.size >= MAX_CONNECTIONS) { stream.close(); return; }
+    streams.add(stream);
+    const base: VerifiedLocalPeer = Object.freeze({ ...stream.peer, connectionId: randomUUID() });
+    const reader = new LaneReader();
+    const pending = new Map<string, IpcPresentation>();
+    const active = new Set<string>();
+    const receipts = new Map<string, Receipt>();
+    const abort = new AbortController();
+    const deadline = setTimeout(() => stream.close(), HANDSHAKE_TIMEOUT);
+    let peer: IpcPeerIdentity | undefined;
+    let hasDescriptor = false;
+
+    function ask(id: string, stage: Receipt["stage"], pair?: RunHandoff): Promise<boolean> {
+      if (stream.closed) return Promise.resolve(false);
+      return new Promise<boolean>((resolve) => {
+        const nonce = randomUUID();
+        const timer = setTimeout(() => finish(false), config.receiptTimeoutMs ?? DEFAULT_RECEIPT_TIMEOUT);
+        function finish(ok: boolean): void {
+          clearTimeout(timer);
+          receipts.delete(id);
+          resolve(ok);
+        }
+        receipts.set(id, { stage, nonce, complete: finish });
+        try { writePrivate(stream, { t: stage, id, nonce, ...(pair ? { pair } : {}) }); }
+        catch { finish(false); }
+      });
+    }
+
+    async function dispatch(payload: Uint8Array, id: string, presentation: IpcPresentation, verified: IpcPeerIdentity) {
+      let blocked = false;
+      function writePublic(bytes: Uint8Array, terminal: boolean): void {
+        if (stream.closed) return;
+        blocked ||= containsBearer(decodeIpcFrame(bytes), liveBearers(presentation), authority?.[3]);
+        if (blocked && !terminal) return;
+        if (blocked) bytes = encodeIpcFrame(refusal(id, "credential-bearing-frame"));
+        config.observeFrame?.(bytes);
+        stream.write(frameLane(PUBLIC, bytes));
+      }
+
+      try {
+        writePublic(await serveFramedRequest(payload, {
+          peer: verified, presentation, authenticate, signal: abort.signal,
+          send: async (bytes) => writePublic(bytes, false),
+          prepareHandoff: async () => {
+            if (!hasDescriptor || !(await ask(id, "probe"))) return undefined;
+            return {
+              async deliver(pair) {
+                if (!(await ask(id, "handoff", pair))) throw new Error("private handoff was not acknowledged");
+              },
+            };
+          },
+        }, handler), true);
+      } catch {
+        stream.close();
+      } finally {
+        active.delete(id);
+      }
+    }
+
+    stream.start((chunk) => reader.push(chunk, (lane, payload) => {
+      if (stream.closed) return;
+      if (lane === PUBLIC) {
+        const frame = decodeIpcFrame(payload);
+        const id = correlation(frame.id);
+        const presentation = pending.get(id);
+        if (!peer || !("op" in frame) || !presentation || active.has(id)) invalid();
+        pending.delete(id);
+        if (containsBearer(frame, liveBearers(presentation), authority?.[3])) {
+          stream.write(frameLane(PUBLIC, encodeIpcFrame(refusal(id, "credential-bearing-frame"))));
+          return;
+        }
+        config.observeFrame?.(payload);
+        active.add(id);
+        void dispatch(payload, id, presentation, peer);
+        return;
+      }
+
+      const msg = record(JSON.parse(decoder.decode(payload)));
+      if (msg.t === "connect") {
+        shape(msg, ["t", "proof", "descriptor"]);
+        if (peer || typeof msg.descriptor !== "boolean" ||
+            (msg.proof !== undefined && (typeof msg.proof !== "string" || !msg.proof.length || msg.proof.length > 4096))) invalid();
+        hasDescriptor = msg.descriptor;
+        const session = authority?.[0](base, msg.proof as string | undefined);
+        if (session && typeof msg.proof === "string") connectedProofs.set(stream, msg.proof);
+        const human = authority?.[1];
+        peer = {
+          ...base,
+          ...(session ? { session } : {}),
+          ...(human ? { verifyHuman: (...args) => human(base, ...args) } : {}),
+        };
+        clearTimeout(deadline);
+        writePrivate(stream, { t: "connected" });
+      } else if (peer && msg.t === "pres") {
+        shape(msg, ["t", "id", "presentation"]);
+        const id = correlation(msg.id);
+        if (pending.size + active.size >= MAX_IN_FLIGHT || active.has(id) || pending.has(id)) invalid();
+        const presentation = presentationFrom(msg.presentation);
+        pending.set(id, presentation);
+      } else if (peer && msg.t === "receipt") {
+        shape(msg, ["t", "id", "nonce", "stage", "ok"]);
+        const receipt = receipts.get(correlation(msg.id));
+        if ((msg.stage !== "probe" && msg.stage !== "handoff") || typeof msg.ok !== "boolean") invalid();
+        const nonce = correlation(msg.nonce);
+        // A receipt arriving just after its deadline cannot authorize dispatch.
+        if (receipt && receipt.nonce === nonce && receipt.stage === msg.stage) receipt.complete(msg.ok);
+      } else invalid();
+    }), () => {
+      clearTimeout(deadline);
+      streams.delete(stream);
+      connectedProofs.delete(stream);
+      pending.clear();
+      for (const receipt of receipts.values()) receipt.complete(false);
+      abort.abort();
+    });
+  }
 
   return {
     kind: "os-local",
 
-    bindSessionResolver(resolve: SessionResolver): void {
-      resolveSession = resolve;
+    bindAuthority(...binding) {
+      if (authority || stopListening) throw new Error("local control authority is already bound");
+      authority = binding;
     },
 
-    async listen(handler: IpcRequestHandler, authenticate?: ServerAuthenticator): Promise<IpcEndpointInfo> {
-      if (!authenticate) throw new Error("the OS-local control server requires a receiver authenticator");
-      if (server) throw new Error("control server is already listening");
+    async listen(handler, authenticate): Promise<IpcEndpointInfo> {
+      if (!authenticate || stopListening) throw new Error("local control listener cannot start");
       const address = defaultAddress(config);
-      // A stale unix socket file (from a crashed prior run) blocks bind; a named pipe has no file.
-      if (process.platform !== "win32" && existsSync(address)) rmSync(address, { force: true });
-
-      server = net.createServer((socket) => {
-        openSockets.add(socket);
-        socket.on("close", () => openSockets.delete(socket));
-        socket.on("error", () => socket.destroy());
-        const reader = new LaneReader();
-        const presentations = new Map<string, IpcPresentation>();
-        let session: IpcPeerSession | undefined;
-        let clientWantsHandoff = false;
-        const peerBase: IpcPeerIdentity = { sameUser: true, user: localUser() };
-
-        const writePublic = (bytes: Uint8Array): void => { socket.write(frameLane(LANE_PUBLIC, bytes)); };
-        const writePrivate = (value: unknown): void => { socket.write(frameLane(LANE_PRIVATE, encodeJson(value))); };
-
-        const handlePublic = async (payload: Uint8Array): Promise<void> => {
-          let id: string;
-          try { id = decodeIpcFrame(payload).id; } catch { return; }
-          const presentation = presentations.get(id) ?? {};
-          presentations.delete(id);
-          const peer: IpcPeerIdentity = session ? { ...peerBase, session } : peerBase;
-          // The creating client declared at connect whether it designated a private
-          // descriptor; absent, creation is refused `private-handoff-unavailable`.
-          const canHandoff = clientWantsHandoff;
-          const link = {
-            peer,
-            presentation,
-            authenticate,
-            send: async (bytes: Uint8Array): Promise<void> => { writePublic(bytes); },
-            prepareHandoff: async (): Promise<PrivateControlChannel | undefined> =>
-              canHandoff ? { deliver: async (pair: RunHandoff): Promise<void> => { writePrivate({ t: "handoff", pair }); } } : undefined,
-          };
-          try { writePublic(await serveFramedRequest(payload, link, handler)); } catch { /* drop a failed request */ }
-        };
-
-        const handlePrivate = (payload: Uint8Array): void => {
-          let msg: { t?: string; hostEvidence?: string; canHandoff?: boolean; id?: string; presentation?: IpcPresentation };
-          try { msg = decodeJson(payload) as typeof msg; } catch { return; }
-          if (msg.t === "connect") {
-            session = resolveSession(msg.hostEvidence);
-            clientWantsHandoff = msg.canHandoff === true;
-          } else if (msg.t === "pres" && typeof msg.id === "string") {
-            presentations.set(msg.id, msg.presentation ?? {});
-          }
-        };
-
-        socket.on("data", (chunk: Buffer) => {
-          let messages: Array<{ lane: number; payload: Uint8Array }>;
-          try { messages = reader.push(new Uint8Array(chunk)); } catch { socket.destroy(); return; }
-          for (const { lane, payload } of messages) {
-            if (lane === LANE_PRIVATE) handlePrivate(payload);
-            else void handlePublic(payload);
-          }
-        });
-      });
-
-      await new Promise<void>((resolve, reject) => {
-        server!.once("error", reject);
-        server!.listen(address, () => { server!.off("error", reject); resolve(); });
-      });
+      stopListening = endpoint().listen(address, (stream) => serve(stream, handler, authenticate));
       return { address };
     },
 
-    async connect(endpoint: IpcEndpointInfo, options: OsLocalConnectOptions = {}): Promise<IpcClientTransport> {
-      const socket = net.connect(endpoint.address);
-      await new Promise<void>((resolve, reject) => {
-        socket.once("connect", resolve);
-        socket.once("error", reject);
-      });
-      socket.on("error", () => socket.destroy());
-
+    async connect(info, options: OsLocalConnectOptions = {}): Promise<IpcClientTransport> {
+      const stream = await endpoint().connect(info.address);
+      streams.add(stream);
+      if (options.hostProof) clientBearers.add(options.hostProof);
       const reader = new LaneReader();
-      const privateDescriptor = options.privateDescriptor;
-      interface Pending {
+      const descriptor = options.privateDescriptor;
+      const pending = new Map<string, {
         readonly localId: string;
+        readonly onProgress: ((notification: IpcNotification) => void) | undefined;
         resolve(reply: IpcReply): void;
         reject(error: unknown): void;
-        readonly onProgress: ((notification: IpcNotification) => void) | undefined;
-      }
-      const pending = new Map<string, Pending>();
+      }>();
       const localIds = new Set<string>();
-      let closed = false;
+      const ready = Promise.withResolvers<void>();
+      let connected = false;
+      const deadline = setTimeout(() => stream.close(), HANDSHAKE_TIMEOUT);
 
-      const writePublic = (bytes: Uint8Array): void => { socket.write(frameLane(LANE_PUBLIC, bytes)); };
-      const writePrivate = (value: unknown): void => { socket.write(frameLane(LANE_PRIVATE, encodeJson(value))); };
-
-      const routePublic = (payload: Uint8Array): void => {
-        let frame: ReturnType<typeof decodeIpcFrame>;
-        try { frame = decodeIpcFrame(payload); } catch { return; }
-        const entry = pending.get(frame.id);
-        if (!entry) return;
-        if ("kind" in frame && frame.kind === "progress") {
-          entry.onProgress?.({ ...frame, id: entry.localId });
-        } else if ("ok" in frame) {
-          pending.delete(frame.id);
-          localIds.delete(entry.localId);
-          entry.resolve({ ...frame, id: entry.localId });
+      stream.start((chunk) => reader.push(chunk, (lane, payload) => {
+        if (stream.closed) return;
+        if (lane === PUBLIC) {
+          const frame = decodeIpcFrame(payload);
+          if (!connected || "op" in frame || containsBearer(frame, clientBearers)) invalid();
+          const id = correlation(frame.id);
+          const request = pending.get(id);
+          if (!request) invalid();
+          config.observeFrame?.(payload);
+          if ("kind" in frame) request.onProgress?.({ ...frame, id: request.localId });
+          else {
+            pending.delete(id);
+            localIds.delete(request.localId);
+            request.resolve({ ...frame, id: request.localId });
+          }
+          return;
         }
-      };
-      const routePrivate = (payload: Uint8Array): void => {
-        let msg: { t?: string; pair?: RunHandoff };
-        try { msg = decodeJson(payload) as typeof msg; } catch { return; }
-        if (msg.t === "handoff" && msg.pair && privateDescriptor) void privateDescriptor(msg.pair);
-      };
-
-      socket.on("data", (chunk: Buffer) => {
-        let messages: Array<{ lane: number; payload: Uint8Array }>;
-        try { messages = reader.push(new Uint8Array(chunk)); } catch { socket.destroy(); return; }
-        for (const { lane, payload } of messages) {
-          if (lane === LANE_PRIVATE) routePrivate(payload);
-          else routePublic(payload);
+        const msg = record(JSON.parse(decoder.decode(payload)));
+        if (msg.t === "connected" && !connected) {
+          shape(msg, ["t"]);
+          connected = true;
+          clearTimeout(deadline);
+          ready.resolve();
+          return;
         }
-      });
-      socket.on("close", () => {
-        closed = true;
-        for (const entry of pending.values()) entry.reject(new Error("control connection is closed"));
+        if (!connected || (msg.t !== "probe" && msg.t !== "handoff")) invalid();
+        const stage = msg.t;
+        shape(msg, stage === "probe" ? ["t", "id", "nonce"] : ["t", "id", "nonce", "pair"]);
+        const id = correlation(msg.id);
+        const nonce = correlation(msg.nonce);
+        if (!pending.has(id)) invalid();
+        const pair = stage === "handoff" ? handoffFrom(msg.pair) : undefined;
+        if (pair) clientBearers.add(pair.runCapability);
+        void (async () => {
+          let ok = false;
+          try {
+            if (descriptor && (options.verifyPrivateDescriptor?.() ?? true)) {
+              if (pair) await descriptor(pair);
+              ok = true;
+            }
+          } catch { /* a failed recipient must refuse delivery */ }
+          if (!stream.closed && pending.has(id)) {
+            try { writePrivate(stream, { t: "receipt", id, nonce, stage, ok }); }
+            catch { stream.close(); }
+          }
+        })();
+      }), () => {
+        streams.delete(stream);
+        clearTimeout(deadline);
+        const error = new Error("control connection is closed");
+        if (!connected) ready.reject(error);
+        for (const entry of pending.values()) entry.reject(error);
         pending.clear();
         localIds.clear();
       });
-
-      // Present the connection-level host attestation ONCE, before any request.
-      writePrivate({ t: "connect", ...(options.hostEvidence ? { hostEvidence: options.hostEvidence } : {}), canHandoff: Boolean(privateDescriptor) });
+      try {
+        writePrivate(stream, {
+          t: "connect", descriptor: Boolean(descriptor),
+          ...(options.hostProof ? { proof: options.hostProof } : {}),
+        });
+      } catch {
+        stream.close();
+      }
+      await ready.promise;
 
       return {
-        async connect(): Promise<void> { /* the socket is already connected */ },
-        request(message: IpcRequest, presentation: IpcPresentation,
-          onProgress?: (notification: IpcNotification) => void): Promise<IpcReply> {
-          if (closed) return Promise.reject(new Error("control client is closed"));
-          const localId = message.id;
-          if (typeof localId !== "string" || !localId.trim()) return Promise.reject(new Error("invalid request correlation id"));
-          if (localIds.has(localId)) return Promise.reject(new Error("duplicate request correlation id"));
-          const wireId = randomUUID();
-          let frame: Uint8Array;
-          try {
-            frame = encodeIpcFrame({ ...message, id: wireId });
-            // The public frame carries no bearer material (it is presented on the private lane).
-            const publicText = new TextDecoder().decode(frame.subarray(4));
-            if (Object.values(presentation).some((value) => value && (publicText.includes(value) || localId.includes(value)))) {
-              throw new Error("private presentation in public request");
-            }
-          } catch (error) {
-            return Promise.reject(error);
+        async connect() { if (stream.closed) throw new Error("control connection is closed"); },
+        async request(message, presentation, onProgress) {
+          if (stream.closed || pending.size >= MAX_IN_FLIGHT || !message.id.trim() || localIds.has(message.id)) {
+            throw new Error("control request cannot be started");
           }
-          const reply = new Promise<IpcReply>((resolve, reject) => {
-            localIds.add(localId);
-            pending.set(wireId, { localId, resolve, reject, onProgress });
-          });
-          // The presentation is sent on the private lane FIRST, so the listener has it
-          // when it processes the public request frame that follows (order is preserved).
-          writePrivate({ t: "pres", id: wireId, presentation });
-          writePublic(frame);
-          return reply;
+          presentationFrom(presentation);
+          for (const bearer of Object.values(presentation)) if (bearer) clientBearers.add(bearer);
+          if (containsBearer(message, clientBearers)) return refusal(message.id, "credential-bearing-frame");
+          const id = randomUUID();
+          const frame = encodeIpcFrame({ ...message, id });
+          const reply = Promise.withResolvers<IpcReply>();
+          localIds.add(message.id);
+          pending.set(id, { ...reply, localId: message.id, onProgress });
+          try {
+            writePrivate(stream, { t: "pres", id, presentation });
+            config.observeFrame?.(frame);
+            stream.write(frameLane(PUBLIC, frame));
+          } catch {
+            stream.close();
+          }
+          return reply.promise;
         },
-        async close(): Promise<void> {
-          closed = true;
-          socket.destroy();
-          for (const entry of pending.values()) entry.reject(new Error("control client is closed"));
-          pending.clear();
-          localIds.clear();
-        },
+        async close() { stream.close(); },
       };
     },
 
-    async close(): Promise<void> {
-      for (const socket of openSockets) socket.destroy();
-      openSockets.clear();
-      if (server) {
-        const closing = server;
-        server = undefined;
-        await new Promise<void>((resolve) => closing.close(() => resolve()));
-      }
+    async close() {
+      stopListening?.();
+      stopListening = undefined;
+      for (const stream of streams) stream.close();
+      clientBearers.clear();
     },
   };
 }

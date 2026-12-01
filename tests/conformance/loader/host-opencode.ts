@@ -18,7 +18,7 @@
 //     token is read from the host's EXACT storage key (never a wildcard first-match).
 //   - HEADER delivery compares the recorded protocol version, client name AND client
 //     version against the INDEPENDENTLY-expected values for the pinned host.
-//   - REACHABILITY is recorded HONESTLY as the host's MCP-connect + three-tool
+//   - REACHABILITY is recorded as the host's MCP-connect + installed tool
 //     enumeration (spec 5.2 "the MCP server is reachable"). OpenCode routes external
 //     MCP tools through Code Mode and connects an external stdio server AFTER a
 //     headless `run` finalizes its model tool catalog, so a model-issued `proof_ping`
@@ -394,8 +394,8 @@ export async function driveOpencode(): Promise<HostOutcome> {
   }
 
   // Reachability: the host's own MCP client connected to the installed server and
-  // enumerated its tool surface. The installed fixture server advertises exactly three
-  // proof tools (proof_ping, proof_fail, proof_catalog).
+  // enumerated its tool surface. The installed launch advertises three proof
+  // tools, five workflow tools and the separately authorized child route.
   const mcpMatch = run.stderr.match(/mcp connected[^\n]*server=afw[^\n]*tools=(\d+)/);
   const mcpConnected = Boolean(mcpMatch);
   const enumeratedToolCount = mcpMatch ? Number(mcpMatch[1]) : 0;
@@ -417,7 +417,7 @@ export async function driveOpencode(): Promise<HostOutcome> {
   // connected and enumerated the server's three proof tools. A model-issued proof_ping
   // is classified SEPARATELY (below) from the advertised catalog + issued call + its
   // correlated result, never from a bare stdout substring.
-  outcome.facts.reachability = Boolean(headerOk) && mcpConnected && enumeratedToolCount === 3;
+  outcome.facts.reachability = Boolean(headerOk) && mcpConnected && enumeratedToolCount === 9;
 
   // Hook: EXACTLY ONE correlated hook denial of the prohibited write, sentinel
   // unchanged, and a checker receipt bound to the exact artifact bytes.
@@ -470,7 +470,7 @@ export async function driveOpencode(): Promise<HostOutcome> {
     headerAccepted: header?.accepted ?? null,
     headerExpected: { ...EXPECTED_OPENCODE_HEADER, clientVersion: probe.semver },
     reachability: {
-      basis: "mcp-connect + 3-tool enumeration (spec 5.2 reachable); not a model-issued proof_ping",
+      basis: "mcp-connect and exact nine-tool enumeration (spec 5.2 reachable)",
       mcpConnected,
       enumeratedToolCount,
       // The model-issued ping, classified from the advertised catalog + issued call +

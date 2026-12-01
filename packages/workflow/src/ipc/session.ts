@@ -19,6 +19,7 @@ import type { ServerAuthenticator } from "./identity.ts";
  */
 export interface RequestLink {
   readonly peer: IpcPeerIdentity;
+  readonly signal?: AbortSignal;
   /** Out-of-band caller evidence presented on this authenticated connection; never framed. */
   readonly presentation: IpcPresentation;
   readonly authenticate: ServerAuthenticator;
@@ -37,6 +38,7 @@ export function serveFramedRequest(
 ): Promise<Uint8Array> {
   const channel: IpcRequestChannel = {
     peer: link.peer,
+    ...(link.signal ? { signal: link.signal } : {}),
     verify: (request: IpcRequest) => link.authenticate(request, link.presentation, link.peer),
     prepareHandoff: () => link.prepareHandoff(),
     send: (bytes: Uint8Array) => link.send(bytes),

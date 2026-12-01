@@ -263,6 +263,8 @@ const PACKAGED_SERVER_RUNTIME = "bun";
  */
 function fixtureServerEntry(root: string): { repoRoot: string; entry: string } | undefined {
   const repoRoot = dirname(dirname(root));
+  const composition = join(repoRoot, "scripts", "mcp-entry.ts");
+  if (existsSync(composition) && statSync(composition).isFile()) return { repoRoot, entry: composition };
   const entry = join(repoRoot, "servers", "afw", "src", "server.ts");
   if (!existsSync(entry) || !statSync(entry).isFile()) return undefined;
   return { repoRoot, entry };

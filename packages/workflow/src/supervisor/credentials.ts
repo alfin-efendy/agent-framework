@@ -86,6 +86,12 @@ export class CredentialRegistry {
   private readonly runCapabilities = new Map<string, RunCapability>();
   private readonly childCredentials = new Map<string, ChildCredential>();
 
+  /** Receiver-owned bearer literals for the public-frame and redaction boundaries. */
+  *liveBearers(): Iterable<string> {
+    for (const capability of this.runCapabilities.values()) yield capability.token;
+    for (const credential of this.childCredentials.values()) yield credential.token;
+  }
+
   /** Register a minted run capability. */
   registerRunCapability(cap: RunCapability): void {
     this.runCapabilities.set(cap.runId, cap);

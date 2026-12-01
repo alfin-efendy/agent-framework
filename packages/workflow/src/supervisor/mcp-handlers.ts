@@ -28,7 +28,9 @@ import type {
   LegacySupervisorMcpRegistration,
 } from "@afw/schemas";
 import type { Grant } from "../permissions/grant.ts";
-import { ControlError, type RunRequest, type Supervisor } from "./supervisor.ts";
+import { ControlError } from "../contracts/control-error.ts";
+import type { RunRequest, Supervisor } from "./supervisor.ts";
+import type { IpcOperationName } from "@afw/schemas";
 
 /** The schema-shaped grant (mutable arrays) and the supervisor grant (readonly) are
  * structurally identical; one cast at the receiver aligns their type origins. */
@@ -273,6 +275,22 @@ export function createSupervisorMcpFamily(
   supervisor: Supervisor,
   projectPolicy: Grant | string,
 ): SupervisorMcpRegistration {
+  return createWorkflowMcpRegistration({ supervisor, projectPolicy });
+}
+
+type ForwardWorkflow = (
+  op: Extract<IpcOperationName, "run" | "create-child" | "status" | "result" | "stop">,
+  request: SupervisorHandlerRequest,
+) => Promise<SupervisorHandlerResult>;
+
+/** Mount the same tool contracts on a front end that forwards to the daemon. */
+export function createForwardedWorkflowMcpFamily(forward: ForwardWorkflow): SupervisorMcpRegistration {
+  return createWorkflowMcpRegistration({ forward });
+}
+
+function createWorkflowMcpRegistration(
+  backend: { supervisor: Supervisor; projectPolicy: Grant | string } | { forward: ForwardWorkflow },
+): SupervisorMcpRegistration {
   const topLevelRun: SupervisorMcpHandler = {
     name: "workflow_run",
     creationScope: "top-level",
@@ -282,7 +300,9 @@ export function createSupervisorMcpFamily(
       "at the receiver; the run id is returned and the capability is delivered privately.",
     inputSchema: RUN_INPUT_SCHEMA,
     invoke: async (request): Promise<SupervisorHandlerResult> => {
-      if (!request.creation || request.creation.scope !== "top-level") {
+      if ("forward" in backend) return backend.forward("run", request);
+      const { supervisor, projectPolicy } = backend;
+      if (request.creation?.scope !== "top-level" || !request.creation.grant) {
         return failure("unauthorized", "a top-level run requires an authenticated creation route",
           "create the run on the trusted control channel");
       }
@@ -314,7 +334,9 @@ export function createSupervisorMcpFamily(
       "credential; a credential-less request is never a fresh top-level caller.",
     inputSchema: RUN_INPUT_SCHEMA,
     invoke: async (request): Promise<SupervisorHandlerResult> => {
-      if (!request.creation || request.creation.scope !== "child") {
+      if ("forward" in backend) return backend.forward("create-child", request);
+      const { supervisor, projectPolicy } = backend;
+      if (request.creation?.scope !== "child" || !request.creation.grant) {
         return failure("unauthorized", "child creation requires the child-only route",
           "present the parent-bound child credential");
       }
@@ -340,6 +362,8 @@ export function createSupervisorMcpFamily(
     description: "Return the progress card for a run, authenticated by the run capability.",
     inputSchema: STATUS_INPUT_SCHEMA,
     invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if ("forward" in backend) return backend.forward("status", request);
+      const { supervisor } = backend;
       if (!request.callerEvidence) return failure("unauthorized", "status requires the run capability", "present the run capability");
       try {
         const runId = String((request.args as { runId: unknown }).runId);
@@ -358,6 +382,8 @@ export function createSupervisorMcpFamily(
     description: "Return a run's result, authenticated by the run capability; with wait, stream progress then the final result.",
     inputSchema: RESULT_INPUT_SCHEMA,
     invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if ("forward" in backend) return backend.forward("result", request);
+      const { supervisor } = backend;
       if (!request.callerEvidence) return failure("unauthorized", "result requires the run capability", "present the run capability");
       const args = (request.args ?? {}) as { runId: unknown; wait?: unknown };
       const runId = String(args.runId);
@@ -388,6 +414,8 @@ export function createSupervisorMcpFamily(
     description: "Request cancellation of a run, authenticated by the run capability.",
     inputSchema: STATUS_INPUT_SCHEMA,
     invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if ("forward" in backend) return backend.forward("stop", request);
+      const { supervisor } = backend;
       if (!request.callerEvidence) return failure("unauthorized", "stop requires the run capability", "present the run capability");
       try {
         const runId = String((request.args as { runId: unknown }).runId);
@@ -412,7 +440,7 @@ export function createSupervisorMcpFamily(
       const topic = typeof requested === "string" ? requested : undefined;
       const bytes = workflowGuideBytes(topic);
       if (bytes === undefined) {
-        return failure("unknown-guide-topic", `no guidance topic "${String(requested)}" is installed`,
+        return failure("unknown-guide-topic", "the requested guidance topic is unavailable",
           `select an installed topic: ${WORKFLOW_GUIDE_TOPICS.join(", ")}`);
       }
       return evidence({

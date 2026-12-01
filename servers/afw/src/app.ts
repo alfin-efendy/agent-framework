@@ -69,9 +69,7 @@ import {
 } from "@afw/mcp-kit";
 import { createSupervisorMcpMountPoint, validate } from "@afw/schemas";
 import type {
-  Grant,
   LegacySupervisorMcpRegistration,
-  PrivateControlChannel,
   SupervisorHandlerName,
   SupervisorHandlerRequest,
   SupervisorMcpHandler,
@@ -188,11 +186,7 @@ type ProgressRelay = (note: SupervisorProgressNotification) => void;
  * tool routes to; the `grant` is the receiver-derived ceiling; the `privateReply`
  * is the authenticated channel the minted run capability is delivered on.
  */
-export interface CreationAuthority {
-  readonly scope: "top-level" | "child";
-  readonly grant: Grant;
-  readonly privateReply: PrivateControlChannel;
-}
+export type CreationAuthority = NonNullable<SupervisorHandlerRequest["creation"]>;
 
 /**
  * The authenticated control-channel context a connection is bound to. It carries
@@ -220,6 +214,8 @@ export interface AfwServerOptions {
   readonly recordName?: string;
   /** Called with every recorded header (accepted or refused). */
   readonly onHeaderRecord?: (record: HeaderRecord) => void;
+  /** Advertise the independently authorized child endpoint in the installed process. */
+  readonly exposeChildCreation?: boolean;
 }
 
 /** Turn a kit outcome into an MCP tool-call result (failures set `isError`). */
@@ -448,7 +444,8 @@ export class AfwServer implements SupervisorMcpMountPoint {
 
   /** True when the named workflow/legacy handler is mounted and callable. */
   hasHandler(name: string): boolean {
-    if (this.prepared !== undefined && (WORKFLOW_FAMILY as readonly string[]).includes(name)) {
+    if (this.prepared !== undefined && ((WORKFLOW_FAMILY as readonly string[]).includes(name) ||
+        (this.options.exposeChildCreation && name === "workflow_create_child"))) {
       return true;
     }
     return this.legacyMounted.has(name as LegacyHandlerName);
@@ -481,7 +478,7 @@ export class AfwServer implements SupervisorMcpMountPoint {
       const prepared = this.prepared;
       const supervisor: Tool[] = WORKFLOW_FAMILY.map((name) => {
         const handler =
-          name === "workflow_run"
+          name === "workflow_run" && !this.options.exposeChildCreation
             ? (this.runHandlerFor(context) as SupervisorMcpHandler)
             : prepared.handlers[name];
         return {
@@ -492,6 +489,14 @@ export class AfwServer implements SupervisorMcpMountPoint {
           annotations: computeAnnotations(handler.title, WORKFLOW_EFFECTS[name]),
         };
       });
+      if (this.options.exposeChildCreation) {
+        const child = prepared.childRunCreation;
+        supervisor.push({
+          name: "workflow_create_child", title: child.title, description: child.description,
+          inputSchema: child.inputSchema as Tool["inputSchema"],
+          annotations: computeAnnotations(child.title, WORKFLOW_EFFECTS.workflow_run),
+        });
+      }
       return [...proof, ...supervisor];
     }
     if (this.legacyMounted.size > 0) {
@@ -522,7 +527,10 @@ export class AfwServer implements SupervisorMcpMountPoint {
     };
     if (this.prepared) {
       const prepared = this.prepared;
-      return describe(WORKFLOW_FAMILY.map((name) => prepared.handlers[name]));
+      const handlers = describe(WORKFLOW_FAMILY.map((name) => prepared.handlers[name]));
+      return this.options.exposeChildCreation
+        ? handlers + "\n- workflow_create_child starts a child run on the authenticated worker route."
+        : handlers;
     }
     if (this.legacyMounted.size > 0) {
       return describe([...this.legacyMounted.values()].map(({ handler }) => handler));
@@ -558,7 +566,13 @@ export class AfwServer implements SupervisorMcpMountPoint {
       }
       return this.runProofTool(name, args);
     }
+    if (this.prepared && this.options.exposeChildCreation && name === "workflow_create_child") {
+      return this.runWorkflowTool("workflow_run", rawArgs, context, relayProgress, "child");
+    }
     if (this.prepared && (WORKFLOW_FAMILY as readonly string[]).includes(name)) {
+      if (this.options.exposeChildCreation && name === "workflow_run") {
+        return this.runWorkflowTool("workflow_run", rawArgs, context, relayProgress, "top-level");
+      }
       return this.runWorkflowTool(name as SupervisorHandlerName, rawArgs, context, relayProgress);
     }
     const legacy = this.legacyMounted.get(name as LegacyHandlerName);
@@ -624,6 +638,7 @@ export class AfwServer implements SupervisorMcpMountPoint {
     rawArgs: Record<string, unknown>,
     context: ControlChannelContext,
     relayProgress: ProgressRelay | undefined,
+    requiredScope?: CreationAuthority["scope"],
   ): Promise<Outcome> {
     const prepared = this.prepared;
     if (!prepared) {
@@ -635,7 +650,7 @@ export class AfwServer implements SupervisorMcpMountPoint {
     let creation: CreationAuthority | undefined;
     if (name === "workflow_run") {
       const scope = context.creation?.scope;
-      if (scope === undefined) {
+      if (scope === undefined || (requiredScope && scope !== requiredScope)) {
         // Fail-closed: run creation requires authenticated creation authority on
         // the control channel. A credential-less MCP request cannot create a run.
         return failureOutcome(

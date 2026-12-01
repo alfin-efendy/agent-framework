@@ -10,7 +10,7 @@ import { FakeDriver } from "../../workflow/src/drivers/fake.ts";
 import { RecordingGitRunner } from "../../workflow/test/support/git-runner.ts";
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, writeFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -350,7 +350,7 @@ describe("afw CLI", () => {
   });
 
   test.each([
-    { label: "without either credential or worker marker", marker: false, child: false, error: "control-unauthorized" },
+    { label: "without either credential or worker marker", marker: false, child: false, error: "no-run-capability" },
     { label: "with a worker marker but no receiver", marker: true, child: false, error: "unsupported-unimplemented" },
     { label: "with a valid worker credential but no receiver", marker: false, child: true, error: "unsupported-unimplemented" },
   ])("the executable refuses all control verbs $label", async ({ marker, child, error }) => {
@@ -361,87 +361,20 @@ describe("afw CLI", () => {
       ...(marker ? { AFW_PARENT_RUN_ID: runId } : {}),
       ...(child ? { AFW_CHILD_CREDENTIAL: workerCredential } : {}),
     };
-    // An active owner and an absent script keep any mistaken fall-through offline.
+    // An active owner keeps any mistaken fall-through offline.
     writeFileSync(path.join(dir, "runs", runId, "run.lock"), JSON.stringify({ runId, pid: process.pid }));
+    const script = writeScript(dir, "standalone.js", "async function run(){ return 1; }");
     const outcomes = await Promise.all([
-      spawnCli(entry, dir, ["run", "absent.js", "--driver", "fake"], env),
+      spawnCli(entry, dir, ["run", script, "--driver", "fake"], env),
       spawnCli(entry, dir, ["status", runId], env),
       spawnCli(entry, dir, ["resume", runId], env),
       spawnCli(entry, dir, ["stop", runId], env),
     ]);
 
     expect(outcomes.map(({ code, out, err }) => ({ code, out, kind: err.split(":")[1]?.trim() }))).toEqual(
-      Array.from({ length: 4 }, () => ({ code: 1, out: "", kind: error })),
+      [marker || child ? error : "daemon-unavailable", error, error, error].map((kind) => ({ code: 1, out: "", kind })),
     );
     expect(readdirSync(path.join(dir, "runs"))).toEqual([runId]);
-  });
-
-  test("control-init admits the operator once and a child cannot acquire trusted-control", async () => {
-    const dir = suiteDir("executable-authority");
-    const { runId, workerCredential } = await seedRun(dir);
-    const entry = path.resolve(import.meta.dir, "../src/cli.ts");
-    const root = path.join(dir, "project");
-    const scripts = path.join(root, "scripts");
-    const verifier = path.join(root, ".git");
-    mkdirSync(verifier, { recursive: true });
-    const build = await Bun.build({ entrypoints: [entry], outdir: scripts, target: "bun" });
-    expect(build.success).toBe(true);
-    cpSync(path.resolve(import.meta.dir, "../../schemas/schemas"), path.join(root, "schemas"), { recursive: true });
-    const executable = path.join(scripts, "cli.js");
-    const verifierFile = path.join(verifier, "afw-control.sha256");
-    const status = ["status", runId];
-    const init = ["control-init"];
-    const worker = { AFW_CHILD_CREDENTIAL: workerCredential };
-    const unprovisioned = await spawnCli(executable, dir, status, { AFW_CONTROL_CREDENTIAL: controlCredential });
-    expect(unprovisioned.err).toContain("afw control-init");
-    const childInit = await spawnCli(executable, dir, init, worker);
-    expect(childInit.code).toBe(1);
-    expect(childInit.out.length).toBe(0);
-    expect(existsSync(verifierFile)).toBe(false);
-
-    const attempts = await Promise.all([spawnCli(executable, dir, init), spawnCli(executable, dir, init)]);
-    expect(attempts.map(({ code }) => code).sort()).toEqual([0, 1]);
-    const secret = attempts.find(({ code }) => code === 0)?.out.trim() ?? "";
-    expect(/^[a-f0-9]{64}$/.test(secret)).toBe(true);
-    expect(attempts.every(({ err }) => !err.includes(secret))).toBe(true);
-    expect(attempts.find(({ code }) => code === 1)?.out.length).toBe(0);
-    const digest = digestToken(secret);
-    expect(readFileSync(verifierFile, "utf8") === `${digest}\n`).toBe(true);
-    expect(readdirSync(verifier)).toEqual(["afw-control.sha256"]);
-    const presented = { AFW_CONTROL_CREDENTIAL: secret };
-    // A worker can remove both worker markers and ask for setup again.
-    const reset = await spawnCli(executable, dir, init);
-    expect(reset.code).toBe(1);
-    expect(reset.out.length).toBe(0);
-    // The provisioned operator credential is ACCEPTED (it passes the control-channel
-    // check — no control-unauthorized), but status still requires the run capability,
-    // which this fresh executable does not hold: it is refused for the CAPABILITY,
-    // never recovered by run id (the removed owner.token hole; spec 8.1).
-    const accepted = await spawnCli(executable, dir, ["status", runId], presented);
-    expect(accepted.code).toBe(1);
-    expect(accepted.err).toContain("no run capability held");
-    expect(accepted.err).not.toContain("control-unauthorized");
-    expect(existsSync(path.join(dir, "runs", runId, "control", "owner.token"))).toBe(false);
-
-    const operator = makeCli("initialized", { workRoot: dir, controlCredentialDigest: digest }).cli;
-    const script = writeScript(dir, "operator.js", "async function run(){ return 1; }");
-    const started = await operator.exec(["run", script, "--driver", "fake"], secret);
-    expect(started.code).toBe(0);
-
-    // The worker route can only narrow authority, even with the matching presentation.
-    const marked = await spawnCli(executable, dir, status, { ...worker, ...presented });
-    expect(marked.code).toBe(1);
-    expect(marked.err).toContain("unsupported-unimplemented");
-    // Stripping the route hints leaves only material a worker could actually see.
-    const refused = await Promise.all([undefined, digest, workerCredential].map((credential) =>
-      spawnCli(executable, dir, status, credential ? { AFW_CONTROL_CREDENTIAL: credential } : {}),
-    ));
-    writeFileSync(verifierFile, "invalid digest\n");
-    const malformed = await spawnCli(executable, dir, status, presented);
-    expect([unprovisioned, ...refused, malformed].map(({ code, err }) => ({
-      code,
-      unauthorized: err.startsWith("error: control-unauthorized:"),
-    }))).toEqual(Array.from({ length: 5 }, () => ({ code: 1, unauthorized: true })));
   });
 
   test("the CLI redacts a scoped worker credential from structured errors and captured stderr", async () => {
