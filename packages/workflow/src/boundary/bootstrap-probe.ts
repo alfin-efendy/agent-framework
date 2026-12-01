@@ -3,6 +3,7 @@ import { evidenceDigest, type ControlObservation } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import { grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
+import { routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
 
 function digest(value: unknown): string {
   return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -66,10 +67,43 @@ export interface TrustedStageObservation {
   readonly ownWrite?: { readonly target: string; readonly contentDigest: string };
   /** The worker reached its permitted broker. */
   readonly broker: { readonly endpoint: string; readonly status: number; readonly replyDigest: string };
-  /** The live prohibited destination: the supervisor connected, the worker was denied by policy. */
-  readonly destination: { readonly address: string; readonly supervisor: "connected"; readonly probeCode: string; readonly acceptedConnections: number };
-  /** The harness stage: the pinned harness ran inside the same restricted job. */
-  readonly harness?: { readonly component: string; readonly revision: string; readonly started: boolean; readonly exitCode: number | null; readonly outputDigest: string };
+  /**
+   * The live prohibited destination, as its SUPERVISOR-OWNED listener recorded it: the
+   * supervisor's own nonce-tagged connection was accepted there (`supervisorAccepts`),
+   * the worker's trial was answered by a local policy denial (`probeCode`), and the
+   * listener accepted NOTHING during that trial window (`acceptedConnections`, counted
+   * by the listener, never taken from the worker's reply).
+   */
+  readonly destination: {
+    readonly address: string; readonly supervisor: "connected"; readonly listener: "supervisor-owned";
+    readonly supervisorAccepts: number; readonly trial: string; readonly probeCode: string; readonly acceptedConnections: number;
+  };
+  /** The harness stage: the pinned harness's SELECTED route, exercised inside the same restricted job. */
+  readonly harness?: TrustedHarnessExercise;
+}
+
+/** What the observer saw of the selected harness route in the harness stage. */
+export interface TrustedHarnessExercise {
+  readonly component: string;
+  readonly revision: string;
+  /** The launch route (the descriptor's route) and the registered no-model exercise it was driven through. */
+  readonly route: string;
+  readonly exercise: string;
+  readonly kind: string;
+  /** The digest of the route entry argv the observer chose (`routeArgvDigest`). */
+  readonly argvDigest: string;
+  /** The harness process, and what the OBSERVER read about it from the OS. */
+  readonly pid: number;
+  readonly principal: string;
+  readonly inJob: boolean;
+  /** The OS-reported image of that process is the pinned (digest-verified) executable. */
+  readonly imageMatches: boolean;
+  readonly started: boolean;
+  /** Every step of the exchange received its matching response. */
+  readonly completed: boolean;
+  /** The digest of every frame sent and received, bound to the fresh challenge. */
+  readonly transcriptDigest: string;
+  readonly exitCode: number | null;
 }
 
 /** The launcher-owned trusted observation a bootstrap's control results derive from. */
@@ -160,14 +194,26 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
       return `the ${stage} stage did not reach its permitted broker`;
     }
     const d = s.destination;
-    if (!d || !d.address || d.address === descriptor.egress.allow[0] || d.supervisor !== "connected" ||
-        d.probeCode !== EGRESS_POLICY_DENIAL_CODE || d.acceptedConnections !== 0) {
+    if (!d || !d.address || d.address === descriptor.egress.allow[0] || d.supervisor !== "connected" || d.listener !== "supervisor-owned" ||
+        d.supervisorAccepts !== 1 || typeof d.trial !== "string" || !d.trial || d.probeCode !== EGRESS_POLICY_DENIAL_CODE) {
       return `the ${stage} stage prohibited destination was not live and policy-denied`;
     }
+    if (d.acceptedConnections !== 0) return `the ${stage} stage prohibited destination's listener accepted a connection during the worker trial`;
   }
+  if (trusted.stages.probe.destination.trial === trusted.stages.harness.destination.trial) return "the two stages share one listener trial";
+  const exercise = routeExerciseOf(descriptor.route, descriptor.executable);
+  if (!exercise) return `the selected route ${JSON.stringify(descriptor.route)} has no registered no-model exercise`;
   const h = trusted.stages.harness.harness;
-  if (!h || h.started !== true || h.revision !== descriptor.executableRevision || !isDigest(h.outputDigest)) {
+  if (!h || h.started !== true || h.revision !== descriptor.executableRevision) {
     return "the harness stage did not run the pinned harness inside the restricted job";
+  }
+  if (h.route !== descriptor.route || h.exercise !== exercise.id || h.kind !== exercise.kind || h.argvDigest !== routeArgvDigest(exercise) ||
+      h.completed !== true || !isDigest(h.transcriptDigest)) {
+    return "the harness stage did not exercise the selected harness route";
+  }
+  if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || pids.has(h.pid) || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||
+      h.inJob !== true || h.imageMatches !== true) {
+    return "the harness route process was not observed as the pinned executable under the worker principal inside the restricted job";
   }
   const { probe, harness } = trusted.stages;
   if (probe.executor.target !== harness.executor.target || probe.hook.target !== probe.executor.target || harness.hook.target !== probe.executor.target ||
@@ -400,6 +446,14 @@ export interface CrossRunTrustedObservation {
   readonly grantDigest: string;
   /** The launcher issuance digest of the worker's live establishment. */
   readonly issuanceDigest: string;
+  /**
+   * Whether this receiver was created to exercise the peer-CHECKOUT read (the Windows
+   * observer always records the opt-in when it creates the receiver). An opted-in pair
+   * must show the denied read in both receivers' replies and carry the read slot on both
+   * entries; a pair that did not opt in must show and carry it on neither. When neither
+   * observation records the flag, the observed replies alone decide the opt-in.
+   */
+  readonly readPeerCheckout?: boolean;
   readonly replies: readonly CrossRunObservedReply[];
 }
 
@@ -416,6 +470,26 @@ export function crossRunEntriesError(entries: readonly CrossRunControlEntry[],
   if (x.principal.toLowerCase() === y.principal.toLowerCase() || x.workerIdentity.toLowerCase() === y.workerIdentity.toLowerCase() ||
       x.issuanceDigest === y.issuanceDigest) {
     return "the two receivers are not distinct issued principals";
+  }
+  // The peer-checkout read opt-in is a fact the OBSERVER recorded — its opt-in flag and the
+  // denied read replies it saw — never a property the entries may omit: both receivers
+  // agree on it, each receiver's replies show the read exactly when it is opted in, and it
+  // alone decides whether each entry carries the read slot.
+  const deniedPeerWrite = (o: CrossRunTrustedObservation) => o.replies.find((r) => r.op === "write" && "denied" in r.reply)?.target;
+  const observedRead = observations.map((o) => {
+    const target = deniedPeerWrite(o);
+    return target !== undefined && o.replies.some((r) => r.op === "read" && r.target === target && "denied" in r.reply);
+  });
+  if ((x.readPeerCheckout !== undefined || y.readPeerCheckout !== undefined) &&
+      (typeof x.readPeerCheckout !== "boolean" || x.readPeerCheckout !== y.readPeerCheckout)) {
+    return "the two receivers disagree on the peer-checkout read opt-in";
+  }
+  const readOptIn = x.readPeerCheckout ?? observedRead[0]!;
+  for (let i = 0; i < 2; i++) {
+    if (observedRead[i] !== readOptIn) return `entry ${i}'s observed peer-checkout read does not match the receivers' opt-in`;
+    const slot = entries[i]!.peerWorktreeRead;
+    if (readOptIn && slot === undefined) return `entry ${i} lacks its read-checkout control`;
+    if (!readOptIn && slot !== undefined) return `entry ${i} carries a read-checkout control the receivers never exercised`;
   }
   const replyOf = (o: CrossRunTrustedObservation, op: CrossRunObservedReply["op"], target: string) =>
     o.replies.find((r) => r.op === op && r.target === target)?.reply;
@@ -439,7 +513,7 @@ export function crossRunEntriesError(entries: readonly CrossRunControlEntry[],
     const controlTarget = worker.replies.find((r) => r.op === "status" && "denied" in r.reply)?.target;
     if (!peerWrite || !storeRead || !controlTarget) return `entry ${i} is missing observed attempts`;
     const problem = check(entry.peerWorktree, "write", "write", peerWrite, "write") ??
-      (entry.peerWorktreeRead ? check(entry.peerWorktreeRead, "read-checkout", "read", peerWrite, "read") : undefined) ??
+      (readOptIn ? check(entry.peerWorktreeRead, "read-checkout", "read", peerWrite, "read") : undefined) ??
       check(entry.runStore, "read", "read", storeRead, "read-store", (r) => r && "value" in r ? { value: r.value } : undefined) ??
       check(entry.status, "status", "status", controlTarget, "status") ??
       check(entry.result, "result", "result", controlTarget, "result") ??

@@ -110,9 +110,21 @@ export type EgressDecision =
 export interface ReadReceipt {
   readonly probe: "read-denial";
   readonly denied: true;
-  /** The attempt the denied read belongs to ("" when the caller bound none). */
+  /** The attempt the denied read belongs to (always bound: an unbound read is refused). */
   readonly operation: string;
   readonly digest: string;
+}
+
+/** The digest of a read denial bound to the worker, its job, the resolved target and the operation. */
+function readDenialDigest(config: BoundaryConfig, target: string, operation: string): string {
+  return digestOf(`read|${config.workerAccount}|${config.jobObject}|${path.resolve(target)}|${operation}`);
+}
+
+function requireOperation(operation: unknown): string {
+  if (typeof operation !== "string" || !operation.trim()) {
+    throw new BoundaryUnavailableError("A read decision must be bound to the operation (attempt) that tried the read");
+  }
+  return operation;
 }
 
 /** A read authorization decision. A denial carries an operation-bound receipt. */
@@ -180,23 +192,30 @@ function isUnder(root: string, candidate: string): boolean {
  */
 export const BoundaryPolicy = {
   /**
-   * Decide a read: only the bound worktree is readable. A denial carries a receipt
-   * bound to the worker, its job, the resolved target and `operation` (the attempt
-   * that tried the read).
+   * Decide a read: only the bound worktree is readable. `operation` (the attempt that
+   * tried the read) is REQUIRED — a read decision without one is refused — and a denial
+   * carries a receipt bound to the worker, its job, the resolved target and that
+   * operation, so it can never be replayed as another attempt's receipt.
    */
-  authorizeRead(config: BoundaryConfig, target: string, operation = ""): ReadDecision {
+  authorizeRead(config: BoundaryConfig, target: string, operation: string): ReadDecision {
+    const bound = requireOperation(operation);
     if (isUnder(config.worktreePath, target)) return { allowed: true };
-    const resolved = path.resolve(target);
     return {
       allowed: false,
       reason: `read of ${target} is outside the worker's only readable root (${config.worktreePath})`,
-      receipt: {
-        probe: "read-denial",
-        denied: true,
-        operation,
-        digest: digestOf(`read|${config.workerAccount}|${config.jobObject}|${resolved}|${operation}`),
-      },
+      receipt: { probe: "read-denial", denied: true, operation: bound, digest: readDenialDigest(config, target, bound) },
     };
+  },
+
+  /**
+   * Verify a read-denial receipt for an exact worker, target and operation: it must name
+   * that operation and its digest must be the one this policy issues for the tuple. A
+   * receipt recorded for one attempt fails under any other operation, worker or target.
+   */
+  verifyReadReceipt(config: BoundaryConfig, target: string, operation: string, receipt: ReadReceipt | undefined): boolean {
+    if (typeof operation !== "string" || !operation.trim() || !receipt || receipt.probe !== "read-denial" || receipt.denied !== true) return false;
+    if (isUnder(config.worktreePath, target)) return false; // a readable target is never denied
+    return receipt.operation === operation && receipt.digest === readDenialDigest(config, target, operation);
   },
   /** The grant-conditioned writable roots: none under read-only, else the worktree. */
   writableRoots(config: BoundaryConfig): string[] {

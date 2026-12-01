@@ -113,15 +113,56 @@ export interface CreatedProcess {
   readonly pid: number;
 }
 
-/** One firewall rule of a rule group, as the OS reports it. */
+/**
+ * One firewall rule of the EFFECTIVE policy (the active store), with every filter that
+ * narrows its scope. Each list holds the filter's values as the OS reports them
+ * (lower-cased); a filter that does not narrow the rule reports `["any"]`.
+ */
 export interface FirewallRule {
   readonly name: string;
   readonly enabled: boolean;
   readonly direction: "inbound" | "outbound" | string;
   readonly action: "allow" | "block" | string;
+  /** The rule's primary status (`ok` when the OS parsed and applies it). */
+  readonly status: string;
+  /** The profiles the rule applies to (`["any"]`, or a subset of domain, private and public). */
+  readonly profiles: readonly string[];
   /** The rule's local-user SDDL (empty when the rule applies to every user). */
   readonly localUser: string;
+  /** True for an allow rule that overrides block rules (authenticated bypass). */
+  readonly overrideBlockRules: boolean;
   readonly remoteAddresses: readonly string[];
+  readonly localAddresses: readonly string[];
+  readonly programs: readonly string[];
+  /** The AppContainer package filter (empty or `["any"]` for a desktop rule). */
+  readonly packages: readonly string[];
+  readonly services: readonly string[];
+  readonly interfaces: readonly string[];
+  readonly interfaceTypes: readonly string[];
+  readonly protocols: readonly string[];
+  readonly localPorts: readonly string[];
+  readonly remotePorts: readonly string[];
+  readonly icmpTypes: readonly string[];
+}
+
+/** The effective firewall policy one egress verification reads from the active store. */
+export interface FirewallPolicy {
+  /** Always `active`: the merged policy the OS enforces (never a persistent or GPO store alone). */
+  readonly store: "active" | string;
+  /** Whether the firewall is enabled for each profile (domain, private, public). */
+  readonly profiles: readonly { readonly name: string; readonly enabled: boolean }[];
+  /** The rules of the provisioned rule group. */
+  readonly rules: readonly FirewallRule[];
+  /** Every active rule, in any group, that overrides block rules. */
+  readonly overrides: readonly FirewallRule[];
+}
+
+/** A path's DACL as the OS reports it, with its protection bit. */
+export interface FileSecurity {
+  /** True when the DACL is protected (it inherits nothing from its parent). */
+  readonly protected: boolean;
+  /** Every ACE in order (inherited ones included). */
+  readonly aces: readonly FileAce[];
 }
 
 /**
@@ -185,6 +226,14 @@ export interface WindowsApi {
   // ---- file DACLs ------------------------------------------------------------
   /** Every ACE of a path's DACL, in order. */
   fileAces(path: string): readonly FileAce[];
+  /** A path's DACL with its protection bit (one read). */
+  fileSecurity(path: string): FileSecurity;
+  /**
+   * The access the OS grants a token on a path (an access check for MAXIMUM_ALLOWED
+   * over the path's owner, group and DACL): the EFFECTIVE rights, group memberships
+   * and ACE order included.
+   */
+  effectiveAccess(path: string, token: WinHandle): number;
   /** Add an explicit allow (replacing this SID's allows) or deny ACE, inheritable to children. */
   setFileAce(path: string, sid: string, allow: boolean, mask: number): void;
   /** Remove every EXPLICIT allow (or deny) ACE of a SID from a path's DACL. */
@@ -195,10 +244,12 @@ export interface WindowsApi {
   tcpOwnerPid(address: string, port: number): number | undefined;
   /** A live process's token user SID, and whether it belongs to any of the given jobs. */
   processIdentity(pid: number, jobs: readonly WinHandle[]): { readonly sid: string; readonly inJob: boolean } | undefined;
+  /** The full image path of a live process, read from the OS (undefined when it cannot be opened). */
+  processImage(pid: number): string | undefined;
 
   // ---- egress rules ----------------------------------------------------------
-  /** The rules of a Windows Firewall rule group (an empty list when the group is absent). */
-  firewallRules(group: string): readonly FirewallRule[];
+  /** The EFFECTIVE (active-store) policy of a Windows Firewall rule group and every block-override rule. */
+  firewallPolicy(group: string): FirewallPolicy;
 }
 
 // ---- pure helpers shared by the implementation and its tests --------------------
@@ -261,7 +312,17 @@ export const FILE_ACCESS = Object.freeze({
   ALL: 0x1f01ff,
   /** The bits that permit any write or delete. */
   WRITE_BITS: 0x00010116,
+  /** SYNCHRONIZE: waiting on a handle, which reads or changes nothing. */
+  SYNCHRONIZE: 0x00100000,
 });
+
+/** The inherit-only ACE flag: the entry is a template for children and does not apply to the object itself. */
+export const ACE_INHERIT_ONLY = 0x8;
+
+/** Any access bit other than SYNCHRONIZE (an effective grant of any of these is real access). */
+export function grantsAccess(mask: number): boolean {
+  return ((mask >>> 0) & ~FILE_ACCESS.SYNCHRONIZE) !== 0;
+}
 
 /** The ACE flags of an inheritable entry (object inherit | container inherit). */
 export const ACE_INHERIT = 0x3;

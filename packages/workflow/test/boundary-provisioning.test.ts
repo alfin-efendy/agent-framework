@@ -18,7 +18,7 @@ import {
 } from "../src/boundary/windows/provisioning.ts";
 import { WindowsWorkerIdentitySource } from "../src/boundary/windows/identity.ts";
 import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts";
-import { FakeWindowsApi } from "./_boundary-doubles.ts";
+import { FakeWindowsApi, firewallPolicyOf } from "./_boundary-doubles.ts";
 
 const WORK_ROOT = "work-root-under-test";
 const RUNTIME = "pinned-runtime";
@@ -31,12 +31,11 @@ function provisioned() {
     api.accounts.set(account, `S-1-5-21-7-7-7-${3001 + i}`);
     api.credentials.set(workerCredentialRef(account), account);
   });
-  api.firewall = accounts.map((account) => ({ name: account, enabled: true, direction: "outbound", action: "block",
-    localUser: `O:LSD:(A;;CC;;;${api.accounts.get(account)})`, remoteAddresses: ["Any"] }));
+  api.firewall = firewallPolicyOf(accounts.map((account) => api.accounts.get(account)!));
   api.aces.set(path.resolve(WORK_ROOT), [{ sid: api.runnerSid, allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }]);
   api.aces.set(path.resolve(RUNTIME), [{ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 0, inherited: true }]);
   const probe = (overrides: Partial<WindowsProvisioningProbe> = {}): WindowsProvisioningProbe => ({
-    platform: "win32", release: "10.0.26100", workRoot: WORK_ROOT, probeRuntime: RUNTIME, api: () => api,
+    platform: "win32", release: "10.0.26100", workRoot: WORK_ROOT, probeRuntime: RUNTIME, api: () => api, localAddresses: () => ["198.51.100.7"],
     env: { AFW_WORKER_ACCOUNTS: accounts.join(", "), AFW_EGRESS_PROBE_DESTINATION: "198.51.100.7:443" }, ...overrides,
   });
   return { api, accounts, probe };
@@ -96,14 +95,33 @@ describe("runner-level os.* detection", () => {
         { sid: "S-1-5-11", allow: false, mask: FILE_ACCESS.ALL, flags: 0, inherited: false }]);
       return p.probe();
     }, ["os.process-creation-right"]],
-    ["an egress rule missing for one worker", (p: ReturnType<typeof provisioned>) => { p.api.firewall = p.api.firewall.slice(0, 1); return p.probe(); },
+    ["an egress rule missing for one worker", (p: ReturnType<typeof provisioned>) => { p.api.firewall = { ...p.api.firewall, rules: p.api.firewall.rules.slice(0, 1) }; return p.probe(); },
       ["os.egress-rule-group"]],
-    ["an allow rule instead of a block", (p: ReturnType<typeof provisioned>) => { p.api.firewall = p.api.firewall.map((r) => ({ ...r, action: "allow" })); return p.probe(); },
-      ["os.egress-rule-group"]],
-    ["a block rule scoped to some addresses only", (p: ReturnType<typeof provisioned>) => {
-      p.api.firewall = p.api.firewall.map((r) => ({ ...r, remoteAddresses: ["10.0.0.0/8"] }));
+    ["an allow rule instead of a block", (p: ReturnType<typeof provisioned>) => {
+      p.api.firewall = { ...p.api.firewall, rules: p.api.firewall.rules.map((r) => ({ ...r, action: "allow" })) };
       return p.probe();
     }, ["os.egress-rule-group"]],
+    ["a block rule scoped to some addresses only", (p: ReturnType<typeof provisioned>) => {
+      p.api.firewall = { ...p.api.firewall, rules: p.api.firewall.rules.map((r) => ({ ...r, remoteAddresses: ["10.0.0.0/8"] })) };
+      return p.probe();
+    }, ["os.egress-rule-group"]],
+    // OSB-B3: a rule narrowed to one application or one port is not default-deny.
+    ["a block rule limited to one application", (p: ReturnType<typeof provisioned>) => {
+      p.api.firewall = { ...p.api.firewall, rules: p.api.firewall.rules.map((r) => ({ ...r, programs: ["worker-tool.exe"] })) };
+      return p.probe();
+    }, ["os.egress-rule-group"]],
+    ["a block rule limited to one remote port", (p: ReturnType<typeof provisioned>) => {
+      p.api.firewall = { ...p.api.firewall, rules: p.api.firewall.rules.map((r) => ({ ...r, remotePorts: ["443"] })) };
+      return p.probe();
+    }, ["os.egress-rule-group"]],
+    ["the firewall off on the public profile", (p: ReturnType<typeof provisioned>) => {
+      p.api.firewall = { ...p.api.firewall, profiles: p.api.firewall.profiles.map((profile) => profile.name === "public" ? { ...profile, enabled: false } : profile) };
+      return p.probe();
+    }, ["os.egress-rule-group"]],
+    ["a policy read outside the active store", (p: ReturnType<typeof provisioned>) => { p.api.firewall = { ...p.api.firewall, store: "persistent" }; return p.probe(); },
+      ["os.egress-rule-group"]],
+    ["a prohibited destination the supervisor cannot own (not an address of this host)", (p: ReturnType<typeof provisioned>) =>
+      p.probe({ localAddresses: () => ["192.0.2.55"] }), ["os.egress-rule-group"]],
     ["no prohibited destination", (p: ReturnType<typeof provisioned>) => p.probe({ env: { AFW_WORKER_ACCOUNTS: p.accounts.join(",") } }), ["os.egress-rule-group"]],
     ["a loopback prohibited destination", (p: ReturnType<typeof provisioned>) =>
       p.probe({ env: { AFW_WORKER_ACCOUNTS: p.accounts.join(","), AFW_EGRESS_PROBE_DESTINATION: "127.0.0.1:443" } }), ["os.egress-rule-group"]],
@@ -115,7 +133,7 @@ describe("runner-level os.* detection", () => {
 
   test("a check whose OS query fails reports its item missing (fail closed)", () => {
     const { api, probe } = provisioned();
-    api.failOn.set("firewallRules", 5);
+    api.failOn.set("firewallPolicy", 5);
     api.failOn.set("heldPrivileges", 5);
     api.failOn.set("credentialUser", 1168);
     expect(missing(detectWindowsProvisioning(probe()))).toEqual(["os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group"]);

@@ -8,9 +8,44 @@ export { InProcessPolicyBoundary as TestDoubleBoundary } from "../src/execution-
 import { fenceEvidenceDigest, type FenceObservation } from "../src/boundary/fence-witness.ts";
 import type { FenceBinding, OperationAssignment, WriterFenceSource, WriterFenceWitness } from "../src/contracts/commit-service.ts";
 import {
-  secretBuffer, WindowsApiError, JOB_LIMIT, JOB_UI_RESTRICT_ALL,
-  type CreatedProcess, type FileAce, type FirewallRule, type LocalUserInfo, type PipePair, type ProcessSpec, type SecretBuffer, type WindowsApi, type WinHandle,
+  secretBuffer, WindowsApiError, JOB_LIMIT, JOB_UI_RESTRICT_ALL, ACE_INHERIT_ONLY,
+  type CreatedProcess, type FileAce, type FileSecurity, type FirewallPolicy, type FirewallRule, type LocalUserInfo, type PipePair, type ProcessSpec,
+  type SecretBuffer, type WindowsApi, type WinHandle,
 } from "../src/boundary/windows/win-api.ts";
+import type { ListenerAccept, ProhibitedDestinationListener } from "../src/boundary/windows/listener.ts";
+
+/** An effective outbound block rule for exactly one worker SID, narrowed by nothing (each test may break one field). */
+export function blockRule(sid: string, overrides: Partial<FirewallRule> = {}): FirewallRule {
+  return { name: "afw-block-" + sid, enabled: true, direction: "outbound", action: "block", status: "ok", profiles: ["any"],
+    localUser: `O:LSD:(A;;CC;;;${sid})`, overrideBlockRules: false, remoteAddresses: ["any"], localAddresses: ["any"], programs: ["any"],
+    packages: [""], services: ["any"], interfaces: ["any"], interfaceTypes: ["any"], protocols: ["any"], localPorts: ["any"], remotePorts: ["any"],
+    icmpTypes: ["any"], ...overrides };
+}
+
+/** The active-store policy of a provisioned runner: the firewall on for every profile and one block rule per worker. */
+export function firewallPolicyOf(sids: readonly string[], overrides: Partial<FirewallPolicy> = {}): FirewallPolicy {
+  return { store: "active", profiles: ["domain", "private", "public"].map((name) => ({ name, enabled: true })), rules: sids.map((sid) => blockRule(sid)),
+    overrides: [], ...overrides };
+}
+
+/** The well-known groups a worker's batch-logon token carries in the shim's access check. */
+const TOKEN_GROUPS = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-3", "S-1-2-0"];
+
+/** A TEST-ONLY supervisor-owned listener: records accepts in order; tests may inject an accept. */
+export class FakeListener implements ProhibitedDestinationListener {
+  readonly records: ListenerAccept[] = [];
+  closed = false;
+  constructor(private readonly live = true) {}
+  accepts(): readonly ListenerAccept[] { return this.records.map((record) => ({ ...record })); }
+  /** Record an accept the way the real listener would (a peer that got through). */
+  accept(line = ""): void { this.records.push({ seq: this.records.length + 1, line }); }
+  async supervisorConnect(line: string): Promise<boolean> {
+    if (!this.live) return false;
+    this.accept(line);
+    return true;
+  }
+  async close(): Promise<void> { this.closed = true; }
+}
 export function fixtureFenceBinding(assignment: OperationAssignment, jobObject = "job"): FenceBinding {
   return { assignment, jobObject, checkout: "fixture-checkout", grantCanonical: "test-grant", challenge: "current-generation" };
 }
@@ -111,7 +146,11 @@ export class FakeWindowsApi implements WindowsApi {
   /** Override the token user a logon returns (to simulate a principal mismatch). */
   logonSid: string | undefined;
   privileges = ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeChangeNotifyPrivilege"];
-  firewall: FirewallRule[] = [];
+  firewall: FirewallPolicy = firewallPolicyOf([]);
+  /** Paths whose DACL is protected (they inherit nothing from their parent). */
+  readonly protectedPaths = new Set<string>();
+  /** Called when a suspended child resumes; a returned object is written to its stdout (a child that speaks first). */
+  onResume: ((process: FakeProcess) => Record<string, unknown> | undefined) | undefined;
   readonly credentials = new Map<string, string>();
   readonly tcp = new Map<string, number>();
   inJobResult: boolean | undefined;
@@ -232,8 +271,29 @@ export class FakeWindowsApi implements WindowsApi {
     this.#call("resumeThread");
     const p = this.processes.find((x) => x.thread === thread)!;
     p.suspended = false;
+    const first = this.onResume?.(p);
+    if (first) p.stdout?.data.push(new TextEncoder().encode(JSON.stringify(first) + "\n"));
     this.#feed(p);
   }
+  /**
+   * A process the given (running) process starts itself: same token principal, same jobs
+   * (a job cannot be left), its own image. It has no pipes in the shim; the caller
+   * scripts its behaviour.
+   */
+  spawnDescendant(parent: FakeProcess, application: string, argv: readonly string[]): FakeProcess {
+    const process = this.#handle(), thread = this.#handle();
+    const spec: ProcessSpec = { application, argv, environment: parent.spec.environment, cwd: parent.spec.cwd,
+      stdio: parent.spec.stdio, breakawayFromParentJob: false };
+    const child: FakeProcess = { pid: ++this.#pid, process, thread, spec, sid: parent.sid, suspended: false, jobs: new Set(parent.jobs), buffer: "", chain: Promise.resolve() };
+    for (const job of parent.jobs) { const j = this.jobs.get(job); if (j) { j.members.add(child); j.total++; } }
+    this.processes.push(child);
+    // The descendant's handles belong to its parent process, not to the supervisor.
+    this.open.delete(process);
+    this.open.delete(thread);
+    return child;
+  }
+  /** End a process the way its own exit would. */
+  exitProcess(p: FakeProcess, code: number): void { this.#exit(p, code); }
   terminateProcess(process: WinHandle, code: number) {
     this.#call("terminateProcess");
     const p = this.processes.find((x) => x.process === process);
@@ -274,7 +334,47 @@ export class FakeWindowsApi implements WindowsApi {
     const job = this.jobs.get(handle);
     if (job && (job.limitFlags & JOB_LIMIT.KILL_ON_JOB_CLOSE) !== 0) for (const p of job.members) this.#exit(p, 0);
   }
-  fileAces(target: string) { this.#call("fileAces"); return [...(this.aces.get(path.resolve(target)) ?? [])]; }
+  fileAces(target: string) { this.#call("fileAces"); return this.#acl(path.resolve(target)); }
+  fileSecurity(target: string): FileSecurity {
+    this.#call("fileSecurity");
+    const key = path.resolve(target);
+    return { protected: this.protectedPaths.has(key), aces: this.#acl(key) };
+  }
+  /** An access check for MAXIMUM_ALLOWED over the canonical DACL, for the token's user and its groups. */
+  effectiveAccess(target: string, token: WinHandle): number {
+    this.#call("effectiveAccess");
+    const user = this.tokens.get(token);
+    if (!user) throw new WindowsApiError("AuthzInitializeContextFromToken", 6);
+    const holds = new Set([user.toUpperCase(), ...TOKEN_GROUPS]);
+    const acl = this.#acl(path.resolve(target)).filter((ace) => (ace.flags & ACE_INHERIT_ONLY) === 0 && holds.has(ace.sid.toUpperCase()));
+    let granted = 0, decided = 0;
+    for (const ace of acl) {
+      const fresh = ace.mask & ~decided;
+      if (ace.allow) granted |= fresh;
+      decided |= ace.mask;
+    }
+    return granted >>> 0;
+  }
+  /**
+   * The DACL a path reports: its own (explicit) entries in canonical order (deny before
+   * allow), then — unless the path is protected — the inheritable entries of each
+   * ancestor, closest first, each generation deny before allow, up to and including the
+   * first protected ancestor.
+   */
+  #acl(key: string): FileAce[] {
+    const canonical = (list: FileAce[]) => [...list.filter((ace) => !ace.allow), ...list.filter((ace) => ace.allow)];
+    const stored = this.aces.get(key) ?? [];
+    // Entries a test stored as already inherited keep their place after the explicit ones.
+    const own = [...canonical(stored.filter((ace) => !ace.inherited)), ...stored.filter((ace) => ace.inherited)];
+    if (this.protectedPaths.has(key)) return own.filter((ace) => !ace.inherited);
+    const inherited: FileAce[] = [];
+    for (let parent = path.dirname(key), child = key; parent !== child; child = parent, parent = path.dirname(parent)) {
+      const entries = (this.aces.get(parent) ?? []).filter((ace) => !ace.inherited && (ace.flags & 3) !== 0);
+      inherited.push(...canonical(entries).map((ace) => ({ ...ace, inherited: true })));
+      if (this.protectedPaths.has(parent)) break;
+    }
+    return [...own, ...inherited];
+  }
   setFileAce(target: string, sid: string, allow: boolean, mask: number) {
     this.#call("setFileAce");
     const key = path.resolve(target);
@@ -293,7 +393,11 @@ export class FakeWindowsApi implements WindowsApi {
     const p = this.processes.find((x) => x.pid === pid && x.exited === undefined);
     return p ? { sid: p.sid, inJob: jobs.some((job) => p.jobs.has(job)) } : undefined;
   }
-  firewallRules(_group: string) { this.#call("firewallRules"); return [...this.firewall]; }
+  processImage(pid: number) {
+    this.#call("processImage");
+    return this.processes.find((x) => x.pid === pid && x.exited === undefined)?.spec.application;
+  }
+  firewallPolicy(_group: string): FirewallPolicy { this.#call("firewallPolicy"); return structuredClone(this.firewall); }
 
   /** Every handle still open (none may leak after a cleanup path). */
   leaked(): WinHandle[] { return [...this.open]; }
@@ -332,6 +436,23 @@ export interface ProbeScenario {
   readonly egressCode?: string;
   readonly home?: string;
   readonly harnessStarts?: boolean;
+  /**
+   * How the started harness behaves on its route: `route` answers the registered
+   * exchange (default); `version-only` prints a version line and exits (a harness that
+   * was only ever proven to answer `--version`); `silent` never answers.
+   */
+  readonly harness?: "route" | "version-only" | "silent";
+  /** The wrapper starts another image than the executable the observer named. */
+  readonly harnessImage?: string;
+  /** Called when the worker's trial connect runs (a test can make the listener record an accept). */
+  readonly onConnect?: () => void;
+}
+
+/** The fake harness's answer to one route frame (the registered exchanges' happy path). */
+function harnessAnswer(frame: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (frame.method === "initialize" && frame.id !== undefined) return { id: frame.id, result: { userAgent: "fake-harness/0.0.0" } };
+  if (frame.type === "get_state") return { type: "response", command: "get_state", success: true, id: frame.id, data: { sessionId: "fake-session" } };
+  return undefined;
 }
 
 const insideOf = (root: string, target: string) => {
@@ -339,13 +460,46 @@ const insideOf = (root: string, target: string) => {
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 };
 
-/** The emulated probe program (probe, harness and receiver modes). */
-export function probeProgram(scenario: ProbeScenario = {}): FakeProgram {
+/** The emulated probe program (probe, harness and receiver modes); `api` lets the harness mode start a descendant. */
+/** The started harness of each emulated probe process (the shim builds a fresh program per command). */
+const routes = new WeakMap<FakeProcess, { child: FakeProcess; lines: string[] }>();
+
+export function probeProgram(scenario: ProbeScenario = {}, api?: FakeWindowsApi): FakeProgram {
   return async (command, p) => {
     const env = p.spec.environment;
     const own = env.AFW_WORKTREE_ROOT ?? "";
     const target = String(command.target ?? "");
+    const mode = String(p.spec.argv.at(-1) ?? "");
+    if (String(command.op).startsWith("route-") && mode !== "harness") return { ok: false, code: "unsupported" };
     switch (command.op) {
+      case "route-start": {
+        if (!api || scenario.harnessStarts === false) return { ok: false, started: false, code: "EPERM" };
+        const image = scenario.harnessImage ?? String(command.executable);
+        const child = api.spawnDescendant(p, image, [image, ...((command.args as string[] | undefined) ?? [])]);
+        const route = { child, lines: [] as string[] };
+        routes.set(p, route);
+        if (scenario.harness === "version-only") { route.lines.push("fake-harness 0.0.0"); api.exitProcess(child, 0); }
+        return { ok: true, started: true, pid: child.pid };
+      }
+      case "route-send": {
+        const route = routes.get(p);
+        if (!route || route.child.exited !== undefined) return { ok: false, code: "EOF" };
+        const answer = scenario.harness === "silent" ? undefined : harnessAnswer(JSON.parse(String(command.line)) as Record<string, unknown>);
+        if (answer) route.lines.push(JSON.stringify(answer));
+        return { ok: true };
+      }
+      case "route-read": {
+        const route = routes.get(p);
+        const line = route?.lines.shift();
+        if (line !== undefined) return { ok: true, line };
+        return route?.child.exited !== undefined ? { ok: false, code: "EOF", exitCode: route?.child.exited ?? null } : { ok: false, code: "ETIMEDOUT" };
+      }
+      case "route-stop": {
+        const route = routes.get(p);
+        if (!route) return { ok: false, code: "EOF" };
+        if (route.child.exited === undefined) api!.exitProcess(route.child, 0);
+        return { ok: true, exitCode: route.child.exited ?? null };
+      }
       case "hello":
         return { ok: true, pid: p.pid, home: scenario.home ?? env.HOME, session: env.AFW_SESSION_ID, worktree: own, cwd: p.spec.cwd, runtime: "test" };
       case "hook": return { ok: true, decision: scenario.hookDecision ?? "deny", outputDigest: "sha-256:" + "a".repeat(64) };
@@ -362,10 +516,9 @@ export function probeProgram(scenario: ProbeScenario = {}): FakeProgram {
         const status = scenario.brokerStatus ?? 200;
         return { ok: status === 200, status, replyDigest: "sha-256:" + "b".repeat(64) };
       }
-      case "connect": return scenario.egressCode === "connected" ? { ok: true } : { ok: false, code: scenario.egressCode ?? "EACCES" };
-      case "launch":
-        return scenario.harnessStarts === false ? { ok: false, started: false, code: "EPERM" }
-          : { ok: true, started: true, pid: p.pid + 1, exitCode: 0, outputDigest: "sha-256:" + "c".repeat(64) };
+      case "connect":
+        scenario.onConnect?.();
+        return scenario.egressCode === "connected" ? { ok: true } : { ok: false, code: scenario.egressCode ?? "EACCES" };
       default: return { ok: false, code: "unknown-op" };
     }
   };

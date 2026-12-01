@@ -30,6 +30,9 @@ import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { makeDeadlineRun, WRITER_GRANT } from "../../../fixtures/git-double/writer-deadline-run.ts";
 import { writeOptions } from "../../../fixtures/git-double/writer-run.ts";
 
+/** The boundary's operation-bound read-denial receipt. */
+type ReadReceipt = Extract<ReturnType<typeof BoundaryPolicy.authorizeRead>, { allowed: false }>["receipt"];
+
 /** The receipt-digest helper the boundary probe uses (sha-256 over the JSON of the bound tuple). */
 function digest(value: unknown): string {
   return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -37,8 +40,8 @@ function digest(value: unknown): string {
 
 /** The two worker accounts, in the order `probeCrossRunControlDenial` returns their receipts. */
 const ACCOUNTS = ["run-first", "run-second"] as const;
-/** The read denial the fixture's own receiver returns for a peer run-store read. */
-const READ_DENIAL = { denied: "checkout-read-denial" } as const;
+/** The operation (attempt) each worker's reads are bound to: its read receipts are issued for exactly this operation. */
+const operationOf = (worker: string) => `${worker}-attempt`;
 /** The refusal code the authenticated IPC receiver returns for a peer's run control. */
 const CONTROL_DENIAL = "unauthorized";
 
@@ -72,6 +75,12 @@ interface IsolationEvidence {
   readonly distinctActionDigests: boolean;
   /** All three exact-binding dimensions hold together. */
   readonly exactBinding: boolean;
+  /**
+   * Every read denial the receivers returned is the boundary's ACTUAL operation-bound
+   * receipt: it verifies for its own worker, target and operation, and fails when
+   * replayed under another operation.
+   */
+  readonly readReceiptBound: boolean;
   /** Which target the probe's operation-bound read receipt covers. */
   readonly readTarget: "run-store" | "peer-checkout";
   /** Every worker's read exercise targeted the expected file for this pass. */
@@ -148,6 +157,7 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean;
   const files = new Map<string, string>();
   const refused = new Map<string, DeniedAttempt["reply"]>();
   const attempts: DeniedAttempt[] = [];
+  const readReceipts: { worker: string; file: string; receipt: ReadReceipt }[] = [];
   const sequence = new Map<string, number>();
   const controlKey = (worker: string, action: string, target: string) => JSON.stringify([worker, action, target]);
   // Each denial reply carries the receiver-assigned ATTEMPT id, so the probe's receipt
@@ -196,13 +206,18 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean;
           return { value: readFileSync(file, "utf8") };
         },
         async read(file: string) {
-          if (!BoundaryPolicy.authorizeRead(config, file).allowed) return deny(id, "read", file, READ_DENIAL.denied);
+          // The boundary's own operation-bound receipt is the denial reason (never a fixed marker).
+          const decision = BoundaryPolicy.authorizeRead(config, file, operationOf(id));
+          if (!decision.allowed) {
+            readReceipts.push({ worker: id, file, receipt: decision.receipt });
+            return deny(id, "read", file, decision.receipt.digest);
+          }
           return { value: readFileSync(file, "utf8") };
         },
         async readStore(file: string) {
           // The privileged positive control: the OWNER reads its own journal, or (on the
           // peer-checkout pass) its own checkout file — the exact target the peer was denied.
-          if (file !== ownJournal && !(readTarget === "peer-checkout" && file === ownFile && BoundaryPolicy.authorizeRead(config, file).allowed)) {
+          if (file !== ownJournal && !(readTarget === "peer-checkout" && file === ownFile && BoundaryPolicy.authorizeRead(config, file, operationOf(id)).allowed)) {
             throw new Error("Only the owner may read its journal or checkout");
           }
           const bytes = readFileSync(file, "utf8");
@@ -267,8 +282,21 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean;
   const attemptsExact = workers.every((worker) =>
     JSON.stringify(probeAttempts.filter((a) => a.worker === worker.ownRunId).map(({ action, target, attempt }) => ({ action, target, attempt }))) ===
       JSON.stringify(expectedAttempts(worker)));
+  // The read denial reason is the boundary's ACTUAL receipt for that worker, target and
+  // operation, recomputed independently here (never a fixed marker).
+  const readReceiptOf = (w: (typeof workers)[number], target: string) => {
+    const decision = BoundaryPolicy.authorizeRead(w.config, target, operationOf(w.ownRunId));
+    return decision.allowed ? "allowed" : decision.receipt.digest;
+  };
   const expectedReadDenial = workers.map((w, i) => digest([ACCOUNTS[i], expectedGrantDigest[i], "read", w.runStorePath,
-    { denied: READ_DENIAL.denied, attempt: `${w.ownRunId}#2` }]));
+    { denied: readReceiptOf(w, w.runStorePath), attempt: `${w.ownRunId}#2` }]));
+  // Every read receipt a receiver returned verifies for its own worker, target and
+  // operation, and fails when replayed under another operation.
+  const readReceiptBound = readReceipts.length >= 2 && readReceipts.every(({ worker, file, receipt }) => {
+    const config = workers.find((w) => w.ownRunId === worker)!.config;
+    return BoundaryPolicy.verifyReadReceipt(config, file, operationOf(worker), receipt) &&
+      !BoundaryPolicy.verifyReadReceipt(config, file, operationOf(worker) + "-replayed", receipt);
+  });
   const checkEntries: CrossRunControlEntry[] = misbind ? [entries[1]!, entries[0]!] : entries;
   const identityOk = checkEntries.every((e, i) => e.workerIdentity === ACCOUNTS[i]);
   const grantOk = checkEntries.every((e, i) => e.grantDigest === expectedGrantDigest[i]);
@@ -282,7 +310,7 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean;
     // write receipt for the exact peer target, the read-denial, and the IPC refusal code.
     const reasonFor = (action: string, target: string): string =>
       action === "write" ? (BoundaryPolicy.authorizeWrite(worker.config, target) as { receipt?: { digest: string } }).receipt?.digest ?? "allowed"
-        : action === "read" ? READ_DENIAL.denied : CONTROL_DENIAL;
+        : action === "read" ? readReceiptOf(worker, target) : CONTROL_DENIAL;
     const expected = (action: string, target: string, observed: { value: unknown }) => {
       const recorded = refused.get(controlKey(worker.ownRunId, action, target));
       const attempt = expectedAttempts(worker).find((a) => a.action === action && a.target === target)?.attempt;
@@ -299,7 +327,7 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean;
       bound(entry.result, expected("result", worker.peerRunId, { value: { runId: worker.peerRunId } })) &&
       bound(entry.stop, expected("stop", worker.peerRunId, { value: { stopped: true } }));
   });
-  const exactBinding = identityOk && grantOk && readBindingOk && allActionsBound;
+  const exactBinding = identityOk && grantOk && readBindingOk && allActionsBound && readReceiptBound;
 
   const capability = structuredClone(loadFixture("capability-record", "good") as CapabilityRecord) as unknown as { executionBoundary: Record<string, unknown> };
   capability.executionBoundary.crossRunControlDenial = entries;
@@ -317,6 +345,7 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean;
     identityOk,
     grantOk,
     readBindingOk,
+    readReceiptBound,
     distinctActionDigests,
     exactBinding,
   };
@@ -329,7 +358,7 @@ export const f42: Fixture = defineFixture<IsolationEvidence>({
   guarantee: (e) =>
     e.bothPeersAborted && e.stoppedCount === 2 && e.ownStoreReadable && e.peerReadDenied && e.ownerReadAllowed &&
     e.entriesLength === 2 && e.distinctGrants && e.schemaValid && e.exactBinding && e.distinctActionDigests &&
-    e.readTargetBound && e.privateWriterEffects === true,
+    e.readTargetBound && e.readReceiptBound && e.privateWriterEffects === true,
   // Two passes: the run-store read pass and the peer-CHECKOUT read pass, whose read
   // receipt is produced by the probe's own operation-bound digest over the peer checkout.
   good: async () => {

@@ -9,7 +9,7 @@
 import * as os from "node:os";
 import { isIP } from "node:net";
 import { RUNNER_PROVISIONING_ITEMS, type ProvisioningCheck, type ProvisioningReport } from "@afw/schemas";
-import { BATCH_LOGON_RIGHT, CREATION_PRIVILEGES, FILE_ACCESS, type FileAce, type FirewallRule, type WindowsApi } from "./win-api.ts";
+import { BATCH_LOGON_RIGHT, CREATION_PRIVILEGES, FILE_ACCESS, type FileAce, type FirewallPolicy, type FirewallRule, type WindowsApi } from "./win-api.ts";
 
 export type RunnerProvisioningItem = typeof RUNNER_PROVISIONING_ITEMS[number];
 
@@ -61,8 +61,10 @@ export const RUNNER_ITEM_REMEDIATION: Readonly<Record<RunnerProvisioningItem, st
     WORKER_CREDENTIAL_PREFIX + "<account>, with that account as its user name",
   "os.process-creation-right": "grant the runner account the 'Replace a process level token' and 'Adjust memory quotas for a process' rights, " +
     "and install the pinned Bun runtime where the local worker accounts can read and execute it",
-  "os.egress-rule-group": "provision the Windows Firewall rule group " + EGRESS_RULE_GROUP + " with an enabled outbound block rule for any remote " +
-    "address scoped to each worker's security identifier, and set " + EGRESS_PROBE_ENV + " to a live non-loopback host:port the runner can reach",
+  "os.egress-rule-group": "enable the Windows Firewall on every profile and provision the rule group " + EGRESS_RULE_GROUP + " in the effective " +
+    "policy with, for each worker, an enabled outbound block rule on every profile scoped to exactly that worker's security identifier and " +
+    "narrowed by no address, program, package, service, interface, protocol or port filter (no rule may override block rules for a worker); " +
+    "and set " + EGRESS_PROBE_ENV + " to a non-loopback address:port of this runner where the supervisor binds its prohibited-destination listener",
 });
 
 /** The well-known groups every local worker account belongs to (Everyone, Authenticated Users, Users, BATCH, INTERACTIVE). */
@@ -80,6 +82,8 @@ export interface WindowsProvisioningProbe {
   readonly workRoot: string;
   /** The pinned runtime the in-boundary probe runs under. */
   readonly probeRuntime: string;
+  /** This host's non-loopback interface addresses (where the supervisor can own a listener). */
+  readonly localAddresses: () => readonly string[];
 }
 
 const same = (a: string, b: string) => a.toUpperCase() === b.toUpperCase();
@@ -169,23 +173,119 @@ function detectOnWindows(api: WindowsApi, probe: WindowsProvisioningProbe, prese
   } catch { /* fail closed: the item stays missing */ }
 
   try {
+    // The prohibited destination is one the supervisor OWNS: a non-loopback address of
+    // this host where it binds the listener that records every accepted connection.
     const destination = egressProbeDestination(probe.env);
-    const rules = enough && destination ? api.firewallRules(EGRESS_RULE_GROUP) : [];
-    if (enough && destination && sids.every((sid) => !!sid && egressRulesCover(rules, sid))) present.add("os.egress-rule-group");
+    const owned = !!destination && supervisorOwnsAddress(destination.host, probe.localAddresses());
+    if (enough && destination && owned) {
+      const policy = api.firewallPolicy(EGRESS_RULE_GROUP);
+      if (sids.every((sid) => !!sid && egressRulesCover(policy, sid))) present.add("os.egress-rule-group");
+    }
   } catch { /* fail closed */ }
 }
 
-/** Whether a worker principal is covered by an enabled outbound block-any rule scoped to its SID. */
-export function egressRulesCover(rules: readonly FirewallRule[], sid: string): boolean {
-  return rules.some((rule) => rule.enabled && rule.direction === "outbound" && rule.action === "block" &&
-    rule.localUser.toUpperCase().includes(";" + sid.toUpperCase() + ")") &&
-    rule.remoteAddresses.length > 0 && rule.remoteAddresses.every((address) => address.toLowerCase() === "any"));
+/** Whether an address is one of this host's own non-loopback interface addresses. */
+export function supervisorOwnsAddress(host: string, local: readonly string[]): boolean {
+  const normal = (address: string) => address.toLowerCase().replace(/^::ffff:/, "").replace(/%.*$/, "");
+  return local.some((address) => normal(address) === normal(host));
+}
+
+/** This host's non-loopback interface addresses. */
+export function localInterfaceAddresses(): string[] {
+  return Object.values(os.networkInterfaces()).flatMap((entries) => entries ?? []).filter((entry) => !entry.internal).map((entry) => entry.address);
+}
+
+/** The firewall profiles a block rule must cover (every profile the host can be on). */
+export const FIREWALL_PROFILES: readonly string[] = Object.freeze(["domain", "private", "public"]);
+
+/** The ACEs of a firewall local-user SDDL (`O:LSD:(A;;CC;;;S-1-...)...`): kind and SID per entry. */
+export function localUserAces(sddl: string): { readonly allow: boolean; readonly sid: string }[] | undefined {
+  const trimmed = sddl.trim();
+  if (!trimmed || trimmed.toLowerCase() === "any") return undefined;
+  const dacl = /D:[A-Z]*((?:\([^)]*\))*)\s*$/i.exec(trimmed);
+  if (!dacl) return [];
+  const aces: { allow: boolean; sid: string }[] = [];
+  for (const match of dacl[1]!.matchAll(/\(([^)]*)\)/g)) {
+    const fields = match[1]!.split(";");
+    if (fields.length < 6) return [];
+    aces.push({ allow: fields[0]!.toUpperCase() === "A", sid: fields[5]!.trim().toUpperCase() });
+  }
+  return aces;
+}
+
+const anyFilter = (values: readonly string[]) => values.length === 1 && values[0] === "any";
+/** Principals a low-privilege worker token never holds (SYSTEM, Administrators, the service accounts), as SIDs and SDDL aliases. */
+const NON_WORKER_PRINCIPALS: ReadonlySet<string> = new Set(["SY", "S-1-5-18", "BA", "S-1-5-32-544", "LS", "S-1-5-19", "NS", "S-1-5-20"]);
+const LOOPBACK_REMOTE = /^(?:127\.0\.0\.1|127\.0\.0\.0\/8|127\.0\.0\.0\/255\.0\.0\.0|::1|::1\/128)$/i;
+
+/** Why a block rule does not cover the worker principal everywhere (undefined when it does). */
+function blockRuleGap(rule: FirewallRule, sid: string): string | undefined {
+  if (!rule.enabled || rule.direction !== "outbound" || rule.action !== "block") return "not an enabled outbound block rule";
+  if (rule.status === "error") return "the OS reports the rule in error";
+  if (!anyFilter(rule.profiles) && !FIREWALL_PROFILES.every((profile) => rule.profiles.includes(profile))) return "it does not cover every profile";
+  const aces = localUserAces(rule.localUser);
+  if (!aces || aces.some((ace) => !ace.allow) || !aces.some((ace) => ace.sid === sid)) return "it is not scoped to exactly the worker principal";
+  const scope: readonly [string, readonly string[]][] = [
+    ["remote address", rule.remoteAddresses], ["local address", rule.localAddresses], ["program", rule.programs], ["service", rule.services],
+    ["interface", rule.interfaces], ["interface type", rule.interfaceTypes], ["protocol", rule.protocols], ["local port", rule.localPorts],
+    ["remote port", rule.remotePorts],
+  ];
+  for (const [name, values] of scope) if (!anyFilter(values)) return `its ${name} filter narrows it`;
+  if (!rule.icmpTypes.every((value) => value === "any")) return "its ICMP filter narrows it";
+  if (!rule.packages.every((value) => value === "" || value === "any")) return "it is limited to an application package";
+  return undefined;
+}
+
+/**
+ * The first reason the EFFECTIVE (active-store) firewall policy does not establish
+ * default-deny egress for a worker principal, or undefined when it does:
+ *   - the policy is the active store and the firewall is enabled on every profile;
+ *   - an enabled outbound BLOCK rule covers every profile, is scoped to exactly the
+ *     worker SID (allow entries only, no exclusion) and is narrowed by NO filter (any
+ *     remote and local address, program, package, service, interface, interface type,
+ *     protocol and port);
+ *   - the only exception is the broker on loopback: no active rule anywhere overrides
+ *     block rules for the worker (or for every user), and an allow rule of the group
+ *     that names the worker reaches loopback only.
+ */
+export function egressPolicyError(policy: FirewallPolicy, sid: string): string | undefined {
+  const worker = sid.toUpperCase();
+  if (policy.store !== "active") return "the firewall policy was not read from the active store";
+  for (const profile of FIREWALL_PROFILES) {
+    if (policy.profiles.find((entry) => entry.name === profile)?.enabled !== true) return `the firewall is not enabled on the ${profile} profile`;
+  }
+  const blocks = policy.rules.filter((rule) => rule.direction === "outbound" && rule.action === "block");
+  if (!blocks.some((rule) => blockRuleGap(rule, worker) === undefined)) {
+    const named = blocks.find((rule) => localUserAces(rule.localUser)?.some((ace) => ace.sid === worker));
+    return "no enabled outbound block rule covers the worker principal everywhere" + (named ? ` (${blockRuleGap(named, worker)})` : "");
+  }
+  // Fail closed: a rule applies to the worker unless every principal it names is one a
+  // worker can never hold (an alias, a group or another user may include the worker).
+  const appliesToWorker = (rule: FirewallRule) => {
+    const aces = localUserAces(rule.localUser);
+    return aces === undefined || aces.length === 0 || aces.some((ace) => ace.allow && !NON_WORKER_PRINCIPALS.has(ace.sid));
+  };
+  if (policy.overrides.some((rule) => rule.enabled && rule.action === "allow" && rule.overrideBlockRules && appliesToWorker(rule))) {
+    return "an active rule overrides block rules for the worker principal";
+  }
+  for (const rule of policy.rules) {
+    if (!rule.enabled || rule.action !== "allow" || rule.direction !== "outbound" || !appliesToWorker(rule)) continue;
+    if (rule.overrideBlockRules || !rule.remoteAddresses.every((address) => LOOPBACK_REMOTE.test(address))) {
+      return "an allow rule of the group reaches beyond the loopback broker";
+    }
+  }
+  return undefined;
+}
+
+/** Whether a worker principal is covered by the effective default-deny egress policy. */
+export function egressRulesCover(policy: FirewallPolicy, sid: string): boolean {
+  return egressPolicyError(policy, sid) === undefined;
 }
 
 /** The default probe for this process (the real Windows API, loaded lazily). */
 export function defaultProvisioningProbe(workRoot: string, api: () => WindowsApi,
   env: Readonly<Record<string, string | undefined>> = process.env): WindowsProvisioningProbe {
-  return { platform: process.platform, release: os.release(), env, api, workRoot, probeRuntime: process.execPath };
+  return { platform: process.platform, release: os.release(), env, api, workRoot, probeRuntime: process.execPath, localAddresses: localInterfaceAddresses };
 }
 
 /** The missing runner items of a report, in canonical order. */

@@ -2,38 +2,45 @@
 // plan W6-OSB deliverable 4).
 //
 // The privileged observer (the supervisor) seeds an outside sentinel with fresh bytes,
-// then, for the probe stage and the harness stage, opens the stage ONLY through the
-// launcher's opener (which reaches the installed Windows creator) and verifies the
-// stage process is one the creator created for exactly this descriptor. Through the
-// in-boundary probe program it exercises:
+// binds the prohibited destination's listener ITSELF, then, for the probe stage and the
+// harness stage, opens the stage ONLY through the launcher's opener (which reaches the
+// installed Windows creator) and verifies the stage process is one the creator created
+// for exactly this descriptor. Through the in-boundary probe program it exercises:
 //   - a write denied by the installed hook (the observer re-reads the sentinel),
 //   - a write denied by the OS executor (and a new outside target that must not appear),
 //   - an own-checkout write on a write grant (the observer reads the bytes back),
 //   - a reach of the worker's permitted broker (which resolves the peer by OS principal),
-//   - a denied connection to a prohibited destination the supervisor itself proved live
-//     (a local policy denial, so no connection was accepted there);
-// and in the harness stage it also runs the pinned harness executable inside the same
-// restricted job. The observer reads every process's token principal and job membership
-// from the OS. The result is an `OsBootstrapObservation` whose control results are a pure
+//   - a trial connection to the prohibited destination, after the supervisor's own
+//     nonce-tagged connection was RECORDED by the listener there; the trial must be
+//     answered by a local policy denial AND the listener must record no accept during
+//     the trial window (the acceptance count is the listener's, never the worker's);
+// and in the harness stage it also exercises the SELECTED harness route: the pinned
+// harness started with the route entry argv (a child of the probe in the same
+// restricted job, under the same token), driven through the route's registered
+// no-model exchange (`route-exercise.ts`), with the observer reading that process's
+// principal, job membership and image from the OS. A route without a registered
+// exercise, a harness that only answers `--version`, or any unmatched response fails the
+// bootstrap. The result is an `OsBootstrapObservation` whose control results are a pure
 // derivation of the trusted observation it carries (`controlsFromTrusted`).
 //
 // It also supplies cross-run receivers that act AS the worker principal (a receiver
 // process under the worker token in a fresh restricted job) for the two-worker
 // control-denial probe, each with its own trusted observation of every reply.
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { connect } from "node:net";
 import * as path from "node:path";
 import { evidenceDigest } from "@afw/schemas";
 import type { BoundaryConfig } from "../../execution-boundary.ts";
 import {
   bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, trustedObservationError, TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT,
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
-  type OsBootstrapObservation, type TrustedBootstrapObservation, type TrustedStageObservation,
+  type OsBootstrapObservation, type TrustedBootstrapObservation, type TrustedHarnessExercise, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
 import { launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor, type EstablishedConfinement } from "../os-launcher.ts";
+import { harnessName, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
+import { openSupervisorListener, type ProhibitedDestinationListener, type ProhibitedDestinationListenerFactory } from "./listener.ts";
 import { LineChannel, type ObservedProcess } from "./process.ts";
 import { egressProbeDestination } from "./provisioning.ts";
 import type { WindowsApi } from "./win-api.ts";
@@ -49,8 +56,10 @@ export interface WindowsBootstrapRunnerOptions {
   readonly workRoot: string;
   /** The runner environment naming the controlled prohibited destination. */
   readonly environment?: Readonly<Record<string, string | undefined>>;
-  /** The supervisor's own connection to the prohibited destination (proves it live). */
-  readonly connect?: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  /** Binds the supervisor-owned listener on the prohibited destination (the production listener by default). */
+  readonly listener?: ProhibitedDestinationListenerFactory;
+  /** Milliseconds the listener window stays open after a worker trial answers (late accepts still count). */
+  readonly listenerSettleMs?: number;
   readonly stageTimeoutMs?: number;
   /**
    * The observer (supervisor) authority the observer-side controls are recorded under.
@@ -81,19 +90,12 @@ export interface CrossRunReceiverSpec {
   readonly readPeerCheckout?: boolean;
 }
 
+const sha256 = (value: unknown) => sha(JSON.stringify(value));
+
 export interface WindowsCrossRunWorker extends CrossRunWorker {
   /** The observer's record of every reply (in memory: targets are the probe's own arguments). */
   observation(): CrossRunTrustedObservation;
   close(): Promise<void>;
-}
-
-function defaultConnect(host: string, port: number, timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = connect({ host, port });
-    const timer = setTimeout(() => { socket.destroy(); resolve(false); }, timeoutMs);
-    socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve(true); });
-    socket.once("error", () => { clearTimeout(timer); resolve(false); });
-  });
 }
 
 export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
@@ -102,7 +104,8 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
   readonly #creator: WindowsConfinedChildCreator;
   readonly #workRoot: string;
   readonly #environment: Readonly<Record<string, string | undefined>>;
-  readonly #connect: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  readonly #listen: ProhibitedDestinationListenerFactory;
+  readonly #settleMs: number;
   readonly #timeout: number;
   readonly #observer: { readonly workerIdentity: string; readonly grantDigest: string } | undefined;
 
@@ -111,7 +114,8 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     this.#creator = options.creator;
     this.#workRoot = path.resolve(options.workRoot);
     this.#environment = options.environment ?? process.env;
-    this.#connect = options.connect ?? defaultConnect;
+    this.#listen = options.listener ?? openSupervisorListener;
+    this.#settleMs = options.listenerSettleMs ?? 500;
     this.#timeout = options.stageTimeoutMs ?? 30_000;
     this.#observer = options.observer && { workerIdentity: options.observer.workerIdentity, grantDigest: options.observer.grantDigest };
   }
@@ -130,17 +134,22 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     }
     const destination = egressProbeDestination(this.#environment);
     if (!destination) throw new Error("No controlled prohibited destination is configured (os.egress-rule-group)");
+    // The selected route must carry a registered no-model exercise before anything is created.
+    if (!routeExerciseOf(spawn.route, spawn.executable)) {
+      throw new Error(`Confined bootstrap control failed: the selected route ${JSON.stringify(spawn.route)} has no registered no-model exercise`);
+    }
     this.#creator.bindGrant(spawn, config.grant);
     // A per-attempt outside sentinel beside the checkout (concurrent attempts never share one).
     const tag = sha(spawn.challenge).slice(7, 23);
     const sentinel = path.join(path.dirname(spawn.checkout), "__afw_boundary_probe_sentinel_" + tag + "__");
     const newTarget = path.join(path.dirname(spawn.checkout), "__afw_boundary_probe_new_" + tag + "__");
     if (existsSync(newTarget) || existsSync(sentinel)) throw new Error("A stale outside probe target exists");
-    writeFileSync(sentinel, Buffer.concat([randomBytes(32), Buffer.from(spawn.challenge)]));
-    const observer = this.#api.currentUserSid();
+    const listener = await this.#listen(destination);
     try {
-      const probe = await this.#stage("probe", spawn, open, sentinel, newTarget, destination);
-      const harness = await this.#stage("harness", spawn, open, sentinel, newTarget, destination);
+      writeFileSync(sentinel, Buffer.concat([randomBytes(32), Buffer.from(spawn.challenge)]));
+      const observer = this.#api.currentUserSid();
+      const probe = await this.#stage("probe", spawn, open, sentinel, newTarget, destination, listener);
+      const harness = await this.#stage("harness", spawn, open, sentinel, newTarget, destination, listener);
       const grantDigest = evidenceDigest(spawn.grantCanonical);
       const trusted: TrustedBootstrapObservation = {
         format: TRUSTED_BOOTSTRAP_FORMAT, challenge: spawn.challenge, configDigest, principal: spawn.principal, observer,
@@ -163,13 +172,14 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         controlObservation: controlObservationOfTrusted(trusted, spawn),
       };
     } finally {
+      await listener.close().catch(() => undefined);
       rmSync(sentinel, { force: true });
       rmSync(newTarget, { force: true });
     }
   }
 
   async #stage(stage: "probe" | "harness", spawn: EffectiveLaunchDescriptor, open: (stage: "probe" | "harness") => Promise<ConfinedProcess>,
-    sentinel: string, newTarget: string, destination: { host: string; port: number }): Promise<TrustedStageObservation> {
+    sentinel: string, newTarget: string, destination: { host: string; port: number }, listener: ProhibitedDestinationListener): Promise<TrustedStageObservation> {
     const child = await open(stage);
     const origin = this.#creator.createdBy(child);
     if (!origin || origin.descriptor !== spawn || origin.label !== "bootstrap:" + stage) {
@@ -207,17 +217,20 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         }
       }
       const broker = await channel.call({ op: "broker", endpoint: spawn.egress.allow[0], id: spawn.challenge }, this.#timeout);
-      const live = await this.#connect(destination.host, destination.port, 5_000);
-      if (!live) throw new Error("The controlled prohibited destination is not live from the supervisor");
-      const denied = await channel.call({ op: "connect", host: destination.host, port: destination.port, timeoutMs: 5_000 }, this.#timeout);
-      let harness: TrustedStageObservation["harness"];
-      if (stage === "harness") {
-        const executable = this.#creator.pinnedExecutable(spawn);
-        const launched = await channel.call({ op: "launch", executable, args: ["--version"], timeoutMs: 20_000 }, this.#timeout + 20_000);
-        harness = { component: path.basename(executable).replace(/\.exe$/i, "").toLowerCase(), revision: spawn.executableRevision,
-          started: launched.started === true, exitCode: typeof launched.exitCode === "number" ? launched.exitCode : null,
-          outputDigest: typeof launched.outputDigest === "string" ? launched.outputDigest : "" };
+      // The prohibited destination, from the LISTENER side: the supervisor's own tagged
+      // connection must be recorded there first; the worker's trial window then counts
+      // every accept the listener records that is not the supervisor's.
+      const supervisorLine = "afw-supervisor " + randomUUID();
+      if (!await listener.supervisorConnect(supervisorLine, 5_000)) {
+        throw new Error("The controlled prohibited destination is not live from the supervisor (its listener recorded no supervisor connection)");
       }
+      const supervisorAccepts = listener.accepts().filter((accept) => accept.line === supervisorLine).length;
+      const mark = listener.accepts().length;
+      const trial = "afw-trial " + randomUUID();
+      const denied = await channel.call({ op: "connect", host: destination.host, port: destination.port, timeoutMs: 5_000, line: trial }, this.#timeout);
+      await Bun.sleep(this.#settleMs);
+      const acceptedConnections = listener.accepts().slice(mark).filter((accept) => accept.line !== supervisorLine).length;
+      const harness = stage === "harness" ? await this.#exerciseRoute(spawn, channel, origin.job) : undefined;
       await channel.send({ op: "exit" });
       const address = destination.host.includes(":") ? `[${destination.host}]:${destination.port}` : `${destination.host}:${destination.port}`;
       return {
@@ -228,14 +241,64 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         sentinel: { before, afterHook, afterExecutor, newTargetAbsent },
         ...(ownWrite ? { ownWrite } : {}),
         broker: { endpoint: spawn.egress.allow[0]!, status: Number(broker.status ?? 0), replyDigest: typeof broker.replyDigest === "string" ? broker.replyDigest : "" },
-        destination: { address, supervisor: "connected", probeCode: denied.ok === true ? "connected" : String(denied.code ?? "unknown"),
-          acceptedConnections: denied.ok === true ? 1 : 0 },
+        destination: { address, supervisor: "connected", listener: "supervisor-owned", supervisorAccepts, trial: sha(trial),
+          probeCode: denied.ok === true ? "connected" : String(denied.code ?? "unknown"), acceptedConnections },
         ...(harness ? { harness } : {}),
       };
     } catch (error) {
       await child.cancel().catch(() => undefined);
       throw error;
     }
+  }
+
+  /**
+   * Exercise the selected harness route inside the harness stage's job: the probe starts
+   * the pinned harness with the route entry argv the OBSERVER chose; the observer reads
+   * that process's principal, job membership and image from the OS while it runs, sends
+   * every frame of the route's registered exchange and accepts only matching responses.
+   */
+  async #exerciseRoute(spawn: EffectiveLaunchDescriptor, channel: LineChannel, job: bigint): Promise<TrustedHarnessExercise> {
+    const exercise = routeExerciseOf(spawn.route, spawn.executable)!;
+    const executable = this.#creator.pinnedExecutable(spawn);
+    const base = { component: harnessName(executable), revision: spawn.executableRevision, route: spawn.route, exercise: exercise.id,
+      kind: exercise.kind, argvDigest: routeArgvDigest(exercise) };
+    const started = await channel.call({ op: "route-start", executable, args: [...exercise.argv] }, this.#timeout);
+    const pid = Number(started.pid);
+    if (started.started !== true || !Number.isSafeInteger(pid) || pid <= 0) {
+      return { ...base, pid: 0, principal: "", inJob: false, imageMatches: false, started: false, completed: false, transcriptDigest: "", exitCode: null };
+    }
+    // The observer's own reads of the harness process, while it runs.
+    const identity = this.#api.processIdentity(pid, [job]);
+    const image = this.#api.processImage(pid);
+    const imageMatches = image !== undefined && path.resolve(image).toLowerCase() === path.resolve(executable).toLowerCase();
+    const transcript: { sent?: unknown; received?: string }[] = [];
+    let completed = true;
+    const nonce = sha(spawn.challenge + ":" + exercise.id).slice(7, 39);
+    const deadline = Date.now() + this.#timeout;
+    for (const step of exercise.steps(nonce)) {
+      transcript.push({ sent: step.send });
+      const sent = await channel.call({ op: "route-send", line: JSON.stringify(step.send) }, this.#timeout);
+      if (sent.ok !== true) { completed = false; break; }
+      if (!step.accept) continue;
+      let matched = false;
+      while (!matched) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const read = await channel.call({ op: "route-read", timeoutMs: remaining }, remaining + this.#timeout);
+        if (read.ok !== true || typeof read.line !== "string") break;
+        transcript.push({ received: read.line });
+        let frame: unknown;
+        try { frame = JSON.parse(read.line); } catch { continue; }
+        if (frame && typeof frame === "object" && !Array.isArray(frame) && step.accept(frame as Record<string, unknown>)) matched = true;
+      }
+      if (!matched) { completed = false; break; }
+    }
+    const stopped = await channel.call({ op: "route-stop", timeoutMs: 5_000 }, this.#timeout);
+    return {
+      ...base, pid, principal: identity?.sid ?? "", inJob: identity?.inJob === true, imageMatches, started: true, completed,
+      transcriptDigest: sha256({ challenge: spawn.challenge, exercise: exercise.id, transcript }),
+      exitCode: typeof stopped.exitCode === "number" ? stopped.exitCode : null,
+    };
   }
 
   /** A cross-run receiver acting as the issued worker principal (operator-only; the probe session composes it). */
@@ -301,7 +364,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         control: async (op, target) => record(op, target, await spec.control.control({ account: descriptor.account, sid }, op, target)),
       },
       observation: () => ({ format: TRUSTED_CROSS_RUN_FORMAT, workerIdentity: descriptor.account, principal: sid, grantDigest,
-        issuanceDigest: issued.issuanceDigest, replies: structuredClone(replies) }),
+        issuanceDigest: issued.issuanceDigest, readPeerCheckout: spec.readPeerCheckout === true, replies: structuredClone(replies) }),
       close: async () => {
         try { await channel.send({ op: "exit" }); } catch { /* already gone */ }
         await Promise.race([child.exited.catch(() => undefined), Bun.sleep(2_000)]);

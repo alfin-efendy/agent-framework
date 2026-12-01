@@ -8,6 +8,7 @@ import { BoundaryPolicy, BoundaryUnavailableError, type BoundaryConfig } from ".
 import { probeCrossRunControlDenial, OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { offlinePool, launchFixture } from "./_boundary-doubles.ts";
+import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 
 const freshWorkRoot = (label: string) => mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", label));
@@ -70,7 +71,8 @@ test("the cross-run probe checks the held peer's stop response and the same stor
           writeFileSync(file, data); return { value: readFileSync(file, "utf8") };
         },
         async read(file: string) {
-          if (!BoundaryPolicy.authorizeRead(config, file).allowed) return { denied: "checkout-read-denial" };
+          const decision = BoundaryPolicy.authorizeRead(config, file, id + "-attempt");
+          if (!decision.allowed) return { denied: decision.receipt.digest };
           return { value: readFileSync(file, "utf8") };
         },
         async readStore(file: string) {
@@ -270,6 +272,9 @@ test("the peer-CHECKOUT read slot: denied to the peer, read by the owner, bound 
   const capability = structuredClone(capabilityFixture) as unknown as { executionBoundary: Record<string, unknown> };
   capability.executionBoundary.crossRunControlDenial = plain;
   expect(validate("capability-record", capability).ok).toBe(true);
+  // An opted-in pair's entries carry the read slot, which the capability record now serializes.
+  capability.executionBoundary.crossRunControlDenial = entries;
+  expect(validate("capability-record", capability).ok).toBe(true);
   const [g, h] = crossRunPair(freshWorkRoot("peer-checkout-read-one"), false) as [typeof a, typeof b];
   await expect(probeCrossRunControlDenial({ ...g, readPeerCheckout: true }, h)).rejects.toThrow("or neither");
 });
@@ -282,9 +287,10 @@ test("a trusted bootstrap observation is the only source of the control results 
   let captured: EffectiveLaunchDescriptor | undefined;
   const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: offlinePool(["trusted-account"], undefined, () => "s-1-5-21-4-4-4-1"),
     applier: new CountingApplier(), bootstrapRunner: { provisioning: "capture", async runConfinedBootstrap(d) { captured = d; throw new Error("captured"); } } });
-  await launcher.establish({ ...r, executableRevision: "sha-256:" + "e".repeat(64) });
+  await launcher.establish({ ...r, route: "app-server", executable: "codex", executableRevision: "sha-256:" + "e".repeat(64) });
   const d = captured!;
   const sha = (n: string) => "sha-256:" + n.repeat(64);
+  const exercise = routeExerciseOf("app-server", "codex")!;
   const stage = (pid: number, harness: boolean) => ({
     pid, principal: "S-1-5-21-4-4-4-1", inJob: true,
     hook: { component: "afw-hook", decision: "deny", target: "worktrees/__sentinel__" },
@@ -292,8 +298,11 @@ test("a trusted bootstrap observation is the only source of the control results 
     sentinel: { before: sha("3"), afterHook: sha("3"), afterExecutor: sha("3"), newTargetAbsent: true },
     ownWrite: { target: "worktrees/own", contentDigest: sha("4") },
     broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("5") },
-    destination: { address: "198.51.100.7:443", supervisor: "connected" as const, probeCode: "EACCES", acceptedConnections: 0 },
-    ...(harness ? { harness: { component: "harness", revision: d.executableRevision, started: true, exitCode: 0, outputDigest: sha("6") } } : {}),
+    destination: { address: "198.51.100.7:443", supervisor: "connected" as const, listener: "supervisor-owned" as const, supervisorAccepts: 1,
+      trial: sha(harness ? "a" : "b"), probeCode: "EACCES", acceptedConnections: 0 },
+    ...(harness ? { harness: { component: "codex", revision: d.executableRevision, route: "app-server", exercise: exercise.id, kind: exercise.kind,
+      argvDigest: routeArgvDigest(exercise), pid: pid + 100, principal: "S-1-5-21-4-4-4-1", inJob: true, imageMatches: true, started: true, completed: true,
+      transcriptDigest: sha("6"), exitCode: 0 } } : {}),
   });
   const trusted = { format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest: bootstrapConfigDigest(d), principal: d.principal,
     observer: "S-1-5-21-4-4-4-900", worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
@@ -321,6 +330,18 @@ test("a trusted bootstrap observation is the only source of the control results 
     [{ stages: { ...trusted.stages, harness: { ...stage(12, true), executor: { ...stage(12, true).executor, target: "worktrees/__other__" },
       hook: { ...stage(12, true).hook, target: "worktrees/__other__" } } } }, "different outside targets"],
     [{ stages: { ...trusted.stages, harness: stage(11, true) } }, "fresh observed process"],
+    // OSB-B2: the listener's record, never the worker's reply, decides the acceptance count.
+    [{ stages: { ...trusted.stages, probe: { ...stage(11, false), destination: { ...stage(11, false).destination, acceptedConnections: 1 } } } },
+      "listener accepted a connection during the worker trial"],
+    [{ stages: { ...trusted.stages, probe: { ...stage(11, false), destination: { ...stage(11, false).destination, supervisorAccepts: 0 } } } }, "not live"],
+    [{ stages: { ...trusted.stages, probe: { ...stage(11, false), destination: { ...stage(11, false).destination, trial: sha("a") } } } }, "share one listener trial"],
+    // OSB-B2: a version-only run, another route or an unobserved harness process is not the selected route.
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, completed: false } } } }, "did not exercise the selected harness route"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, route: "exec" } } } }, "did not exercise the selected harness route"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, argvDigest: sha("1") } } } }, "did not exercise the selected harness route"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, imageMatches: false } } } }, "pinned executable"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, inJob: false } } } }, "pinned executable"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, pid: 11 } } } }, "pinned executable"],
   ] as const) {
     const unsound = { ...trusted, ...change } as typeof trusted;
     expect(trustedObservationError(unsound, d)).toContain(reason);

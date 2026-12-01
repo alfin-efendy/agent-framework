@@ -10,9 +10,10 @@
 import { dlopen, ptr, read, toArrayBuffer, type Pointer } from "bun:ffi";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { failWithCleanup, NativeFrame } from "./ffi-guards.ts";
 import {
   secretBuffer, windowsCommandLine, windowsEnvironmentBlock, WindowsApiError, WIN_ERROR, JOB_LIMIT, JOB_UI_RESTRICT_ALL,
-  type FileAce, type FirewallRule, type JobAccounting, type JobLimits, type LocalUserInfo, type PipePair, type ProcessSpec,
+  type FileAce, type FirewallPolicy, type FirewallRule, type JobAccounting, type JobLimits, type LocalUserInfo, type PipePair, type ProcessSpec,
   type SecretBuffer, type WindowsApi, type WinHandle,
 } from "./win-api.ts";
 
@@ -34,6 +35,34 @@ export function windowsApi(): WindowsApi {
   if (process.platform !== "win32") throw new WindowsApiError("platform", 50 /* ERROR_NOT_SUPPORTED */);
   if (process.arch !== "x64" && process.arch !== "arm64") throw new WindowsApiError("architecture", 50);
   return loaded ??= load();
+}
+
+/**
+ * Parse the active-store firewall query output into a `FirewallPolicy` (pure; the OS
+ * query above produces it). A missing or malformed field becomes the most restrictive
+ * reading for verification: an empty list (never `any`) and `enabled: false`.
+ */
+export function parseFirewallPolicy(stdout: string): FirewallPolicy {
+  const parsed = JSON.parse(stdout.trim() || "{}") as Record<string, unknown>;
+  const list = (value: unknown): string[] => (Array.isArray(value) ? value : value === undefined || value === null ? [] : [value])
+    .map((item) => String(item).toLowerCase());
+  const rows = (value: unknown) => (Array.isArray(value) ? value : value ? [value] : []) as Record<string, unknown>[];
+  const rule = (row: Record<string, unknown>): FirewallRule => ({
+    name: String(row.name ?? ""), enabled: String(row.enabled).toLowerCase() === "true",
+    direction: String(row.direction ?? "").toLowerCase(), action: String(row.action ?? "").toLowerCase(),
+    status: String(row.status ?? "").toLowerCase(),
+    profiles: String(row.profile ?? "").toLowerCase().split(",").map((p) => p.trim()).filter(Boolean),
+    localUser: String(row.localUser ?? ""), overrideBlockRules: String(row.override).toLowerCase() === "true",
+    remoteAddresses: list(row.remote), localAddresses: list(row.local), programs: list(row.program), packages: list(row.package),
+    services: list(row.service), interfaces: list(row.iface), interfaceTypes: list(row.itype), protocols: list(row.protocol),
+    localPorts: list(row.lport), remotePorts: list(row.rport), icmpTypes: list(row.icmp),
+  });
+  return {
+    store: String(parsed.store ?? ""),
+    profiles: rows(parsed.profiles).map((p) => ({ name: String(p.name ?? "").toLowerCase(), enabled: String(p.enabled).toLowerCase() === "true" })),
+    rules: rows(parsed.rules).filter(Boolean).map(rule),
+    overrides: rows(parsed.overrides).filter(Boolean).map(rule),
+  };
 }
 
 function load(): WindowsApi {
@@ -63,6 +92,7 @@ function load(): WindowsApi {
     PeekNamedPipe: { args: ["u64", "ptr", "u32", "ptr", "ptr", "ptr"], returns: "i32" },
     ReadFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    QueryFullProcessImageNameW: { args: ["u64", "u32", "ptr", "ptr"], returns: "i32" },
   });
   const { symbols: a } = dlopen("advapi32.dll", {
     OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
@@ -76,6 +106,7 @@ function load(): WindowsApi {
     ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
     ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
     GetSecurityDescriptorDacl: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+    GetSecurityDescriptorControl: { args: ["ptr", "ptr", "ptr"], returns: "i32" },
     CredReadW: { args: ["ptr", "u32", "u32", "ptr"], returns: "i32" },
     CredFree: { args: ["ptr"], returns: "void" },
     LogonUserW: { args: ["ptr", "ptr", "ptr", "u32", "u32", "ptr"], returns: "i32" },
@@ -97,6 +128,13 @@ function load(): WindowsApi {
   });
   const { symbols: ip } = dlopen("iphlpapi.dll", {
     GetExtendedTcpTable: { args: ["ptr", "ptr", "i32", "u32", "u32", "u32"], returns: "u32" },
+  });
+  const { symbols: z } = dlopen("authz.dll", {
+    AuthzInitializeResourceManager: { args: ["u32", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+    // The LUID identifier (8 bytes) is passed by value in one integer register on x64 and arm64.
+    AuthzInitializeContextFromToken: { args: ["u32", "u64", "u64", "ptr", "u64", "ptr", "ptr"], returns: "i32" },
+    AuthzAccessCheck: { args: ["u32", "u64", "ptr", "u64", "ptr", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    AuthzFreeContext: { args: ["u64"], returns: "i32" },
   });
 
   const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
@@ -153,17 +191,25 @@ function load(): WindowsApi {
     if (!a.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl), 1, out, null)) fail("ConvertStringSecurityDescriptorToSecurityDescriptorW");
     const descriptor = pointerAt(out);
     const present = new Int32Array(1), dacl = new Uint8Array(8), defaulted = new Int32Array(1);
-    if (!a.GetSecurityDescriptorDacl(descriptor, present, dacl, defaulted) || !present[0]) {
-      k.LocalFree(descriptor);
-      fail("GetSecurityDescriptorDacl");
-    }
+    // The last error is captured BEFORE LocalFree (which may overwrite it); a call that
+    // succeeded without a DACL has no meaningful last error and reports ERROR_INVALID_ACL.
+    if (!a.GetSecurityDescriptorDacl(descriptor, present, dacl, defaulted)) failWithCleanup("GetSecurityDescriptorDacl", k.GetLastError, () => k.LocalFree(descriptor));
+    if (!present[0]) failWithCleanup("GetSecurityDescriptorDacl", k.GetLastError, () => k.LocalFree(descriptor), 1336 /* ERROR_INVALID_ACL */);
     return { descriptor, dacl: pointerAt(dacl) };
   }
-  function namedDacl(path: string): { descriptor: Pointer; dacl: Pointer | 0 } {
+  function namedDacl(path: string, information = 4 /* DACL */): { descriptor: Pointer; dacl: Pointer | 0 } {
     const dacl = new Uint8Array(8), descriptor = new Uint8Array(8);
-    const status = a.GetNamedSecurityInfoW(wide(path), 1 /* SE_FILE_OBJECT */, 4 /* DACL */, null, null, dacl, null, descriptor);
+    const status = a.GetNamedSecurityInfoW(wide(path), 1 /* SE_FILE_OBJECT */, information, null, null, dacl, null, descriptor);
     if (status !== 0) fail("GetNamedSecurityInfoW", status);
     return { descriptor: pointerAt(descriptor), dacl: (read.ptr(ptr(dacl), 0) || 0) as Pointer | 0 };
+  }
+  let resourceManager: bigint | undefined;
+  /** One Authz resource manager for the process (no audit, no callbacks). */
+  function authzManager(): bigint {
+    if (resourceManager !== undefined) return resourceManager;
+    const out = new BigUint64Array(1);
+    if (!z.AuthzInitializeResourceManager(1 /* AUTHZ_RM_FLAG_NO_AUDIT */, null, null, null, null, out)) fail("AuthzInitializeResourceManager");
+    return resourceManager = out[0]!;
   }
   function acesOf(dacl: Pointer): { ace: FileAce; type: number; index: number }[] {
     const count = read.u16(dacl, 4);
@@ -374,10 +420,14 @@ function load(): WindowsApi {
       const size = new BigUint64Array(1);
       k.InitializeProcThreadAttributeList(null, 1, 0, size);
       if (!size[0] || size[0] > 4096n) fail("InitializeProcThreadAttributeList");
-      const list = new Uint8Array(Number(size[0]));
+      // The attribute list stores the ADDRESS of the handle list, and the startup block the
+      // addresses of the desktop name and the attribute list: the frame keeps every one of
+      // them reachable until CreateProcess and DeleteProcThreadAttributeList have returned.
+      const frame = new NativeFrame();
+      const list = frame.hold(new Uint8Array(Number(size[0])));
       if (!k.InitializeProcThreadAttributeList(list, 1, 0, size)) fail("InitializeProcThreadAttributeList");
       try {
-        const inherit = new BigUint64Array(handles);
+        const inherit = frame.hold(new BigUint64Array(handles));
         if (!k.UpdateProcThreadAttribute(list, 0, 0x20002n /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */, inherit, BigInt(inherit.byteLength), null, null)) {
           fail("UpdateProcThreadAttribute");
         }
@@ -385,12 +435,12 @@ function load(): WindowsApi {
         const startup = new Uint8Array(112);
         const view = new DataView(startup.buffer);
         view.setUint32(0, startup.length, true);
-        view.setBigUint64(16, BigInt(ptr(desktop)), true);
+        view.setBigUint64(16, frame.address(desktop), true);
         view.setUint32(60, 0x100 /* STARTF_USESTDHANDLES */, true);
         view.setBigUint64(80, spec.stdio[0], true);
         view.setBigUint64(88, spec.stdio[1], true);
         view.setBigUint64(96, spec.stdio[2], true);
-        view.setBigUint64(104, BigInt(ptr(list)), true);
+        view.setBigUint64(104, frame.address(list), true);
         // CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP.
         const flags = 0x4 | 0x400 | 0x08000000 | 0x80000 | 0x200 | (spec.breakawayFromParentJob ? 0x01000000 : 0);
         const application = wide(spec.application);
@@ -404,7 +454,10 @@ function load(): WindowsApi {
         if (!ok) fail(spec.token !== undefined ? "CreateProcessAsUserW" : "CreateProcessW");
         const result = new DataView(info.buffer);
         return { process: result.getBigUint64(0, true), thread: result.getBigUint64(8, true), pid: result.getUint32(16, true) };
-      } finally { k.DeleteProcThreadAttributeList(list); }
+      } finally {
+        k.DeleteProcThreadAttributeList(list);
+        frame.release();
+      }
     },
     resumeThread(thread) {
       if (k.ResumeThread(thread) === 0xffffffff) fail("ResumeThread");
@@ -451,11 +504,41 @@ function load(): WindowsApi {
       if (!k.CloseHandle(handle)) fail("CloseHandle");
     },
     fileAces(path) {
+      return api.fileSecurity(path).aces;
+    },
+    fileSecurity(path) {
       const { descriptor, dacl } = namedDacl(path);
       try {
-        if (!dacl) return [{ sid: "S-1-1-0", allow: true, mask: 0x1f01ff, flags: 0x3, inherited: false }]; // a NULL DACL grants everyone everything
-        return acesOf(dacl).map((entry) => entry.ace);
+        const control = new Uint16Array(1), revision = new Uint32Array(1);
+        if (!a.GetSecurityDescriptorControl(descriptor, control, revision)) fail("GetSecurityDescriptorControl");
+        const isProtected = (control[0]! & 0x1000 /* SE_DACL_PROTECTED */) !== 0;
+        // A NULL DACL grants everyone everything.
+        if (!dacl) return { protected: isProtected, aces: [{ sid: "S-1-1-0", allow: true, mask: 0x1f01ff, flags: 0x3, inherited: false }] };
+        return { protected: isProtected, aces: acesOf(dacl).map((entry) => entry.ace) };
       } finally { k.LocalFree(descriptor); }
+    },
+    effectiveAccess(path, token) {
+      const { descriptor } = namedDacl(path, 1 | 2 | 4 /* OWNER | GROUP | DACL */);
+      const frame = new NativeFrame();
+      const context = new BigUint64Array(1);
+      try {
+        if (!z.AuthzInitializeContextFromToken(0, token, authzManager(), null, 0n, null, context)) fail("AuthzInitializeContextFromToken");
+        try {
+          const request = new Uint8Array(40);
+          new DataView(request.buffer).setUint32(0, 0x02000000 /* MAXIMUM_ALLOWED */, true);
+          const granted = frame.hold(new Uint32Array(1)), error = frame.hold(new Uint32Array(1));
+          const reply = new Uint8Array(32);
+          const view = new DataView(reply.buffer);
+          view.setUint32(0, 1, true);
+          view.setBigUint64(8, frame.address(granted), true);
+          view.setBigUint64(24, frame.address(error), true);
+          if (!z.AuthzAccessCheck(0, context[0]!, request, 0n, descriptor, null, 0, reply, null)) fail("AuthzAccessCheck");
+          return granted[0]! >>> 0;
+        } finally { z.AuthzFreeContext(context[0]!); }
+      } finally {
+        frame.release();
+        k.LocalFree(descriptor);
+      }
     },
     setFileAce(path, sid, allow, mask) {
       const { descriptor, dacl } = namedDacl(path);
@@ -526,26 +609,37 @@ function load(): WindowsApi {
         return { sid, inJob: jobs.some((job) => api.inJob(handle, job)) };
       } finally { k.CloseHandle(handle); }
     },
-    firewallRules(group) {
+    processImage(pid) {
+      const handle = k.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+      if (!handle) return undefined;
+      try {
+        const buffer = new Uint8Array(32768 * 2), size = new Uint32Array([32768]);
+        if (!k.QueryFullProcessImageNameW(handle, 0, buffer, size)) fail("QueryFullProcessImageNameW");
+        return Buffer.from(buffer.subarray(0, size[0]! * 2)).toString("utf16le");
+      } finally { k.CloseHandle(handle); }
+    },
+    firewallPolicy(group) {
+      // The EFFECTIVE policy: every query reads the active store (the merged policy the OS
+      // enforces), each rule with every filter that can narrow its scope, the per-profile
+      // firewall state, and every active rule in any group that overrides block rules.
       const script = "$ErrorActionPreference='Stop';" +
-        "$r=@(Get-NetFirewallRule -Group $env:AFW_RULE_GROUP -ErrorAction SilentlyContinue);" +
-        "$o=@(foreach($x in $r){$s=$x|Get-NetFirewallSecurityFilter;$f=$x|Get-NetFirewallAddressFilter;" +
+        "function Get-AfwList($v){@($v|ForEach-Object{([string]$_).ToLowerInvariant()})};" +
+        "function Get-AfwRule($x){$a=$x|Get-NetFirewallAddressFilter;$s=$x|Get-NetFirewallSecurityFilter;$p=$x|Get-NetFirewallApplicationFilter;" +
+        "$v=$x|Get-NetFirewallServiceFilter;$i=$x|Get-NetFirewallInterfaceFilter;$t=$x|Get-NetFirewallInterfaceTypeFilter;$o=$x|Get-NetFirewallPortFilter;" +
         "[pscustomobject]@{name=[string]$x.Name;enabled=[string]$x.Enabled;direction=[string]$x.Direction;action=[string]$x.Action;" +
-        "localUser=[string]$s.LocalUser;remote=@($f.RemoteAddress|ForEach-Object{[string]$_})}});" +
-        "[Console]::Write((ConvertTo-Json -InputObject $o -Depth 4 -Compress))";
+        "status=[string]$x.PrimaryStatus;profile=[string]$x.Profile;localUser=[string]$s.LocalUser;override=[string]$s.OverrideBlockRules;" +
+        "remote=(Get-AfwList $a.RemoteAddress);local=(Get-AfwList $a.LocalAddress);program=(Get-AfwList $p.Program);package=(Get-AfwList $p.Package);service=(Get-AfwList $v.Service);" +
+        "iface=(Get-AfwList $i.InterfaceAlias);itype=(Get-AfwList $t.InterfaceType);protocol=(Get-AfwList $o.Protocol);lport=(Get-AfwList $o.LocalPort);rport=(Get-AfwList $o.RemotePort);icmp=(Get-AfwList $o.IcmpType)}};" +
+        "$f=@(Get-NetFirewallProfile -PolicyStore ActiveStore|ForEach-Object{[pscustomobject]@{name=([string]$_.Name).ToLowerInvariant();enabled=[string]$_.Enabled}});" +
+        "$r=@(Get-NetFirewallRule -PolicyStore ActiveStore -Group $env:AFW_RULE_GROUP -ErrorAction SilentlyContinue|ForEach-Object{Get-AfwRule $_});" +
+        "$b=@(Get-NetFirewallSecurityFilter -PolicyStore ActiveStore -All|Where-Object{$_.OverrideBlockRules}|Get-NetFirewallRule|ForEach-Object{Get-AfwRule $_});" +
+        "[Console]::Write((ConvertTo-Json -InputObject ([pscustomobject]@{store='active';profiles=$f;rules=$r;overrides=$b}) -Depth 6 -Compress))";
       const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-        windowsHide: true, timeout: 30_000, encoding: "utf8",
+        windowsHide: true, timeout: 60_000, encoding: "utf8",
         env: { SystemRoot: process.env.SystemRoot ?? "", PSModulePath: process.env.PSModulePath ?? "", AFW_RULE_GROUP: group },
       });
       if (result.status !== 0) fail("Get-NetFirewallRule", result.status ?? 1);
-      const parsed: unknown = JSON.parse(result.stdout?.trim() || "[]");
-      const rows = (Array.isArray(parsed) ? parsed : [parsed]) as { name?: string; enabled?: string; direction?: string; action?: string; localUser?: string; remote?: unknown }[];
-      return rows.filter(Boolean).map((row): FirewallRule => ({
-        name: String(row.name ?? ""), enabled: String(row.enabled).toLowerCase() === "true",
-        direction: String(row.direction ?? "").toLowerCase(), action: String(row.action ?? "").toLowerCase(),
-        localUser: String(row.localUser ?? ""),
-        remoteAddresses: (Array.isArray(row.remote) ? row.remote : row.remote === undefined ? [] : [row.remote]).map(String),
-      }));
+      return parseFirewallPolicy(result.stdout ?? "");
     },
   };
   return Object.freeze(api);

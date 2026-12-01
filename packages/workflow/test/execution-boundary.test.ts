@@ -140,9 +140,22 @@ describe("worker execution boundary (test double)", () => {
     const elsewhere = BoundaryPolicy.authorizeRead(config(), OUTSIDE + ".other", "attempt-1");
     const digests = [denied, other, peer, elsewhere].map((d) => (d.allowed ? "" : d.receipt.digest));
     expect(new Set(digests).size).toBe(4);
-    // A caller that binds no operation still gets a receipt (operation "").
-    const unbound = BoundaryPolicy.authorizeRead(config(), OUTSIDE);
-    expect(unbound.allowed ? undefined : unbound.receipt.operation).toBe("");
+    // OSB-M4: a read decision without an operation is refused (no unbound receipt exists).
+    expect(() => BoundaryPolicy.authorizeRead(config(), OUTSIDE, undefined as unknown as string)).toThrow("bound to the operation");
+    expect(() => BoundaryPolicy.authorizeRead(config(), OUTSIDE, "")).toThrow("bound to the operation");
+    expect(() => BoundaryPolicy.authorizeRead(config(), OUTSIDE, "  ")).toThrow("bound to the operation");
+  });
+
+  test("a read receipt replayed under another operation, worker or target fails verification", () => {
+    const denied = BoundaryPolicy.authorizeRead(config(), OUTSIDE, "attempt-1");
+    if (denied.allowed) throw new Error("expected a denial");
+    expect(BoundaryPolicy.verifyReadReceipt(config(), OUTSIDE, "attempt-1", denied.receipt)).toBe(true);
+    expect(BoundaryPolicy.verifyReadReceipt(config(), OUTSIDE, "attempt-2", denied.receipt)).toBe(false);
+    expect(BoundaryPolicy.verifyReadReceipt(config(), OUTSIDE, "attempt-2", { ...denied.receipt, operation: "attempt-2" })).toBe(false);
+    expect(BoundaryPolicy.verifyReadReceipt({ ...config(), workerAccount: "afw-peer" }, OUTSIDE, "attempt-1", denied.receipt)).toBe(false);
+    expect(BoundaryPolicy.verifyReadReceipt(config(), OUTSIDE + ".other", "attempt-1", denied.receipt)).toBe(false);
+    expect(BoundaryPolicy.verifyReadReceipt(config(), OUTSIDE, "", denied.receipt)).toBe(false);
+    expect(BoundaryPolicy.verifyReadReceipt(config(), path.join(WT, "src", "a.ts"), "attempt-1", denied.receipt)).toBe(false);
   });
 
   test("brokered callbacks are the agent callback and the scoped result tool", () => {
@@ -738,8 +751,10 @@ describe("the real OS execution-boundary launcher refuses fail-closed when unpro
     });
     expect(outcome.established).toBe(false);
     if (!outcome.established) {
+      // Exactly the provisioning item id; the remediation stays in the reason.
       expect(outcome.prerequisite).toBe(NON_WINDOWS_BACKEND_PREREQUISITE);
-      expect(outcome.prerequisite).toContain("OUT of the Phase-1 exit gate");
+      expect(outcome.prerequisite).toBe("os.windows-host");
+      expect(outcome.reason).toContain("OUT of the Phase-1 exit gate");
     }
   });
 
@@ -1066,6 +1081,6 @@ describe("Wave 3 launch evidence and resource ownership", () => {
     const launcher = new OsBoundaryLauncher({ platform: "linux" });
     const transport = new RealClaudeTransport("claude", { launcher });
     const req = { confinement: { osEnforced: true } } as DispatchRequest;
-    await expect(transport.run([], req)).rejects.toThrow(/non-Windows|Linux/);
+    await expect(transport.run([], req)).rejects.toThrow(/os.windows-host/);
   });
 });

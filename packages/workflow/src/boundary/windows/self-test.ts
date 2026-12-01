@@ -47,11 +47,16 @@ const CHILD = [
   "await Bun.sleep(600000);",
 ].join("\n");
 
-/** Run the self-test (Windows only; elsewhere it reports the `os.windows-host` refusal and never touches the OS). */
-export async function runSamePrincipalMechanismSelfTest(apiOf: () => WindowsApi = windowsApi): Promise<SamePrincipalSelfTest> {
+/**
+ * Run the self-test (Windows only; elsewhere it reports the `os.windows-host` refusal and
+ * never touches the OS). `platform` exists so the decision logic can be exercised over a
+ * recording shim; the real run always uses this process's platform and the real API.
+ */
+export async function runSamePrincipalMechanismSelfTest(apiOf: () => WindowsApi = windowsApi,
+  platform: string = process.platform): Promise<SamePrincipalSelfTest> {
   const empty = { limits: false, uiRestrictions: false as boolean | "nested", suspendedBeforeAssignment: false, assignmentConfirmed: false,
     childSawJob: false, breakawayRefused: false, accounting: { totalProcesses: 0, activeProcesses: 0 }, killOnClose: false };
-  if (process.platform !== "win32") return { kind: "deliverable", confinement: "same-principal", passed: false, reason: "os.windows-host", steps: empty };
+  if (platform !== "win32") return { kind: "deliverable", confinement: "same-principal", passed: false, reason: "os.windows-host", steps: empty };
   const api = apiOf();
   const steps = { ...empty };
   let job: WinHandle | undefined;
@@ -106,7 +111,13 @@ export async function runSamePrincipalMechanismSelfTest(apiOf: () => WindowsApi 
     steps.accounting = { totalProcesses: accounting.totalProcesses, activeProcesses: accounting.activeProcesses };
     api.closeHandle(job);
     job = undefined;
-    const settled = await Promise.race([child.exited.then(() => true, () => true), Bun.sleep(10_000).then(() => false)]);
+    // Kill-on-close needs AFFIRMATIVE native exit evidence: `exited` resolves only with
+    // the exit code the OS reported for the process. A failed exit query (a rejection)
+    // or no exit within the window is NOT a kill.
+    const settled = await Promise.race([
+      child.exited.then((code) => Number.isSafeInteger(code), () => false),
+      Bun.sleep(10_000).then(() => false),
+    ]);
     steps.killOnClose = settled;
     const passed = steps.limits && steps.suspendedBeforeAssignment && steps.assignmentConfirmed && steps.childSawJob && steps.breakawayRefused &&
       steps.accounting.activeProcesses >= 1 && steps.accounting.totalProcesses >= 1 && steps.killOnClose;

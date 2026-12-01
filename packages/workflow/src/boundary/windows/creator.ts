@@ -4,12 +4,13 @@
 //
 // For one issued worker (the launcher's frozen descriptor) it:
 //   1. applies the confinement envelope (the applier: checkout DACL for the worker SID,
-//      verified per-SID egress rules);
+//      the verified effective egress policy);
 //   2. resolves the worker's logon secret BY REFERENCE from the runner's OS credential
 //      store, logs the worker account on, and wipes the secret immediately — the secret
 //      never enters a string, the tree, a journal, argv, a log or an error;
-//   3. requires the token's user to be EXACTLY the issued principal, and sets its
-//      default DACL so the observer can query every process the worker creates;
+//   3. requires the token's user to be EXACTLY the issued principal, sets its default
+//      DACL so the observer can query every process the worker creates, and has the
+//      applier verify the EFFECTIVE rights the OS grants that very token;
 //   4. per launch: creates a FRESH Job Object (kill-on-close, breakaway never allowed,
 //      an active-process limit, every UI restriction) and verifies its limits; creates
 //      the pinned executable SUSPENDED under the worker token with exactly three
@@ -17,7 +18,15 @@
 //      its working directory; assigns it to the job; resumes it ONLY after the
 //      assignment is confirmed by the OS.
 // Every failure maps to a thrown error (the launcher reports `failed`, never
-// `unsupported`), and every handle created before the failure is closed.
+// `unsupported`).
+//
+// Cleanup never loses worker state. A worker's session is deleted ONLY once every one
+// of its jobs is observed EMPTY by the OS and closed, every created child that never
+// reached its job is confirmed EXITED, every grant is revoked and verified, the broker
+// lease is released and the token is closed. Until then the session stays recorded
+// (quarantined: no new child can be created) with the handles it still needs, every
+// `releaseWorker` retries exactly what is left and throws, and the identity lease is
+// kept (the principal can never be leased again while state survives).
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -58,6 +67,8 @@ export interface WindowsCreatorOptions {
   readonly credentialRef?: (account: string) => string;
   /** The probe program and the installed hook adapter to stage into each worker home. */
   readonly sources?: { readonly probe: string; readonly hookAdapter: string; readonly hookCore: string };
+  /** Milliseconds a cleanup waits for a terminated job or child to be observed gone. */
+  readonly quiesceTimeoutMs?: number;
 }
 
 /** The files staged into one worker home. */
@@ -74,14 +85,31 @@ interface LiveJob {
   process?: ObservedProcess;
   closed: boolean;
 }
+/** A created child that never (confirmably) reached its job and whose exit is not yet confirmed. */
+interface Orphan {
+  readonly process: WinHandle;
+  readonly handles: WinHandle[];
+}
 interface Session {
   readonly descriptor: EffectiveLaunchDescriptor;
-  readonly token: WinHandle;
-  readonly staged: StagedProbe;
+  token?: WinHandle;
+  staged?: StagedProbe;
   readonly jobs: Map<string, LiveJob>;
+  readonly orphans: Orphan[];
+  /** True once release began (or setup failed): no new child is ever created. */
   released: boolean;
+  /** True while the applier may hold grants for this descriptor. */
+  applied: boolean;
   releaseBroker?: () => void;
   receivers: number;
+}
+
+/** What remains of a worker's OS state (the fence observer's quiescence input). */
+export interface WorkerResidue {
+  /** The worker's jobs not yet closed. */
+  readonly jobs: readonly WinHandle[];
+  /** Created children that never confirmably reached a job and are not confirmed exited. */
+  readonly orphans: number;
 }
 
 const OPEN_LABEL = "open";
@@ -111,7 +139,10 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
   readonly #digest: (file: string) => string;
   readonly #credentialRef: (account: string) => string;
   readonly #sources: { readonly probe: string; readonly hookAdapter: string; readonly hookCore: string };
+  readonly #quiesceMs: number;
   readonly #sessions = new Map<EffectiveLaunchDescriptor, Session>();
+  /** Descriptors whose session was fully released (verified): never reused, and known clean. */
+  readonly #retired = new WeakSet<EffectiveLaunchDescriptor>();
   readonly #grants = new WeakMap<EffectiveLaunchDescriptor, Grant>();
   readonly #own = new WeakMap<ConfinedProcess, { readonly descriptor: EffectiveLaunchDescriptor; readonly label: string; readonly job: WinHandle }>();
   readonly #digests = new Map<string, { key: string; digest: string }>();
@@ -128,6 +159,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     this.#digest = options.digestFile ?? defaultDigest;
     this.#credentialRef = options.credentialRef ?? workerCredentialRef;
     this.#sources = options.sources ?? defaultProbeSources();
+    this.#quiesceMs = options.quiesceTimeoutMs ?? 5_000;
   }
 
   // ---- the launcher's interface ------------------------------------------------
@@ -143,12 +175,13 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     if (stage !== "probe" && stage !== "harness") throw new Error("Unknown bootstrap stage");
     const session = this.#session(descriptor);
     if (session.jobs.has(stageLabel(stage))) throw new Error("The bootstrap stage was already created");
-    return this.#spawn(session, stageLabel(stage), this.#runtime, [this.#runtime, session.staged.probe, stage]);
+    return this.#spawn(session, stageLabel(stage), this.#runtime, [this.#runtime, session.staged!.probe, stage]);
   }
 
   async finishBootstrap(descriptor: EffectiveLaunchDescriptor): Promise<boolean> {
     const session = this.#sessions.get(descriptor);
     if (!session) return true;
+    if (session.orphans.length > 0) return false;
     let clean = true;
     for (const stage of ["probe", "harness"] as const) {
       const job = session.jobs.get(stageLabel(stage));
@@ -178,7 +211,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
 
   /** The files staged into an issued worker's home. */
   staged(descriptor: EffectiveLaunchDescriptor): StagedProbe {
-    return this.#session(descriptor).staged;
+    return this.#session(descriptor).staged!;
   }
 
   /** The digest of the pinned runtime the probe runs under. */
@@ -201,7 +234,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
   async receiver(descriptor: EffectiveLaunchDescriptor): Promise<ObservedProcess> {
     const session = this.#session(descriptor);
     const label = "receiver:" + ++session.receivers;
-    return this.#spawn(session, label, this.#runtime, [this.#runtime, session.staged.probe, "receiver"]);
+    return this.#spawn(session, label, this.#runtime, [this.#runtime, session.staged!.probe, "receiver"]);
   }
 
   /** The live job of the worker's created child for an assignment (the fence observer reads it). */
@@ -220,12 +253,30 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return session && !session.released ? [...session.jobs.values()].filter((job) => !job.closed).map((job) => job.handle) : [];
   }
 
-  /** Revoke everything held for a released worker lease: kill every job, revoke the grants, close the token. */
+  /** Every job not yet closed and every unconfirmed orphan of an issued worker, released or not. */
+  residue(descriptor: EffectiveLaunchDescriptor): WorkerResidue {
+    const session = this.#sessions.get(descriptor);
+    if (!session) return { jobs: [], orphans: 0 };
+    return { jobs: [...session.jobs.values()].filter((job) => !job.closed).map((job) => job.handle), orphans: session.orphans.length };
+  }
+
+  /** Whether any OS state of a worker is still recorded (a quarantined session included). */
+  holds(workerId: string): boolean {
+    for (const descriptor of this.#sessions.keys()) if (descriptor.workerId === workerId) return true;
+    return false;
+  }
+
+  /**
+   * Revoke everything held for a worker lease: every job terminated and observed EMPTY
+   * then closed, every orphan confirmed exited, the grants revoked and verified, the
+   * broker lease released and the token closed. It retries whatever a previous attempt
+   * left and throws while anything remains, so the lease is never released early.
+   */
   releaseWorker(workerId: string): void {
     const failures: unknown[] = [];
-    for (const [descriptor, session] of this.#sessions) {
-      if (descriptor.workerId !== workerId || session.released) continue;
-      failures.push(...this.#release(descriptor, session));
+    for (const session of [...this.#sessions.values()]) {
+      if (session.descriptor.workerId !== workerId) continue;
+      failures.push(...this.#cleanup(session));
     }
     if (failures.length) throw new Error("Releasing the worker failed: " + (failures[0] as Error).message);
   }
@@ -236,11 +287,12 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * ever created and every remaining job (bootstrap stages, receivers) is observed EMPTY
    * by the OS; it then revokes the grants and closes the token. It never yields a fence
    * witness (there is no work child to fence) and returns false — keeping the lease —
-   * when either condition does not hold.
+   * when a condition does not hold, when any cleanup step fails, or when this creator
+   * never issued the descriptor (an unknown worker is not a clean one).
    */
   releaseUnopened(descriptor: EffectiveLaunchDescriptor): boolean {
     const session = this.#sessions.get(descriptor);
-    if (!session || session.released) return true;
+    if (!session) return this.#retired.has(descriptor);
     if (session.jobs.has(OPEN_LABEL)) return false;
     try {
       for (const job of session.jobs.values()) {
@@ -249,23 +301,72 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     } catch {
       return false;
     }
-    return this.#release(descriptor, session).length === 0;
+    return this.#cleanup(session).length === 0;
   }
 
-  #release(descriptor: EffectiveLaunchDescriptor, session: Session): unknown[] {
+  /**
+   * One idempotent cleanup pass over a session. Every step runs (each is strictly more
+   * restrictive on its own); a step that fails leaves its state recorded for the next
+   * pass, and the session is deleted only when nothing is left.
+   */
+  #cleanup(session: Session): unknown[] {
+    const api = this.#api;
     const failures: unknown[] = [];
     session.released = true;
     for (const job of session.jobs.values()) {
       if (job.closed) continue;
-      try { this.#api.terminateJob(job.handle, 1); } catch { /* already ended */ }
-      try { this.#api.closeHandle(job.handle); } catch (error) { failures.push(error); }
-      job.closed = true;
+      try { this.#quiesceJob(job.handle); } catch (error) { failures.push(error); continue; }
+      try { api.closeHandle(job.handle); job.closed = true; } catch (error) { failures.push(error); }
     }
-    try { session.releaseBroker?.(); } catch (error) { failures.push(error); }
-    try { this.#applier.release(descriptor); } catch (error) { failures.push(error); }
-    try { this.#api.closeHandle(session.token); } catch (error) { failures.push(error); }
-    this.#sessions.delete(descriptor);
+    for (const orphan of [...session.orphans]) {
+      if (!this.#terminateConfirmed(orphan.process)) { failures.push(new Error("A created worker child could not be confirmed exited")); continue; }
+      const remaining: WinHandle[] = [];
+      for (const handle of orphan.handles) { try { api.closeHandle(handle); } catch (error) { remaining.push(handle); failures.push(error); } }
+      if (remaining.length === 0) session.orphans.splice(session.orphans.indexOf(orphan), 1);
+      else orphan.handles.splice(0, orphan.handles.length, ...remaining);
+    }
+    if (session.releaseBroker) {
+      try { session.releaseBroker(); delete session.releaseBroker; } catch (error) { failures.push(error); }
+    }
+    if (session.applied) {
+      try { this.#applier.release(session.descriptor); session.applied = false; } catch (error) { failures.push(error); }
+    }
+    if (session.token !== undefined) {
+      try { api.closeHandle(session.token); delete session.token; } catch (error) { failures.push(error); }
+    }
+    if (failures.length === 0) {
+      this.#sessions.delete(session.descriptor);
+      this.#retired.add(session.descriptor);
+    }
     return failures;
+  }
+
+  /** Terminate a job when it has live processes and wait until the OS reports it EMPTY (throws otherwise). */
+  #quiesceJob(job: WinHandle): void {
+    const api = this.#api;
+    if (api.jobAccounting(job).activeProcesses > 0) api.terminateJob(job, 1);
+    const deadline = Date.now() + this.#quiesceMs;
+    while (api.jobAccounting(job).activeProcesses > 0) {
+      if (Date.now() > deadline) throw new Error("The worker job was not observed empty after termination");
+      Bun.sleepSync(10);
+    }
+  }
+
+  /** Terminate a process outside any job and confirm its exit through the OS (false when it cannot be confirmed). */
+  #terminateConfirmed(process: WinHandle): boolean {
+    const api = this.#api;
+    try {
+      if (api.exitCode(process) !== undefined) return true;
+      api.terminateProcess(process, 1);
+      const deadline = Date.now() + this.#quiesceMs;
+      while (api.exitCode(process) === undefined) {
+        if (Date.now() > deadline) return false;
+        Bun.sleepSync(10);
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ---- internals -----------------------------------------------------------------
@@ -286,35 +387,39 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
       if (existing.released) throw new Error("The worker lease was released");
       return existing;
     }
+    if (this.#retired.has(descriptor)) throw new Error("The worker lease was released");
     if (descriptor.osEnforced !== true || descriptor.breakaway !== "disabled" || descriptor.egress?.mode !== "default-deny" ||
         descriptor.egress.allow.length !== 1 || !path.isAbsolute(descriptor.checkout) || !descriptor.profile ||
         descriptor.profile.environment.HOME !== descriptor.profile.directory || !Object.isFrozen(descriptor)) {
       throw new Error("The launch descriptor is not a complete, frozen, OS-enforced issuance");
     }
     const api = this.#api;
-    this.#applier.apply(descriptor);
-    let token: WinHandle | undefined;
+    // Recorded FIRST: a failure anywhere below leaves a quarantined session whose
+    // remaining state (grants, token) every later release retries until it is clean.
+    const session: Session = { descriptor, jobs: new Map(), orphans: [], released: false, applied: true, receivers: 0 };
+    this.#sessions.set(descriptor, session);
     try {
+      this.#applier.apply(descriptor);
       api.enablePrivileges(CREATION_PRIVILEGES);
       const secret = api.readCredential(this.#credentialRef(descriptor.account));
-      try { token = api.logonWorker(descriptor.account, secret); }
+      try { session.token = api.logonWorker(descriptor.account, secret); }
       finally { secret.wipe(); }
+      const token = session.token;
       const sid = api.tokenUserSid(token);
       if (sid.toUpperCase() !== descriptor.principal.toUpperCase()) throw new Error("The logged-on worker token is not the issued principal");
       api.setTokenDefaultAccess(token, [sid, "SY", api.currentUserSid()]);
-      const staged = this.#stage(descriptor);
-      const session: Session = { descriptor, token, staged, jobs: new Map(), released: false, receivers: 0 };
+      // The effective rights the OS grants THIS token: own checkout and home only.
+      this.#applier.verifyEffective(descriptor, token);
+      session.staged = this.#stage(descriptor);
       const grant = this.#grants.get(descriptor);
       if (grant && this.#brokers) {
         const { workerId, stepId, assignment } = descriptor;
         session.releaseBroker = this.#brokers.lease(sid, { workerId, runId: assignment.runId, stepId, attemptId: assignment.attemptId, grant },
           () => this.liveJobs(descriptor));
       }
-      this.#sessions.set(descriptor, session);
       return session;
     } catch (error) {
-      if (token !== undefined) { try { api.closeHandle(token); } catch { /* best effort */ } }
-      try { this.#applier.release(descriptor); } catch { /* the original failure is reported */ }
+      this.#cleanup(session); // a failed step stays recorded; the original failure is reported
       throw error;
     }
   }
@@ -358,14 +463,16 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
 
   #spawn(session: Session, label: string, application: string, argv: readonly string[]): ObservedProcess {
     const api = this.#api;
+    if (session.released || session.token === undefined) throw new Error("The worker lease was released");
     const opened: WinHandle[] = [];
-    const close = (handle: WinHandle) => {
+    const forget = (handle: WinHandle) => {
       const index = opened.indexOf(handle);
       if (index >= 0) opened.splice(index, 1);
-      api.closeHandle(handle);
     };
+    const close = (handle: WinHandle) => { forget(handle); api.closeHandle(handle); };
     let job: WinHandle | undefined;
-    let suspended: WinHandle | undefined;
+    let created: { process: WinHandle; thread: WinHandle; pid: number } | undefined;
+    let live: LiveJob | undefined;
     try {
       job = api.createJob();
       opened.push(job);
@@ -382,31 +489,44 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
       opened.push(stdout.parent, stdout.child);
       const stderr = api.createPipe(false);
       opened.push(stderr.parent, stderr.child);
-      const created = api.createProcess({
+      created = api.createProcess({
         token: session.token, application, argv, environment: this.#workerEnvironment(session.descriptor), cwd: session.descriptor.checkout,
         stdio: [stdin.child, stdout.child, stderr.child], breakawayFromParentJob: api.selfInJob(),
       });
       opened.push(created.process, created.thread);
-      suspended = created.process;
       close(stdin.child);
       close(stdout.child);
       close(stderr.child);
       api.assignToJob(job, created.process);
       if (!api.inJob(created.process, job)) throw new Error("The OS did not confirm the job assignment");
-      api.resumeThread(created.thread);
-      suspended = undefined;
-      close(created.thread);
-      const live: LiveJob = { handle: job, closed: false };
+      // From here the job holds the child: the job is recorded BEFORE the child runs, so
+      // no later failure can lose it.
+      live = { handle: job, closed: false };
       session.jobs.set(label, live);
+      forget(job);
+      api.resumeThread(created.thread);
+      close(created.thread);
       const child = confinedProcess(api, { process: created.process, pid: created.pid, stdin: stdin.parent, stdout: stdout.parent, stderr: stderr.parent, job });
       live.process = child;
       this.#own.set(child, { descriptor: session.descriptor, label, job });
       opened.length = 0; // ownership moved to the job record and the process wrapper
       return child;
     } catch (error) {
-      // A created child that never resumed is terminated before its handles close; a
-      // child already in the job dies with the job handle (kill-on-close).
-      if (suspended !== undefined) { try { api.terminateProcess(suspended, 1); } catch { /* the job close below ends it */ } }
+      if (created !== undefined && live === undefined) {
+        // The child never confirmably reached its job: it is terminated and its exit is
+        // confirmed by the OS before any of its handles close. When that cannot be
+        // confirmed, the process and thread handles are RETAINED as an orphan of the
+        // session, which then cannot be released until a later pass confirms the exit.
+        if (!this.#terminateConfirmed(created.process)) {
+          forget(created.process);
+          forget(created.thread);
+          session.orphans.push({ process: created.process, handles: [created.thread, created.process] });
+        }
+      } else if (live !== undefined) {
+        // In the job: end the whole job (terminated, observed empty, closed). When that
+        // fails the job stays recorded and the release path retries it.
+        try { this.#quiesceJob(live.handle); api.closeHandle(live.handle); live.closed = true; } catch { /* stays recorded */ }
+      }
       for (const handle of opened.reverse()) { try { api.closeHandle(handle); } catch { /* best effort */ } }
       throw error;
     }

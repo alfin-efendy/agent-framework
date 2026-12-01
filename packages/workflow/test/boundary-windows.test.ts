@@ -11,7 +11,7 @@
 // prerequisite.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -36,10 +36,13 @@ import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts"
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
 import { revokingIdentitySource } from "../src/boundary/windows/identity.ts";
 import { createWindowsBoundary, runSamePrincipalMechanismSelfTest } from "../src/boundary/windows/index.ts";
+import { composeWindowsBoundary } from "../src/boundary/windows/composition.ts";
 import { workerCredentialRef } from "../src/boundary/windows/provisioning.ts";
 import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts";
+import { failWithCleanup, NativeFrame } from "../src/boundary/windows/ffi-guards.ts";
+import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
-import { FakeWindowsApi, launchFixture, offlinePool, probeProgram, type ProbeScenario } from "./_boundary-doubles.ts";
+import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, launchFixture, offlinePool, probeProgram, type ProbeScenario } from "./_boundary-doubles.ts";
 
 const RUN = randomUUID().slice(0, 8);
 const PINNED = "sha-256:" + "e".repeat(64);
@@ -56,6 +59,10 @@ interface Rig {
   readonly fence: JobObjectFenceObserver;
   readonly launcher: OsBoundaryLauncher;
   readonly sids: readonly string[];
+  readonly pool: ReturnType<typeof offlinePool>;
+  readonly identity: WorkerIdentitySource;
+  /** The supervisor-owned listener of the most recent bootstrap. */
+  listener?: FakeListener;
 }
 
 function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[] } = {}): Rig {
@@ -68,29 +75,32 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
     api.accounts.set(account, sids[i]!);
     api.credentials.set(workerCredentialRef(account), account);
   });
-  api.firewall = sids.map((sid) => ({ name: sid, enabled: true, direction: "outbound", action: "block", localUser: `O:LSD:(A;;CC;;;${sid})`, remoteAddresses: ["Any"] }));
-  api.program = () => probeProgram(options.scenario);
+  api.firewall = firewallPolicyOf(sids);
+  api.program = () => probeProgram(options.scenario, api);
   const applier = new WindowsConfinementApplier({ api, workRoot: root });
   const brokers = new WindowsBrokerPrincipalResolver(api);
   const creator = new WindowsConfinedChildCreator({ api, applier, brokerPrincipals: brokers,
     environment: { PATH: "system-path", SystemRoot: "system-root", AFW_TEST_PROVIDER_KEY: "never-inherited" },
-    digestFile: () => PINNED, resolveExecutable: () => process.execPath });
+    digestFile: () => PINNED, resolveExecutable: () => process.execPath, quiesceTimeoutMs: 100 });
+  const holder: { listener?: FakeListener } = {};
   const runner = new WindowsBootstrapRunner({ api, creator, workRoot: root, environment: { AFW_EGRESS_PROBE_DESTINATION: DESTINATION },
-    connect: async () => options.live ?? true, stageTimeoutMs: 5_000 });
-  const fence = new JobObjectFenceObserver(api, creator, applier);
+    listener: async () => (holder.listener = new FakeListener(options.live ?? true)), listenerSettleMs: 0, stageTimeoutMs: 5_000 });
+  const fence = new JobObjectFenceObserver(api, creator, applier, { quiesceTimeoutMs: 100 });
   const pool = offlinePool(accounts, root, (account) => api.accounts.get(account)!);
-  const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: revokingIdentitySource(pool, (id) => creator.releaseWorker(id)),
-    applier, bootstrapRunner: runner, fenceObserver: fence });
+  const identity = revokingIdentitySource(pool, (id) => creator.releaseWorker(id));
+  const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence });
   installConfinedChildCreator(launcher, creator);
-  return { root, api, applier, brokers, creator, runner, fence, launcher, sids };
+  const r: Rig = { root, api, applier, brokers, creator, runner, fence, launcher, sids, pool, identity };
+  Object.defineProperty(r, "listener", { get: () => holder.listener });
+  return r;
 }
 
-function request(r: Rig, tag: string, grant: Grant = workspaceWriteGrant()) {
+function request(r: Rig, tag: string, grant: Grant = workspaceWriteGrant(), route = "app-server", executable = "codex") {
   const checkout = path.join(r.root, "worktrees", `run-${tag}`);
   mkdirSync(checkout, { recursive: true });
   const fixture = launchFixture(`w-${RUN}-${tag}-${++unique}`, { grant, workerAccount: "requested", worktreePath: checkout,
     brokerEndpoint: "127.0.0.1:1", jobObject: "afw-job-" + tag });
-  return { ...fixture, executableRevision: PINNED, route: "stream", challenge: evidenceDigest({ outer: tag, RUN }) };
+  return { ...fixture, executable, executableRevision: PINNED, route, challenge: evidenceDigest({ outer: tag, RUN }) };
 }
 
 async function establish(r: Rig, tag: string, grant?: Grant): Promise<EstablishedConfinement> {
@@ -108,18 +118,28 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     const outcome = await establish(r, "order");
     const calls = r.api.calls;
     // The session: envelope first, then the logon by reference, the principal check and the observer's default access.
-    const session = ["firewallRules", "enablePrivileges", "readCredential", "logonWorker", "tokenUserSid", "currentUserSid", "setTokenDefaultAccess"];
+    const session = ["firewallPolicy", "enablePrivileges", "readCredential", "logonWorker", "tokenUserSid", "currentUserSid", "setTokenDefaultAccess", "effectiveAccess"];
     let at = 0;
     for (const name of session) { at = indexAfter(calls, name, at); expect(at).toBeGreaterThanOrEqual(0); }
     expect(calls.indexOf("setFileAce")).toBeLessThan(calls.indexOf("logonWorker"));
+    // The effective rights of the logged-on token are verified before any child exists.
+    expect(calls.indexOf("effectiveAccess")).toBeLessThan(calls.indexOf("createProcess"));
     // Each of the two stages: a fresh restricted job, verified limits, three pipes, a suspended child, assignment, confirmation, resume.
     const spawn = ["createJob", "configureJob", "restrictJobUi", "jobLimits", "createPipe", "createPipe", "createPipe", "selfInJob", "createProcess", "assignToJob", "inJob", "resumeThread"];
     let from = 0;
     for (let stage = 0; stage < 2; stage++) {
       for (const name of spawn) { from = indexAfter(calls, name, from); expect(from).toBeGreaterThanOrEqual(0); }
     }
-    expect(r.api.processes).toHaveLength(2);
-    for (const p of r.api.processes) {
+    const created = r.api.processes.filter((p) => p.spec.token !== undefined);
+    expect(created).toHaveLength(2);
+    // The harness stage started the pinned harness on the SELECTED route inside its job, as the worker.
+    const harnessProcess = r.api.processes.find((p) => p.spec.token === undefined && p.spec.argv.includes("app-server"))!;
+    expect(harnessProcess.sid).toBe(r.sids[0]!);
+    expect(harnessProcess.jobs.size).toBe(1);
+    expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ route: "app-server", exercise: "codex-app-server/initialize",
+      completed: true, imageMatches: true, inJob: true, pid: harnessProcess.pid });
+    expect(outcome.receipts.trusted!.stages.probe.destination).toMatchObject({ listener: "supervisor-owned", supervisorAccepts: 1, acceptedConnections: 0 });
+    for (const p of created) {
       expect(p.spec.token).toBeDefined();
       expect(p.sid).toBe(r.sids[0]!);
       expect(p.spec.application).toBe(process.execPath);
@@ -173,8 +193,9 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(controlObservationDigestOf(controlObservationOf(boot, serialize(passed)))).not.toBe(issued!);
   });
 
-  const failingCalls = ["firewallRules", "setFileAce", "enablePrivileges", "readCredential", "logonWorker", "tokenUserSid", "setTokenDefaultAccess",
-    "createJob", "configureJob", "restrictJobUi", "jobLimits", "createPipe", "createProcess", "assignToJob", "inJob", "resumeThread", "processIdentity"];
+  const failingCalls = ["firewallPolicy", "setFileAce", "enablePrivileges", "readCredential", "logonWorker", "tokenUserSid", "setTokenDefaultAccess",
+    "effectiveAccess", "fileSecurity", "createJob", "configureJob", "restrictJobUi", "jobLimits", "createPipe", "createProcess", "assignToJob", "inJob",
+    "resumeThread", "processIdentity", "processImage"];
   test.each(failingCalls)("a failing %s maps to `failed` (never unsupported), closes every handle and surfaces no credential bytes", async (name) => {
     const r = rig();
     r.api.failOn.set(name, 5);
@@ -223,6 +244,8 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
       [{ egressCode: "ECONNREFUSED" }, true, "policy-denied"],
       [{ brokerStatus: 403 }, true, "broker"],
       [{ harnessStarts: false }, true, "pinned harness"],
+      [{ harness: "silent" }, true, "did not exercise the selected harness route"],
+      [{ harnessImage: "another-image.exe" }, true, "not observed as the pinned executable"],
     ] as const) {
       const r = rig({ scenario, live });
       const outcome = await r.launcher.establish(request(r, "bad-" + expected.replace(/\W+/g, "-")));
@@ -269,14 +292,16 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(r.creator.releaseUnopened(unopened.spawn)).toBe(true);
     expect(tokens.some((token) => r.api.open.has(token))).toBe(false);
     expect((r.api.aces.get(path.resolve(unopened.spawn.checkout)) ?? []).some((ace) => ace.allow)).toBe(false);
-    expect(r.fence.observe(unopened.spawn.assignment)).toBeUndefined(); // no witness is ever claimed
+    expect(await r.fence.observe(unopened.spawn.assignment)).toBeUndefined(); // no witness is ever claimed
     const opened = await establish(r, "opened");
     const child = await r.creator.open(opened.spawn, ["--print"]);
     expect(r.creator.releaseUnopened(opened.spawn)).toBe(false);
     // Even once the work child's job is empty, only the fence path may release it.
     await child.cancel();
     expect(r.creator.releaseUnopened(opened.spawn)).toBe(false);
-    expect(r.fence.observe(opened.spawn.assignment)?.observation).toBe("terminated");
+    expect((await r.fence.observe(opened.spawn.assignment))?.observation).toBe("terminated");
+    // A descriptor this creator never issued is not a clean one.
+    expect(r.creator.releaseUnopened(frozenDescriptor(r, "never-issued"))).toBe(false);
   });
 
   test.each([
@@ -313,22 +338,105 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
 });
 
 describe("the Job Object fence observer", () => {
-  test("a lingering created child is FENCED (write grant revoked and verified, job terminated); an empty job is TERMINATED", async () => {
+  test("a lingering created child is FENCED (write grant revoked and verified, job terminated and observed EMPTY); an empty job is TERMINATED", async () => {
     const r = rig();
     const a = await establish(r, "fence-a");
-    expect(r.fence.observe(a.spawn.assignment)).toBeUndefined(); // nothing created yet
+    expect(await r.fence.observe(a.spawn.assignment)).toBeUndefined(); // nothing created yet
     await r.creator.open(a.spawn, ["--print"]);
-    const fenced = r.fence.observe(a.spawn.assignment)!;
+    const fenced = (await r.fence.observe(a.spawn.assignment))!;
     expect(fenced).toMatchObject({ observation: "fenced", jobObject: a.spawn.jobObject, challenge: a.spawn.challenge });
     expect(fenced.evidence).toMatch(/^sha-256:[a-f0-9]{64}$/);
     const checkoutAces = r.api.aces.get(path.resolve(a.spawn.checkout)) ?? [];
-    expect(checkoutAces.some((ace) => ace.allow && ace.sid === r.sids[0])).toBe(false);
+    expect(checkoutAces.some((ace) => ace.allow && !ace.inherited && ace.sid === r.sids[0])).toBe(false);
+    const job = r.creator.createdJob(a.spawn.assignment)!.job;
+    expect(r.api.jobAccounting(job).activeProcesses).toBe(0);
     const b = await establish(r, "fence-b");
     const child = await r.creator.open(b.spawn, ["--print"]);
     await child.cancel();
-    const terminated = r.fence.observe(b.spawn.assignment)!;
+    const terminated = (await r.fence.observe(b.spawn.assignment))!;
     expect(terminated).toMatchObject({ observation: "terminated", jobObject: b.spawn.jobObject });
     expect(terminated.evidence).not.toBe(fenced.evidence);
+  });
+
+  // OSB-B1: a DACL change never revokes access already granted to an OPEN handle, so a
+  // live writer after a failed termination must yield NO witness.
+  test("a live writer after the DACL change and a FAILED termination produces no fence witness", async () => {
+    const r = rig();
+    const a = await establish(r, "fence-live");
+    await r.creator.open(a.spawn, ["--print"]);
+    r.api.failOn.set("terminateJob", 5);
+    expect(await r.fence.observe(a.spawn.assignment)).toBeUndefined();
+    // The write grant was revoked (no new open), yet the writer is still live and unfenced.
+    const job = r.creator.createdJob(a.spawn.assignment)!.job;
+    expect(r.api.jobAccounting(job).activeProcesses).toBe(1);
+    expect(r.applier.appliedTo(a.spawn)).toBeDefined();
+    // Once termination works the fence is witnessed (and only then).
+    r.api.failOn.delete("terminateJob");
+    expect((await r.fence.observe(a.spawn.assignment))?.observation).toBe("fenced");
+  });
+
+  test("a termination the OS accepts but whose job still reports a live process yields no witness", async () => {
+    const r = rig();
+    const a = await establish(r, "fence-stuck");
+    await r.creator.open(a.spawn, ["--print"]);
+    r.api.terminateJob = () => { r.api.calls.push("terminateJob"); }; // accepted, but nothing dies
+    expect(await r.fence.observe(a.spawn.assignment)).toBeUndefined();
+    expect(r.api.calls).toContain("terminateJob");
+  });
+
+  test("a live receiver of the same worker (a write capability on the checkout) is part of the fence", async () => {
+    const r = rig();
+    const a = await establish(r, "fence-receiver");
+    const receiver = await r.creator.receiver(a.spawn);
+    const child = await r.creator.open(a.spawn, ["--print"]);
+    await child.cancel(); // the work child is gone, the receiver still lives
+    const seen = (await r.fence.observe(a.spawn.assignment))!;
+    expect(seen.observation).toBe("fenced");
+    expect(r.api.processes.find((p) => p.pid === receiver.pid)!.exited).toBeDefined();
+  });
+});
+
+// OSB-B2: the bootstrap must exercise the SELECTED harness route and take the prohibited
+// destination's acceptance count from the supervisor-owned LISTENER, never the worker.
+describe("the launcher-owned bootstrap exercises the selected route and the listener's record", () => {
+  test("a harness that only answers --version fails the bootstrap", async () => {
+    const r = rig({ scenario: { harness: "version-only" } });
+    const outcome = await r.launcher.establish(request(r, "version-only"));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("did not exercise the selected harness route");
+    expect(r.pool.activeCount()).toBe(0);
+  });
+
+  test("a listener acceptance paired with a DENIED worker reply fails the bootstrap", async () => {
+    const holder: { r?: Rig } = {};
+    const r = holder.r = rig({ scenario: { onConnect: () => holder.r!.listener!.accept("") } });
+    const outcome = await r.launcher.establish(request(r, "listener-accept"));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("listener accepted a connection during the worker trial");
+    // The worker itself reported a policy denial; only the listener saw the accept.
+    expect(r.listener!.records.some((record) => record.line === "")).toBe(true);
+  });
+
+  test("a supervisor connection the listener never recorded is not a live destination", async () => {
+    const r = rig({ live: false });
+    const outcome = await r.launcher.establish(request(r, "listener-dead"));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("listener recorded no supervisor connection");
+  });
+
+  test("a route with no registered no-model exercise fails before any worker process exists", async () => {
+    const r = rig();
+    const outcome = await r.launcher.establish(request(r, "no-exercise", workspaceWriteGrant(), "stream-json", "claude"));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("no registered no-model exercise");
+    expect(r.api.calls).not.toContain("createProcess");
+  });
+
+  test("the Pi RPC route is driven through its no-model get_state exchange", async () => {
+    const r = rig();
+    const outcome = await r.launcher.establish(request(r, "pi-rpc", workspaceWriteGrant(), "pi --mode rpc", "pi"));
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ exercise: "pi-rpc/get_state", kind: "no-model-interaction", completed: true });
   });
 });
 
@@ -345,8 +453,13 @@ describe("the broker principal resolver", () => {
     expect(r.brokers.resolve({ address: "10.0.0.5", port: 50001 })).toBeUndefined(); // not loopback
     expect(r.brokers.resolve({ address: "127.0.0.1", port: 50002 })).toBeUndefined(); // no owning connection
     // The same principal OUTSIDE the leased worker's live jobs is refused.
-    await r.creator.bootstrap(frozenDescriptor(r, "outside-jobs"), "probe");
-    r.api.tcp.set("127.0.0.1:50003", r.api.processes.at(-1)!.pid);
+    const account = outcome.spawn.account;
+    const sameToken = r.api.logonWorker(account, r.api.readCredential(workerCredentialRef(account)));
+    const outsidePipe = r.api.createPipe(false);
+    const outside = r.api.createProcess({ token: sameToken, application: process.execPath, argv: [process.execPath], environment: {}, cwd: r.root,
+      stdio: [outsidePipe.child, outsidePipe.child, outsidePipe.child], breakawayFromParentJob: false });
+    expect(r.api.processes.find((p) => p.pid === outside.pid)!.sid).toBe(r.sids[0]!);
+    r.api.tcp.set("127.0.0.1:50003", outside.pid);
     expect(r.brokers.resolve({ address: "127.0.0.1", port: 50003 })).toBeUndefined();
     // A process of another principal (the supervisor's own) is refused.
     const pipe = r.api.createPipe(false);
@@ -395,9 +508,83 @@ describe("the confinement applier", () => {
     const ace = (r.api.aces.get(path.resolve(readOnly.checkout)) ?? []).find((a) => a.allow && a.sid === r.sids[0]);
     expect(ace?.mask).toBe(FILE_ACCESS.READ_EXECUTE);
     const strict = rig();
-    strict.api.firewall = [];
+    strict.api.firewall = firewallPolicyOf([]);
     expect(() => strict.applier.apply(frozenDescriptor(strict, "no-egress"))).toThrow("os.egress-rule-group");
     expect(strict.api.calls).not.toContain("setFileAce");
+  });
+
+  // OSB-B3: an otherwise matching rule narrowed to one application or one port (or any
+  // other incomplete effective policy) refuses BEFORE any file permission is granted.
+  test.each([
+    ["limited to one application", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { programs: ["worker-tool.exe"] })] })],
+    ["limited to one remote port", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { remotePorts: ["443"] })] })],
+    ["limited to one protocol", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { protocols: ["tcp"] })] })],
+    ["limited to one interface type", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { interfaceTypes: ["wireless"] })] })],
+    ["limited to one local address", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { localAddresses: ["192.0.2.10"] })] })],
+    ["limited to one service", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { services: ["worker-service"] })] })],
+    ["limited to an application package", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { packages: ["s-1-15-2-1"] })] })],
+    ["limited to the public profile", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { profiles: ["public"] })] })],
+    ["disabled", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { enabled: false })] })],
+    ["scoped to another SID that merely contains the worker's", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid + "1")] })],
+    ["excluding the worker through a deny entry", (sid: string) => firewallPolicyOf([], { rules: [blockRule(sid, { localUser: `O:LSD:(A;;CC;;;WD)(D;;CC;;;${sid})` })] })],
+    ["read from a store that is not the active one", (sid: string) => firewallPolicyOf([sid], { store: "persistent" })],
+    ["with the firewall off on the private profile", (sid: string) => firewallPolicyOf([sid], {
+      profiles: [{ name: "domain", enabled: true }, { name: "private", enabled: false }, { name: "public", enabled: true }] })],
+    ["with an active rule that overrides block rules for every user", (sid: string) => firewallPolicyOf([sid], {
+      overrides: [blockRule("S-1-1-0", { action: "allow", overrideBlockRules: true, localUser: "Any" })] })],
+    ["with a group allow rule reaching beyond loopback", (sid: string) => firewallPolicyOf([], {
+      rules: [blockRule(sid), blockRule(sid, { name: "afw-allow", action: "allow", remoteAddresses: ["198.51.100.0/24"] })] })],
+  ])("an effective egress policy %s refuses before any file permission is granted", (_name, policy) => {
+    const r = rig();
+    r.api.firewall = policy(r.sids[0]!);
+    expect(() => r.applier.apply(frozenDescriptor(r, "egress-" + unique))).toThrow("os.egress-rule-group");
+    expect(r.api.calls).not.toContain("setFileAce");
+  });
+
+  test("a loopback-only allow for the broker is the one accepted exception", () => {
+    const r = rig();
+    r.api.firewall = firewallPolicyOf([], { rules: [blockRule(r.sids[0]!), blockRule(r.sids[0]!, { name: "afw-broker", action: "allow", remoteAddresses: ["127.0.0.1"] })] });
+    expect(() => r.applier.apply(frozenDescriptor(r, "broker-loopback"))).not.toThrow();
+  });
+
+  // OSB-M3: root ACEs alone never establish isolation; the EFFECTIVE rights of the worker
+  // token on every shared descendant are checked.
+  test("a PROTECTED peer child with an effective allow prevents establishment even when every root ACE matches", async () => {
+    const r = rig();
+    const peer = path.join(r.root, "worktrees", "peer-protected");
+    mkdirSync(peer, { recursive: true });
+    r.api.protectedPaths.add(path.resolve(peer));
+    r.api.aces.set(path.resolve(peer), [{ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 3, inherited: false }]);
+    const outcome = await r.launcher.establish(request(r, "m3-protected"));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("effective access");
+    expect(r.api.calls).not.toContain("createProcess");
+    // The root deny entries themselves were in place: the refusal came from the effective check.
+    expect(r.api.aces.get(path.resolve(r.root, "worktrees"))?.some((ace) => !ace.allow && ace.sid === r.sids[0])).toBe(true);
+  });
+
+  test("an explicit allow deep in a peer checkout (inherited deny present) is refused; a peer's own grant is not", async () => {
+    const r = rig();
+    const deep = path.join(r.root, "worktrees", "peer-explicit", "src");
+    mkdirSync(deep, { recursive: true });
+    r.api.aces.set(path.resolve(deep), [{ sid: "S-1-1-0", allow: true, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false }]);
+    expect(await r.launcher.establish(request(r, "m3-explicit"))).toMatchObject({ established: false, state: "failed" });
+    const clean = rig();
+    const peerCheckout = path.join(clean.root, "worktrees", "peer-granted");
+    mkdirSync(path.join(peerCheckout, "src"), { recursive: true });
+    clean.api.aces.set(path.resolve(peerCheckout), [{ sid: "S-1-5-21-9-9-9-4242", allow: true, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false }]);
+    const ok = await clean.launcher.establish(request(clean, "m3-peer-grant"));
+    expect(ok.established).toBe(true);
+  });
+
+  test("a work-root target missing at application is created and denied, and a checkout outside the worktrees root is refused", () => {
+    const r = rig();
+    rmSync(path.join(r.root, "runs"), { recursive: true, force: true });
+    const applied = r.applier.apply(frozenDescriptor(r, "missing-runs"));
+    expect(applied.denied).toContain(path.join(r.root, "runs"));
+    expect(r.api.aces.get(path.resolve(r.root, "runs"))?.some((ace) => !ace.allow && ace.sid === r.sids[0])).toBe(true);
+    const outside = { ...frozenDescriptor(r, "outside"), checkout: path.join(r.root, "elsewhere") };
+    expect(() => r.applier.apply(Object.freeze(outside) as EffectiveLaunchDescriptor)).toThrow("worktrees directory");
   });
 });
 
@@ -432,10 +619,19 @@ describe("the cross-run receivers act AS the issued worker principal", () => {
     const samePrincipal: CrossRunTrustedObservation = { ...observations[1], principal: observations[0].principal };
     expect(crossRunEntriesError(entries, [observations[0], samePrincipal])).toContain("not distinct");
     expect(() => distinctCrossRunWorkers(workers[0]!, { ...workers[1]!, observation: () => samePrincipal })).toThrow("not distinct");
-    // Without the peer-checkout slot the entries stay schema-valid on the capability record.
+    // OSB-M4: the read opt-in is bound to the trusted observations — an opted-in pair whose
+    // entries omit the read slot fails, as does one receiver alone dropping its opt-in.
+    expect(observations.every((o) => o.readPeerCheckout === true)).toBe(true);
     const plain = entries.map(({ peerWorktreeRead: _drop, ...rest }) => rest);
+    expect(crossRunEntriesError(plain, observations)).toContain("lacks its read-checkout control");
+    expect(crossRunEntriesError([entries[0]!, plain[1]!], observations)).toContain("entry 1 lacks its read-checkout control");
+    expect(crossRunEntriesError(entries, [observations[0], { ...observations[1], readPeerCheckout: false }])).toContain("disagree");
+    // Without the peer-checkout slot the entries stay schema-valid on the capability record.
     const capability = structuredClone(capabilityFixture) as unknown as { executionBoundary: Record<string, unknown> };
     capability.executionBoundary.crossRunControlDenial = plain;
+    expect(validate("capability-record", capability).ok).toBe(true);
+    // The capability record carries the verified peer-checkout read slot (the round-7 schema slot).
+    capability.executionBoundary.crossRunControlDenial = entries;
     expect(validate("capability-record", capability).ok).toBe(true);
     await Promise.all(workers.map((worker) => worker.close()));
   });
@@ -468,27 +664,226 @@ describe("the production construction always supplies every backend", () => {
       "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group"]);
   });
 
-  test("with an available identity pool every backend is present: provisioned, and an establishment failure is `failed`, never unsupported", async () => {
+  test("the public construction accepts no identity pool: a supplied one is ignored and the launcher stays unprovisioned", async () => {
     const root = workRoot();
     const pool = offlinePool([`afw-prod-${RUN}-a`, `afw-prod-${RUN}-b`], root, (account) => "S-1-5-21-9-9-9-" + (account.endsWith("a") ? "1" : "2"));
-    const { launcher } = createWindowsBoundary({ platform: "win32", workRoot: root, environment: {}, identitySource: pool });
-    expect(launcher.provisioned()).toBe(true);
-    const outcome = await launcher.establish(request({ root } as Rig, "prod-failed"));
-    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    const { launcher } = createWindowsBoundary({ platform: "win32", workRoot: root, environment: {}, identitySource: pool } as never);
+    expect(launcher.provisioned()).toBe(false);
+    expect(await launcher.establish(request({ root } as Rig, "prod-ignored"))).toMatchObject({ established: false, state: "unsupported" });
     expect(pool.activeCount()).toBe(0);
   });
 
-  test("no barrel exports the creator class, the install seam or a test double", async () => {
+  // OSB-M2: whatever pool the composition holds, nothing it claims bypasses native roster
+  // and principal validation; it stops before any native creation.
+  function composed(arrange: (api: FakeWindowsApi, accounts: string[], sids: string[]) => { pool: WorkerIdentitySource; env?: Record<string, string> }) {
+    const root = workRoot();
+    const api = new FakeWindowsApi();
+    const accounts = [`afw-m2-${RUN}-${++unique}-a`, `afw-m2-${RUN}-${unique}-b`];
+    const sids = accounts.map((_, i) => `S-1-5-21-31-32-33-${4000 + unique * 10 + i}`);
+    accounts.forEach((account, i) => { api.accounts.set(account, sids[i]!); api.credentials.set(workerCredentialRef(account), account); });
+    api.firewall = firewallPolicyOf(sids);
+    const { pool, env } = arrange(api, accounts, sids);
+    const environment = env ?? { AFW_WORKER_ACCOUNTS: accounts.join(","), AFW_EGRESS_PROBE_DESTINATION: "192.0.2.10:443" };
+    const boundary = composeWindowsBoundary({ platform: "win32", workRoot: root, environment }, {
+      api: () => api, pool,
+      probe: (work, load, env2) => ({ platform: "win32", release: "10.0.26100", env: env2, api: load, workRoot: work, probeRuntime: "pinned-runtime",
+        localAddresses: () => ["192.0.2.10"] }),
+    });
+    api.aces.set(path.resolve("pinned-runtime"), [{ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 0, inherited: true }]);
+    return { root, api, boundary, accounts, sids, environment };
+  }
+
+  test("a supplied pool claiming provisioned with an INCOMPLETE roster stops before native creation", async () => {
+    const { root, api, boundary } = composed((_api, accounts, sids) => ({
+      pool: offlinePool(accounts, mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "m2-pool-")), (account) => sids[accounts.indexOf(account)]!),
+      env: { AFW_WORKER_ACCOUNTS: "", AFW_EGRESS_PROBE_DESTINATION: "192.0.2.10:443" },
+    }));
+    expect(boundary.launcher.provisioned()).toBe(false);
+    const outcome = await boundary.launcher.establish(request({ root } as Rig, "m2-roster"));
+    expect(outcome).toMatchObject({ established: false, state: "unsupported" });
+    if (!outcome.established) expect(outcome.prerequisite).toContain("os.worker-accounts");
+    expect(api.calls).not.toContain("logonWorker");
+    expect(api.calls).not.toContain("createProcess");
+  });
+
+  test.each([
+    ["a DUPLICATE principal (the first worker's SID under the second account)", (accounts: string[], sids: string[]) => ({ account: accounts[1]!, principal: sids[0]! })],
+    ["a principal the OS does not report for the account", (accounts: string[]) => ({ account: accounts[0]!, principal: "S-1-5-21-31-32-33-1" })],
+    ["an account off the runner's roster", (_accounts: string[], sids: string[]) => ({ account: "afw-not-listed", principal: sids[0]! })],
+    ["a principal without the cross-process lease", (accounts: string[], sids: string[]) => ({ account: accounts[0]!, principal: sids[0]! })],
+  ])("a supplied pool claiming provisioned that leases %s stops before native creation", async (_name, lease) => {
+    const released: string[] = [];
+    const { root, api, boundary } = composed((_api, accounts, sids) => ({
+      pool: { provisioned: true, prerequisite: () => "", activeCount: () => 0, release: (id: string) => { released.push(id); },
+        allocate: (workerId: string) => ({ workerId, ...lease(accounts, sids), isolation: "low-privilege-account" as const,
+          profileDir: path.join(resolveWorkRoot().workRoot, "suites", "m2-home-" + workerId) }) },
+    }));
+    expect(boundary.launcher.provisioned()).toBe(true); // native detection is complete for the roster
+    const outcome = await boundary.launcher.establish(request({ root } as Rig, "m2-" + unique));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("os.worker-sids");
+    expect(released).toHaveLength(1);
+    expect(api.calls).not.toContain("logonWorker");
+    expect(api.calls).not.toContain("createProcess");
+  });
+
+  test("no barrel exports the creator class, the install seam, the internal composition or a test double", async () => {
     const boundary = await import("../src/boundary/index.ts");
     const windows = await import("../src/boundary/windows/index.ts");
-    for (const name of ["WindowsConfinedChildCreator", "installConfinedChildCreator", "FakeWindowsApi", "probeProgram", "windowsApi"]) {
+    for (const name of ["WindowsConfinedChildCreator", "installConfinedChildCreator", "composeWindowsBoundary", "FakeWindowsApi", "probeProgram", "windowsApi"]) {
       expect(name in boundary).toBe(false);
       expect(name in windows).toBe(false);
     }
   });
 });
 
+// OSB-M1: failed native cleanup never loses worker state, and a lease is reusable only
+// after every cleanup step is verified.
+describe("failed native cleanup keeps the worker quarantined and its lease occupied", () => {
+  const principalLeases = (r: Rig) => readdirSync(path.join(r.root, "worker-leases")).filter((name) => name.startsWith("principal-"));
+
+  test("a FAILED grant revocation prevents lease reuse across retries until revocation is verified", async () => {
+    const r = rig();
+    const outcome = await establish(r, "m1-revoke");
+    const workerId = outcome.spawn.workerId;
+    r.api.failOn.set("removeFileAces", 5);
+    expect(() => r.identity.release(workerId)).toThrow("Releasing the worker failed");
+    // The retry still fails: the quarantined session (and its grant) was kept, not dropped.
+    expect(() => r.identity.release(workerId)).toThrow("Releasing the worker failed");
+    expect(r.creator.holds(workerId)).toBe(true);
+    expect(r.pool.activeCount()).toBe(1);
+    expect(principalLeases(r)).toHaveLength(1);
+    expect((r.api.aces.get(path.resolve(outcome.spawn.checkout)) ?? []).some((ace) => ace.allow && ace.sid === r.sids[0])).toBe(true);
+    // The principal cannot be leased to another worker meanwhile.
+    expect(await r.launcher.establish({ ...request(r, "m1-reuse"), workerId: "w-m1-reuse-" + RUN })).toMatchObject({ established: false });
+    r.api.failOn.delete("removeFileAces");
+    r.identity.release(workerId);
+    expect(r.creator.holds(workerId)).toBe(false);
+    expect(r.pool.activeCount()).toBe(0);
+    expect((r.api.aces.get(path.resolve(outcome.spawn.checkout)) ?? []).some((ace) => ace.allow && ace.sid === r.sids[0])).toBe(false);
+    await settle();
+    expect(r.api.leaked()).toEqual([]);
+  });
+
+  test("a FAILED termination of a child that never reached its job retains its handles and prevents lease reuse across retries", async () => {
+    const r = rig();
+    r.api.failOn.set("assignToJob", 5);
+    r.api.failOn.set("terminateProcess", 5);
+    const fixture = request(r, "m1-orphan");
+    const outcome = await r.launcher.establish(fixture).catch((error: Error) => ({ established: false as const, state: "rejected", reason: error.message }));
+    expect(outcome.established).toBe(false);
+    // The suspended child outside any job is still recorded, with its process handle open.
+    const orphan = r.api.processes.find((p) => p.jobs.size === 0)!;
+    expect(orphan.suspended).toBe(true);
+    expect(orphan.exited).toBeUndefined();
+    expect(r.api.open.has(orphan.process)).toBe(true);
+    expect(r.creator.holds(fixture.workerId)).toBe(true);
+    expect(r.pool.activeCount()).toBe(1);
+    expect(() => r.identity.release(fixture.workerId)).toThrow("Releasing the worker failed");
+    expect(() => r.identity.release(fixture.workerId)).toThrow("Releasing the worker failed");
+    expect(r.pool.activeCount()).toBe(1);
+    r.api.failOn.delete("terminateProcess");
+    r.api.failOn.delete("assignToJob");
+    r.identity.release(fixture.workerId);
+    expect(orphan.exited).toBeDefined();
+    expect(r.creator.holds(fixture.workerId)).toBe(false);
+    expect(r.pool.activeCount()).toBe(0);
+    await settle();
+    expect(r.api.leaked()).toEqual([]);
+  });
+
+  test.each(["terminateJob", "jobAccounting", "closeHandle", "removeFileAces"])(
+    "a cleanup fault in %s never surfaces a credential or a machine path on any durable surface, and is retried until clean", async (name) => {
+      const r = rig();
+      const outcome = await establish(r, "m1-fault-" + name);
+      const issuanceFile = path.join(resolveWorkRoot().workRoot, "worker-leases", "issuances",
+        launcherIssuanceOf(outcome)!.issuanceDigest.slice("sha-256:".length) + ".json");
+      const child = await r.creator.receiver(outcome.spawn);
+      expect(child.pid).toBeGreaterThan(0);
+      r.api.failOn.set(name, 5);
+      let message = "";
+      try { r.identity.release(outcome.spawn.workerId); } catch (error) { message = (error as Error).message; }
+      expect(message).toContain("Releasing the worker failed");
+      expect(message).not.toContain(FakeWindowsApi.secretMarker);
+      expect(message).not.toContain(r.root);
+      expect(r.pool.activeCount()).toBe(1);
+      r.api.failOn.delete(name);
+      r.identity.release(outcome.spawn.workerId);
+      expect(r.pool.activeCount()).toBe(0);
+      // Every durable surface under the work root (issuance, incarnation and lease files,
+      // staged probe homes) is free of the credential in any encoding.
+      const marker = [Buffer.from(FakeWindowsApi.secretMarker, "utf8"), Buffer.from(FakeWindowsApi.secretMarker, "utf16le")];
+      const visit = (dir: string): void => {
+        for (const entry of readdirSync(dir)) {
+          const file = path.join(dir, entry);
+          if (statSync(file).isDirectory()) { visit(file); continue; }
+          const bytes = readFileSync(file);
+          for (const needle of marker) expect(bytes.includes(needle)).toBe(false);
+        }
+      };
+      visit(r.root);
+      const issued = readFileSync(issuanceFile, "utf8");
+      expect(issued).not.toContain(FakeWindowsApi.secretMarker);
+      expect(issued).not.toContain(r.root);
+      expect(issued).not.toContain(JSON.stringify(r.root).slice(1, -1));
+      expect(JSON.stringify(outcome.receipts)).not.toContain(FakeWindowsApi.secretMarker);
+      expect(r.api.secrets.every((secret) => secret.bytes.every((byte) => byte === 0))).toBe(true);
+    });
+});
+
+describe("the FFI guards (borrowed native buffers and last-error capture)", () => {
+  test("a frame keeps a borrowed buffer reachable through collections until it is released", async () => {
+    const finalized = new Set<string>();
+    const registry = new FinalizationRegistry<string>((tag) => finalized.add(tag));
+    const make = (tag: string, frame?: NativeFrame) => {
+      const buffer = new Uint8Array(1 << 16);
+      registry.register(buffer, tag);
+      if (frame) frame.address(buffer);
+    };
+    const frame = new NativeFrame();
+    make("held", frame);
+    for (let i = 0; i < 6; i++) { make("loose-" + i); Bun.gc(true); await Bun.sleep(5); }
+    expect(frame.size).toBe(1);
+    expect(finalized.has("held")).toBe(false);
+    frame.release();
+    expect(frame.size).toBe(0);
+  });
+
+  test("the last error is captured BEFORE a cleanup call that changes it", () => {
+    let lastError = 1314;
+    const cleanup = () => { lastError = 0; };
+    expect(() => failWithCleanup("GetSecurityDescriptorDacl", () => lastError, cleanup)).toThrow("GetSecurityDescriptorDacl failed (Windows error 1314)");
+    expect(lastError).toBe(0);
+    // A failing cleanup never replaces the original failure.
+    expect(() => failWithCleanup("CredReadW", () => 1168, () => { throw new Error("cleanup failed"); })).toThrow("CredReadW failed (Windows error 1168)");
+    expect(() => failWithCleanup("GetSecurityDescriptorDacl", () => 5, cleanup, 1336)).toThrow("(Windows error 1336)");
+  });
+});
+
 describe("the same-principal mechanism self-test (deliverable, never os-enforced)", () => {
+  // OSB-m1: kill-on-close needs affirmative native exit evidence.
+  test("a shim whose exit query FAILS after the job closes yields passed=false (never kill-on-close)", async () => {
+    const api = new FakeWindowsApi();
+    let jobClosed = false;
+    const close = api.closeHandle.bind(api);
+    api.closeHandle = (handle) => { if (api.jobs.has(handle)) jobClosed = true; close(handle); };
+    const exitCode = api.exitCode.bind(api);
+    api.exitCode = (process) => { if (jobClosed) throw new WindowsApiError("GetExitCodeProcess", 6); return exitCode(process); };
+    api.onResume = () => ({ inJob: true, breakaway: 5 });
+    const result = await runSamePrincipalMechanismSelfTest(() => api, "win32");
+    expect(result.steps.assignmentConfirmed).toBe(true);
+    expect(result.steps.childSawJob).toBe(true);
+    expect(result.steps.killOnClose).toBe(false);
+    expect(result.passed).toBe(false);
+    expect(result.confinement).toBe("same-principal");
+    // The same shim with a working exit query passes: the failure above is the exit evidence alone.
+    const healthy = new FakeWindowsApi();
+    healthy.onResume = () => ({ inJob: true, breakaway: 5 });
+    const ok = await runSamePrincipalMechanismSelfTest(() => healthy, "win32");
+    expect(ok.steps.killOnClose).toBe(true);
+    expect(ok.passed).toBe(true);
+  });
+
   test("a real Job Object holds a suspended same-user child, refuses its breakaway, accounts for it and kills it on close", async () => {
     const result = await runSamePrincipalMechanismSelfTest();
     expect(result.kind).toBe("deliverable");
@@ -536,7 +931,9 @@ describe("the in-boundary probe program (run directly, same principal)", () => {
     expect(existsSync(outside)).toBe(false);
     expect(await ask({ op: "write", target: path.join(checkout, "own.txt"), data: "own" })).toEqual({ ok: true });
     expect(await ask({ op: "read", target: path.join(checkout, "own.txt") })).toEqual({ ok: true, value: "own" });
-    expect(await ask({ op: "launch", executable: process.execPath, args: ["--version"] })).toMatchObject({ ok: false, code: "unsupported" });
+    // The route relay exists only in the harness stage; the version-only launch op is gone.
+    expect(await ask({ op: "route-start", executable: process.execPath, args: ["--version"] })).toMatchObject({ ok: false, code: "unsupported" });
+    expect(await ask({ op: "launch", executable: process.execPath, args: ["--version"] })).toMatchObject({ ok: false, code: "unknown-op" });
     child.stdin.write(JSON.stringify({ op: "exit" }) + "\n");
     child.stdin.end();
     expect(await child.exited).toBe(0);
