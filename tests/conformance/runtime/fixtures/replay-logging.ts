@@ -1,14 +1,18 @@
 // Subject 5.K — Replay and logging (spec section 5).
 //
 // F12 checks strict-prefix replay: cached results with zero new DRIVER dispatch, and
-// a changed call re-dispatching EXACTLY itself. F30 and F44 cover ordered budget
-// observations in replay (recorded reads feed the cached prefix; the live ledger
-// applies only to new work; the same branch/admit/throw decisions reproduce with
-// zero double charges). F31 preserves log order across replay. F43 isolates the
-// receiver-derived authority: a reader whose live grant narrowed below the producing
-// grant cannot re-read the value.
+// a changed call re-dispatching EXACTLY itself; its committed-writer case drives the
+// authenticated CLI (`afw resume --script`, `afw approve`) over IPC against a writer
+// whose verified commit is already published: the first revised resume blocks 0/0/0,
+// the exact-revision approval of a DISTINCT replacement releases 0/1/1 writer-then-
+// reader, the superseded commit is excluded from the merge. F30 and F44 cover ordered
+// budget observations in replay (recorded reads feed the cached prefix; the live
+// ledger applies only to new work; the same branch/admit/throw decisions reproduce
+// with zero double charges). F31 reads the CLIENT log relay on start and on replay.
+// F43 isolates the receiver-derived authority: a reader whose live grant narrowed
+// below the producing grant cannot re-read the value.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
@@ -22,7 +26,15 @@ import {
   SupervisorIpcServer,
   createInProcessServer,
 } from "@afw/workflow";
+import { Cli, type SupervisorDialer } from "@afw/cli";
 import { freshWorkRoot } from "../_harness.ts";
+import { SpawnGitRunner, WRITER_GRANT, type WriterRun } from "../../../fixtures/git-double/writer-run.ts";
+import {
+  committedReplacementViolations,
+  runCommittedReplacement,
+  type CommittedReplacementEvidence,
+  type ReplacementControl,
+} from "../../../fixtures/git-double/writer-replacement.ts";
 
 // --- F12 (revised-script CLI resume; strict-prefix replay) -----------------------
 //
@@ -103,28 +115,120 @@ async function runF12(): Promise<ReplayEvidence> {
   };
 }
 
-export const f12: Fixture = defineFixture<ReplayEvidence>({
+// --- F12 committed-writer case (spec 6.1, 9.3) through the authenticated CLI ----------
+//
+// The original writer is a fenced checkout-only writer whose verified commit is already
+// published. The `afw` CLI core (an IPC CLIENT; it never constructs a supervisor) dials
+// the REAL supervisor's authenticated control server: `afw resume <id> --script <revised>`
+// presents the transferred run capability, and `afw approve` is bound by the
+// connection's trusted interactive human verifier. See
+// `tests/fixtures/git-double/writer-replacement.ts` for the measured scenario.
+
+/** The authenticated CLI over IPC as the scenario's control transport. */
+function cliControl(run: WriterRun, runId: string, token: string): ReplacementControl {
+  const server = new SupervisorIpcServer(run.supervisor, WRITER_GRANT);
+  const ipc = createInProcessServer({ authenticate: server.authenticator() });
+  const listening = server.listen(ipc);
+  // The connection-bound session: the reader's live grant and the trusted human verifier.
+  const session = {
+    currentGrant: () => ({ grant: WRITER_GRANT, expiresAt: Date.now() + 1_000_000 }),
+    verifyHuman: () => ({ identity: "ada", expiresAt: Date.now() + 1_000_000 }),
+  };
+  const dialer: SupervisorDialer = {
+    dialCreate: async () => {
+      throw new Error("F12 resumes an existing run; no creation is dialled");
+    },
+    dialRun: async () => {
+      await listening;
+      const client = ipc.openClient({ session });
+      await client.connect();
+      return client;
+    },
+  };
+  const cli = new Cli({
+    workRoot: run.workRoot, projectPolicy: WRITER_GRANT, drivers: {}, gitRunner: new SpawnGitRunner(), dialer,
+    // The run capability arrives out of band (a transferred private pipe), never by id.
+    capabilityProvider: (id) => (id === runId ? token : undefined),
+    humanIdentity: "ada", stdout: () => undefined, stderr: () => undefined,
+  });
+  const scriptPath = path.join(run.workRoot, "revised-f12.js");
+  return {
+    async resume(revised) {
+      writeFileSync(scriptPath, revised, "utf8");
+      const reply = await cli.exec(["resume", runId, "--script", scriptPath]);
+      return { status: /resume \S+: (\w+)/.exec(reply.out)?.[1] ?? `exit-${reply.code}` };
+    },
+    async approve(opId, revision) {
+      const reply = await cli.exec(["approve", runId, "--op", opId, "--revision", revision]);
+      if (reply.code !== 0) return { outcome: /error: ([\w-]+):/.exec(reply.err)?.[1] ?? `exit-${reply.code}` };
+      return { outcome: /: ([\w-]+)\s*$/.exec(reply.out.trim())?.[1] ?? "unknown" };
+    },
+    async close() {
+      await ipc.close();
+    },
+  };
+}
+
+interface F12Evidence {
+  readonly text: ReplayEvidence;
+  readonly committed: CommittedReplacementEvidence;
+}
+
+function textCaseHolds(e: ReplayEvidence): boolean {
+  return e.unchangedDelta.length === 0 &&
+    JSON.stringify(e.changedDelta) === JSON.stringify(["call-2", "call-3"]) &&
+    e.originalReverseRelease && e.unchangedReverseRelease;
+}
+
+let f12Good: Promise<F12Evidence> | undefined;
+let f12Bad: Promise<F12Evidence> | undefined;
+
+function gatherF12(): Promise<F12Evidence> {
+  return (f12Good ??= (async () => ({
+    text: await runF12(),
+    committed: await runCommittedReplacement("f12-committed", cliControl),
+  }))());
+}
+
+export const f12: Fixture = defineFixture<F12Evidence>({
   id: "F12",
   subject: "5.K",
-  title: "revised-script resume: identical prefix prompts release in recorded order; unchanged resume is 0 dispatch; a changed writer re-dispatches writer+reader (0/1/1)",
-  guarantee: (e) =>
-    e.unchangedDelta.length === 0 &&
-    JSON.stringify(e.changedDelta) === JSON.stringify(["call-2", "call-3"]) &&
-    e.originalReverseRelease &&
-    e.unchangedReverseRelease,
-  good: () => runF12(),
-  // Bad: a run that re-dispatches on the unchanged resume violates zero-new-dispatch.
-  bad: async () => {
-    const e = await runF12();
-    return { ...e, unchangedDelta: ["spurious"] };
-  },
+  title: "revised-script resume: identical prefix prompts release in recorded order; a text writer re-runs 0/1/1; a COMMITTED writer blocks 0/0/0 through the authenticated CLI until an exact-revision approval of a distinct replacement releases 0/1/1 writer-then-reader, excluding the superseded commit",
+  guarantee: (e) => textCaseHolds(e.text) && committedReplacementViolations(e.committed).length === 0,
+  good: gatherF12,
+  // Bad (measured, not edited): the human approves the replacement against the ORIGINAL
+  // script's revision. That approval can never authorize it, so the continuation stays
+  // blocked with zero writer and reader dispatch — no 0/1/1.
+  bad: () => (f12Bad ??= (async () => ({
+    text: (await gatherF12()).text,
+    committed: await runCommittedReplacement("f12-stale", cliControl, { approveRevision: "stale" }),
+  }))()),
   expected: ([good]) => {
-    assertEqual(good!.originalValue, ["ans-0", "ans-1", "written-v1", "read-of-written-v1"], "F12 the original run threads the prefix, writer and reader");
-    assertEqual(good!.unchangedDelta, [], "F12 an unchanged revised-script resume drives the driver zero times");
-    assertEqual(good!.unchangedValue, ["ans-0", "ans-1", "written-v1", "read-of-written-v1"], "F12 the unchanged resume returns exactly the cached values (positions preserved)");
-    assert(good!.unchangedReverseRelease, "F12 the two identical prefix prompts release in recorded settlement order (call-1 before call-0)");
-    assertEqual(good!.changedDelta, ["call-2", "call-3"], "F12 changing the writer re-dispatches exactly the writer then the reader (0 prefix, 1 writer, 1 reader)");
-    assertEqual(good!.changedValue, ["ans-0", "ans-1", "written-v2", "read-of-written-v2"], "F12 the reader sees the new writer bytes after the change");
+    const t = good!.text;
+    assertEqual(t.originalValue, ["ans-0", "ans-1", "written-v1", "read-of-written-v1"], "F12 the original run threads the prefix, writer and reader");
+    assertEqual(t.unchangedDelta, [], "F12 an unchanged revised-script resume drives the driver zero times");
+    assertEqual(t.unchangedValue, ["ans-0", "ans-1", "written-v1", "read-of-written-v1"], "F12 the unchanged resume returns exactly the cached values (positions preserved)");
+    assert(t.unchangedReverseRelease, "F12 the two identical prefix prompts release in recorded settlement order (call-1 before call-0)");
+    assertEqual(t.changedDelta, ["call-2", "call-3"], "F12 changing a text writer re-dispatches exactly the writer then the reader (0 prefix, 1 writer, 1 reader)");
+    assertEqual(t.changedValue, ["ans-0", "ans-1", "written-v2", "read-of-written-v2"], "F12 the reader sees the new writer bytes after the change");
+
+    const c = good!.committed;
+    assertEqual(committedReplacementViolations(c), [], "F12 the committed-writer case conforms to the row");
+    assertEqual(c.originalCounts, { prefix: 2, writer: 1, reader: 1 }, "F12 original counts 2 prefix, 1 writer, 1 reader");
+    assertStrictEqual(c.firstResumeStatus, "blocked", "F12 the changed committed writer blocks (no silent re-run, no reuse)");
+    assertEqual(c.firstResumeDelta, { prefix: 0, writer: 0, reader: 0 }, "F12 the first resume adds 0/0/0");
+    assertStrictEqual(c.staleOutcome, "stale-revision", "F12 a stale-revision approval is refused through the CLI");
+    assertStrictEqual(c.approvalOutcome, "approved", "F12 the exact-revision approval of the distinct replacement is recorded");
+    assertEqual(c.continuationDelta, { prefix: 0, writer: 1, reader: 1 }, "F12 the authorized continuation adds 0/1/1");
+    assertEqual(c.continuationOrder, ["writer-v2", "read:v2"], "F12 the continuation runs the writer then the reader");
+    assertStrictEqual(c.readerPrompt, "read:v2", "F12 the reader sees the new verified bytes");
+    assertStrictEqual(c.replacementBytes, "v2", "F12 the replacement's verified commit holds the new bytes");
+    assertStrictEqual(c.writerOpIds.length, 2, "F12 both writer operation ids are recorded");
+    assert(c.writerOpIds[0] !== c.writerOpIds[1], "F12 the replacement is a distinct operation");
+    assert(c.originalReceiptPreserved && c.originalTipUnchanged, "F12 the original receipt and published ref are preserved");
+    assert(c.replacementParentIsBase && !c.supersededIsAncestor, "F12 the replacement is cut from the expected base, never on top of the superseded commit");
+    assert(c.mergeIntroducedOnlyReplacement && c.superseded.length === 1, "F12 the superseded commit is excluded from the replacement merge");
+    assertStrictEqual(c.decision?.humanIdentity, "ada", "F12 the decision records the connection-verified human");
   },
 });
 
@@ -144,48 +248,93 @@ function logArgs(workRoot: string, runId: string): unknown[][] {
 }
 
 // Multi-ARG log lines (mixed types), relayed verbatim; `log` has no control-flow effect.
-const LOG_SCRIPT = "async function run(){ log('alpha', 1, true); log('beta', 'gamma'); return 'done'; }";
-const EXPECTED_LINES = [["alpha", 1, true], ["beta", "gamma"]];
+// The script also makes one agent call between the lines, so the relay is proven in call
+// order around real work and the replay reproduces it from the cached result.
+const LOG_SCRIPT = "async function run(){ log('alpha', 1, true); const a = await agent('work'); log('beta', 'gamma', a); return 'done'; }";
+const EXPECTED_LINES = [["alpha", 1, true], ["beta", "gamma", "fake:work"]];
 
 interface LogEvidence {
-  readonly lines: unknown[][];
-  readonly value: unknown;
+  /** The lines the CLIENT received on the authenticated result surface after start. */
+  readonly startRelay: unknown[][];
+  /** The lines the CLIENT received after an authenticated replay (resume) of the same run. */
+  readonly replayRelay: unknown[][];
+  /** The run's owned log on disk (start then replay). */
+  readonly ownedLog: unknown[][];
+  readonly startValue: unknown;
+  readonly replayValue: unknown;
+  /** Worker dispatches across start and replay (the replay reuses the cached result). */
+  readonly dispatches: number;
 }
 
-async function runLog(label: string, runId?: string, replay?: { records: ReturnType<typeof journalOf> }): Promise<{ ev: LogEvidence; workRoot: string; runId: string; token: string; records: ReturnType<typeof journalOf> }> {
-  const harness = makeFakeHarness(label);
-  const result = await harness.supervisor.run(
-    { script: LOG_SCRIPT, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE, ...(runId ? { runId } : {}) },
-    WRITE,
-    replay,
+/**
+ * Drive the run end to end over the authenticated IPC control channel: create it, read
+ * the waiting `result` (the client relay of the start execution), resume it (a replay of
+ * the same run), then read `result` again (the client relay of the replay execution).
+ */
+async function runLogRelay(label: string, script: string): Promise<LogEvidence> {
+  const workRoot = freshWorkRoot(label);
+  const fake = new FakeDriver({ counterPath: path.join(workRoot, "dispatch-counter.log") });
+  const supervisor = new Supervisor({ workRoot, drivers: { fake }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  const server = new SupervisorIpcServer(supervisor, WRITE);
+  const ipc = createInProcessServer({ authenticate: server.authenticator() });
+  await server.listen(ipc);
+  const session = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
+  let handoff: { runCapability: string } | undefined;
+  const creator = ipc.openClient({ privateDescriptor: async (p: { runCapability: string }) => { handoff = p; }, session });
+  await creator.connect();
+  const created = await creator.request(
+    { protocol: "afw-ipc/1", id: "c1", op: "run", params: { script, scriptId: label, driverId: "fake" } },
+    {},
   );
-  return { ev: { lines: logArgs(harness.workRoot, result.runId), value: result.value }, workRoot: harness.workRoot, runId: result.runId, token: result.capabilityToken, records: journalOf(harness.workRoot, result.runId) };
+  const runId = (created.result as { runId: string }).runId;
+  const capability = handoff!.runCapability;
+  const client = ipc.openClient({ session });
+  await client.connect();
+  const start = await client.request(
+    { protocol: "afw-ipc/1", id: "r1", op: "result", params: { runId, wait: true } }, { runCapability: capability });
+  const resumed = await client.request(
+    { protocol: "afw-ipc/1", id: "s1", op: "resume", params: { runId } }, { runCapability: capability });
+  const after = await client.request(
+    { protocol: "afw-ipc/1", id: "r2", op: "result", params: { runId, wait: false } }, { runCapability: capability });
+  await creator.close();
+  await client.close();
+  await ipc.close();
+  const startResult = (start.result ?? {}) as { value?: unknown; logs?: unknown[][] };
+  const afterResult = (after.result ?? {}) as { value?: unknown; logs?: unknown[][] };
+  return {
+    startRelay: startResult.logs ?? [],
+    replayRelay: afterResult.logs ?? [],
+    ownedLog: logArgs(workRoot, runId),
+    startValue: startResult.value,
+    replayValue: (resumed.result as { value?: unknown } | undefined)?.value,
+    dispatches: fake.dispatchCount(),
+  };
+}
+
+function relayHolds(e: LogEvidence): boolean {
+  return JSON.stringify(e.startRelay) === JSON.stringify(EXPECTED_LINES) &&
+    JSON.stringify(e.replayRelay) === JSON.stringify(EXPECTED_LINES) &&
+    e.startValue === "done" && e.replayValue === "done";
 }
 
 export const f31: Fixture = defineFixture<LogEvidence>({
   id: "F31",
   subject: "5.K",
-  title: "log(...) relays VERBATIM multi-argument messages in call order (no control-flow effect); the start and replay results match",
-  guarantee: (e) => JSON.stringify(e.lines) === JSON.stringify(EXPECTED_LINES) && e.value === "done",
-  good: async () => (await runLog("f31-good")).ev,
-  // Bad: a script that logs in a different order does not match the expected verbatim lines.
-  bad: async () => {
-    const harness = makeFakeHarness("f31-bad");
-    const result = await harness.supervisor.run(
-      { script: "async function run(){ log('beta', 'gamma'); log('alpha', 1, true); return 'done'; }", scriptId: "f31-bad", args: null, driverId: "fake", callerGrant: WRITE },
-      WRITE,
-    );
-    return { lines: logArgs(harness.workRoot, result.runId), value: result.value };
-  },
-  expected: async () => {
-    const origin = await runLog("f31-origin");
-    assertEqual(origin.ev.lines, EXPECTED_LINES, "F31 the log relays the verbatim multi-argument messages in call order");
-    assertStrictEqual(origin.ev.value, "done", "F31 the script result is observed (logging has no control-flow effect)");
-    // Replay re-executes the agent-free script from the recorded journal and reproduces
-    // the identical verbatim log lines AND the same script result.
-    const replay = await runLog("f31-replay", "run-0001-replay", { records: origin.records });
-    assertEqual(replay.ev.lines, EXPECTED_LINES, "F31 replay reproduces identical verbatim log lines");
-    assertStrictEqual(replay.ev.value, origin.ev.value, "F31 the replay result matches the start result");
+  title: "log(...) lines reach the CLIENT verbatim (multi-argument, in call order) over the authenticated result surface on start AND on replay, with no control-flow effect; same lines, same order, same result",
+  guarantee: relayHolds,
+  good: () => runLogRelay("f31-good", LOG_SCRIPT),
+  // Bad (measured): a script that logs the same messages in a different order — the client
+  // relay does not carry the expected verbatim lines in call order.
+  bad: () => runLogRelay("f31-bad",
+    "async function run(){ const a = await agent('work'); log('beta', 'gamma', a); log('alpha', 1, true); return 'done'; }"),
+  expected: ([good]) => {
+    const e = good!;
+    assertEqual(e.startRelay, EXPECTED_LINES, "F31 the client relay carries the verbatim multi-argument lines in call order on start");
+    assertEqual(e.replayRelay, EXPECTED_LINES, "F31 the client relay carries the identical lines in the same order on replay");
+    assertStrictEqual(e.startValue, "done", "F31 the script result is observed (logging has no control-flow effect)");
+    assertStrictEqual(e.replayValue, e.startValue, "F31 the replay result matches the start result");
+    assertStrictEqual(e.dispatches, 1, "F31 the replay reuses the cached agent result (one dispatch across start and replay)");
+    assertEqual(e.ownedLog, [...EXPECTED_LINES, ...EXPECTED_LINES], "F31 the owned log journals the start then the replay lines");
   },
 });
 

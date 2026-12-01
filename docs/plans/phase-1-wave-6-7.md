@@ -1,0 +1,896 @@
+# Phase 1 — Waves 6 and 7: build-ready plan (GATE-2, GATE-3, the gate runner)
+
+Companion to `docs/specs/phase-1-workflow-runtime.md` (authoritative) and to
+`docs/plans/phase-1-implementation-plan.md`, whose wave/owned-path discipline (sections 0.1–0.4)
+this plan reuses unchanged. It **supersedes the task partition** of W6-ACC and W7-GATE in that
+plan. The re-partition is needed for two reasons. First, a survey of the shipped tree found
+Phase-1 **deliverables that no task owns** (section 0.2). Second, the acceptance and runner work
+splits into parallel agents only if a small contract round comes first. This document writes no
+implementation code. Each task section is a self-contained brief for one build agent.
+
+All work is original (Apache-2.0), English only, LF endings, no machine-specific path, no
+committed secret. Credentials are bring-your-own and referenced by name only. Heavy and runtime
+state resolves under `AFW_WORK_ROOT`, which is external and off the system drive. GATE-2,
+GATE-3 and `bun run gate` run only on the designated Windows runner. Hosted CI runs offline
+suites only (OQ-1).
+
+---
+
+## 0. Baseline (re-check against the Wave-5 closing HEAD before dispatch)
+
+### 0.1 What exists and is extended, never rewritten
+
+- **Phase-0 acceptance runner** `tests/acceptance/run.ts` (explicit imports, one result per id,
+  exit 0/1/2/3), its `lib/*` hosts/exec/git/mcp helpers, and the G-A…G-E gates. These stay
+  runnable and unchanged in behaviour.
+- **Phase-0 gate runner** `scripts/gate.ts` → `tests/gate/lib/{run-gate,report,review,capabilities,ci-config}.ts`.
+  The executor is injectable and has fail-closed review consumption. The Phase-0 path stays
+  runnable.
+- **Schemas** (`packages/schemas`). `gate-report` is **already a phase-discriminated union**: the
+  Phase-0 branch, plus a Phase-1 branch with exactly GATE-1..3, eight drivers, 21 inventory items,
+  Windows/Linux fixture evidence and `aggregateUnsupported`. `probe-report` has three outcomes
+  (`exercised` | `unavailable` | `failed`). `capability-record` has witnesses and a
+  `probeReportRef`. `harness-tools-registry` has non-empty provenance. `src/evidence.ts` already
+  verifies the evidence semantically:
+  - `routeEvidenceError` checks the digest, the receipt chain, `requiredActions()` per dimension,
+    `checkBoundary` and `checkInjection`;
+  - `verifyCapabilityEvidence` checks the record ↔ report link and forbids an unexercised
+    `observed`;
+  - `verifyHarnessToolsEvidence` checks that registry rows equal the tools of exercised routes;
+  - `gate1EvidenceError` checks the platform/revision/digest binding and the report digest.
+- **Runtime**:
+  - `OsBoundaryLauncher` defines the per-attempt descriptor, broker lease, fence source, bootstrap
+    verification and cross-run control probe.
+  - Its backend interfaces are `WorkerIdentitySource`, `ConfinementApplier`,
+    `ConfinedBootstrapRunner`, `ProcessFenceObserver` and the private `ConfinedChildCreator`.
+  - `PerWorkerBrokerEndpoint` is in place.
+  - The eight production drivers are in place, with route tables and real wire transports.
+  - The commit service (`captureCandidate` → verify → CAS promote → `merge`) is wired into live
+    writer settlement (`settleFencedWriter`).
+  - Same-user OS-local IPC is in place, and so is the offline cross-process detachment proof
+    (`os-local-detached.test.ts`).
+- **GATE-1 runner** `tests/conformance/runtime/run.ts` (`runGateFixtures`, revision-bound).
+
+### 0.2 Gaps found (deliverables, not provisioning; per spec §14 none may surface as `unsupported`)
+
+| # | Gap | Evidence in the tree | Owner here |
+|---|-----|----------------------|------------|
+| G1 | The Windows confinement backends (child creator, applier, bootstrap runner, fence observer and broker principal resolver) are not implemented. The launcher reports them as "Wave 6 …" prerequisites. | `boundary/os-launcher.ts` `missing()`; `#creator` is never installable | W6-OSB |
+| G2 | No production path uses the launcher. The daemon's default boundary is the in-process policy double, and `afw daemon` passes no launcher. `bindWriterAssignment` passes `fenceSource: undefined`. No production `DriverContext` (broker, fallback authorization) is built, and the ACP peer is a placeholder. | `daemon.ts` header; `supervisor.ts` `bindWriterAssignment`; `cli.ts` daemon branch | W6-WIRE |
+| G3 | There is no authorized explicit-merge surface. `CommitService.merge` exists, but no supervisor, IPC or CLI operation exposes it. GATE-3 requires an explicit merge of exactly two verified commit ids. | `contracts/commit-service.ts`; no `merge` op | W67-CONTRACT (shape), W6-WIRE (impl) |
+| G4 | Cross-model family resolution and observed-identity stamping exist only in the pattern's test host. The runtime has no `peer` option and no observed-model field. | `plugins/afw/test/patterns.test.ts` vs `sandbox/**`, `supervisor.ts` | W67-CONTRACT, W6-XMV, W6-WIRE |
+| G5 | The §16.3 emitters, validators and installs are unassigned. Only `portable` and `opencode` exist. Hermes, Antigravity and Pi native emitters with their loader fixtures and validators, the Hermes install scanner, the Codex native-hook trust step, the conditional native Codex emitter and the Codex/Cursor/Copilot CLI portable installs are all missing. | `packages/build/src/registry.ts`; Phase-0 spec §17.1 | W6-EMIT |
+| G6 | The runner wiring is broken. `gate:probes` and `gate:cross-harness` call `run.ts --only GATE-2/3`, which today exits 2 (unknown id). GATE-1 writes no fixture-evidence artifact, and its self-test controls are not reported separately. CI runs neither `gate:fixtures` nor `tests/gate`. The ci-config hosted-acceptance pattern also matches `bun run gate:fixtures`. Nightly requires `gate-report.json` even on exit 3. | `run.ts` `normalizeId`; `ci.yml`; `ci-config.ts` `HOSTED_ACCEPTANCE`; `nightly.yml` | W7-EVID, W67-INT |
+| G7 | The Phase-1 report shape cannot bind evidence. A driver outcome has no link to its probe reports and no `failed` state. Gates carry no legs, so the schema cannot check that an `unsupported` gate rests on a real leg with a named prerequisite. | `gate-report.schema.json` `driverOutcome`, `phase1Gate` | W67-CONTRACT |
+| G8 | Review consumption does not check the observed reviewer identity against the declared family. An unknown family is accepted, and the producer family is a single environment string. | `tests/gate/lib/review.ts` | W7-GATE |
+| G9 | Pins are missing. Agy, pi, hermes and copilot have no harness pins, and every probe model id is `null` (OQ-2). | `scripts/pins.json` | W67-CONTRACT (slots); operator (values) |
+
+### 0.3 Standing environment facts
+
+The designated Windows runner has no provisioned low-privilege worker accounts and no confined
+bootstrap. On that runner every leg that needs real OS confinement or cross-principal authority
+is reported `unsupported` (exit 3) with its exact prerequisite. GATE-2 still requires a schema-valid
+result for every driver and forbids any fabricated `observed`. Paid legs need explicit operator
+consent (`AFW_ACCEPTANCE_LIVE_MODELS=1`).
+
+---
+
+## 1. Orchestration
+
+**Rounds.** The rounds run strictly in sequence, so a path may change owner between rounds but
+never within one.
+
+- **Round A** (serial, one agent): W67-CONTRACT publishes every cross-task seam.
+- **Round B** (parallel, ten agents): the W6 and W7 tasks below, on disjoint paths. They compose
+  only through the Round-A contract and existing exports. No Round-B task imports another
+  Round-B task's new code.
+- **Round C** (serial, one agent): W67-INT is the only place where concrete Round-B modules are
+  imported together. It owns the barrels, the gate registry and the runner wiring, and runs the
+  integrated gate.
+- After Round C comes the independent cross-model review (section 11), then fixes by each path's
+  owner, then commit.
+
+**Ownership (every path has exactly one owner per round).**
+
+| Task | Round | Owns |
+|------|-------|------|
+| W67-CONTRACT | A | `packages/schemas/**`; `packages/workflow/src/contracts/**`; `packages/workflow/src/drivers/types.ts`; `packages/workflow/src/index.ts` (contract exports only); `tests/acceptance/lib/phase1.ts` (new); `scripts/pins.json`; `packages/workflow/test/contracts.test.ts` |
+| W6-OSB | B | `packages/workflow/src/boundary/**` (incl. new `boundary/windows/**` and `boundary/index.ts`); `packages/workflow/src/execution-boundary.ts`; `scripts/provision-check.ts` (new); `packages/workflow/test/{boundary-windows,boundary-provisioning,execution-boundary,boundary-probe}.test.ts`; `packages/workflow/test/_boundary-doubles.ts` |
+| W6-WIRE | B | `packages/workflow/src/supervisor/**`; `packages/workflow/src/daemon.ts`; `packages/workflow/src/{commit-service,writer-verification,checker-runner,candidate-tree,worktree}.ts`; `packages/cli/src/{cli.ts,service.ts,supervisor-client.ts,acp-transport.ts,acp-result-server.ts}`; `packages/workflow/test/{confined-dispatch,merge-op,supervisor,fenced-writer-settlement,composition,commit-service}.test.ts`; `packages/workflow/test/_confined-doubles.ts` (new); `packages/cli/test/{acp-transport,cli,ipc-cli}.test.ts` |
+| W6-XMV | B | `packages/workflow/src/sandbox/**`; `packages/workflow/src/drivers/**` except `types.ts`; `packages/workflow/src/routing/**` (new); `plugins/afw/**`; `packages/workflow/test/{sandbox,preflight,drivers-native,drivers-acp,drivers-tool,tool-wire,drivers,model-family}.test.ts` |
+| W6-EMIT | B | `packages/build/**`; `targets/**` (generated only through `afw build`); `tests/conformance/targets/**`; `tests/conformance/loader/**` |
+| W6-PROBE | B | `tests/acceptance/gate2/**`; `tests/acceptance/gate2-selftest.test.ts` |
+| W6-DIM | B | `tests/acceptance/dimensions/**`; `tests/acceptance/dimensions-selftest.test.ts` |
+| W6-X | B | `tests/acceptance/gate3/**`; `tests/acceptance/gate3-selftest.test.ts` |
+| W6-DETACH | B | `tests/acceptance/detached/**`; `tests/acceptance/detached-selftest.test.ts` |
+| W7-GATE | B | `tests/gate/lib/{run-gate-phase1,report-phase1,inventory,review,args}.ts`; `tests/gate/{run-gate-phase1,report-phase1,inventory,review}.test.ts` |
+| W7-EVID | B | `tests/conformance/runtime/run.ts`; `tests/conformance/runtime/fixtures/_fixture.ts`; `tests/conformance/runtime/gate1-evidence.test.ts` (new); `.github/workflows/{ci,nightly}.yml`; `tests/gate/lib/ci-config.ts`; `tests/gate/ci-config.test.ts` |
+| W67-INT | C | `tests/acceptance/run.ts`; `tests/acceptance/lib/types.ts`; `tests/acceptance/gates/{gate-2-probes,gate-3-cross-harness}.ts` (new); `tests/acceptance/lib/phase1-wiring.ts` (new); `tests/acceptance/offline-selftest.test.ts`; `scripts/gate.ts`; `packages/cli/src/cli.ts` (daemon branch only); `packages/workflow/src/index.ts` |
+
+**No manifest changes are expected.** No `package.json` or `bun.lock` edit, and no new
+dependency (`bun:ffi` is built in). The existing script names (`gate`, `gate:fixtures`,
+`gate:probes`, `gate:cross-harness`) are the entry points. If a task finds it needs a dependency
+or a new script, it stops and raises it to the orchestrator. Manifests, pins and the lockfile
+have one owner.
+
+### 1.1 Orchestrator decisions (binding for every W6/W7 task)
+
+These resolve the three open questions in section 10. A task that finds a conflict between
+this section and a later section follows this section and raises the conflict.
+
+1. **G1–G5 are Wave-6 deliverables.** W6-OSB, W6-WIRE, W6-XMV and W6-EMIT are accepted as
+   specified. Per spec section 14 a missing implementation surfaces as a **failure**, never as
+   `unsupported`; only a missing runner-side prerequisite (an unprovisioned worker identity,
+   an absent harness, missing operator consent) may surface as exit 3 with its exact
+   prerequisite named. **Process-creation mechanism:** the primary Windows backend is the one
+   spec sections 1.3 and 16.1 (Decision 5) state — a restricted Job Object plus **distinct
+   low-privilege local worker identities** (mechanism (a)). Worker-identity credentials are
+   referenced from the runner's OS credential store and never enter the tree, journals, argv or
+   logs. The backend interface stays pluggable so mechanism (b) can be added later without a
+   contract change. The operator provisions the identities; `scripts/provision-check.ts` names
+   exactly what is missing. Until provisioned, the real confinement and cross-principal legs
+   report exit 3.
+2. **GATE-2 pass rule = section 5 as written.** A missing runner-level item gives exit 3; a
+   harness the operator **declares** provisioned must reach `exercised`; an undeclared absent
+   harness stays an honest `unavailable` and does not block the pass; a declared item that
+   turns out missing is a **failure**. **Declared harness list for the designated runner:**
+   `claude-cli` (Claude Code), `codex-exec` (Codex), `opencode` (OpenCode) — the three already
+   proven live on this runner (the loader conformance exercises Claude Code and OpenCode live;
+   Codex CLI is in verified use). The remaining five drivers are undeclared until installed.
+   **Pins:** paid probes use the cheapest capable pinned model per declared harness; the
+   OpenCode pin is one of its no-login free models, read from the installed harness at
+   provisioning and then fixed. All pins live only in `scripts/pins.json` with a one-line note.
+   **Live spend:** `operator.live-spend-consent` defaults to **not granted**; without it every
+   paid probe reports exit 3 with that prerequisite named. The operator grants it explicitly
+   for the real acceptance run. Nothing in these waves spends the operator's paid quota by
+   default.
+3. **Independence of the sign-off.** (i) The two-pass flow is adopted: `bun run gate` writes an
+   unsigned candidate report; `bun run gate --finalize <candidate> --review <file>` validates
+   the review against that candidate's revision and evidence digest without re-running probes.
+   (ii) The producer-family **set** is derived from commit trailers over the phase range
+   (`Produced-By-Family: <family>`, one line per contributing model family), with a one-time
+   attested backfill for commits that predate the trailer (the Wave 1–4 commits whose messages
+   record Codex self-fixes carry both `anthropic` and `openai`). (iii) Because the Phase-1
+   producer set is `{anthropic, openai}`, the **final verification record requires a reviewer
+   from a third family**, verified by the observed identity the W6-XMV resolver reports — not
+   by a declared label. The natural candidate is an OpenCode no-login free model of a
+   non-Anthropic, non-OpenAI family. If no third-family reviewer is reachable at finalize time
+   the gate reports exit 3 with `review.third-family-unavailable`; a same-family or
+   unknown-family review is never accepted. Codex reviews remain the interim per-wave quality
+   gate; they do not substitute for the final record.
+4. **Re-baseline first.** W67-CONTRACT re-checks section 0 against the Wave-5 closing HEAD
+   before publishing the contract and records any G2 item the Wave-5b commits already closed.
+5. **Wave-5b residuals folded into Wave-6 briefs** (small, known, not yet done; each owner adds
+   them to its acceptance criteria):
+   - **W67-CONTRACT:** hoist the structural `MeteredRoute` shape (`metered`, `enforcesOutputCap`,
+     `usageOf`) from `supervisor/budget-metering.ts` onto `AgentDriver` in `drivers/types.ts`
+     (optional fields) and export it from the barrel, so routes declare metering by contract
+     rather than structurally.
+   - **W6-WIRE:** a reported output-cap **overrun fails the call** (spec 4.3) — today the ledger
+     only disables the route's cap claim; charge usage on worker **failure** settlements that
+     carry a numeric reading (today only success settlements are charged, which is conservative
+     but under-counts spend); F27's Workflow-compatible mode is asserted on the ledger only
+     because the supervisor opens standalone turns — the host-usage feed it needs is a GATE-2
+     probe (W6-PROBE/W6-DIM, spec 6.2), so W6-WIRE only wires the admission path for a probed
+     feed and leaves the live proof to GATE-2.
+   - **All writer paths:** a writer with `timeoutMs` must now finish capture -> verify -> publish
+     within the step deadline (its durable `deadlineAt` is the step deadline); a pending
+     best-effort writer keeps its scheduler slot until reconciled (spec 6.6). Tasks that drive
+     writers (W6-X, W6-WIRE) size timeouts accordingly and never release a pending writer's slot.
+   - **W6-WIRE (recovery residuals from `supervisor/writer-recovery.ts`):** (i) wire the
+     provider-acceptance half of F41 through the live dispatch — call `prepareOperationRecovery`
+     at dispatch with the selected route's verified probe report and the `onBackendHandle`
+     callback, and add the lookup path at `resume` (the probe report itself comes from W6-PROBE;
+     until a route is probed the live half honestly reports its prerequisite); (ii) record the
+     tainted-run FRESH checkout path durably in the dispatch record, so a writer re-homed by
+     `WriterDeadlines.checkoutFor` is reconciled on resume instead of blocking fail-closed;
+     (iii) a RECOVERED writer currently settles with `usage: {}` — charge its last authenticated
+     reading (or fault a metered route) instead of losing the spend; (iv) reload pending
+     replacement items at supervisor startup so a fresh supervisor does not raise a duplicate
+     pending row; (v) the CLI `result` verb prints the relayed `logs` (the IPC `result` op and
+     MCP `workflow_result` already carry them, redacted).
+   - **W6-X / GATE-3:** the F41 two-resumer race is proven in-process (two `Supervisor`
+     instances sharing the SQLite run lock); the cross-PROCESS race is a GATE-3 leg.
+
+---
+
+## 2. Rules binding every W6/W7 task
+
+1. **Leg kinds** (defined in Round A):
+   - `real`: the spec's mechanism on the designated runner. Its outcome is pass, fail, or
+     `unsupported` with prerequisites.
+   - `rehearsal`: an offline stand-in using recording drivers or test doubles. It is pass or fail
+     only, and it **never satisfies a `real` leg**.
+   - `deliverable`: proof that code exists and works offline. It is pass or fail only.
+   - `self-test`: the evaluator must reject a known-bad input.
+
+   Only a `real` leg may be `unsupported`, and only with at least one id from the provisioning
+   vocabulary.
+2. **Provisioning vocabulary** (Round A). The vocabulary is a closed set:
+   - runner items `os.windows-host`, `os.worker-accounts`, `os.worker-sids`,
+     `os.worker-credential-refs`, `os.process-creation-right`, `os.egress-rule-group`;
+   - per-harness items `harness.<h>.installed`, `harness.<h>.version-pinned`,
+     `harness.<h>.model-pinned` and `harness.<h>.auth` (the last maps to `auth-required`);
+   - route items `route.pi-acp.peer`, `route.acp-generic.peer` and
+     `route.opencode-free-model.reachable`;
+   - operator items `operator.live-spend-consent` and `operator.harness-provisioning`.
+
+   An `unsupported` reason outside this set is reclassified as a **failure**. That is how
+   "honest unsupported" can never hide a code gap.
+3. **Provisioned vs unavailable.** The operator may declare items provisioned in
+   `<AFW_WORK_ROOT>/runner/provisioning.json`. That file is never committed and lists item ids and
+   the provisioned harness list; it holds no secrets. A declared item that detection finds missing
+   is a **regression (fail, exit 1)**. An undeclared missing item is an honest `unsupported`
+   (exit 3). A route whose prerequisites are all present runs for real, and any failed control
+   writes a `failed` probe report, which is a failure. Prerequisite detection inspects OS and
+   harness state independently of the code under test.
+4. **No fabricated `observed`.** A capability record is **derived mechanically** from its probe
+   report: states, values, witnesses and `probeReportRef` are copied. It is never authored
+   separately. Every persisted pair passes `verifyCapabilityEvidence`, and the registry passes
+   `verifyHarnessToolsEvidence`. A literal `"observed"` outside the derivation function is a
+   review blocker.
+5. **Evidence locations.**
+   - GATE-2: `<AFW_WORK_ROOT>/suites/gate-2/<revision>/…`
+   - GATE-3: `<AFW_WORK_ROOT>/suites/gate-3/<revision>/…`
+   - gate runner: `<AFW_WORK_ROOT>/suites/gate/…`
+
+   Reports print `<AFW_WORK_ROOT>`, never the real path. Receipts, reports and logs carry no
+   credential value and no account secret. Worker credentials are referenced by store name only.
+6. **Acceptance self-tests** under `tests/acceptance/` are run with
+   `bun test --path-ignore-patterns='**/node_modules/**' ./tests/acceptance/<file>.test.ts`. The
+   CLI flag replaces `bunfig.toml`'s ignore list, which keeps the paid suite out of a bare
+   `bun test`. They are offline, run on both platforms, and are added to hosted CI by W7-EVID.
+
+---
+
+## 3. Round A — W67-CONTRACT `phase1-gate-contracts`
+
+- **Goal:** publish every seam W6 and W7 compose against, so ten agents never import each other.
+- **Owns:** see section 1.
+- **Implements:** §15.4 (report shape), §12.1–12.3 (contract types), §7.3 step 5 (merge
+  operation shape), §11 (family contract), §16.3 (inventory classes), and OQ-2 pin slots.
+- **Deliverables:**
+  1. **Tighten `gate-report` Phase-1 only.** The Phase-0 branch stays byte-identical, and its
+     fixtures still validate.
+     - `driverOutcome.routes[]` becomes required (minItems 1). Each entry has `route`, `subject`
+       (the probe-report subject), `probeId`, `revision`, `digest` (sha-256) and
+       `outcome ∈ exercised|unavailable|failed`.
+     - `probe.state` gains `failed` (reason required).
+     - `phase1Gate.legs[]` becomes required (minItems 1). Each leg has `name`, `kind`, `outcome`,
+       `reason?` and `prerequisites[]?`, with `outcome: unsupported ⇒ kind: real ∧ prerequisites
+       minItems 1`.
+     - Extend the Phase-1 semantic check in `src/evidence.ts`: each gate outcome equals the
+       aggregate of its legs; GATE-2 `pass` ⇒ no driver is `untested` or `failed`; a driver
+       `observed` ⇒ at least one route `exercised`.
+     - Regenerate the types. Add a known-good and known-bad instance for each new rule.
+  2. **IPC `merge` operation** in `packages/schemas/src/ipc.ts` and `contracts/ipc.ts`.
+     - Request: `{ runId, commitIds[], destination, expectedIntegrationBase }`.
+     - Reply: `{ merged: true, destination, commit }` or a typed refusal (`merge-unverified`,
+       `merge-destination-moved`, `merge-extra-change`, `grant-denied`).
+  3. **`contracts/model-family.ts`.** `ModelFamilyResolver` resolves a trusted label to a family
+     and an observed model id to a family, over a closed canonical family vocabulary in which an
+     unknown family resolves to `undefined`. The file also fixes the reply stamp field names. Add
+     `Settlement.observedModel?: string` to `drivers/types.ts`: the model id the transport itself
+     reported for this turn, never an echo of the request.
+  4. **`tests/acceptance/lib/phase1.ts`** defines:
+     - `Phase1GateId`, `LegKind`, `Phase1Leg`, `Phase1GateResult` and `aggregatePhase1` (fail >
+       unsupported > pass; a missing required leg fails);
+     - `REQUIRED_REAL_LEGS` for GATE-3 (section 6);
+     - `ProvisioningItemId` and `ProvisioningReport`, plus a loader for the declaration file;
+     - the GATE-2 shapes: `Gate2Summary`, `RouteOutcome` and `DriverSummary`;
+     - `DimensionExerciser` (a dimension yields its probe-report entry, receipts and optional
+       `bootstrap`, `callCapTrial`, `injectionWorkers` or `accountingTrials`);
+     - `LegProvider` and `Phase1Context`, which carries the injected daemon/launcher factories,
+       the provisioning report, the declaration and the live-spend flag;
+     - `GateRunners`, which W7 receives by injection: `runGate1`, `runGate2`, `runGate3`,
+       `loadLinuxEvidence` and `runInventoryConformance`;
+     - the inventory classes `MUST_DELIVER`, `CONDITIONAL = ["codex-native"]` and
+       `DEFERRED = ["gemini","kimi","skills"]`, plus the test tag convention `[inventory:<item>]`;
+     - `ACCEPTANCE_SELFTEST_FILES`, the list of self-test files above for CI.
+  5. **`scripts/pins.json`.** Add harness slots `agy`, `pi`, `hermes` and `copilot`, and model
+     slots for all seven harnesses. Values stay `null` with a one-line note each; a `null` value
+     means the item is a probe prerequisite. Pin values are an operator input (OQ-2).
+- **Acceptance:**
+  - `bun test packages/schemas`: type drift and every self-test pass; Phase-0 fixtures stay
+    valid; each new known-bad instance is rejected.
+  - `bun test packages/workflow/test/contracts.test.ts`, `bun run typecheck` and
+    `bun run ci:tier0` are green.
+  - `bun test --path-ignore-patterns='**/node_modules/**' ./tests/acceptance/offline-selftest.test.ts`
+    reports more than zero tests. This proves the self-test command in section 2.6.
+- **Depends on:** Wave 5 closed, meaning its cross-model review has passed and HEAD contains
+  Wave 5b. The schema/acceptance half may start earlier: no Wave-5b agent touches
+  `packages/schemas` or `tests/acceptance`. The `packages/workflow` half waits.
+
+---
+
+## 4. Wave 6 tasks (Round B)
+
+### W6-OSB `windows-confinement-backends` (G1)
+
+- **Goal:** implement the Windows backends the shipped launcher names, so that a provisioned
+  runner establishes a real cross-principal confinement. An unprovisioned runner names exactly
+  which runner item is missing.
+- **Composes against:** the existing backend interfaces in `boundary/*` and
+  `execution-boundary.ts`, `verifyBootstrapObservation`, `probeCrossRunControlDenial`,
+  `PerWorkerBrokerEndpoint`'s `networkConnection`, and the Round-A provisioning vocabulary.
+- **Implements:** §7.2, §7.7, the §12.2 launcher-owned bootstrap, Decision 5, and the §1.3 Linux
+  refusal.
+- **Deliverables:**
+  1. **`WindowsConfinedChildCreator`.** It launches the exact pinned executable suspended, under
+     the leased worker principal, inside a fresh Job Object. The job is kill-on-close, with
+     breakaway disabled, an active-process limit and UI restrictions. The child runs in the
+     sanitized profile home with the checkout as its working directory. It is resumed only after
+     the job assignment is confirmed. The creator also implements `bootstrap(stage)` and
+     `finishBootstrap`. It uses the Windows process and Job Object APIs through `bun:ffi`.
+     Worker credentials are resolved by reference from the runner's OS credential store and are
+     never logged, journaled or returned.
+  2. **A sanctioned install seam in `os-launcher.ts`.** Only the Windows backend module can
+     install the creator. A caller-supplied applier or test double can never enable native
+     creation from a public route. Test doubles live only under `packages/workflow/test/**`.
+  3. **`WindowsConfinementApplier`.** It sets the checkout DACL for the worker SID: modify on its
+     own checkout only, with explicit deny on peer checkouts, the run store and the shared git
+     common directory. It verifies the provisioned per-SID egress rule group (broker-only allow)
+     and revokes everything on release.
+  4. **`WindowsBootstrapRunner` and the in-boundary probe program.** The privileged observer
+     seeds and reads back the outside sentinel. The probe stage and the harness stage each
+     exercise:
+     - a write denied by the hook;
+     - a write denied by the executor;
+     - an own-checkout write (on a write grant);
+     - a broker reach;
+     - a denied connection to a prohibited destination the supervisor has proven live, with zero
+       accepted connections.
+
+     The runner returns an `OsBootstrapObservation` with loaded components and fresh session ids
+     (§7.7). It also supplies cross-run `receiver`s that act as the worker principal, for the
+     two-worker control-denial probe.
+  5. **`JobObjectFenceObserver`.** It reports `terminated` (job active count 0) or `fenced`
+     (write access revoked), with an evidence digest.
+  6. **Broker principal resolver.** It maps a loopback peer to its owning process, then to the
+     token user SID, then to the leased worker authority. Anything else gets 403.
+  7. **`boundary/windows/provisioning.ts` and `scripts/provision-check.ts`.** They detect each
+     `os.*` item and print the report. Exit is 0 when every item is present, 3 when items are
+     missing (each with remediation text and no secret or path), and 1 when a declared item is
+     missing.
+  8. **Prerequisite wording.** After this task, `OsBoundaryLauncher.missing()` returns only
+     provisioning item ids. A test asserts that the production construction path always supplies
+     every backend, so "creator not implemented" can no longer surface as a prerequisite.
+- **Offline-proven:**
+  - Unit tests over an injected `WindowsApi` shim check call order and handle cleanup. Every API
+    failure maps to `failed`, never `unsupported`, and no credential bytes appear in errors.
+  - A **same-principal mechanism self-test** runs on Windows, including hosted CI: a real Job
+    Object, a suspended same-user child, assignment, breakaway refused, kill-on-close and an
+    accounting query. It is labelled `deliverable` and never yields `os-enforced`.
+  - On Linux, an explicit refusal test checks the non-Windows prerequisite.
+- **Honest exit 3:** `os.worker-accounts`, `os.worker-sids`, `os.worker-credential-refs`,
+  `os.process-creation-right`, `os.egress-rule-group`.
+- **Acceptance:**
+  - `bun test packages/workflow/test/boundary-windows.test.ts packages/workflow/test/boundary-provisioning.test.ts packages/workflow/test/execution-boundary.test.ts packages/workflow/test/boundary-probe.test.ts`
+    passes with 0 failures on Windows and Linux.
+  - `bun run scripts/provision-check.ts` exits 3 on today's runner and lists the missing `os.*`
+    items.
+
+### W6-WIRE `production-confined-path` (G2, G3 implementation, G4 call site)
+
+- **Goal:** make the production runtime actually dispatch through the launcher, and add the
+  authorized explicit merge and the operator-only seams GATE-3 needs.
+- **Composes against:** the existing `OsBoundaryLauncher` API (`establish`, `open`,
+  `LaunchOutcome`), `PerWorkerBrokerEndpoint`, `CommitService.merge`, and the Round-A `merge`
+  operation and `ModelFamilyResolver` interface. Concrete Windows backends and the concrete
+  resolver are injected; they are never imported here.
+- **Implements:** Decision 5 (the supervisor admits `os-enforced`; the transport accepts the
+  descriptor), §7.2, §7.3 (fence and step 5), §7.5 (the result tool routed through the broker),
+  §7.6 (the ACP permission broker on real peers), §8.1 (operator seams) and §11 (call site).
+- **Deliverables:**
+  1. **Confined dispatch in the supervisor.** For an `os-process` driver:
+     - Build a `LaunchRequest` from the durable assignment and the driver's selected route. The
+       `executableRevision` is the content digest of the resolved binary, never a path.
+     - Allocate the per-worker broker first, then call `launcher.establish`.
+     - Map the outcome. `unsupported` becomes `execution-boundary-unavailable` with the
+       prerequisite ids. `failed` and `busy` become distinct typed failures and are never mapped
+       to "unavailable".
+     - On success, attach `confinement` to the request and use the returned boundary. Pass
+       `fenceSource` into `bindWriterAssignment`, replacing today's `undefined`. Mount the
+       attempt-scoped result tool through the broker. Build the production `DriverContext`:
+       broker, backend-handle callback, abort signal, and `fallbackAuthorization` bound to the
+       route identity and grant.
+  2. **Daemon and service options:** `launcher`, `acpPeers`, `modelFamilies`, and a passthrough
+     for the trusted operator `commitServiceFactory`. None is reachable from a client route. The
+     default stays the in-process policy boundary, for offline runs.
+  3. **Real ACP peers** for every named ACP route in the §3.2 table, built through
+     `acp-transport.ts`. The result tool goes through the per-worker broker, replacing the
+     per-session loopback mount.
+  4. **Explicit merge.** An IPC `merge` handler requires the run capability and receiver-derived
+     write authority. It rechecks receipts, bases and publication records, then calls
+     `CommitService.merge` with a conditional destination update. The CLI gains
+     `afw merge <run> --commit <id> --commit <id> --into <ref>`. The MCP family keeps its five
+     tools unchanged.
+  5. **Cross-model call site.** When a call declares `peer`, resolve both families through the
+     injected resolver before dispatch; refuse same-family or unknown with zero dispatches. After
+     settlement, stamp the family of `observedModel` on the delivered reply, and refuse acceptance
+     on a mismatch.
+- **Offline-proven** (test-only creator and bootstrap doubles in `packages/workflow/test/**`, real
+  git):
+  - confinement is attached;
+  - a fenced writer is captured → verified → promoted through the live loop;
+  - outcome mapping is correct, and Linux is refused;
+  - a client cannot inject a launcher, driver or commit factory;
+  - merge accepts exactly the verified ids and rejects an extra ancestor, a moved destination or
+    an unverified id;
+  - a family refusal makes zero dispatches;
+  - GATE-1 stays at 49/49.
+- **Acceptance:**
+  `bun test packages/workflow/test/confined-dispatch.test.ts packages/workflow/test/merge-op.test.ts packages/workflow/test/supervisor.test.ts packages/workflow/test/fenced-writer-settlement.test.ts packages/cli && bun run gate:fixtures && bun run ci:tier1`.
+- **Note:** drivers are owned by W6-XMV in this round. If the production `DriverContext` needs a
+  driver edit, raise it to the orchestrator; do not edit the file.
+
+### W6-XMV `cross-model-identity` (G4)
+
+- **Goal:** the runtime itself resolves and observes model families (§11). This task replaces the
+  test-host stand-in.
+- **Composes against:** the Round-A `ModelFamilyResolver`, `Settlement.observedModel` and stamp
+  field names.
+- **Deliverables:**
+  1. The sandbox admits the `peer` option: a validated label, journaled, and part of the input
+     identity (§6.1).
+  2. Every driver fills `observedModel` from its transport's own init or terminal evidence. When
+     the transport reports nothing, the field is absent.
+  3. `routing/model-family.ts` holds the concrete resolver. It maps labels to families from
+     trusted routing (project profile, route table, pinned model) over the closed vocabulary. An
+     unknown family resolves to `undefined`, which leads to refusal.
+  4. Align the cross-model-validate pattern and its test with the runtime's real stamp fields.
+     Behaviour is unchanged.
+- **Offline-proven:**
+  - Recording transports prove the extraction.
+  - A recording driver that reports a model other than the one requested yields a mismatch.
+  - A same-family or unknown label is refused before dispatch.
+- **Acceptance:**
+  `bun test packages/workflow/test/model-family.test.ts packages/workflow/test/sandbox.test.ts packages/workflow/test/preflight.test.ts packages/workflow/test/drivers-native.test.ts packages/workflow/test/drivers-acp.test.ts packages/workflow/test/drivers-tool.test.ts plugins/afw && bun run gate:fixtures`.
+
+### W6-EMIT `phase1-emitters` (G5)
+
+- **Goal:** deliver the §16.3 rows that Phase 1 brings online with its drivers. Each row ends up
+  implemented and offline-validated, with its live provisioning status reported.
+- **Deliverables:**
+  - Hermes native emitter, with its loader fixture, validator and install scanner.
+  - Antigravity native emitter, with its loader fixture and validator.
+  - Pi native emitter, with its loader fixture and validator.
+  - Codex portable install and the native-hook trust/enablement step.
+  - The conditional native Codex emitter. It is built only if the pinned Codex rejects the
+    portable route; otherwise it is reported `not-applicable` with that evidence.
+  - Cursor and Copilot CLI portable installs, with the Cursor generic-ACP path identified.
+  - Registry registration for every new emitter.
+  - Every test is tagged `[inventory:<item>]`.
+- **Offline-proven:** native roots are generated through `afw build`, committed, drift-checked
+  and checked by their validators on both platforms. Loader fixtures against real hosts depend on
+  the harness: they run in `gate:loader` on the runner, and an absent harness is `unsupported`,
+  never a pass.
+- **Acceptance:** `bun test packages/build tests/conformance/targets`; the public
+  `afw build --check` reports no drift; `bun run check:repo`. On the runner, `bun run gate:loader`
+  reports the new hosts as `unsupported (harness.<h>.installed)` when they are absent.
+
+### W6-PROBE `gate-2-engine`
+
+- **Goal:** the GATE-2 orchestration: one record plus a linked report per concrete tuple, for
+  all eight drivers, through the real execution path (section 5).
+- **Composes against:** the drivers' shipped route tables (existing `@afw/workflow` exports), the
+  `@afw/schemas` validators and verifiers, the Round-A `phase1.ts` types, and injected
+  daemon/launcher/exerciser factories.
+- **Deliverables:**
+  1. Route enumeration from the shipped tables.
+  2. Harness-side prerequisite detection, merged with the injected OS provisioning report and the
+     declaration file.
+  3. A per-route session through a probe-scoped production daemon, in which the injected
+     exercisers run.
+  4. Assembly of each exercised report and its digest.
+  5. Record derivation (rule 2.4); `unavailable` and `failed` reports; registry assembly and
+     verification.
+  6. `Gate2Summary` and the evidence layout.
+  7. Leg providers: `deliverable:<driver>-launch-path` ×8, `real:runner-provisioning`,
+     `real:probe:<driver>/<route>` and `real:registry`.
+- **Self-tests (offline, both platforms):** the evaluator fails on each of these:
+  - a missing driver or route;
+  - an `observed` dimension without receipts;
+  - an `observed` record paired with an `unavailable` report;
+  - a subject mismatch or a tampered digest;
+  - an `unavailable` report on a declared-provisioned item;
+  - a `failed` report;
+  - an empty or generic prerequisite reason;
+  - a registry row whose provenance does not match any exercised report.
+- **Acceptance:**
+  `bun test --path-ignore-patterns='**/node_modules/**' ./tests/acceptance/gate2-selftest.test.ts`.
+
+### W6-DIM `gate-2-dimensions`
+
+- **Goal:** one `DimensionExerciser` per probe-report dimension (15), plus the recovery-mapping
+  trials and the `tool-inspected` evidence that feeds the registry (section 5 table).
+- **Rules:**
+  - An exerciser emits **exactly** the control action names that `requiredActions()` in
+    `packages/schemas/src/evidence.ts` expects.
+  - It claims the stronger value only when the full control set ran. Otherwise it reports the
+    weaker value or leaves the dimension unobserved.
+  - The execution-boundary exerciser maps `OsBootstrapObservation` and the cross-run entries
+    into `bootstrap` plus receipts that satisfy `checkBoundary`.
+- **Offline-proven:** each exerciser runs against recording drivers and launcher doubles.
+  - Good evidence verifies.
+  - Each weakened scenario (cancel acknowledged without termination, a session id without
+    operation evidence, discovery without invocation, a hook-only denial) yields the weaker value
+    or unobserved.
+  - Tampered receipts are rejected.
+- **Acceptance:**
+  `bun test --path-ignore-patterns='**/node_modules/**' ./tests/acceptance/dimensions-selftest.test.ts`.
+
+### W6-X `gate-3-cross-harness`
+
+- **Goal:** the GATE-3 leg providers in section 6, the offline real-git rehearsal, and the GATE-3
+  evaluator.
+- **Composes against:**
+  - the Round-A types;
+  - an injected daemon factory (real launcher in Round C) and the `Gate2Summary`, used to choose
+    two exercised writer routes on distinct harnesses and a different-family producer/reviewer
+    pair;
+  - the trusted operator `commitServiceFactory` seam, used to cut the supervisor process at each
+    durable boundary;
+  - the `afw merge` and `afw resume` processes;
+  - the cross-model-validate pattern.
+- **Owns its own fixtures:** the scoped artifacts, a passing checker, a failing checker and the
+  workflow scripts.
+- **Self-tests:** the evaluator rejects each of these:
+  - a pass with any `real` leg not passing;
+  - a merge with an extra ancestor, the failed payload, the extra file, or a tree that differs
+    from the checked diffs applied to the base;
+  - two publications, or a redispatch after the resumer race;
+  - a same-family producer/reviewer, or a declared family that disagrees with the observed
+    identity;
+  - a rehearsal leg offered as a real leg.
+- **Acceptance:**
+  `bun test --path-ignore-patterns='**/node_modules/**' ./tests/acceptance/gate3-selftest.test.ts`.
+
+### W6-DETACH `detached-client-proof`
+
+- **Goal:** run the §8.4 proof for each creator: the CLI, the installed MCP server (committed
+  target) and the library. It uses real processes and the real OS-local transport. The recording
+  driver is pre-registered through the trusted `main(argv, serviceOptions)` seam, exactly as the
+  spec prescribes, so the proof is a **`real` leg that can pass today**.
+- **Steps for each creator:**
+  1. Hold a real pending dispatch.
+  2. Capture the id and the private capability at creation.
+  3. Hand both to a fresh second client, then kill the creator.
+  4. The second client observes the run, reads the card, receives progress from `result --wait`,
+     stops the run and reads the terminal outcome.
+- **Negative controls:**
+  - the id alone is denied;
+  - another run's capability is denied, including on the old owner-token recovery path;
+  - the server exposes exactly five mounted workflow tools;
+  - a client-supplied test driver is refused.
+- **Acceptance:**
+  `bun test --path-ignore-patterns='**/node_modules/**' ./tests/acceptance/detached-selftest.test.ts`
+  passes on Windows and Linux (offline).
+
+---
+
+## 5. GATE-2 specifics
+
+**Tuples.** Rows are enumerated from each driver's shipped route table, so no route can be skipped
+silently. A route present in the table with no report fails GATE-2. Each primary and each named
+fallback is its own row:
+
+| Driver | Routes |
+|---|---|
+| Claude Code | stream |
+| Codex | exec; app-server |
+| Antigravity | stream |
+| OpenCode | acp; standalone; http; free-model |
+| Pi | rpc; json; acp (fixed `unsupported (route.pi-acp.peer)`) |
+| Hermes | acp; oneshot |
+| Copilot CLI | json |
+| `acp-generic` | each named peer, including the T1 ACP fallbacks |
+
+The model comes from the harness model pin, the version from the harness pin, the host OS from
+the runner, and the policy from the probe policy label.
+
+**Per route:**
+
+1. Resolve prerequisites. If any is missing, write an `unavailable` report with
+   `prerequisite.state` and an ordered, exact reason. If the missing item is declared, write a
+   `failed` report instead (regression).
+2. Otherwise run the session through the production daemon. The real launcher calls `establish`
+   on the production descriptor, which runs the launcher-owned bootstrap.
+3. Run every exerciser and assemble the `exercised` report. Any failed control produces a
+   `failed` report with its `failedControl` receipt.
+4. Derive the record. Verify the pair and the registry.
+
+**Dimensions** (12.2). `requiredActions()` is the normative control list.
+
+| Dimension | Exercise | Weaker result |
+|---|---|---|
+| structuredOutput / model / effortLevels | wire setting confirmed plus unsupported value refused; terminal native decode, scoped tool receipt, or same-session repair | requested-only or free text → not observed |
+| usageAccounting / hardCallCap | two operations reconciled against provider totals, with duplicate and incremental readings; an over-limit request | no source reconciliation → at most `estimated`; an overrun voids the cap |
+| hostTurnFeed | stable turn and source ids, debits, duplicates, a missing reading recovered | otherwise observed `false` (`feed-unavailable`) |
+| cancellation | held work, cancel routed to its owner, process tree terminated, late result refused | acknowledgement only → `best-effort` |
+| sessionResume plus recoveryMapping | same session, unique prior turn; per key/handle lookup trial across reconnect | a session id alone → not recovery |
+| mcpInjectionScope | two concurrent brokers; own tool discovered and invoked; peer and stale attempts denied; shared configuration inspected | discovery only → not observed; peer success → fail |
+| enforcement | allowed plus prohibited per permission, with the denying layer receipted | hook-only → not `os-sandbox` |
+| executionBoundary plus cross-run | production bootstrap; two live workers with positive controls | dead endpoint, missing control or test launcher → fail |
+| interaction / hostChat | question delivered and authenticated answer resumes the operation; card plus host delivery receipt | otherwise observed `false` (`*-unavailable`) |
+| credentialSource / billingPrincipal | category bound to the route; unauthorized fallback refused before any prompt | unknown stays unknown |
+
+**GATE-2 outcome** (recommended rule; OQ in section 10):
+
+- **fail** on any of: a missing driver or route; invalid evidence; a fabricated `observed`; a
+  `failed` report; a declared item missing; a deliverable leg failing; the inventory
+  must-deliver leg failing (added in Round C).
+- **unsupported (exit 3)** when there is no failure but any `os.*` item is missing, or any
+  route of a **declared** harness is unavailable for an undeclared item.
+- **pass** otherwise. Routes of undeclared harnesses may stay honest `unavailable` without
+  blocking a pass. This reflects §1.1: GATE-2 "does not require every harness to be present".
+
+**On today's runner:** every route is `unavailable`, naming the missing `os.*` items, followed by
+any `harness.*` items. The deliverable legs pass. The registry has zero rows and is valid. GATE-2
+is `unsupported` and the exit is 3.
+
+---
+
+## 6. GATE-3 specifics
+
+| Leg (`REQUIRED_REAL_LEGS` unless marked) | Kind | Today | Prerequisite for a real pass |
+|---|---|---|---|
+| `detached-client-{cli,mcp,library}` | real | **pass** | — |
+| `narrowed-grant-receiver`: attested read-only succeeds; no evidence → zero dispatch; independently enforced endpoint; conflicting minima; tool-only vs OS minimum; untested claim refused | real | **pass** | — |
+| `narrowed-grant-os-denial`: a matching observed OS denial admits the OS-required step; the worker write is OS-denied | real | unsupported | `os.*`, one exercised harness |
+| `writers-two-harnesses`: independent checkouts, refs, scopes and pinned checkers; candidate → full-diff and payload check → receipt → CAS of that exact commit | real | unsupported | `os.*`, two declared harnesses exercised in GATE-2, `operator.live-spend-consent` |
+| `git-admin-denied`: both workers' writes to the shared git common directory are denied, verified by the observer | real | unsupported | `os.*` |
+| `cross-run-denials`: §7.2 with positive controls | real | unsupported | `os.*` |
+| `negative-writers`: failing checker; unexpected in-checkout file; refs at base; denied candidates inspected after takeover | real | unsupported | as for the writers |
+| `interrupt-race-resumers`: a cut at each publication boundary; two concurrent `afw resume`; one publication, zero redispatch | real | unsupported | as for the writers |
+| `exact-two-commit-merge`: `afw merge` of exactly the two ids; introduced commits and the full tree compared; the failed payload, extra file and every unverified change absent | real | unsupported | as for the writers |
+| `cross-model-live` and `same-family-rejected-live`: identities observed from the transport | real | unsupported | `os.*`, two declared harnesses of different families |
+| `commit-service-rehearsal` (not required): the same writer, negative, race and merge sequence with recording writers and real git through the live supervisor loop | rehearsal | pass | never counts |
+| `cross-model-rehearsal` (not required): the pattern through the real supervisor with stamped recording identities | rehearsal | pass | never counts |
+
+GATE-3 passes only if every `real` leg passes. Today the detached and receiver legs pass and the
+others are honest `unsupported`, so GATE-3 is `unsupported` and the exit is 3. Withholding the
+confinement-dependent legs follows spec §15 exactly. A missing implementation, failed denial or
+mismatched receipt on a provisioned runner fails the gate.
+
+---
+
+## 7. Wave 7 tasks (Round B) and runner specifics
+
+### W7-GATE `phase-1-gate-runner` (G8)
+
+- **Goal:** the Phase-1 executor, report assembly, inventory derivation and hardened review. It
+  takes `GateRunners` by injection, so it is fully unit-testable with synthetic results. The
+  Phase-0 `run-gate.ts` and `report.ts` stay unchanged.
+- **Deliverables:**
+  1. **`executePhase1Gate(deps)`:**
+     - assert the CI wiring;
+     - run GATE-1, GATE-2 and GATE-3, requiring exactly one result per id (a missing, duplicate
+       or mis-identified result is structural);
+     - build the eight-driver inventory. A driver is `observed` if at least one route was
+       exercised and verified, `failed` if any route failed, and otherwise takes the primary
+       route's prerequisite state. `untested` is never used. `delivered` comes from the
+       deliverable leg;
+     - derive the 21-item emitter/validator inventory (deliverable 2);
+     - assemble `gate1Evidence`. Windows comes from this run. Linux comes from
+       `loadLinuxEvidence`; it must be platform `linux` at the same revision with 49 rows and a
+       recomputed digest. Missing or mismatched Linux evidence fails GATE-1;
+     - require a clean worktree at HEAD;
+     - compute `evidenceDigest` over the report minus `evidenceDigest` and
+       `independentVerification` (the `gate1EvidenceError` formula).
+  2. **Inventory derivation.**
+     - `implemented` comes from the `@afw/build` registry and the named install/validator steps.
+     - `offlineValidated` comes from `runInventoryConformance`: at least one passing and zero
+       failing tests tagged `[inventory:<item>]`.
+     - `liveProvisioning` comes from the provisioning report (`deferred` for the deferred class,
+       `not-applicable` for codex-native with evidence).
+     - Never a literal `true`. A must-deliver gap becomes a failing `deliverable:inventory` leg.
+  3. **Review hardening.** A review is rejected, each with its own reason, when:
+     - it is absent or malformed;
+     - `observedReviewerIdentity`'s family differs from `reviewerModelFamily`;
+     - the reviewer family is unknown;
+     - the reviewer family is in the **producer family set**, whose source is an open question
+       (section 10);
+     - the revision is stale, or it is bound to a different candidate digest;
+     - the verdict is `fail`.
+  4. **Two-pass sign-off** (recommended; section 10).
+     - Pass 1 writes the unsigned candidate and its evidence bundle (every referenced record,
+       report and registry) to `<AFW_WORK_ROOT>/suites/gate/` and prints the revision and digest.
+     - `--finalize <candidate> --review <file>` re-runs no probe. It re-verifies the candidate:
+       revision = HEAD, digest recomputed, the full `validate("gate-report")`, and every bundled
+       pair and registry through the `@afw/schemas` verifiers. It then consumes the review and
+       writes `gate-report.json`.
+  5. **`args.ts`** parses `--phase 0|1`, `--review`, `--finalize`, `--linux-evidence` and
+     `--report`.
+- **Exit matrix:**
+
+  | Condition | Exit | Output |
+  |---|---|---|
+  | Structural: a gate result missing, duplicate or mis-identified; CI wiring regressed; candidate schema-invalid; finalize revision ≠ HEAD or bundled evidence fails re-verification | 2 | none |
+  | Any gate fails. This includes missing Linux evidence, a must-deliver gap, and an `unsupported` reason outside the vocabulary or on a declared item | 1 | unsigned candidate |
+  | A supplied review is rejected | 1 | unsigned candidate |
+  | No failure, at least one gate `unsupported` | 3 | unsigned candidate; with an accepted review, `--finalize` writes `gate-report.json` with `aggregateUnsupported: true` |
+  | All three pass, no accepted review | 1 | unsigned candidate |
+  | All three pass and an accepted review (finalize) | 0 | `gate-report.json` with `aggregateUnsupported: false` |
+
+- **Self-tests:** every row of the exit matrix; every review rejection reason; Windows/Linux
+  revision mismatch; a dirty tree; an `observed` driver without a route reference; a hard-coded
+  inventory flag; a snapshot of the Phase-1 schema's required arrays, so that loosening fails a
+  test.
+- **Acceptance:** `bun test tests/gate`.
+
+### W7-EVID `gate-1-evidence-and-ci` (G6)
+
+- **Deliverables:**
+  1. **`run.ts --evidence-out <file>`** writes the `fixtureEvidence` object:
+     `{ revision, evidenceDigest, resultCount, allPassed, artifact: { revision, platform,
+     results: [{ id, outcome, selfTest: { acceptedGood, rejectedBad } }] } }`. It refuses to
+     write on a dirty tree. `_fixture.ts` reports the two self-test controls separately; the
+     fixture rows are unchanged.
+  2. **`ci.yml`.** Both matrix legs add these mandatory suites:
+     - `gate1-evidence`: `bun run gate:fixtures --evidence-out …`, with the artifact uploaded
+       per OS;
+     - `gate-runner`: `bun test tests/gate`;
+     - `acceptance-selftest`: the command in section 2.6 over `ACCEPTANCE_SELFTEST_FILES`.
+  3. **`ci-config.ts`.** Narrow the hosted-acceptance pattern so that only `gate:fixtures` is
+     allowed. `gate`, `gate:probes`, `gate:cross-harness`, `acceptance` and the Phase-0
+     `gate:*` scripts stay forbidden. Assert that both operating systems run and upload the
+     GATE-1 evidence. Assert that nightly fetches the Linux evidence for the same revision and
+     runs `bun run gate` once on the self-hosted Windows runner.
+  4. **`nightly.yml`.**
+     - Fetch the Linux GATE-1 artifact of the CI run for the same SHA and pass it as
+       `--linux-evidence`.
+     - Upload `gate-report.json` when it exists, otherwise the unsigned candidate. Exit 3 is
+       not an upload failure.
+     - Keep `probe:capabilities`/G-A…G-E runnable as `bun run gate --phase 0` on demand.
+- **Acceptance:** `bun run gate:fixtures --evidence-out <AFW_WORK_ROOT>/suites/gate1/evidence.json`
+  exits 0 and the file passes the `gate1EvidenceError` binding;
+  `bun test tests/gate/ci-config.test.ts tests/conformance/runtime/gate1-evidence.test.ts` passes.
+
+---
+
+## 8. Round C — W67-INT `wave-6-7-integration`
+
+- **Goal:** wire the concrete Round-B modules together, close G6, and run the integrated gate.
+- **Deliverables:**
+  1. **`tests/acceptance/run.ts`** gains a Phase-1 registry. `--only GATE-2` and
+     `--only GATE-3` import `gates/gate-2-probes.ts` and `gates/gate-3-cross-harness.ts`
+     explicitly. These are thin assemblers of the Round-B leg providers; GATE-2 also gets the
+     `deliverable:inventory` leg from W7-GATE's `inventory.ts`. The Phase-0 G-A…G-E path is
+     unchanged.
+  2. **`lib/phase1-wiring.ts`** builds the probe-scoped production daemon from W6-WIRE's options
+     plus W6-OSB's backends and provisioning report, W6-XMV's resolver and W6-DIM's exercisers.
+  3. **`packages/cli/src/cli.ts`** (daemon branch only) injects the concrete launcher.
+     **`packages/workflow/src/index.ts`** exports the new public symbols. Test doubles are never
+     exported.
+  4. **`scripts/gate.ts`** gains `--phase 1` (the default) wired through
+     `executePhase1Gate(GateRunners)`. `--phase 0` keeps the existing executor.
+  5. **`offline-selftest.test.ts`** checks both registries.
+- **Acceptance:**
+  - Offline, on Windows and Linux: `bun run ci:tier0`, `bun run ci:tier1`, `bun test tests/gate`,
+    every acceptance self-test, and `bun run gate:fixtures --evidence-out …` all pass.
+  - **On the Windows runner** with the external work root:
+    - `bun run gate:probes` exits 3. Every route shows its exact prerequisites, and the
+      deliverable and registry legs pass.
+    - `bun run gate:cross-harness` exits 3. The detached and receiver legs pass, the rehearsals
+      pass, and the confinement legs are `unsupported` with their ids.
+    - `bun run gate --linux-evidence <file>` exits 3 and writes the unsigned candidate.
+    - After the Codex review, `bun run gate --finalize <candidate> --review <file>` exits 3 and
+      writes `gate-report.json` with `aggregateUnsupported: true`.
+  - Any `fail`, and any exit 2, is a defect to fix before review.
+
+---
+
+## 9. Parallelization map
+
+| Round | Agents | Why this order |
+|---|---|---|
+| A | W67-CONTRACT | Every Round-B task composes against these seams: report shape, leg/provisioning vocabulary, merge operation, family contract, pin slots. Changing them mid-round would fan out to ten agents. |
+| B | W6-OSB, W6-WIRE, W6-XMV, W6-EMIT, W6-PROBE, W6-DIM, W6-X, W6-DETACH, W7-GATE, W7-EVID (10 in parallel) | Owned paths are disjoint. Each task runs offline and alone against injected doubles. |
+| C | W67-INT | It is the only task allowed to import concretes across Round-B tasks, and the only owner of the gate registry, `scripts/gate.ts` and the barrel. |
+| Review | Codex reviewers ×2 in parallel (W6 runtime and acceptance; W7 runner, report and CI) | Section 11. |
+| Fix | the path owner. After about two rounds without convergence, Codex reviews **and fixes** that subsystem. | Standing escalation rule. |
+
+Two further recommendations:
+
+- Request a short Codex review of the Round-A contract before Round B starts. It is cheap and
+  high-leverage, because a contract defect multiplies across ten agents.
+- Merge the hosted CI changes (W7-EVID) together with Round C, as one ordered commit set. Until
+  the self-test files exist, the new mandatory suites would report "missing".
+
+---
+
+## 10. Risks and open questions
+
+**Top three for the orchestrator to decide:**
+
+1. **Unowned deliverables (G1–G5) join Wave 6.** The original W6-ACC owned only
+   `tests/acceptance`. Under §14 the runner must **fail** (exit 1), not report 3, while the
+   Windows backends, production wiring, merge surface, runtime family stamping or §16.3 emitters
+   are missing. Decide whether to accept W6-OSB, W6-WIRE, W6-XMV and W6-EMIT as specified, or to
+   re-scope them knowing the gate cannot close. The orchestrator also has to pick the
+   cross-principal **process-creation mechanism**, which the operator provisions:
+   - **(a)** distinct local accounts, with credentials referenced from the runner's OS credential
+     store; or
+   - **(b)** a per-worker isolation primitive with no accounts. The spec permits this, but it
+     still needs a one-time administrator loopback and egress setup.
+2. **GATE-2 pass rule and provisioning declaration.** §1.1 says GATE-2 "does not require every
+   harness to be present". The recommended reading is section 5: a missing runner item gives
+   exit 3; declared harnesses must reach `exercised`; an undeclared absent harness stays honest
+   `unavailable` and does not block a pass; a declared item that turns up missing is a failure.
+   The orchestrator must also confirm the declared harness list. It needs at least two harnesses
+   of different families for GATE-3. The same decision fixes the OQ-2 pin values.
+3. **Independence of the sign-off.**
+   - *Finalize.* Live evidence is not re-runnable deterministically, because challenges and
+     digests change on every run. The two-pass `--finalize` flow is recommended over re-running
+     probes for the review.
+   - *Producer set.* Codex has co-produced code under the review-and-fix escalation, so a
+     reviewer from Codex's family is not independent for those commits. Decide how the producer
+     family **set** is derived: commit trailers over the phase range is the recommendation, or an
+     explicit attested list. Then decide between a third-family reviewer and a review partitioned
+     per subsystem.
+
+**Further risks:**
+
+- **Wave-5 closure.** W6 and W7 assume GATE-1 at 49/49 and trustworthy. The Wave-5b notes list
+  open residuals (F27, F39, F41, F31). Re-baseline section 0 against the closing HEAD, because
+  some G2 items may already be done.
+- **`supervisor.ts` chokepoint.** W6-WIRE is its sole owner in Round B. Any contract shortfall is
+  raised and resolved by reopening W67-CONTRACT serially, never by a cross-task edit.
+- **Windows process creation through `bun:ffi`.** If FFI proves insufficient, raise it. A
+  committed binary or a new dependency needs a governance decision, and AGENTS.md forbids
+  build outputs.
+- **Pins.** All model pins and four harness pins are `null` (G9). Until they are set, even a
+  provisioned runner reports `harness.<h>.model-pinned`, an honest result that nevertheless
+  blocks closure.
+- **Cost.** Paid probes run per route and per dimension. They are gated by
+  `operator.live-spend-consent` and use the cheap pinned models.
+- **Linux evidence transfer** from hosted CI to the self-hosted runner needs read access to CI
+  artifacts. Without it the operator passes `--linux-evidence`. Absent Linux evidence fails
+  GATE-1; it is never `unsupported`.
+- **Spec silences resolved here by choice, confirm them:**
+  - the merge surface is CLI- and IPC-only (the MCP family keeps its five tools);
+  - inventory gaps fail through a GATE-2 `deliverable` leg (the report has exactly three gates);
+  - an exit-3 report is written only through `--finalize` with an accepted review.
+- **Rehearsal laundering.** A rehearsal or same-principal self-test could be counted as real
+  evidence. This is prevented by leg kinds in the schema plus `REQUIRED_REAL_LEGS`.
+
+---
+
+## 11. Codex review focus
+
+**Wave 6: check these first.**
+
+1. **Fabricated `observed`.** Search for `observed` literals outside record derivation. Every
+   exercised dimension must trace to receipts that `requiredActions()` and `checkBoundary`
+   accept. The bootstrap must come from the production descriptor, never from a test launcher.
+2. **Hidden deliverables behind `unsupported`.** Every `unsupported` must map to a vocabulary id.
+   `missing()` must return no code-deliverable text. A `failed` or `busy` establishment must
+   never become "unavailable". A declared item that goes missing must fail.
+3. **Test doubles reachable from production.** Check the creator install seam, recording drivers
+   on public routes, and `boundaryFactory`, `commitServiceFactory` or `launcher` supplied by a
+   client.
+4. **Rehearsal or same-principal legs counted as `real`.** GATE-3 must not pass with any real
+   leg short of pass.
+5. **Merge correctness.** Only exact verified ids may merge, with a CAS destination, the
+   ancestors check, tree equality with the checked diffs, and the authority check.
+6. **Cross-model identity.** The family must come from transport-observed identity, not
+   configuration or pins. Same-family and unknown labels must be refused before dispatch.
+7. **Secrets, paths and Linux.** No secret, credential reference value or machine path may
+   appear in evidence. Linux must stay refused fail-closed.
+
+**Wave 7: check these first.**
+
+1. **Schema loosening.** The `gate-report.schema.json` diff must only tighten. The Phase-0
+   branch must be unchanged, and the required-array snapshot test must be present.
+2. **Review acceptance.** Same family, unknown family, identity/family mismatch, stale revision
+   or digest, a different candidate and a failed verdict must each be rejected with their own
+   reason.
+3. **Exit matrix.** Check it in full, especially an out-of-vocabulary `unsupported` reason → 1,
+   missing Linux evidence → 1, and structural failures → 2.
+4. **Inventory and driver states derived from evidence.** No literals. Check that GATE-2 `pass`
+   is impossible with any driver `untested` or `failed`.
+5. **Revision binding.** Windows and Linux evidence must share the same revision on a clean tree.
+   Finalize must re-verify everything from disk and refuse a candidate built for another HEAD.
+6. **CI.** Hosted CI runs no paid gate, the narrowed pattern admits only `gate:fixtures`, and
+   every new suite is mandatory and fail-closed.

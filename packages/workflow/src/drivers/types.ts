@@ -122,6 +122,14 @@ export interface DispatchRequest {
    * absent otherwise (the supervisor always also allocates a local operation id).
    */
   readonly requestKey?: string;
+  /**
+   * The admitted per-call output-token cap (spec 4.3) the route must enforce on the
+   * wire. Present only when the call's `budget` was admitted against a route that
+   * declares it enforces the cap (its reservation is held at the shared-turn ledger);
+   * absent for an uncapped call. A route that cannot enforce it never receives one —
+   * the cap is refused before dispatch instead.
+   */
+  readonly outputCap?: number;
 }
 
 /** The side-effect status a settlement reports. */

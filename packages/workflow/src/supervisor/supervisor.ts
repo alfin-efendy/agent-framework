@@ -90,6 +90,8 @@ import {
 import { ownsRunLock, tryAcquireRunLock } from "./run-lock.ts";
 import { AgentCapExceeded, Scheduler, SchedulerAborted } from "./scheduler.ts";
 import { AdmissionOwner } from "./admission-owner.ts";
+import { BudgetMetering, admissionRouteFor, routeMetering, type TelemetryReconciliation, type UsageReadingFields } from "./budget-metering.ts";
+import { WriterDeadlines, type FencedWriterAttemptReport, type LateRefusal, type WriterReconciliation } from "./writer-deadline.ts";
 import { BudgetLedger } from "../budget/index.ts";
 import { JournalAdmissionStore } from "../contracts/budget-authority.ts";
 import { replayBudget, budgetObservationsInOrder, type BudgetReplayOwner } from "../journal/replay.ts";
@@ -102,6 +104,8 @@ import { WorktreeManager, type CreatedWorktree, type CreateWorktreeOptions, type
 import { SupervisorCommitService } from "../commit-service.ts";
 import { TrustedWriterVerification } from "../writer-verification.ts";
 import { ProcessCheckerRunner, type CheckerRunner } from "../checker-runner.ts";
+import * as writerRecovery from "./writer-recovery.ts";
+import { latestExecutionLogs, markLogExecution } from "./log-relay.ts";
 import { logicalCallIdentity, effectIdentity, type LogicalPosition } from "../journal/identities.ts";
 import type {
   CommitService,
@@ -230,6 +234,15 @@ export interface SupervisorOptions {
    * and fails closed, never passing an unchecked effect.
    */
   readonly checkerRunner?: CheckerRunner;
+  /**
+   * The launcher-issued fence source for a fenced-capture writer attempt (spec 6.6,
+   * 7.3 step 2): the independent witness that the attempt's process can no longer
+   * write its checkout, consulted (through `observeIssuedFence`) before a timed-out or
+   * stopped writer's late diff is inspected, quarantined and its checkout retired. On
+   * the Windows runner the Wave-6 launcher supplies its `LauncherFenceSource`; absent,
+   * a revoked writer stays pending fail-closed (never inspected, never cleaned up).
+   */
+  readonly writerFence?: (assignment: OperationAssignment) => WriterFenceSource | undefined;
 }
 
 /** Schedule a deadline callback after `ms`; returns a cancel function. */
@@ -386,6 +399,12 @@ export interface RunResult {
   readonly blockedOps: string[];
   /** The resolved grant for the run. */
   readonly resolvedGrant: Grant;
+  /**
+   * The journaled `log(...)` lines of THIS execution, verbatim (each the call's
+   * multi-argument array, already redacted) in call order — the client-facing relay
+   * of the run's owned log (spec 5 F31). Present when the script executed.
+   */
+  readonly logs?: readonly (readonly unknown[])[];
 }
 
 /** The persisted run request (durable state resume reconstructs from). */
@@ -595,6 +614,18 @@ export class Supervisor {
    * reading, and charges it. Identity-based (a WeakSet), so the object cannot be forged.
    */
   private readonly issuedUsageReadings = new WeakSet<object>();
+  /** Per-route output-token metering of live operations (spec 4.3, 6.3; F27, F39). */
+  private readonly metering = new BudgetMetering();
+  /** The fenced-writer deadline/stop lifecycle (spec 6.6, 7.3 step 2; F29). */
+  private readonly writerDeadlines = new WriterDeadlines({
+    git: { run: (args, cwd) => this.opts.gitRunner.run(args, cwd) },
+    fenceFor: (binding) => binding.fenceSource ?? this.opts.writerFence?.(binding.assignment),
+    serviceFor: (binding) => this.commitServiceFor(binding.journal, binding.repository, binding.fenceSource),
+    onReconciled: (runId, opId) => {
+      const ledger = this.runs.get(runId)?.ledger;
+      if (ledger) this.metering.releaseReservation(ledger, opId);
+    },
+  });
   /** Per-run-tree schedulers, shared by a tree's parent and child runs. */
   private readonly schedulers = new Map<string, Scheduler>();
   /** Pending needs-input / approval items and the authenticated human decisions (9.3). */
@@ -607,6 +638,12 @@ export class Supervisor {
   );
   /** Background run completions keyed by run id (for `result` / detached creation). */
   private readonly completions = new Map<string, Promise<RunResult>>();
+  /**
+   * The client-facing log relay of each run's LATEST execution (spec 5 F31): the
+   * journaled `log(...)` lines in call order, verbatim, read by `result` so a client
+   * receives them over the existing authenticated result surface on start and replay.
+   */
+  private readonly logRelays = new Map<string, unknown[][]>();
   /**
    * Host-integration ceilings attested over the control channel (spec 7.6), each
    * with an expiry so a stale attestation cannot grant authority indefinitely. The
@@ -686,12 +723,25 @@ export class Supervisor {
     record = projected.value;
     const file = path.join(runDir(this.opts.workRoot, runId), "decisions.jsonl");
     mkdirSync(path.dirname(file), { recursive: true });
-    const fd = openSync(file, "a");
+    // A decision on a BLOCKED run (a committed-writer replacement awaiting approval,
+    // spec 6.1/9.3) is journaled under the run lock as well: it is taken for this append
+    // and released after, so a resume that would consume the decision cannot interleave;
+    // when another owner holds the run the decision is refused and stays pending.
+    let transient: (() => void) | undefined;
+    if (state!.observed.phase === "blocked") {
+      transient = tryAcquireRunLock(runDir(this.opts.workRoot, runId));
+      if (!transient) throw new Error("refusing to journal a human-decision while another owner holds the run");
+    }
     try {
-      writeFileSync(fd, JSON.stringify(record) + "\n");
-      fsyncSync(fd);
+      const fd = openSync(file, "a");
+      try {
+        writeFileSync(fd, JSON.stringify(record) + "\n");
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     } finally {
-      closeSync(fd);
+      transient?.();
     }
   }
 
@@ -1184,12 +1234,17 @@ export class Supervisor {
     // refusal surfaces as a hard refusal rather than a soft failed-run result.
     let runRefusal: ControlError | undefined;
     let diverged = !replay; // a fresh run is always "live"
+    // The client-facing relay of THIS execution's journaled log lines (spec 5 F31).
+    const logRelay: unknown[][] = [];
+    const logExecution = randomUUID();
+    this.logRelays.set(runId, logRelay);
+    markLogExecution(dir, logExecution);
 
     // The legacy in-process script has no authenticated token meter. Expose
     // only its agent-count admission until the run-tree owner supplies a ledger.
     const host: SandboxHost = {
       redactor,
-      admit(call) {
+      admit: (call: AgentCall): void => {
         // TEST-ONLY pre-dispatch cut (F44): crash BEFORE the Nth call is admitted, so the
         // origin leaves a cached prefix with NO reservation for the interrupted branch and
         // resume admits that op exactly once at the cached-to-live boundary. Setting
@@ -1207,11 +1262,17 @@ export class Supervisor {
         // even when a concurrency slot is free.
         if (ledger) {
           const cap = typeof call.opts["budget"] === "number" ? (call.opts["budget"] as number) : undefined;
-          const req = { runId, opId: `${runId}-call-${call.callIndex}`, ...(cap !== undefined ? { outputTokenCap: cap } : {}) };
+          // A per-call cap is admitted only against a route that ENFORCES it on the wire
+          // (spec 4.3): the call's resolved driver must declare `enforcesOutputCap`, else
+          // no route is named and the ledger refuses the cap (`call-budget-refused`).
+          const route = cap !== undefined ? admissionRouteFor(call.opts, request, this.opts.drivers) : undefined;
+          const req = { runId, opId: `${runId}-call-${call.callIndex}`, ...(route !== undefined ? { route } : {}),
+            ...(cap !== undefined ? { outputTokenCap: cap } : {}) };
           // On replay the budget cursor reproduces the recorded reservation of a cached op
           // and hands off to the live ledger for the first new op; a live run admits direct.
           if (budgetReplay) budgetReplay.requireAdmission(req);
           else ledger.requireAdmission(req);
+          if (cap !== undefined) this.metering.recordAdmittedCap(req.opId, route, cap);
         }
       },
       // #3: expose the SAME shared-turn balance to scripts (the `budget` global reads
@@ -1227,12 +1288,16 @@ export class Supervisor {
       // Connect the inspected log sink to the run's OWNED log (spec 13.1): each `log()`
       // line (already redacted by the sandbox through this run's redactor) is appended
       // to `log.jsonl` in call order, on a live run and on replay re-execution. The
-      // sink is best-effort — a log write never fails the run.
+      // sink is best-effort — a log write never fails the run. Each line is also kept
+      // on this execution's client relay (verbatim, in call order) and tagged with the
+      // execution id on disk, so `result` relays exactly the latest execution's lines
+      // to the client on start AND on replay, even from a fresh supervisor (F31).
       log(line) {
+        logRelay.push(structuredClone([...line]));
         try {
           const file = path.join(dir, "log.jsonl");
           const fd = openSync(file, "a");
-          try { writeFileSync(fd, JSON.stringify({ at: now(), line }) + "\n"); fsyncSync(fd); }
+          try { writeFileSync(fd, JSON.stringify({ at: now(), line, execution: logExecution }) + "\n"); fsyncSync(fd); }
           finally { closeSync(fd); }
         } catch { /* the owned-log sink is best-effort */ }
       },
@@ -1418,7 +1483,18 @@ export class Supervisor {
             ? Math.floor(callTimeout)
             : undefined;
 
-        const req: DispatchRequest = {
+        // A per-call cap admitted before dispatch (spec 4.3, F39) goes on the wire ONLY to
+        // the exact enforcing route it was admitted against; any drift between the admitted
+        // route and the resolved driver is refused fail-closed (zero dispatch).
+        const admittedCap = this.metering.admittedCap(opId);
+        if (admittedCap && (admittedCap.route !== driverId || !routeMetering(driver).enforcesOutputCap)) {
+          runRefusal = controlError("call-budget-refused",
+            redact(`the call ${callIdentity} was admitted with an output cap for a route that does not enforce it`),
+            "select a route that enforces the per-call output cap, or omit the call's budget");
+          throw runRefusal;
+        }
+
+        let req: DispatchRequest = {
           opId,
           callIdentity,
           runId,
@@ -1435,6 +1511,7 @@ export class Supervisor {
           attachments: [],
           options: call.opts,
           workerEnv: workerEnvAttempt,
+          ...(admittedCap ? { outputCap: admittedCap.cap } : {}),
         };
         // A fenced-capture writer (spec 7.3/7.4): resolve and TRUSTED-side clamp the
         // write request (permitted paths/kinds + pinned checker) BEFORE dispatch. A
@@ -1500,9 +1577,54 @@ export class Supervisor {
         }
 
         if (completedEffects.has(opId)) {
-          blockedOps.push(opId);
-          throw controlError("replay-diverged", "the completed effect has a different execution identity",
-            "resolve the operation explicitly or start a new run");
+          // A previously COMMITTED writer in a strict-prefix-invalidated suffix blocks
+          // dependent work for explicit resolution (spec 6.1): it is never silently re-run
+          // or reused. Only the authenticated human approval of a NEW, distinct replacement
+          // operation bound to the revised inputs, grant, scope, checker and expected base
+          // (spec 9.3) releases one, on its OWN assignment cut from the expected base (the
+          // superseded commit is excluded), verified before any dependent reader proceeds.
+          const replacement = writeRequest
+            ? await this.authorizeWriterReplacement(state, {
+                opId, callIdentity, inputsHash, stepGrant, write: writeRequest, base: worktree.baseCommit,
+              })
+            : undefined;
+          if (!replacement || replacement.kind !== "approved") {
+            blockedOps.push(opId);
+            throw replacement?.kind === "pending"
+              ? controlError("replacement-approval-required",
+                  `the committed writer ${opId} is superseded; the replacement ${replacement.opId} awaits authorized approval`,
+                  "approve the pending replacement operation for this exact revision, then resume")
+              : replacement?.kind === "denied"
+                ? controlError("replacement-denied", `the replacement ${replacement.opId} was denied`,
+                    "resolve the superseded writer explicitly or start a new run")
+                : controlError("replay-diverged", "the completed effect has a different execution identity",
+                    "resolve the operation explicitly or start a new run");
+          }
+          revokeAttempt(); // the superseded attempt's credential never reaches a worker
+          try {
+            return await this.dispatchReplacementWriter(state, {
+              request, callIdentity, position: call.position, replacement, supersedes: opId, driver, req, stepGrant,
+              write: writeRequest!, schema, timeoutMs, model: resolved.model.value, effort: resolved.effort.value,
+              inputsHash, worktree, scheduler, treeId, timings, createOptions: opts,
+              nextPosition: () => {
+                settlementOrder.push(replacement.opId);
+                return settlementCounter++;
+              },
+            });
+          } catch (err) {
+            if (err instanceof InjectedFault) {
+              faulted = err;
+              throw err;
+            }
+            if (err instanceof ControlError && err.envelope.code === "effect-unverified") {
+              runRefusal = new ControlError(redactEnvelope(err.envelope, redact));
+              throw runRefusal;
+            }
+            // A replacement whose durable assignment exists without a recorded dispatch is
+            // left for explicit resolution: dependent work blocks, nothing is re-run.
+            if (err instanceof ControlError && err.envelope.code === "replacement-unresolved") blockedOps.push(opId);
+            throw err;
+          }
         }
 
         // Policy approval gate (spec 9.3): a call that requires human approval raises a
@@ -1549,6 +1671,11 @@ export class Supervisor {
             checkoutReady ??= this.worktrees.restore(assigned, opts);
             await checkoutReady;
           }
+          // Once a revoked writer has tainted the run's checkout, this operation is
+          // dispatched in a FRESH checkout of the base (spec 6.6), never the one the
+          // closed attempt may still write; an untainted run keeps its checkout.
+          const checkout = await this.writerDeadlines.checkoutFor(runId, worktree, this.repoDir());
+          if (checkout.path !== worktree.path) req = { ...req, worktree: { ...checkout, branch: assigned.branch } };
           const dispatchRecord: JournalRecord = {
             kind: "dispatch",
             opId,
@@ -1571,6 +1698,11 @@ export class Supervisor {
           } as JournalRecord;
           // Written BEFORE dispatch; a fault here stops the op reaching the driver.
           journal.appendSync(dispatchRecord);
+          // Bind the live op to its owning route's declared metering and admitted cap, so
+          // its settlement is accounted as a charge, a telemetry loss or zero spend (6.3).
+          if (ledger) {
+            this.metering.bind({ identity: ledger.identity, runId, opId, driver, cap: admittedCap?.cap ?? null });
+          }
 
           // A fenced-capture writer: bind its assignment durably BEFORE dispatch (spec
           // 7.3 step 1) in a tagged commit journal over the trusted repository, so the
@@ -1580,9 +1712,12 @@ export class Supervisor {
             writerBinding = this.bindWriterAssignment({
               runId, opId, attemptId: req.attemptId, driver, stepGrant,
               prompt: call.prompt, model: resolved.model.value, effort: resolved.effort.value,
-              write: writeRequest, worktree, branch: assigned.branch, repository: this.repoDir(),
-              position: call.position, redactor: state.redactor,
+              write: writeRequest, worktree: checkout, branch: assigned.branch, repository: this.repoDir(),
+              position: call.position, redactor: state.redactor, ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             });
+            // Register the live attempt with the deadline/stop lifecycle (spec 6.6, F29).
+            this.writerDeadlines.register({ runId, opId, driverId: driver.id, binding: writerBinding,
+              checkout: checkout.path, grant: stepGrant });
           }
 
           const nextPosition = () => {
@@ -1600,10 +1735,16 @@ export class Supervisor {
               : await this.raceDeadline(driver, req, timeoutMs);
           if (raced.kind === "error") throw raced.error;
           if (raced.kind === "timeout") {
-            await this.onDeadline(state, driver, req, nextPosition);
+            await this.onDeadline(state, driver, req, nextPosition, raced.late);
             return { ok: false };
           }
           const settlement = raced.settlement;
+          // A writer whose attempt a STOP revoked before it settled: its result is late —
+          // refused under the commit-journal lock, never settled as success, cached or
+          // published (spec 6.6, 7.3); the call resolves to null.
+          if (writerBinding && this.writerDeadlines.isRevoked(opId)) {
+            return await this.refuseRevokedWriter(state, settlement, nextPosition, writerBinding);
+          }
 
           // Needs-input (spec 9.3, F45/F46): a worker that declines pending input,
           // under a `may-ask` interaction, suspends THIS call on a pending question
@@ -1666,7 +1807,9 @@ export class Supervisor {
           // Revoke this attempt's child credential on settlement/timeout: a finished or
           // timed-out worker can no longer create children (B6, spec 9.4).
           revokeAttempt();
-          release();
+          // A revoked writer still pending inspection keeps its capacity until it is
+          // fenced and inspected (spec 6.6); every other op returns its slot now.
+          if (!this.writerDeadlines.holdSlot(opId, release)) release();
         }
       },
       // Child workflow (spec 4.1, 6.6, F21/F22): one nesting level. The child SHARES
@@ -1771,6 +1914,7 @@ export class Supervisor {
       timings,
       blockedOps,
       resolvedGrant,
+      logs: logRelay.map((line) => [...line]),
     };
   }
 
@@ -2015,13 +2159,26 @@ export class Supervisor {
    * so a replayed cached settle never re-charges — the live debit is new work alone.
    */
   private chargeUsage(ledger: BudgetLedger, runId: string, opId: string, usage: Record<string, unknown>): void {
-    const counter = usage["outputTokens"];
-    if (typeof counter !== "number" || !Number.isFinite(counter) || counter < 0) return;
+    // Delegated to the per-route metering (spec 6.3, F27/F39): a numeric count is charged
+    // once and the unused cap reservation returned; on a route that declared `metered`, a
+    // settlement without a valid count is telemetry LOSS (the source faults and admission
+    // closes until verified recovery); an unmetered route keeps zero spend, never a fault.
+    this.metering.account(ledger, runId, opId, usage, (fields) => this.mintUsageReading(fields));
+  }
+
+  /**
+   * Mint a supervisor-authenticated usage reading from an observed settlement or from
+   * the owning route's trusted meter. Only a reading minted here authenticates at the
+   * ledger (`usageAuthenticator`), so no worker-authored count is ever accepted.
+   */
+  private mintUsageReading(fields: UsageReadingFields): SourceReading {
     const reading: SourceReading = Object.freeze({
-      source: opId, counter, evidenceRef: `${opId}:${counter}`, runId, opId,
+      source: fields.source, counter: fields.counter,
+      evidenceRef: `${fields.opId}:${fields.counter}${fields.final ? ":final" : ""}`,
+      runId: fields.runId, opId: fields.opId, ...(fields.faultId ? { faultId: fields.faultId } : {}),
     });
     this.issuedUsageReadings.add(reading);
-    ledger.charge(reading);
+    return reading;
   }
 
   /** Get or create the scheduler governing a run tree (shared by its parent and children). */
@@ -2046,7 +2203,7 @@ export class Supervisor {
   ): Promise<
     | { kind: "settled"; settlement: Settlement }
     | { kind: "error"; error: unknown }
-    | { kind: "timeout" }
+    | { kind: "timeout"; late: Promise<Settlement> }
   > {
     const timer = this.opts.timer ?? realDeadlineTimer;
     const dispatchP = driver.dispatch(req);
@@ -2055,7 +2212,9 @@ export class Supervisor {
       const cancel = timer(timeoutMs, () => {
         if (done) return;
         done = true;
-        resolve({ kind: "timeout" });
+        // The still-running dispatch is handed to the deadline path as a LATE settlement
+        // (refused for a writer, accounted for usage only), never as the call's result.
+        resolve({ kind: "timeout", late: dispatchP });
       });
       dispatchP.then(
         (settlement) => {
@@ -2085,7 +2244,17 @@ export class Supervisor {
     driver: AgentDriver,
     req: DispatchRequest,
     nextPosition: () => number,
+    late?: Promise<Settlement>,
   ): Promise<void> {
+    // A fenced-capture writer: under its commit-journal run lock, CLOSE the attempt
+    // (revocation + owning-driver cancellation request + pending settlement, fsynced)
+    // BEFORE the call resolves, so steps 2-4 of section 7.3 can never publish any
+    // effect of it; its checkout is tainted and its reservation retained (spec 6.6).
+    const writer = this.writerDeadlines.isWriter(req.opId);
+    if (writer) {
+      await this.writerDeadlines.revoke(req.opId, "timeout", state.worktree);
+      if (state.ledger) this.metering.holdForInspection(req.opId);
+    }
     const failure = makeErrorEnvelope({
       code: "deadline-exceeded",
       message: `the step deadline of ${req.timeoutMs} ms expired; the call resolves to null`,
@@ -2093,10 +2262,16 @@ export class Supervisor {
       retriable: true,
     });
     const timedOut: Settlement = {
-      opId: req.opId, outcome: "failure", failure, usage: {}, sideEffect: "none",
+      opId: req.opId, outcome: "failure", failure, usage: {}, sideEffect: writer ? "pending" : "none",
       outputSource: "text", raw: { deadline: true },
     };
     this.writeSettleFailure(state, timedOut, failure, nextPosition());
+    // A metered op's usage is now unknown: fault it until its late final reading
+    // arrives (spec 6.3). An unmetered op keeps zero spend and never closes admission.
+    if (state.ledger) this.metering.timedOut(state.ledger, req.opId);
+    // The still-running dispatch is a LATE settlement: refused for a writer, accounted
+    // for usage only — never settled as the call's result, cached or promoted.
+    late?.then((settlement) => this.onLateSettlement(state, req.opId, settlement), () => undefined);
     // The cancellation REQUEST is recorded immediately; it reaches the owning driver.
     state.observed.cancellations.set(req.opId, "requested");
     try {
@@ -2105,6 +2280,53 @@ export class Supervisor {
     } catch {
       /* a cancellation that could not be delivered stays an unconfirmed request */
     }
+    // Only an independent fence witness lets the closed writer proceed to inspection
+    // now (a confirmed process exit); otherwise its effect stays pending and fenced.
+    if (writer) await this.writerDeadlines.reconcile(req.opId);
+  }
+
+  /**
+   * A late settlement of a timed-out (or stopped) op (spec 6.6, 7.3). A writer's late
+   * result or commit request is offered to the commit service only to be refused under
+   * the run lock, then inspection is retried (it still requires a fence witness). Its
+   * usage is accounted (never treated as zero on a metered route); nothing else of it is
+   * settled, cached, promoted or merged.
+   */
+  private async onLateSettlement(state: RunState, opId: string, settlement: Settlement): Promise<void> {
+    try {
+      if (this.writerDeadlines.isWriter(opId)) {
+        await this.writerDeadlines.refuseLate(opId, settlement);
+        await this.writerDeadlines.reconcile(opId);
+      }
+      if (state.ledger) this.chargeUsage(state.ledger, state.runId, opId, settlement.usage);
+    } catch {
+      /* late accounting is best-effort; the closed attempt stays refused and pending */
+    }
+  }
+
+  /**
+   * Refuse the settlement of a writer whose attempt a stop revoked before it settled
+   * (spec 6.6, 7.3): recorded as a refused late settlement, settled to the script as a
+   * failure with the effect pending, never cached or published.
+   */
+  private async refuseRevokedWriter(
+    state: RunState,
+    settlement: Settlement,
+    nextPosition: () => number,
+    writer: WriterBinding,
+  ): Promise<AgentReply> {
+    await this.writerDeadlines.refuseLate(writer.assignment.opId, settlement);
+    const failure = makeErrorEnvelope({
+      code: "attempt-revoked",
+      message: "the writer attempt was revoked before it settled; its result is refused and its effect stays pending",
+      remediation: "inspect the quarantined checkout once the writer is fenced",
+      retriable: true,
+    });
+    this.writeSettleFailure(state, { ...settlement, opId: writer.assignment.opId, outcome: "failure", sideEffect: "pending" },
+      failure, nextPosition());
+    if (state.ledger) this.chargeUsage(state.ledger, state.runId, writer.assignment.opId, settlement.usage);
+    await this.writerDeadlines.reconcile(writer.assignment.opId);
+    return { ok: false };
   }
 
   /**
@@ -2381,10 +2603,14 @@ export class Supervisor {
     runId: string; opId: string; attemptId: string; driver: AgentDriver; stepGrant: Grant;
     prompt: string; model: string; effort: string; write: WriteRequest;
     worktree: WorktreeBinding; branch: string; repository: string; position: LogicalPosition; redactor: Redactor;
+    timeoutMs?: number;
   }): WriterBinding {
     const { runId, opId, attemptId, driver, stepGrant, write, worktree, branch, repository, position } = input;
     const base = worktree.baseCommit;
-    const deadlineAt = Date.now() + 6 * 60 * 60 * 1000;
+    // The durable dispatch deadline is the step deadline when the call sets `timeoutMs`
+    // (spec 4.3, 6.6): capture, verification and publication must finish before it, and a
+    // timeout revocation is recorded only once it has passed. Otherwise a long window.
+    const deadlineAt = Date.now() + (input.timeoutMs ?? 6 * 60 * 60 * 1000);
     const outputSource: "text" | "native" = write.structured ? "native" : "text";
     const commitJournalPath = this.commitJournalPath(runId, opId);
     // The commit journal self-locks its own subdirectory (the SQLite run lock), so the
@@ -2432,8 +2658,39 @@ export class Supervisor {
    * receipt's exact commit id. Any non-pass outcome fails the op CLOSED with no cached
    * success, no ref move and no merge eligibility — a worker claim can never forge a
    * published effect.
+   *
+   * A timeout or stop races publication under the same commit-journal lock (spec 7.3,
+   * 6.6). Once revocation wins, the commit service refuses capture/verification and the
+   * journal refuses publication of the closed attempt; a settlement of a revoked attempt
+   * is then refused (recorded as a late refusal) and resolves to null, never cached.
    */
   private async settleFencedWriter(
+    state: RunState,
+    settlement: Settlement,
+    schema: Record<string, unknown> | boolean | undefined,
+    nextPosition: () => number,
+    ctx: EffectDispatch,
+  ): Promise<AgentReply> {
+    const writer = ctx.writer!;
+    if (this.writerDeadlines.isRevoked(ctx.opId)) return await this.refuseRevokedWriter(state, settlement, nextPosition, writer);
+    let positioned = false;
+    try {
+      return await this.settleFencedWriterSteps(state, settlement, schema, () => {
+        positioned = true;
+        return nextPosition();
+      }, ctx);
+    } catch (err) {
+      // A revocation that won the lock mid-settlement closes the attempt: refuse it
+      // (nothing was settled, published or cached) rather than surface a raw failure.
+      if (!positioned && !(err instanceof InjectedFault) && this.writerDeadlines.isRevoked(ctx.opId)) {
+        return await this.refuseRevokedWriter(state, settlement, nextPosition, writer);
+      }
+      throw err;
+    }
+  }
+
+  /** The capture -> verify -> publish steps of a fenced-writer settlement (see `settleFencedWriter`). */
+  private async settleFencedWriterSteps(
     state: RunState,
     settlement: Settlement,
     schema: Record<string, unknown> | boolean | undefined,
@@ -2601,11 +2858,26 @@ export class Supervisor {
     const order = new Map<string, number>();
     const blocked = new Set<string>();
     let settlementCounter = 0;
+    // An approved committed-writer replacement (spec 6.1/9.3) carries a DISTINCT op id
+    // and its own assignment/checkout; its dispatch is accepted only when a durable
+    // replacement record AND the authenticated human approval of its exact gate and
+    // revision back it. The op it supersedes leaves the recorded release order.
+    const capabilityDigest = readJsonIfPresent<{ digest: string }>(this.capabilityPath(runId))?.digest;
+    const replacements = new Map<string, writerRecovery.ReplacementRecord>();
+    const blockedReasons = new Map<string, string>();
     for (const record of replay.records) {
       if (record.kind === "dispatch") {
-        if (sameRun && (record.opId !== `${runId}-${record.callIdentity}` ||
+        const replacement = sameRun && record.opId !== `${runId}-${record.callIdentity}`
+          ? writerRecovery.approvedReplacementFor(runDir(this.opts.workRoot, runId), {
+              runId, opId: record.opId, callIdentity: record.callIdentity, checkout: record.worktree?.path,
+              baseCommit: record.worktree?.baseCommit, owner: record.worktree?.owner, capabilityDigest,
+            })
+          : undefined;
+        if (replacement) replacements.set(record.opId, replacement);
+        const binding = replacement?.worktree.binding ?? assigned.binding;
+        if (sameRun && ((!replacement && record.opId !== `${runId}-${record.callIdentity}`) ||
             !/^call-[0-9]+$/.test(record.callIdentity) || record.worktree?.owner !== runId ||
-            record.worktree.path !== assigned.binding.path || record.worktree.baseCommit !== assigned.binding.baseCommit)) {
+            record.worktree.path !== binding.path || record.worktree.baseCommit !== binding.baseCommit)) {
           blocked.add(record.opId);
         }
         dispatches.set(record.opId, record);
@@ -2616,8 +2888,11 @@ export class Supervisor {
       } else if (record.kind === "reconcile" && record.resolution === "done") {
         if (!done.has(record.opId)) order.set(record.opId, settlementCounter++);
         done.set(record.opId, record);
+      } else if (record.kind === "reconcile" && record.resolution === "blocked" && record.reason) {
+        blockedReasons.set(record.opId, record.reason);
       }
     }
+    const superseded = new Set([...replacements.values()].map((r) => r.supersedes.opId));
 
     for (const [opId, dispatch] of dispatches) {
       if (blocked.has(opId)) continue;
@@ -2644,6 +2919,41 @@ export class Supervisor {
       }));
       const normal = settled.get(opId);
       const prior = done.get(opId);
+      // A fenced checkout-only writer reconciles from its tagged commit journal per the
+      // spec 7.3 recovery table (never the Phase-0 worker receipt, never a redispatch):
+      // a pending op resumes the durable capture -> verify -> publish sequence exactly
+      // once; a settled written effect is reused only after its receipt, publication and
+      // exact ref are revalidated; anything insufficient or mismatched blocks.
+      if (sameRun && !prior) {
+        const fenced = await this.reconcileFencedOp(runId, opId, dispatch, normal,
+          replacements.get(opId)?.worktree ?? assigned);
+        if (fenced.kind === "blocked") {
+          blocked.add(opId);
+          // One recorded reconciliation outcome: a repeat resume observes it, never re-appends it.
+          if (!blockedReasons.has(opId)) {
+            const reason = redact(fenced.reason);
+            journal.appendSync({ kind: "reconcile", opId, resolution: "blocked", reason });
+            blockedReasons.set(opId, reason);
+          }
+          continue;
+        }
+        if (fenced.kind === "written") {
+          if (!normal) {
+            // Settle ONCE: the recovered effect's single legacy settlement (spec 7.3 step 4).
+            const position = settlementCounter++;
+            journal.appendSync({
+              kind: "settle", opId, value: fenced.value as never, usage: {}, sideEffect: "written",
+              outputSource: fenced.outputSource, settlementOrder: position,
+              branch: fenced.publication.branch, commit: fenced.publication.candidateId,
+            } as JournalRecord);
+            order.set(opId, position);
+          }
+          completedEffects.add(opId);
+          if (this.opts.drivers[dispatch.driver]?.version !== dispatch.driverVersion) blocked.add(opId);
+          cache.set(dispatch.callIdentity, { inputsHash, outcome: "value", value: fenced.value });
+          continue;
+        }
+      }
       if (normal && !prior && (!sameRun || normal.sideEffect !== "written")) {
         cache.set(dispatch.callIdentity, { inputsHash, outcome: normal.failure ? "failure" : "value", value: normal.value });
         continue;
@@ -2697,9 +3007,206 @@ export class Supervisor {
     }
     for (const [opId] of [...order].sort((a, b) => a[1] - b[1])) {
       const dispatch = dispatches.get(opId);
-      if (dispatch) recordedSettlementOrder.push(dispatch.callIdentity);
+      if (dispatch && !superseded.has(opId)) recordedSettlementOrder.push(dispatch.callIdentity);
     }
     return { settlementCounter, blockedOps: [...blocked] };
+  }
+
+  // --- Fenced-writer recovery and committed-writer replacement (spec 6.1, 7.3, 9.3) ------
+
+  /**
+   * Reconcile one recorded op against its tagged commit journal (spec 7.3, F41). The
+   * expectation comes from the legacy run journal and the run's (or the approved
+   * replacement's) recorded assignment; the re-verification reruns the SAME pinned
+   * checker through the trusted commit service on the immutable candidate id. Returns
+   * `legacy` for an op with no commit journal, so the existing path decides it.
+   */
+  private async reconcileFencedOp(
+    runId: string,
+    opId: string,
+    dispatch: Extract<JournalRecord, { kind: "dispatch" }>,
+    settled: Extract<JournalRecord, { kind: "settle" }> | undefined,
+    assignment: CreatedWorktree,
+  ): Promise<writerRecovery.WriterReconciliation> {
+    const repository = this.repoDir();
+    const view = settled as { sideEffect: string; value?: unknown; failure?: unknown; branch?: string; commit?: string } | undefined;
+    return writerRecovery.reconcileFencedWriter({
+      journalPath: this.commitJournalPath(runId, opId),
+      repository,
+      redactor: this.runs.get(runId)?.redactor ?? createRedactor(),
+      expected: {
+        runId, opId, branch: assignment.branch, base: assignment.binding.baseCommit, checkout: assignment.binding.path,
+        prompt: dispatch.prompt, driver: dispatch.driver, driverVersion: dispatch.driverVersion,
+      },
+      settled: view
+        ? {
+            sideEffect: view.sideEffect,
+            ...(Object.hasOwn(view, "value") ? { value: view.value } : {}),
+            ...(view.failure !== undefined ? { failure: view.failure } : {}),
+            ...(view.branch !== undefined ? { branch: view.branch } : {}),
+            ...(view.commit !== undefined ? { commit: view.commit } : {}),
+          }
+        : undefined,
+      verify: (journal, a, candidate) => this.commitServiceFor(journal, repository, undefined).verifyCandidate(a, candidate),
+    });
+  }
+
+  /**
+   * Decide a committed-writer replacement at a diverged position (spec 6.1, 9.3). The
+   * NEW operation's identity binds the revised inputs digest, the effective grant, the
+   * permitted scope, the pinned checker, the expected base, the superseded op/commit
+   * and the exact run revision. A durable authenticated approval of exactly that gate
+   * releases it; a denial keeps the position blocked; otherwise the pending replacement
+   * item is raised once (journaled, shown on the card) and dependent work stays blocked.
+   */
+  private async authorizeWriterReplacement(
+    state: RunState,
+    input: { opId: string; callIdentity: string; inputsHash: string; stepGrant: Grant; write: WriteRequest; base: string },
+  ): Promise<
+    | ({ kind: "approved"; supersededCommit: string | null; revision: string } & writerRecovery.ReplacementIdentity)
+    | { kind: "pending"; opId: string; gateId: string }
+    | { kind: "denied"; opId: string }
+  > {
+    const supersededCommit =
+      writerRecovery.publishedCommitOf(this.commitJournalPath(state.runId, input.opId), this.repoDir(), state.redactor) ?? null;
+    const intent: writerRecovery.ReplacementIntent = {
+      runId: state.runId, callIdentity: input.callIdentity,
+      supersedes: { opId: input.opId, commit: supersededCommit },
+      revision: state.revision, inputsDigest: input.inputsHash, grant: grantCanonicalString(input.stepGrant),
+      permitted: input.write.permitted, checker: input.write.checker, expectedBase: input.base,
+    };
+    const identity = writerRecovery.replacementIdentity(intent);
+    const decision = writerRecovery.replacementDecision(path.join(state.dir, "decisions.jsonl"), {
+      runId: state.runId, opId: identity.opId, revision: state.revision, gateId: identity.gateId,
+      capabilityDigest: state.capability.digest,
+    });
+    if (decision === "approved") return { kind: "approved", ...identity, supersededCommit, revision: state.revision };
+    if (decision === "denied") return { kind: "denied", opId: identity.opId };
+    if (!this.pendingDecisions.pendingItem(identity.opId)) {
+      // The pending replacement names the NEW operation intent (spec 9.3), journaled under
+      // the live run lock before the run blocks; an authenticated human decides it later.
+      const evidence = {
+        replaces: input.opId, supersededCommit, replacement: identity.opId, revision: state.revision,
+        inputsDigest: input.inputsHash, expectedBase: input.base, grant: intent.grant,
+        scope: input.write.permitted.map((p) => ({ path: p.path, kinds: [...p.kinds] })),
+        checker: { ...input.write.checker },
+      };
+      void this.pendingDecisions.suspend({
+        runId: state.runId, opId: identity.opId, revision: state.revision,
+        target: { kind: "approval-gate", gateId: identity.gateId },
+        evidence, capabilityDigest: state.capability.digest,
+      }).then(() => this.afterDecision(state.runId));
+    }
+    state.observed.pending = this.pendingDecisions.pendingFor(state.runId);
+    this.notifyWatchers(state);
+    return { kind: "pending", opId: identity.opId, gateId: identity.gateId };
+  }
+
+  /**
+   * Run an APPROVED replacement writer live, once (spec 6.1, 7.3). It gets a SEPARATE
+   * assignment: its own branch and a fresh checkout cut from the expected base (so the
+   * superseded commit is never an ancestor of, nor merged with, the replacement), a
+   * durable replacement record, its own legacy dispatch under the distinct op id and its
+   * own tagged commit journal bound before dispatch. Settlement runs the same trusted
+   * capture -> verify -> publish path, so the new commit is verified before the call
+   * returns — and so before any dependent reader can proceed.
+   */
+  private async dispatchReplacementWriter(
+    state: RunState,
+    ctx: {
+      request: RunRequest; callIdentity: string; position: LogicalPosition;
+      replacement: { opId: string; gateId: string; intentDigest: string; task: string; supersededCommit: string | null; revision: string };
+      supersedes: string; driver: AgentDriver; req: DispatchRequest; stepGrant: Grant; write: WriteRequest;
+      schema: Record<string, unknown> | boolean | undefined; timeoutMs: number | undefined;
+      model: string; effort: string; inputsHash: string; worktree: WorktreeBinding;
+      scheduler: Scheduler; treeId: string; timings: DispatchTiming[]; createOptions: CreateWorktreeOptions;
+      nextPosition: () => number;
+    },
+  ): Promise<AgentReply> {
+    const { replacement: r, driver } = ctx;
+    if (writerRecovery.readReplacementRecord(state.dir, r.opId)) {
+      throw controlError("replacement-unresolved",
+        `the approved replacement ${r.opId} already holds a durable assignment without a recorded settlement`,
+        "inspect the replacement assignment and resolve it explicitly");
+    }
+    const created = await this.worktrees.create({ ...ctx.createOptions, task: r.task, baseCommit: ctx.worktree.baseCommit });
+    if (created.binding.baseCommit !== ctx.worktree.baseCommit) {
+      throw controlError("replacement-unresolved", "the replacement assignment was not cut from the expected base",
+        "resolve the replacement assignment explicitly");
+    }
+    writerRecovery.writeReplacementRecord(state.dir, {
+      opId: r.opId, callIdentity: ctx.callIdentity, supersedes: { opId: ctx.supersedes, commit: r.supersededCommit },
+      revision: r.revision, gateId: r.gateId, intentDigest: r.intentDigest, worktree: created,
+    });
+    const attemptId = `${r.opId}-a1`;
+    const credential = mintChildCredential(state.runId, ctx.stepGrant, state.nestingDepth + 1,
+      { stepId: ctx.callIdentity, attemptId });
+    this.credentials.registerChildCredential(credential);
+    state.attemptCredentials.add(credential.digest);
+    state.secrets.push(credential.token);
+    const req: DispatchRequest = {
+      ...ctx.req, opId: r.opId, attemptId,
+      worktree: { ...created.binding, branch: created.branch },
+      workerEnv: { AFW_CHILD_CREDENTIAL: credential.token, AFW_PARENT_RUN_ID: state.runId },
+    };
+    const queuedAt = now();
+    const release = await ctx.scheduler.acquire(ctx.treeId);
+    ctx.timings.push({ opId: r.opId, queuedAt, startedAt: now() });
+    state.observed.activeOps.set(r.opId, { driver, driverId: driver.id, model: ctx.model, effort: ctx.effort });
+    state.observed.lastResolved = { driverId: driver.id, model: ctx.model, effort: ctx.effort };
+    try {
+      state.journal.appendSync({
+        kind: "dispatch", opId: r.opId, callIdentity: ctx.callIdentity, driver: driver.id, driverVersion: driver.version,
+        model: ctx.model, effort: ctx.effort, prompt: ctx.req.prompt, options: ctx.req.options as Record<string, never>,
+        attachments: [], worktree: { path: created.binding.path, baseCommit: created.binding.baseCommit, owner: created.binding.owner },
+        inputDigest: ctx.inputsHash,
+      } as JournalRecord);
+      const writer = this.bindWriterAssignment({
+        runId: state.runId, opId: r.opId, attemptId, driver, stepGrant: ctx.stepGrant,
+        prompt: ctx.req.prompt, model: ctx.model, effort: ctx.effort, write: ctx.write,
+        worktree: created.binding, branch: created.branch, repository: this.repoDir(),
+        position: ctx.position, redactor: state.redactor, ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+      });
+      // The replacement attempt joins the same deadline/stop lifecycle as any live writer.
+      this.writerDeadlines.register({ runId: state.runId, opId: r.opId, driverId: driver.id, binding: writer,
+        checkout: created.binding.path, grant: ctx.stepGrant });
+      const raced = ctx.timeoutMs === undefined
+        ? { kind: "settled" as const, settlement: await driver.dispatch(req) }
+        : await this.raceDeadline(driver, req, ctx.timeoutMs);
+      if (raced.kind === "error") throw raced.error;
+      if (raced.kind === "timeout") {
+        await this.onDeadline(state, driver, req, ctx.nextPosition, raced.late);
+        return { ok: false };
+      }
+      if (this.writerDeadlines.isRevoked(r.opId)) {
+        return await this.refuseRevokedWriter(state, raced.settlement, ctx.nextPosition, writer);
+      }
+      return await this.settleFencedWriter(state, raced.settlement, ctx.schema, ctx.nextPosition, {
+        request: ctx.request, callIdentity: ctx.callIdentity, opId: r.opId, branch: created.branch, writer,
+      });
+    } finally {
+      state.observed.activeOps.delete(r.opId);
+      this.credentials.revokeChildCredential(credential.digest);
+      state.attemptCredentials.delete(credential.digest);
+      if (!this.writerDeadlines.holdSlot(r.opId, release)) release();
+    }
+  }
+
+  /**
+   * The verified merge set of a run (spec 7.3 step 5, 6.1), authenticated by the run
+   * capability: every published, passing writer commit whose assigned ref still equals
+   * its receipt, EXCLUDING any commit superseded by an approved replacement. Blocked or
+   * unproven effects contribute zero merge entries.
+   */
+  verifiedMergeSet(runId: string, capabilityToken: string): {
+    readonly commits: readonly string[]; readonly superseded: readonly string[]; readonly byOp: Readonly<Record<string, string>>;
+  } {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; the merge set is refused",
+        "present the run capability delivered at run creation");
+    }
+    const digest = readJsonIfPresent<{ digest: string }>(this.capabilityPath(runId))?.digest;
+    return writerRecovery.verifiedMergeSet(runDir(this.opts.workRoot, runId), this.repoDir(), digest, this.runs.get(runId)?.redactor);
   }
 
   /**
@@ -2916,10 +3423,22 @@ export class Supervisor {
     for (const run of treeRuns) {
       for (const [opId, active] of run.observed.activeOps) {
         run.observed.cancellations.set(opId, "requested");
-        pending.push({ run, opId, result: active.driver.cancel(opId).catch(() => ({ cancelled: "unknown" })) });
+        // A live fenced writer is first CLOSED under its commit-journal lock (revocation
+        // + owning-driver cancellation request, fsynced), so no effect of the stopped
+        // attempt can publish (spec 6.6, 7.3); then its owning driver is asked to cancel.
+        const closed = this.writerDeadlines.isWriter(opId)
+          ? this.writerDeadlines.revoke(opId, "stop", run.worktree).then((outcome) => {
+              if (outcome.revoked && run.ledger) this.metering.holdForInspection(opId);
+            }).catch(() => undefined)
+          : Promise.resolve();
+        pending.push({ run, opId, result: closed.then(() => active.driver.cancel(opId)).catch(() => ({ cancelled: "unknown" })) });
       }
     }
     const outcomes = await Promise.all(pending.map(async (entry) => ({ ...entry, cancelled: (await entry.result).cancelled })));
+    // A stopped writer proceeds to inspection only on an independent fence witness.
+    for (const { opId } of outcomes) {
+      if (this.writerDeadlines.isRevoked(opId)) await this.writerDeadlines.reconcile(opId).catch(() => undefined);
+    }
     let stopped = false;
     for (const { run, opId, cancelled } of outcomes) {
       if (cancelled === "confirmed") { run.observed.cancellations.set(opId, "confirmed"); stopped = true; }
@@ -2934,6 +3453,43 @@ export class Supervisor {
   /** The cancellation outcome recorded for an op (request vs confirmation), for tests. */
   cancellationOf(runId: string, opId: string): "requested" | "confirmed" | undefined {
     return this.runs.get(runId)?.observed.cancellations.get(opId);
+  }
+
+  /**
+   * Verified telemetry recovery for a run's turn (spec 6.3, F27), authenticated by the
+   * run capability. For each operation whose usage was lost on a METERED route, the
+   * OWNING route's trusted meter is asked for its reading; only its final cumulative
+   * count is minted and reconciled (charging the missing delta once). A partial or
+   * repeated partial reading is rejected and admission stays closed.
+   */
+  async reconcileTelemetry(runId: string, capabilityToken: string): Promise<TelemetryReconciliation> {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; telemetry reconciliation is refused",
+        "present the run capability delivered at run creation");
+    }
+    const ledger = this.runs.get(runId)?.ledger;
+    if (!ledger) return { recovered: [], rejected: [], outstanding: [] };
+    return this.metering.reconcile(ledger, (fields) => this.mintUsageReading(fields));
+  }
+
+  /**
+   * Reconcile a run's revoked (timed-out or stopped) fenced writers (spec 6.6, 7.3;
+   * F29), authenticated by the run capability. Each attempt proceeds to inspection only
+   * on an independent fence witness: its whole late diff is quarantined under a private
+   * reference, its disposition recorded and its checkout retired. Without a witness it
+   * stays pending and fenced.
+   */
+  async reconcileFencedWriters(runId: string, capabilityToken: string): Promise<WriterReconciliation[]> {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; writer reconciliation is refused",
+        "present the run capability delivered at run creation");
+    }
+    return this.writerDeadlines.reconcileRun(runId);
+  }
+
+  /** The fenced-writer attempts of a run and their revocation/inspection state (for tests and status). */
+  fencedWriterReport(runId: string): { attempts: FencedWriterAttemptReport[]; lateRefusals: readonly LateRefusal[] } {
+    return { attempts: this.writerDeadlines.report(runId), lateRefusals: this.writerDeadlines.lateRefusals(runId) };
   }
 
   /** The op ids currently in flight for a run (for tests and the status card). */
@@ -3107,11 +3663,17 @@ export class Supervisor {
     capabilityToken: string,
     opts: { readonly wait?: boolean; readonly readerGrant?: Grant; readonly liveReaderGrant?: () => Grant;
       readonly onProgress?: (card: ProgressCard) => void; readonly signal?: AbortSignal } = {},
-  ): Promise<{ status: RunStatus | "running"; value?: unknown; error?: string }> {
+  ): Promise<{ status: RunStatus | "running"; value?: unknown; error?: string; logs?: readonly (readonly unknown[])[] }> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
       throw controlError("unauthorized", "the run capability is missing or wrong; result is refused",
         "present the run capability delivered at run creation");
     }
+    // The client-facing log relay (spec 5 F31): the latest execution's journaled
+    // `log(...)` lines, verbatim and in call order, on this same authenticated surface.
+    const relay = (lines?: readonly (readonly unknown[])[]) => {
+      const logs = lines ?? this.logRelays.get(runId) ?? latestExecutionLogs(runDir(this.opts.workRoot, runId));
+      return logs.length > 0 ? { logs: logs.map((line) => [...line]) } : {};
+    };
     // B7 (F43): authorize the read against durable PRODUCING provenance AND the live
     // reader grant. A reader whose current authority has narrowed below the grant the
     // value was produced under cannot retrieve or reuse it, even with a valid
@@ -3144,7 +3706,7 @@ export class Supervisor {
         const result = await (opts.signal ? Promise.race([completion, aborted.promise]) : completion);
         authorizeRead(result.resolvedGrant);
         return { status: result.status, ...(result.value !== undefined ? { value: result.value } : {}),
-          ...(result.error ? { error: result.error } : {}) };
+          ...(result.error ? { error: result.error } : {}), ...relay(result.logs) };
       } finally {
         opts.signal?.removeEventListener("abort", disconnect);
         if (sink && live) live.watchers.delete(sink);
@@ -3157,7 +3719,7 @@ export class Supervisor {
       authorizeRead(report.resolvedGrant);
       return { status: report.status,
         ...(report.value !== undefined ? { value: report.value } : {}),
-        ...(report.error ? { error: report.error } : {}) };
+        ...(report.error ? { error: report.error } : {}), ...relay() };
     }
     // No terminal report yet. A non-waiting read NEVER hangs: a live run returns a
     // pending snapshot immediately (spec 8.2); only a truly unknown run is refused.
@@ -3454,6 +4016,8 @@ export class Supervisor {
   private async cleanupWorktree(state: RunState): Promise<void> {
     // Remove the worktree only when it is verified clean (never force-remove dirty).
     if (existsSync(state.worktree.path)) await this.worktrees.remove(this.repoDir(), state.worktree.path);
+    // Likewise any clean fresh checkout cut after a revoked writer tainted the run's.
+    await this.writerDeadlines.cleanupFresh(state.runId, (checkout) => this.worktrees.remove(this.repoDir(), checkout));
   }
 
   /** The bound worktree for a run (for tests / the worktree lane). */

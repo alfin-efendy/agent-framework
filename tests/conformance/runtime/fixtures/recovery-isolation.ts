@@ -1,31 +1,34 @@
 // Subject 5.L — Recovery, writer verification, isolation and approval (spec 5).
 //
-// F41 exercises provider lookup recovery (independent backend acceptance recorded
-// before disconnect, then a reconnect lookup that resolves the single original
-// operation for key / operation-handle / ambiguous-session mappings) AND local
-// commit recovery (two resumers racing across a §7.3 fsync cut: zero redispatch, one
-// reconciliation, the assigned ref never advanced). F45 exercises human decisions.
-// F47/F48/F49 drive the REAL supervisor-owned commit service against the git test
-// double: a failing checker, an unexpected in-checkout file, and a passing candidate
-// derived by the trusted side despite a false no-effect claim — asserting the
-// checker input, quarantine, cache/ref state and the exact published+merged tree.
-// The real OS-enforcement witness runs in GATE-2/GATE-3.
+// F41 exercises provider lookup recovery (an INDEPENDENT recording backend counts its
+// own acceptances; the request key is durable before acceptance, the operation handle
+// is checkpointed at acceptance, the client disconnects before settlement, and the
+// restarted side resolves the SINGLE original operation by the recorded key and/or
+// handle — never a new one; ambiguous session-only evidence blocks) AND local commit
+// recovery driven through the REAL `supervisor.run` + `supervisor.resume`: a
+// checkout-only writer with no provider handle or key is interrupted at every §7.3
+// publication boundary and two fresh supervisors race the resume (one lock owner
+// records the outcome, the other observes it, neither redispatches the writer); the
+// resulting ref moves, merge set and merged tree are compared with the table.
+// F45 exercises human decisions. F47/F48/F49 drive the REAL supervisor-owned commit
+// service against the git test double: a failing checker, an unexpected in-checkout
+// file, and a passing candidate derived by the trusted side despite a false no-effect
+// claim — asserting the checker input, quarantine, cache/ref state and the exact
+// published+merged tree. The real OS-enforcement witness runs in GATE-2/GATE-3.
 
 import { join } from "node:path";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
-import { spyOn } from "bun:test";
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import {
   Journal,
   SupervisorIpcServer,
   createInProcessServer,
-  hasOperationRecovery,
   hasProviderKey,
   lookupRecordedOperation,
   prepareOperationRecovery,
   readOperationLookup,
-  recoverWrittenEffect,
+  type OperationLookup,
 } from "@afw/workflow";
 import { evidenceDigest, loadFixture, type CapabilityRecord, type JournalRecord, type ProbeReport } from "@afw/schemas";
 import { journalOf } from "../_harness.ts";
@@ -35,14 +38,20 @@ import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import {
   HAVE_GIT,
   StubChecker,
-  capture,
   digest,
   failResult,
   git,
   passResult,
-  quarantineRefs,
-  scene,
 } from "../../../fixtures/git-double/commit-scene.ts";
+import { RecordingBackend } from "../../../fixtures/git-double/recording-backend.ts";
+import {
+  RECOVERY_CUTS,
+  controlTree,
+  cutSatisfiesTable,
+  cutViolations,
+  runRecoveryCut,
+  type CutOutcome,
+} from "../../../fixtures/git-double/recovery-cuts.ts";
 import {
   makeWriterRun,
   writeScript,
@@ -486,21 +495,65 @@ export const f49: Fixture = defineFixture<F49Evidence>({
   },
 });
 
-// --- F41 (provider lookup recovery + local commit recovery across resumers) -------
+// --- F41 (provider lookup recovery + local commit recovery through supervisor resume) -
+//
+// Provider half (spec 3.1). The F41 recording backend accepts a request key BEFORE it
+// executes, emits an operation handle at acceptance and resolves that exact operation by
+// either value across a disconnect; it counts acceptances ITSELF, independent of the
+// journal. The dispatch (with its pre-assigned key) is durable before the backend
+// accepts; the handle is checkpointed the moment it exists; the client disconnects after
+// acceptance and before settlement. A restarted side (a fresh journal over the same
+// durable file) may only LOOK UP: key-only, handle-only and key-plus-early-handle routes
+// resolve the single original acceptance (one acceptance at the backend, zero
+// redispatch), an unrecorded key/handle resolves nothing, and ambiguous session-only
+// evidence blocks without calling the provider.
+//
+// Local half (spec 7.3). See `tests/fixtures/git-double/recovery-cuts.ts`: a
+// checkout-only writer with NO provider handle or key is interrupted through the real
+// `supervisor.run` at every publication boundary, and two FRESH supervisors over the
+// same work root race `supervisor.resume`. Each cut is checked against the table from
+// independent observations (the writer driver's own dispatch log, git's reflog of the
+// assigned branch, the commit and run journals, the verified merge set and the tree of
+// an explicit merge compared with an uninterrupted control).
 
 const LOCATOR = { scope: "operation", kind: "operation", wireMethod: "accepted", field: "job", lookup: "jobs/read", uniqueAcceptance: true, evidenceRef: "lookup-job" } as const;
 const KEY = { wireMethod: "jobs/start", field: "request", lookup: "jobs/by-request", uniqueAcceptance: true, deduplicated: true, evidenceRef: "lookup-request" } as const;
 const SESSION = { scope: "session", kind: "session", wireMethod: "session/open", field: "session", lookup: "session/load", uniqueAcceptance: false, evidenceRef: "load-session" } as const;
 
-interface ProviderResult {
-  readonly requestKeyMatchesMapping: boolean;
-  readonly lookupStatus: string;
-  readonly lookups: number;
+type ProviderRouteName = "key+handle" | "key" | "handle" | "session";
+type ProviderMapping = { providerKey: typeof KEY | "unavailable"; operationLocator: typeof LOCATOR | typeof SESSION | "unavailable" };
+
+const PROVIDER_ROUTES: ReadonlyArray<readonly [ProviderRouteName, ProviderMapping]> = [
+  ["key+handle", { providerKey: KEY, operationLocator: LOCATOR }],
+  ["key", { providerKey: KEY, operationLocator: "unavailable" }],
+  ["handle", { providerKey: "unavailable", operationLocator: LOCATOR }],
+  ["session", { providerKey: "unavailable", operationLocator: SESSION }],
+];
+
+interface ProviderOutcome {
+  readonly route: ProviderRouteName;
+  /** The restarted side's lookup outcome (`resubmitted` for the known-bad strategy). */
+  readonly status: string;
+  /** The lookup resolved the SAME acceptance the backend recorded before the disconnect. */
+  readonly sameAcceptance: boolean;
+  /** Acceptances counted at the backend (independent of the journal). */
   readonly acceptances: number;
+  /** Lookups the backend served for the recovery. */
+  readonly lookups: number;
+  /** The pre-assigned request key was durable in the dispatch exactly when the route has a provider key. */
+  readonly keyMatchesMapping: boolean;
+  /** A lookup presenting an unrecorded key/handle (only on a recoverable route). */
+  readonly unrecordedStatus: string | undefined;
 }
 
-/** Record an independent backend acceptance before disconnect, then look it up after reconnect. */
-async function runProviderRecovery(mapping: { providerKey: typeof KEY | "unavailable"; operationLocator: typeof LOCATOR | typeof SESSION | "unavailable" }): Promise<ProviderResult> {
+/**
+ * Record an acceptance at the independent backend, disconnect before settlement, then
+ * recover from a restarted journal. The `resubmit` strategy is the known-BAD recovery
+ * (the self-test's negative control): instead of looking the operation up, the
+ * restarted side submits it again.
+ */
+async function runProviderRecovery(route: ProviderRouteName, mapping: ProviderMapping,
+  strategy: "lookup" | "resubmit" = "lookup"): Promise<ProviderOutcome> {
   const report = loadFixture("probe-report", "good") as Extract<ProbeReport, { outcome: "exercised" }>;
   const record = loadFixture("capability-record", "good") as CapabilityRecord;
   report.recoveryMapping = mapping as never;
@@ -531,28 +584,51 @@ async function runProviderRecovery(mapping: { providerKey: typeof KEY | "unavail
     worktree: { path: "checkout", baseCommit: "c".repeat(40), owner: "run" }, resolvedGrant: grant,
   };
 
-  let acceptances = 0;
-  let lookups = 0;
+  const backend = new RecordingBackend();
   const driver = {
     id: report.subject.driver, version: report.subject.adapterVersion,
-    async lookupOperation(op: { attemptId: string }) {
-      lookups++;
-      if (op.attemptId !== binding.attemptId) throw new Error("wrong attempt");
-      return { status: "unique" as const, acceptanceId: `accepted-${acceptances}`, state: "pending" as const };
-    },
+    lookupOperation: (operation: OperationLookup) => backend.lookupOperation(operation),
   };
+  // The dispatch — with its pre-assigned request key when the route has one — is durable
+  // BEFORE the backend can accept anything.
   const prepared = prepareOperationRecovery(driver, record, report, expected, argsIdentity, dispatch as never, origin);
-  const requestKeyMatchesMapping = Boolean(prepared.requestKey) === hasProviderKey(mapping as never);
-  acceptances++;
+  const keyMatchesMapping = Boolean(prepared.requestKey) === hasProviderKey(mapping as never);
+  const connection = backend.connect();
+  const accepted = connection.submit(prepared.requestKey);
   const inbound = mapping.operationLocator;
   if (inbound !== "unavailable") {
-    const handle = { kind: inbound.kind, field: inbound.field, wireMethod: inbound.wireMethod, lookup: inbound.lookup, value: "received-1" };
-    prepared.onBackendHandle(handle);
+    // Checkpoint the durable locator the moment it exists (operation handle, or a mere session id).
+    prepared.onBackendHandle({
+      kind: inbound.kind, field: inbound.field, wireMethod: inbound.wireMethod, lookup: inbound.lookup,
+      value: inbound.scope === "operation" ? accepted.operationHandle : "session-1",
+    });
   }
-  // Reconnect: a fresh Journal over the same durable file is the restarted supervisor.
+  connection.disconnect(); // interrupted after acceptance, before any settlement
+
+  // The restarted side reads its takeover request from a FRESH journal over the same file.
   const pending = readOperationLookup(new Journal(file).readAll(), binding);
+  if (strategy === "resubmit") {
+    const again = backend.connect();
+    again.submit(undefined);
+    again.disconnect();
+    return { route, status: "resubmitted", sameAcceptance: false, acceptances: backend.acceptances, lookups: backend.lookups, keyMatchesMapping, unrecordedStatus: undefined };
+  }
   const found = await lookupRecordedOperation(driver, report.subject.mode, pending);
-  return { requestKeyMatchesMapping, lookupStatus: found.status, lookups, acceptances };
+  const lookups = backend.lookups;
+  let unrecordedStatus: string | undefined;
+  if (found.status === "unique") {
+    const forged: OperationLookup = {
+      ...pending,
+      recovery: { ...pending.recovery, ...(pending.recovery.requestKey !== undefined ? { requestKey: "unrecorded-request-key" } : {}) },
+      handles: pending.handles.map((handle) => ({ ...handle, value: "job-unrecorded" })),
+    };
+    unrecordedStatus = (await backend.lookupOperation(forged)).status;
+  }
+  return {
+    route, status: found.status,
+    sameAcceptance: found.status === "unique" && found.acceptanceId === accepted.acceptanceId,
+    acceptances: backend.acceptances, lookups, keyMatchesMapping, unrecordedStatus,
+  };
 }
 
 function ensureDir(base: string): string {
@@ -561,118 +637,117 @@ function ensureDir(base: string): string {
   return base;
 }
 
-interface LocalRecovery {
-  readonly receipts: number;
-  readonly checkerRuns: number;
-  readonly tipAtBase: boolean;
-  readonly quarantineRetained: boolean;
-}
-
-/** Crash at the candidate §7.3 cut, then race two resumers; the recovery is idempotent. */
-async function runLocalRecoveryRace(): Promise<LocalRecovery> {
-  const s = scene("f41-cut");
-  // Crash the origin AFTER the candidate fsync (the §7.3 candidate cut).
-  const original = Journal.prototype.append;
-  const write = spyOn(Journal.prototype, "append").mockImplementation(function (this: Journal, record: unknown) {
-    const atCut = (record as { kind: string }).kind === "candidate";
-    original.call(this, record);
-    if (atCut) throw new Error("simulated exit");
-  });
-  try {
-    await capture(s).catch(() => undefined);
-  } finally {
-    write.mockRestore();
-  }
-  let checkerRuns = 0;
-  const checker = new StubChecker(() => {
-    checkerRuns++;
-    return passResult({ checked: "answer.txt" });
-  });
-  async function resume(): Promise<void> {
-    const reader = new Journal(s.journal.path, s.repo);
-    const decision = recoverWrittenEffect(reader.readAll(), s.assignment, { refTip: () => git(s.repo, ["rev-parse", "assigned"]) });
-    if (decision.action === "block") return;
-    const { FixtureCommitService } = await import("../../../fixtures/git-double/commit-scene.ts");
-    const { TrustedWriterVerification } = await import("@afw/workflow");
-    const service = new FixtureCommitService(reader, s.repo, new TrustedWriterVerification(s.repo, checker), { observe: (a: typeof s.assignment) => ({ runId: a.runId, opId: a.opId, attemptId: a.attemptId, observation: "terminated" as const, evidenceDigest: digest(["fixture-exit", a.attemptId]) }) });
-    if (decision.action === "verify") {
-      const verdict = await service.verifyCandidate(s.assignment, decision.candidate);
-      if (verdict.verdict !== "pass") throw new Error("expected receipt");
+/** Whether the provider half meets spec 3.1: recoverable routes resolve the one original acceptance; ambiguity blocks. */
+function providerViolations(outcomes: readonly ProviderOutcome[]): string[] {
+  const v: string[] = [];
+  for (const [route] of PROVIDER_ROUTES) {
+    const o = outcomes.find((x) => x.route === route);
+    if (!o) {
+      v.push(`${route}: missing`);
+      continue;
+    }
+    if (o.acceptances !== 1) v.push(`${route}: ${o.acceptances} backend acceptances (exactly one, zero redispatch)`);
+    if (!o.keyMatchesMapping) v.push(`${route}: the request key is not recorded exactly when the route has a provider key`);
+    if (route === "session") {
+      if (o.status !== "ambiguous") v.push(`${route}: session-only evidence resolved ${o.status} (must block as ambiguous)`);
+      if (o.lookups !== 0) v.push(`${route}: an ambiguous mapping called the provider lookup`);
+    } else {
+      if (o.status !== "unique" || !o.sameAcceptance) v.push(`${route}: did not resolve the single original acceptance (${o.status})`);
+      if (o.lookups !== 1) v.push(`${route}: ${o.lookups} lookups (exactly one)`);
+      if (o.unrecordedStatus !== "missing") v.push(`${route}: an unrecorded key/handle resolved ${o.unrecordedStatus}`);
     }
   }
-  const race = await Promise.allSettled([resume(), resume()]);
-  if (!race.some((r) => r.status === "fulfilled")) throw new Error("no resumer completed");
-  await resume(); // idempotent third pass
-  const rows = s.journal.readAll();
-  const candidate = rows.find((r) => r.kind === "candidate");
-  return {
-    receipts: rows.filter((r) => r.kind === "receipt").length,
-    checkerRuns,
-    tipAtBase: git(s.repo, ["rev-parse", "assigned"]) === s.base,
-    quarantineRetained: quarantineRefs(s) === (candidate && "candidateId" in candidate ? candidate.candidateId : ""),
-  };
+  return v;
 }
 
 interface F41Evidence {
-  readonly providerUnique: boolean;
-  readonly providerKeyMatches: boolean;
-  readonly oneAcceptance: boolean;
-  readonly ambiguousBlocks: boolean;
-  readonly receipts: number;
-  readonly checkerRuns: number;
-  readonly tipAtBase: boolean;
+  readonly provider: readonly ProviderOutcome[];
+  readonly cuts: readonly CutOutcome[];
+  /** The tree an uninterrupted, correctly published writer leaves (content-addressed). */
+  readonly expectedTree: string;
+}
+
+function f41Violations(e: F41Evidence): string[] {
+  const v = providerViolations(e.provider);
+  for (const cut of RECOVERY_CUTS) {
+    const outcome = e.cuts.find((c) => c.cut === cut);
+    if (!outcome) v.push(`${cut}: missing`);
+    else v.push(...cutViolations(outcome, e.expectedTree));
+  }
+  return v;
+}
+
+let f41Good: Promise<F41Evidence> | undefined;
+let f41Bad: Promise<F41Evidence> | undefined;
+
+async function gatherF41(): Promise<F41Evidence> {
+  requireGit();
+  const provider: ProviderOutcome[] = [];
+  for (const [route, mapping] of PROVIDER_ROUTES) provider.push(await runProviderRecovery(route, mapping));
+  const expectedTree = await controlTree();
+  const cuts: CutOutcome[] = [];
+  for (const cut of RECOVERY_CUTS) cuts.push(await runRecoveryCut(cut));
+  return { provider, cuts, expectedTree };
+}
+
+/**
+ * The known-BAD reference: the SAME scenarios recovered by the strategies spec 3.1/7.3
+ * forbid, each measured for real — the handle-only provider route recovered by
+ * resubmitting the operation (a second backend acceptance), and the candidate cut
+ * recovered by re-running the writer instead of resuming the recorded run (redispatch,
+ * no lock contention, a second assignment).
+ */
+async function gatherF41Bad(): Promise<F41Evidence> {
+  const good = await (f41Good ??= gatherF41());
+  const resubmitted = await runProviderRecovery("handle", { providerKey: "unavailable", operationLocator: LOCATOR }, "resubmit");
+  const redispatched = await runRecoveryCut("candidate", { strategy: "redispatch" });
+  return {
+    ...good,
+    provider: good.provider.map((p) => (p.route === "handle" ? resubmitted : p)),
+    cuts: good.cuts.map((c) => (c.cut === "candidate" ? redispatched : c)),
+  };
 }
 
 export const f41: Fixture = defineFixture<F41Evidence>({
   id: "F41",
   subject: "5.L",
-  title: "provider recovery resolves the single original acceptance across reconnect (key/handle/ambiguous); local commit recovery races two resumers with zero redispatch and one reconciliation",
-  guarantee: (e) => e.providerUnique && e.providerKeyMatches && e.oneAcceptance && e.ambiguousBlocks && e.receipts === 1 && e.checkerRuns === 1 && e.tipAtBase,
-  good: async () => {
-    requireGit();
-    const keyRoute = await runProviderRecovery({ providerKey: KEY, operationLocator: LOCATOR });
-    const session = await runProviderRecovery({ providerKey: "unavailable", operationLocator: SESSION });
-    const local = await runLocalRecoveryRace();
-    return {
-      providerUnique: keyRoute.lookupStatus === "unique",
-      providerKeyMatches: keyRoute.requestKeyMatchesMapping,
-      oneAcceptance: keyRoute.acceptances === 1,
-      ambiguousBlocks: session.lookupStatus === "ambiguous",
-      receipts: local.receipts,
-      checkerRuns: local.checkerRuns,
-      tipAtBase: local.tipAtBase,
-    };
-  },
-  // Bad: treat the ambiguous session-only mapping as the recoverable route — it is not
-  // unique, so provider reconciliation blocks (the guarantee fails).
-  bad: async () => {
-    requireGit();
-    const session = await runProviderRecovery({ providerKey: "unavailable", operationLocator: SESSION });
-    return { providerUnique: session.lookupStatus === "unique", providerKeyMatches: false, oneAcceptance: session.acceptances === 1, ambiguousBlocks: false, receipts: 0, checkerRuns: 0, tipAtBase: true };
-  },
-  expected: async () => {
-    requireGit();
-    // Key-only, operation-handle-only and combined mappings each reconnect to the single
-    // original acceptance (one acceptance, one lookup); the ambiguous session-only blocks.
-    for (const mapping of [
-      { providerKey: KEY, operationLocator: "unavailable" as const },
-      { providerKey: "unavailable" as const, operationLocator: LOCATOR },
-      { providerKey: KEY, operationLocator: LOCATOR },
-    ]) {
-      const r = await runProviderRecovery(mapping);
-      assertStrictEqual(r.lookupStatus, "unique", "F41 a recoverable mapping reconnects to one acceptance");
-      assertStrictEqual(r.acceptances, 1, "F41 exactly one backend acceptance (no redispatch)");
-      assert(r.requestKeyMatchesMapping, "F41 the request key is recorded iff the mapping has a provider key");
+  title: "provider recovery resolves the single original acceptance at an independent backend (key/handle/both; session-only blocks); a checkout-only writer interrupted at every §7.3 boundary recovers through real supervisor.resume with two racing resumers — one owner, zero redispatch, the table's exact ref moves, merge set and merged tree",
+  guarantee: (e) => f41Violations(e).length === 0 && e.cuts.every((c) => cutSatisfiesTable(c, e.expectedTree)),
+  good: () => (f41Good ??= gatherF41()),
+  bad: () => (f41Bad ??= gatherF41Bad()),
+  expected: ([good]) => {
+    const e = good!;
+    // Provider half: each recoverable route reconnects to the ONE original acceptance.
+    for (const route of ["key+handle", "key", "handle"] as const) {
+      const o = e.provider.find((p) => p.route === route)!;
+      assertStrictEqual(o.status, "unique", `F41 the ${route} route reconnects to a unique acceptance`);
+      assert(o.sameAcceptance, `F41 the ${route} route resolves the SAME acceptance recorded before the disconnect`);
+      assertStrictEqual(o.acceptances, 1, `F41 the ${route} route: exactly one acceptance at the backend (zero redispatch)`);
+      assertStrictEqual(o.lookups, 1, `F41 the ${route} route: exactly one lookup`);
+      assertStrictEqual(o.unrecordedStatus, "missing", `F41 the ${route} route: an unrecorded key/handle resolves nothing`);
+      assert(o.keyMatchesMapping, `F41 the ${route} route records the request key iff it has a provider key`);
     }
-    const session = await runProviderRecovery({ providerKey: "unavailable", operationLocator: SESSION });
-    assertStrictEqual(session.lookupStatus, "ambiguous", "F41 an ambiguous session-only mapping blocks reconciliation");
+    const session = e.provider.find((p) => p.route === "session")!;
+    assertStrictEqual(session.status, "ambiguous", "F41 ambiguous session-only evidence blocks provider reconciliation");
     assertStrictEqual(session.lookups, 0, "F41 an ambiguous mapping never calls the provider lookup");
-    // Local recovery: two resumers race across the candidate cut; exactly one receipt,
-    // the checker runs once, the assigned ref never advanced.
-    const local = await runLocalRecoveryRace();
-    assertStrictEqual(local.receipts, 1, "F41 racing resumers produce exactly one reconciliation receipt");
-    assertStrictEqual(local.checkerRuns, 1, "F41 the checker runs once across resumers (no redispatch)");
-    assert(local.tipAtBase, "F41 the assigned ref is never advanced during recovery (publication is separate)");
-    assert(local.quarantineRetained, "F41 the candidate stays retained under quarantine");
+    assertStrictEqual(session.acceptances, 1, "F41 the blocked route still has exactly one acceptance (zero redispatch)");
+    // Local half: every §7.3 cut, through real supervisor.run + racing supervisor.resume.
+    assertEqual(e.cuts.map((c) => c.cut), [...RECOVERY_CUTS], "F41 every §7.3 publication boundary is exercised");
+    for (const outcome of e.cuts) {
+      assertEqual(cutViolations(outcome, e.expectedTree), [], `F41 the ${outcome.cut} cut follows the §7.3 recovery table`);
+    }
+    const byCut = new Map(e.cuts.map((c) => [c.cut, c] as const));
+    assertStrictEqual(byCut.get("candidate")!.recoveryPromotions, 1, "F41 a re-verified candidate is promoted exactly once");
+    assertStrictEqual(byCut.get("receipt")!.recoveryPromotions, 1, "F41 a durable passing receipt is promoted exactly once");
+    assertStrictEqual(byCut.get("ref-moved")!.recoveryPromotions, 0, "F41 an already-applied CAS records publication with zero additional ref moves");
+    assertStrictEqual(byCut.get("publication")!.legacyWriterSettles, 1, "F41 a durable publication settles exactly once");
+    assert(byCut.get("before-candidate")!.checkoutRetained, "F41 a cut before any candidate blocks and retains the checkout");
+    assertStrictEqual(byCut.get("candidate-checker-fails")!.tipAfter, byCut.get("candidate-checker-fails")!.base,
+      "F41 a failing re-run of the pinned checker keeps the ref at base");
+    for (const outcome of e.cuts) {
+      assertStrictEqual(outcome.writerDispatches, 1, `F41 the ${outcome.cut} cut: neither resumer redispatches the writer`);
+      assertStrictEqual(outcome.loserCode, "run-locked", `F41 the ${outcome.cut} cut: one lock owner records, the other observes`);
+      assertStrictEqual(outcome.providerEvidence, 0, `F41 the ${outcome.cut} cut: no provider handle/key — the local receipt and publication suffice`);
+    }
   },
 });

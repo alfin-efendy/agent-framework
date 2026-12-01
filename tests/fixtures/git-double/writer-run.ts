@@ -15,9 +15,10 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import {
+  InjectedFault,
   Journal,
   Supervisor,
   SupervisorCommitService,
@@ -27,6 +28,7 @@ import {
   type AgentDriver,
   type CancelResult,
   type CommitReceipt,
+  type SupervisorOptions,
   type DispatchRequest,
   type DriverContext,
   type GitResult,
@@ -36,7 +38,7 @@ import {
   type Settlement,
   type SideEffect,
 } from "@afw/workflow";
-import type { CapabilityRecord } from "@afw/schemas";
+import type { CapabilityRecord, JournalRecord } from "@afw/schemas";
 import { FixtureCommitService, StubChecker, passResult } from "./commit-scene.ts";
 import { gitDoubleRoot } from "./candidates.ts";
 
@@ -94,6 +96,18 @@ export interface WriterResponse {
   /** The side-effect the worker CLAIMS (possibly false — never trusted). */
   readonly sideEffect?: SideEffect;
   readonly outputSource?: OutputSource;
+  /**
+   * Simulate the SUPERVISOR crashing right after this worker finished writing its
+   * checkout and before any trusted capture: the dispatch rejects with the journal's
+   * `InjectedFault`, so the run is interrupted with no candidate checkpoint (the first
+   * row of the spec 7.3 recovery table).
+   */
+  readonly crashAfterWrite?: boolean;
+  /**
+   * Hold the dispatch (files already written) until the fixture calls `releaseHeld()`,
+   * then return the settlement LATE — after the step deadline when one is armed.
+   */
+  readonly hold?: boolean;
 }
 
 /**
@@ -108,6 +122,17 @@ export class RecordingWriterDriver implements AgentDriver {
   readonly launch = "in-process" as const;
   readonly requiresFencedCapture = true;
   readonly dispatched: string[] = [];
+  private readonly held: Array<() => void> = [];
+  /** Release every held dispatch (each then returns its late settlement). */
+  releaseHeld(): void {
+    for (const release of this.held.splice(0)) release();
+  }
+  /** The prompts dispatched, in order (independent of any supervisor journal). */
+  readonly prompts: string[] = [];
+  /** The assigned checkout each dispatch wrote into, in order. */
+  readonly checkouts: string[] = [];
+  /** An optional sequence shared with other recording drivers (cross-driver dispatch order). */
+  sequence: string[] | undefined;
 
   constructor(private readonly responses: Record<string, WriterResponse>) {}
 
@@ -117,7 +142,10 @@ export class RecordingWriterDriver implements AgentDriver {
 
   async dispatch(req: DispatchRequest): Promise<Settlement> {
     this.dispatched.push(req.opId);
-    const response = this.responses[req.prompt] ?? { files: {}, value: "four", sideEffect: "none" as const };
+    this.prompts.push(req.prompt);
+    this.checkouts.push(req.worktree.path);
+    this.sequence?.push(req.prompt);
+    const response: WriterResponse = this.responses[req.prompt] ?? { files: {}, value: "four", sideEffect: "none" as const };
     // Write the worker's effect into its own assigned checkout (before it is fenced).
     for (const [name, content] of Object.entries(response.files)) {
       const target = path.join(req.worktree.path, name);
@@ -127,6 +155,8 @@ export class RecordingWriterDriver implements AgentDriver {
         writeFileSync(target, content);
       }
     }
+    if (response.crashAfterWrite) throw new InjectedFault(`supervisor crash after ${req.opId} wrote its checkout`);
+    if (response.hold) await new Promise<void>((resolve) => this.held.push(resolve));
     return {
       opId: req.opId,
       outcome: "value",
@@ -172,6 +202,19 @@ export interface WriterRun {
   runIds(): string[];
   /** A commit service over the durable commit journal, for the explicit §7.3-step-5 merge. */
   mergeService(runId: string, opId: string): SupervisorCommitService;
+  /**
+   * A FRESH supervisor over the same work root, repository, drivers and checker — the
+   * restarted (or a second, racing) supervisor process that resumes from durable state.
+   */
+  freshSupervisor(): Supervisor;
+  /** The legacy run journal records of a run (dispatch / settle / reconcile). */
+  runRecords(runId: string): JournalRecord[];
+  /** The commits a branch ref has pointed at, newest first (its reflog: creation + every move). */
+  refLog(branch: string): string[];
+  /** The tree id of a revision. */
+  treeOf(revision: string): string;
+  /** Run a trusted git command in the repository (test-side setup, e.g. a rogue ref advance). */
+  git(args: readonly string[]): string;
 }
 
 /**
@@ -184,6 +227,10 @@ export function makeWriterRun(label: string, options: {
   writers: Record<string, WriterResponse>;
   checker?: StubChecker;
   baseFiles?: Record<string, string>;
+  /** Additional (non-writer) drivers by id, e.g. a recording reader for the prefix/reader calls. */
+  extraDrivers?: Record<string, AgentDriver>;
+  /** A controllable step-deadline timer (spec 4.3), injected for deterministic deadline tests. */
+  timer?: NonNullable<SupervisorOptions["timer"]>;
 }): WriterRun {
   const dir = mkdtempSync(path.join(gitDoubleRoot(), `wr-${label}-`));
   const repo = path.join(dir, "repo");
@@ -191,6 +238,8 @@ export function makeWriterRun(label: string, options: {
   rawGit(repo, ["init", "-b", "main"]);
   rawGit(repo, ["config", "core.autocrlf", "false"]);
   rawGit(repo, ["config", "core.safecrlf", "false"]);
+  // Every ref move is logged, so promotions are counted from git itself (never the journal).
+  rawGit(repo, ["config", "core.logAllRefUpdates", "always"]);
   for (const [name, bytes] of Object.entries(options.baseFiles ?? { "seed.txt": "seed\n" })) {
     mkdirSync(path.dirname(path.join(repo, name)), { recursive: true });
     writeFileSync(path.join(repo, name), bytes);
@@ -205,15 +254,17 @@ export function makeWriterRun(label: string, options: {
   const checker = options.checker ?? new StubChecker(() => passResult({ checked: "answer.txt" }));
   const driver = new RecordingWriterDriver(options.writers);
 
-  const supervisor = new Supervisor({
+  const newSupervisor = (): Supervisor => new Supervisor({
     workRoot,
-    drivers: { writer: driver },
+    drivers: { ...(options.extraDrivers ?? {}), writer: driver },
     gitRunner: new SpawnGitRunner(),
     repoDir: repo,
     hostOS: process.platform === "win32" ? "windows" : "linux",
+    ...(options.timer ? { timer: options.timer } : {}),
     commitServiceFactory: ({ journal, repository }) =>
       new FixtureCommitService(journal, repository, new TrustedWriterVerification(repository, checker), fixtureFence()),
   });
+  const supervisor = newSupervisor();
 
   const commitJournal = (runId: string, opId: string): Journal =>
     new Journal(path.join(workRoot, "runs", runId, "commits", opId, "journal.jsonl"), repo);
@@ -221,6 +272,15 @@ export function makeWriterRun(label: string, options: {
   return {
     supervisor, workRoot, repo, base, driver, checker,
     commitJournal,
+    freshSupervisor: newSupervisor,
+    runRecords: (runId) => {
+      const file = path.join(workRoot, "runs", runId, "journal.jsonl");
+      return readFileSync(file, "utf8").split("\n").filter((l) => l.trim().length > 0).map((l) => JSON.parse(l) as JournalRecord);
+    },
+    refLog: (branch) => rawGit(repo, ["reflog", "show", "--format=%H", `refs/heads/${branch}`, "--"])
+      .split("\n").filter((l) => l.length > 0),
+    treeOf: (revision) => rawGit(repo, ["rev-parse", `${revision}^{tree}`]),
+    git: (args) => rawGit(repo, args),
     assignedTip: (runId) => rawGit(repo, ["rev-parse", `afw/${runId}/main`]),
     commitKinds: (runId, opId) => commitJournal(runId, opId).readAll().map((r) => r.kind),
     quarantineRefs: () => rawGit(repo, ["for-each-ref", "--format=%(objectname)", "refs/afw/quarantine"]),
@@ -239,8 +299,17 @@ export function writeScript(
   permitted: ReadonlyArray<{ readonly path: string; readonly kinds: readonly string[] }>,
   checkerDigest = digest("checker"),
 ): string {
+  return `async function run(){ return await agent(${JSON.stringify(prompt)}, ${writeOptions(permitted, checkerDigest)}); }`;
+}
+
+/** The literal `agent()` options object of a fenced writer call (optionally naming its driver). */
+export function writeOptions(
+  permitted: ReadonlyArray<{ readonly path: string; readonly kinds: readonly string[] }>,
+  checkerDigest = digest("checker"),
+  driver?: string,
+): string {
   const write = { permitted, checker: { id: "check-answer", revision: 1, digest: checkerDigest } };
-  return `async function run(){ return await agent(${JSON.stringify(prompt)}, { write: ${JSON.stringify(write)} }); }`;
+  return JSON.stringify({ ...(driver ? { driver } : {}), write });
 }
 
 export const WRITER_GRANT = workspaceWriteGrant();

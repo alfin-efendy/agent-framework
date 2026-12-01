@@ -1,12 +1,14 @@
 // Subject 5.J — Budget and deadlines (spec section 5).
 //
 // F25 checks exhaustion (throws before dispatch) and unlimited mode. F26 and F27
-// cover standalone reporting and fail-closed telemetry loss with recovery. F28
-// measures per-source cumulative deltas with duplicates charging zero. F29 fences a
-// held call: budget exhaustion refuses the next call while a held reservation runs,
-// and a timed-out call returns null with cancellation reaching the owning driver and
-// no ref move. F39 checks per-call caps and the deadline. These compose the SHIPPED
-// budget ledger and supervisor through the public barrel; no model call, no network.
+// cover standalone reporting and fail-closed telemetry loss with recovery (F27 drives a
+// REAL metered worker settling without usage through the supervisor). F28 measures
+// per-source cumulative deltas with duplicates charging zero. F29 drives budget
+// exhaustion while a held call runs and best-effort / witnessed-exit WRITERS through
+// the supervisor's real deadline, revocation, late refusal, fence, quarantine, cleanup
+// and fresh-checkout path. F39 checks per-call caps on the wire of an enforcing route
+// and the owning driver's cancel at the deadline. These compose the SHIPPED budget
+// ledger and supervisor; no model call, no network.
 
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
@@ -25,7 +27,10 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import * as path from "node:path";
 import { controllableTimer, HoldDriver, makeSupervisor, tick, WRITE } from "../_support.ts";
 import { journalOf, makeFakeHarness, recordsOfKind } from "../_harness.ts";
-import { HAVE_GIT, assignedTip, quarantineRefs, scene } from "../../../fixtures/git-double/commit-scene.ts";
+// The `fake` driver is the SHIPPED test driver, imported through its source path (not the public barrel).
+import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
+import { HAVE_GIT } from "../../../fixtures/git-double/commit-scene.ts";
+import { WRITER_GRANT, deadlineScript, makeDeadlineRun } from "../../../fixtures/git-double/writer-deadline-run.ts";
 
 // --- Ledger helpers (compose the public ledger; mirror the shipped contracts) -----
 
@@ -247,36 +252,184 @@ export const f26: Fixture = defineFixture<StandaloneCard>({
   },
 });
 
-// --- F27 ------------------------------------------------------------------------
+// --- F27 (a REAL metered worker settles without usage; admission closes until verified recovery) ---
+//
+// Driven end-to-end through the SHIPPED supervisor on a standalone turn of 20. The
+// default route DECLARES `metered` (it reports cumulative `outputTokens`), so a worker
+// settlement that omits usage is telemetry LOSS: the supervisor faults that source at
+// the shared ledger, the next admitting call is refused `telemetry-unknown` BEFORE
+// dispatch and script reads throw. Recovery evidence comes only from the OWNING
+// route's trusted meter: a partial reading and a repeated partial are rejected (the
+// turn stays closed — a second real call is refused), then the verified final reading
+// of 7 reconciles once (spent 12 = host 5 + 7, remaining 8) and one eligible call
+// starts. The bad control is an UNMETERED route: the same usage-less settlement keeps
+// zero spend and never closes admission (no false closure).
 
-export const f27: Fixture = defineFixture<{ standaloneRefusal: string; recovered: boolean }>({
+interface F27Evidence {
+  readonly refusals: readonly string[];
+  readonly readFault: string;
+  readonly spent: number | null;
+  readonly remaining: number | null;
+  readonly after: unknown;
+  readonly rejected: readonly string[];
+  readonly recovered: ReadonlyArray<{ opId: string; amount: number }>;
+  readonly cardOutstandingWhileClosed: readonly string[] | undefined;
+  readonly duplicateAfterRecovery: { recovered: number; newObservations: number };
+  readonly observations: ReadonlyArray<{ kind: string; reason?: string; opId?: string; amount?: number; source?: string; fault?: string }>;
+  readonly dispatchedPrompts: readonly string[];
+  readonly workerOpId: string;
+  readonly hostOpId: string;
+}
+
+/** Guest-visible error text normalised to the recorded reason it carries. */
+function reasonIn(text: string): string {
+  for (const reason of ["telemetry-unknown", "telemetry-incomplete", "call-budget-refused", "budget-exhausted"]) {
+    if (text.includes(reason)) return reason;
+  }
+  return text;
+}
+
+const F27_MSG = "function msg(e){ return String(e && e.message !== undefined ? e.message : e); }";
+const F27_SCRIPT = F27_MSG + " async function run(){ " +
+  "const h1 = agent('hold-1', { driver: 'hold1' }); const h2 = agent('hold-2', { driver: 'hold2' }); " +
+  "await agent('host'); await agent('worker'); const refusals = []; " +
+  "try { await agent('next-1'); refusals.push('admitted'); } catch (e) { refusals.push(msg(e)); } " +
+  "let readFault = 'none'; try { budget.spent(); } catch (e) { readFault = msg(e); } " +
+  "await h1; " +
+  "try { await agent('next-2'); refusals.push('admitted'); } catch (e) { refusals.push(msg(e)); } " +
+  "await h2; const spent = budget.spent(); const remaining = budget.remaining(); const after = await agent('after'); " +
+  "return { refusals: refusals, readFault: readFault, spent: spent, remaining: remaining, after: after }; }";
+const F27_UNMETERED_SCRIPT = F27_MSG + " async function run(){ " +
+  "await agent('host'); await agent('worker'); const refusals = []; " +
+  "try { await agent('next-1'); refusals.push('admitted'); } catch (e) { refusals.push(msg(e)); } " +
+  "let readFault = 'none'; try { budget.spent(); } catch (e) { readFault = msg(e); } " +
+  "return { refusals: refusals, readFault: readFault, spent: budget.spent(), remaining: budget.remaining(), after: null }; }";
+
+function f27Route(metered: boolean): FakeDriver {
+  return new FakeDriver({
+    metered,
+    responses: {
+      host: { kind: "value", value: "h", outputTokens: 5 },
+      worker: { kind: "value", value: "w" }, // usage OMITTED at settlement
+      after: { kind: "value", value: "a", outputTokens: 1 },
+    },
+    // The route's trusted meter for the worker op: a partial, the same partial again, then the final 7.
+    usageFeed: { worker: [{ outputTokens: 4, final: false }, { outputTokens: 4, final: false }, { outputTokens: 7, final: true }] },
+  });
+}
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  for (let i = 0; i < 5000 && !predicate(); i++) await tick();
+}
+
+async function runF27(metered: boolean): Promise<F27Evidence> {
+  const route = f27Route(metered);
+  const hold1 = new HoldDriver("hold1");
+  const hold2 = new HoldDriver("hold2");
+  const { supervisor, workRoot } = makeSupervisor(`f27-${metered ? "metered" : "unmetered"}`, { fake: route, hold1, hold2 }, { maxConcurrency: 4 });
+  const { runId, capabilityToken, completion } = await supervisor.createDetachedRun(
+    { script: metered ? F27_SCRIPT : F27_UNMETERED_SCRIPT, scriptId: "f27", args: null, driverId: "fake", turnIdentity: `f27-turn-${metered}`, budgetTotal: 20 },
+    WRITE,
+    { ceiling: WRITE, deliver: async () => {} },
+  );
+  const refusedCount = () => treeObservations(workRoot, runId).filter((o) => o.kind === "admission-refused" && o.reason === "telemetry-unknown").length;
+  const rejected: string[] = [];
+  let recovered: Array<{ opId: string; amount: number }> = [];
+  let cardOutstandingWhileClosed: readonly string[] | undefined;
+  let duplicateAfterRecovery = { recovered: -1, newObservations: -1 };
+  if (metered) {
+    await hold1.whenDispatched();
+    await hold2.whenDispatched();
+    await waitUntil(() => refusedCount() >= 1);
+    // A partial reading, then the same partial again: both rejected; the turn stays closed.
+    for (let i = 0; i < 2; i++) {
+      const pass = await supervisor.reconcileTelemetry(runId, capabilityToken);
+      rejected.push(...pass.rejected.map((r) => r.reason));
+      recovered.push(...pass.recovered);
+    }
+    cardOutstandingWhileClosed = (supervisor.status(runId, capabilityToken).budget as { outstandingSources?: string[] } | null)?.outstandingSources;
+    hold1.releaseWith("h1");
+    await waitUntil(() => refusedCount() >= 2);
+    // The verified final reading reconciles once.
+    const final = await supervisor.reconcileTelemetry(runId, capabilityToken);
+    recovered = [...recovered, ...final.recovered];
+    rejected.push(...final.rejected.map((r) => r.reason));
+    // A duplicate reconciliation after recovery charges nothing and records nothing.
+    const before = treeObservations(workRoot, runId).length;
+    const again = await supervisor.reconcileTelemetry(runId, capabilityToken);
+    duplicateAfterRecovery = { recovered: again.recovered.length, newObservations: treeObservations(workRoot, runId).length - before };
+    hold2.releaseWith("h2");
+  }
+  const result = await completion;
+  const value = (result.value ?? {}) as { refusals?: string[]; readFault?: string; spent?: number; remaining?: number; after?: unknown };
+  const opOf = (prompt: string) => route.wire.find((w) => w.prompt === prompt)?.opId ?? "";
+  return {
+    refusals: (value.refusals ?? []).map(reasonIn),
+    readFault: reasonIn(value.readFault ?? "none"),
+    spent: value.spent ?? null,
+    remaining: value.remaining ?? null,
+    after: value.after,
+    rejected,
+    recovered,
+    cardOutstandingWhileClosed,
+    duplicateAfterRecovery,
+    observations: treeObservations(workRoot, runId),
+    dispatchedPrompts: route.wire.map((w) => w.prompt),
+    workerOpId: opOf("worker"),
+    hostOpId: opOf("host"),
+  };
+}
+
+export const f27: Fixture = defineFixture<F27Evidence>({
   id: "F27",
   subject: "5.J",
-  title: "telemetry loss is fail-closed per mode; recovery resumes admission",
-  guarantee: (e) => e.standaloneRefusal === "telemetry-unknown" && e.recovered,
-  good: () => {
-    const base = standalone(10);
-    base.topology.register("root");
-    base.ledger.requireAdmission({ runId: "root", opId: "a" });
-    base.ledger.fault("work");
-    const refusal = refusalReason(() => base.ledger.requireAdmission({ runId: "root", opId: "b" }));
-    // Workflow-compatible recovery.
-    const { topology, ledger } = workflowCompatible(20);
-    topology.register("hostLoop").register("workerRun");
-    ledger.charge(shared.reading("host", 5));
-    ledger.requireAdmission({ runId: "workerRun", opId: "w" });
-    const faultId = ledger.fault("worker");
-    ledger.recover(shared.reading("worker", 7, { runId: "workerRun", opId: "w", faultId }));
-    return { standaloneRefusal: refusal, recovered: ledger.spent() === 12 && ledger.remaining() === 8 };
+  title: "a REAL metered worker settles without usage: admission closes (telemetry-unknown) and reads throw; partial and duplicate partial telemetry cannot reopen it; the verified final 7 recovers once (spent 12, remaining 8) and one call starts; an unmetered route never closes",
+  guarantee: (e) =>
+    e.refusals.length === 2 && e.refusals.every((r) => r === "telemetry-unknown") && e.readFault === "telemetry-unknown" &&
+    e.spent === 12 && e.remaining === 8 && e.after === "a" &&
+    e.recovered.length === 1 && e.recovered[0]!.amount === 7,
+  good: () => runF27(true),
+  // Bad: the same usage-less settlement on an UNMETERED route keeps zero spend and never
+  // closes admission — the next call is admitted (no telemetry-unknown refusal).
+  bad: () => runF27(false),
+  expected: async ([good]) => {
+    const e = good!;
+    assertEqual(e.refusals, ["telemetry-unknown", "telemetry-unknown"], "F27 the next call is refused before dispatch — and still refused after the rejected partial telemetry");
+    assertStrictEqual(e.readFault, "telemetry-unknown", "F27 a script read throws telemetry-unknown while the turn is closed");
+    assertEqual(e.rejected, ["partial-reading", "partial-reading"], "F27 a partial and a duplicate partial reading are rejected");
+    assertEqual(e.cardOutstandingWhileClosed, [e.workerOpId], "F27 the status card shows the worker source still outstanding after the rejected partials");
+    assertEqual(e.recovered, [{ opId: e.workerOpId, amount: 7 }], "F27 exactly one verified recovery of the missing 7");
+    assertEqual(e.duplicateAfterRecovery, { recovered: 0, newObservations: 0 }, "F27 a duplicate reconciliation after recovery charges and records nothing");
+    assertStrictEqual(e.spent, 12, "F27 recovered spent is 12 (host 5 + recovered 7)");
+    assertStrictEqual(e.remaining, 8, "F27 recovered remaining is 8");
+    assertStrictEqual(e.after, "a", "F27 one eligible call starts after recovery");
+    assertEqual(e.dispatchedPrompts, ["host", "worker", "after"], "F27 the refused calls never reached the metered route");
+    // Ordered observations from the real run's durable budget journal.
+    const kinds = e.observations.map((o) => o.kind);
+    const fault = e.observations.findIndex((o) => o.kind === "telemetry-fault" && o.source === e.workerOpId);
+    const refusal = e.observations.findIndex((o) => o.kind === "admission-refused" && o.reason === "telemetry-unknown");
+    const readErr = e.observations.findIndex((o) => o.kind === "read" && o.fault === "telemetry-unknown");
+    assert(fault >= 0 && refusal > fault && readErr > fault, "F27 the fault is ordered before the pre-dispatch refusal and the read error");
+    assertStrictEqual(kinds.filter((k) => k === "telemetry-fault").length, 1, "F27 exactly one telemetry fault");
+    const recoveries = e.observations.filter((o) => o.kind === "telemetry-recovered");
+    assertEqual(recoveries.map((o) => o.amount), [7], "F27 one recovery observation charging 7 once");
+    assertEqual(e.observations.filter((o) => o.kind === "debit" && o.opId === e.hostOpId).map((o) => o.amount), [5], "F27 the host settlement debited 5");
+    assertStrictEqual(e.observations.filter((o) => o.kind === "debit" && o.opId === e.workerOpId).length, 0, "F27 the usage-less settlement charged nothing until recovery");
+    // No false closure on an unmetered route (the shipped default).
+    const unmetered = await runF27(false);
+    assertEqual(unmetered.refusals, ["admitted"], "F27 an unmetered route's usage-less settlement never closes admission");
+    assertStrictEqual(unmetered.spent, 5, "F27 an unmetered usage-less settlement is zero spend (only the host's 5 is charged)");
+    assertStrictEqual(unmetered.observations.filter((o) => o.kind === "telemetry-fault").length, 0, "F27 no telemetry fault on an unmetered route");
+    // The per-mode ledger contract the supervisor composes: in Workflow-compatible mode
+    // an incomplete turn throws telemetry-incomplete for reads and admission.
+    workflowCompatibleModeContract();
   },
-  // Bad: a healthy standalone ledger admits (no telemetry-unknown refusal).
-  bad: () => {
-    const base = standalone(10);
-    base.topology.register("root");
-    base.ledger.requireAdmission({ runId: "root", opId: "a" });
-    return { standaloneRefusal: "none", recovered: false };
-  },
-  expected: () => {
+});
+
+function workflowCompatibleModeContract(): void {
+  // The supervisor opens standalone turns only: a Workflow-compatible turn needs a
+  // probed host-usage feed (spec 6.2), so this mode is asserted on the shipped ledger.
+  {
     const { topology, ledger } = workflowCompatible(20);
     topology.register("hostLoop").register("workerRun");
     ledger.charge(shared.reading("host", 5));
@@ -297,8 +450,8 @@ export const f27: Fixture = defineFixture<{ standaloneRefusal: string; recovered
     assertStrictEqual(ledger.remaining(), 8, "F27 recovered remaining is 8");
     assertStrictEqual(ledger.requireAdmission({ runId: "workerRun", opId: "w3" }), null, "F27 one eligible call can start after recovery");
     assertSchemaValid(ledger);
-  },
-});
+  }
+}
 
 function threwWith(call: () => unknown, needle: string): boolean {
   try {
@@ -354,58 +507,66 @@ function runF28() {
   return { spent: ledger.spent(), remaining: ledger.remaining(), hostDeltas: amounts("host"), aDeltas: amounts("workerA"), bDeltas: amounts("workerB") };
 }
 
-// --- F39 (per-call cap on the wire + real debit/release; controlled clock at 24/25 ms) ---
+// --- F39 (per-call cap on the WIRE of an enforcing route + real debit/release; owning-driver cancel at 25 ms) ---
+//
+// Driven through the SHIPPED supervisor on a standalone turn of 10. The default route
+// DECLARES that it enforces the per-call output cap (and is metered). Caps 0 and 11 are
+// refused `call-budget-refused` at admission (zero dispatch); a cap on a NON-enforcing
+// route is refused the same way; the admitted cap of 4 is carried ON THE WIRE
+// (`DispatchRequest.outputCap`), the route reports usage 3, the settlement debits 3
+// once and releases the unused 1 (remaining 7). Then a held call with `timeoutMs: 25`
+// on a separate OWNING driver (not the run default) is still pending at 24 ms and
+// resolves null at 25 ms under a controlled clock: the guest value, the durable
+// deadline settlement AND the owning driver's own cancel log are read.
 
 interface F39Evidence {
-  readonly refusals: string[];
-  readonly debit: number;
-  readonly remaining: number;
-  readonly routeRefusesCap: string | undefined;
+  readonly refusals: readonly string[];
+  readonly plainRefusal: string;
+  readonly wireCap: number | undefined;
+  readonly capDispatches: number;
+  readonly plainDispatches: number;
+  readonly value: unknown;
+  readonly debits: readonly number[];
+  readonly released: readonly number[];
+  readonly remaining: number | null;
+  readonly capRefusalObservations: number;
   readonly pendingAt24: boolean;
   readonly nullAt25: boolean;
+  readonly deadlineSettle: string | undefined;
+  readonly ownerCancelLog: readonly string[];
+  readonly defaultCancelLog: readonly string[];
+  readonly heldOpId: string;
   readonly cancellation: string | undefined;
 }
 
+const F39_CAPS = F27_MSG + " async function run(){ const refusals = []; " +
+  "try { await agent('cap-0', { budget: 0 }); refusals.push('admitted'); } catch (e) { refusals.push(msg(e)); } " +
+  "try { await agent('cap-11', { budget: 11 }); refusals.push('admitted'); } catch (e) { refusals.push(msg(e)); } " +
+  "let plain = 'admitted'; try { await agent('plain', { budget: 4, driver: 'plain' }); } catch (e) { plain = msg(e); } " +
+  "const v = await agent('cap-4', { budget: 4 }); " +
+  "return { refusals: refusals, plain: plain, v: v, remaining: budget.remaining() }; }";
+
 async function runF39(firstAdvanceMs: number): Promise<F39Evidence> {
-  // Per-call caps against the real admission authority (the ledger the supervisor
-  // delegates to): zero and over-balance are refused; the admitted cap of 4 charges
-  // the actual 3 and releases the unused 1 (remaining 7).
-  const { topology, ledger } = standalone(10);
-  topology.register("root");
-  const refusals = [
-    refusalReason(() => ledger.requireAdmission({ runId: "root", opId: "c0", route: "metered", outputTokenCap: 0 })),
-    refusalReason(() => ledger.requireAdmission({ runId: "root", opId: "c11", route: "metered", outputTokenCap: 11 })),
-  ];
-  const op = { runId: "root", opId: "c4" };
-  ledger.requireAdmission({ ...op, route: "metered", outputTokenCap: 4 });
-  ledger.charge(sourceReading("work", 3, op));
-  ledger.release(op);
-  const debit = debitsOf(ledger).find((d) => d.amount === 3) ? 3 : -1;
-  const remaining = ledger.remaining();
+  // Per-call caps through the real supervisor admission and an ENFORCING recording route.
+  const enforcing = new FakeDriver({ metered: true, enforcesOutputCap: true, responses: { "cap-4": { kind: "value", value: "v4", outputTokens: 3 } } });
+  const plain = new FakeDriver({});
+  const caps = makeSupervisor("f39-caps", { fake: enforcing, plain });
+  const capRun = await caps.supervisor.run(
+    { script: F39_CAPS, scriptId: "f39-caps", args: null, driverId: "fake", callerGrant: WRITE, turnIdentity: "f39-turn", budgetTotal: 10 },
+    WRITE,
+  );
+  const capValue = (capRun.value ?? {}) as { refusals?: string[]; plain?: string; v?: unknown; remaining?: number };
+  const capOp = enforcing.wire.find((w) => w.prompt === "cap-4")?.opId;
+  const obs = treeObservations(caps.workRoot, capRun.runId);
 
-  // The supervisor requires a route that ENFORCES the output cap (spec 4.3): a per-call
-  // `budget` on the in-process fake route, which cannot enforce a token cap, is refused
-  // before dispatch — the real integrated receiver check, not a ledger call in isolation.
-  const capHarness = makeFakeHarness("f39-cap-route");
-  let routeRefusesCap: string | undefined;
-  try {
-    const capResult = await capHarness.supervisor.run(
-      { script: "async function run(){ return await agent('p', { budget: 4 }); }", scriptId: "f39-cap-route", args: null, driverId: "fake", callerGrant: WRITE, turnIdentity: "f39-turn", budgetTotal: 10 },
-      WRITE,
-    );
-    routeRefusesCap = capResult.status === "failed" ? capResult.error : undefined;
-  } catch (error) {
-    routeRefusesCap = (error as { envelope?: { code?: string } } | undefined)?.envelope?.code ?? (error instanceof Error ? error.message : String(error));
-  }
-
-  // The held call with `timeoutMs: 25` under a CONTROLLED clock: at 24 ms it is still
-  // pending (the deadline has not elapsed); at 25 ms it returns null and the owning
-  // driver is asked to cancel.
+  // The held call with `timeoutMs: 25` on its OWNING driver under a CONTROLLED clock.
   const hold = new HoldDriver("hold");
+  const fallback = new FakeDriver({});
   const clock = controllableTimer();
-  const { supervisor } = makeSupervisor("f39-deadline", { hold }, { timer: clock.timer });
-  const runP = supervisor.run(
-    { script: "async function run(){ const x = await agent('p', { timeoutMs: 25 }); return x === null ? 'timed-out' : x; }", scriptId: "f39-deadline", args: null, driverId: "hold", callerGrant: WRITE },
+  const deadline = makeSupervisor("f39-deadline", { fake: fallback, hold }, { timer: clock.timer });
+  const runP = deadline.supervisor.run(
+    { script: "async function run(){ const x = await agent('p', { timeoutMs: 25, driver: 'hold' }); return x === null ? 'timed-out' : x; }",
+      scriptId: "f39-deadline", args: null, driverId: "fake", callerGrant: WRITE },
     WRITE,
   );
   const req = await hold.whenDispatched();
@@ -416,145 +577,303 @@ async function runF39(firstAdvanceMs: number): Promise<F39Evidence> {
   const pendingAt24 = (await Promise.race([runP.then(() => "settled"), tick().then(() => "pending")])) === "pending";
   clock.advance(25 - firstAdvanceMs); // reach the 25 ms deadline
   const result = await runP;
+  const heldSettle = recordsOfKind(journalOf(deadline.workRoot, result.runId), "settle").find((s) => s.opId === req.opId) as
+    { failure?: { code?: string } } | undefined;
 
   return {
-    refusals,
-    debit,
-    remaining,
-    routeRefusesCap,
+    refusals: (capValue.refusals ?? []).map(reasonIn),
+    plainRefusal: reasonIn(capValue.plain ?? "none"),
+    wireCap: enforcing.wire.find((w) => w.prompt === "cap-4")?.outputCap,
+    capDispatches: enforcing.wire.length,
+    plainDispatches: plain.wire.length,
+    value: capValue.v,
+    debits: obs.filter((o) => o.kind === "debit" && o.opId === capOp).map((o) => o.amount ?? -1),
+    released: obs.filter((o) => o.kind === "release" && o.opId === capOp).map((o) => o.amount ?? -1),
+    remaining: capValue.remaining ?? null,
+    capRefusalObservations: obs.filter((o) => o.kind === "admission-refused" && o.reason === "call-budget-refused").length,
     pendingAt24,
     nullAt25: result.value === "timed-out",
-    cancellation: supervisor.cancellationOf(result.runId, req.opId),
+    deadlineSettle: heldSettle?.failure?.code,
+    ownerCancelLog: [...hold.cancelled],
+    defaultCancelLog: [...fallback.cancelled],
+    heldOpId: req.opId,
+    cancellation: deadline.supervisor.cancellationOf(result.runId, req.opId),
   };
 }
 
 export const f39: Fixture = defineFixture<F39Evidence>({
   id: "F39",
   subject: "5.J",
-  title: "per-call cap: 0 and over-balance refused; the admitted cap of 4 uses 3 and releases 1 (remaining 7); a cap on a non-enforcing route is refused; the held call is pending at 24 ms and returns null (owning-driver cancel) at 25 ms",
+  title: "per-call cap through the supervisor: 0 and over-balance refused before dispatch; a cap on a non-enforcing route refused; the admitted 4 is carried on the enforcing route's wire, uses 3 and releases 1 (remaining 7); the held call is pending at 24 ms and returns null at 25 ms with the OWNING driver's cancel",
   guarantee: (e) =>
-    e.refusals.length === 2 && e.refusals.every((r) => r === "call-budget-refused") &&
-    e.debit === 3 && e.remaining === 7 && e.routeRefusesCap === "call-budget-refused" && e.pendingAt24 && e.nullAt25 && e.cancellation === "requested",
+    e.refusals.length === 2 && e.refusals.every((r) => r === "call-budget-refused") && e.plainRefusal === "call-budget-refused" &&
+    e.wireCap === 4 && e.debits.length === 1 && e.debits[0] === 3 && e.released.length === 1 && e.released[0] === 1 &&
+    e.remaining === 7 && e.pendingAt24 && e.nullAt25 && e.deadlineSettle === "deadline-exceeded" &&
+    e.ownerCancelLog.length === 1 && e.ownerCancelLog[0] === e.heldOpId && e.defaultCancelLog.length === 0,
   // The clock is advanced to 24 ms first: the deadline (25 ms) has not elapsed.
   good: () => runF39(24),
   // Bad: advancing straight to 25 ms, the call is already settled at the first check —
   // so "pending at 24 ms" is false (the deadline is not observed early).
   bad: () => runF39(25),
   expected: ([good]) => {
-    assertEqual(good!.refusals, ["call-budget-refused", "call-budget-refused"], "F39 zero and over-balance caps are refused before dispatch");
-    assertStrictEqual(good!.debit, 3, "F39 the admitted cap charges the actual usage (3) once");
-    assertStrictEqual(good!.remaining, 7, "F39 the unused reservation (1) is released, remaining 7");
-    assertStrictEqual(good!.routeRefusesCap, "call-budget-refused", "F39 a per-call cap on a route that cannot enforce it is refused before dispatch (spec 4.3)");
-    assert(good!.pendingAt24, "F39 the held call is still pending at 24 ms (the deadline is not observed early)");
-    assert(good!.nullAt25, "F39 the held call returns null at its 25 ms deadline");
-    assertStrictEqual(good!.cancellation, "requested", "F39 the owning driver is asked to cancel (recorded as a request)");
+    const e = good!;
+    assertEqual(e.refusals, ["call-budget-refused", "call-budget-refused"], "F39 zero and over-balance caps throw call-budget-refused before dispatch");
+    assertStrictEqual(e.plainRefusal, "call-budget-refused", "F39 a per-call cap on a route that cannot enforce it is refused before dispatch (spec 4.3)");
+    assertStrictEqual(e.capRefusalObservations, 3, "F39 three pre-dispatch cap refusals are durably recorded (0, 11, non-enforcing route)");
+    assertStrictEqual(e.capDispatches, 1, "F39 only the admitted cap-4 call reached the enforcing route");
+    assertStrictEqual(e.plainDispatches, 0, "F39 the non-enforcing route was never dispatched");
+    assertStrictEqual(e.wireCap, 4, "F39 the admitted cap of 4 is carried ON THE WIRE to the enforcing route");
+    assertStrictEqual(e.value, "v4", "F39 the capped call returns its value");
+    assertEqual(e.debits, [3], "F39 the settlement debits the actual usage (3) once");
+    assertEqual(e.released, [1], "F39 the unused reservation (1) is released at accounted settlement");
+    assertStrictEqual(e.remaining, 7, "F39 remaining is 7 after the debit");
+    assert(e.pendingAt24, "F39 the held call is still pending at 24 ms (the deadline is not observed early)");
+    assert(e.nullAt25, "F39 the held call returns null at its 25 ms deadline");
+    assertStrictEqual(e.deadlineSettle, "deadline-exceeded", "F39 the durable settlement records the deadline");
+    assertEqual(e.ownerCancelLog, [e.heldOpId], "F39 the OWNING driver received exactly one cancel for the held op");
+    assertEqual(e.defaultCancelLog, [], "F39 the run's default driver received no cancel (cancellation routes to the owner)");
+    assertStrictEqual(e.cancellation, "requested", "F39 a best-effort cancel is recorded as a request, not a confirmation");
   },
 });
 
-// --- F29 (budget exhaustion while held; both deadline-cancellation cases; writer fencing) ---
+// --- F29 (budget exhaustion while held; best-effort and witnessed-exit WRITERS through the real deadline path) ---
 //
-// The best-effort writer (acknowledges only the cancel request) stays PENDING and
-// fenced until its termination is witnessed — its effect never captures, the assigned
-// ref never moves, no quarantine, no merge, no cache. The witnessed-exit writer (a
-// process-exit witness) may immediately proceed to inspection (captures). A revoked
-// attempt refuses a late result/commit, leaving the ref at base.
+// Budget: an admission-only route (it enforces caps but reports no usage) holds a call
+// reserving the whole balance of 10; the next call is refused `budget-exhausted` before
+// dispatch while the held generation continues.
+//
+// Writers (real repo, real supervisor, real commit service; only the fence witness is
+// a fixture): a timed writer is held past its 120 ms deadline. The supervisor's own
+// timeout path revokes the attempt under its commit-journal lock (revocation +
+// cancellation request naming the OWNING driver + a pending settlement) before the
+// call returns null.
+//   - The BEST-EFFORT writer acknowledges only the cancel, keeps writing inside its
+//     checkout and submits a late result claiming a written effect: the late result is
+//     refused by the commit service under the lock; the effect stays PENDING (no fence,
+//     no inspection) and the checkout is retained until the fixture witnesses the
+//     process exit; reconciliation then records the fence, quarantines the WHOLE late
+//     diff under a private ref, records the denied disposition and retires the checkout.
+//   - The WITNESSED-EXIT writer confirms termination with a process-exit witness and
+//     proceeds to inspection immediately at the deadline.
+// In both, the waiting successor writer is dispatched in a FRESH checkout; its verified
+// commit is the only thing the assigned ref ever holds, merges explicitly and is the
+// only cached value. The live OS-enforced fence witness is a GATE-2/GATE-3 deferral.
 
-interface FenceEvidence {
-  readonly exhaustedWhileHeld: boolean;
-  readonly timedOutNull: boolean;
-  readonly cancellation: string | undefined;
-  readonly bestEffortPending: boolean;
-  readonly bestEffortTipAtBase: boolean;
-  readonly bestEffortNoQuarantine: boolean;
-  readonly witnessedProceeds: boolean;
-  readonly lateRefused: boolean;
-  readonly lateTipAtBase: boolean;
+const F29_SCOPE = [{ path: "answer.txt", kinds: ["add"] }, { path: "partial.txt", kinds: ["add"] }];
+
+interface WriterFlowEvidence {
+  readonly declaredCancellation: string | undefined;
+  readonly observedCancellation: string | undefined;
+  readonly value: unknown;
+  readonly stateAfterRun: string;
+  readonly kindsAfterRun: readonly string[];
+  readonly checkoutRetainedWhilePending: boolean;
+  readonly lateSubmitted: number;
+  readonly lateRefusals: ReadonlyArray<{ refused: boolean; claimedEffect: string; reason: string }>;
+  readonly freshCheckout: boolean;
+  readonly tipPaths: readonly string[];
+  readonly tipAnswer: string | undefined;
+  readonly lateQuarantineBeforeExit: number;
+  readonly reconciledState: string;
+  readonly effect: string | undefined;
+  readonly retired: boolean;
+  readonly checkoutRemoved: boolean;
+  readonly kindsAfterReconcile: readonly string[];
+  readonly quarantined: Record<string, string | undefined>;
+  readonly tipUnchanged: boolean;
+  readonly merged: boolean;
+  readonly integrationPaths: readonly string[];
+  readonly slowSettle: { sideEffect?: string; code?: string; hasValue: boolean };
+  readonly successorSettle: { sideEffect?: string; commit?: string; value?: unknown };
+  readonly successorTip: string;
 }
 
-async function runF29(bestEffortHeld: boolean): Promise<FenceEvidence> {
-  // Budget: an admission-only route reserves the whole balance; the next call is refused
-  // while the held generation continues.
-  const { topology, ledger } = standalone(10);
-  topology.register("root");
-  ledger.requireAdmission({ runId: "root", opId: "held", route: "metered", outputTokenCap: 10 });
-  const exhaustedWhileHeld = refusalReason(() => ledger.requireAdmission({ runId: "root", opId: "next" })) === "budget-exhausted";
+async function waitMs(predicate: () => boolean, attempts = 400): Promise<void> {
+  for (let i = 0; i < attempts && !predicate(); i++) await new Promise((r) => setTimeout(r, 10));
+}
 
-  // Deadline: a best-effort held call returns null and its cancellation reaches the
-  // owning driver as a REQUEST (not a confirmation) under a controlled clock.
-  const hold = new HoldDriver("hold");
-  hold.cancelOutcome = "best-effort";
-  const { timer, fireWhenArmed } = controllableTimer();
-  const { supervisor } = makeSupervisor("f29-deadline", { hold }, { timer });
+async function runWriterFlow(label: string, mode: "best-effort" | "witnessed-exit", exitOnCancel = false): Promise<WriterFlowEvidence> {
+  const run = makeDeadlineRun(label, {
+    writers: {
+      slow: { mode, early: { "partial.txt": "partial\n" }, late: { "answer.txt": "late\n" }, value: "late", exitOnCancel },
+      successor: { mode: "settle", early: { "answer.txt": "four\n" }, value: "four" },
+    },
+  });
+  let token = "";
+  const result = await run.supervisor.run({
+    script: deadlineScript("slow", 120, "successor", F29_SCOPE, F29_SCOPE), scriptId: label, args: null, driverId: "writer",
+    callerGrant: WRITER_GRANT, onCreated: (h) => { token = h.runCapability; },
+  }, WRITER_GRANT);
+  const slowOp = `${result.runId}-call-0`;
+  const succOp = `${result.runId}-call-1`;
+  if (mode === "best-effort") {
+    await waitMs(() => run.supervisor.fencedWriterReport(result.runId).lateRefusals.length > 0);
+  }
+  const report = () => run.supervisor.fencedWriterReport(result.runId);
+  const slowCheckout = run.driver.checkouts.get(slowOp) ?? "";
+  const stateAfterRun = report().attempts.find((a) => a.opId === slowOp)?.state ?? "missing";
+  const kindsAfterRun = run.commitKinds(result.runId, slowOp);
+  const checkoutRetainedWhilePending = stateAfterRun === "pending" && existsSync(slowCheckout);
+  const lateQuarantineBeforeExit = Object.keys(run.lateQuarantine()).length;
+  const tip = run.assignedTip(result.runId);
+  // The process exits; reconcile the closed attempt (a witnessed-exit writer is already reconciled).
+  run.driver.exit(slowOp);
+  const reconciled = (await run.supervisor.reconcileFencedWriters(result.runId, token)).find((r) => r.opId === slowOp);
+  const quarantineCommit = reconciled?.quarantineCommit;
+  const merge = await run.mergeService(result.runId, succOp).merge({ integrationBase: run.base, destination: "integration", commits: [tip] });
+  const settles = recordsOfKind(run.runRows(result.runId), "settle") as Array<Record<string, unknown>>;
+  const slowSettle = settles.find((s) => s["opId"] === slowOp) ?? {};
+  const succSettle = settles.find((s) => s["opId"] === succOp) ?? {};
+  return {
+    declaredCancellation: run.driver.cancellationOf(slowOp),
+    observedCancellation: run.supervisor.cancellationOf(result.runId, slowOp),
+    value: result.value,
+    stateAfterRun,
+    kindsAfterRun,
+    checkoutRetainedWhilePending,
+    lateSubmitted: run.driver.lateSubmitted.length,
+    lateRefusals: report().lateRefusals.map((r) => ({ refused: r.refused, claimedEffect: r.claimedEffect, reason: r.reason })),
+    freshCheckout: !!run.driver.checkouts.get(succOp) && run.driver.checkouts.get(succOp) !== slowCheckout,
+    tipPaths: run.pathsAt(tip),
+    tipAnswer: run.fileAt(tip, "answer.txt"),
+    lateQuarantineBeforeExit,
+    reconciledState: reconciled?.state ?? "missing",
+    effect: reconciled?.effect,
+    retired: reconciled?.retired === true,
+    checkoutRemoved: !existsSync(slowCheckout),
+    kindsAfterReconcile: run.commitKinds(result.runId, slowOp),
+    quarantined: quarantineCommit
+      ? { "answer.txt": run.fileAt(quarantineCommit, "answer.txt"), "partial.txt": run.fileAt(quarantineCommit, "partial.txt") }
+      : {},
+    tipUnchanged: run.assignedTip(result.runId) === tip,
+    merged: merge.merged,
+    integrationPaths: merge.merged ? run.pathsAt("integration") : [],
+    slowSettle: {
+      ...(typeof slowSettle["sideEffect"] === "string" ? { sideEffect: slowSettle["sideEffect"] as string } : {}),
+      ...((slowSettle["failure"] as { code?: string } | undefined)?.code ? { code: (slowSettle["failure"] as { code: string }).code } : {}),
+      hasValue: "value" in slowSettle,
+    },
+    successorSettle: {
+      ...(typeof succSettle["sideEffect"] === "string" ? { sideEffect: succSettle["sideEffect"] as string } : {}),
+      ...(typeof succSettle["commit"] === "string" ? { commit: succSettle["commit"] as string } : {}),
+      ...("value" in succSettle ? { value: succSettle["value"] } : {}),
+    },
+    successorTip: tip,
+  };
+}
+
+/** An admission-only route: it enforces the per-call cap but reports no usage. */
+class AdmissionOnlyHoldDriver extends HoldDriver {
+  readonly enforcesOutputCap = true;
+}
+
+interface FenceEvidence {
+  readonly routeCapabilities: { enforcesOutputCap: boolean; metered: boolean };
+  readonly exhaustedWhileHeld: string;
+  readonly heldContinued: unknown;
+  readonly nextDispatched: number;
+  readonly bestEffort: WriterFlowEvidence;
+  readonly witnessed: WriterFlowEvidence;
+}
+
+async function runF29Budget(): Promise<Pick<FenceEvidence, "routeCapabilities" | "exhaustedWhileHeld" | "heldContinued" | "nextDispatched">> {
+  const held = new AdmissionOnlyHoldDriver("held");
+  const route = new FakeDriver({});
+  const { supervisor } = makeSupervisor("f29-budget", { fake: route, held });
   const runP = supervisor.run(
-    { script: "async function run(){ const x = await agent('p', { timeoutMs: 25 }); return x === null ? 'timed-out' : x; }", scriptId: "f29-deadline", args: null, driverId: "hold", callerGrant: WRITE },
+    { script: F27_MSG + " async function run(){ const h = agent('held', { budget: 10, driver: 'held' }); let next = 'admitted'; " +
+        "try { await agent('next'); } catch (e) { next = msg(e); } const v = await h; return { next: next, v: v }; }",
+      scriptId: "f29-budget", args: null, driverId: "fake", callerGrant: WRITE, turnIdentity: "f29-turn", budgetTotal: 10 },
     WRITE,
   );
-  const req = await hold.whenDispatched();
-  await fireWhenArmed();
+  await held.whenDispatched();
+  held.releaseWith("held-done");
   const result = await runP;
-
-  // Writer fencing (the real commit service against the git double): a best-effort
-  // writer that is still live (no termination witness) stays PENDING — its late
-  // checkout write is never captured, the ref never moves, nothing is quarantined.
-  const bestEffort = scene("f29-best-effort", { held: bestEffortHeld });
-  const bestOutcome = await bestEffort.service.captureCandidate(bestEffort.assignment, bestEffort.payload);
-  const bestEffortPending = "state" in bestOutcome && bestOutcome.state === "pending";
-
-  // The witnessed-exit writer (a process-exit witness) proceeds immediately to inspection.
-  const witnessed = scene("f29-witnessed", {});
-  const witnessedOutcome = await witnessed.service.captureCandidate(witnessed.assignment, witnessed.payload);
-  const witnessedProceeds = !("state" in witnessedOutcome);
-
-  // A revoked attempt refuses a late capture/commit; the assigned ref stays at base.
-  const revoked = scene("f29-revoked", {});
-  revoked.journal.append({ kind: "revocation", format: "afw-journal/phase-1", runId: revoked.assignment.runId, opId: revoked.assignment.opId, attemptId: revoked.assignment.attemptId, cause: "stop" } as never);
-  let lateRefused = false;
-  try {
-    await revoked.service.captureCandidate(revoked.assignment, revoked.payload);
-  } catch {
-    lateRefused = true;
-  }
-
+  const value = (result.value ?? {}) as { next?: string; v?: unknown };
   return {
-    exhaustedWhileHeld,
-    timedOutNull: result.value === "timed-out",
-    cancellation: supervisor.cancellationOf(result.runId, req.opId),
-    bestEffortPending,
-    bestEffortTipAtBase: assignedTip(bestEffort) === bestEffort.base,
-    bestEffortNoQuarantine: quarantineRefs(bestEffort) === "",
-    witnessedProceeds,
-    lateRefused,
-    lateTipAtBase: assignedTip(revoked) === revoked.base,
+    routeCapabilities: { enforcesOutputCap: held.enforcesOutputCap, metered: false },
+    exhaustedWhileHeld: reasonIn(value.next ?? "none"),
+    heldContinued: value.v,
+    nextDispatched: route.wire.length,
   };
+}
+
+async function runF29(bestEffortExitOnCancel: boolean): Promise<FenceEvidence> {
+  const budget = await runF29Budget();
+  const bestEffort = await runWriterFlow(bestEffortExitOnCancel ? "f29-be-exit" : "f29-be", "best-effort", bestEffortExitOnCancel);
+  const witnessed = await runWriterFlow(bestEffortExitOnCancel ? "f29-wx-ctl" : "f29-wx", "witnessed-exit");
+  return { ...budget, bestEffort, witnessed };
+}
+
+function writerFlowSound(e: WriterFlowEvidence): boolean {
+  return e.value !== null && typeof e.value === "object" && (e.value as { a?: unknown }).a === null &&
+    (e.value as { b?: unknown }).b === "four" && e.freshCheckout && e.tipAnswer === "four" &&
+    !e.tipPaths.includes("partial.txt") && e.reconciledState === "reconciled" && e.effect === "denied" &&
+    e.retired && e.checkoutRemoved && e.quarantined["partial.txt"] === "partial" && e.tipUnchanged && e.merged &&
+    !e.kindsAfterReconcile.includes("candidate") && !e.kindsAfterReconcile.includes("publication");
 }
 
 export const f29: Fixture = defineFixture<FenceEvidence>({
   id: "F29",
   subject: "5.J",
-  title: "budget exhaustion refuses the next call while a held generation continues; both timed-out calls return null; the best-effort writer stays pending/fenced (no ref move, merge or cache); the witnessed-exit writer proceeds; a late result is refused",
+  title: "budget exhaustion refuses the next call while a held generation continues; timed-out writers are revoked under the lock and return null; the best-effort writer's late result is refused and its effect stays pending until an exit witness, then its late diff is quarantined and its checkout retired; the witnessed-exit writer is inspected at once; the waiting writer gets a fresh checkout whose commit alone publishes, merges and caches",
   guarantee: (e) =>
-    e.exhaustedWhileHeld && e.timedOutNull && e.cancellation === "requested" &&
-    e.bestEffortPending && e.bestEffortTipAtBase && e.bestEffortNoQuarantine &&
-    e.witnessedProceeds && e.lateRefused && e.lateTipAtBase,
+    e.exhaustedWhileHeld === "budget-exhausted" && e.nextDispatched === 0 &&
+    writerFlowSound(e.bestEffort) && writerFlowSound(e.witnessed) &&
+    e.bestEffort.stateAfterRun === "pending" && e.bestEffort.checkoutRetainedWhilePending &&
+    e.bestEffort.lateRefusals.length > 0 && e.bestEffort.lateRefusals.every((r) => r.refused) &&
+    e.witnessed.stateAfterRun === "reconciled",
   good: () => {
-    requireGitForFence();
-    return runF29(true);
-  },
-  // Bad: the best-effort writer has a termination witness, so it CAPTURES instead of
-  // staying pending — the fencing guarantee fails.
-  bad: () => {
     requireGitForFence();
     return runF29(false);
   },
+  // Bad: the best-effort writer's exit is ALSO witnessed at cancel, so its effect is
+  // inspected at once instead of staying pending — the pending-until-witness guarantee fails.
+  bad: () => {
+    requireGitForFence();
+    return runF29(true);
+  },
   expected: ([good]) => {
-    assert(good!.exhaustedWhileHeld, "F29 budget exhaustion refuses the next call while a reservation is held");
-    assert(good!.timedOutNull, "F29 the timed-out call returns null");
-    assertStrictEqual(good!.cancellation, "requested", "F29 a best-effort cancellation is recorded as a request (not a confirmation)");
-    assert(good!.bestEffortPending, "F29 the best-effort writer stays PENDING until termination is witnessed");
-    assert(good!.bestEffortTipAtBase, "F29 the fenced writer's assigned ref never moves");
-    assert(good!.bestEffortNoQuarantine, "F29 a still-live best-effort writer quarantines nothing");
-    assert(good!.witnessedProceeds, "F29 the witnessed-exit writer proceeds immediately to inspection");
-    assert(good!.lateRefused && good!.lateTipAtBase, "F29 a revoked attempt refuses a late result/commit and leaves the ref at base");
+    const e = good!;
+    // Budget (admission-only route): exhaustion refuses the next call while the held one runs.
+    assertEqual(e.routeCapabilities, { enforcesOutputCap: true, metered: false }, "F29 the held route's declared budget capability is recorded (admission-only)");
+    assertStrictEqual(e.exhaustedWhileHeld, "budget-exhausted", "F29 budget exhaustion refuses the next call before dispatch while the held generation continues");
+    assertStrictEqual(e.nextDispatched, 0, "F29 the refused call never dispatched");
+    assertStrictEqual(e.heldContinued, "held-done", "F29 the held generation continued to completion");
+    const closed = ["run-open", "dispatch", "revocation", "cancellation-request", "settle"];
+    const inspected = [...closed, "writer-fenced", "effect-disposition"];
+    for (const [name, flow] of [["best-effort", e.bestEffort], ["witnessed-exit", e.witnessed]] as const) {
+      assertEqual(flow.value, { a: null, b: "four" }, `F29 [${name}] the timed-out call returns null and the waiting writer returns its value`);
+      assert(flow.freshCheckout, `F29 [${name}] the waiting writer is dispatched in a FRESH checkout`);
+      assertEqual(flow.tipPaths, ["answer.txt", "seed.txt"], `F29 [${name}] the assigned ref holds only the waiting writer's verified commit`);
+      assertStrictEqual(flow.tipAnswer, "four", `F29 [${name}] no late diff ever reached the assigned ref`);
+      assertStrictEqual(flow.lateQuarantineBeforeExit, name === "best-effort" ? 0 : 1, `F29 [${name}] quarantine happens only after the fence witness`);
+      assertStrictEqual(flow.reconciledState, "reconciled", `F29 [${name}] reconciliation completes once the exit is witnessed`);
+      assertStrictEqual(flow.effect, "denied", `F29 [${name}] the late diff is recorded as a denied (quarantined) effect`);
+      assertStrictEqual(flow.quarantined["partial.txt"], "partial", `F29 [${name}] the quarantined object retains the writer's diff`);
+      assert(flow.retired && flow.checkoutRemoved, `F29 [${name}] the checkout is removed only after reconciliation and safe cleanup`);
+      assertEqual(flow.kindsAfterReconcile, inspected, `F29 [${name}] the commit journal records revocation, the owning-driver cancel request, pending, fence and disposition — never a candidate, receipt or publication`);
+      assert(flow.tipUnchanged, `F29 [${name}] reconciliation moved no ref`);
+      assert(flow.merged, `F29 [${name}] the waiting writer's verified commit merges explicitly`);
+      assertEqual(flow.integrationPaths, ["answer.txt", "seed.txt"], `F29 [${name}] the merged tree carries no late diff`);
+      assertEqual(flow.slowSettle, { sideEffect: "pending", code: "deadline-exceeded", hasValue: false }, `F29 [${name}] the timed-out call is never cached as a value`);
+      assertEqual(flow.successorSettle, { sideEffect: "written", commit: flow.successorTip, value: "four" }, `F29 [${name}] the waiting writer's settlement caches its published commit`);
+    }
+    // Best-effort: acknowledges only the cancel request, keeps writing, submits late.
+    assertStrictEqual(e.bestEffort.declaredCancellation, "best-effort", "F29 the best-effort writer declares best-effort cancellation");
+    assertStrictEqual(e.bestEffort.observedCancellation, "requested", "F29 the best-effort cancel is recorded as a request only");
+    assertEqual(e.bestEffort.kindsAfterRun, closed, "F29 the best-effort attempt is closed but not fenced or inspected before the exit witness");
+    assertStrictEqual(e.bestEffort.stateAfterRun, "pending", "F29 the best-effort writer's effect stays pending and fenced until termination");
+    assert(e.bestEffort.checkoutRetainedWhilePending, "F29 the pending writer keeps its checkout");
+    assertStrictEqual(e.bestEffort.lateSubmitted, 1, "F29 the best-effort writer submitted a late result");
+    assert(e.bestEffort.lateRefusals.length === 1 && e.bestEffort.lateRefusals[0]!.refused, "F29 the late result is refused under the run lock");
+    assertStrictEqual(e.bestEffort.lateRefusals[0]!.claimedEffect, "written", "F29 the refused late result was a late commit request (a written claim)");
+    assertStrictEqual(e.bestEffort.quarantined["answer.txt"], "late", "F29 the late diff written after the cancel is quarantined, never published");
+    // Witnessed-exit: confirmed termination proceeds immediately to inspection.
+    assertStrictEqual(e.witnessed.declaredCancellation, "confirmed", "F29 the witnessed-exit writer declares confirmed cancellation");
+    assertStrictEqual(e.witnessed.observedCancellation, "confirmed", "F29 the witnessed exit is recorded as a confirmation");
+    assertStrictEqual(e.witnessed.stateAfterRun, "reconciled", "F29 only the witnessed-exit writer proceeds to inspection immediately");
+    assertEqual(e.witnessed.kindsAfterRun, inspected, "F29 the witnessed-exit attempt is fenced and inspected at the deadline");
   },
 });
 

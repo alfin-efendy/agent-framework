@@ -622,6 +622,8 @@ light integration step; no new barrel is introduced.)
 
 ## Wave 6 — real-harness acceptance (Windows runner)
 
+> Build-ready partition for waves 6 and 7 (supersedes W6-ACC/W7-GATE below): `docs/plans/phase-1-wave-6-7.md`.
+
 ### W6-ACC `real-acceptance` (GATE-2 + GATE-3)
 - **Goal:** the authenticated Windows-runner suite: the eight-driver capability probes + the
   harness-tools registry fill (GATE-2), and the cross-harness writers + commit-service + merge

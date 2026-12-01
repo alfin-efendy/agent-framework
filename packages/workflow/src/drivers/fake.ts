@@ -72,6 +72,34 @@ export interface FakeDriverConfig {
    * (review T11 finding B1). The fake driver never actually spawns a process.
    */
   readonly launch?: "os-process" | "in-process";
+  /**
+   * Declare the route METERED (spec 6.3): it reports a numeric cumulative
+   * `usage.outputTokens` on every terminal settlement, so a settlement whose scripted
+   * response omits `outputTokens` is telemetry loss at the supervisor (admission closes
+   * until a verified recovery). Default false: an unmetered fake charges nothing.
+   */
+  readonly metered?: boolean;
+  /**
+   * Declare the route ENFORCING the per-call output cap (spec 4.3): it accepts
+   * `DispatchRequest.outputCap` on the wire and never reports more output than that
+   * cap (a scripted count above the cap is clamped at the cap). Default false: a
+   * per-call `budget` on a non-enforcing fake is refused before dispatch.
+   */
+  readonly enforcesOutputCap?: boolean;
+  /**
+   * The route's trusted usage meter for telemetry recovery, keyed by prompt: each
+   * `usageOf(opId)` lookup returns the next scripted cumulative reading for that
+   * operation (a `final: false` reading is a partial one). Absent: no reading.
+   */
+  readonly usageFeed?: Record<string, ReadonlyArray<{ readonly outputTokens: number; readonly final: boolean }>>;
+}
+
+/** One dispatch as the route received it on the wire (the per-call cap included). */
+export interface FakeWireRecord {
+  readonly opId: string;
+  readonly prompt: string;
+  /** The output cap carried on the wire (`undefined` when the request carried none). */
+  readonly outputCap: number | undefined;
 }
 
 function delay(ms: number): Promise<void> {
@@ -84,11 +112,23 @@ export class FakeDriver implements AgentDriver {
   readonly version = "0.0.0";
   /** In-process by default; a test may set `os-process` to model a restricted dispatch. */
   readonly launch: "os-process" | "in-process";
+  /** The route reports numeric cumulative output-token usage on every settlement (spec 6.3). */
+  readonly metered: boolean;
+  /** The route enforces the per-call output cap carried on the wire (spec 4.3). */
+  readonly enforcesOutputCap: boolean;
+  /** Every dispatch as received on the wire, in order (the recorded per-call cap). */
+  readonly wire: FakeWireRecord[] = [];
+  /** The op ids this (owning) driver was asked to cancel, in order. */
+  readonly cancelled: string[] = [];
   private readonly config: FakeDriverConfig;
+  private readonly promptOf = new Map<string, string>();
+  private readonly feedCursor = new Map<string, number>();
 
   constructor(config: FakeDriverConfig = {}) {
     this.config = config;
     this.launch = config.launch ?? "in-process";
+    this.metered = config.metered === true;
+    this.enforcesOutputCap = config.enforcesOutputCap === true;
   }
 
   async capability(ctx: DriverContext): Promise<CapabilityRecord> {
@@ -134,6 +174,8 @@ export class FakeDriver implements AgentDriver {
     // Record the dispatch at the fake driver BEFORE any latency, so the counter
     // reflects a dispatch that was actually issued.
     this.recordDispatch(req);
+    this.wire.push({ opId: req.opId, prompt: req.prompt, outputCap: req.outputCap });
+    this.promptOf.set(req.opId, req.prompt);
     const response = this.resolveResponse(req);
     if (response.delayMs && response.delayMs > 0) {
       await delay(response.delayMs);
@@ -163,11 +205,15 @@ export class FakeDriver implements AgentDriver {
     }
 
     const sideEffect: SideEffect = response.sideEffect ?? "none";
+    // An enforcing route stops generation at the wire cap, so it never reports more.
+    const outputTokens = response.outputTokens !== undefined && this.enforcesOutputCap && req.outputCap !== undefined
+      ? Math.min(response.outputTokens, req.outputCap)
+      : response.outputTokens;
     return {
       opId: req.opId,
       outcome: "value",
       value: response.value ?? null,
-      usage: { driver: "fake", ...(response.outputTokens !== undefined ? { outputTokens: response.outputTokens } : {}) },
+      usage: { driver: "fake", ...(outputTokens !== undefined ? { outputTokens } : {}) },
       sideEffect,
       outputSource,
       ...(response.branch ? { branch: response.branch } : {}),
@@ -200,6 +246,21 @@ export class FakeDriver implements AgentDriver {
   }
 
   async cancel(opId: string): Promise<CancelResult> {
+    this.cancelled.push(opId);
     return { opId, cancelled: "best-effort" };
+  }
+
+  /**
+   * The route's trusted usage meter (spec 6.3 recovery): the next scripted cumulative
+   * reading for the operation's prompt, or undefined when none is scripted.
+   */
+  async usageOf(opId: string): Promise<{ opId: string; outputTokens: number; final: boolean } | undefined> {
+    const prompt = this.promptOf.get(opId);
+    const feed = prompt !== undefined ? this.config.usageFeed?.[prompt] : undefined;
+    if (!feed) return undefined;
+    const index = this.feedCursor.get(opId) ?? 0;
+    const reading = feed[Math.min(index, feed.length - 1)];
+    this.feedCursor.set(opId, index + 1);
+    return reading ? { opId, outputTokens: reading.outputTokens, final: reading.final } : undefined;
   }
 }
