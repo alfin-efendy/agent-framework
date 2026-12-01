@@ -22,16 +22,20 @@ async function run(args) {
   const roles = (args && typeof args.roles === 'object' && args.roles !== null) ? args.roles : {};
   const worker = typeof roles.worker === 'string' ? roles.worker : 'tier-fast';
   const maxRounds = Number.isInteger(args.maxRounds) && args.maxRounds > 0 ? args.maxRounds : 8;
+  // Each round is bounded by an enforceable PER-ROUND output-token cap; a round is
+  // only started when the remaining balance can cover that whole cap (not merely a
+  // positive balance), and the cap travels on the wire so the runtime enforces it.
+  const roundCap = Number.isInteger(args.roundCap) && args.roundCap > 0 ? args.roundCap : 1;
 
   const history = [];
   let terminated = 'max-rounds';
   let round = 0;
 
   while (round < maxRounds) {
-    // Stop before dispatching if the budget would not cover another round. An
-    // unbounded ledger reports Infinity, so this never fires in standalone-null.
+    // Stop before dispatching if the remaining balance cannot cover a FULL round's
+    // cap. An unbounded ledger reports Infinity, so this never fires in standalone.
     const remaining = budget.remaining();
-    if (remaining !== Infinity && remaining <= 0) { terminated = 'budget'; break; }
+    if (remaining !== Infinity && remaining < roundCap) { terminated = 'budget'; break; }
 
     round = round + 1;
     const reply = await agent(
@@ -39,6 +43,7 @@ async function run(args) {
       {
         phase: 'Sweep',
         profile: worker,
+        budget: roundCap,
         schema: {
           type: 'object',
           properties: { status: { type: 'string' }, remaining: { type: 'integer' } },

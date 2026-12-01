@@ -5,106 +5,152 @@
 // ordinary null value passing through to the next stage.
 
 import { defineFixture, type Fixture } from "./_fixture.ts";
-import { assert, assertEqual } from "./_assert.ts";
-import { dispatches, runFake, settles, type Ref } from "../_harness.ts";
+import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
+import { dispatches, journalOf, runFake, settles, type Ref } from "../_harness.ts";
+import { makeSupervisor, WRITE } from "../_support.ts";
+import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
+import type { AgentDriver, CancelResult, DispatchRequest, DriverContext, Settlement } from "@afw/workflow";
 
+// Stage 1 is pure; stage 2 DISPATCHES a real call whose prompt encodes exactly the
+// (prev.s, original, index) it received, so the per-stage threading is RECORDED in the
+// journal dispatches — not merely returned.
 const F16_SCRIPT =
   "async function run(){ return await pipeline([10, 20], [" +
-  " function(prev, orig, i){ return { prev: prev, orig: orig, i: i, s: 1 }; }," +
-  " function(prev, orig, i){ return { prevS: prev.s, orig: orig, i: i, s: 2 }; }" +
+  " function(prev, orig, i){ return { orig: orig, i: i, s: 1 }; }," +
+  " function(prev, orig, i){ return agent('s2:' + prev.s + ':' + orig + ':' + i); }" +
   " ]); }";
-// Bad: stage 2 ignores `prev`/`i`, so the threaded shape is wrong.
+// Bad: stage 2 ignores `prev`/`i`, so the recorded prompt is missing the threaded fields.
 const F16_BAD =
   "async function run(){ return await pipeline([10, 20], [" +
   " function(prev, orig){ return { orig: orig, s: 1 }; }," +
-  " function(prev, orig){ return { orig: orig }; }" +
+  " function(prev, orig){ return agent('s2:' + orig); }" +
   " ]); }";
+
+/** The stage-2 dispatch prompts in recorded order (the threaded (prev.s, orig, index)). */
+const f16Prompts = (r: Ref): string[] => dispatches(r).map((d) => d.prompt).filter((p) => p.startsWith("s2:")).sort();
 
 export const f16: Fixture = defineFixture<Ref>({
   id: "F16",
   subject: "5.D",
-  title: "each stage sees (prev, original, index); each item threads s1 → s2 independently",
-  guarantee: (r) => {
-    const out = r.result.value as Array<{ prevS?: number; orig?: number; i?: number; s?: number }> | undefined;
-    return Array.isArray(out) && out[0]?.prevS === 1 && out[0]?.orig === 10 && out[0]?.i === 0 && out[0]?.s === 2;
-  },
+  title: "each stage sees (prev, original, index); the stage-2 dispatch RECORDS the threaded values per item",
+  guarantee: (r) => JSON.stringify(f16Prompts(r)) === JSON.stringify(["s2:1:10:0", "s2:1:20:1"]),
   good: () => runFake("f16-good", F16_SCRIPT),
   bad: () => runFake("f16-bad", F16_BAD),
   expected: ([good]) => {
-    const out = good!.result.value as Array<{ prevS: number; orig: number; i: number; s: number }>;
-    assertEqual(out[0], { prevS: 1, orig: 10, i: 0, s: 2 }, "F16 item 0 threads s1→s2 with its original and index");
-    assertEqual(out[1], { prevS: 1, orig: 20, i: 1, s: 2 }, "F16 item 1 threads s1→s2 with its original and index");
+    assertEqual(f16Prompts(good!), ["s2:1:10:0", "s2:1:20:1"], "F16 each item's stage 2 dispatched with its own (prev.s, original, index) — recorded in the journal");
+    assertEqual(good!.result.value, ["fake:s2:1:10:0", "fake:s2:1:20:1"], "F16 each threaded dispatch result returns in item order");
   },
 });
 
+// Stage 2 DISPATCHES, so the thrown item's skip is RECORDED as an ABSENT stage-2
+// dispatch: the surviving item dispatches exactly once, the thrown item not at all.
 const F17_SCRIPT =
   "async function run(){ return await pipeline([1, 2], [" +
   " function(prev, orig, i){ if (i === 1) { throw new Error('boom'); } return prev * 10; }," +
-  " function(prev){ return prev + 1; }" +
+  " function(prev){ return agent('add:' + prev); }" +
   " ]); }";
-// Bad: no stage throws, so item 1 is an ordinary number, not a typed error marker.
+// Bad: no stage throws, so BOTH items dispatch stage 2 (item 1 is not a skip/marker).
 const F17_BAD =
   "async function run(){ return await pipeline([1, 2], [" +
   " function(prev){ return prev * 10; }," +
-  " function(prev){ return prev + 1; }" +
+  " function(prev){ return agent('add:' + prev); }" +
   " ]); }";
+
+const f17AddPrompts = (r: Ref): string[] => dispatches(r).map((d) => d.prompt).filter((p) => p.startsWith("add:"));
 
 export const f17: Fixture = defineFixture<Ref>({
   id: "F17",
   subject: "5.D",
-  title: "a stage that throws skips only that item's remaining stages, leaving a TYPED error marker; siblings complete",
+  title: "a stage that throws skips only that item's remaining stages (its stage 2 never dispatches), leaving a TYPED error marker; the sibling completes",
   guarantee: (r) => {
     const out = r.result.value as [unknown, { __afwPipelineError?: boolean }] | undefined;
-    return Array.isArray(out) && out[0] === 11 && out[1]?.__afwPipelineError === true;
+    return Array.isArray(out) && out[0] === "fake:add:10" && out[1]?.__afwPipelineError === true && f17AddPrompts(r).length === 1;
   },
   good: () => runFake("f17-good", F17_SCRIPT),
   bad: () => runFake("f17-bad", F17_BAD),
   expected: ([good]) => {
-    const out = good!.result.value as [number, { __afwPipelineError: boolean; stage: number }];
-    assertEqual(out[0], 11, "F17 item 0 completes s1→s2 unaffected");
+    const out = good!.result.value as [string, { __afwPipelineError: boolean; stage: number }];
+    assertEqual(out[0], "fake:add:10", "F17 item 0 completes s1→s2 and dispatched its stage-2 call");
     assert(out[1].__afwPipelineError === true, "F17 the thrown item is a typed error marker, not null");
     assertEqual(out[1].stage, 0, "F17 the error marker records the stage that threw");
+    assertEqual(f17AddPrompts(good!), ["add:10"], "F17 only the surviving item's stage 2 dispatched (the thrown item's is recorded as absent)");
   },
 });
 
+// The null-consuming second stage DISPATCHES a real agent call whose prompt encodes
+// whether it received a genuine null — so the null passing through reaches a real
+// downstream dispatch (not merely a pure return observed in the result).
 const F18_SCRIPT =
   "async function run(){ return await pipeline([1], [" +
   " function(){ return null; }," +
-  " function(prev){ return { got: prev, wasNull: prev === null }; }" +
+  " function(prev){ return agent('consume:' + (prev === null ? 'null' : 'value')); }" +
   " ]); }";
-// Bad: stage 1 throws, so the item is a skip/error marker — null does NOT pass through.
+// Bad: stage 1 throws, so the item is a skip/error marker — the null-consuming stage
+// never runs, so NO `consume:` call is ever dispatched.
 const F18_BAD =
   "async function run(){ return await pipeline([1], [" +
   " function(){ throw new Error('x'); }," +
-  " function(prev){ return { got: prev, wasNull: prev === null }; }" +
+  " function(prev){ return agent('consume:' + (prev === null ? 'null' : 'value')); }" +
   " ]); }";
+
+const f18Consumed = (r: Ref): boolean => dispatches(r).some((d) => d.prompt === "consume:null");
 
 export const f18: Fixture = defineFixture<Ref>({
   id: "F18",
   subject: "5.D",
-  title: "a stage returning an ordinary null passes null THROUGH to the next stage (not a skip)",
-  guarantee: (r) => {
-    const out = r.result.value as Array<{ got?: unknown; wasNull?: boolean }> | undefined;
-    return Array.isArray(out) && out[0]?.wasNull === true && out[0]?.got === null;
-  },
+  title: "a stage returning an ordinary null passes null THROUGH to the next stage, which DISPATCHES on it (not a skip)",
+  guarantee: (r) =>
+    f18Consumed(r) && Array.isArray(r.result.value) && (r.result.value as unknown[])[0] === "fake:consume:null",
   good: () => runFake("f18-good", F18_SCRIPT),
   bad: () => runFake("f18-bad", F18_BAD),
-  expected: ([good]) => {
-    assertEqual(good!.result.value, [{ got: null, wasNull: true }], "F18 null threads through to the next stage");
+  expected: async ([good]) => {
+    assert(f18Consumed(good!), "F18 the next stage dispatched a real call that observed a genuine null (prompt 'consume:null')");
+    assertEqual(good!.result.value, ["fake:consume:null"], "F18 the null-consuming stage's dispatched result threads back out");
+    // A thrown first stage leaves a skip/error marker, so the consumer never dispatches.
+    const thrown = await runFake("f18-thrown", F18_BAD);
+    assert(!dispatches(thrown).some((d) => d.prompt.startsWith("consume:")), "F18 a thrown stage skips the item, so the null-consumer never dispatches");
   },
 });
 
-const F37_SCRIPT =
-  "async function run(){ return await pipeline(['x', 'y'], [" +
-  " function(prev){ return agent(prev + '-s1'); }," +
-  " function(prev, orig){ return agent(orig + '-s2'); }" +
-  " ]); }";
-const F37_RESPONSES = {
-  "x-s1": { kind: "value" as const, value: "x1", delayMs: 40 }, // x held in stage 1
-  "x-s2": { kind: "value" as const, value: "x2", delayMs: 1 },
-  "y-s1": { kind: "value" as const, value: "y1", delayMs: 1 },
-  "y-s2": { kind: "value" as const, value: "y2", delayMs: 1 },
-};
+/**
+ * An EXPLICIT-barrier driver: item x is held in stage 1 (`x-s1`) until item y's stage
+ * 2 (`y-s2`) has settled, then released — so the stage overlap is deterministic (never
+ * a wall-clock race). Values are fixed per prompt.
+ */
+class OverlapDriver implements AgentDriver {
+  readonly id = "fake";
+  readonly version = "0.0.0";
+  readonly launch = "in-process" as const;
+  private readonly inner = new FakeDriver({});
+  private readonly yDone: { promise: Promise<void>; resolve: () => void };
+  constructor() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => { resolve = r; });
+    this.yDone = { promise, resolve };
+  }
+  capability(ctx: DriverContext): ReturnType<FakeDriver["capability"]> {
+    return this.inner.capability(ctx);
+  }
+  async dispatch(req: DispatchRequest): Promise<Settlement> {
+    const value = ({ "x-s1": "x1", "x-s2": "x2", "y-s1": "y1", "y-s2": "y2" } as Record<string, string>)[req.prompt] ?? `fake:${req.prompt}`;
+    if (req.prompt === "x-s1") await this.yDone.promise; // held in stage 1 until y finishes stage 2
+    const settlement: Settlement = { opId: req.opId, outcome: "value", value, usage: { driver: "fake" }, sideEffect: "none", outputSource: "repair", raw: { prompt: req.prompt } };
+    if (req.prompt === "y-s2") this.yDone.resolve();
+    return settlement;
+  }
+  async cancel(opId: string): Promise<CancelResult> {
+    return { opId, cancelled: "best-effort" };
+  }
+}
+
+const F37_PROGRAM = "async function run(){ return await pipeline(['x', 'y'], [ function(prev){ return agent(prev + '-s1'); }, function(prev, orig){ return agent(orig + '-s2'); } ]); }";
+
+async function runOverlap(label: string, script: string): Promise<Ref> {
+  const driver = new OverlapDriver();
+  const { supervisor, workRoot } = makeSupervisor(label, { fake: driver }, { maxConcurrency: 4 });
+  const result = await supervisor.run({ script, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
+  return { result, harness: { supervisor, driver: new FakeDriver({}), workRoot }, records: journalOf(workRoot, result.runId) };
+}
 
 /** The settlement order of the call whose dispatch prompt matches `prompt`. */
 function settleOrderOfPrompt(ref: Ref, prompt: string): number {
@@ -116,25 +162,26 @@ function settleOrderOfPrompt(ref: Ref, prompt: string): number {
 export const f37: Fixture = defineFixture<Ref>({
   id: "F37",
   subject: "5.D",
-  title: "holding one item in s1 does not block another item's s2 — stage overlap / independence",
+  title: "holding one item in s1 does not block another item's s2 — stage overlap / independence (explicit barrier)",
+  // Both items complete AND y's stage 2 settled while x was still held in stage 1.
   guarantee: (r) =>
-    r.result.status === "completed" && JSON.stringify(r.result.value) === JSON.stringify(["x2", "y2"]),
-  good: () => runFake("f37-good", F37_SCRIPT, { responses: F37_RESPONSES }),
-  // Bad: hold BOTH items in s1 so neither item overlaps — but the real proof is the
-  // settlement order in `expected`; the guarantee's bad reference is a run whose
-  // output is not both items (y alone), i.e. a single-item pipeline.
+    r.result.status === "completed" &&
+    JSON.stringify(r.result.value) === JSON.stringify(["x2", "y2"]) &&
+    settleOrderOfPrompt(r, "y-s2") >= 0 &&
+    settleOrderOfPrompt(r, "y-s2") < settleOrderOfPrompt(r, "x-s1"),
+  good: () => runOverlap("f37-good", F37_PROGRAM),
+  // Bad: a single-stage, single-item pipeline cannot show cross-item stage overlap.
   bad: () =>
-    runFake(
+    runOverlap(
       "f37-bad",
-      "async function run(){ return await pipeline(['y'], [ function(prev){ return agent(prev + '-s1'); }, function(prev, orig){ return agent(orig + '-s2'); } ]); }",
-      { responses: F37_RESPONSES },
+      "async function run(){ return await pipeline(['y'], [ function(prev){ return agent(prev + '-s1'); } ]); }",
     ),
   expected: ([good]) => {
     assertEqual(good!.result.value, ["x2", "y2"], "F37 both items complete");
-    // y threaded s1→s2 while x was still held in s1: y-s2 settled before x-s1.
     assert(
       settleOrderOfPrompt(good!, "y-s2") < settleOrderOfPrompt(good!, "x-s1"),
-      "F37 y-s2 settles before x-s1 (stage overlap observed)",
+      "F37 y-s2 settled before x-s1 (y threaded s1→s2 while x was held in s1 — overlap)",
     );
+    assertStrictEqual(dispatches(good!).length, 4, "F37 all four stage calls dispatched (x-s1, x-s2, y-s1, y-s2)");
   },
 });

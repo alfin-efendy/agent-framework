@@ -11,7 +11,7 @@ import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import { makeFakeHarness } from "../_harness.ts";
 import { makeSupervisor, WRITE } from "../_support.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
-import { Scheduler, SchedulerAborted } from "@afw/workflow";
+import { AgentCapExceeded, BudgetRefusalError, RunTopology, Scheduler, SchedulerAborted, standaloneLedger } from "@afw/workflow";
 
 const CHILD_SRC = "async function run(){ return await parallel([()=>agent('c1'),()=>agent('c2')]); }";
 const parentSrc = () =>
@@ -70,6 +70,29 @@ export const f21: Fixture = defineFixture<TreeEvidence>({
     parentSlot();
     childSlot();
     assertStrictEqual(scheduler.peakInFlight(), 2, "F21 peak concurrency across the episode never exceeded the pool of two");
+
+    // 400 parent + 300 child + 300 sibling-child agent admissions share ONE tree quota
+    // of 1,000 (shared accounting, not per-run); the 1,001st across the tree is refused.
+    const treeSched = new Scheduler({ maxConcurrency: 2 });
+    for (let i = 0; i < 400; i++) treeSched.admitAgent({ runId: "parent", treeId: "tree" });
+    for (let i = 0; i < 300; i++) treeSched.admitAgent({ runId: "child", treeId: "tree" });
+    for (let i = 0; i < 300; i++) treeSched.admitAgent({ runId: "sibling", treeId: "tree" });
+    assertStrictEqual(treeSched.treeCount("tree"), 1000, "F21 the 400/300/300 admissions share one tree quota of 1,000");
+    let capRefused = false;
+    try { treeSched.admitAgent({ runId: "sibling", treeId: "tree" }); } catch (e) { capRefused = e instanceof AgentCapExceeded; }
+    assert(capRefused, "F21 the 1,001st agent across the shared tree is refused before dispatch");
+
+    // A shared turn budget across parent/child/sibling: once two worker admissions spend
+    // it, a NEW sibling call throws budget-exhausted even while a pool slot is free.
+    const topology = new RunTopology("turn").register("parent").child("child", "parent").register("sibling");
+    const ledger = standaloneLedger({ total: 2, topology, authenticate: (e) => e as never });
+    ledger.requireAdmission({ runId: "parent", opId: "w1" });
+    ledger.charge({ source: "wa", counter: 1, evidenceRef: "ra", runId: "parent", opId: "w1" } as never);
+    ledger.requireAdmission({ runId: "child", opId: "w2" });
+    ledger.charge({ source: "wb", counter: 1, evidenceRef: "rb", runId: "child", opId: "w2" } as never);
+    let budgetExhausted: string | undefined;
+    try { ledger.requireAdmission({ runId: "sibling", opId: "w3" }); } catch (e) { budgetExhausted = (e as BudgetRefusalError).reason; }
+    assertStrictEqual(budgetExhausted, "budget-exhausted", "F21 a new sibling call throws budget-exhausted after the shared turn budget is spent");
   },
 });
 
@@ -116,6 +139,14 @@ export const f22: Fixture = defineFixture<NestingEvidence>({
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
     }
-    assert(/maximum nesting level/.test(message), "F22 the authenticated route refuses a depth-2 credential (cannot reset depth)");
+    assert(/maximum nesting level/.test(message), "F22 the authenticated child-run route refuses a depth-2 credential (cannot reset depth)");
+    // The DETACHED/MCP child-creation route also cannot reset the depth.
+    let detachedMessage = "";
+    try {
+      await supervisor.createDetachedChild(depth2.token, { script: "async function run(){ return 4; }", scriptId: "gc2", args: null, driverId: "fake" }, WRITE, async () => {});
+    } catch (error) {
+      detachedMessage = error instanceof Error ? error.message : String(error);
+    }
+    assert(/maximum nesting level/.test(detachedMessage), "F22 the detached/MCP child-creation route also refuses a depth-2 credential");
   },
 });

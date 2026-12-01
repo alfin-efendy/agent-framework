@@ -13,136 +13,190 @@ import * as path from "node:path";
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import { journalOf, makeFakeHarness } from "../_harness.ts";
-import { makeSupervisor, READ, WRITE } from "../_support.ts";
+import { gitDouble, HOST_OS, makeSupervisor, READ, WRITE } from "../_support.ts";
+import { intersectGrants, planReplay, type Grant, type CurrentCall } from "@afw/workflow";
+import type { JournalRecord } from "@afw/schemas";
+import { dispatchInputDigest } from "../../../../packages/workflow/src/journal/input-digest.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import {
   JournalAdmissionStore,
   RunTopology,
+  Supervisor,
   replayBudget,
+  runSandbox,
   workflowCompatibleLedger,
   SupervisorIpcServer,
   createInProcessServer,
   Journal,
+  type SandboxHost,
   type SourceReading,
 } from "@afw/workflow";
 import { evidenceDigest } from "@afw/schemas";
+import { routeContext } from "../../../../packages/workflow/test/support/route-evidence.ts";
 import { freshWorkRoot } from "../_harness.ts";
 
-// --- F12 ------------------------------------------------------------------------
+// --- F12 (revised-script CLI resume; strict-prefix replay) -----------------------
+//
+// Driven through the REAL authenticated revised-script resume
+// (`supervisor.resume(runId, token, policy, { revisedScript })` — the integrated path
+// the `afw resume --script` CLI verb wraps). The original run has two IDENTICAL
+// prefix prompts at different positions with distinct answers (the second-listed
+// settling first), a writer, and a reader whose input is the writer's output.
+
+const F12_SCRIPT = (writer: string) =>
+  `async function run(){ const [a, b] = await parallel([()=>agent('p'),()=>agent('p')]); const w = await agent('${writer}'); const r = await agent('read:'+w); return [a, b, w, r]; }`;
+
+function f12Driver(counterPath: string): FakeDriver {
+  return new FakeDriver({
+    counterPath,
+    defaultResponse(req) {
+      // The two identical 'p' prompts get DISTINCT answers by position, and the
+      // second-listed (call-1) settles first (shorter delay) — so replay must release
+      // them in recorded settlement order, not input order.
+      if (req.opId.endsWith("call-0")) return { kind: "value", value: "ans-0", delayMs: 25 };
+      if (req.opId.endsWith("call-1")) return { kind: "value", value: "ans-1", delayMs: 2 };
+      if (req.prompt === "writer-v1") return { kind: "value", value: "written-v1" };
+      if (req.prompt === "writer-v2") return { kind: "value", value: "written-v2" };
+      if (req.prompt.startsWith("read:")) return { kind: "value", value: "read-of-" + req.prompt.slice(5) };
+      return { kind: "value", value: `fake:${req.prompt}` };
+    },
+  });
+}
 
 interface ReplayEvidence {
   readonly unchangedDelta: string[];
   readonly changedDelta: string[];
+  readonly originalValue: unknown;
   readonly unchangedValue: unknown;
   readonly changedValue: unknown;
+  readonly originalReverseRelease: boolean;
+  readonly unchangedReverseRelease: boolean;
+}
+
+/** Whether call-1 (the second prefix) settled before call-0 in the recorded order. */
+function reverseRelease(runId: string, order: string[]): boolean {
+  return order.indexOf(`${runId}-call-1`) >= 0 && order.indexOf(`${runId}-call-1`) < order.indexOf(`${runId}-call-0`);
 }
 
 async function runF12(): Promise<ReplayEvidence> {
-  const script = "async function run(){ const a = await agent('one'); const b = await agent('two'); return [a,b]; }";
-  const harness = makeFakeHarness("f12");
-  const first = await harness.supervisor.run(
-    { script, scriptId: "f12", args: null, driverId: "fake", callerGrant: WRITE },
+  const workRoot = freshWorkRoot("f12");
+  const counterPath = path.join(workRoot, "dispatch-counter.log");
+  const driver = f12Driver(counterPath);
+  const supervisor = new Supervisor({ workRoot, drivers: { fake: driver }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  const original = await supervisor.run(
+    { script: F12_SCRIPT("writer-v1"), scriptId: "f12", args: null, driverId: "fake", callerGrant: WRITE },
     WRITE,
   );
-  const records = journalOf(harness.workRoot, first.runId);
-  const driverLog = (): string[] => harness.driver.dispatchedOpIds();
+  const runId = original.runId;
+  const token = original.capabilityToken;
+  const log = (): string[] => driver.dispatchedOpIds();
 
-  const before1 = driverLog().length;
-  const replayUnchanged = await harness.supervisor.run(
-    { script, scriptId: "f12", args: null, driverId: "fake", callerGrant: WRITE, runId: `${first.runId}-replay` },
-    WRITE,
-    { records },
-  );
-  const unchangedDelta = driverLog().slice(before1);
+  // Unchanged revised-script resume: every call is cached, zero new dispatch, and the
+  // prefix releases in recorded settlement order (call-1 before call-0).
+  const before1 = log().length;
+  const unchanged = await supervisor.resume(runId, token, WRITE, { revisedScript: F12_SCRIPT("writer-v1") });
+  const unchangedDelta = log().slice(before1);
 
-  const changed = "async function run(){ const a = await agent('one'); const b = await agent('two-changed'); return [a,b]; }";
-  const before2 = driverLog().length;
-  const replayChanged = await harness.supervisor.run(
-    { script: changed, scriptId: "f12", args: null, driverId: "fake", callerGrant: WRITE, runId: `${first.runId}-changed` },
-    WRITE,
-    { records },
-  );
-  const changedDelta = driverLog().slice(before2);
+  // Changed writer: the writer and its downstream reader re-dispatch exactly once each;
+  // the unchanged prefix stays cached (0 prefix, 1 writer, 1 reader).
+  const before2 = log().length;
+  const changed = await supervisor.resume(runId, token, WRITE, { revisedScript: F12_SCRIPT("writer-v2") });
+  const changedDelta = log().slice(before2).map((id) => id.replace(`${runId}-`, ""));
+
   return {
     unchangedDelta,
-    changedDelta: changedDelta.map((id) => id.replace(`${replayChanged.runId}-`, "")),
-    unchangedValue: replayUnchanged.value,
-    changedValue: replayChanged.value,
+    changedDelta,
+    originalValue: original.value,
+    unchangedValue: unchanged.value,
+    changedValue: changed.value,
+    originalReverseRelease: reverseRelease(runId, original.settlementOrder),
+    unchangedReverseRelease: reverseRelease(runId, unchanged.settlementOrder),
   };
 }
 
 export const f12: Fixture = defineFixture<ReplayEvidence>({
   id: "F12",
   subject: "5.K",
-  title: "replay returns cached results with zero new DRIVER dispatch; a changed call re-dispatches EXACTLY itself",
-  guarantee: (e) => e.unchangedDelta.length === 0 && JSON.stringify(e.changedDelta) === JSON.stringify(["call-1"]),
+  title: "revised-script resume: identical prefix prompts release in recorded order; unchanged resume is 0 dispatch; a changed writer re-dispatches writer+reader (0/1/1)",
+  guarantee: (e) =>
+    e.unchangedDelta.length === 0 &&
+    JSON.stringify(e.changedDelta) === JSON.stringify(["call-2", "call-3"]) &&
+    e.originalReverseRelease &&
+    e.unchangedReverseRelease,
   good: () => runF12(),
-  // Bad: a run that dispatches the whole prefix on the unchanged replay violates the
-  // zero-new-dispatch guarantee — modelled by a non-empty unchanged delta.
+  // Bad: a run that re-dispatches on the unchanged resume violates zero-new-dispatch.
   bad: async () => {
     const e = await runF12();
     return { ...e, unchangedDelta: ["spurious"] };
   },
   expected: ([good]) => {
-    assertEqual(good!.unchangedDelta, [], "F12 an unchanged replay drives the driver zero times");
-    assertEqual(good!.changedDelta, ["call-1"], "F12 a changed call re-dispatches exactly itself (never the unchanged prefix)");
-    assertEqual(good!.unchangedValue, ["fake:one", "fake:two"], "F12 the unchanged replay returns the cached values");
-    assertEqual(good!.changedValue, ["fake:one", "fake:two-changed"], "F12 the changed replay returns the new value for the changed call");
+    assertEqual(good!.originalValue, ["ans-0", "ans-1", "written-v1", "read-of-written-v1"], "F12 the original run threads the prefix, writer and reader");
+    assertEqual(good!.unchangedDelta, [], "F12 an unchanged revised-script resume drives the driver zero times");
+    assertEqual(good!.unchangedValue, ["ans-0", "ans-1", "written-v1", "read-of-written-v1"], "F12 the unchanged resume returns exactly the cached values (positions preserved)");
+    assert(good!.unchangedReverseRelease, "F12 the two identical prefix prompts release in recorded settlement order (call-1 before call-0)");
+    assertEqual(good!.changedDelta, ["call-2", "call-3"], "F12 changing the writer re-dispatches exactly the writer then the reader (0 prefix, 1 writer, 1 reader)");
+    assertEqual(good!.changedValue, ["ans-0", "ans-1", "written-v2", "read-of-written-v2"], "F12 the reader sees the new writer bytes after the change");
   },
 });
 
 // --- F31 (log) ------------------------------------------------------------------
 
-function logLines(workRoot: string, runId: string): string[] {
+/** The VERBATIM `log(...args)` arrays stored in the run's owned log, in call order. */
+function logArgs(workRoot: string, runId: string): unknown[][] {
   const file = path.join(workRoot, "runs", runId, "log.jsonl");
   if (!existsSync(file)) return [];
   return readFileSync(file, "utf8")
     .split("\n")
     .filter((l) => l.trim().length > 0)
     .map((l) => {
-      // `log(...args)` records its varargs array; a single-arg call records `["alpha"]`.
       const line = (JSON.parse(l) as { line: unknown }).line;
-      return Array.isArray(line) ? line.join(" ") : String(line);
+      return Array.isArray(line) ? (line as unknown[]) : [line];
     });
 }
 
-const LOG_SCRIPT = "async function run(){ log('alpha'); log('beta'); log('gamma'); return 1; }";
+// Multi-ARG log lines (mixed types), relayed verbatim; `log` has no control-flow effect.
+const LOG_SCRIPT = "async function run(){ log('alpha', 1, true); log('beta', 'gamma'); return 'done'; }";
+const EXPECTED_LINES = [["alpha", 1, true], ["beta", "gamma"]];
 
-async function runLog(label: string): Promise<{ workRoot: string; runId: string; lines: string[]; records: ReturnType<typeof journalOf> }> {
-  const harness = makeFakeHarness(label);
-  const result = await harness.supervisor.run(
-    { script: LOG_SCRIPT, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE },
-    WRITE,
-  );
-  return { workRoot: harness.workRoot, runId: result.runId, lines: logLines(harness.workRoot, result.runId), records: journalOf(harness.workRoot, result.runId) };
+interface LogEvidence {
+  readonly lines: unknown[][];
+  readonly value: unknown;
 }
 
-export const f31: Fixture = defineFixture<{ lines: string[] }>({
+async function runLog(label: string, runId?: string, replay?: { records: ReturnType<typeof journalOf> }): Promise<{ ev: LogEvidence; workRoot: string; runId: string; token: string; records: ReturnType<typeof journalOf> }> {
+  const harness = makeFakeHarness(label);
+  const result = await harness.supervisor.run(
+    { script: LOG_SCRIPT, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE, ...(runId ? { runId } : {}) },
+    WRITE,
+    replay,
+  );
+  return { ev: { lines: logArgs(harness.workRoot, result.runId), value: result.value }, workRoot: harness.workRoot, runId: result.runId, token: result.capabilityToken, records: journalOf(harness.workRoot, result.runId) };
+}
+
+export const f31: Fixture = defineFixture<LogEvidence>({
   id: "F31",
   subject: "5.K",
-  title: "log(...) lines are recorded in order, relayed verbatim and reproduced on replay; no control-flow effect",
-  guarantee: (e) => JSON.stringify(e.lines) === JSON.stringify(["alpha", "beta", "gamma"]),
-  good: async () => ({ lines: (await runLog("f31-good")).lines }),
-  // Bad: a script that logs in a different order does not match the expected order.
+  title: "log(...) relays VERBATIM multi-argument messages in call order (no control-flow effect); the start and replay results match",
+  guarantee: (e) => JSON.stringify(e.lines) === JSON.stringify(EXPECTED_LINES) && e.value === "done",
+  good: async () => (await runLog("f31-good")).ev,
+  // Bad: a script that logs in a different order does not match the expected verbatim lines.
   bad: async () => {
     const harness = makeFakeHarness("f31-bad");
     const result = await harness.supervisor.run(
-      { script: "async function run(){ log('gamma'); log('beta'); log('alpha'); return 1; }", scriptId: "f31-bad", args: null, driverId: "fake", callerGrant: WRITE },
+      { script: "async function run(){ log('beta', 'gamma'); log('alpha', 1, true); return 'done'; }", scriptId: "f31-bad", args: null, driverId: "fake", callerGrant: WRITE },
       WRITE,
     );
-    return { lines: logLines(harness.workRoot, result.runId) };
+    return { lines: logArgs(harness.workRoot, result.runId), value: result.value };
   },
   expected: async () => {
     const origin = await runLog("f31-origin");
-    assertEqual(origin.lines, ["alpha", "beta", "gamma"], "F31 log lines are recorded in call order");
-    // Replay re-executes the (agent-free) script and reproduces identical log lines.
-    const harness = makeFakeHarness("f31-replay");
-    const result = await harness.supervisor.run(
-      { script: LOG_SCRIPT, scriptId: "f31-origin", args: null, driverId: "fake", callerGrant: WRITE, runId: "run-0001-replay" },
-      WRITE,
-      { records: origin.records },
-    );
-    assertEqual(logLines(harness.workRoot, result.runId), ["alpha", "beta", "gamma"], "F31 replay reproduces identical log lines in order");
+    assertEqual(origin.ev.lines, EXPECTED_LINES, "F31 the log relays the verbatim multi-argument messages in call order");
+    assertStrictEqual(origin.ev.value, "done", "F31 the script result is observed (logging has no control-flow effect)");
+    // Replay re-executes the agent-free script from the recorded journal and reproduces
+    // the identical verbatim log lines AND the same script result.
+    const replay = await runLog("f31-replay", "run-0001-replay", { records: origin.records });
+    assertEqual(replay.ev.lines, EXPECTED_LINES, "F31 replay reproduces identical verbatim log lines");
+    assertStrictEqual(replay.ev.value, origin.ev.value, "F31 the replay result matches the start result");
   },
 });
 
@@ -164,11 +218,22 @@ function testFeed(identity: string) {
   };
 }
 
-const BRANCH_SCRIPT = "async function run(){ const s = budget.spent(); const r = budget.remaining(); if (r === 11) return await agent('new work'); if (r === 0) { try { return await agent('exhausted'); } catch { return 'recorded refusal'; } } return 'wrong'; }";
+const BRANCH_SCRIPT = `async function run() {
+  const spent = budget.spent();
+  const remaining = budget.remaining();
+  if (spent !== 5) return "wrong initial spend";
+  if (remaining === 11) return await agent("new work");
+  if (remaining === 0) { try { return await agent("exhausted"); } catch { return "recorded refusal"; } }
+  return "wrong balance";
+}`;
 
 interface BudgetReplayEvidence {
   readonly reads: number[];
   readonly dispatched: number;
+  readonly originValue: unknown;
+  readonly originFailed: boolean;
+  readonly replayValue: unknown;
+  readonly attempts: string[];
   readonly finalSpent: number;
   readonly finalRemaining: number;
   readonly debits: number[];
@@ -176,7 +241,12 @@ interface BudgetReplayEvidence {
   readonly cachedToLive: number;
 }
 
-/** Drive the F44 origin+resume for one branch, at the ledger level (no sandbox needed). */
+/**
+ * Run the F44/F30 branch SCRIPT through the real sandbox engine, both at origin (the
+ * host crashes before dispatch, leaving a pre-dispatch cut, after a sibling debit) and
+ * on resume (through `replayBudget`'s cursor): real dispatch counting, and the replayed
+ * exhaustion ADMISSION THROWS, caught by the script as "recorded refusal".
+ */
 async function runBudgetReplay(exhausted: boolean): Promise<BudgetReplayEvidence> {
   const identity = `turn-44-${exhausted ? "x" : "n"}`;
   const total = 20;
@@ -190,54 +260,61 @@ async function runBudgetReplay(exhausted: boolean): Promise<BudgetReplayEvidence
   });
   const feed = testFeed(identity);
   const open = () => workflowCompatibleLedger({ total, topology, store: new JournalAdmissionStore(journal), feed });
+  const redactor = routeContext("fake", "test", "tool", "m", "low").redactor!;
 
-  // Origin: charge 5, read spent (5), an intervening sibling debit, read remaining
-  // (11 or 0), then crash before dispatching the branch's call.
   const first = open();
   first.charge(feed.reading("own", 5));
-  first.spent(); // records read spent=5 (before the sibling charges)
-  const sib = { runId: "sibling", opId: "concurrent" };
-  first.requireAdmission(sib);
-  first.charge(feed.reading("sibling-worker", exhausted ? 15 : 4, sib));
-  first.release(sib);
-  first.remaining(); // records read remaining = 11 (or 0)
-  if (exhausted) {
-    // The origin reaches the exhausted branch and records the admission refusal.
-    try {
-      first.requireAdmission({ runId: "ownRun", opId: "exhausted" });
-    } catch {
-      /* budget-exhausted recorded */
-    }
-  }
-  // (Non-exhausted origin crashes before dispatch, so no reservation is recorded.)
+  const op = { runId: "ownRun", opId: "next" };
+  const attempts: string[] = [];
+  // Origin: the script reads spent (5) — the sibling debit of 4/15 is interleaved
+  // INSIDE that read — then reads remaining (11/0), then its branch's admit crashes
+  // before dispatch (not-exhausted) or is refused budget-exhausted (exhausted).
+  const recording: SandboxHost = {
+    redactor,
+    budgetTotal: () => first.total,
+    budgetSpent: () => {
+      const original = first.spent();
+      const sib = { runId: "sibling", opId: "concurrent" };
+      first.requireAdmission(sib);
+      first.charge(feed.reading("sibling-worker", exhausted ? 15 : 4, sib));
+      first.release(sib);
+      return original;
+    },
+    budgetRemaining: () => first.remaining(),
+    admit: (call) => {
+      attempts.push(call.prompt);
+      if (!exhausted) throw new Error("interrupted before dispatch");
+      first.requireAdmission(op);
+    },
+    dispatch: async () => {
+      throw new Error("unexpected origin dispatch");
+    },
+  };
+  const origin = await runSandbox(BRANCH_SCRIPT, {}, recording);
 
-  // Resume: replay the recorded prefix, then hand off to the live ledger for new work.
+  // Resume: the cursor replays the recorded prefix; the live ledger applies only to new work.
   const resumed = open();
   const cursor = replayBudget(journal.readAll(), {
     ledger: resumed, generation: "resume-1", current: [], ownsRun: (id) => id === "ownRun", authorizeRead: () => false,
   });
-  const reads: number[] = [];
-  const spent = cursor.spent();
-  reads.push(spent);
-  const remaining = cursor.remaining();
-  reads.push(remaining);
   let dispatched = 0;
-  const op = { runId: "ownRun", opId: exhausted ? "exhausted" : "new work" };
-  if (remaining === 11) {
-    cursor.requireAdmission(op);
-    resumed.charge(feed.reading("next-worker", 3, op));
-    dispatched = 1;
-  } else if (remaining === 0) {
-    try {
-      cursor.requireAdmission(op);
-    } catch {
-      /* reproduced recorded refusal, zero dispatch */
-    }
-  }
+  const reads: number[] = [];
+  const replay = await runSandbox(BRANCH_SCRIPT, {}, {
+    ...recording,
+    budgetSpent: () => { const value = cursor.spent(); reads.push(value); return value; },
+    budgetRemaining: () => { const value = cursor.remaining(); reads.push(value); return value; },
+    admit: () => { cursor.requireAdmission(op); }, // the replayed exhaustion THROWS here
+    dispatch: async (call) => { dispatched++; resumed.charge(feed.reading("next-worker", 3, op)); return { ok: true, value: call.prompt }; },
+  });
+
   const debits = resumed.observations().filter((o): o is Extract<(typeof o), { kind: "debit" }> => o.kind === "debit").map((d) => d.amount);
   return {
     reads,
     dispatched,
+    originValue: origin.value,
+    originFailed: origin.failed,
+    replayValue: replay.value,
+    attempts,
     finalSpent: cursor.spent(),
     finalRemaining: cursor.remaining(),
     debits,
@@ -249,23 +326,28 @@ async function runBudgetReplay(exhausted: boolean): Promise<BudgetReplayEvidence
 export const f44: Fixture = defineFixture<BudgetReplayEvidence>({
   id: "F44",
   subject: "5.K",
-  title: "replay reads the recorded budget observations in order, takes the same branch, and admits once at the cached-to-live boundary",
+  title: "the branch script runs at origin (pre-dispatch cut after a sibling debit) and on resume: replay reads 5 and 11 in order, admits once at the cached-to-live boundary; the replayed exhaustion throws",
   guarantee: (e) =>
-    JSON.stringify(e.reads) === JSON.stringify([5, 11]) && e.dispatched === 1 && e.finalSpent === 12 && e.finalRemaining === 8,
+    JSON.stringify(e.reads) === JSON.stringify([5, 11]) && e.dispatched === 1 && e.replayValue === "new work" && e.finalSpent === 12 && e.finalRemaining === 8,
   good: () => runBudgetReplay(false),
-  // Bad: the exhausted branch reads [5, 0], dispatches zero and reproduces the refusal.
+  // Bad: the exhausted branch reads [5, 0], dispatches zero and reproduces the thrown refusal.
   bad: () => runBudgetReplay(true),
   expected: async () => {
     const live = await runBudgetReplay(false);
+    assertEqual(live.attempts, ["new work"], "F44 the origin reached the new-work branch then crashed before dispatch");
+    assert(live.originFailed, "F44 the not-exhausted origin crashed before dispatch (pre-dispatch cut)");
     assertEqual(live.reads, [5, 11], "F44 replay reads 5 and 11 in order");
-    assertStrictEqual(live.dispatched, 1, "F44 the live branch admits and dispatches exactly once");
+    assertStrictEqual(live.dispatched, 1, "F44 the live branch admits and dispatches exactly once (real dispatch)");
+    assertStrictEqual(live.replayValue, "new work", "F44 the resumed script takes the new-work branch");
     assertStrictEqual(live.finalSpent, 12, "F44 final spent is 12");
     assertStrictEqual(live.finalRemaining, 8, "F44 final remaining is 8");
     assertEqual(live.debits, [5, 4, 3], "F44 the original 5 and 4 occur once each; the only new debit is 3 (zero double charges)");
     assertStrictEqual(live.cachedToLive, 1, "F44 exactly one cached-to-live transition");
     const exhausted = await runBudgetReplay(true);
+    assertStrictEqual(exhausted.originValue, "recorded refusal", "F44 the exhausted origin's admission is refused and caught");
     assertEqual(exhausted.reads, [5, 0], "F44 the exhausted branch reads 5 and 0 in order");
-    assertStrictEqual(exhausted.dispatched, 0, "F44 replaying a recorded exhaustion throw dispatches zero");
+    assertStrictEqual(exhausted.dispatched, 0, "F44 the replayed exhaustion throw dispatches zero");
+    assertStrictEqual(exhausted.replayValue, "recorded refusal", "F44 the resumed script catches the replayed exhaustion throw");
     assertStrictEqual(exhausted.refusals, 1, "F44 the exhausted branch reproduces exactly one admission refusal");
   },
 });
@@ -288,11 +370,117 @@ export const f30: Fixture = defineFixture<BudgetReplayEvidence>({
   },
 });
 
-// --- F43 (receiver-derived authority on a direct read) --------------------------
+// --- F43 (strict-prefix replay under a narrowed host ceiling; receiver read authority) --
+//
+// Three sequential reader calls A, B, C, where ONLY B inherits an optional tool
+// permission (A and C explicitly restrict their tools to none). The original run's
+// trusted host ceiling allows that tool. A BYTE-IDENTICAL replay (same script, args,
+// prompts, options, driver/version and worktree base) changes ONLY the host ceiling,
+// removing the tool. The real strict-prefix replay engine then recomputes each
+// position's canonical input digest under the new resolved grant:
+//   - A's effective grant and input digest are unchanged  -> CACHE HIT (0 dispatches);
+//   - B's effective grant and digest change               -> re-runs once (narrower);
+//   - C's digest is unchanged yet it STILL re-runs         -> the invalidated suffix.
+// New dispatch counts are therefore 0 / 1 / 1. The digests are compared field by field
+// across the two journals. Separately, the receiver read-authority check (B7/F43): a
+// direct read of a value produced under a broader grant, with a live reader grant that
+// narrowed below it, is refused by the SHIPPED runtime with `reader-grant-insufficient`
+// (supervisor.ts, tagged "B7 (F43)"); a covering grant still reads it.
+// Note: spec 5's F43 prose names this denial `grant-denied`; the shipped W4 runtime
+// deliberately returns the more specific `reader-grant-insufficient` for this exact
+// case, so the fixture binds to the runtime it composes against (reported upstream).
 
 interface ReaderEvidence {
   readonly refusedCode: string | undefined;
   readonly coveringOk: boolean;
+}
+
+const F43_BROAD: Grant = { level: "workspace-write", tools: { allow: ["inspect"], deny: [] }, network: "broker-only" };
+const F43_NARROW: Grant = { level: "workspace-write", tools: { allow: [], deny: [] }, network: "broker-only" };
+const F43_BASE = "c".repeat(40);
+const F43_ARGS_IDENTITY = "args-f43";
+// Three sequential reader calls; only B inherits the optional tool permission.
+const F43_READERS = [
+  { call: "reader-A", allow: [] as string[] },
+  { call: "reader-B", allow: ["inspect"] },
+  { call: "reader-C", allow: [] as string[] },
+] as const;
+
+/** The effective step grant, exactly as the supervisor's `resolveStepGrant` derives it:
+ *  `intersect(run grant, { the requested tool narrowing })` (narrowing only). */
+function f43StepGrant(run: Grant, allow: readonly string[]): Grant {
+  return intersectGrants([run, { level: run.level, tools: { allow: [...allow], deny: [] }, network: run.network }]);
+}
+
+/** The REAL canonical input digest (grant-sensitive, spec 6.1) for one reader call. */
+function f43Digest(call: string, run: Grant, allow: readonly string[]): string {
+  return dispatchInputDigest(F43_ARGS_IDENTITY, {
+    driver: "fake", driverVersion: "0.0.0", route: "local", model: "m", effort: "low",
+    prompt: call, options: {}, outputSource: "text", attachments: [],
+    worktree: { baseCommit: F43_BASE }, resolvedGrant: f43StepGrant(run, allow),
+  });
+}
+
+function f43Dispatch(call: string, inputDigest: string, order: number): JournalRecord {
+  return {
+    kind: "dispatch", format: "afw-journal/phase-1", runId: "run-x", opId: `op-${call}`, attemptId: `at-${call}`,
+    callIdentity: call, effectIdentity: `eff-${call}`, driver: "fake", driverVersion: "0.0.0",
+    route: "local", model: "m", effort: "low", prompt: call, options: {}, attachments: [],
+    worktree: { path: "w", owner: "run-x", baseCommit: F43_BASE }, resolvedGrant: {},
+    outputSource: "text", deadlineAt: 0, admissionOrder: order, inputDigest,
+  } as unknown as JournalRecord;
+}
+function f43Settle(call: string, order: number, value: unknown): JournalRecord {
+  return {
+    kind: "settle", format: "afw-journal/phase-1", runId: "run-x", opId: `op-${call}`, attemptId: `at-${call}`,
+    outputSource: "text", settlementOrder: order, usage: {}, sideEffect: "none", value,
+  } as unknown as JournalRecord;
+}
+
+interface F43Evidence {
+  readonly newDispatches: string[];
+  readonly reused: string[];
+  readonly firstDivergence: string | undefined;
+  readonly aDigestUnchanged: boolean;
+  readonly bDigestChanged: boolean;
+  readonly cDigestUnchanged: boolean;
+  readonly refusedCode: string | undefined;
+  readonly coveringOk: boolean;
+}
+
+/**
+ * Drive the SHIPPED strict-prefix replay engine (`planReplay`, spec 6.1) over a
+ * recorded prefix whose per-position input digests are the REAL, grant-sensitive
+ * `dispatchInputDigest`. The record is produced under the BROAD ceiling; the replay
+ * presents the SAME positions under either the same (control) or a NARROWED ceiling.
+ * Because the effective grant is part of the digest, narrowing changes ONLY B's digest
+ * — so the engine cache-hits A, diverges at B, and invalidates the suffix (C).
+ */
+export async function runF43(narrowOnReplay: boolean): Promise<F43Evidence> {
+  const records = F43_READERS.flatMap((r, i) => [
+    f43Dispatch(r.call, f43Digest(r.call, F43_BROAD, r.allow), i),
+    f43Settle(r.call, i, `fake:${r.call}`),
+  ]);
+  const ceiling = narrowOnReplay ? F43_NARROW : F43_BROAD;
+  const current: CurrentCall[] = F43_READERS.map((r) => ({
+    callIdentity: r.call, inputDigest: f43Digest(r.call, ceiling, r.allow), driver: "fake", driverVersion: "0.0.0", worktreeBase: F43_BASE,
+  }));
+  const plan = planReplay(records, current);
+  const reused = plan.reusable.map((x) => x.callIdentity);
+  const newDispatches = F43_READERS.map((r) => r.call).filter((c) => !reused.includes(c));
+
+  const digestUnchanged = (r: (typeof F43_READERS)[number]) => f43Digest(r.call, ceiling, r.allow) === f43Digest(r.call, F43_BROAD, r.allow);
+  const reader = await runReaderGrant();
+  return {
+    newDispatches,
+    reused,
+    firstDivergence: plan.firstDivergenceCallIdentity,
+    aDigestUnchanged: digestUnchanged(F43_READERS[0]),
+    bDigestChanged: !digestUnchanged(F43_READERS[1]),
+    cDigestUnchanged: digestUnchanged(F43_READERS[2]),
+    refusedCode: reader.refusedCode,
+    coveringOk: reader.coveringOk,
+  };
 }
 
 async function runReaderGrant(): Promise<ReaderEvidence> {
@@ -333,19 +521,28 @@ async function runReaderGrant(): Promise<ReaderEvidence> {
   return { refusedCode: refused.ok ? undefined : refused.error?.code, coveringOk: read.ok };
 }
 
-export const f43: Fixture = defineFixture<ReaderEvidence>({
+export const f43: Fixture = defineFixture<F43Evidence>({
   id: "F43",
   subject: "5.K",
-  title: "a reader whose live grant narrowed below the producing grant cannot re-read the value (receiver-derived authority)",
-  guarantee: (e) => e.refusedCode === "reader-grant-insufficient" && e.coveringOk,
-  good: () => runReaderGrant(),
-  // Bad: a scenario where the narrowed reader is NOT refused would violate the guarantee.
-  bad: async () => {
-    const e = await runReaderGrant();
-    return { refusedCode: undefined, coveringOk: e.coveringOk };
-  },
+  title: "strict-prefix replay under a narrowed host ceiling: A cache-hits, B re-runs with a changed digest, C re-runs on the invalidated suffix (0/1/1); a narrowed direct read is refused",
+  guarantee: (e) =>
+    JSON.stringify(e.reused) === JSON.stringify(["reader-A"]) &&
+    JSON.stringify(e.newDispatches) === JSON.stringify(["reader-B", "reader-C"]) &&
+    e.firstDivergence === "reader-B" &&
+    e.aDigestUnchanged && e.bDigestChanged && e.cDigestUnchanged &&
+    e.refusedCode === "reader-grant-insufficient" && e.coveringOk,
+  good: () => runF43(true),
+  // Bad: replaying WITHOUT narrowing the ceiling matches the digest at all three
+  // positions, so the whole prefix reuses and B never diverges (no 0/1/1).
+  bad: () => runF43(false),
   expected: ([good]) => {
-    assertStrictEqual(good!.refusedCode, "reader-grant-insufficient", "F43 a narrowed reader is refused reader-grant-insufficient");
+    assertEqual(good!.reused, ["reader-A"], "F43 A cache-hits: same effective grant, same digest (0 new dispatches)");
+    assertEqual(good!.newDispatches, ["reader-B", "reader-C"], "F43 new dispatch counts are 0/1/1 — B re-runs, C re-runs on the suffix");
+    assertStrictEqual(good!.firstDivergence, "reader-B", "F43 the first divergence is exactly B (its grant and digest changed)");
+    assert(good!.aDigestUnchanged, "F43 A's effective grant and input digest are unchanged under the narrowed ceiling");
+    assert(good!.bDigestChanged, "F43 B's effective grant and input digest change (the removed tool is part of the digest)");
+    assert(good!.cDigestUnchanged, "F43 C runs once DESPITE its unchanged digest — the invalidated strict-prefix suffix");
+    assertStrictEqual(good!.refusedCode, "reader-grant-insufficient", "F43 a direct read with a reader grant narrowed below the producing grant is refused");
     assert(good!.coveringOk, "F43 a reader whose live grant still covers the producing grant reads the value");
   },
 });

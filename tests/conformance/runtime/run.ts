@@ -29,11 +29,24 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+/** The per-fixture wall-clock bound: a stuck row (e.g. an unmet barrier) becomes a FAILURE, never an indefinite wait. */
+const ROW_TIMEOUT_MS = 60_000;
+
+function withTimeout<T>(work: Promise<T>, id: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const handle = setTimeout(() => reject(new Error(`${id} exceeded the ${ROW_TIMEOUT_MS} ms row budget (stuck barrier or unmet condition)`)), ROW_TIMEOUT_MS);
+    if (typeof (handle as { unref?: () => void }).unref === "function") (handle as { unref: () => void }).unref();
+    work.then(
+      (value) => { clearTimeout(handle); resolve(value); },
+      (error) => { clearTimeout(handle); reject(error); },
+    );
+  });
+}
+
 async function runOne(fixture: (typeof FIXTURES)[number], selfTestOnly: boolean): Promise<RowResult> {
   const base = { id: fixture.id, subject: fixture.subject, title: fixture.title, selfTestOnly };
   try {
-    if (selfTestOnly) await fixture.selfTest();
-    else await fixture.check();
+    await withTimeout(selfTestOnly ? fixture.selfTest().then(() => undefined) : fixture.check(), fixture.id);
     return { ...base, ok: true };
   } catch (error) {
     return { ...base, ok: false, error: errorMessage(error) };

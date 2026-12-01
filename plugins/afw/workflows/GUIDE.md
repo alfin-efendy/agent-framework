@@ -60,7 +60,7 @@ to `agent()` through the `profile` option. No script names a concrete model vers
 a vendor product or a reference project. This keeps a saved workflow portable across
 harnesses and stable as the underlying models change (program design D16).
 
-## The closed action vocabulary
+## The closed decision vocabulary
 
 Every verdict a role returns, and every decision a pattern makes, is drawn from one
 closed set:
@@ -71,9 +71,14 @@ accept · revise · reject · escalate · abstain
 
 Any value outside the set is normalised to `escalate`, so an unrecognised or missing
 verdict fails *towards* human review rather than silently passing. Patterns never
-invent free-form decision strings. (This is the decision vocabulary; the progress
-card's action vocabulary in `docs/house-style.md` is separate and governs status
-rendering.)
+invent free-form decision strings.
+
+This **decision** vocabulary is distinct from the house-style **action** vocabulary
+(`read file`, `edit file`, `search content`, `run command`, `delegate`, `ask the
+user`) in `docs/house-style.md`, which governs how the runtime renders portable
+status actions on the progress card. Patterns respect both: they draw decisions from
+the closed decision set here, and they never invent free-form action strings for
+status rendering.
 
 ## Authoring a new pattern
 

@@ -12,18 +12,20 @@ import { dispatches, makeFakeHarness, runFake, settles, type Ref } from "../_har
 import { makeSupervisor, tick, WRITE } from "../_support.ts";
 import { runAcpRoute, runClaudeRoute, routeSettles } from "../_recording.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
-import { ScriptedAcpTransport } from "../../../../packages/workflow/test/support/acp-transports.ts";
+import { ScriptedAcpTransport, RecordingAcpPermissionTransport, acpContext } from "../../../../packages/workflow/test/support/acp-transports.ts";
 import { offlineAcp } from "../../../../packages/workflow/test/support/offline-drivers.ts";
 import {
+  AcpGenericDriver,
   canonicalGrant,
-  enforcementMeetsAll,
-  intersectGrants,
-  raisesAbove,
   readOnlyGrant,
-  strongestRequiredEnforcement,
+  workspaceWriteGrant,
+  type AcpPromptReply,
+  type AcpTransport,
+  type DispatchRequest,
   type Grant,
 } from "@afw/workflow";
-import { journalOf } from "../_harness.ts";
+import { validate } from "@afw/schemas";
+import { journalOf, recordsOfKind } from "../_harness.ts";
 
 const TEXT_SCHEMA = { type: "object", properties: { text: { type: "string" } }, required: ["text"] };
 const LINES_SCHEMA = {
@@ -97,6 +99,20 @@ export const f2: Fixture = defineFixture<SettleShape>({
     assertStrictEqual(boolFalse.result.value, null, "F2 boolean false schema yields null");
     const boolTrue = await runFake("f2-bool-true", "async function run(){ return await agent('x', { schema: true }); }");
     assert(boolTrue.result.value !== null, "F2 boolean true schema selects the structured path and caches a value");
+    // The journal contract REQUIRES the receipt for a result-tool success: the real
+    // success record validates, but the same record with its receipt stripped is rejected.
+    assert(validate("journal", toolSettle).ok, "F2 a result-tool success WITH its receipt is a valid journal record");
+    const withoutReceipt = { ...(toolSettle as Record<string, unknown>) };
+    delete withoutReceipt["resultToolReceipt"];
+    assert(!validate("journal", withoutReceipt).ok, "F2 a result-tool success WITHOUT its receipt is rejected by the journal contract");
+    // A tool-mode call whose turn returns assistant text with NO submission fails (never text).
+    const noSub = await runAcpRoute(
+      "f2-no-sub",
+      `async function run(){ const x = await agent('give', { schema: ${JSON.stringify(LINES_SCHEMA)} }); return x === null ? 'null' : x; }`,
+      { mode: "text-no-tool", result: { lines: ["x"] } },
+    );
+    assertStrictEqual(routeSettles(noSub.records)[0]!.failure?.code, "result-tool-missing-submission", "F2 a tool-mode call with no submission fails (never accepts text)");
+    assertStrictEqual(noSub.result.value, "null", "F2 the no-submission call caches no value");
   },
 });
 
@@ -162,10 +178,51 @@ export const f3: Fixture = defineFixture<ProvenanceShape>({
       prompts.some((p) => p.includes("-repair")) && prompts.some((p) => !p.includes("-repair")),
       "F3 repair uses a distinct attempt id for the repair prompt",
     );
+    // The accepted result-tool receipt BINDS the exact attempt (run/step/attempt scope).
+    const bound = await runAcpRoute(
+      "f3-binding",
+      `async function run(){ return await agent('give', { schema: ${JSON.stringify(LINES_SCHEMA)} }); }`,
+      { mode: "good", result: { lines: ["ok"] } },
+    );
+    const boundSettle = routeSettles(bound.records)[0]!;
+    assertStrictEqual(boundSettle.resultToolReceipt?.attemptId, `${bound.result.runId}-call-0-a1`, "F3 the result-tool receipt binds the exact attempt id");
+    // A repair whose reply lands on a SWITCHED session fails the step with no cached value.
+    const switched = await runSwitchedRepair();
+    assert(switched.failed, "F3 a switched-session repair fails the step");
+    assertStrictEqual(switched.value, undefined, "F3 a switched-session repair caches no value");
   },
 });
 
 const REPAIR_SCHEMA = { type: "object", properties: { lines: { type: "number" } }, required: ["lines"], additionalProperties: false };
+
+/** A transport whose REPAIR reply lands on a different session id (a session change the driver must reject). */
+class SwitchedSessionTransport implements AcpTransport {
+  readonly launch = "scripted" as const;
+  readonly route = "acp-peer";
+  async sessionNew(): Promise<{ sessionId: string; reportedTools: string[] }> {
+    return { sessionId: "s1", reportedTools: [] };
+  }
+  async setConfigOption(_id: string, want: { model: string; effort: string }): Promise<{ applied: true; model: string; effort: string }> {
+    return { applied: true, ...want };
+  }
+  async toolsList(): Promise<string[]> {
+    return [];
+  }
+  async prompt(sessionId: string, req: DispatchRequest): Promise<AcpPromptReply> {
+    const repair = req.attemptId.endsWith("-repair");
+    return { kind: "text", text: repair ? '{"lines": 2}' : "not JSON yet", sessionId: repair ? "s2-switched" : sessionId, turnId: "1" };
+  }
+}
+
+async function runSwitchedRepair(): Promise<{ failed: boolean; value: unknown }> {
+  const { supervisor, workRoot } = makeSupervisor("f3-switched", { "acp-generic": offlineAcp(new SwitchedSessionTransport(), "repair") });
+  const result = await supervisor.run(
+    { script: `async function run(){ const x = await agent('x', { schema: ${JSON.stringify(REPAIR_SCHEMA)} }); return x === null ? 'null' : x; }`, scriptId: "f3-switched", args: null, driverId: "acp-generic", callerGrant: readOnlyGrant() },
+    readOnlyGrant(),
+  );
+  const settle = journalOf(workRoot, result.runId).filter((r): r is SettleRecord => r.kind === "settle")[0]!;
+  return { failed: settle.failure !== undefined, value: settle.value };
+}
 type SettleRecord = Extract<ReturnType<typeof journalOf>[number], { kind: "settle" }>;
 async function runRepair(): Promise<{ settle: SettleRecord; transport: ScriptedAcpTransport }> {
   const transport = new ScriptedAcpTransport({
@@ -187,29 +244,25 @@ async function runRepair(): Promise<{ settle: SettleRecord; transport: ScriptedA
   return { settle, transport };
 }
 
+// The script returns the ACTUAL guest value (and whether it is genuinely `null`), so a
+// runtime that substituted a string or a cached value could not pass.
+const F4_SCRIPT = "async function run(){ const x = await agent('boom'); return { got: x, isNull: x === null }; }";
+
 export const f4: Fixture = defineFixture<Ref>({
   id: "F4",
   subject: "5.B",
-  title: "terminal failure/skip returns null; settle.failure recorded, no value cached",
-  guarantee: (r) => settles(r)[0]!.failure !== undefined && settles(r)[0]!.value === undefined,
-  good: () =>
-    runFake("f4-good", "async function run(){ const x = await agent('boom'); return x === null ? 'null' : x; }", {
-      responses: { boom: { kind: "failure" } },
-    }),
-  bad: () =>
-    runFake("f4-bad", "async function run(){ const x = await agent('boom'); return x === null ? 'null' : x; }", {
-      responses: { boom: { kind: "value", value: "ok" } },
-    }),
+  title: "terminal failure/skip returns a genuine null to the guest; settle.failure recorded, no value cached",
+  guarantee: (r) =>
+    settles(r)[0]!.failure !== undefined && settles(r)[0]!.value === undefined && (r.result.value as { isNull: boolean }).isNull === true,
+  good: () => runFake("f4-good", F4_SCRIPT, { responses: { boom: { kind: "failure" } } }),
+  bad: () => runFake("f4-bad", F4_SCRIPT, { responses: { boom: { kind: "value", value: "ok" } } }),
   expected: async ([good]) => {
-    assertStrictEqual(good!.result.value, "null", "F4 a terminal failure resolves the call to null");
-    // A skip is also a recorded failure outcome with no cached value.
-    const skipped = await runFake(
-      "f4-skip",
-      "async function run(){ const x = await agent('boom'); return x === null ? 'null' : x; }",
-      { responses: { boom: { kind: "skip" } } },
-    );
+    assertStrictEqual((good!.result.value as { got: unknown }).got, null, "F4 the guest observes a genuine null (not a string) on a terminal failure");
+    // A skip is also a recorded failure outcome: the guest observes null and no value is cached.
+    const skipped = await runFake("f4-skip", F4_SCRIPT, { responses: { boom: { kind: "skip" } } });
     assert(settles(skipped)[0]!.failure !== undefined, "F4 a skip is a recorded failure");
     assertStrictEqual(settles(skipped)[0]!.value, undefined, "F4 a skip caches no value");
+    assertStrictEqual((skipped.result.value as { got: unknown }).got, null, "F4 the guest observes a genuine null on a skip");
   },
 });
 
@@ -223,18 +276,21 @@ export const f6: Fixture = defineFixture<Ref>({
   expected: ([good]) => assertEqual(dispatches(good!).length, 0, "F6 writes no dispatch for an invalid schema"),
 });
 
+// Per spec F11: {} to a REQUIRED-answer schema, {} to an OPTIONAL-answer schema, an
+// explicit null to a nullable schema, and the scalar string "7" to an integer schema.
 const F11_SCRIPT = `
   async function run(){
-    const a = await agent('absent', { schema: { type:'object', properties:{ a:{ type:'number' } } } });
-    const b = await agent('nul', { schema: { type:['number','null'] } });
-    const c = await agent('coerce', { schema: { type:'number' } });
-    const d = await agent('refuse', { schema: { type:'object' } });
-    return { a, b, c, d };
+    const req = await agent('req', { schema: { type:'object', properties:{ answer:{ type:'string' } }, required:['answer'] } });
+    const opt = await agent('opt', { schema: { type:'object', properties:{ answer:{ type:'string' } } } });
+    const nul = await agent('nul', { schema: { type:['number','null'] } });
+    const int = await agent('int', { schema: { type:'integer' } });
+    return { req, opt, nul, int };
   }`;
 const F11_BASE = {
-  absent: { kind: "value" as const, value: {} },
+  req: { kind: "value" as const, value: {} },
+  opt: { kind: "value" as const, value: {} },
   nul: { kind: "value" as const, value: null },
-  coerce: { kind: "value" as const, value: "42" },
+  int: { kind: "value" as const, value: "7" },
 };
 function f11SettleOf(ref: Ref, call: number) {
   return new Map(settles(ref).map((s) => [s.opId, s])).get(`${ref.result.runId}-call-${call}`)!;
@@ -243,116 +299,149 @@ function f11SettleOf(ref: Ref, call: number) {
 export const f11: Fixture = defineFixture<Ref>({
   id: "F11",
   subject: "5.B",
-  title: "validation: absent optional / explicit null / coercible string / raw refusal → refuse-to-guess",
+  title: "validation: a REQUIRED missing property → result-invalid null; an OPTIONAL missing property → {}; explicit null → success null; the scalar string \"7\" → the integer 7",
+  // The required-missing case is the refuse-to-guess: result-invalid with a null slot.
   guarantee: (r) =>
-    f11SettleOf(r, 3).failure !== undefined &&
-    f11SettleOf(r, 3).value === undefined &&
-    (r.result.value as { d: unknown }).d === null,
-  good: () =>
-    // A RAW refusal: plain refusal prose, not a schema-valid object and not a
-    // pre-classified code. The RUNTIME produces the refuse-to-guess failure.
-    runFake("f11-good", F11_SCRIPT, {
-      responses: { ...F11_BASE, refuse: { kind: "value", value: "I must decline to answer; the required input is missing." } },
-    }),
-  // Bad: the "refusal" instead GUESSES a schema-valid object, so `d` is cached.
-  bad: () => runFake("f11-bad", F11_SCRIPT, { responses: { ...F11_BASE, refuse: { kind: "value", value: { guessed: true } } } }),
+    f11SettleOf(r, 0).failure !== undefined &&
+    f11SettleOf(r, 0).value === undefined &&
+    (r.result.value as { req: unknown }).req === null,
+  good: () => runFake("f11-good", F11_SCRIPT, { responses: F11_BASE }),
+  // Bad: the required case GUESSES a schema-valid object, so `req` is cached (no refusal).
+  bad: () => runFake("f11-bad", F11_SCRIPT, { responses: { ...F11_BASE, req: { kind: "value", value: { answer: "guessed" } } } }),
   expected: ([good]) => {
-    assertEqual(good!.result.value, { a: {}, b: null, c: 42, d: null }, "F11 returns the four validated slots");
-    assertEqual(f11SettleOf(good!, 0).value, {}, "F11 absent optional is a cached {}");
-    assertStrictEqual(f11SettleOf(good!, 1).value, null, "F11 explicit null is a successful cached null");
-    assertStrictEqual(f11SettleOf(good!, 2).value, 42, "F11 coercible string is coerced to 42");
-    assertStrictEqual(f11SettleOf(good!, 3).failure!.code, "result-invalid", "F11 raw refusal is result-invalid");
+    assertEqual(good!.result.value, { req: null, opt: {}, nul: null, int: 7 }, "F11 returns the four validated slots");
+    assertStrictEqual(f11SettleOf(good!, 0).failure!.code, "result-invalid", "F11 a required missing property is result-invalid (refuse-to-guess)");
+    assertStrictEqual(f11SettleOf(good!, 0).value, undefined, "F11 the required-missing case caches no value");
+    assertEqual(f11SettleOf(good!, 1).value, {}, "F11 an absent OPTIONAL property is a cached {}");
+    assertStrictEqual(f11SettleOf(good!, 2).value, null, "F11 explicit null is a successful cached null");
+    assertStrictEqual(f11SettleOf(good!, 3).value, 7, "F11 the scalar string \"7\" is coerced to the integer 7");
   },
 });
 
-// F40 — playbook + step grant. The offline-verifiable mechanics are the grant
-// algebra (the exact narrowed grant, grant-denied on a level raise,
-// enforcement-insufficient for a tool-only OS minimum) and the supervisor's
-// fail-closed refusal of a descriptor/pinned-checker call. The end-to-end "valid
-// call returns the checked artifact" and the descriptor-registry distinction
-// (unknown-playbook vs unverified) rest on the installed descriptor registry (the
-// W5-PAT deliverable) and the pinned-checker verification proven by F49; they are
-// exercised for real in GATE-3. This row proves everything provable offline.
-type GrantOutcome = { readonly kind: "narrowed"; readonly grant: Grant } | { readonly kind: "denied" | "enforcement-insufficient" };
+// F40 — playbook + step grant. Driven through the REAL receivers: the supervisor's
+// receiver-derived step-grant narrowing (`permissions` option) records the EXACT
+// narrowed authority on the dispatch; the ACP permission broker (spec 7.6) binds each
+// request to the step grant (least-privileged offered id, a fail-closed denial on an
+// option that raises above it, and a per-request deadline), observed on a recording
+// transport. The playbook descriptor-backed path (valid artifact / unknown-playbook /
+// unverified) rests on the installed descriptor registry (the W5-PAT deliverable) and
+// the pinned-checker verification proven by F49; the supervisor refuses it fail-closed
+// (`playbook-descriptor-unavailable`) and GATE-3 proves the live descriptor binding.
 
-const CEILING: Grant = {
-  level: "workspace-write",
-  tools: { allow: ["read-file", "write-file"], deny: [] },
-  network: "broker-only",
-  enforcement: { filesystem: "os-sandbox" },
-};
-/** A conforming playbook request: workspace-write, ONE of the two allowed tools, network off, OS-enforced filesystem. */
-const CONFORMING: Grant = {
-  level: "workspace-write",
-  tools: { allow: ["write-file"], deny: [] },
-  network: "off",
-  enforcement: { filesystem: "os-sandbox" },
-};
-
-/** The observed filesystem enforcement an OS-enforced write scope requires. */
-const OS_OBSERVED: Grant["enforcement"] = { filesystem: "os-sandbox" };
-/** Only tool-policy enforcement is observed on the route (no OS boundary). */
-const TOOL_ONLY_OBSERVED: Grant["enforcement"] = { filesystem: "tool-policy" };
-
-/**
- * Resolve the step grant exactly as the trusted receiver does: a requested grant that
- * RAISES above the ceiling is grant-denied; otherwise it narrows to the intersection,
- * and the operation is enforcement-insufficient when the route's OBSERVED enforcement
- * does not meet the required minimum (the playbook's OS-enforced write scope).
- */
-function resolveGrant(ceiling: Grant, requested: Grant, observed: Grant["enforcement"]): GrantOutcome {
-  if (raisesAbove(requested, ceiling)) return { kind: "denied" };
-  const narrowed = intersectGrants([ceiling, requested]);
-  const required = strongestRequiredEnforcement([narrowed.enforcement]);
-  if (!enforcementMeetsAll(observed, required)) return { kind: "enforcement-insufficient" };
-  return { kind: "narrowed", grant: narrowed };
+function fakeClock(): { now: () => number; advance: (ms: number) => void } {
+  let ms = 0;
+  return { now: () => ms, advance: (delta: number) => { ms += delta; } };
 }
 
-export const f40: Fixture = defineFixture<GrantOutcome>({
+type AcpDecision = { readonly decision: string; readonly optionId?: string | undefined; readonly code?: string | undefined };
+interface AcpPermissionEvidence {
+  readonly permWrite: AcpDecision;
+  readonly permIncompatible: AcpDecision;
+  readonly permRead: AcpDecision;
+  readonly permHeld: AcpDecision;
+  readonly executedWrites: string[];
+  readonly pendingAfterCleanup: number;
+}
+
+/** Drive the ACP permission broker (spec 7.6) under a step grant, on a recording transport. */
+async function runAcpPermissions(grant: Grant): Promise<AcpPermissionEvidence> {
+  const clock = fakeClock();
+  const transport = new RecordingAcpPermissionTransport({ now: clock.now, advance: clock.advance });
+  const driver = new AcpGenericDriver(transport, "tool", { now: clock.now, permissionDeadlineMs: 1_000 });
+  const req = acpPermReq(grant);
+  await driver.dispatch(req, acpContext(transport, req, "tool"));
+  const decisionOf = (id: string) => transport.decisions.find((d) => d.requestId === id)?.decision as Record<string, unknown> | undefined;
+  const d = (id: string) => {
+    const dec = decisionOf(id) ?? {};
+    return { decision: String(dec["decision"] ?? "none"), optionId: dec["optionId"] as string | undefined, code: dec["code"] as string | undefined };
+  };
+  return { permWrite: d("perm-write"), permIncompatible: d("perm-incompatible"), permRead: d("perm-read"), permHeld: d("perm-held"), executedWrites: transport.executedWrites, pendingAfterCleanup: transport.pendingAfterCleanup };
+}
+
+function acpPermReq(grant: Grant): DispatchRequest {
+  return {
+    opId: "op-1", callIdentity: "call-0", runId: "run-1", stepId: "call-0", attemptId: "op-1-a1",
+    prompt: "do it", model: "m", effort: "medium", grant, worktree: { path: "/afw/wt", baseCommit: "c", owner: "run-1" },
+    interaction: "autonomous", timeoutMs: 60_000, attachments: [], options: {},
+  } as DispatchRequest;
+}
+
+/** The run grant for the narrowing probe: workspace-write allowing exactly two tools. */
+const RUN_GRANT: Grant = { level: "workspace-write", tools: { allow: ["read-file", "write-file"], deny: [] }, network: "broker-only" };
+
+/**
+ * Run a workflow whose one call narrows its permissions; return the receiver-derived
+ * step grant the driver actually SEES (`req.grant`), or the receiver's refusal. The
+ * recording driver captures the exact authority the trusted receiver resolved.
+ */
+async function runNarrowing(scriptPermissions: string): Promise<{ ok: boolean; grant?: Grant | undefined; code?: string | undefined }> {
+  const captured: Grant[] = [];
+  const driver = new FakeDriver({ defaultResponse: (req) => { captured.push(req.grant as Grant); return { kind: "value", value: "ok" }; } });
+  const { supervisor } = makeSupervisor("f40-narrow", { fake: driver });
+  try {
+    await supervisor.run(
+      { script: `async function run(){ return await agent('p', { permissions: ${scriptPermissions} }); }`, scriptId: "f40-narrow", args: null, driverId: "fake", callerGrant: RUN_GRANT },
+      RUN_GRANT,
+    );
+    return captured.length > 0 ? { ok: true, grant: captured[0]! } : { ok: false, code: "no-dispatch" };
+  } catch (error) {
+    return { ok: false, code: envelopeCode(error) };
+  }
+}
+
+export const f40: Fixture = defineFixture<AcpPermissionEvidence>({
   id: "F40",
   subject: "5.B",
-  title: "playbook + step grant: the exact narrowed grant; grant-denied / enforcement-insufficient; descriptor fail-closed",
-  guarantee: (o) => o.kind === "narrowed",
-  good: () => resolveGrant(CEILING, CONFORMING, OS_OBSERVED),
-  // Bad: a level raise to `full` is denied (the narrowed path is not taken).
-  bad: () => resolveGrant(CEILING, { ...CONFORMING, level: "full" }, OS_OBSERVED),
-  expected: async ([narrowed]) => {
-    assert(narrowed!.kind === "narrowed", "F40 a conforming request narrows");
-    if (narrowed!.kind !== "narrowed") return;
-    // The narrowed grant is EXACTLY the requested subset.
+  title: "step grant + ACP permission requests: the receiver narrows to the exact authority and binds each request to the step grant (least-privileged id, fail-closed denial, per-request deadline); the playbook descriptor path is refused fail-closed",
+  guarantee: (e) => e.permWrite.decision === "allow" && e.permWrite.optionId === "allow-write-once",
+  // Under a workspace-write step grant the write is permitted with the least-privileged option.
+  good: () => runAcpPermissions(workspaceWriteGrant()),
+  // Bad: under a READ-ONLY step grant the same write request is denied (binds to the step grant).
+  bad: () => runAcpPermissions(readOnlyGrant()),
+  expected: async ([ws]) => {
+    // The ACP broker (spec 7.6) on the recording transport, under workspace-write.
+    assertStrictEqual(ws!.permWrite.decision, "allow", "F40 the ACP broker permits the write under workspace-write");
+    assertStrictEqual(ws!.permWrite.optionId, "allow-write-once", "F40 the least-privileged offered option is selected (once, not always)");
+    assertStrictEqual(ws!.permIncompatible.decision, "deny", "F40 an option that raises above the step grant is denied");
+    assertStrictEqual(ws!.permIncompatible.code, "permission-denied", "F40 the incompatible request fails closed");
+    assertStrictEqual(ws!.permRead.decision, "allow", "F40 the compatible read completes in time");
+    assertStrictEqual(ws!.permHeld.decision, "timeout", "F40 a request held past its per-request deadline times out");
+    assertStrictEqual(ws!.permHeld.code, "permission-timeout", "F40 the held request is a typed timeout");
+    assertEqual(ws!.executedWrites, ["src/out.txt"], "F40 exactly the one permitted write executed");
+    assertStrictEqual(ws!.pendingAfterCleanup, 0, "F40 no permission request is left pending after cleanup");
+    // Binds to the step grant: under read-only the write is denied and nothing executes.
+    const ro = await runAcpPermissions(readOnlyGrant());
+    assertStrictEqual(ro.permWrite.decision, "deny", "F40 under a read-only step grant the write is denied");
+    assertEqual(ro.executedWrites, [], "F40 a denied write executes nothing");
+    // Receiver-derived step-grant narrowing: the dispatch records EXACTLY the narrowed authority.
+    const narrowed = await runNarrowing(JSON.stringify({ tools: { allow: ["write-file"], deny: [] }, network: "off" }));
+    assert(narrowed.ok && narrowed.grant !== undefined, "F40 a conforming narrowing dispatches");
     assertEqual(
-      canonicalGrant(narrowed!.grant),
-      canonicalGrant(CONFORMING),
-      "F40 the narrowed grant equals the requested in-scope subset",
+      canonicalGrant(narrowed.grant!),
+      canonicalGrant({ level: "workspace-write", tools: { allow: ["write-file"], deny: [] }, network: "off" }),
+      "F40 the receiver narrows the step grant to exactly the requested subset (one tool, network off)",
     );
-    // A level raise to `full` → grant-denied.
-    assertStrictEqual(resolveGrant(CEILING, { ...CONFORMING, level: "full" }, OS_OBSERVED).kind, "denied", "F40 level raise is grant-denied");
-    // Tool-only enforcement OBSERVED where the OS minimum is required → enforcement-insufficient.
-    // The requested grant is in-scope (so it does not raise); only the route's observed
-    // enforcement is weaker than the required os-sandbox minimum.
-    const insufficient = resolveGrant(CEILING, CONFORMING, TOOL_ONLY_OBSERVED);
-    assertStrictEqual(insufficient.kind, "enforcement-insufficient", "F40 tool-only evidence for an OS minimum is enforcement-insufficient");
-    // The supervisor refuses a playbook/pinned-checker call fail-closed, zero
-    // dispatch (the descriptor registry — the unknown-playbook vs unverified
-    // distinction — is the W5-PAT deliverable; the checked-artifact positive is F49).
-    const harness = makeFakeHarness("f40-playbook");
+    // An OS-enforced step scope the in-process route cannot attest is refused by the
+    // receiver (enforcement-unmet) — the real enforcement-insufficient path, with zero dispatch.
+    const osScope = await runNarrowing(JSON.stringify({ tools: { allow: ["write-file"], deny: [] }, network: "off", enforcement: { filesystem: "os-sandbox" } }));
+    assert(!osScope.ok, "F40 an OS-enforced step scope the route cannot meet is refused");
+    assertStrictEqual(osScope.code, "enforcement-unmet", "F40 the receiver refuses enforcement it cannot provide (enforcement-insufficient)");
+    // A step narrowing cannot widen the run grant: requesting a tool outside it is dropped.
+    const widen = await runNarrowing(JSON.stringify({ tools: { allow: ["execute"], deny: [] } }));
+    assert(widen.ok && !(widen.grant!.tools.allow as string[]).includes("execute"), "F40 a step narrowing cannot add a tool the run grant did not hold");
+    // The playbook descriptor-backed call is refused fail-closed (the registry is W5-PAT).
+    const playbook = makeFakeHarness("f40-playbook");
     let code: string | undefined;
     try {
-      await harness.supervisor.run(
-        {
-          script: "async function run(){ return await agent('p', { playbook: 'outline', requiredChecker: 'line-count' }); }",
-          scriptId: "f40-playbook",
-          args: null,
-          driverId: "fake",
-          callerGrant: WRITE,
-        },
+      await playbook.supervisor.run(
+        { script: "async function run(){ return await agent('p', { playbook: 'outline', requiredChecker: 'line-count' }); }", scriptId: "f40-playbook", args: null, driverId: "fake", callerGrant: WRITE },
         WRITE,
       );
     } catch (error) {
       code = envelopeCode(error);
     }
-    assertStrictEqual(code, "playbook-descriptor-unavailable", "F40 a descriptor/pinned-checker call is refused fail-closed");
-    assertEqual(harness.driver.dispatchCount(), 0, "F40 a refused playbook call writes zero dispatch");
+    assertStrictEqual(code, "playbook-descriptor-unavailable", "F40 a descriptor/pinned-checker call is refused fail-closed (W5-PAT prerequisite)");
+    assertEqual(playbook.driver.dispatchCount(), 0, "F40 a refused playbook call writes zero dispatch");
   },
 });
 
@@ -364,11 +453,12 @@ interface NeedsInputResult {
   readonly settledOnce: boolean;
 }
 
-export const f46: Fixture = defineFixture<{ kind: string; value: unknown; code: string | undefined }>({
+export const f46: Fixture = defineFixture<{ value: unknown; code: string | undefined }>({
   id: "F46",
   subject: "5.B",
   title: "invalid result → result-invalid null; provider refusal → provider-refused null; question → pending then validated",
-  guarantee: (e) => e.kind === "null-with-code",
+  // The verdict is DERIVED from the observed guest value and the settle's failure code.
+  guarantee: (e) => e.value === "null" && (e.code === "result-invalid" || e.code === "provider-refused"),
   good: async () => {
     const invalid = await runFake(
       "f46-invalid",
@@ -381,8 +471,8 @@ export const f46: Fixture = defineFixture<{ kind: string; value: unknown; code: 
       { responses: { x: { kind: "failure", failure: { code: "provider-refused", message: "refused", remediation: "retry", retriable: true } } } },
     );
     return [
-      { kind: "null-with-code", value: invalid.result.value, code: settles(invalid)[0]!.failure?.code },
-      { kind: "null-with-code", value: refused.result.value, code: settles(refused)[0]!.failure?.code },
+      { value: invalid.result.value, code: settles(invalid)[0]!.failure?.code },
+      { value: refused.result.value, code: settles(refused)[0]!.failure?.code },
     ];
   },
   // Bad: a conforming value is NOT a null-with-failure result.
@@ -392,7 +482,7 @@ export const f46: Fixture = defineFixture<{ kind: string; value: unknown; code: 
       `async function run(){ return await agent('x', { schema: ${JSON.stringify(TEXT_SCHEMA)} }); }`,
       { responses: { x: { kind: "value", value: { text: "ok" } } } },
     );
-    return { kind: ok.result.value === null ? "null-with-code" : "value", value: ok.result.value, code: undefined };
+    return { value: ok.result.value === null ? "null" : ok.result.value, code: settles(ok)[0]!.failure?.code };
   },
   expected: async ([invalid, refused]) => {
     assertStrictEqual(invalid!.value, "null", "F46 an invalid structured result resolves to null");

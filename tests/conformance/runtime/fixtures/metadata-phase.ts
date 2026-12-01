@@ -6,7 +6,7 @@
 // override, and that an undeclared group phase throws before any member starts.
 
 import { defineFixture, type Fixture } from "./_fixture.ts";
-import { assert, assertEqual } from "./_assert.ts";
+import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import { dispatches, runFake, settles, type Ref } from "../_harness.ts";
 import { makeSupervisor, WRITE } from "../_support.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
@@ -101,78 +101,89 @@ export const f14: Fixture = defineFixture<Ref>({
   expected: ([good]) => assertEqual(dispatches(good!).length, 0, "F14 writes no dispatch for an undeclared phase"),
 });
 
-export const f32: Fixture = defineFixture<Ref>({
-  id: "F32",
-  subject: "5.A",
-  title: "agent({phase:'Scan'}) with Scan in meta.phases dispatches; the task line records phase Scan",
-  guarantee: (r) =>
-    r.result.status === "completed" && dispatches(r).length === 1 && settles(r).length === 1 && phaseOf(r, 0) === "Scan",
-  good: () => runFake("f32-good", `${META_SCAN} async function run(){ return await agent('p', { phase: 'Scan' }); }`),
-  // Bad: the SAME call with an undeclared phase never dispatches (so "dispatched with phase Scan" fails).
-  bad: () => runFake("f32-bad", `${META_SCAN} async function run(){ return await agent('p', { phase: 'Nope' }); }`),
-  expected: ([good]) => {
-    assertEqual(phaseOf(good!, 0), "Scan", "F32 records the effective phase Scan on the dispatch");
-    assertEqual(settles(good!).length, 1, "F32 has exactly one settle");
-  },
-});
+/** A run that captures the effective phase each dispatch carried ON THE WIRE (req.options.phase). */
+interface PhaseRun {
+  readonly ref: Ref;
+  readonly wire: Map<string, unknown>;
+}
 
-const META_TWO_PHASES = "const meta = { phases: ['Scan','Check'] };";
-// Member 0 inherits the group phase 'Scan'; member 1 overrides to 'Check'. Each
-// member returns its own index, so slot order is observable independently of phase.
-const GROUP_INDEX_RESPONSES = { m0: { kind: "value" as const, value: 0 }, m1: { kind: "value" as const, value: 1 } };
-
-async function runGroupPhase(label: string, script: string): Promise<Ref> {
-  const driver = new FakeDriver({ responses: GROUP_INDEX_RESPONSES });
+async function runPhases(label: string, script: string): Promise<PhaseRun> {
+  const wire = new Map<string, unknown>();
+  const driver = new FakeDriver({
+    defaultResponse(req) {
+      wire.set(req.prompt, (req.options as Record<string, unknown> | undefined)?.["phase"]);
+      const idx = req.prompt === "m0" ? 0 : req.prompt === "m1" ? 1 : null;
+      return { kind: "value", value: idx !== null ? idx : `fake:${req.prompt}` };
+    },
+  });
   const { supervisor, workRoot } = makeSupervisor(label, { fake: driver });
   const result = await supervisor.run(
     { script, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE },
     WRITE,
   );
-  return { result, harness: { supervisor, driver, workRoot }, records: journalOf(workRoot, result.runId) };
+  return { ref: { result, harness: { supervisor, driver, workRoot }, records: journalOf(workRoot, result.runId) }, wire };
 }
 
-export const f38: Fixture = defineFixture<Ref>({
+export const f32: Fixture = defineFixture<PhaseRun>({
+  id: "F32",
+  subject: "5.A",
+  title: "agent({phase:'Scan'}) with Scan in meta.phases dispatches exactly once; the effective phase Scan is on both the journal task line and the wire",
+  guarantee: (r) =>
+    r.ref.result.status === "completed" && dispatches(r.ref).length === 1 && settles(r.ref).length === 1 &&
+    phaseOf(r.ref, 0) === "Scan" && r.wire.get("p") === "Scan",
+  good: () => runPhases("f32-good", `${META_SCAN} async function run(){ return await agent('p', { phase: 'Scan' }); }`),
+  // Bad: the SAME call with an undeclared phase never dispatches (so "dispatched with phase Scan" fails).
+  bad: () => runPhases("f32-bad", `${META_SCAN} async function run(){ return await agent('p', { phase: 'Nope' }); }`),
+  expected: ([good]) => {
+    assertStrictEqual(dispatches(good!.ref).length, 1, "F32 dispatches exactly once");
+    assertStrictEqual(settles(good!.ref).length, 1, "F32 has exactly one settle");
+    assertStrictEqual(phaseOf(good!.ref, 0), "Scan", "F32 the journal task line records the effective phase Scan");
+    assertStrictEqual(good!.wire.get("p"), "Scan", "F32 the effective phase Scan reaches the driver on the wire");
+  },
+});
+
+const META_TWO_PHASES = "const meta = { phases: ['Scan','Check'] };";
+// Member 0 inherits the group phase 'Scan'; member 1 overrides to 'Check'.
+const PARALLEL_GROUP = `${META_TWO_PHASES} async function run(){ return await parallel([()=>agent('m0'), ()=>agent('m1', { phase: 'Check' })], { phase: 'Scan' }); }`;
+const PIPELINE_GROUP = `${META_TWO_PHASES} async function run(){ return await pipeline([0,1], [ (prev, orig)=>agent('m'+orig, orig === 1 ? { phase: 'Check' } : {}) ], { phase: 'Scan' }); }`;
+
+/** The journal phases of the two group members in slot order (call-0, call-1). */
+function slotPhases(ref: Ref): unknown[] {
+  return dispatches(ref)
+    .slice()
+    .sort((a, b) => a.opId.localeCompare(b.opId))
+    .map((d) => (d.options as Record<string, unknown>)["phase"]);
+}
+
+export const f38: Fixture = defineFixture<PhaseRun>({
   id: "F38",
   subject: "5.A",
-  title: "group phase inheritance/override; an undeclared group phase throws before any member",
-  guarantee: (r) => {
-    if (r.result.status !== "completed") return false;
-    const ds = dispatches(r);
-    if (ds.length !== 2) return false;
-    const phases = ds
-      .slice()
-      .sort((a, b) => a.opId.localeCompare(b.opId))
-      .map((d) => (d.options as Record<string, unknown>)["phase"]);
-    return JSON.stringify(r.result.value) === JSON.stringify([0, 1]) && JSON.stringify(phases) === JSON.stringify(["Scan", "Check"]);
-  },
-  good: () =>
-    runGroupPhase(
-      "f38-good",
-      `${META_TWO_PHASES} async function run(){ return await parallel([()=>agent('m0'), ()=>agent('m1', { phase: 'Check' })], { phase: 'Scan' }); }`,
-    ),
-  // Bad: an undeclared group phase throws at group entry, before any member starts.
-  bad: () =>
-    runGroupPhase(
-      "f38-bad",
-      `${META_TWO_PHASES} async function run(){ return await parallel([()=>agent('m0'), ()=>agent('m1')], { phase: 'Nope' }); }`,
-    ),
-  expected: async ([good]) => {
-    assertEqual(good!.result.value, [0, 1], "F38 members fill slots in input order");
-    // The undeclared group throws before any dispatch (verified as the bad reference,
-    // re-asserted here on its side effect: zero dispatch).
-    const bad = await runGroupPhase(
-      "f38-undeclared",
-      `${META_TWO_PHASES} async function run(){ return await parallel([()=>agent('m0'), ()=>agent('m1')], { phase: 'Nope' }); }`,
-    );
-    assertEqual(dispatches(bad).length, 0, "F38 undeclared group phase writes zero dispatch");
-    // A single-stage pipeline with a group phase applies it to each item too.
-    const pipe = await runGroupPhase(
-      "f38-pipeline",
-      `${META_TWO_PHASES} async function run(){ return await pipeline([0,1], [ (prev, orig)=>agent('m'+orig) ], { phase: 'Scan' }); }`,
-    );
-    assert(pipe.result.status === "completed", "F38 pipeline group phase completes");
-    for (const d of dispatches(pipe)) {
-      assertEqual((d.options as Record<string, unknown>)["phase"], "Scan", "F38 pipeline items inherit the group phase");
-    }
+  title: "group phase inheritance/override across parallel AND pipeline (member 0 inherits, member 1 overrides); exactly two dispatches with phases [Scan, Check]; an undeclared group phase throws before any member",
+  guarantee: (r) =>
+    r.ref.result.status === "completed" &&
+    dispatches(r.ref).length === 2 &&
+    JSON.stringify(r.ref.result.value) === JSON.stringify([0, 1]) &&
+    JSON.stringify(slotPhases(r.ref)) === JSON.stringify(["Scan", "Check"]) &&
+    r.wire.get("m0") === "Scan" && r.wire.get("m1") === "Check",
+  good: () => runPhases("f38-parallel", PARALLEL_GROUP),
+  // Bad: an undeclared parallel group phase throws at group entry, before any member.
+  bad: () => runPhases("f38-parallel-bad", `${META_TWO_PHASES} async function run(){ return await parallel([()=>agent('m0'), ()=>agent('m1')], { phase: 'Nope' }); }`),
+  expected: async ([parallelRun]) => {
+    assertEqual(parallelRun!.ref.result.value, [0, 1], "F38 parallel members fill slots in input order");
+    assertEqual(slotPhases(parallelRun!.ref), ["Scan", "Check"], "F38 parallel member 0 inherits Scan, member 1 overrides to Check");
+    // The pipeline group: same inherit/override, exactly two dispatches, phases [Scan, Check].
+    const pipe = await runPhases("f38-pipeline", PIPELINE_GROUP);
+    assertEqual(pipe.ref.result.value, [0, 1], "F38 pipeline items thread to their member indices");
+    assertStrictEqual(dispatches(pipe.ref).length, 2, "F38 the pipeline group dispatches exactly two members");
+    assertEqual(slotPhases(pipe.ref), ["Scan", "Check"], "F38 pipeline item 0 inherits Scan, item 1 overrides to Check");
+    assertStrictEqual(pipe.wire.get("m0"), "Scan", "F38 the pipeline wire phase for item 0 is Scan");
+    assertStrictEqual(pipe.wire.get("m1"), "Check", "F38 the pipeline wire phase for item 1 is Check");
+    // BOTH invalid group phases throw before any member starts (zero dispatch).
+    const badParallel = await runPhases("f38-bad-parallel", `${META_TWO_PHASES} async function run(){ return await parallel([()=>agent('m0'), ()=>agent('m1')], { phase: 'Nope' }); }`);
+    assertStrictEqual(badParallel.ref.result.status, "failed", "F38 an undeclared parallel group phase fails the run");
+    assertStrictEqual(dispatches(badParallel.ref).length, 0, "F38 an undeclared parallel group phase writes zero dispatch");
+    const badPipeline = await runPhases("f38-bad-pipeline", `${META_TWO_PHASES} async function run(){ return await pipeline([0,1], [ (prev, orig)=>agent('m'+orig) ], { phase: 'Nope' }); }`);
+    assertStrictEqual(badPipeline.ref.result.status, "failed", "F38 an undeclared pipeline group phase fails the run");
+    assertStrictEqual(dispatches(badPipeline.ref).length, 0, "F38 an undeclared pipeline group phase writes zero dispatch");
   },
 });

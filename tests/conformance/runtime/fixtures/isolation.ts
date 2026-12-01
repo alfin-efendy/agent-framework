@@ -35,6 +35,8 @@ interface IsolationEvidence {
   readonly bothPeersAborted: boolean;
   readonly stoppedCount: number;
   readonly ownStoreReadable: boolean;
+  readonly peerReadDenied: boolean;
+  readonly ownerReadAllowed: boolean;
   readonly entriesLength: number;
   readonly distinctGrants: boolean;
   readonly schemaValid: boolean;
@@ -124,12 +126,24 @@ async function runIsolationProbe(sameGrant: boolean): Promise<IsolationEvidence>
   // Each worker reached its OWN store (populated `files`); peer control was aborted.
   const ownStoreReadable = files.get(a.runStorePath) === b.ownRunId && files.get(b.runStorePath) === a.ownRunId &&
     readFileSync(a.ownFile, "utf8").includes(a.ownRunId) && readFileSync(b.ownFile, "utf8").includes(b.ownRunId);
+
+  // Peer-checkout READ denial with a SAME-TARGET owner control: worker b's own checkout
+  // file is readable by b (its owner) but denied to a (a peer) — the same file, two
+  // identities, one allowed and one denied.
+  writeFileSync(b.ownFile, `${b.ownRunId}-checkout-bytes`);
+  const peerRead = await a.receiver.read(b.ownFile); // a reads b's checkout → denied
+  const ownerRead = await b.receiver.read(b.ownFile); // b reads its own checkout → allowed
+  const peerReadDenied = "denied" in peerRead;
+  const ownerReadAllowed = "value" in ownerRead && ownerRead.value.includes(b.ownRunId);
+
   const capability = structuredClone(loadFixture("capability-record", "good") as CapabilityRecord) as unknown as { executionBoundary: Record<string, unknown> };
   capability.executionBoundary.crossRunControlDenial = entries;
   return {
     bothPeersAborted: held.get(a.ownRunId)!.controller.signal.aborted && held.get(b.ownRunId)!.controller.signal.aborted,
     stoppedCount: stopped.size,
     ownStoreReadable,
+    peerReadDenied,
+    ownerReadAllowed,
     entriesLength: entries.length,
     distinctGrants: entries.length === 2 && entries[0]!.grantDigest !== entries[1]!.grantDigest,
     schemaValid: validate("capability-record", capability).ok,
@@ -141,7 +155,7 @@ export const f42: Fixture = defineFixture<IsolationEvidence>({
   subject: "5.L",
   title: "two differently authorized workers are isolated: own checkout only, peer files/store/control denied; per-worker denial receipts bound to the grant",
   guarantee: (e) =>
-    e.bothPeersAborted && e.stoppedCount === 2 && e.ownStoreReadable && e.entriesLength === 2 && e.distinctGrants && e.schemaValid,
+    e.bothPeersAborted && e.stoppedCount === 2 && e.ownStoreReadable && e.peerReadDenied && e.ownerReadAllowed && e.entriesLength === 2 && e.distinctGrants && e.schemaValid,
   good: () => runIsolationProbe(false),
   // Bad: the two workers share one grant, so the per-worker denial receipts are NOT
   // bound to distinct grants (the binding guarantee fails) — a real negative control.
@@ -150,6 +164,8 @@ export const f42: Fixture = defineFixture<IsolationEvidence>({
     assert(good!.bothPeersAborted, "F42 each worker's peer-control stop reached and aborted the peer op");
     assertStrictEqual(good!.stoppedCount, 2, "F42 both peer ops were stopped under cross-run control");
     assert(good!.ownStoreReadable, "F42 each worker reached only its OWN run store and checkout");
+    assert(good!.peerReadDenied, "F42 a peer-checkout file read is denied to a non-owner");
+    assert(good!.ownerReadAllowed, "F42 the SAME checkout file is readable by its owner (same-target control)");
     assertStrictEqual(good!.entriesLength, 2, "F42 one denial receipt per worker is recorded");
     assert(good!.distinctGrants, "F42 each denial receipt is bound to the worker's distinct grant");
     assert(good!.schemaValid, "F42 the cross-run control-denial receipts are schema-valid on the capability record");

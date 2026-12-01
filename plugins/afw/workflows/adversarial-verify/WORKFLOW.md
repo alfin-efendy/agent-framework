@@ -1,30 +1,48 @@
 # Adversarial verify
 
-A producer makes a candidate and may state its own verdict; an independent
-adversary then tries to break it. **Acceptance never rests on the producer's own
-claim** — it rests on the adversary's independent verdict and, for a committed
-effect, on the runtime's trusted pinned checker over the committed result (spec
-section 7.4).
+A producer makes a candidate and may state its own verdict; an independent adversary
+is then handed **the candidate** (not the task alone) and tries to break it.
+**Acceptance never rests on the producer's own claim.**
+
+- Without a committed effect, acceptance rests on the adversary's independent verdict.
+- With a committed effect, acceptance **also** rests on a trusted, supervisor-run
+  pinned checker over the committed result (spec §7.4) — a failing check blocks
+  acceptance even when every verdict says `accept`.
 
 ## Inputs (`args`)
 
 - `task` (string): what to produce and attack.
-- `roles.producer` (capability/tier label): the producing role.
-- `roles.adversary` (capability/tier label): the independent attacking role.
+- `roles.producer` / `roles.adversary` (capability/tier labels).
+- `effect` (boolean, optional): whether the run commits an effect that must be
+  checker-verified. Defaults to false.
+- `checkerPlaybook` (string, optional): the `verified`-evidence playbook whose pinned
+  checker the supervisor runs over the committed effect. Required when `effect` is
+  true (an effect with no pinned checker is refused, fail closed).
 
 ## Roles it fans out
 
 1. **Produce** — one call to the producer for a candidate and its self-verdict.
-2. **Attack** — one call to the adversary for defects and an independent verdict.
+2. **Attack** — one call to the adversary, handed the candidate, for defects and an
+   independent verdict.
+3. **Verify** — (only when `effect` is true) a `checkerPlaybook`-bound step whose
+   `outcome` is the supervisor's pinned-checker result, not a worker's claim.
 
 ## Verification
 
-The output `accepted` is `true` only when the adversary's normalized verdict is
-`accept`. The producer's `producerClaim` is recorded for transparency but never
-feeds the decision. When this pattern produces a committed change, bind the produce
-step to a playbook whose evidence level is `verified`, so the supervisor runs the
-pinned checker over the committed diff and the worker never certifies its own
-effect.
+`accepted` is `true` only when the adversary's verdict is `accept` **and** the
+trusted-checker gate passed (`checked`). For a non-effect run `checked` is true by
+construction (there is no committed effect). For an effect run, `checked` is true only
+when the pinned checker returns `outcome: "pass"`; a failing checker, or an effect
+with no pinned checker, sets `checked` false and blocks acceptance regardless of the
+verdicts. A producer failure returns `basis: "no-candidate"` and accepts nothing.
+
+### What is deferred, and its prerequisite
+
+The `Verify` step binds a playbook; the supervisor resolving an installed descriptor
+and running its pinned checker over a real committed diff is exercised end-to-end on
+real writers in **GATE-3 (wave 6)**. Offline the checker outcome is supplied by the
+trusted host standing in for the supervisor, so the acceptance logic — a failing check
+blocking two `accept` verdicts — is proven here.
 
 ## Output contract
 
@@ -35,10 +53,11 @@ effect.
   "producerClaim": "accept|revise|reject|escalate|abstain",
   "adversaryVerdict": "accept|revise|reject|escalate|abstain",
   "defects": ["string"],
-  "accepted": true,
-  "basis": "independent-adversary-and-trusted-checker"
+  "checked": true,
+  "accepted": false,
+  "basis": "no-candidate | independent-adversary | independent-adversary-and-supervisor-checker"
 }
 ```
 
-Every verdict is from the closed vocabulary; an unknown or missing verdict (or a
-worker failure, which returns `null`) is normalized to `escalate`.
+Every verdict is from the closed decision vocabulary; an unknown or missing verdict
+(or a worker failure, which returns `null`) is normalized to `escalate`.

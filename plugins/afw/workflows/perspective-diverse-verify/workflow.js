@@ -11,9 +11,14 @@
 //     pattern: "perspective-diverse-verify",
 //     task: string,
 //     reviews: [{ perspective: string, verdict: <verdict> }],  // input order
-//     accepted: boolean,       // true iff every lens returned "accept"
-//     dissent: string[]        // the lenses that did not accept
+//     accepted: boolean,       // true iff there is >=1 lens and every lens accepts
+//     dissent: string[],       // the lenses that did not accept
+//     escalated: boolean       // true when no usable reviewer remained (never accepts)
 //   }
+//
+// Accepting work with NO independent review is a defect: when the caller supplies a
+// perspectives list that yields no usable lens, the workflow escalates (accepted
+// false) and dispatches nothing, rather than silently passing.
 
 const meta = { phases: ['Review'] };
 
@@ -27,9 +32,22 @@ function normalizeVerdict(reply) {
 
 async function run(args) {
   const task = typeof args.task === 'string' ? args.task : '';
-  const perspectives = Array.isArray(args.perspectives) && args.perspectives.length > 0
-    ? args.perspectives.filter((p) => typeof p === 'string')
-    : ['correctness', 'security', 'performance'];
+  // An absent list falls back to the default lenses; an explicit list is taken as
+  // given (and filtered to usable, non-empty labels) — it is NOT replaced by the
+  // defaults, so an explicitly bad list cannot silently borrow real reviewers.
+  const perspectives = args.perspectives === undefined
+    ? ['correctness', 'security', 'performance']
+    : (Array.isArray(args.perspectives)
+        ? args.perspectives.filter((p) => typeof p === 'string' && p.length > 0)
+        : []);
+
+  // No usable reviewer => escalate; accept nothing and dispatch nothing.
+  if (perspectives.length === 0) {
+    return {
+      pattern: 'perspective-diverse-verify', task: task,
+      reviews: [], accepted: false, dissent: [], escalated: true
+    };
+  }
 
   // One reviewer per lens, in parallel; the barrier fills slots in input order
   // and never rejects, so a failing lens becomes an `escalate` rather than
@@ -58,6 +76,7 @@ async function run(args) {
     task: task,
     reviews: reviews,
     accepted: accepted,
-    dissent: dissent
+    dissent: dissent,
+    escalated: false
   };
 }

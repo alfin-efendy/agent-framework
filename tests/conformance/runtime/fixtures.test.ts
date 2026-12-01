@@ -18,11 +18,15 @@ import { SUBJECTS, type SubjectId } from "./fixtures/_fixture.ts";
 
 describe("GATE-1 — the normative fixture table F1–F49 (fake + recording drivers)", () => {
   for (const fixture of FIXTURES) {
-    test(`${fixture.id} [${fixture.subject}] ${fixture.title}`, async () => {
-      // `check()` runs the row's self-test FIRST (accept good / reject bad), then its
-      // full expected value and side-effect assertions; it throws on any failure.
-      await fixture.check();
-    });
+    test(
+      `${fixture.id} [${fixture.subject}] ${fixture.title}`,
+      async () => {
+        // `check()` runs the row's self-test FIRST (accept good / reject bad), then its
+        // full expected value and side-effect assertions; it throws on any failure.
+        await fixture.check();
+      },
+      60_000,
+    );
   }
 });
 

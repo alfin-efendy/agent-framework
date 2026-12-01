@@ -69,14 +69,21 @@ export const f5: Fixture = defineFixture<GatedRun>({
 export const f15: Fixture = defineFixture<Ref>({
   id: "F15",
   subject: "5.C",
-  title: "parallel with a thunk that throws synchronously resolves that slot to null; the barrier never rejects",
+  title: "parallel with a thunk that throws synchronously resolves that slot to null (no dispatch, no settle) while the sibling dispatches; the barrier never rejects",
   guarantee: (r) =>
-    r.result.status === "completed" && Array.isArray(r.result.value) && (r.result.value as unknown[])[1] === null,
+    r.result.status === "completed" && Array.isArray(r.result.value) &&
+    (r.result.value as unknown[])[0] === "fake:a" && (r.result.value as unknown[])[1] === null &&
+    dispatches(r).length === 1 && settles(r).length === 1,
   good: () => runFake("f15-good", "async function run(){ return await parallel([()=>agent('a'), ()=>{ throw new Error('boom'); }]); }"),
   // Bad: both members are agent calls, so slot 1 is a value, not null.
   bad: () => runFake("f15-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b')]); }"),
-  expected: ([good]) => {
+  expected: async ([good]) => {
     assertEqual(good!.result.value, ["fake:a", null], "F15 the throwing thunk's slot is null, slot 0 unaffected");
+    assertEqual(dispatches(good!).length, 1, "F15 only the agent member dispatched; the throwing thunk never did");
+    assertEqual(settles(good!).length, 1, "F15 exactly one settlement is recorded (the throwing thunk records none)");
+    // Position reference: moving the throw to slot 0 moves the null to slot 0 (slot order is tracked).
+    const flipped = await runFake("f15-flip", "async function run(){ return await parallel([()=>{ throw new Error('boom'); }, ()=>agent('a')]); }");
+    assertEqual(flipped.result.value, [null, "fake:a"], "F15 the null tracks the throwing member's slot, not a fixed position");
   },
 });
 
@@ -97,6 +104,10 @@ export const f36: Fixture = defineFixture<Ref>({
   bad: () => runFake("f36-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b'), ()=>agent('c')]); }"),
   expected: ([good]) => {
     assertEqual(good!.result.value, ["fake:a", null, "fake:c"], "F36 the rejecting thunk's slot is null; held sibling still fills its slot");
+    // Exactly the two agent members dispatched and settled; the rejecting thunk recorded
+    // neither (its slot is null with no journal entry).
+    assertEqual(dispatches(good!).length, 2, "F36 only the two agent members dispatched (the rejecting thunk never did)");
+    assertEqual(settles(good!).length, 2, "F36 exactly two settlements are recorded (the rejecting thunk records none)");
     // The held sibling settled after a — proving the barrier waited, not raced.
     // Map each prompt to its settlement order via the journal (the rejecting thunk
     // makes no agent call, so op ids are not simply the slot indices).

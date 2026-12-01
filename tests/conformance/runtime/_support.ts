@@ -253,31 +253,47 @@ export class HoldDriver implements AgentDriver {
   }
 }
 
-/** A controllable deadline clock: `timer` schedules callbacks; `fire` runs the armed ones. */
+/**
+ * A controllable deadline clock. `timer(ms, cb)` arms a deadline at `now + ms`;
+ * `advance(delta)` moves the clock forward and fires ONLY the callbacks whose deadline
+ * has been reached (so a 25 ms deadline is not observed at 24 ms); `fireWhenArmed()`
+ * waits for an armed deadline then fires every live one (for rows that only need the
+ * deadline to elapse). It never fires a callback whose delay has not elapsed.
+ */
 export function controllableTimer(): {
   timer: (ms: number, callback: () => void) => TimerCancel;
+  advance: (delta: number) => void;
   fireWhenArmed: () => Promise<void>;
   armedCount: () => number;
+  now: () => number;
 } {
-  const armed: { ms: number; callback: () => void; cancelled: boolean }[] = [];
+  let now = 0;
+  const armed: { deadline: number; callback: () => void; cancelled: boolean }[] = [];
   const timer = (ms: number, callback: () => void): TimerCancel => {
-    const entry = { ms, callback, cancelled: false };
+    const entry = { deadline: now + ms, callback, cancelled: false };
     armed.push(entry);
     return () => {
       entry.cancelled = true;
     };
   };
-  const fireWhenArmed = async (): Promise<void> => {
-    // Wait until at least one live deadline is armed, then fire every live one.
-    for (let i = 0; i < 5000 && armed.every((a) => a.cancelled); i++) await tick();
+  const fireDue = (): void => {
     for (const entry of armed) {
-      if (!entry.cancelled) {
+      if (!entry.cancelled && entry.deadline <= now) {
         entry.cancelled = true;
         entry.callback();
       }
     }
   };
-  return { timer, fireWhenArmed, armedCount: () => armed.filter((a) => !a.cancelled).length };
+  const advance = (delta: number): void => {
+    now += delta;
+    fireDue();
+  };
+  const fireWhenArmed = async (): Promise<void> => {
+    for (let i = 0; i < 5000 && armed.every((a) => a.cancelled); i++) await tick();
+    now = armed.reduce((max, a) => (a.cancelled ? max : Math.max(max, a.deadline)), now);
+    fireDue();
+  };
+  return { timer, advance, fireWhenArmed, armedCount: () => armed.filter((a) => !a.cancelled).length, now: () => now };
 }
 
 export type { RunResult };

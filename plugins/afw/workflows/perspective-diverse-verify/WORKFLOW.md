@@ -8,8 +8,10 @@ capability/tier chosen for its viewpoint.
 ## Inputs (`args`)
 
 - `task` (string): the work to review.
-- `perspectives` (array of capability/tier labels): one lens per reviewer. Defaults
-  to `["correctness", "security", "performance"]` when omitted.
+- `perspectives` (array of capability/tier labels): one lens per reviewer. When the
+  key is **omitted**, it defaults to `["correctness", "security", "performance"]`.
+  When it is **present** but yields no usable (non-empty string) label, the workflow
+  escalates — it does not borrow the defaults, so an explicitly bad list cannot pass.
 
 ## Roles it fans out
 
@@ -19,8 +21,11 @@ capability/tier chosen for its viewpoint.
 
 ## Verification
 
-`accepted` is `true` only when the normalized verdict of every lens is `accept`.
-`dissent` lists, in input order, the lenses whose verdict was anything else.
+With at least one usable lens, `accepted` is `true` only when the normalized verdict
+of every lens is `accept`; `dissent` lists, in input order, the lenses whose verdict
+was anything else. When no usable reviewer remains, the workflow returns `escalated:
+true`, `accepted: false`, empty `reviews`, and dispatches nothing — it never accepts
+work with no independent review.
 
 ## Output contract
 
@@ -30,7 +35,8 @@ capability/tier chosen for its viewpoint.
   "task": "string",
   "reviews": [{ "perspective": "string", "verdict": "accept|revise|reject|escalate|abstain" }],
   "accepted": false,
-  "dissent": ["string"]
+  "dissent": ["string"],
+  "escalated": false
 }
 ```
 

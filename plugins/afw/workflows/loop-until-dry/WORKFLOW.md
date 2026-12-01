@@ -10,6 +10,10 @@ cannot pay for.
 - `task` (string): the work to sweep.
 - `roles.worker` (capability/tier label): the finding-and-fixing role.
 - `maxRounds` (positive integer, optional): the round cap. Defaults to 8.
+- `roundCap` (positive integer, optional): the per-round output-token cap. Defaults
+  to 1. A round is started only when the remaining balance can cover this **whole**
+  cap, and the cap travels on the wire (`agent(..., { budget: roundCap })`) so the
+  runtime enforces it per round.
 
 ## Roles it fans out
 
@@ -18,12 +22,14 @@ cannot pay for.
 
 ## Verification
 
-Before each round the workflow reads `budget.remaining()`; if a bounded budget is
-exhausted it stops with `terminated: "budget"` before dispatching. Otherwise it
-dispatches a round and records `{ round, status, remaining }`. It stops with
-`terminated: "dry"` when the worker reports `status: "dry"`, or `terminated:
-"max-rounds"` when the cap is reached. A worker failure is treated as `dirty`, so the
-loop keeps trying within its bounds rather than declaring success.
+Before each round the workflow reads `budget.remaining()`; if a bounded balance
+cannot cover a **full** round cap it stops with `terminated: "budget"` before
+dispatching (so a round that needs N tokens never starts with fewer than N left).
+Otherwise it dispatches a round — carrying the per-round cap on the wire — and records
+`{ round, status, remaining }`. It stops with `terminated: "dry"` when the worker
+reports `status: "dry"`, or `terminated: "max-rounds"` when the cap is reached. A
+worker failure is treated as `dirty`, so the loop keeps trying within its bounds
+rather than declaring success.
 
 ## Output contract
 
