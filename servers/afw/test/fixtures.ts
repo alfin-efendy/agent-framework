@@ -5,8 +5,16 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { evidenceOutcome, makeErrorEnvelope, failureOutcome, sha256 } from "@afw/mcp-kit";
-import type { SupervisorHandlerRequest, LegacySupervisorMcpRegistration } from "@afw/schemas";
+import { evidenceOutcome, makeErrorEnvelope, failureOutcome, sha256, type Outcome } from "@afw/mcp-kit";
+import type {
+  Grant,
+  IpcCreationHandoff,
+  PrivateControlChannel,
+  ProgressCard,
+  SupervisorHandlerRequest,
+  SupervisorMcpRegistration,
+} from "@afw/schemas";
+import type { CreationAuthority } from "../src/index.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 
 /** Absolute path to this package's committed fixtures. */
@@ -72,26 +80,96 @@ export function packagedServerFixture(): {
   return { root, command: process.execPath, args: ["mcp/server.mjs"], cwd: root };
 }
 
+/** The minted run capability a creation handler delivers on the private reply. */
+export const FAKE_RUN_CAPABILITY = "run-cap-fake-secret-value";
+/** The run id a creation handler returns in model-visible content. */
+export const FAKE_RUN_ID = "run-fake-1";
+export const FAKE_CHILD_RUN_ID = "run-fake-child-1";
+
 /**
- * A fake supervisor registration standing in for `@afw/workflow` (T7). It carries
- * exactly the `workflow_run`/`workflow_status` pair the mount contract requires,
- * and — like the real supervisor handlers — it is FAIL-CLOSED on caller evidence:
- * each handler reads `request.callerEvidence` (presented separately from the
- * arguments) and refuses when it is absent, so a test can assert that the server
- * routes the connection's scoped caller evidence to `invoke` and that a
- * credentialless call is refused. The real `@afw/workflow` handlers are wired and
- * exercised end to end by the acceptance task (T11); `@afw/workflow` is not a
- * dependency of `@afw/server`, so the contract is proven here with this double.
+ * The fixed guidance bytes `workflow_guide` returns. The byte-parity requirement
+ * (spec section 8.3) is that these are relayed to the client verbatim; a test
+ * compares the client-received bytes and their digest to these exact bytes.
+ */
+export const WORKFLOW_GUIDE_TEXT =
+  "afw workflow guide:\n- entrypoints: run | status | result | stop\n- select an instruction by phase and playbook.\n";
+
+/** A minimal, schema-valid progress card for a run, used by the progress tests. */
+export function validProgressCard(runId: string, entrypoint = "proof/line-count"): ProgressCard {
+  return {
+    runId,
+    entrypoint,
+    tasks: [],
+    stagesRemaining: 1,
+    budget: null,
+    worktrees: [],
+    blockedCount: 0,
+  };
+}
+
+/** A recording private control channel plus the handoffs delivered on it. */
+export function recordingPrivateReply(): {
+  channel: PrivateControlChannel;
+  handoffs: IpcCreationHandoff[];
+} {
+  const handoffs: IpcCreationHandoff[] = [];
+  return {
+    channel: {
+      async deliver(handoff: IpcCreationHandoff): Promise<void> {
+        handoffs.push(handoff);
+      },
+    },
+    handoffs,
+  };
+}
+
+/** A receiver-derived grant stub for a creation authority. */
+export function fakeGrant(level: Grant["level"] = "workspace-write"): Grant {
+  return { level, tools: { allow: [], deny: [] }, network: "off" };
+}
+
+/**
+ * A creation authority a test binds to a connection's control-channel context,
+ * paired with the handoffs its private reply records. The server supplies this to
+ * the routed creation handler; a connection without it cannot create a run.
+ */
+export function recordingCreation(
+  scope: "top-level" | "child",
+  grant: Grant = fakeGrant(),
+): { creation: CreationAuthority; handoffs: IpcCreationHandoff[] } {
+  const { channel, handoffs } = recordingPrivateReply();
+  return { creation: { scope, grant, privateReply: channel }, handoffs };
+}
+
+/**
+ * A fake supervisor registration standing in for `@afw/workflow` (W4-SUP). It
+ * carries the full five-tool family plus the distinct child-creation endpoint the
+ * Phase-1 mount contract requires. Like the real handlers it is FAIL-CLOSED:
+ *   - each creation handler requires `request.creation` with its own scope and
+ *     delivers the minted capability on the private reply, returning only the run
+ *     id in model-visible content;
+ *   - `workflow_status`/`workflow_result`/`workflow_stop` require the connection's
+ *     scoped `request.callerEvidence` and refuse when it is absent;
+ *   - `workflow_result` emits progress cards through `request.onProgress` when the
+ *     call carries `{ wait: true }`, then returns the final result;
+ *   - `workflow_guide` returns fixed guidance bytes verbatim (no run scope).
+ * The real `@afw/workflow` handlers are wired and exercised end to end by the
+ * acceptance task; `@afw/workflow` is not a dependency of `@afw/server`, so the
+ * contract is proven here with this double.
  */
 export function fakeRegistration(): {
-  registration: LegacySupervisorMcpRegistration;
+  registration: SupervisorMcpRegistration;
   calls: string[];
   receivedEvidence: string[];
+  receivedCreations: string[];
+  emittedCards: ProgressCard[];
 } {
   const calls: string[] = [];
   const receivedEvidence: string[] = [];
+  const receivedCreations: string[] = [];
+  const emittedCards: ProgressCard[] = [];
 
-  const unauthorized = (what: string) =>
+  const unauthorized = (what: string): Outcome =>
     failureOutcome(
       makeErrorEnvelope({
         code: "afw_unauthorized",
@@ -102,30 +180,55 @@ export function fakeRegistration(): {
       }),
     );
 
-  const registration: LegacySupervisorMcpRegistration = {
+  const runSchema = {
+    type: "object",
+    properties: {
+      playbook: { type: "string", minLength: 1 },
+      harness: { type: "string", minLength: 1 },
+      model: { type: "string", minLength: 1 },
+    },
+    required: ["playbook"],
+    additionalProperties: false,
+  } as const;
+
+  const childSchema = {
+    type: "object",
+    properties: {
+      playbook: { type: "string", minLength: 1 },
+      parentRunId: { type: "string", minLength: 1 },
+      harness: { type: "string", minLength: 1 },
+      model: { type: "string", minLength: 1 },
+    },
+    required: ["playbook", "parentRunId"],
+    additionalProperties: false,
+  } as const;
+
+  const registration: SupervisorMcpRegistration = {
     handlers: {
       workflow_run: {
         name: "workflow_run",
         title: "Run a workflow",
-        description: "Start a workflow run under a supervisor-issued run capability.",
-        inputSchema: {
-          type: "object",
-          properties: { playbook: { type: "string", minLength: 1 } },
-          required: ["playbook"],
-          additionalProperties: false,
-        },
+        description: "Start a top-level workflow run under a supervisor-issued run capability.",
+        inputSchema: runSchema,
+        creationScope: "top-level",
         async invoke(request: SupervisorHandlerRequest) {
-          const args = request.args as { playbook?: string };
+          receivedCreations.push(request.creation?.scope ?? "<none>");
           receivedEvidence.push(request.callerEvidence ?? "<none>");
-          calls.push(`workflow_run:${args.playbook ?? ""}`);
-          if (!request.callerEvidence) {
-            return { outcome: unauthorized("a child run") };
+          calls.push(`workflow_run:${request.creation?.scope ?? "<none>"}`);
+          if (!request.creation) {
+            return { outcome: unauthorized("a top-level run") };
           }
+          // Deliver the minted capability on the private reply only; return just
+          // the run id in model-visible content.
+          await request.creation.privateReply.deliver({
+            runId: FAKE_RUN_ID,
+            runCapability: FAKE_RUN_CAPABILITY,
+          });
           return {
             outcome: evidenceOutcome({
               evidenceLevel: "verified",
-              value: { runId: "run-fake-1", playbook: args.playbook ?? "" },
-              hashes: [sha256(`run-fake-1:${args.playbook ?? ""}`)],
+              value: { runId: FAKE_RUN_ID },
+              hashes: [sha256(FAKE_RUN_ID)],
             }),
           };
         },
@@ -155,7 +258,113 @@ export function fakeRegistration(): {
           };
         },
       },
+      workflow_result: {
+        name: "workflow_result",
+        title: "Read a workflow run's result",
+        description: "Return a run's result; with wait, stream progress then the final result.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            runId: { type: "string", minLength: 1 },
+            wait: { type: "boolean" },
+          },
+          required: ["runId"],
+          additionalProperties: false,
+        },
+        emitsProgress: true,
+        async invoke(request: SupervisorHandlerRequest) {
+          const args = request.args as { runId?: string; wait?: boolean };
+          receivedEvidence.push(request.callerEvidence ?? "<none>");
+          calls.push(`workflow_result:${args.runId ?? ""}:${args.wait === true}`);
+          if (!request.callerEvidence) {
+            return { outcome: unauthorized("the result") };
+          }
+          if (args.wait === true) {
+            // Emit two progress cards before settling; the mount relays each to a
+            // waiting client that requested progress.
+            for (let i = 0; i < 2; i += 1) {
+              const card = validProgressCard(args.runId ?? FAKE_RUN_ID);
+              emittedCards.push(card);
+              request.onProgress?.({ runId: args.runId ?? FAKE_RUN_ID, card });
+            }
+          }
+          return {
+            outcome: evidenceOutcome({
+              evidenceLevel: "verified",
+              value: { runId: args.runId ?? "", result: "done" },
+              hashes: [sha256(`result:${args.runId ?? ""}`)],
+            }),
+          };
+        },
+      },
+      workflow_stop: {
+        name: "workflow_stop",
+        title: "Stop a workflow run",
+        description: "Request cancellation of a workflow run addressed by its run id.",
+        inputSchema: {
+          type: "object",
+          properties: { runId: { type: "string", minLength: 1 } },
+          required: ["runId"],
+          additionalProperties: false,
+        },
+        async invoke(request: SupervisorHandlerRequest) {
+          const args = request.args as { runId?: string };
+          receivedEvidence.push(request.callerEvidence ?? "<none>");
+          calls.push(`workflow_stop:${args.runId ?? ""}`);
+          if (!request.callerEvidence) {
+            return { outcome: unauthorized("stop") };
+          }
+          return {
+            outcome: evidenceOutcome({
+              evidenceLevel: "unverified",
+              value: { runId: args.runId ?? "", cancellation: "requested" },
+            }),
+          };
+        },
+      },
+      workflow_guide: {
+        name: "workflow_guide",
+        title: "Workflow catalog and instruction guidance",
+        description: "Return the catalog/instruction-selector guidance (byte-parity with the other paths).",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        async invoke(_request: SupervisorHandlerRequest) {
+          calls.push("workflow_guide");
+          return {
+            outcome: evidenceOutcome({
+              evidenceLevel: "verified",
+              value: { guide: WORKFLOW_GUIDE_TEXT },
+              hashes: [sha256(WORKFLOW_GUIDE_TEXT)],
+            }),
+          };
+        },
+      },
+    },
+    childRunCreation: {
+      name: "workflow_run",
+      title: "Create a child workflow run",
+      description: "Create a child run bound to its parent, reached with a parent-bound child credential.",
+      inputSchema: childSchema,
+      creationScope: "child",
+      async invoke(request: SupervisorHandlerRequest) {
+        receivedCreations.push(request.creation?.scope ?? "<none>");
+        receivedEvidence.push(request.callerEvidence ?? "<none>");
+        calls.push(`child_run:${request.creation?.scope ?? "<none>"}`);
+        if (!request.creation) {
+          return { outcome: unauthorized("a child run") };
+        }
+        await request.creation.privateReply.deliver({
+          runId: FAKE_CHILD_RUN_ID,
+          runCapability: FAKE_RUN_CAPABILITY,
+        });
+        return {
+          outcome: evidenceOutcome({
+            evidenceLevel: "verified",
+            value: { runId: FAKE_CHILD_RUN_ID },
+            hashes: [sha256(FAKE_CHILD_RUN_ID)],
+          }),
+        };
+      },
     },
   };
-  return { registration, calls, receivedEvidence };
+  return { registration, calls, receivedEvidence, receivedCreations, emittedCards };
 }

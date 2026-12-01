@@ -32,9 +32,9 @@
 // acceptance runner, task T11).
 
 import { createRedactor, type Redactor } from "@afw/compaction";
-import { PER_TREE_AGENT_CAP } from "../contracts/limits.ts";
-import { isRunId } from "@afw/schemas";
-import { registryRoot, runDir } from "../contracts/run-registry.ts";
+import { isRunId, validate } from "@afw/schemas";
+import { MAX_NESTING_DEPTH } from "../contracts/limits.ts";
+import { registryRoot, runDir, type RunLifecycle } from "../contracts/run-registry.ts";
 import {
   closeSync,
   existsSync,
@@ -77,10 +77,17 @@ import {
 } from "./credentials.ts";
 import {
   resolveModelEffort,
+  resolveRouting,
+  RoutingConflictError,
   type Profile,
   type ResolvedModelEffort,
 } from "./precedence.ts";
 import { tryAcquireRunLock } from "./run-lock.ts";
+import { AgentCapExceeded, Scheduler, SchedulerAborted } from "./scheduler.ts";
+import { AdmissionOwner } from "./admission-owner.ts";
+import { PendingDecisions, type Pending } from "./needs-input.ts";
+import { DecisionAuthority, type AnswerRequest, type DecisionResult, type GateAction } from "./approval.ts";
+import { RegistryWriter, lifecycleOf } from "./registry-writer.ts";
 import { verifyEffectReceipt, type VerifiedEffectReceipt } from "../effect-verifier.ts";
 import { WorktreeManager, type CreatedWorktree, type CreateWorktreeOptions, type GitRunner } from "../worktree.ts";
 import { renderProgressCard, type ProgressCard, type ProgressAction } from "../progress.ts";
@@ -160,6 +167,28 @@ export interface SupervisorOptions {
    * real Windows Job Object boundary.
    */
   readonly boundaryFactory?: (grant: Grant, worktreePath: string) => WorkerExecutionBoundary;
+  /**
+   * The control-channel address recorded in the run registry as discovery metadata
+   * (never a secret). Defaults to `in-process`; the detached daemon passes the real
+   * IPC endpoint address so a second client can dial the supervisor (spec 8.1).
+   */
+  readonly controlAddress?: string;
+  /**
+   * A controllable deadline timer, injected for deterministic `timeoutMs` tests;
+   * defaults to real `setTimeout`. It schedules `callback` after `ms` and returns a
+   * cancel function (spec 6.6, 4.3, fixture F39).
+   */
+  readonly timer?: DeadlineTimer;
+}
+
+/** Schedule a deadline callback after `ms`; returns a cancel function. */
+export type DeadlineTimer = (ms: number, callback: () => void) => () => void;
+
+/** The real deadline timer (unref'd so a pending deadline never keeps the process alive). */
+function realDeadlineTimer(ms: number, callback: () => void): () => void {
+  const handle = setTimeout(callback, ms);
+  if (typeof (handle as { unref?: () => void }).unref === "function") (handle as { unref: () => void }).unref();
+  return () => clearTimeout(handle);
 }
 
 /** Options for starting a run. */
@@ -206,6 +235,32 @@ export interface RunRequest {
   readonly childCredentialDigest?: string;
   /** An explicit run id (defaults to a generated, collision-safe one). */
   readonly runId?: string;
+  /**
+   * Internal (detached creation): a pre-minted run capability to use instead of
+   * minting a fresh one, so the id and capability can be handed off BEFORE the run
+   * completes (spec 8.1). Not persisted beyond its digest in run-open.
+   */
+  readonly capability?: RunCapability;
+  /**
+   * Internal (detached creation): invoked ONCE right after durable run creation and
+   * BEFORE any dispatch. It delivers the id + capability on the private reply
+   * channel; if it throws, creation is refused fail-closed before dispatch (8.1).
+   */
+  readonly onCreated?: (handoff: { runId: string; runCapability: string }) => void | Promise<void>;
+  /**
+   * Internal: the run-tree id this run joins (a child shares its parent's tree, so
+   * the concurrency pool and the per-tree agent cap are atomic across the tree,
+   * spec 6.6). Defaults to the run id (a top-level run is its own tree).
+   */
+  readonly treeId?: string;
+  /** Internal: a shared scheduler a child run joins (its parent's), else a fresh one. */
+  readonly scheduler?: Scheduler;
+  /**
+   * Internal: this run's nesting depth (0 top-level, 1 a `workflow()` child). A child
+   * at `MAX_NESTING_DEPTH` is denied `workflow()`, and the child credential it mints is
+   * depth+1, so the authenticated child-creation routes cannot reset depth (F21/F22).
+   */
+  readonly nestingDepth?: number;
 }
 
 /** The status of a completed `run`/`resume`. */
@@ -281,9 +336,13 @@ interface ObservedState {
   phase: "running" | RunStatus;
   readonly startedAt: number;
   endedAt?: number;
-  readonly activeOps: Map<string, { driverId: string; model: string; effort: string }>;
+  readonly activeOps: Map<string, { driver: AgentDriver; driverId: string; model: string; effort: string }>;
   lastResolved?: { driverId: string; model: string; effort: string };
   blockedOps: string[];
+  /** Cancellation outcome per op: a request recorded immediately, confirmation on termination (6.6). */
+  readonly cancellations: Map<string, "requested" | "confirmed">;
+  /** The current pending needs-input / approval item shown on the card (spec 9.2/9.3). */
+  pending?: Pending | undefined;
 }
 
 interface RunState {
@@ -294,6 +353,15 @@ interface RunState {
   readonly defaultDriver: AgentDriver;
   readonly dir: string;
   readonly entrypoint: string;
+  /** The run revision a pending item and its decision are bound to (spec 6.1/9.3). */
+  readonly revision: string;
+  /** The run-tree id this run's scheduler/admission are keyed by (spec 6.6). */
+  readonly treeId: string;
+  readonly scheduler: Scheduler;
+  /** This run's nesting depth (0 top-level, 1 a child) — one nesting level only (F22). */
+  readonly nestingDepth: number;
+  /** The held run-lock owner (so lifecycle registry writes stay under the one lock). */
+  readonly lockOwner: () => void;
   readonly boundary: WorkerExecutionBoundary;
   readonly boundaryReceipts: { executorReceipt: ProbeReceipt; egressReceipt: ProbeReceipt };
   readonly worktree: WorktreeBinding;
@@ -362,12 +430,64 @@ export class Supervisor {
   private readonly worktrees: WorktreeManager;
   private readonly runs = new Map<string, RunState>();
   private readonly childCredentialsByRun = new Map<string, ChildCredential>();
+  /** The cross-run admission owner keyed by the shared turn identity (spec 6.2/6.6). */
+  private readonly admissionOwner = new AdmissionOwner();
+  /** Per-run-tree schedulers, shared by a tree's parent and child runs. */
+  private readonly schedulers = new Map<string, Scheduler>();
+  /** Pending needs-input / approval items and the authenticated human decisions (9.3). */
+  private readonly pendingDecisions = new PendingDecisions((runId) => ({
+    append: (record) => this.appendDecision(runId, record),
+  }));
+  private readonly decisionAuthority = new DecisionAuthority(
+    this.pendingDecisions,
+    (runId, token) => this.verifyRunCapability(runId, token),
+  );
+  /** Background run completions keyed by run id (for `result` / detached creation). */
+  private readonly completions = new Map<string, Promise<RunResult>>();
+  /** Host-integration ceilings attested over private IPC (spec 7.6). */
+  private readonly hostCeilings = new Map<string, Grant>();
+  private readonly registryWriter: RegistryWriter;
 
   constructor(opts: SupervisorOptions) {
     this.opts = opts;
     this.worktrees = new WorktreeManager(opts.gitRunner);
     mkdirSync(registryRoot(opts.workRoot), { recursive: true });
     mkdirSync(path.join(opts.workRoot, "worktrees"), { recursive: true });
+    this.registryWriter = new RegistryWriter(opts.workRoot, () => this.controlAddress());
+  }
+
+  private controlAddress(): string {
+    return this.opts.controlAddress ?? "in-process";
+  }
+
+  /** The admission owner (for the detached daemon / library to open a shared turn). */
+  admissionOwnership(): AdmissionOwner {
+    return this.admissionOwner;
+  }
+
+  /** The run-registry reader clients discover runs through (discovery metadata only). */
+  runRegistry() {
+    return this.registryWriter.reader();
+  }
+
+  /**
+   * Durably append a schema-valid `human-decision` record (the pending item or the
+   * resolved decision) to the run's decisions log, fsync'd. The supervisor process
+   * owns the run lock while the run executes, so the decision is recorded under that
+   * ownership (spec 9.3); a malformed record is refused rather than written.
+   */
+  private appendDecision(runId: string, record: unknown): void {
+    const checked = validate("journal", record);
+    if (!checked.ok) throw new Error("refusing to journal an invalid human-decision record");
+    const file = path.join(runDir(this.opts.workRoot, runId), "decisions.jsonl");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const fd = openSync(file, "a");
+    try {
+      writeFileSync(fd, JSON.stringify(record) + "\n");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
   }
 
   private repoDir(): string {
@@ -472,7 +592,9 @@ export class Supervisor {
       if (existsSync(this.requestPath(runId))) {
         throw controlError("run-exists", "the run already exists", "resume the existing run or use a fresh run id");
       }
-      return await this.execute(runId, dir, request, projectPolicy, replay, false, release);
+      const completion = this.execute(runId, dir, request, projectPolicy, replay, false, release);
+      this.completions.set(runId, completion);
+      return await completion;
     } finally {
       release();
     }
@@ -513,8 +635,10 @@ export class Supervisor {
     // The run capability is minted once at run creation and is STABLE across
     // resume: a resume reuses the capability recorded in durable state (so the
     // token the client holds keeps working, and the digest a fresh supervisor
-    // instance verifies against survives process death).
-    const capability = this.capabilityFor(runId, replay !== undefined);
+    // instance verifies against survives process death). A detached creation may
+    // pre-mint it (so the id+capability can be handed off before completion, 8.1).
+    const capability =
+      !sameRun && request.capability ? request.capability : this.capabilityFor(runId, replay !== undefined);
     this.credentials.registerRunCapability(capability);
 
     // Cut (or reopen) the bound worktree. A true resume reopens the recorded
@@ -577,8 +701,9 @@ export class Supervisor {
 
     // Mint the parent-bound child credential at dispatch time and inject it into
     // the worker environment only (never into the script). A worker that starts a
-    // child run presents it at the child-creation endpoint (section 9.4).
-    const childCredential = mintChildCredential(runId, resolvedGrant);
+    // child run presents it at the child-creation endpoint (section 9.4). Its depth is
+    // this run's depth + 1, so a child's worker cannot reset the nesting depth (F22).
+    const childCredential = mintChildCredential(runId, resolvedGrant, (request.nestingDepth ?? 0) + 1);
     this.credentials.registerChildCredential(childCredential);
     this.childCredentialsByRun.set(runId, childCredential);
     const workerEnv = {
@@ -638,7 +763,14 @@ export class Supervisor {
       startedAt: now(),
       activeOps: new Map(),
       blockedOps: [],
+      cancellations: new Map(),
     };
+
+    // The scheduler governs the whole run tree (spec 6.6): concurrency + the per-tree
+    // agent cap + abort. A child shares its parent's scheduler; a top-level run gets
+    // its own, keyed by tree, so stop() can abort the tree.
+    const treeId = request.treeId ?? runId;
+    const scheduler = request.scheduler ?? this.schedulerFor(treeId);
 
     const state: RunState = {
       runId,
@@ -648,6 +780,11 @@ export class Supervisor {
       defaultDriver,
       dir,
       entrypoint: request.scriptId,
+      revision: sha256(request.script),
+      treeId,
+      scheduler,
+      nestingDepth: request.nestingDepth ?? 0,
+      lockOwner: release,
       boundary,
       boundaryReceipts,
       worktree,
@@ -656,6 +793,28 @@ export class Supervisor {
       redact,
     };
     this.runs.set(runId, state);
+
+    if (!sameRun) {
+      // Record the discovery row (running) under the held run lock, then deliver the
+      // run id + capability on the private channel BEFORE any dispatch. If the host
+      // cannot deliver private authority, creation is refused fail-closed (spec 8.1).
+      await this.recordLifecycle(state, "running");
+      if (request.onCreated) {
+        try {
+          await request.onCreated({ runId, runCapability: capability.token });
+        } catch (err) {
+          const refusal = err instanceof ControlError
+            ? err
+            : controlError(
+                "private-handoff-unavailable",
+                "the run capability could not be delivered on the private reply channel; " +
+                  "creation is refused before dispatch",
+                "designate a verified private control descriptor at creation",
+              );
+          return await this.failClosedRefusal(state, {}, refusal);
+        }
+      }
+    }
 
     // Build the replay cache from the recorded journal, reconciling pending ops.
     const cache = new Map<string, CachedSettle>();
@@ -698,7 +857,6 @@ export class Supervisor {
     const precedence: Record<string, ResolvedModelEffort> = {};
     const settlementOrder: string[] = [];
     const timings: DispatchTiming[] = [];
-    const semaphore = new Semaphore(this.cap());
     const replayGate = new ReplayGate(recordedSettlementOrder);
     let faulted: InjectedFault | undefined;
     // A restricted dispatch refused for want of a verified OS confinement: the run
@@ -712,7 +870,10 @@ export class Supervisor {
     const host: SandboxHost = {
       redactor,
       admit(call) {
-        if (call.callIndex >= PER_TREE_AGENT_CAP) throw new Error("agent-cap-exceeded");
+        // The scheduler enforces the per-tree agent cap across the whole run tree,
+        // atomically (spec 6.6, F19/F21); a refusal throws before any dispatch.
+        scheduler.admitAgent({ runId, treeId });
+        void call;
       },
       redactDiagnostic: redact,
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
@@ -726,8 +887,32 @@ export class Supervisor {
         const callProfileName =
           typeof call.opts["profile"] === "string" ? (call.opts["profile"] as string) : undefined;
         const callProfile = callProfileName ? request.profiles?.[callProfileName] : undefined;
+
+        // Resolve routing (spec 6.5, F23): split a qualified model `harness:model` and
+        // reconcile it with an explicit harness. A conflicting pair is refused with
+        // `routing-conflict` before any dispatch rather than silently resolved.
+        const explicitHarness =
+          typeof call.opts["harness"] === "string" ? (call.opts["harness"] as string) : undefined;
+        const explicitModelRaw =
+          typeof call.opts["model"] === "string" ? (call.opts["model"] as string) : undefined;
+        let routing;
+        try {
+          routing = resolveRouting({
+            ...(explicitHarness !== undefined ? { harness: explicitHarness } : {}),
+            ...(explicitModelRaw !== undefined ? { model: explicitModelRaw } : {}),
+          });
+        } catch (err) {
+          if (err instanceof RoutingConflictError) {
+            runRefusal = controlError("routing-conflict", redact(err.message),
+              "supply an explicit harness that matches the model qualifier, or omit one");
+            throw runRefusal;
+          }
+          throw err;
+        }
+
         const driverId =
           (typeof call.opts["driver"] === "string" ? (call.opts["driver"] as string) : undefined) ??
+          routing.harness ??
           callProfile?.driverId ??
           request.driverId;
         const driver = this.opts.drivers[driverId];
@@ -770,7 +955,7 @@ export class Supervisor {
 
         const resolved = resolveModelEffort({
           explicit: {
-            ...(typeof call.opts["model"] === "string" ? { model: call.opts["model"] as string } : {}),
+            ...(routing.model !== undefined ? { model: routing.model } : {}),
             ...(typeof call.opts["effort"] === "string" ? { effort: call.opts["effort"] as string } : {}),
           },
           ...(callProfile && (callProfile.model || callProfile.effort)
@@ -791,6 +976,15 @@ export class Supervisor {
           ? (call.opts["schema"] as Record<string, unknown> | boolean)
           : undefined;
 
+        // A per-call `timeoutMs` (spec 4.3, F39): a positive integer from dispatch to
+        // the step deadline. Armed only when the script sets one, so an ordinary call
+        // keeps the default window and no deadline fires.
+        const callTimeout = call.opts["timeoutMs"];
+        const timeoutMs =
+          typeof callTimeout === "number" && Number.isFinite(callTimeout) && callTimeout > 0
+            ? Math.floor(callTimeout)
+            : undefined;
+
         const req: DispatchRequest = {
           opId,
           callIdentity,
@@ -804,7 +998,7 @@ export class Supervisor {
           grant: resolvedGrant,
           worktree: { ...worktree, branch: assigned.branch },
           interaction: request.interaction ?? "autonomous",
-          timeoutMs: 60_000,
+          timeoutMs: timeoutMs ?? 60_000,
           attachments: [],
           options: call.opts,
           workerEnv,
@@ -862,12 +1056,13 @@ export class Supervisor {
           throw controlError("replay-diverged", "the completed effect has a different execution identity",
             "resolve the operation explicitly or start a new run");
         }
-        // Live dispatch under the concurrency cap.
+        // Live dispatch under the concurrency cap (queues when saturated; a queued
+        // acquire is refused once the tree is stopped, spec 6.6, F10/F21).
         const queuedAt = now();
-        const release = await semaphore.acquire();
+        const release = await scheduler.acquire(treeId);
         const startedAt = now();
         timings.push({ opId, queuedAt, startedAt });
-        observed.activeOps.set(opId, { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value });
+        observed.activeOps.set(opId, { driver, driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value });
         observed.lastResolved = { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value };
         try {
           if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
@@ -891,11 +1086,43 @@ export class Supervisor {
           // Written BEFORE dispatch; a fault here stops the op reaching the driver.
           journal.appendSync(dispatchRecord);
 
-          const settlement = await driver.dispatch(req);
-          return await this.settle(state, settlement, schema, () => {
+          const nextPosition = () => {
             settlementOrder.push(opId);
             return settlementCounter++;
-          }, { request, callIdentity, opId, branch: assigned.branch });
+          };
+
+          // Deadline (spec 6.6, 4.3, F39/F29): race the dispatch against the step
+          // deadline. On expiry the CALL resolves to null independently of the
+          // worker's effect, the owning driver is asked to cancel, and the late
+          // result is ignored (never settled, cached or promoted).
+          const raced =
+            timeoutMs === undefined
+              ? { kind: "settled" as const, settlement: await driver.dispatch(req) }
+              : await this.raceDeadline(driver, req, timeoutMs);
+          if (raced.kind === "error") throw raced.error;
+          if (raced.kind === "timeout") {
+            await this.onDeadline(state, driver, req, nextPosition);
+            return { ok: false };
+          }
+          const settlement = raced.settlement;
+
+          // Needs-input (spec 9.3, F45/F46): a worker that declines pending input,
+          // under a `may-ask` interaction, suspends THIS call on a pending question
+          // until an authenticated human answers; it never guesses a value.
+          if (
+            settlement.outcome === "failure" &&
+            settlement.failure?.code === "needs-input" &&
+            req.interaction === "may-ask"
+          ) {
+            return await this.suspendForQuestion(state, req, settlement, schema, nextPosition);
+          }
+
+          return await this.settle(state, settlement, schema, nextPosition, {
+            request,
+            callIdentity,
+            opId,
+            branch: assigned.branch,
+          });
         } catch (err) {
           if (err instanceof InjectedFault) {
             faulted = err;
@@ -935,11 +1162,44 @@ export class Supervisor {
           release();
         }
       },
+      // Child workflow (spec 4.1, 6.6, F21/F22): one nesting level. The child SHARES
+      // this run's scheduler + run tree + admission, so the concurrency pool and the
+      // per-tree agent cap are atomic across the tree. The child's sandbox runs at
+      // depth 1, so it is denied `workflow()` (the one-nesting-level rule).
+      workflow: async (call): Promise<AgentReply> => {
+        if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
+        if (state.nestingDepth >= MAX_NESTING_DEPTH) return { ok: false }; // defence in depth
+        const { runId: childRunId } = this.allocateRunDir();
+        const childResult = await this.run(
+          {
+            script: call.script,
+            scriptId: `${request.scriptId}#child-${call.callIndex}`,
+            args: call.args,
+            driverId: request.driverId,
+            callerGrant: resolvedGrant,
+            requestedGrant: resolvedGrant,
+            parentRunId: runId,
+            childCredentialDigest: childCredential.digest,
+            runId: childRunId,
+            scheduler,
+            treeId,
+            nestingDepth: state.nestingDepth + 1,
+            ...(request.interaction ? { interaction: request.interaction } : {}),
+          },
+          projectPolicy,
+        );
+        return childResult.status === "completed"
+          ? { ok: true, value: childResult.value }
+          : { ok: false };
+      },
     };
 
     let sandboxResult;
     try {
-      sandboxResult = await runSandbox(request.script, request.args, host);
+      sandboxResult = await runSandbox(request.script, request.args, host, {
+        nestingDepth: state.nestingDepth,
+        parentPath: state.nestingDepth > 0 ? (request.parentRunId ?? "parent") : "root",
+      });
     } catch (err) {
       if (runRefusal) return await this.failClosedRefusal(state, precedence, runRefusal);
       if (err instanceof InjectedFault || faulted) {
@@ -961,6 +1221,7 @@ export class Supervisor {
     observed.phase = status;
     observed.endedAt = now();
     this.writeReport(state, { status, precedence, meta });
+    await this.recordLifecycle(state, lifecycleOf(status));
     if (status !== "blocked") await this.cleanupWorktree(state);
 
     return {
@@ -1126,6 +1387,155 @@ export class Supervisor {
       blockedOps: [],
       resolvedGrant: state.resolvedGrant,
     };
+  }
+
+  /** Get or create the scheduler governing a run tree (shared by its parent and children). */
+  private schedulerFor(treeId: string): Scheduler {
+    let scheduler = this.schedulers.get(treeId);
+    if (!scheduler) {
+      scheduler = new Scheduler({ maxConcurrency: this.cap() });
+      this.schedulers.set(treeId, scheduler);
+    }
+    return scheduler;
+  }
+
+  /**
+   * Race one dispatch against its step deadline with the injected (or real) timer.
+   * The late result is dropped on timeout — the deferred settlement promise is
+   * observed here (its resolution/rejection is consumed) so no late success leaks.
+   */
+  private raceDeadline(
+    driver: AgentDriver,
+    req: DispatchRequest,
+    timeoutMs: number,
+  ): Promise<
+    | { kind: "settled"; settlement: Settlement }
+    | { kind: "error"; error: unknown }
+    | { kind: "timeout" }
+  > {
+    const timer = this.opts.timer ?? realDeadlineTimer;
+    const dispatchP = driver.dispatch(req);
+    return new Promise((resolve) => {
+      let done = false;
+      const cancel = timer(timeoutMs, () => {
+        if (done) return;
+        done = true;
+        resolve({ kind: "timeout" });
+      });
+      dispatchP.then(
+        (settlement) => {
+          if (done) return;
+          done = true;
+          cancel();
+          resolve({ kind: "settled", settlement });
+        },
+        (error) => {
+          if (done) return;
+          done = true;
+          cancel();
+          resolve({ kind: "error", error });
+        },
+      );
+    });
+  }
+
+  /**
+   * Resolve a timed-out call to null (spec 6.6, 4.3, F29/F39). Records a
+   * `deadline-exceeded` settle failure, then requests cancellation from the OWNING
+   * driver and records a confirmation only when termination is observed — a mere
+   * acknowledgement stays a request.
+   */
+  private async onDeadline(
+    state: RunState,
+    driver: AgentDriver,
+    req: DispatchRequest,
+    nextPosition: () => number,
+  ): Promise<void> {
+    const failure = makeErrorEnvelope({
+      code: "deadline-exceeded",
+      message: `the step deadline of ${req.timeoutMs} ms expired; the call resolves to null`,
+      remediation: "increase timeoutMs or inspect the slow worker",
+      retriable: true,
+    });
+    const timedOut: Settlement = {
+      opId: req.opId, outcome: "failure", failure, usage: {}, sideEffect: "none",
+      outputSource: "text", raw: { deadline: true },
+    };
+    this.writeSettleFailure(state, timedOut, failure, nextPosition());
+    // The cancellation REQUEST is recorded immediately; it reaches the owning driver.
+    state.observed.cancellations.set(req.opId, "requested");
+    try {
+      const cancel = await driver.cancel(req.opId);
+      if (cancel.cancelled === "confirmed") state.observed.cancellations.set(req.opId, "confirmed");
+    } catch {
+      /* a cancellation that could not be delivered stays an unconfirmed request */
+    }
+  }
+
+  /**
+   * Suspend a call on a pending needs-input question until an authenticated human
+   * answers (spec 9.3, F45/F46). The pending item is shown on the card; the call
+   * settles EXACTLY ONCE with the validated answer, never a guessed value.
+   */
+  private async suspendForQuestion(
+    state: RunState,
+    req: DispatchRequest,
+    settlement: Settlement,
+    schema: Record<string, unknown> | boolean | undefined,
+    nextPosition: () => number,
+  ): Promise<AgentReply> {
+    const question = settlement.failure?.message ?? "the worker needs input";
+    const evidence = this.safeEvidence(state, settlement);
+    const outcomePromise = this.pendingDecisions.suspend({
+      runId: state.runId,
+      opId: req.opId,
+      revision: state.revision,
+      target: { kind: "needs-input", question },
+      evidence,
+      capabilityDigest: state.capability.digest,
+      ...(schema === undefined
+        ? {}
+        : {
+            validate: (answer: unknown) => {
+              const v = validateAgainstAuthorSchema(schema, answer);
+              return v.ok
+                ? { ok: true as const, value: v.value }
+                : { ok: false as const, error: v.error ?? "the answer failed validation" };
+            },
+          }),
+    });
+    // Show the pending item on the card WHILE the call is suspended (before awaiting).
+    state.observed.pending = this.pendingDecisions.pendingItem(req.opId);
+    const outcome = await outcomePromise;
+    this.refreshPending(state);
+    if (outcome.kind === "answered") {
+      const record: JournalRecord = {
+        kind: "settle", opId: req.opId, value: outcome.value as never, usage: {},
+        sideEffect: "none", outputSource: settlement.outputSource, settlementOrder: nextPosition(),
+      } as JournalRecord;
+      state.journal.appendSync(record);
+      return { ok: true, value: outcome.value };
+    }
+    // A denied gate (not a question) resolves to null; a question only answers.
+    const denied = makeErrorEnvelope({
+      code: "approval-denied", message: "the gated work was denied", remediation: "re-request with authority", retriable: false,
+    });
+    this.writeSettleFailure(state, settlement, denied, nextPosition());
+    return { ok: false };
+  }
+
+  /** Mirror the current pending item onto the observed state after a decision clears it. */
+  private refreshPending(state: RunState): void {
+    state.observed.pending = this.pendingDecisions.pendingFor(state.runId);
+  }
+
+  /** A credential-free projection of a settlement's diagnostic for the pending card. */
+  private safeEvidence(state: RunState, settlement: Settlement): unknown {
+    const projected = state.redactor.project(
+      { reason: settlement.failure?.message ?? "needs input" },
+      "journal",
+    );
+    return projected.kind === "admitted" ? projected.value : { reason: "needs input" };
   }
 
   /** Validate, journal and translate a settlement into a sandbox reply. */
@@ -1422,7 +1832,9 @@ export class Supervisor {
         ...(persisted.childCredentialDigest ? { childCredentialDigest: persisted.childCredentialDigest } : {}),
         runId,
       };
-      return await this.execute(runId, dir, request, projectPolicy, { records }, true, release);
+      const completion = this.execute(runId, dir, request, projectPolicy, { records }, true, release);
+      this.completions.set(runId, completion);
+      return await completion;
     } finally {
       release();
     }
@@ -1495,6 +1907,11 @@ export class Supervisor {
               currentAction: "delegate" as ProgressAction,
             },
           ];
+    // Show the pending needs-input / approval item on the card (spec 9.2).
+    const pending = o.pending;
+    const pendingItem = pending
+      ? { ...pending.target, opId: pending.opId, revision: pending.revision, evidenceSoFar: pending.evidence }
+      : undefined;
     return renderProgressCard({
       runId: state.runId,
       entrypoint: state.entrypoint,
@@ -1503,13 +1920,17 @@ export class Supervisor {
       budget: null,
       worktrees: [state.worktree.path],
       blockedCount: o.blockedOps.length,
+      ...(pendingItem ? { pendingItem } : {}),
     });
   }
 
   /**
-   * Stop a run (best-effort cancel), authenticated by the run capability, and
-   * report the cancellation outcome actually received. A terminal run has nothing
-   * running to cancel, so `stopped` is false — never an invented `true`.
+   * Stop a run (spec 6.6, F29), authenticated by the run capability. Cancellation
+   * reaches each in-flight op's OWNING driver (not a single default driver) and
+   * DISTINGUISHES a request from a confirmation: a request is recorded immediately,
+   * a confirmation only when the owning driver reports observed termination. Stopping
+   * also aborts the run tree's scheduler, so queued work never starts (F21). A
+   * terminal run has nothing to cancel, so `stopped` is false — never an invented true.
    */
   async stop(runId: string, capabilityToken: string): Promise<{ stopped: boolean }> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
@@ -1521,16 +1942,274 @@ export class Supervisor {
     }
     const state = this.runs.get(runId);
     if (!state) return { stopped: false };
+    // Abort the whole run tree: queued work is refused rather than started (spec 6.6).
+    state.scheduler.abort(state.treeId);
     if (state.observed.phase !== "running" || state.observed.activeOps.size === 0) {
       // Nothing is actively running; report truthfully rather than claiming a stop.
       return { stopped: false };
     }
     let stopped = false;
-    for (const opId of state.observed.activeOps.keys()) {
-      const result = await state.defaultDriver.cancel(opId);
-      if (result.cancelled !== "unknown") stopped = true;
+    for (const [opId, active] of state.observed.activeOps) {
+      // Route the cancellation to the op's OWNING driver (spec 6.6).
+      state.observed.cancellations.set(opId, "requested");
+      const result = await active.driver.cancel(opId);
+      if (result.cancelled === "confirmed") {
+        state.observed.cancellations.set(opId, "confirmed");
+        stopped = true;
+      } else if (result.cancelled === "best-effort") {
+        stopped = true;
+      }
     }
     return { stopped };
+  }
+
+  /** The cancellation outcome recorded for an op (request vs confirmation), for tests. */
+  cancellationOf(runId: string, opId: string): "requested" | "confirmed" | undefined {
+    return this.runs.get(runId)?.observed.cancellations.get(opId);
+  }
+
+  /** The op ids currently in flight for a run (for tests and the status card). */
+  activeOpIds(runId: string): string[] {
+    const state = this.runs.get(runId);
+    return state ? [...state.observed.activeOps.keys()] : [];
+  }
+
+  /**
+   * The top-level run-creation path (spec 8.1, 8.3): distinct from the child-only
+   * handler. The ceiling is derived at the receiver from the attested host
+   * integration (spec 7.6), NEVER from the request. The run id and the minted run
+   * capability are handed off on the private reply channel at creation and returned
+   * immediately; the run executes in the background. A credential-less request is
+   * never a fresh top-level caller — `hostEvidence` must attest a ceiling.
+   */
+  async createDetachedRun(
+    request: Omit<RunRequest, "callerGrant" | "capability" | "onCreated">,
+    projectPolicy: Grant | string,
+    opts: {
+      readonly ceiling: Grant;
+      readonly deliver: (handoff: { runId: string; runCapability: string }) => Promise<void>;
+    },
+  ): Promise<{ runId: string; capabilityToken: string; completion: Promise<RunResult> }> {
+    const { runId } = this.allocateRunDir();
+    const capability = mintRunCapability(runId);
+    return this.beginDetached(
+      {
+        ...request,
+        runId,
+        callerGrant: opts.ceiling,
+        requestedGrant: request.requestedGrant ?? opts.ceiling,
+        capability,
+      },
+      projectPolicy,
+      capability,
+      opts.deliver,
+    );
+  }
+
+  /**
+   * The child-only creation path (spec 8.3), detached: a worker presents its
+   * parent-bound child credential; the run id + child-run capability are handed off
+   * on the scoped reply channel and returned immediately. A request with no valid
+   * child credential, or one that would raise the ceiling, is refused fail-closed.
+   */
+  async createDetachedChild(
+    childCredentialToken: string | undefined,
+    request: Omit<RunRequest, "callerGrant" | "parentRunId" | "childCredentialDigest" | "capability" | "onCreated">,
+    projectPolicy: Grant | string,
+    deliver: (handoff: { runId: string; runCapability: string }) => Promise<void>,
+  ): Promise<{ runId: string; capabilityToken: string; completion: Promise<RunResult> }> {
+    const cred = this.credentials.verifyChildCredential(childCredentialToken);
+    if (!cred) {
+      throw controlError(
+        "no-child-credential",
+        "the child-creation request carries no valid child credential; it is rejected",
+        "present the parent-bound child credential injected into the worker environment",
+      );
+    }
+    this.assertChildDepth(cred);
+    const requested = request.requestedGrant ?? cred.ceiling;
+    if (raisesAbove(requested, cred.ceiling)) {
+      throw controlError(
+        "ceiling-raise-rejected",
+        "the child request would raise the grant above the parent ceiling; it is rejected fail-closed",
+        "request a grant at or below the parent ceiling",
+      );
+    }
+    const { runId } = this.allocateRunDir();
+    const capability = mintRunCapability(runId);
+    return this.beginDetached(
+      {
+        ...request,
+        runId,
+        callerGrant: cred.ceiling,
+        requestedGrant: requested,
+        parentRunId: cred.parentRunId,
+        childCredentialDigest: cred.digest,
+        capability,
+        nestingDepth: cred.depth,
+      },
+      projectPolicy,
+      capability,
+      deliver,
+    );
+  }
+
+  /** Shared detached-creation plumbing: durable creation + handoff, background execution. */
+  private beginDetached(
+    request: RunRequest,
+    projectPolicy: Grant | string,
+    capability: RunCapability,
+    deliver: (handoff: { runId: string; runCapability: string }) => Promise<void>,
+  ): Promise<{ runId: string; capabilityToken: string; completion: Promise<RunResult> }> {
+    const runId = request.runId!;
+    let resolveCreated!: () => void;
+    let rejectCreated!: (error: unknown) => void;
+    const created = new Promise<void>((resolve, reject) => {
+      resolveCreated = resolve;
+      rejectCreated = reject;
+    });
+    let delivered = false;
+    const onCreated = async (handoff: { runId: string; runCapability: string }): Promise<void> => {
+      await deliver(handoff);
+      delivered = true;
+      resolveCreated();
+    };
+    const completion = this.run({ ...request, onCreated }, projectPolicy);
+    // If the run settles or fails before the handoff is delivered, surface that to
+    // the creating caller as a refused creation (fail-closed) rather than hanging.
+    completion.then(
+      () => { if (!delivered) resolveCreated(); },
+      (error) => { if (!delivered) rejectCreated(error); },
+    );
+    return created.then(() => ({ runId, capabilityToken: capability.token, completion }));
+  }
+
+  /**
+   * Read a run's terminal outcome, authenticated by the run capability (spec 8.2/8.3).
+   * With `wait`, it awaits the background completion; otherwise it reads the durable
+   * report. The run capability is required and never recovered from the run id.
+   */
+  async result(
+    runId: string,
+    capabilityToken: string,
+    opts: { readonly wait?: boolean } = {},
+  ): Promise<{ status: RunStatus; value?: unknown; error?: string }> {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; result is refused",
+        "present the run capability delivered at run creation");
+    }
+    const completion = this.completions.get(runId);
+    if (opts.wait && completion) {
+      const result = await completion;
+      return { status: result.status, ...(result.value !== undefined ? { value: result.value } : {}),
+        ...(result.error ? { error: result.error } : {}) };
+    }
+    const report = readJsonIfPresent<DurableReport>(path.join(runDir(this.opts.workRoot, runId), "report.json"));
+    if (!report) {
+      if (completion) {
+        const result = await completion;
+        return { status: result.status, ...(result.value !== undefined ? { value: result.value } : {}),
+          ...(result.error ? { error: result.error } : {}) };
+      }
+      throw controlError("unknown-run", `no run ${runId} is known to this supervisor`, "start the run first");
+    }
+    return { status: report.status };
+  }
+
+  /**
+   * Register a trusted host integration's attested ceiling (spec 7.6). The ceiling is
+   * resolved at the receiver from this attestation, never from a request field. The
+   * `hostEvidence` is a non-secret reference to the attested principal/session.
+   */
+  registerHostIntegration(hostEvidence: string, ceiling: Grant): void {
+    if (!hostEvidence.trim()) throw controlError("invalid-host-evidence", "host evidence must be non-empty",
+      "supply the attested host principal/session reference");
+    this.hostCeilings.set(hostEvidence, ceiling);
+  }
+
+  /** Resolve the receiver-derived ceiling for an attested host integration (spec 7.6). */
+  resolveHostCeiling(hostEvidence: string | undefined): Grant | undefined {
+    if (!hostEvidence) return undefined;
+    return this.hostCeilings.get(hostEvidence);
+  }
+
+  /** Answer a suspended needs-input question (spec 9.3). */
+  answerQuestion(req: AnswerRequest): DecisionResult {
+    const result = this.decisionAuthority.answer(req);
+    this.afterDecision(req.runId);
+    return result;
+  }
+
+  /** Approve or deny a suspended approval gate (spec 9.3). */
+  decideGate(action: GateAction, req: Omit<AnswerRequest, "answer">): DecisionResult {
+    const result = this.decisionAuthority.decide(action, req);
+    this.afterDecision(req.runId);
+    return result;
+  }
+
+  /**
+   * Raise a policy approval gate on a run (spec 9.3), suspending its gated work until
+   * an authenticated human approves or denies. Returns the outcome promise.
+   */
+  raiseApprovalGate(runId: string, opId: string, gateId: string, evidence: unknown): Promise<"approved" | "denied"> {
+    const state = this.runs.get(runId);
+    if (!state) throw controlError("unknown-run", `no run ${runId}`, "start the run first");
+    const outcome = this.pendingDecisions.suspend({
+      runId, opId, revision: state.revision,
+      target: { kind: "approval-gate", gateId },
+      evidence: evidence as never, capabilityDigest: state.capability.digest,
+    });
+    state.observed.pending = this.pendingDecisions.pendingItem(opId);
+    return outcome.then((o) => {
+      this.afterDecision(runId);
+      return o.kind === "approved" ? "approved" : "denied";
+    });
+  }
+
+  /** The current pending item for a run (for the card and tests). */
+  pendingItemOf(runId: string): Pending | undefined {
+    return this.pendingDecisions.pendingFor(runId);
+  }
+
+  /** The resolved grant for a run (live state, else the durable report), for the IPC owner authority. */
+  runGrant(runId: string): Grant | undefined {
+    const state = this.runs.get(runId);
+    if (state) return state.resolvedGrant;
+    return readJsonIfPresent<DurableReport>(path.join(runDir(this.opts.workRoot, runId), "report.json"))?.resolvedGrant;
+  }
+
+  /** The fail-closed default grant when a run's resolved grant is not available. */
+  resolvedGrantFallback(): Grant {
+    return readOnlyGrant();
+  }
+
+  private afterDecision(runId: string): void {
+    const state = this.runs.get(runId);
+    if (state) state.observed.pending = this.pendingDecisions.pendingFor(runId);
+  }
+
+  /**
+   * Refuse a child credential that is already at the maximum nesting level, so a
+   * worker inside a `workflow()` child cannot reset the depth by presenting its own
+   * child credential to the authenticated child-creation route (spec 6.6, F22).
+   */
+  private assertChildDepth(cred: ChildCredential): void {
+    if (cred.depth > MAX_NESTING_DEPTH) {
+      throw controlError(
+        "nesting-depth-exceeded",
+        "the child credential is at the maximum nesting level; a grandchild is refused " +
+          "(the authenticated child-creation routes cannot reset the nesting depth)",
+        "run deeper work within the existing child rather than creating a grandchild",
+      );
+    }
+  }
+
+  private async recordLifecycle(state: RunState, lifecycle: RunLifecycle): Promise<void> {
+    try {
+      await this.registryWriter.record(state.runId, state.entrypoint, lifecycle, state.lockOwner);
+    } catch {
+      /* discovery metadata is best-effort; a write failure never fails the run */
+    }
   }
 
   /**
@@ -1552,7 +2231,7 @@ export class Supervisor {
     if (!parent) {
       throw controlError("unknown-run", `no run ${parentRunId}`, "start the parent run first");
     }
-    const cred = mintChildCredential(parentRunId, parent.resolvedGrant);
+    const cred = mintChildCredential(parentRunId, parent.resolvedGrant, parent.nestingDepth + 1);
     this.credentials.registerChildCredential(cred);
     this.childCredentialsByRun.set(parentRunId, cred);
     return cred;
@@ -1579,6 +2258,7 @@ export class Supervisor {
         "present the parent-bound child credential injected into the worker environment",
       );
     }
+    this.assertChildDepth(cred);
     const requested = request.requestedGrant ?? cred.ceiling;
     if (raisesAbove(requested, cred.ceiling)) {
       throw controlError(
@@ -1595,6 +2275,9 @@ export class Supervisor {
         requestedGrant: requested,
         parentRunId: cred.parentRunId,
         childCredentialDigest: cred.digest,
+        // The child runs AT the credential's depth, so ITS child credential is one
+        // deeper and the authenticated route cannot reset the nesting depth (F22).
+        nestingDepth: cred.depth,
       },
       projectPolicy,
     );
@@ -1695,32 +2378,6 @@ function navigatorCpus(): number {
     return os.cpus().length || 4;
   } catch {
     return 4;
-  }
-}
-
-/** A simple counting semaphore enforcing the concurrency cap. */
-class Semaphore {
-  private available: number;
-  private readonly waiters: (() => void)[] = [];
-
-  constructor(capacity: number) {
-    this.available = Math.max(1, capacity);
-  }
-
-  async acquire(): Promise<() => void> {
-    if (this.available > 0) {
-      this.available -= 1;
-      return () => this.release();
-    }
-    await new Promise<void>((resolve) => this.waiters.push(resolve));
-    this.available -= 1;
-    return () => this.release();
-  }
-
-  private release(): void {
-    this.available += 1;
-    const next = this.waiters.shift();
-    if (next) next();
   }
 }
 

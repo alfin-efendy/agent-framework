@@ -412,3 +412,43 @@ export type {
 
 export { RealPiTransport, RealCopilotTransport } from "./drivers/tool-wire.ts";
 export { RealAgyTransport, RealCodexTransport } from "./drivers/native-wire.ts";
+
+// --- Wave 4 surfaces (W4-INT composes them; feature tasks own the sources) -----
+//
+// The detached supervisor's control surface, the full MCP family, routing and the
+// production composition root. These are the symbols the daemon wires together;
+// the detached creation surface (`createDetachedRun` / `createDetachedChild`), the
+// host-integration ceiling (`registerHostIntegration` / `resolveHostCeiling`) and
+// the Answer/Approve decision operations live on the exported `Supervisor` class.
+
+// Scheduler: concurrency floor/ceiling + per-run and per-tree agent caps (spec 6.6).
+export { Scheduler, computeConcurrency, AgentCapExceeded, SchedulerAborted } from "./supervisor/scheduler.ts";
+export type { AgentCapScope, SchedulerOptions } from "./supervisor/scheduler.ts";
+
+// The cross-run admission owner keyed by the shared turn identity (spec 6.2/6.6).
+export { AdmissionOwner } from "./supervisor/admission-owner.ts";
+export type { StandaloneTurn, WorkflowCompatibleTurn, TurnConfig } from "./supervisor/admission-owner.ts";
+
+// Persisted needs-input / approval decisions and the authenticated human authority (spec 9.3).
+export { PendingDecisions } from "./supervisor/needs-input.ts";
+export type { DecisionOutcome, DecisionRefusal, ResolveResult, AnswerValidator, SuspendInput } from "./supervisor/needs-input.ts";
+export { DecisionAuthority } from "./supervisor/approval.ts";
+export type { AnswerRequest, GateAction, DecisionResult, VerifyRunCapability } from "./supervisor/approval.ts";
+
+// The run-registry writer + terminal-status → lifecycle mapping (spec 8.1).
+export { RegistryWriter, lifecycleOf } from "./supervisor/registry-writer.ts";
+export type { RunTerminalStatus } from "./supervisor/registry-writer.ts";
+
+// The authenticated IPC control server a detached client reaches the supervisor through (spec 8.1/8.3/8.4).
+export { SupervisorIpcServer } from "./supervisor/ipc-server.ts";
+
+// The full always-on `workflow` MCP family (spec 8.3), mounted through the registration contract.
+export { createSupervisorMcpFamily } from "./supervisor/mcp-handlers.ts";
+
+// Routing precedence split + conflict (spec 6.5).
+export { resolveRouting, RoutingConflictError } from "./supervisor/precedence.ts";
+export type { ResolvedRouting } from "./supervisor/precedence.ts";
+
+// The production composition root: the detached daemon (spec 8.1/8.4).
+export { createWorkflowDaemon, PRODUCTION_DRIVER_IDS } from "./daemon.ts";
+export type { WorkflowDaemon, WorkflowDaemonOptions } from "./daemon.ts";

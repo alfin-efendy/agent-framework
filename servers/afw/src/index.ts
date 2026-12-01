@@ -11,8 +11,10 @@ export {
   AfwServer,
   createAfwServer,
   SERVER_INFO,
+  WORKFLOW_FAMILY,
   type AfwServerOptions,
   type ControlChannelContext,
+  type CreationAuthority,
 } from "./app.ts";
 
 // The launch entry (also this package's `bin`).
@@ -61,15 +63,21 @@ export {
 // The controlled reachable loopback endpoint (G-C network probe).
 export { startLoopbackProbe, LOOPBACK_MARKER, type LoopbackProbe } from "./loopback.ts";
 
-// The registration/mounting contract, re-exported from `@afw/schemas` so a
-// consumer of the server imports the mount types from one place.
+// The registration/mounting + progress-notification contract, re-exported from
+// `@afw/schemas` so a consumer of the server imports the mount types from one
+// place. The full five-tool family (`SupervisorMcpRegistration` + the distinct
+// `childRunCreation`) is the Phase-1 contract the server mounts; the legacy pair
+// types remain re-exported for callers that still reference them.
+export { createSupervisorMcpMountPoint } from "@afw/schemas";
 export type {
   SupervisorHandlerName,
   SupervisorHandlerRequest,
   SupervisorHandlerResult,
   SupervisorMcpHandler,
-  LegacySupervisorMcpRegistration,
-  LegacySupervisorMcpMountPoint,
   SupervisorMcpRegistration,
   SupervisorMcpMountPoint,
+  SupervisorProgressNotification,
+  SupervisorProgressSink,
+  LegacySupervisorMcpRegistration,
+  LegacySupervisorMcpMountPoint,
 } from "@afw/schemas";

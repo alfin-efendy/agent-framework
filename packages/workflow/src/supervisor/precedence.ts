@@ -38,6 +38,47 @@ export interface ResolvedModelEffort {
   readonly effort: ResolvedField;
 }
 
+/** A typed refusal when an explicit harness conflicts with a qualified model (F23, spec 6.5). */
+export class RoutingConflictError extends Error {
+  readonly code = "routing-conflict";
+  constructor(readonly harness: string, readonly qualifier: string) {
+    super(
+      `the explicit harness "${harness}" conflicts with the model qualifier "${qualifier}"; ` +
+        `the routing is refused before dispatch rather than silently resolved`,
+    );
+    this.name = "RoutingConflictError";
+  }
+}
+
+/** A resolved route: the selected harness (if any) and the bare model (qualifier stripped). */
+export interface ResolvedRouting {
+  readonly harness: string | undefined;
+  readonly model: string | undefined;
+}
+
+/**
+ * Split a qualified model (`harness:model`) and reconcile it with an explicit
+ * harness selector (spec 6.5, fixtures F23/F24). A separate explicit harness MUST
+ * match the qualifier, else the routing is refused with `routing-conflict` before
+ * any dispatch. The returned `model` is the bare model (qualifier removed) so the
+ * wire controls carry the exact model id.
+ */
+export function resolveRouting(input: { harness?: string; model?: string }): ResolvedRouting {
+  const raw = input.model;
+  let qualifier: string | undefined;
+  let bareModel = raw;
+  if (typeof raw === "string" && raw.includes(":")) {
+    const idx = raw.indexOf(":");
+    qualifier = raw.slice(0, idx);
+    bareModel = raw.slice(idx + 1);
+  }
+  const harness = input.harness;
+  if (harness !== undefined && qualifier !== undefined && harness !== qualifier) {
+    throw new RoutingConflictError(harness, qualifier);
+  }
+  return { harness: harness ?? qualifier, model: bareModel };
+}
+
 function resolveField(
   inputs: PrecedenceInputs,
   pick: (p: Profile) => string | undefined,

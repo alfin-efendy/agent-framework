@@ -20,8 +20,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Implementation } from "@modelcontextprotocol/sdk/types.js";
 import { validate } from "@afw/schemas";
-import { assertOutcome, isErrorEnvelope, sha256, ContractRegistry, type Outcome } from "@afw/mcp-kit";
-import type { LegacySupervisorMcpRegistration } from "@afw/schemas";
+import { assertOutcome, isErrorEnvelope, sha256, ContractRegistry } from "@afw/mcp-kit";
 import {
   createAfwServer,
   AfwServer,
@@ -34,7 +33,6 @@ import {
   CLEAN_CATALOG,
   FAILING_CATALOG,
   LARGE_CATALOG,
-  fakeRegistration,
   readHeaderFixture,
   suiteDir,
 } from "./fixtures.ts";
@@ -354,160 +352,6 @@ describe("the non-secret MCP header is recorded, gated and bound to the work roo
       /work root/i,
     );
     expect(existsSync(plainOutside)).toBe(false);
-  });
-});
-
-describe("the supervisor handlers mount exactly and route scoped caller evidence", () => {
-  test("an authorized call reaches invoke with scoped caller evidence; a credentialless call is refused", async () => {
-    const { registration, calls, receivedEvidence } = fakeRegistration();
-    const app = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
-    app.mountPoint().mount(registration);
-
-    // A connection with no authenticated control-channel context presents no
-    // evidence; the handler refuses fail-closed.
-    const anonymous = await connect(app);
-    const { tools } = await anonymous.listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual([
-      "proof_catalog",
-      "proof_fail",
-      "proof_ping",
-      "workflow_run",
-      "workflow_status",
-    ]);
-    const refused = await callOutcome(anonymous, "workflow_run", { playbook: "proof/line-count" });
-    expect(refused.isError).toBe(true);
-    assertOutcome(refused.outcome);
-    expect((refused.outcome as { error: { code: string } }).error.code).toBe("afw_unauthorized");
-    expect(receivedEvidence).toContain("<none>");
-
-    // A connection bound to the control channel's scoped caller evidence reaches
-    // invoke WITH it (evidence travels in no header, argument or record).
-    const EVIDENCE = "run-cap-placeholder-abc123";
-    const authorized = await connect(app, { name: "afw-authorized-host", version: "1.0.0" }, {
-      callerEvidence: EVIDENCE,
-    });
-    const ok = await callOutcome(authorized, "workflow_run", { playbook: "proof/line-count" });
-    expect(ok.isError).toBe(false);
-    assertOutcome(ok.outcome);
-    expect((ok.outcome as { kind: string }).kind).toBe("evidence");
-    expect(receivedEvidence).toContain(EVIDENCE);
-    expect(calls).toContain("workflow_run:proof/line-count");
-
-    // The mount boundary validates arguments against the input schema.
-    const bad = await callOutcome(authorized, "workflow_run", {});
-    expect(bad.isError).toBe(true);
-    assertOutcome(bad.outcome);
-    expect((bad.outcome as { error: { code: string } }).error.code).toBe("afw_invalid_arguments");
-  });
-
-  test("a rejected incomplete mount leaves the prior tool list and dispatch intact", async () => {
-    const { registration } = fakeRegistration();
-    const app = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
-    const partial = {
-      handlers: { workflow_run: registration.handlers.workflow_run },
-    } as unknown as LegacySupervisorMcpRegistration;
-    expect(() => app.mount(partial)).toThrow(/workflow_status/);
-    // No half-mount: the handler is not installed and is not callable.
-    expect(app.hasHandler("workflow_run")).toBe(false);
-    const client = await connect(app);
-    const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual(["proof_catalog", "proof_fail", "proof_ping"]);
-    const bad = await callOutcome(client, "workflow_run", { playbook: "proof/line-count" });
-    expect(bad.isError).toBe(true);
-    expect((bad.outcome as { error: { code: string } }).error.code).toBe("afw_unknown_tool");
-  });
-
-  test("a mount with an unexpected extra handler key is rejected whole", () => {
-    const { registration } = fakeRegistration();
-    const app = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
-    const extra = {
-      handlers: { ...registration.handlers, workflow_extra: registration.handlers.workflow_run },
-    } as unknown as LegacySupervisorMcpRegistration;
-    expect(() => app.mount(extra)).toThrow(/exactly/);
-    expect(app.hasHandler("workflow_run")).toBe(false);
-  });
-
-  test("a mount whose handler omits its input schema is rejected (no unvalidated handler)", () => {
-    const { registration } = fakeRegistration();
-    const app = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
-    const broken = {
-      handlers: {
-        workflow_run: { ...registration.handlers.workflow_run, inputSchema: undefined },
-        workflow_status: registration.handlers.workflow_status,
-      },
-    } as unknown as LegacySupervisorMcpRegistration;
-    expect(() => app.mount(broken)).toThrow(/input schema/);
-    expect(app.hasHandler("workflow_run")).toBe(false);
-  });
-
-  test("a mounted handler's invalid outcome or exception becomes a value-free internal failure", async () => {
-    const trivialSchema = { type: "object", properties: {}, additionalProperties: false };
-    const riskyRegistration = (
-      runInvoke: () => Promise<{ outcome: Outcome }>,
-    ): LegacySupervisorMcpRegistration =>
-      ({
-        handlers: {
-          workflow_run: {
-            name: "workflow_run",
-            title: "Run a workflow",
-            description: "risky run",
-            inputSchema: trivialSchema,
-            invoke: runInvoke,
-          },
-          workflow_status: {
-            name: "workflow_status",
-            title: "Status",
-            description: "status",
-            inputSchema: trivialSchema,
-            async invoke() {
-              return {
-                outcome: { kind: "evidence", evidenceLevel: "unverified", hashes: [] } as Outcome,
-              };
-            },
-          },
-        },
-      }) as unknown as LegacySupervisorMcpRegistration;
-
-    // A handler that returns a failure with a blank remediation (bypassing the kit
-    // builders) must not be serialized as-is.
-    const blankRemediation = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
-    blankRemediation.mount(
-      riskyRegistration(async () => ({
-        outcome: {
-          kind: "failure",
-          error: { code: "x", message: "y", remediation: "   ", retriable: false },
-        } as unknown as Outcome,
-      })),
-    );
-    const c1 = await connect(blankRemediation);
-    const r1 = await callOutcome(c1, "workflow_run", {});
-    expect(r1.isError).toBe(true);
-    assertOutcome(r1.outcome);
-    expect((r1.outcome as { error: { code: string } }).error.code).toBe("afw_handler_internal_error");
-
-    // A handler that throws is caught and converted, not leaked as a protocol error.
-    const thrower = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
-    thrower.mount(
-      riskyRegistration(async () => {
-        throw new Error("boom with a secret-looking detail");
-      }),
-    );
-    const c2 = await connect(thrower);
-    const r2 = await callOutcome(c2, "workflow_run", {});
-    expect(r2.isError).toBe(true);
-    assertOutcome(r2.outcome);
-    expect((r2.outcome as { error: { code: string } }).error.code).toBe("afw_handler_internal_error");
-    expect(JSON.stringify(r2.outcome)).not.toContain("boom with a secret-looking detail");
-  });
-
-  test("the instructions grow to describe mounted supervisor handlers", async () => {
-    const { registration } = fakeRegistration();
-    const app = createAfwServer({ headerRecordPath: join(suiteDir(), "header.json") });
-    app.mount(registration);
-    const client = await connect(app);
-    const instructions = client.getInstructions() ?? "";
-    expect(instructions).toContain("workflow_run");
-    expect(instructions).toContain("workflow_status");
   });
 });
 

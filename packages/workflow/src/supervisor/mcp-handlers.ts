@@ -18,13 +18,23 @@
 import { createHash } from "node:crypto";
 import { evidenceOutcome, failureOutcome, makeErrorEnvelope } from "@afw/mcp-kit";
 import type { JsonValue } from "@afw/mcp-kit";
+import { createSupervisorMcpMountPoint } from "@afw/schemas";
 import type {
+  Grant as SchemaGrant,
   SupervisorHandlerRequest,
   SupervisorHandlerResult,
+  SupervisorMcpHandler,
+  SupervisorMcpRegistration,
   LegacySupervisorMcpRegistration,
 } from "@afw/schemas";
 import type { Grant } from "../permissions/grant.ts";
 import { ControlError, type RunRequest, type Supervisor } from "./supervisor.ts";
+
+/** The schema-shaped grant (mutable arrays) and the supervisor grant (readonly) are
+ * structurally identical; one cast at the receiver aligns their type origins. */
+function asSupervisorGrant(grant: SchemaGrant): Grant {
+  return grant as unknown as Grant;
+}
 
 function failure(code: string, message: string, remediation: string): SupervisorHandlerResult {
   return {
@@ -161,4 +171,204 @@ export function createSupervisorRegistration(
 
 function hashString(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+// --- The full always-on `workflow` family (spec 8.3) ---------------------------
+//
+// Phase 1 mounts the five always-on tools plus the distinct child-creation endpoint
+// through the extended two-name registration contract. Run creation is a two-name
+// mount: `workflow_run` is the TOP-LEVEL creation path on the trusted control
+// channel (the ceiling is supplied by the authenticated receiver in
+// `request.creation.grant`, never from the request), and `childRunCreation` is the
+// child-only path a worker reaches with its parent-bound child credential. Only the
+// run id reaches model-visible content; the capability is delivered on the private
+// reply channel. `workflow_result { wait }` streams progress notifications.
+
+const RESULT_INPUT_SCHEMA = {
+  type: "object",
+  properties: { runId: { type: "string", minLength: 1 }, wait: { type: "boolean" } },
+  required: ["runId"],
+  additionalProperties: false,
+} as const;
+
+const GUIDE_INPUT_SCHEMA = {
+  type: "object",
+  properties: { topic: { type: "string" } },
+  additionalProperties: false,
+} as const;
+
+function evidence(value: JsonValue, level: "verified" | "unverified" = "verified"): SupervisorHandlerResult {
+  return {
+    outcome: evidenceOutcome({
+      evidenceLevel: level,
+      value,
+      hashes: [{ algo: "sha-256", value: hashString(JSON.stringify(value)) }],
+    }),
+  };
+}
+
+function runRequestFromArgs(args: Record<string, unknown>): Omit<RunRequest, "callerGrant" | "capability" | "onCreated"> {
+  return {
+    script: String(args["script"]),
+    scriptId: String(args["scriptId"]),
+    driverId: String(args["driverId"]),
+    args: args["args"],
+    ...(args["requestedGrant"] ? { requestedGrant: args["requestedGrant"] as Grant } : {}),
+  };
+}
+
+/**
+ * Build the full `workflow` family registration (spec 8.3), validated and frozen by
+ * the shared mount point. `projectPolicy` is read by the supervisor, never from a
+ * request. The returned registration carries the five control handlers plus the
+ * distinct child-creation handler.
+ */
+export function createSupervisorMcpFamily(
+  supervisor: Supervisor,
+  projectPolicy: Grant | string,
+): SupervisorMcpRegistration {
+  const topLevelRun: SupervisorMcpHandler = {
+    name: "workflow_run",
+    creationScope: "top-level",
+    title: "Start a top-level workflow run",
+    description:
+      "Start a top-level run on the trusted control channel. The ceiling is derived " +
+      "at the receiver; the run id is returned and the capability is delivered privately.",
+    inputSchema: RUN_INPUT_SCHEMA,
+    invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if (!request.creation || request.creation.scope !== "top-level") {
+        return failure("unauthorized", "a top-level run requires an authenticated creation route",
+          "create the run on the trusted control channel");
+      }
+      try {
+        const created = await supervisor.createDetachedRun(
+          runRequestFromArgs((request.args ?? {}) as Record<string, unknown>),
+          projectPolicy,
+          {
+            ceiling: asSupervisorGrant(request.creation.grant),
+            deliver: (handoff) => request.creation!.privateReply.deliver({ runId: handoff.runId, runCapability: handoff.runCapability }),
+          },
+        );
+        // Only the run id reaches model-visible tool content (spec 8.3).
+        return evidence({ runId: created.runId }, "unverified");
+      } catch (err) {
+        return err instanceof ControlError
+          ? { outcome: failureOutcome(err.envelope) }
+          : failure("run-failed", `the run could not be started: ${String(err)}`, "inspect the supervisor and retry");
+      }
+    },
+  };
+
+  const childRunCreation: SupervisorMcpHandler = {
+    name: "workflow_run",
+    creationScope: "child",
+    title: "Start a child workflow run",
+    description:
+      "Start a parent-bound child run. The worker presents its run-scoped child " +
+      "credential; a credential-less request is never a fresh top-level caller.",
+    inputSchema: RUN_INPUT_SCHEMA,
+    invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if (!request.creation || request.creation.scope !== "child") {
+        return failure("unauthorized", "child creation requires the child-only route",
+          "present the parent-bound child credential");
+      }
+      try {
+        const created = await supervisor.createDetachedChild(
+          request.callerEvidence,
+          runRequestFromArgs((request.args ?? {}) as Record<string, unknown>),
+          projectPolicy,
+          (handoff) => request.creation!.privateReply.deliver({ runId: handoff.runId, runCapability: handoff.runCapability }),
+        );
+        return evidence({ runId: created.runId }, "unverified");
+      } catch (err) {
+        return err instanceof ControlError
+          ? { outcome: failureOutcome(err.envelope) }
+          : failure("run-failed", `the child run could not be started: ${String(err)}`, "inspect the supervisor and retry");
+      }
+    },
+  };
+
+  const status: SupervisorMcpHandler = {
+    name: "workflow_status",
+    title: "Read a workflow run's progress card",
+    description: "Return the progress card for a run, authenticated by the run capability.",
+    inputSchema: STATUS_INPUT_SCHEMA,
+    invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if (!request.callerEvidence) return failure("unauthorized", "status requires the run capability", "present the run capability");
+      try {
+        const runId = String((request.args as { runId: unknown }).runId);
+        return evidence(supervisor.status(runId, request.callerEvidence) as unknown as JsonValue);
+      } catch (err) {
+        return err instanceof ControlError ? { outcome: failureOutcome(err.envelope) }
+          : failure("status-failed", `status could not be read: ${String(err)}`, "verify the run id and capability");
+      }
+    },
+  };
+
+  const result: SupervisorMcpHandler = {
+    name: "workflow_result",
+    emitsProgress: true,
+    title: "Read a workflow run's result",
+    description: "Return a run's result, authenticated by the run capability; with wait, stream progress then the final result.",
+    inputSchema: RESULT_INPUT_SCHEMA,
+    invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if (!request.callerEvidence) return failure("unauthorized", "result requires the run capability", "present the run capability");
+      const args = (request.args ?? {}) as { runId: unknown; wait?: unknown };
+      const runId = String(args.runId);
+      const wait = args.wait === true;
+      try {
+        if (wait && request.onProgress) {
+          try { request.onProgress({ runId, card: supervisor.status(runId, request.callerEvidence) }); }
+          catch { /* progress is best-effort */ }
+        }
+        const outcome = await supervisor.result(runId, request.callerEvidence, { wait });
+        return evidence(outcome as unknown as JsonValue, outcome.status === "completed" ? "verified" : "unverified");
+      } catch (err) {
+        return err instanceof ControlError ? { outcome: failureOutcome(err.envelope) }
+          : failure("result-failed", `the result could not be read: ${String(err)}`, "verify the run id and capability");
+      }
+    },
+  };
+
+  const stop: SupervisorMcpHandler = {
+    name: "workflow_stop",
+    title: "Stop a workflow run",
+    description: "Request cancellation of a run, authenticated by the run capability.",
+    inputSchema: STATUS_INPUT_SCHEMA,
+    invoke: async (request): Promise<SupervisorHandlerResult> => {
+      if (!request.callerEvidence) return failure("unauthorized", "stop requires the run capability", "present the run capability");
+      try {
+        const runId = String((request.args as { runId: unknown }).runId);
+        return evidence(await supervisor.stop(runId, request.callerEvidence));
+      } catch (err) {
+        return err instanceof ControlError ? { outcome: failureOutcome(err.envelope) }
+          : failure("stop-failed", `stop could not be requested: ${String(err)}`, "verify the run id and capability");
+      }
+    },
+  };
+
+  const guide: SupervisorMcpHandler = {
+    name: "workflow_guide",
+    title: "Workflow family guidance",
+    description: "Return the catalog/instruction guidance for the workflow family.",
+    inputSchema: GUIDE_INPUT_SCHEMA,
+    invoke: async (): Promise<SupervisorHandlerResult> =>
+      evidence({
+        family: ["workflow_run", "workflow_status", "workflow_result", "workflow_stop", "workflow_guide"],
+        note: "Create a run with workflow_run; read progress with workflow_status; read the result with workflow_result { wait }; stop with workflow_stop.",
+      }),
+  };
+
+  let published: SupervisorMcpRegistration | undefined;
+  createSupervisorMcpMountPoint((registration) => { published = registration; }).mount({
+    handlers: {
+      workflow_run: topLevelRun,
+      workflow_status: status,
+      workflow_result: result,
+      workflow_stop: stop,
+      workflow_guide: guide,
+    },
+    childRunCreation,
+  });
+  return published!;
 }

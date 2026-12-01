@@ -10,19 +10,85 @@
 
 import { FakeDriver } from "../../workflow/src/drivers/fake.ts";
 import { randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
   ClaudeCliDriver,
   AcpGenericDriver,
   RealGitRunner,
   RealClaudeTransport,
+  RunRegistry,
   digestToken,
   type Grant,
 } from "@afw/workflow";
 import { bootstrapEnv, repoRoot } from "../../../scripts/env-bootstrap.ts";
 import { Cli, CONTROL_SETUP_GUIDANCE } from "./runner.ts";
 import { OpenCodeAcpTransport } from "./acp-transport.ts";
+import {
+  DefaultDoctorInventory,
+  type DoctorFs,
+  type DoctorInventory,
+  type HarnessDescriptor,
+  type VersionProbe,
+} from "./doctor.ts";
+
+/** The target harnesses doctor inventories, keyed by driver id (program design 10). */
+const DOCTOR_HARNESS_IDS = [
+  "claude-cli",
+  "codex",
+  "agy",
+  "opencode",
+  "hermes",
+  "pi",
+  "copilot",
+  "acp-generic",
+] as const;
+
+/**
+ * Build the read-only doctor inventory. Harness homes are the per-harness isolated
+ * homes under the work root (BYOK). The inventory records only where a credential
+ * COMES FROM (the presence of a config indicator), never the secret — the declared
+ * credential paths are passed in solely so the file-access discipline keeps away
+ * from them; they are never opened.
+ */
+function buildDoctorInventory(homesRoot: string): DoctorInventory {
+  const fs: DoctorFs = {
+    exists: (p) => existsSync(p),
+    // The default inventory never calls readText on a credential path; provided for completeness.
+    readText: (p) => readFileSync(p, "utf8"),
+    list: (p) => {
+      try {
+        return readdirSync(p);
+      } catch {
+        return [];
+      }
+    },
+  };
+  const version: VersionProbe = (executable) => {
+    try {
+      const result = Bun.spawnSync([executable, "--version"], { stdout: "pipe", stderr: "ignore" });
+      if (result.exitCode !== 0) return undefined;
+      const line = result.stdout.toString().trim().split("\n")[0]?.trim();
+      return line || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const harnesses: HarnessDescriptor[] = DOCTOR_HARNESS_IDS.map((id) => {
+    const home = path.join(homesRoot, id);
+    return {
+      id,
+      executable: id === "claude-cli" ? "claude" : id === "acp-generic" ? "opencode" : id,
+      home,
+      // The source indicator is a non-secret config marker; the credential store is
+      // listed only so the inventory keeps away from it (it is never opened or statted).
+      transports: [{ transport: "default", sourceConfigPath: path.join(home, "config.json") }],
+      credentialPaths: [path.join(home, "auth"), path.join(home, "credentials.json")],
+      pluginsDir: path.join(home, "plugins"),
+    };
+  });
+  return new DefaultDoctorInventory({ harnesses, fs, version, env: process.env });
+}
 
 /** Load the operator-provisioned verifier from trusted repository metadata. */
 function readControlCredentialDigest(verifier: string): string | undefined {
@@ -106,6 +172,15 @@ async function main(): Promise<void> {
     sourceDir: path.join(root, "plugins", "afw"),
     targetsDir: path.join(root, "targets"),
     tempDir: env.dirs.tmp,
+    // Read-only inventory (`afw doctor`) and run-ownership-protocol collection
+    // (`afw gc`): neither needs the detached daemon. The detached-supervisor IPC
+    // dialer that reroutes run/status/result/stop/resume/answer/approve/watch over
+    // authenticated IPC is injected by the wave-4 integration composition root
+    // (the daemon + its OS-local control transport); until it is wired here the
+    // control verbs use the retained in-process path.
+    gcRegistry: new RunRegistry(env.workRoot),
+    retentionMs: Number(process.env.AFW_GC_RETENTION_MS ?? 14 * 24 * 60 * 60 * 1000),
+    doctorInventory: buildDoctorInventory(env.dirs.homes),
   });
   const result = await cli.exec(argv, credential);
   process.exit(result.code);

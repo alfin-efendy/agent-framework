@@ -46,12 +46,19 @@ export interface ChildCredential {
   readonly ceiling: Grant;
   readonly token: string;
   readonly digest: string;
+  /**
+   * The nesting depth the credential authorizes creating AT (1 for a top-level
+   * parent's child). A credential whose depth exceeds the one-nesting-level limit
+   * is refused at the child-creation route, so the authenticated routes cannot
+   * reset the nesting depth (spec 6.6, 8.3, fixture F22).
+   */
+  readonly depth: number;
 }
 
-/** Mint a child credential bound to the parent run and the worker's ceiling. */
-export function mintChildCredential(parentRunId: string, ceiling: Grant): ChildCredential {
+/** Mint a child credential bound to the parent run, ceiling and nesting depth. */
+export function mintChildCredential(parentRunId: string, ceiling: Grant, depth = 1): ChildCredential {
   const token = randomBytes(32).toString("hex");
-  return { parentRunId, ceiling, token, digest: digestToken(token) };
+  return { parentRunId, ceiling, token, digest: digestToken(token), depth };
 }
 
 /**

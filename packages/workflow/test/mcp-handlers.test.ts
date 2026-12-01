@@ -6,8 +6,12 @@
 
 import { describe, expect, test } from "bun:test";
 import { validate } from "@afw/schemas";
+import type { Grant } from "@afw/schemas";
 import { makeHarness, workspaceWriteGrant, readOnlyGrant } from "./helpers.ts";
 import { createSupervisorRegistration } from "../src/index.ts";
+import { createSupervisorMcpFamily } from "../src/supervisor/mcp-handlers.ts";
+
+const WRITE = workspaceWriteGrant() as unknown as Grant;
 
 describe("supervisor MCP handlers", () => {
   test("the registration carries exactly workflow_run and workflow_status", () => {
@@ -91,5 +95,98 @@ describe("supervisor MCP handlers", () => {
     });
     expect(ok.outcome.kind).toBe("evidence");
     expect(validate("outcome", ok.outcome).ok).toBe(true);
+  });
+});
+
+describe("the full workflow family (spec 8.3)", () => {
+  test("the family mounts exactly the five tools plus a DISTINCT child-creation handler", () => {
+    const harness = makeHarness("fam-shape");
+    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
+    expect(Object.keys(family.handlers).sort()).toEqual(
+      ["workflow_guide", "workflow_result", "workflow_run", "workflow_status", "workflow_stop"]);
+    // workflow_run is the TOP-LEVEL path; childRunCreation is the distinct child path.
+    expect(family.handlers.workflow_run.creationScope).toBe("top-level");
+    expect(family.childRunCreation.creationScope).toBe("child");
+    expect(family.childRunCreation.invoke).not.toBe(family.handlers.workflow_run.invoke);
+    // Only workflow_result emits progress notifications.
+    expect(family.handlers.workflow_result.emitsProgress).toBe(true);
+    expect(family.handlers.workflow_run.emitsProgress ?? false).toBe(false);
+  });
+
+  test("workflow_run (top-level) delivers the capability privately and returns only the run id", async () => {
+    const harness = makeHarness("fam-run");
+    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
+    let handoff: { runId: string; runCapability: string } | undefined;
+    const res = await family.handlers.workflow_run.invoke({
+      name: "workflow_run",
+      args: { script: "async function run(){ return 1; }", scriptId: "top", driverId: "fake" },
+      creation: { scope: "top-level", grant: WRITE, privateReply: { deliver: async (p) => { handoff = p; } } },
+    });
+    expect(res.outcome.kind).toBe("evidence");
+    expect(validate("outcome", res.outcome).ok).toBe(true);
+    const value = res.outcome.kind === "evidence" ? res.outcome.value as { runId?: string } : {};
+    expect(typeof value.runId).toBe("string");
+    // Only the run id reaches model-visible content; the capability went to the private channel.
+    expect(Object.keys(value)).toEqual(["runId"]);
+    expect(handoff?.runId).toBe(value.runId);
+    expect(typeof handoff?.runCapability).toBe("string");
+    expect(JSON.stringify(res.outcome)).not.toContain(handoff!.runCapability);
+  });
+
+  test("workflow_result { wait } streams a progress notification then returns the final result", async () => {
+    const harness = makeHarness("fam-result");
+    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
+    let handoff: { runId: string; runCapability: string } | undefined;
+    await family.handlers.workflow_run.invoke({
+      name: "workflow_run",
+      args: { script: "async function run(){ return { ok: true }; }", scriptId: "r", driverId: "fake" },
+      creation: { scope: "top-level", grant: WRITE, privateReply: { deliver: async (p) => { handoff = p; } } },
+    });
+    const notes: unknown[] = [];
+    const res = await family.handlers.workflow_result.invoke({
+      name: "workflow_result",
+      args: { runId: handoff!.runId, wait: true },
+      callerEvidence: handoff!.runCapability,
+      onProgress: (note) => notes.push(note),
+    });
+    expect(res.outcome.kind).toBe("evidence");
+    expect(notes.length).toBeGreaterThan(0); // progress streamed before the result
+    const value = res.outcome.kind === "evidence" ? res.outcome.value as { status?: string; value?: unknown } : {};
+    expect(value.status).toBe("completed");
+    expect(value.value).toEqual({ ok: true });
+  });
+
+  test("workflow_status and workflow_stop require the run capability (no evidence → refused)", async () => {
+    const harness = makeHarness("fam-auth");
+    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
+    let handoff: { runId: string; runCapability: string } | undefined;
+    await family.handlers.workflow_run.invoke({
+      name: "workflow_run",
+      args: { script: "async function run(){ return 1; }", scriptId: "a", driverId: "fake" },
+      creation: { scope: "top-level", grant: WRITE, privateReply: { deliver: async (p) => { handoff = p; } } },
+    });
+    // No caller evidence: refused (the run id alone is not authority).
+    const refused = await family.handlers.workflow_status.invoke({ name: "workflow_status", args: { runId: handoff!.runId } });
+    expect(refused.outcome.kind).toBe("failure");
+    // With the transferred capability: allowed.
+    const ok = await family.handlers.workflow_status.invoke({
+      name: "workflow_status", args: { runId: handoff!.runId }, callerEvidence: handoff!.runCapability });
+    expect(ok.outcome.kind).toBe("evidence");
+    const stop = await family.handlers.workflow_stop.invoke({
+      name: "workflow_stop", args: { runId: handoff!.runId }, callerEvidence: handoff!.runCapability });
+    expect(stop.outcome.kind).toBe("evidence");
+  });
+
+  test("the child-creation handler rejects a credential-less request (fail closed)", async () => {
+    const harness = makeHarness("fam-child");
+    const family = createSupervisorMcpFamily(harness.supervisor, workspaceWriteGrant());
+    const res = await family.childRunCreation.invoke({
+      name: "workflow_run",
+      args: { script: "async function run(){ return 1; }", scriptId: "c", driverId: "fake" },
+      creation: { scope: "child", grant: WRITE, privateReply: { deliver: async () => {} } },
+      // no callerEvidence (child credential)
+    });
+    expect(res.outcome.kind).toBe("failure");
+    expect(validate("outcome", res.outcome).ok).toBe(true);
   });
 });
