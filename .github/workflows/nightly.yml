@@ -1,26 +1,43 @@
 name: Nightly real-harness acceptance
 
-# The authenticated, paid real-harness exit gate (G-A..G-E) and the harness-dependent
-# loader conformance run ONLY on the designated self-hosted Windows runner, never in
-# hosted CI by default. They need harness logins / API keys in isolated homes and
-# AFW_WORK_ROOT on an external drive, and the gate result is recorded with evidence
-# level `local-verified` (open question OQ1).
+# The Phase-1 exit gate (GATE-1..GATE-3) runs ONLY on the designated self-hosted
+# Windows runner, never in hosted CI by default. It needs harness logins / API keys in
+# isolated homes (bring-your-own), AFW_WORK_ROOT on an external drive, and the Linux
+# GATE-1 fixture evidence that hosted CI recorded for the SAME revision. It is invoked
+# once (the initial review stage) and writes the unsigned candidate report; the operator
+# signs it off later with the independent review (`--finalize <candidate> --review
+# <receipt>`, the finalize stage), which does not run here. The candidate is uploaded
+# for exit 0, 1 and 3 alike. Paid probes stay withheld (exit 3,
+# `operator.live-spend-consent`) unless the operator grants consent on the runner. The
+# Phase-0 proof (the capability probe and G-A..G-E) stays runnable on demand: dispatch
+# this workflow with phase 0.
 on:
   schedule:
     - cron: "0 7 * * *"
   workflow_dispatch:
+    inputs:
+      phase:
+        description: "Exit gate to run: 1 = Phase-1 GATE-1..GATE-3 (default), 0 = Phase-0 capability probe + G-A..G-E"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
 
 permissions:
   contents: read
 
 jobs:
-  acceptance:
-    name: real-harness acceptance + gate
+  gate:
+    name: phase-1 exit gate (GATE-1..GATE-3)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.phase != '0' }}
     # The designated self-hosted Windows runner (labels, not a machine path). The
     # runner supplies AFW_WORK_ROOT as a repository/organization variable pointing at
     # an external drive; no machine-specific absolute path is committed here. `vars.*`
     # (unlike `runner.*`) is available in job-level env.
     runs-on: [self-hosted, windows, afw-gate]
+    permissions:
+      contents: read
+      # Read the GATE-1 artifact of the CI run for this revision.
+      actions: read
     env:
       AFW_WORK_ROOT: ${{ vars.AFW_WORK_ROOT }}
     steps:
@@ -37,6 +54,121 @@ jobs:
         # writable, off the system drive, verifiable volume, outside the repo) and
         # writes AFW_WORK_ROOT, BUN_INSTALL_CACHE_DIR, TMPDIR, TEMP and TMP to
         # $GITHUB_ENV for every later step. It fails closed if the variable is unset.
+        run: bun run scripts/env-bootstrap-cli.ts --github-env
+
+      - name: Install dependencies (frozen)
+        run: bun ci
+
+      - name: Fetch the Linux GATE-1 evidence CI recorded for this revision
+        # The CI run of ci.yml for the SAME commit uploads `gate1-evidence-linux`. The
+        # gate verifies the file itself (platform linux, the Windows run's revision,
+        # one passing row per fixture id, the recomputed digest). A missing file is
+        # never `unsupported`: it fails GATE-1, so this step only reports why.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dest="${AFW_WORK_ROOT//\\//}/suites/gate1/linux-${GITHUB_SHA}"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          echo "AFW_LINUX_EVIDENCE=$dest/evidence.json" >> "$GITHUB_ENV"
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::warning::the gh CLI is not installed on the runner; the Linux GATE-1 evidence cannot be fetched (GATE-1 fails)"
+            exit 0
+          fi
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
+          if [ -z "$run_id" ]; then
+            echo "::warning::no completed ci.yml run for $GITHUB_SHA; the Linux GATE-1 evidence is missing (GATE-1 fails)"
+            exit 0
+          fi
+          if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name gate1-evidence-linux --dir "$dest"; then
+            echo "fetched gate1-evidence-linux from CI run $run_id for $GITHUB_SHA"
+          else
+            echo "::warning::CI run $run_id carries no gate1-evidence-linux artifact; GATE-1 fails"
+          fi
+
+      - name: Phase-1 exit gate, invoked once (writes the unsigned candidate)
+        # The initial pass (no review supplied) exits with the gate runner's exit object:
+        # 3 when nothing fails and a gate is withheld for a named prerequisite; 1 when a
+        # gate fails OR all three pass and the candidate awaits the independent review
+        # (only `--finalize` with an accepted review exits 0, and only finalize can add
+        # the `review.third-family-unavailable` prerequisite); 2 when structural (nothing
+        # written). The candidate is uploaded below for every exit but 2.
+        id: gate
+        shell: bash
+        run: |
+          set -uo pipefail
+          touch "${RUNNER_TEMP//\\//}/afw-gate-started"
+          code=0
+          bun run gate --linux-evidence "$AFW_LINUX_EVIDENCE" || code=$?
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            0) echo "the exit gate passed with an accepted review" ;;
+            1) echo "exit 1: a gate failed, or all three pass and the unsigned candidate awaits the independent review" ;;
+            2) echo "exit 2: structural failure; no candidate is written" ;;
+            3) echo "exit 3: withheld; an unsupported leg names its prerequisite; the candidate is still uploaded" ;;
+            *) echo "unexpected exit $code" ;;
+          esac
+          exit "$code"
+
+      - name: Collect the gate report, else the unsigned candidate written by this run
+        id: collect
+        if: ${{ always() && steps.gate.outcome != 'skipped' && steps.gate.outcome != 'cancelled' }}
+        shell: bash
+        env:
+          GATE_EXIT: ${{ steps.gate.outputs.exit }}
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP//\\//}/afw-gate-upload"
+          marker="${RUNNER_TEMP//\\//}/afw-gate-started"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          if [ -f gate-report.json ]; then
+            cp gate-report.json "$stage/"
+            echo "collected the signed gate-report.json"
+          else
+            candidates="${AFW_WORK_ROOT//\\//}/suites/gate"
+            if [ -d "$candidates" ] && [ -f "$marker" ]; then
+              (cd "$candidates" && find . -type f -newer "$marker" -exec cp --parents {} "$stage/" \;)
+            fi
+            echo "no gate-report.json; collected the unsigned candidate and its evidence bundle"
+          fi
+          if [ -z "$(ls -A "$stage")" ]; then
+            if [ "${GATE_EXIT:-}" = "2" ]; then
+              echo "structural failure (exit 2): the gate writes no report or candidate"
+              exit 0
+            fi
+            echo "the gate exited ${GATE_EXIT:-unknown} but wrote neither gate-report.json nor a candidate"
+            exit 1
+          fi
+          echo "stage=$stage" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the gate report or the unsigned candidate (exit 3 is not an upload failure)
+        if: ${{ always() && steps.collect.outcome == 'success' && steps.collect.outputs.stage != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gate-report-${{ github.sha }}
+          path: ${{ steps.collect.outputs.stage }}
+          if-no-files-found: error
+
+  phase0:
+    name: phase-0 proof on demand (capability probe + G-A..G-E)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.phase == '0' }}
+    runs-on: [self-hosted, windows, afw-gate]
+    env:
+      AFW_WORK_ROOT: ${{ vars.AFW_WORK_ROOT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.1
+
+      - name: Resolve and export the work-root / cache / temp contract
         run: bun run scripts/env-bootstrap-cli.ts --github-env
 
       - name: Install dependencies (frozen)
@@ -59,21 +191,21 @@ jobs:
         # into isolated harness homes and drives the scripted offline provider.
         run: bun run gate:loader
 
-      - name: Full exit gate (G-A..G-E) with the independent verification record
-        # Invoked ONCE for the nightly run; `gate` reuses the acceptance runner, so
+      - name: Phase-0 exit gate (G-A..G-E) with the independent verification record
+        # Invoked ONCE for this run; the Phase-0 gate reuses the acceptance runner, so
         # the five checks are not run twice.
         id: gate
-        run: bun run gate
+        run: bun run gate --phase 0
 
-      - name: Upload the gate report (required when the gate executed)
+      - name: Upload the Phase-0 gate report (required when the gate executed)
         if: ${{ always() && steps.gate.outcome != 'skipped' && steps.gate.outcome != 'cancelled' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: gate-report
+          name: gate-report-phase-0
           path: gate-report.json
           if-no-files-found: error
 
-      - name: Require the gate report to exist when the gate executed
+      - name: Require the Phase-0 gate report to exist when the gate executed
         if: ${{ always() && steps.gate.outcome != 'skipped' && steps.gate.outcome != 'cancelled' }}
         shell: bash
         run: |

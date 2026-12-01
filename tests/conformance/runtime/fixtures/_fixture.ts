@@ -9,7 +9,17 @@
 // modules. `defineFixture` is the declarative builder; a row with multiple
 // good/bad references passes arrays. Each row names the subject-index entry
 // (section 5.A–5.L) it exercises.
+//
+// The two self-test controls are reported SEPARATELY (spec section 15: each
+// platform must pass both controls). Every self-test evaluation decides both
+// controls on their own evidence — `acceptedGood` (every known-good reference is
+// accepted) and `rejectedBad` (every known-bad reference is rejected) — before it
+// throws on the first failure, and records them into the observation scope the
+// runner opens around a row (`observeSelfTestControls`). The scope follows the
+// async call chain, so a row that wraps another row's `check()` (as F13 does) is
+// still observed, and a row whose self-test never ran reports neither control.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fail } from "./_assert.ts";
 
 /** The subject-index sections of spec 5.A–5.L. */
@@ -30,11 +40,62 @@ export const SUBJECTS = {
 
 export type SubjectId = keyof typeof SUBJECTS;
 
-/** The outcome of running a fixture's self-test (the good/bad reference counts). */
-export interface SelfTestReport {
+/** The two self-test controls of one row, each decided on its own evidence. */
+export interface SelfTestControls {
+  /** At least one known-good reference exists and the guarantee accepted every one. */
+  readonly acceptedGood: boolean;
+  /** At least one known-bad reference exists and the guarantee rejected every one. */
+  readonly rejectedBad: boolean;
+}
+
+/** The outcome of running a fixture's self-test (the good/bad reference counts and both controls). */
+export interface SelfTestReport extends SelfTestControls {
   readonly id: string;
   readonly goodCount: number;
   readonly badCount: number;
+}
+
+/** One recorded self-test evaluation: the row it belongs to and its two controls. */
+export interface ControlObservation extends SelfTestControls {
+  readonly id: string;
+}
+
+const observationScope = new AsyncLocalStorage<ControlObservation[]>();
+
+function recordControls(observation: ControlObservation): void {
+  observationScope.getStore()?.push(observation);
+}
+
+/** The settled outcome of a row run inside an observation scope. */
+export type ObservedRun<T> =
+  | { readonly ok: true; readonly value: T; readonly controls: SelfTestControls }
+  | { readonly ok: false; readonly error: unknown; readonly controls: SelfTestControls };
+
+/**
+ * The controls a row reports from its recorded evaluations: only the row's OWN
+ * evaluations count, a control holds only when it held in every evaluation, and a
+ * row whose self-test never ran reports neither control.
+ */
+export function controlsOf(id: string, observations: readonly ControlObservation[]): SelfTestControls {
+  const own = observations.filter((o) => o.id === id);
+  if (own.length === 0) return { acceptedGood: false, rejectedBad: false };
+  return { acceptedGood: own.every((o) => o.acceptedGood), rejectedBad: own.every((o) => o.rejectedBad) };
+}
+
+/**
+ * Run one row's `selfTest()` or `check()` inside a fresh observation scope and
+ * return its outcome together with the two controls its self-test reported. The
+ * controls are read when the work settles, so evaluations that land later (a row
+ * abandoned by a timeout) never change a reported result.
+ */
+export async function observeSelfTestControls<T>(id: string, work: () => Promise<T>): Promise<ObservedRun<T>> {
+  const observations: ControlObservation[] = [];
+  try {
+    const value = await observationScope.run(observations, work);
+    return { ok: true, value, controls: controlsOf(id, [...observations]) };
+  } catch (error) {
+    return { ok: false, error, controls: controlsOf(id, [...observations]) };
+  }
 }
 
 /** One row of the normative fixture table. */
@@ -75,23 +136,61 @@ function asArray<E>(value: OneOrMany<E>): readonly E[] {
   return Array.isArray(value) ? (value as readonly E[]) : [value as E];
 }
 
+/** One side of the self-test: its gathered references, or the error gathering them raised. */
+type Gathered<E> = { readonly refs: readonly E[] } | { readonly error: unknown };
+
+async function gatherSide<E>(source: () => Promise<OneOrMany<E>> | OneOrMany<E>): Promise<Gathered<E>> {
+  try {
+    return { refs: asArray(await source()) };
+  } catch (error) {
+    return { error };
+  }
+}
+
+/** The first failing reference of one control (a guarantee that throws decides nothing). */
+type Verdict = { readonly held: true } | { readonly held: false; readonly fault: () => never };
+
 /** Build a `Fixture` from a declarative specification. */
 export function defineFixture<E>(spec: FixtureSpec<E>): Fixture {
-  async function gather(): Promise<{ goods: readonly E[]; bads: readonly E[] }> {
-    const goods = asArray(await spec.good());
-    const bads = asArray(await spec.bad());
-    return { goods, bads };
+  /**
+   * Decide ONE control over its own references: `accept` is the verdict every
+   * reference must receive (true for the good side, false for the bad side). The
+   * control holds only with at least one reference and every verdict as required.
+   */
+  function control(side: Gathered<E>, accept: boolean, label: "good" | "bad"): Verdict {
+    if ("error" in side) return { held: false, fault: () => { throw side.error; } };
+    if (side.refs.length === 0) return { held: false, fault: () => fail(`${spec.id}: the self-test has no ${label} reference`) };
+    for (let i = 0; i < side.refs.length; i++) {
+      let accepted: boolean;
+      try {
+        accepted = spec.guarantee(side.refs[i]!);
+      } catch (error) {
+        return { held: false, fault: () => { throw error; } };
+      }
+      if (accepted !== accept) {
+        const message = accept ? `rejected a good reference (#${i})` : `accepted a bad reference (#${i})`;
+        return { held: false, fault: () => fail(`${spec.id}: the self-test ${message}`) };
+      }
+    }
+    return { held: true };
   }
 
-  function selfTest(goods: readonly E[], bads: readonly E[]): void {
-    if (goods.length === 0) fail(`${spec.id}: the self-test has no good reference`);
-    if (bads.length === 0) fail(`${spec.id}: the self-test has no bad reference`);
-    goods.forEach((good, i) => {
-      if (!spec.guarantee(good)) fail(`${spec.id}: the self-test rejected a good reference (#${i})`);
-    });
-    bads.forEach((bad, i) => {
-      if (spec.guarantee(bad)) fail(`${spec.id}: the self-test accepted a bad reference (#${i})`);
-    });
+  /**
+   * Gather both sides, decide both controls SEPARATELY, record them for the runner,
+   * and only then throw the first failure (the good side first, as before).
+   */
+  async function runSelfTest(): Promise<{ goods: readonly E[]; report: SelfTestReport }> {
+    const good = await gatherSide(spec.good);
+    const bad = await gatherSide(spec.bad);
+    const goodVerdict = control(good, true, "good");
+    const badVerdict = control(bad, false, "bad");
+    const controls = { acceptedGood: goodVerdict.held, rejectedBad: badVerdict.held };
+    recordControls({ id: spec.id, ...controls });
+    if (!goodVerdict.held) goodVerdict.fault();
+    if (!badVerdict.held) badVerdict.fault();
+    const goods = "refs" in good ? good.refs : [];
+    const badCount = "refs" in bad ? bad.refs.length : 0;
+    return { goods, report: { id: spec.id, goodCount: goods.length, badCount, ...controls } };
   }
 
   return {
@@ -99,13 +198,10 @@ export function defineFixture<E>(spec: FixtureSpec<E>): Fixture {
     subject: spec.subject,
     title: spec.title,
     async selfTest(): Promise<SelfTestReport> {
-      const { goods, bads } = await gather();
-      selfTest(goods, bads);
-      return { id: spec.id, goodCount: goods.length, badCount: bads.length };
+      return (await runSelfTest()).report;
     },
     async check(): Promise<void> {
-      const { goods, bads } = await gather();
-      selfTest(goods, bads); // the self-test runs FIRST (spec section 5)
+      const { goods } = await runSelfTest(); // the self-test runs FIRST (spec section 5)
       if (spec.expected) await spec.expected(goods);
     },
   };

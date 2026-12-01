@@ -4,9 +4,13 @@ name: CI
 # a skipped required workflow must leave the check pending, never green. Hosted
 # runners have no agent harnesses, so only the OFFLINE suites run here (schema,
 # mcp-kit, build unit tests, static checks, fake-driver runtime fixtures, catalog
-# byte-parity, replay) plus the one offline manifest validator that CAN be installed
-# on a hosted runner (`claude plugin validate`). The harness-dependent loader and
-# acceptance suites run on the self-hosted Windows nightly runner (nightly.yml).
+# byte-parity, replay, the gate-runner unit tests and the offline acceptance
+# self-tests) plus the one offline manifest validator that CAN be installed on a
+# hosted runner (`claude plugin validate`). Each leg also records GATE-1 — the
+# fixture table F1–F49 — as revision-bound fixture evidence and uploads it per
+# platform; the nightly exit gate fetches the Linux evidence of the same revision.
+# The harness-dependent loader, probe and cross-harness suites and the exit gate
+# itself run on the self-hosted Windows nightly runner (nightly.yml).
 on:
   push:
     branches: [main]
@@ -22,16 +26,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The matrix leg: offline Tier 0 static checks + offline Tier 1 package/conformance
-  # suites + the offline manifest validator, run with a frozen install on both
-  # platforms. There is no `runner.*` in job-level env (that context is not available
-  # there); the work root is resolved in an early step and written to $GITHUB_ENV.
+  # The matrix leg: the GATE-1 fixture evidence (recorded and uploaded per platform) +
+  # offline Tier 0 static checks + offline Tier 1 package/conformance/replay/gate-runner
+  # suites + the offline acceptance self-tests + the offline manifest validator, run
+  # with a frozen install on both platforms, each suite mandatory and fail-closed.
+  # There is no `runner.*` in job-level env (that context is not available there); the
+  # work root is resolved in an early step and written to $GITHUB_ENV.
   gate:
     name: gate (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
+        # Each leg's GATE-1 evidence platform (the gate report's gate1Evidence key).
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-latest
+            platform: linux
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -61,19 +73,43 @@ jobs:
       - name: Install dependencies (frozen)
         run: bun ci
 
+      - name: Resolve the GATE-1 evidence path (under the external work root, outside the tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "GATE1_EVIDENCE=${AFW_WORK_ROOT//\\//}/suites/gate1/evidence.json" >> "$GITHUB_ENV"
+
       - name: Run the offline mandatory suites (per-suite accounting)
         shell: bash
         run: |
           set -uo pipefail
           RESULTS="${RUNNER_TEMP//\\//}/afw-ci-results.txt"
           : > "$RESULTS"
+          # The offline acceptance self-tests (ACCEPTANCE_SELFTEST_FILES in
+          # tests/acceptance/lib/phase1.ts), run by explicit path: the CLI flag replaces
+          # the bunfig ignore list that keeps the paid suite out of a bare `bun test`.
+          SELFTEST_FILES=(
+            tests/acceptance/offline-selftest.test.ts
+            tests/acceptance/gate2-selftest.test.ts
+            tests/acceptance/dimensions-selftest.test.ts
+            tests/acceptance/gate3-selftest.test.ts
+            tests/acceptance/detached-selftest.test.ts
+          )
+          SELFTEST_ARGS=()
+          for f in "${SELFTEST_FILES[@]}"; do SELFTEST_ARGS+=("./$f"); done
+          # Every probe path must exist, else the suite is recorded as missing (never passed).
           run_suite () {
-            id="$1"; probe="$2"; shift 2
-            if [ ! -e "$probe" ]; then
-              echo "$id=unsupported" >> "$RESULTS"; echo "suite $id: MISSING path $probe"; return
-            fi
+            id="$1"; probes="$2"; shift 2
+            for probe in $probes; do
+              if [ ! -e "$probe" ]; then
+                echo "$id=unsupported" >> "$RESULTS"; echo "suite $id: MISSING path $probe"; return
+              fi
+            done
             if "$@"; then echo "$id=pass" >> "$RESULTS"; else echo "$id=fail" >> "$RESULTS"; fi
           }
+          # GATE-1 runs FIRST, on the pristine checkout: its evidence binds a clean tree at
+          # the CI-pinned revision, and the runner refuses it for any other HEAD.
+          run_suite gate1-evidence      tests/conformance/runtime/run.ts env AFW_GATE_REVISION="$GITHUB_SHA" bun run gate:fixtures --evidence-out "$GATE1_EVIDENCE"
           run_suite tier0               packages/checks            bun run ci:tier0
           run_suite schemas             packages/schemas           bun test packages/schemas
           run_suite mcp-kit             packages/mcp-kit           bun test packages/mcp-kit
@@ -84,7 +120,9 @@ jobs:
           run_suite workflow            packages/workflow          bun test packages/workflow
           run_suite conformance-runtime tests/conformance/runtime  bun test tests/conformance/runtime
           run_suite conformance-targets tests/conformance/targets  bun test tests/conformance/targets
-          run_suite replay             tests/replay                bun test tests/replay
+          run_suite replay              tests/replay               bun test tests/replay
+          run_suite gate-runner         tests/gate                 bun test tests/gate
+          run_suite acceptance-selftest "${SELFTEST_FILES[*]}"     bun test '--path-ignore-patterns=**/node_modules/**' "${SELFTEST_ARGS[@]}"
           echo "---- offline suite results ----"; cat "$RESULTS"
 
       - name: Provision and version-check the offline manifest validator, then validate the committed target
@@ -106,6 +144,16 @@ jobs:
           fi
           echo "---- validator result ----"; cat "$RESULTS"
 
+      - name: Upload this platform's GATE-1 fixture evidence
+        # Uploaded even when a suite failed; a missing file (refused evidence) fails the
+        # upload, and the accounting below rejects the leg's gate1-evidence result.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gate1-evidence-${{ matrix.platform }}
+          path: ${{ env.GATE1_EVIDENCE }}
+          if-no-files-found: error
+
       - name: Require an explicit pass for every mandatory suite and validator (fail closed)
         if: always()
         shell: bash
@@ -115,7 +163,7 @@ jobs:
           # The mandatory offline coverage every hosted matrix leg must report, per OS.
           # Harness-dependent loader/acceptance suites are NOT hosted; they run on the
           # self-hosted Windows nightly runner and are never counted as passed here.
-          MANDATORY="tier0 schemas mcp-kit build server plugin cli workflow conformance-runtime conformance-targets replay validator-claude"
+          MANDATORY="gate1-evidence tier0 schemas mcp-kit build server plugin cli workflow conformance-runtime conformance-targets replay gate-runner acceptance-selftest validator-claude"
           if [ ! -f "$RESULTS" ]; then echo "no suite results recorded -> fail closed"; exit 1; fi
           fail=0
           for id in $MANDATORY; do
