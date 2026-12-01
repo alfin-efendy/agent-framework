@@ -26,7 +26,14 @@ import {
 } from "@afw/schemas";
 import { collectLegs, type InventoryTally } from "../acceptance/lib/phase1.ts";
 import {
+  INVENTORY_CONFORMANCE_FORMAT,
+  INVENTORY_CONFORMANCE_LEG_PREFIX,
   INVENTORY_LIVE_HOST,
+  conformanceArtifactOf,
+  conformanceLegOf,
+  conformanceRunProblem,
+  launchedTestFiles,
+  parseConformanceArtifact,
   codexExemptionOf,
   deriveInventory,
   inventoryConformanceOf,
@@ -272,9 +279,63 @@ describe("the tagged conformance tally", () => {
       writeFileSync(path.join(dir, "broken.test.ts"), `import { test } from "bun:test";\nthrow new Error("the module does not load");\ntest("${inventoryTag("pi")} never runs", () => {});\n`);
       writeFileSync(path.join(dir, "fine.test.ts"), `import { expect, test } from "bun:test";\ntest("${inventoryTag("pi")} loads and passes", () => { expect(1).toBe(1); });\n`);
       expect(() => runInventoryConformanceSuites({ repoRoot: dir, reportFile: path.join(dir, "out", "junit.xml"), suites: ["./broken.test.ts", "./fine.test.ts"] }))
-        .toThrow(/without a recorded failing test/);
+        .toThrow(/incomplete: no completion evidence for 1 launched test file\(s\): broken\.test\.ts/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("conformance completion evidence (RB-M08) and the bound artifact (RB-M07)", () => {
+  function scratch(label: string): string {
+    const root = process.env.AFW_WORK_ROOT;
+    const base = root && root.trim() ? path.join(root, "suites", "gate-unit") : path.join(os.tmpdir(), "afw-gate-unit");
+    mkdirSync(base, { recursive: true });
+    return mkdtempSync(path.join(base, `${label}-`));
+  }
+
+  test("a module-load error plus a deferred assertion failure plus a passing required tag: the partial tally is rejected (real bun)", () => {
+    const dir = scratch("inventory-partial");
+    try {
+      mkdirSync(path.join(dir, "suite", "sub"), { recursive: true });
+      writeFileSync(path.join(dir, "suite", "broken.test.ts"), `import { test } from "bun:test";\nthrow new Error("the module does not load");\ntest("${inventoryTag("pi")} never runs", () => {});\n`);
+      writeFileSync(path.join(dir, "suite", "fine.test.ts"), `import { expect, test } from "bun:test";\ntest("${inventoryTag("pi")} passes", () => { expect(1).toBe(1); });\n`);
+      writeFileSync(path.join(dir, "suite", "sub", "deferred.test.ts"), [
+        `import { expect, test } from "bun:test";`,
+        `test("${inventoryTag("hermes")} deferred", () => { setTimeout(() => { expect(1).toBe(2); }, 0); });`,
+        `test("${inventoryTag("hermes")} after", async () => { await new Promise((r) => setTimeout(r, 20)); });`,
+        "",
+      ].join("\n"));
+      expect(launchedTestFiles(dir, ["suite"])).toEqual(["suite/broken.test.ts", "suite/fine.test.ts", "suite/sub/deferred.test.ts"]);
+      expect(() => runInventoryConformanceSuites({ repoRoot: dir, reportFile: path.join(dir, "out", "junit.xml"), suites: ["suite"] }))
+        .toThrow(/incomplete: no completion evidence for 1 launched test file\(s\): suite\/broken\.test\.ts/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("conformanceRunProblem: every launched file reported, totals consistent, no between-test or load error", () => {
+    const xml = `<testsuites name="bun test" tests="1"><testsuite name="a.test.ts" file="dir\\a.test.ts" tests="1"><testcase name="x" classname="" /></testsuite></testsuites>`;
+    expect(conformanceRunProblem({ launched: ["dir/a.test.ts"], xml, console: " 1 pass\n 0 fail", status: 0 })).toBeUndefined();
+    expect(conformanceRunProblem({ launched: ["dir/a.test.ts", "dir/b.test.ts"], xml, console: "", status: 0 })).toMatch(/no completion evidence .*dir\/b\.test\.ts/);
+    expect(conformanceRunProblem({ launched: ["dir/a.test.ts"], xml: xml.replace('tests="1"', 'tests="2"'), console: "", status: 0 })).toMatch(/declared test total/);
+    expect(conformanceRunProblem({ launched: ["dir/a.test.ts"], xml, console: "# Unhandled error between tests", status: 1 })).toMatch(/unhandled error/);
+    expect(conformanceRunProblem({ launched: ["dir/a.test.ts"], xml, console: " 1 pass\n 1 error\n", status: 1 })).toMatch(/1 error\(s\) outside a test/);
+    expect(conformanceRunProblem({ launched: ["dir/a.test.ts"], xml, console: "", status: 1 })).toMatch(/without a recorded failing test/);
+  });
+
+  test("the artifact parses strictly, binds its revision and names the binding leg by its digest", () => {
+    const artifact = conformanceArtifactOf(REV, { ok: true, tally: goodTally() });
+    expect(parseConformanceArtifact(structuredClone(artifact))).toEqual(artifact);
+    const leg = conformanceLegOf(artifact);
+    expect(leg).toEqual({ name: `${INVENTORY_CONFORMANCE_LEG_PREFIX}${evidenceDigest(artifact)}`, kind: "deliverable", outcome: "pass" });
+    const bumped = conformanceArtifactOf(REV, { ok: true, tally: goodTally({ hermes: { passed: 4, failed: 0 } }) });
+    expect(conformanceLegOf(bumped).name).not.toBe(leg.name);
+    const failed = conformanceArtifactOf(REV, { ok: false, error: "the run crashed" });
+    expect(conformanceLegOf(failed)).toMatchObject({ kind: "deliverable", outcome: "fail" });
+    for (const bad of [{ ...artifact, extra: 1 }, { ...artifact, format: "x" }, { ...artifact, tally: { pi: { passed: 1, failed: 0 } } },
+      { format: INVENTORY_CONFORMANCE_FORMAT, revision: REV, completed: false, error: "" }, null]) {
+      expect(() => parseConformanceArtifact(bad)).toThrow();
     }
   });
 });

@@ -469,9 +469,13 @@ export async function consumePhase1Review(input: {
       producer,
     };
   }
-  // An unreadable file is handed to the contract as a non-receipt, so the refusal is
-  // the contract's own `review-malformed`.
-  const raw = input.source.parseError !== undefined ? { unreadable: input.source.parseError } : input.source.raw;
+  // A SUPPLIED review that is unreadable, or that is JSON null/absent content, is handed to
+  // the contract as a non-receipt, so the refusal is the contract's own
+  // `review-malformed` — absence (`review-absent`) belongs only to an omitted receipt,
+  // which is the reviewer-unavailable path above.
+  const raw = input.source.parseError !== undefined ? { unreadable: input.source.parseError }
+    : input.source.raw === null || input.source.raw === undefined ? { supplied: "an empty review receipt (JSON null)" }
+      : input.source.raw;
   const verification = await verificationOf(input.trusted.reviewVerifier, raw);
   const decision = reviewDecision({
     receipt: raw,
@@ -484,6 +488,7 @@ export async function consumePhase1Review(input: {
   if (decision.accepted) return { stage: "accepted", record: decision.record, producer };
   const detail = input.source.parseError !== undefined && decision.rejection === "review-malformed"
     ? `: ${input.source.parseError}`
+    : (input.source.raw === null || input.source.raw === undefined) && decision.rejection === "review-malformed" ? ": the supplied review receipt is JSON null"
     : !producer.ok && decision.rejection === "review-family-unknown" ? ` (${producer.error})` : "";
   return { stage: "rejected", rejection: decision.rejection, reason: decision.reason + detail, producer };
 }

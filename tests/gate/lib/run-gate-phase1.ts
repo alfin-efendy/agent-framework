@@ -51,18 +51,30 @@ import {
   GATE_RUNNER_EVIDENCE_DIR,
   WORK_ROOT_TOKEN,
   aggregatePhase1,
+  phase1ProbePolicy,
   printableEvidencePath,
   redactWorkRoot,
   toReportGate,
   type Gate2Run,
   type GateRunners,
   type LinuxEvidenceSource,
+  type Phase1Context,
   type Phase1GateResult,
   type Phase1Leg,
   type TrustedGateInputs,
 } from "../../acceptance/lib/phase1.ts";
 import { assertWorkflows } from "./ci-config.ts";
-import { deriveInventory, inventoryConformanceOf, type InventoryConformance, type InventoryDerivation } from "./inventory.ts";
+import {
+  INVENTORY_CONFORMANCE_LEG_PREFIX,
+  conformanceArtifactOf,
+  conformanceLegName,
+  conformanceLegOf,
+  conformanceOfArtifact,
+  deriveInventory,
+  inventoryConformanceOf,
+  type InventoryConformance,
+  type InventoryDerivation,
+} from "./inventory.ts";
 import {
   CANDIDATE_FILE,
   EVIDENCE_BUNDLE_FILE,
@@ -112,6 +124,16 @@ export function sourceProblem(state: SourceState): string | undefined {
   if (state.dirty === undefined) return "the working tree status cannot be read";
   if (state.dirty.length > 0) {
     return `the working tree is dirty (${state.dirty.length} entr${state.dirty.length === 1 ? "y" : "ies"}); the gate binds a clean checkout at HEAD only`;
+  }
+  return undefined;
+}
+
+/** Why the checkout is no longer the pinned clean revision (undefined: still pinned). */
+function pinnedProblem(read: () => SourceState, revision: string, stage: string): string | undefined {
+  const state = read();
+  const problem = sourceProblem(state);
+  if (problem || state.head !== revision) {
+    return `the checkout is no longer the clean revision ${revision} ${stage} (${problem ?? `HEAD is ${state.head}`})`;
   }
   return undefined;
 }
@@ -246,6 +268,17 @@ export function finalInventoryLeg(derived: Phase1Leg, supplied: readonly Phase1L
   return { name: INVENTORY_LEG, kind: "deliverable", outcome: "fail", reason: `the GATE-2 runner's inventory leg did not pass: ${failed.reason ?? failed.outcome}` };
 }
 
+/**
+ * The final conformance binding leg: the executor's, except that a failing
+ * runner-supplied binding leg is kept failing (a failure is never laundered).
+ */
+export function finalBindingLeg(derived: Phase1Leg, supplied: readonly Phase1Leg[]): Phase1Leg {
+  if (derived.outcome !== "pass") return derived;
+  const failed = supplied.find((leg) => leg.outcome !== "pass");
+  if (!failed) return derived;
+  return { name: derived.name, kind: "deliverable", outcome: "fail", reason: `the GATE-2 runner's conformance binding leg did not pass: ${failed.reason ?? failed.outcome}` };
+}
+
 function routeOfProbeLeg(summary: Gate2Run["summary"]): (legName: string) => { driver: string; route: string; subjectHarness: string } | undefined {
   const map = new Map<string, { driver: string; route: string; subjectHarness: string }>();
   for (const driver of PHASE1_DRIVER_IDS) {
@@ -258,6 +291,16 @@ function routeOfProbeLeg(summary: Gate2Run["summary"]): (legName: string) => { d
 
 // ---- Pass 1: the executor ----------------------------------------------------------------
 
+/**
+ * The Phase-1 context fields the composition root copies from the TRUSTED runner tuple
+ * at the revision when it builds the gate runners' `Phase1Context` (the probe policy
+ * label is one of them; it is never chosen by the caller).
+ */
+export function trustedContextFields(trusted: Pick<TrustedGateInputs, "runnerTuple">, revision: string): Pick<Phase1Context, "revision" | "hostOS" | "policy" | "pins"> {
+  const runner = trusted.runnerTuple(revision);
+  return { revision, hostOS: runner.hostOS, policy: runner.policy, pins: runner.pins };
+}
+
 /** What `executePhase1Gate` runs against (everything injected, so it is unit-testable). */
 export interface Phase1GateDeps {
   /** The three gates, the Linux evidence, the tagged conformance and the trusted inputs. */
@@ -269,6 +312,13 @@ export interface Phase1GateDeps {
   readonly linuxEvidence?: string;
   /** `implemented` per inventory item: the `@afw/build` registry's `implementedInventory()`. */
   readonly implementedInventory: () => Readonly<Record<string, unknown>>;
+  /**
+   * The `Phase1Context.policy` label the gate runners were built with (copied from the
+   * trusted runner tuple, `trustedContextFields`). It must equal the trusted tuple's
+   * policy at HEAD (`phase1ProbePolicy`) and every probe subject must carry it; any
+   * mismatch is structural.
+   */
+  readonly policy: string;
   /** The CI-wiring assertion (default: `assertWorkflows(repoRoot)`). */
   readonly assertCiWiring?: () => void;
   /** The checkout reader (default: git). */
@@ -301,27 +351,43 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
   if (checkout) return fault(checkout);
   const revision = before.head!;
 
+  // 2b. The probe policy label: the context's label is the trusted runner tuple's, before any probe runs.
+  let policy: string;
+  try {
+    policy = phase1ProbePolicy({ policy: deps.policy }, runners.trusted.runnerTuple(revision));
+  } catch (error) {
+    return fault(`the probe policy label is not the designated runner's: ${message(error)}`);
+  }
+
   // 3. Run the gates. A runner that throws or returns nothing yields no result for its id.
   let windows: Phase1FixtureEvidence;
   let gate2: Gate2Run;
   let gate3: Phase1GateResult;
+  // The checkout must stay the pinned clean revision across EVERY asynchronous step.
+  const pinned = (stage: string) => pinnedProblem(readState, revision, stage);
   try {
     windows = await runners.runGate1();
     if (windows === undefined || windows === null) throw new StructuralError("no result for GATE-1 (the fixture runner returned no evidence)");
   } catch (error) {
     return fault(error instanceof StructuralError ? error.message : `no result for GATE-1 (the fixture runner failed: ${message(error)})`);
   }
+  const afterGate1 = pinned("after GATE-1 ran");
+  if (afterGate1) return fault(afterGate1);
   try {
     gate2 = await runners.runGate2();
     if (!gate2?.summary || typeof gate2.summary !== "object") throw new StructuralError("no result for GATE-2 (no GATE-2 summary)");
   } catch (error) {
     return fault(error instanceof StructuralError ? error.message : `no result for GATE-2 (the GATE-2 runner failed: ${message(error)})`);
   }
+  const afterGate2 = pinned("after GATE-2 ran");
+  if (afterGate2) return fault(afterGate2);
   try {
     gate3 = await runners.runGate3(gate2.summary);
   } catch (error) {
     return fault(`no result for GATE-3 (the GATE-3 runner failed: ${message(error)})`);
   }
+  const afterGate3 = pinned("after GATE-3 ran");
+  if (afterGate3) return fault(afterGate3);
   let linux: LinuxEvidenceSource;
   try {
     linux = linuxSourceOf(await runners.loadLinuxEvidence(deps.linuxEvidence));
@@ -338,9 +404,18 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
   }
 
   // 4. The checkout did not move while the gates ran.
-  const after = readState();
-  if (sourceProblem(after) || after.head !== revision) return fault("the checkout changed while the gates ran (HEAD moved or the tree became dirty)");
+  const afterGates = pinned("after the gates ran (HEAD moved or the tree became dirty)");
+  if (afterGates) return fault(`the checkout changed while the gates ran: ${afterGates}`);
   if (gate2.summary.revision !== revision) return fault(`the GATE-2 summary is for revision ${gate2.summary.revision}, not HEAD ${revision}`);
+  // Every probe subject carries the one trusted policy label (the contract's `phase1ProbePolicy`).
+  try {
+    const runner = runners.trusted.runnerTuple(revision);
+    for (const driver of PHASE1_DRIVER_IDS) {
+      for (const route of gate2.summary.drivers?.[driver]?.routes ?? []) phase1ProbePolicy({ policy }, runner, route.subject?.policy);
+    }
+  } catch (error) {
+    return fault(`a GATE-2 probe subject carries another policy label: ${message(error)}`);
+  }
 
   // 5. The provisioning context (the contract's snapshot) and the trusted inputs.
   let snapshot: ProvisioningSnapshot;
@@ -364,12 +439,17 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
   } catch (error) {
     conformance = { ok: false, error: `the tagged conformance run failed: ${redactWorkRoot(message(error), deps.workRoot)}` };
   }
+  const afterConformance = pinned("after the inventory conformance ran");
+  if (afterConformance) return fault(afterConformance);
+  const conformanceArtifact = conformanceArtifactOf(revision, conformance);
   let codex: { readonly decision: unknown; readonly conformance: unknown } | undefined;
   try {
     codex = await runners.trusted.codexPortableDecision();
   } catch {
     codex = undefined; // no readable decision: codex-native stays a deliverable (fail closed)
   }
+  const afterCodex = pinned("after the codex decision was read");
+  if (afterCodex) return fault(afterCodex);
   let implemented: Readonly<Record<string, unknown>>;
   try {
     implemented = deps.implementedInventory();
@@ -384,7 +464,12 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
   let bundleText: string;
   try {
     const supplied = gate2.result.legs.filter((leg) => leg.name === INVENTORY_LEG);
-    const legs = [...gate2.result.legs.filter((leg) => leg.name !== INVENTORY_LEG), finalInventoryLeg(inventory.leg, supplied)];
+    const suppliedBindings = gate2.result.legs.filter((leg) => leg.name.startsWith(INVENTORY_CONFORMANCE_LEG_PREFIX));
+    const legs = [
+      ...gate2.result.legs.filter((leg) => leg.name !== INVENTORY_LEG && !leg.name.startsWith(INVENTORY_CONFORMANCE_LEG_PREFIX)),
+      finalInventoryLeg(inventory.leg, supplied),
+      finalBindingLeg(conformanceLegOf(conformanceArtifact), suppliedBindings),
+    ];
     const finalGate2 = aggregatePhase1("GATE-2", legs, gate2.summary.declaration, { snapshot, routeOf: routeOfProbeLeg(gate2.summary) });
     const drivers = driverInventoryOf(gate2.summary, finalGate2.legs);
     candidate = assembleCandidate({
@@ -395,7 +480,7 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
     const bundle = evidenceBundleOf({
       revision, evidenceDigest: candidate.evidenceDigest, summary: gate2.summary, gate3,
       readArtifact: deps.readArtifact ?? workRootArtifactReader(deps.workRoot, revision),
-      codex, inventoryConformance: conformance,
+      codex, inventoryConformance: conformanceArtifact,
     });
     if (leaksWorkRoot(candidate, deps.workRoot) || leaksWorkRoot(bundle, deps.workRoot)) {
       throw new StructuralError("the candidate or its bundle would carry the physical work root (reports print <AFW_WORK_ROOT>)");
@@ -412,7 +497,10 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
   const exit: Phase1GateExit = phase1GateExit(candidate, { stage: "initial" }, evidence);
   if (exit.exit === 2) return fault("the contract refused the candidate (phase1GateExit)");
 
-  // 9. Write the bundle, then the candidate (every exit but 2 leaves an unsigned candidate).
+  // 9. Write the bundle, then the candidate (every exit but 2 leaves an unsigned candidate),
+  //    only while the checkout is still the pinned clean revision.
+  const beforePublish = pinned("immediately before the candidate is published");
+  if (beforePublish) return fault(beforePublish);
   const write = deps.writeFile ?? defaultWriteFile;
   const dir = candidateDir(deps.workRoot, revision);
   const bundleFile = path.join(dir.physical, EVIDENCE_BUNDLE_FILE);
@@ -498,7 +586,8 @@ export async function finalizePhase1Gate(deps: Phase1FinalizeDeps): Promise<Phas
   } catch (error) {
     return fault(`CI wiring regressed: ${message(error)}`);
   }
-  const state = (deps.readSourceState ?? (() => readGitSourceState(deps.repoRoot)))();
+  const readState = deps.readSourceState ?? (() => readGitSourceState(deps.repoRoot));
+  const state = readState();
   const checkout = sourceProblem(state);
   if (checkout) return fault(checkout);
   const head = state.head!;
@@ -521,8 +610,15 @@ export async function finalizePhase1Gate(deps: Phase1FinalizeDeps): Promise<Phas
     evidence = candidateEvidenceOf(bundle, deps.trusted, head);
     const validation = validateGateReportCandidate(candidate, evidence);
     if (!validation.ok) throw new StructuralError(`the bundled evidence fails re-verification: ${formatErrors(validation.errors)}`);
+    // The conformance artifact is bound into the candidate digest by the binding leg's name.
+    const binding = conformanceLegName(bundle.inventoryConformance);
+    const bindings = (candidate.gates.find((gate) => gate.id === "GATE-2")?.legs ?? []).filter((leg) => leg.name.startsWith(INVENTORY_CONFORMANCE_LEG_PREFIX));
+    if (bindings.length !== 1 || bindings[0]!.name !== binding) {
+      throw new StructuralError("the bundled inventory conformance artifact is not the one the candidate binds (a substituted tally)");
+    }
+    if (bindings[0]!.outcome === "pass" && !bundle.inventoryConformance.completed) throw new StructuralError("the conformance binding leg passes for an incomplete run");
     derived = deriveInventory({
-      revision: head, implemented: deps.implementedInventory(), conformance: bundle.inventoryConformance,
+      revision: head, implemented: deps.implementedInventory(), conformance: conformanceOfArtifact(bundle.inventoryConformance),
       snapshot: candidate.provisioning as unknown as ProvisioningSnapshot, pins: candidate.pins,
       codex: bundle.codex ?? undefined, codexInstallRun: deps.trusted.codexInstallRun,
     });
@@ -537,6 +633,8 @@ export async function finalizePhase1Gate(deps: Phase1FinalizeDeps): Promise<Phas
     candidate: { revision: candidate.revision, evidenceDigest: candidate.evidenceDigest },
     trusted: deps.trusted,
   });
+  const afterReview = pinnedProblem(readState, head, "after the review was verified");
+  if (afterReview) return fault(afterReview);
   const exit = phase1GateExit(candidate, { stage: "finalize", review: review.stage }, evidence);
   if (exit.exit === 2) return fault("the contract refused the candidate (phase1GateExit)");
 
@@ -546,6 +644,8 @@ export async function finalizePhase1Gate(deps: Phase1FinalizeDeps): Promise<Phas
     const report = signedReportOf(candidate, review.record);
     const validation = validate("gate-report", report);
     if (!validation.ok) return fault(`the signed report does not validate: ${formatErrors(validation.errors)}`);
+    const beforeSign = pinnedProblem(readState, head, "immediately before the signed report is published");
+    if (beforeSign) return fault(beforeSign);
     (deps.writeFile ?? defaultWriteFile)(deps.reportFile, `${JSON.stringify(report, null, 2)}\n`);
     reportFile = deps.reportFile;
     written.push(deps.reportFile);

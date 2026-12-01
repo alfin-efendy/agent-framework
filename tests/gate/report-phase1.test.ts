@@ -200,7 +200,7 @@ describe("the evidence bundle", () => {
   const good = () => ({
     format: EVIDENCE_BUNDLE_FORMAT, revision: REV, evidenceDigest: "sha-256:" + "3".repeat(64), probeReports: [], records: [], registry: { rows: [] },
     gate3Artifacts: { [`suites/gate-3/${REV}/detached-client-cli.json`]: { ok: true } }, codex: null,
-    inventoryConformance: { ok: true, tally: Object.fromEntries(["portable", "opencode", "hermes", "hermes-loader", "hermes-validator", "hermes-install-scanner",
+    inventoryConformance: { format: "afw-inventory-conformance/1", revision: REV, completed: true, tally: Object.fromEntries(["portable", "opencode", "hermes", "hermes-loader", "hermes-validator", "hermes-install-scanner",
       "antigravity", "antigravity-loader", "antigravity-validator", "pi", "pi-loader", "pi-validator", "codex-native-hook", "codex-native", "codex-portable-install",
       "cursor-portable-install", "cursor-generic-acp", "copilot-cli-portable-install", "gemini", "kimi", "skills"].map((i) => [i, { passed: 1, failed: 0 }])) },
   });
@@ -215,11 +215,14 @@ describe("the evidence bundle", () => {
       { ...good(), gate3Artifacts: { "suites/gate-3/other/x.json": {} } },
       { ...good(), gate3Artifacts: { [`suites/gate-3/${REV}/../x.json`]: {} } },
       { ...good(), codex: { decision: {} } },
-      { ...good(), inventoryConformance: { ok: true, tally: { portable: { passed: 1, failed: 0 } } } },
-      { ...good(), inventoryConformance: { ok: "yes" } },
+      { ...good(), inventoryConformance: { format: "afw-inventory-conformance/1", revision: REV, completed: true, tally: { portable: { passed: 1, failed: 0 } } } },
+      { ...good(), inventoryConformance: { ok: true } },
+      { ...good(), inventoryConformance: { ...good().inventoryConformance, revision: OTHER } },
+      { ...good(), inventoryConformance: { format: "afw-inventory-conformance/1", revision: REV, completed: false, error: " " } },
     ];
     for (const raw of bad) expect(() => parseEvidenceBundle(raw)).toThrow(StructuralError);
-    expect(parseEvidenceBundle({ ...good(), inventoryConformance: { ok: false, error: "crashed" } }).inventoryConformance).toEqual({ ok: false, error: "crashed" });
+    const failed = { format: "afw-inventory-conformance/1", revision: REV, completed: false, error: "crashed" };
+    expect(parseEvidenceBundle({ ...good(), inventoryConformance: failed }).inventoryConformance).toEqual(failed as never);
   });
 });
 

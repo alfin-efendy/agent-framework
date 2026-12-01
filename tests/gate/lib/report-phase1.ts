@@ -53,7 +53,7 @@ import {
   type RouteOutcome,
   type TrustedGateInputs,
 } from "../../acceptance/lib/phase1.ts";
-import { inventoryConformanceOf, type InventoryConformance } from "./inventory.ts";
+import { parseConformanceArtifact, type InventoryConformanceArtifact } from "./inventory.ts";
 
 /** The unsigned Phase-1 candidate: the full report minus its independent review. */
 export type Phase1Candidate = Omit<Phase1GateReport, "independentVerification">;
@@ -319,8 +319,8 @@ export interface Phase1EvidenceBundle {
   readonly gate3Artifacts: Readonly<Record<string, unknown>>;
   /** The codex-native portable-route decision and its conformance result, when one exists. */
   readonly codex: { readonly decision: unknown; readonly conformance: unknown } | null;
-  /** The tagged inventory conformance tally (or why the run produced none). */
-  readonly inventoryConformance: InventoryConformance;
+  /** The revision-specific conformance artifact (verified tally, or why the run produced none); its digest names the GATE-2 binding leg. */
+  readonly inventoryConformance: InventoryConformanceArtifact;
 }
 
 /** Collect the bundle from the GATE-2 summary and the GATE-3 legs (missing artifacts are omitted; the verifiers fail closed). */
@@ -331,7 +331,7 @@ export function evidenceBundleOf(input: {
   readonly gate3: Pick<Phase1GateResult, "legs">;
   readonly readArtifact: (relativePath: string) => unknown | undefined;
   readonly codex: { readonly decision: unknown; readonly conformance: unknown } | undefined;
-  readonly inventoryConformance: InventoryConformance;
+  readonly inventoryConformance: InventoryConformanceArtifact;
 }): Phase1EvidenceBundle {
   const probeReports: unknown[] = [];
   const records: unknown[] = [];
@@ -358,7 +358,7 @@ export function evidenceBundleOf(input: {
     registry: structuredClone(input.summary.registry),
     gate3Artifacts,
     codex: input.codex ? { decision: structuredClone(input.codex.decision), conformance: structuredClone(input.codex.conformance) } : null,
-    inventoryConformance: input.inventoryConformance,
+    inventoryConformance: structuredClone(input.inventoryConformance),
   };
 }
 
@@ -375,16 +375,13 @@ export function parseEvidenceBundle(raw: unknown): Phase1EvidenceBundle {
   }
   const codex = raw.codex;
   if (codex !== null && !exactKeys(codex, ["decision", "conformance"])) throw new StructuralError("the evidence bundle's codex decision is malformed");
-  const conformance = raw.inventoryConformance as Record<string, unknown> | null;
-  let inventoryConformance: InventoryConformance;
-  if (exactKeys(conformance, ["ok", "tally"]) && conformance.ok === true) {
-    inventoryConformance = inventoryConformanceOf(conformance.tally);
-    if (!inventoryConformance.ok) throw new StructuralError(`the evidence bundle's inventory tally is malformed: ${inventoryConformance.error}`);
-  } else if (exactKeys(conformance, ["ok", "error"]) && conformance.ok === false && typeof conformance.error === "string") {
-    inventoryConformance = { ok: false, error: conformance.error };
-  } else {
-    throw new StructuralError("the evidence bundle's inventory conformance is malformed");
+  let inventoryConformance: InventoryConformanceArtifact;
+  try {
+    inventoryConformance = parseConformanceArtifact(raw.inventoryConformance);
+  } catch (error) {
+    throw new StructuralError(`the evidence bundle's inventory conformance is malformed: ${(error as Error).message}`);
   }
+  if (inventoryConformance.revision !== raw.revision) throw new StructuralError("the evidence bundle's inventory conformance is for another revision");
   return {
     format: EVIDENCE_BUNDLE_FORMAT, revision: raw.revision, evidenceDigest: raw.evidenceDigest,
     probeReports: raw.probeReports, records: raw.records, registry: raw.registry,

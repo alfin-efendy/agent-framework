@@ -19,7 +19,7 @@
 // gap fails the GATE-2 `inventory` deliverable leg (`INVENTORY_LEG`).
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import * as path from "node:path";
 import {
   CODEX_PORTABLE_INSTALL_ROUTE,
@@ -30,6 +30,7 @@ import {
   MUST_DELIVER_INVENTORY,
   PHASE1_INVENTORY_ITEMS,
   codexDecisionRefOf,
+  evidenceDigest,
   harnessItems,
   inventoryTagsOf,
   parseCodexPortableDecision,
@@ -173,28 +174,148 @@ export interface InventoryConformanceRun {
   readonly timeoutMs?: number;
 }
 
+/** Bun's test-file naming (`*.test.*`, `*_test.*`, `*.spec.*`, `*_spec.*`). */
+const TEST_FILE = /[._](?:test|spec)\.(?:[cm]?[jt]sx?)$/;
+
+/** The test files a run over `suites` launches (relative to `repoRoot`, forward slashes, sorted). */
+export function launchedTestFiles(repoRoot: string, suites: readonly string[]): string[] {
+  const out = new Set<string>();
+  const visit = (relative: string) => {
+    const absolute = path.join(repoRoot, ...relative.split("/"));
+    let stat;
+    try {
+      stat = statSync(absolute);
+    } catch {
+      throw new Error(`the conformance suite ${relative} does not exist`);
+    }
+    if (stat.isFile()) {
+      if (TEST_FILE.test(relative)) out.add(relative);
+      return;
+    }
+    for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+      const child = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) visit(child);
+      else if (entry.isFile() && TEST_FILE.test(entry.name)) out.add(child);
+    }
+  };
+  for (const suite of suites) visit(suite.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, ""));
+  return [...out].sort();
+}
+
+/** The test files a JUnit report holds a completed suite for (relative, forward slashes). */
+export function reportedTestFiles(xml: string): Set<string> {
+  const files = new Set<string>();
+  for (const match of xml.matchAll(/<testsuite\b([^>]*)>/g)) {
+    const file = xmlAttributes(match[1] ?? "").file;
+    if (file) files.add(file.replace(/\\/g, "/").replace(/^\.\//, ""));
+  }
+  return files;
+}
+
+/**
+ * Why a finished run is incomplete (undefined: complete): every launched test file has
+ * its completed suite in the report, the report's declared test total equals the test
+ * cases it holds, and the console records no module-load or between-test error. A
+ * partial report never yields a tally (a file that failed to load, or a deferred
+ * failure outside its test, can never leave a required item looking validated).
+ */
+export function conformanceRunProblem(input: { readonly launched: readonly string[]; readonly xml: string; readonly console: string; readonly status: number | null }): string | undefined {
+  const reported = reportedTestFiles(input.xml);
+  const missing = input.launched.filter((file) => !reported.has(file));
+  if (missing.length > 0) return `no completion evidence for ${missing.length} launched test file(s): ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}`;
+  const declared = /<testsuites\b[^>]*\btests="(\d+)"/.exec(input.xml);
+  const cases = [...input.xml.matchAll(/<testcase\b/g)].length;
+  if (!declared || Number.parseInt(declared[1]!, 10) !== cases) return "the report's declared test total differs from the test cases it holds";
+  if (/Unhandled error/i.test(input.console)) return "the run recorded an unhandled error between tests";
+  const errors = /^\s*(\d+) errors?\s*$/m.exec(input.console);
+  if (errors && Number.parseInt(errors[1]!, 10) > 0) return `the run recorded ${errors[1]} error(s) outside a test (a module that failed to load)`;
+  if (input.status !== 0 && !/<testcase\b[^>]*>[\s\S]*?<(?:failure|error)\b/.test(input.xml)) {
+    return `the run exited ${input.status ?? "by signal"} without a recorded failing test`;
+  }
+  return undefined;
+}
+
 /**
  * Run the tagged conformance suites with the JUnit reporter and tally them per item
- * (a concrete `runInventoryConformance` for the composition root). A run that exits
- * non-zero while its report records no failing test crashed or failed to load a
- * file, so it throws instead of tallying: a test that never ran can never count as
- * zero failures.
+ * (a concrete `runInventoryConformance` for the composition root). The run must be
+ * COMPLETE (`conformanceRunProblem`): otherwise it throws instead of tallying, so a
+ * test that never ran can never count as zero failures.
  */
 export function runInventoryConformanceSuites(run: InventoryConformanceRun): Record<InventoryItemName, InventoryTally> {
   mkdirSync(path.dirname(run.reportFile), { recursive: true });
   rmSync(run.reportFile, { force: true });
   const suites = run.suites ?? INVENTORY_CONFORMANCE_SUITES;
+  const launched = launchedTestFiles(run.repoRoot, suites);
+  if (launched.length === 0) throw new Error("the conformance suites hold no test file");
   const result = spawnSync(process.execPath, [
     "test", "--reporter=junit", `--reporter-outfile=${run.reportFile}`, "--timeout", "30000", ...suites,
   ], { cwd: run.repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: run.timeoutMs ?? 3_600_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
   if (result.error) throw new Error(`the inventory conformance run could not start: ${result.error.message}`);
   if (!existsSync(run.reportFile)) throw new Error(`the inventory conformance run wrote no report (exit ${result.status ?? "signal"})`);
   const xml = readFileSync(run.reportFile, "utf8");
-  const recordedFailures = /<testcase\b[^>]*>[\s\S]*?<(?:failure|error)\b/.test(xml);
-  if (result.status !== 0 && !recordedFailures) {
-    throw new Error(`the inventory conformance run exited ${result.status ?? "by signal"} without a recorded failing test (a crash or a file that failed to load)`);
-  }
+  const problem = conformanceRunProblem({ launched, xml, console: `${result.stdout ?? ""}\n${result.stderr ?? ""}`, status: result.status });
+  if (problem) throw new Error(`the inventory conformance run is incomplete: ${problem}`);
   return tallyInventoryJunit(xml);
+}
+
+// ---- The bound conformance artifact -------------------------------------------------------
+
+export const INVENTORY_CONFORMANCE_FORMAT = "afw-inventory-conformance/1" as const;
+/** The GATE-2 deliverable leg that binds the conformance artifact's digest into the candidate. */
+export const INVENTORY_CONFORMANCE_LEG_PREFIX = "inventory-conformance:";
+
+/**
+ * The revision-specific conformance artifact: the verified tally (all 21 items, integer
+ * counts, from a complete run) or why the run produced none. Its digest is bound into
+ * the candidate through the name of the GATE-2 `inventory-conformance:<digest>` leg, so
+ * a substituted count changes the candidate digest and stales the review.
+ */
+export type InventoryConformanceArtifact =
+  | { readonly format: typeof INVENTORY_CONFORMANCE_FORMAT; readonly revision: string; readonly completed: true; readonly tally: Readonly<Record<InventoryItemName, InventoryTally>> }
+  | { readonly format: typeof INVENTORY_CONFORMANCE_FORMAT; readonly revision: string; readonly completed: false; readonly error: string };
+
+/** The artifact of one conformance outcome at a revision. */
+export function conformanceArtifactOf(revision: string, conformance: InventoryConformance): InventoryConformanceArtifact {
+  return conformance.ok
+    ? { format: INVENTORY_CONFORMANCE_FORMAT, revision, completed: true, tally: conformance.tally }
+    : { format: INVENTORY_CONFORMANCE_FORMAT, revision, completed: false, error: conformance.error };
+}
+
+/** Parse an artifact strictly (throws on any defect, including a malformed tally). */
+export function parseConformanceArtifact(raw: unknown): InventoryConformanceArtifact {
+  const v = raw as Record<string, unknown> | null;
+  if (!v || typeof v !== "object" || Array.isArray(v) || v.format !== INVENTORY_CONFORMANCE_FORMAT || typeof v.revision !== "string" || v.revision === "") {
+    throw new Error("malformed inventory conformance artifact");
+  }
+  const keys = Object.keys(v).sort().join();
+  if (v.completed === true && keys === "completed,format,revision,tally") {
+    const conformance = inventoryConformanceOf(v.tally);
+    if (!conformance.ok) throw new Error(`malformed inventory conformance artifact: ${conformance.error}`);
+    return { format: INVENTORY_CONFORMANCE_FORMAT, revision: v.revision, completed: true, tally: conformance.tally };
+  }
+  if (v.completed === false && keys === "completed,error,format,revision" && typeof v.error === "string" && v.error.trim() !== "") {
+    return { format: INVENTORY_CONFORMANCE_FORMAT, revision: v.revision, completed: false, error: v.error };
+  }
+  throw new Error("malformed inventory conformance artifact");
+}
+
+/** The conformance outcome an artifact records. */
+export function conformanceOfArtifact(artifact: InventoryConformanceArtifact): InventoryConformance {
+  return artifact.completed ? { ok: true, tally: artifact.tally } : { ok: false, error: artifact.error };
+}
+
+/** The leg name that binds an artifact: the prefix plus its evidence digest. */
+export function conformanceLegName(artifact: InventoryConformanceArtifact): string {
+  return `${INVENTORY_CONFORMANCE_LEG_PREFIX}${evidenceDigest(artifact)}`;
+}
+
+/** The binding leg: a deliverable that passes only for a completed run. */
+export function conformanceLegOf(artifact: InventoryConformanceArtifact): Phase1Leg {
+  const name = conformanceLegName(artifact);
+  return artifact.completed
+    ? { name, kind: "deliverable", outcome: "pass" }
+    : { name, kind: "deliverable", outcome: "fail", reason: `the tagged inventory conformance run produced no verified tally: ${artifact.error}` };
 }
 
 // ---- The derivation ---------------------------------------------------------------------

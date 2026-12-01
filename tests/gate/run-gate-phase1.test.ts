@@ -98,6 +98,9 @@ const FAMILIES: Readonly<Record<string, ModelFamily>> = {
   "claude-review-model": "anthropic",
   "gpt-review-model": "openai",
   "grok-review-model": "xai",
+  // The pinned probe models of the two exercised routes, resolved by the trusted runner resolver.
+  "claude-pinned-model": "anthropic",
+  "opencode-pinned-model": "alibaba",
 };
 
 const probeGood = loadFixture("probe-report", "good") as Json;
@@ -112,7 +115,7 @@ const ROUTE_TABLE: readonly (readonly [Phase1DriverId, string, HarnessId, readon
   ["pi-rpc", "rpc", "pi", []],
   ["hermes", "acp", "hermes", []],
   ["copilot", "json", "copilot", []],
-  ["acp-generic", "copilot-acp", "copilot", ["route.acp-generic.peer"]],
+  ["acp-generic", "copilot-acp", "copilot", ["route.acp-generic.copilot-acp.peer"]],
 ];
 
 function routeEntries(): Record<Phase1DriverId, RouteEntry[]> {
@@ -151,6 +154,12 @@ interface WorldOptions {
   readonly detection?: Partial<Record<ProvisioningItemId, boolean>>;
   /** The driver whose route reports a correctly linked FAILED probe. */
   readonly failedDriver?: Phase1DriverId;
+  /** Bend the exercised claude-cli probe (its bootstrap) before it is bound and digested. */
+  readonly mutateClaudeProbe?: (probe: Json) => void;
+  /** The trusted runner resolver's table (`null`: the runner tuple carries no resolver). */
+  readonly runnerFamilies?: Readonly<Record<string, ModelFamily>> | null;
+  /** Called inside the tagged conformance run (e.g. to move HEAD while it runs). */
+  readonly onConformance?: () => void;
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -212,6 +221,10 @@ function buildWorld(options: WorldOptions = {}): World {
     for (const r of probe.receipts) r.challenge = challenge;
     probe.bootstrap.challenge = challenge;
     const boundary = probe.dimensions.executionBoundary.value;
+    // The harness-stage transcript is the route's own (round 8: bootstrap and boundary carry the same record).
+    probe.bootstrap.harnessStage.route = route;
+    if (driver === "claude-cli") options.mutateClaudeProbe?.(probe);
+    boundary.harnessStage = clone(probe.bootstrap.harnessStage);
     const controlDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
     const issued: LaunchIssuanceRecord[] = [];
     const workers = probe.bootstrap.workers.map((w: Json, i: number) => {
@@ -310,11 +323,13 @@ function buildWorld(options: WorldOptions = {}): World {
     return undefined;
   };
 
+  const runnerFamilies = options.runnerFamilies === null ? undefined : options.runnerFamilies ?? FAMILIES;
   const verifiers = Object.fromEntries(REQUIRED_REAL_LEGS.map((name) => [name,
     (artifact: unknown) => (artifact as Json)?.completed === true ? undefined : "the mechanism did not complete"]));
   const trusted: TrustedGateInputs = {
     routeInventory: (revision) => ({ revision, drivers: entries }),
-    runnerTuple: (revision) => ({ revision, host: HOST, hostOS: "windows", policy: POLICY, pins }),
+    runnerTuple: (revision) => ({ revision, host: HOST, hostOS: "windows", policy: POLICY, pins,
+      ...(runnerFamilies ? { modelFamilies: { familyOfObservedModel: (model: string) => runnerFamilies[model] } } : {}) }),
     codexPortableDecision: async () => undefined,
     codexInstallRun: () => undefined,
     launcherIssuance: (digest) => issuances.get(digest),
@@ -394,7 +409,10 @@ function buildWorld(options: WorldOptions = {}): World {
     loadLinuxEvidence: async () => (options.linux === "missing"
       ? { found: false, reason: "no --linux-evidence file was supplied" }
       : { found: true, raw: options.linux ? options.linux() : fixtureEvidence("linux") }),
-    runInventoryConformance: async () => tally as never,
+    runInventoryConformance: async () => {
+      options.onConformance?.();
+      return tally as never;
+    },
     trusted,
     ...options.runners,
   };
@@ -402,6 +420,7 @@ function buildWorld(options: WorldOptions = {}): World {
   const deps: Phase1GateDeps = {
     runners, repoRoot: REPO_ROOT, workRoot: VIRTUAL_ROOT, linuxEvidence: "linux-evidence.json",
     implementedInventory: () => implemented,
+    policy: POLICY,
     assertCiWiring: () => {},
     readSourceState: () => ({ head: REV, dirty: [] }),
     readPins: () => clone(rawPins),
@@ -541,7 +560,7 @@ describe("exit matrix — structural (exit 2, nothing written)", () => {
     let calls = 0;
     const { exec } = await pass1({ deps: { readSourceState: () => ({ head: calls++ === 0 ? REV : OTHER_REV, dirty: [] }) } });
     expect(exec.code).toBe(2);
-    expect(exec.structural).toMatch(/checkout changed while the gates ran/);
+    expect(exec.structural).toMatch(/no longer the clean revision .* after GATE-1 ran/);
   });
 
   test("a schema-invalid candidate (a GATE-3 outcome that is not the aggregate of its legs) is structural", async () => {
@@ -563,6 +582,54 @@ describe("exit matrix — structural (exit 2, nothing written)", () => {
     const gate3 = await evaluator.deps.runners.runGate3(evaluator.summary);
     expect(gate3.outcome).toBe("fail");
     expect(gate3.legs.filter((l) => l.kind === "real").every((l) => l.outcome === "fail")).toBe(true);
+  });
+
+  test("a probe policy label that is not the trusted runner tuple's is structural (before any gate runs)", async () => {
+    let ran = false;
+    const { world, exec } = await pass1({ deps: { policy: "another-policy" }, runners: { runGate2: async () => { ran = true; throw new Error("must not run"); } } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/probe policy label is not the designated runner's: probe policy differs from the designated runner/);
+    expect(ran).toBe(false);
+    expect(world.files.size).toBe(0);
+    const blank = await pass1({ deps: { policy: " " } });
+    expect(blank.exec.code).toBe(2);
+  });
+
+  test("a GATE-2 probe subject carrying another policy label is structural", async () => {
+    const { world, exec } = await pass1({ gate2Run: (run) => {
+      const summary = structuredClone(run.summary) as Json;
+      summary.drivers.hermes.routes[0].subject.policy = "read-only";
+      return { ...run, summary: summary as Gate2Summary };
+    } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/probe subject carries another policy label/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("a record claiming harness-worker denials without the harness-turn transcript is refused at assembly", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", mutateClaudeProbe: (probe) => { probe.bootstrap.harnessStage.kind = "protocol-handshake"; } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/harness-worker denials require a completed harness-turn transcript/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("HEAD moving inside the inventory conformance run is structural: exit 2 and zero writes (RB-B01)", async () => {
+    let head = REV;
+    const { world, exec } = await pass1({
+      deps: { readSourceState: () => ({ head, dirty: [] }) },
+      onConformance: () => { head = OTHER_REV; },
+    });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/no longer the clean revision .* after the inventory conformance ran/);
+    expect(world.files.size).toBe(0);
+    expect(exec.written).toEqual([]);
+  });
+
+  test("a tree turning dirty inside the conformance run is structural with zero writes", async () => {
+    let dirty: string[] = [];
+    const { world, exec } = await pass1({ deps: { readSourceState: () => ({ head: REV, dirty }) }, onConformance: () => { dirty = ["?? late.txt"]; } });
+    expect(exec.code).toBe(2);
+    expect(world.files.size).toBe(0);
   });
 
   test("a candidate that would carry the physical work root is structural", async () => {
@@ -726,6 +793,36 @@ describe("exit matrix — the review stage (finalize)", () => {
     }
   });
 
+  test("HEAD moving inside the review verification is structural at finalize: exit 2, nothing signed (RB-B01)", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    let head = REV;
+    const receipt = world.receipt(exec.candidate!);
+    const verifier = world.trusted.reviewVerifier;
+    const before = world.files.size;
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, receipt, {
+      readSourceState: () => ({ head, dirty: [] }),
+      trusted: { ...world.trusted, reviewVerifier: { verify: async (r) => { head = OTHER_REV; return verifier.verify(r); } } },
+    }));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/no longer the clean revision .* after the review was verified/);
+    expect(fin.written).toEqual([]);
+    expect(fin.reportFile).toBeUndefined();
+    expect(world.files.size).toBe(before);
+  });
+
+  test("a supplied JSON null review is review-malformed; an omitted receipt is the unavailable path (RB-N02)", async () => {
+    const { world, exec } = await pass1();
+    const nulled = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, null));
+    expect(nulled.code).toBe(1);
+    expect(nulled.review?.stage === "rejected" && nulled.review.rejection).toBe("review-malformed");
+    expect(nulled.review?.stage === "rejected" && nulled.review.reason).toMatch(/JSON null/);
+    expect(nulled.written).toEqual([]);
+    const omitted = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, undefined));
+    expect(omitted.code).toBe(3);
+    expect(omitted.review?.stage).toBe("third-family-unavailable");
+    expect(omitted.prerequisite).toBe(THIRD_FAMILY_UNAVAILABLE);
+  });
+
   test("a receipt the runtime has no record of is unverified (exit 1)", async () => {
     const { world, exec } = await pass1();
     const forged = mintReviewReceipt({
@@ -826,6 +923,53 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     expect(fin.structural).toMatch(/belongs to another candidate/);
   });
 
+  test("a bundled record claiming harness-worker without the transcript is refused at finalize (digests re-bound throughout)", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    const probe = bundle.probeReports.find((p: Json) => p.probeId === "gate-2/claude-cli/stream");
+    const oldDigest = probe.evidenceDigest;
+    probe.bootstrap.harnessStage.kind = "diagnostic";
+    probe.dimensions.executionBoundary.value.harnessStage.kind = "diagnostic";
+    const { evidenceDigest: _old, ...payload } = probe;
+    const newDigest = evidenceDigest(payload);
+    probe.evidenceDigest = newDigest;
+    const candidate = JSON.parse(world.files.get(exec.candidateFile!)!.split(oldDigest).join(newDigest));
+    candidate.evidenceDigest = candidateDigestOf(candidate);
+    const rebound = JSON.parse(JSON.stringify(bundle).split(oldDigest).join(newDigest));
+    rebound.evidenceDigest = candidate.evidenceDigest;
+    world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+    world.files.set(exec.bundleFile!, JSON.stringify(rebound));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/fails re-verification: .*harness-worker denials require a completed harness-turn transcript/);
+    expect(fin.written).toEqual([]);
+  });
+
+  test("a substituted bundled tally that keeps its flag, the candidate digest and the review is structural (RB-M07)", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    const receipt = world.receipt(exec.candidate!);
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    expect(bundle.inventoryConformance.tally.hermes).toEqual({ passed: 2, failed: 0 });
+    bundle.inventoryConformance.tally.hermes = { passed: 3, failed: 0 }; // still offline-validated
+    world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, receipt));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/not the one the candidate binds \(a substituted tally\)/);
+    expect(fin.reportFile).toBeUndefined();
+  });
+
+  test("the candidate binds the conformance artifact through one GATE-2 binding leg; a failed run fails it", async () => {
+    const { exec } = await pass1({ scenario: "pass" });
+    const bindings = exec.candidate!.gates.find((g) => g.id === "GATE-2")!.legs.filter((l) => l.name.startsWith("inventory-conformance:"));
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]).toMatchObject({ kind: "deliverable", outcome: "pass" });
+    expect(bindings[0]!.name).toMatch(/^inventory-conformance:sha-256:[a-f0-9]{64}$/);
+    const crashed = await pass1({ scenario: "pass", runners: { runInventoryConformance: async () => { throw new Error("the run crashed"); } } });
+    expect(crashed.exec.code).toBe(1);
+    const failed = crashed.exec.candidate!.gates.find((g) => g.id === "GATE-2")!.legs.filter((l) => l.name.startsWith("inventory-conformance:"));
+    expect(failed).toMatchObject([{ outcome: "fail" }]);
+  });
+
   test("a candidate that already carries a review is structural", async () => {
     const { world, exec } = await pass1();
     const candidate = JSON.parse(world.files.get(exec.candidateFile!)!);
@@ -847,6 +991,20 @@ describe("derived state, never asserted", () => {
       expect(drivers[id].probe.state).not.toBe("untested");
       expect(drivers[id].probe.reason).toBe(formatPrerequisiteReason(drivers[id].routes[0]!.prerequisites!));
     }
+  });
+
+  test("GATE-3's cross-model pair is by FAMILY through the trusted runner resolver: one family, or no resolver, never passes", async () => {
+    const sameFamily = await pass1({ scenario: "pass", runnerFamilies: { "claude-pinned-model": "anthropic", "opencode-pinned-model": "anthropic" } });
+    expect(sameFamily.exec.structural).toBeUndefined();
+    expect(sameFamily.exec.code).toBe(1);
+    for (const name of ["cross-model-live", "same-family-rejected-live"]) expect(legOf(sameFamily.exec.candidate!, "GATE-3", name)!.outcome).toBe("fail");
+    expect(legOf(sameFamily.exec.candidate!, "GATE-3", "cross-model-live")!.reason).toMatch(/two distinct known model families/);
+    const unresolved = await pass1({ scenario: "pass", runnerFamilies: null });
+    expect(unresolved.exec.code).toBe(1);
+    expect(legOf(unresolved.exec.candidate!, "GATE-3", "cross-model-live")!.outcome).toBe("fail");
+    // With the resolver the two distinct families pass (the genuine pass scenario).
+    const distinct = await pass1({ scenario: "pass" });
+    expect(legOf(distinct.exec.candidate!, "GATE-3", "cross-model-live")!.outcome).toBe("pass");
   });
 
   test("delivered is read from the driver's launch-path deliverable leg", async () => {
