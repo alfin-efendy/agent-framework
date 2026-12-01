@@ -231,11 +231,15 @@ this section and a later section follows this section and raises the conflict.
    **W7-EVID** (GATE-1 evidence shape, self-test list, CI config) and **W6-WIRE** (merge op,
    resolver + stamps, metering, review receipt; its `ProbeSessionFactory` deliverable is done
    LAST against the then-current contract) start immediately; **W6-XMV** starts once the
-   capability-record policy fix in `drivers/**` is committed; **W6-OSB, W6-EMIT, W6-PROBE,
-   W6-DIM, W6-X, W6-DETACH and W7-GATE** (all consumers of the GATE-2/GATE-3 evidence
-   verification seams still `loose`) start only after the contract owner's fix pass (round 4,
-   by the reviewing family itself) and re-review #4 are sound. The budgeted-replay fix below is
-   committed (cf10c30), so W6-WIRE's prerequisite is met.
+   capability-record policy fix in `drivers/**` is committed; **W6-EMIT** (its seams — inventory
+   classes, the Codex exemption witness, the build registry — became `ok` in re-review #4) and
+   **W6-OSB** (the PRODUCER of the launcher-owned trusted control observation re-review #4 B1
+   requires; it must not edit `boundary/os-launcher.ts` while the contract owner holds the
+   issuance code there) start after re-review #4; **W6-PROBE, W6-DIM, W6-X, W6-DETACH and
+   W7-GATE** (direct consumers of the standalone-aggregation, candidate, handoff-binding and
+   finalize verifiers still `loose`) start only after the round-5 contract fix (by the reviewing
+   family itself) and re-review #5 are sound. The budgeted-replay fix below is committed
+   (cf10c30), so W6-WIRE's prerequisite is met.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
@@ -268,14 +272,14 @@ this section and a later section follows this section and raises the conflict.
    - **Attested producer backfill:** authored by the orchestrator at
      `<AFW_WORK_ROOT>/reviews/producer-backfill.json` (format `afw-producer-backfill/1`, parsed by
      `parseProducerBackfill`); W7-GATE or W67-INT decides its in-repo location and commits it.
-     The aggregate Phase-1 producer set is `{anthropic, openai}`.
-   - **W6-WIRE / W6-XMV:** mint the `ReviewReceipt` for a reviewing turn and implement
-     `ReviewVerifier` over the journal; implement `ProbeSessionFactory` (attempt-bound,
-     operator-only; verified by `verifyProbeAttempt` using live `launcherIssuanceOf`); build the
      Use the phase base `cb23035ddd1bd5827bab92f6e06278dd3310147b` and the candidate revision
      as the range endpoints. The backfill covers the pre-trailer commits, including
      Wave 1 commits `01645e5` and `4ba317b`. Resolve any abbreviation against the
      full commit ids in that range and reject multiple rows resolving to the same commit.
+     The aggregate Phase-1 producer set is `{anthropic, openai}`.
+   - **W6-WIRE / W6-XMV:** mint the `ReviewReceipt` for a reviewing turn and implement
+     `ReviewVerifier` over the journal; implement `ProbeSessionFactory` (attempt-bound,
+     operator-only; verified by `verifyProbeAttempt` using live `launcherIssuanceOf`); build the
      `RouteEnumerator` with pin-key harness ids (`routeEntriesFromAcpRoutes` plus direct entries
      checked by `checkRouteList`).
    - **W6-PROBE:** route prerequisites are the applicable, detected-missing items, reason from
@@ -321,6 +325,21 @@ this section and a later section follows this section and raises the conflict.
      refuse an unsupported effort like the ACP routes (F24 wrong-route control on every route).
    - **W6-PROBE / W6-DIM (M6 host integration):** a probed, turn-attested host-usage feed so F21's
      shared-turn budget leg stops standing in a host-turn run for the host's consumption.
+   - **From the W6-XMV hand-back:** (a) contract owner — declare `writerOutputSource?(request,
+     ctx?)` on `AgentDriver` and let `routeEntriesFromAcpRoutes` take the harness per row (so
+     acp-generic needs no per-peer workaround); (b) **W67-INT** — export the new `drivers/index.ts`
+     symbols (`driverRouteEnumerator`, `listDriverRoutes`, `driverRouteTables`, the tables,
+     `ACP_GENERIC_PEER_ROUTES`, `ACP_FALLBACK_PEERS`, `DriverRouteRow`, `WriterOutputSource`,
+     `piRouteMode`) and `routing/index.ts` from the barrel, wire `driverRouteEnumerator` as
+     `Phase1Context.routes`, and regenerate `targets/` through the public build once ALL Round-B
+     runtime work has landed (the bundle includes the workflow runtime, so interim build-drift is
+     expected and no task commits a bundle that contains another task's in-flight code);
+     (c) **conformance owner at Round C** (no Round-B owner): the offline test helper
+     `packages/workflow/test/support/offline-drivers.ts` `offlineClaude` must build its evidence
+     from a fixed confirmed pair (not from `req.model`/`req.effort`), and F24 in
+     `tests/conformance/runtime/fixtures/model-effort.ts` adds the claude-cli unsupported-effort
+     control to its bad case (the refusal is a run-level `setting-unsupported` raised at preflight,
+     so the harness must catch it) and drops its "GATE-2 probe outcome" deferral.
 10. **The offline gate must cover `tests/gate` and `tests/replay` (binding).** `ci:tier1` is
     `bun test packages servers plugins tests/conformance`; the Phase-0 gate-runner tests under
     `tests/gate/**` and the recorded-journal replay suite under `tests/replay/**` are outside it,
