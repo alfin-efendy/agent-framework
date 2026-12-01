@@ -1,0 +1,109 @@
+// Subject 5.C — Parallel groups (spec section 5).
+//
+// F5 checks input-order results even under a deliberately different completion
+// order. F15 and F36 exercise synchronous and asynchronous member failure while
+// the barrier still resolves (never rejects) and preserves slot order.
+
+import { defineFixture, type Fixture } from "./_fixture.ts";
+import { assert, assertEqual } from "./_assert.ts";
+import { dispatches, runFake, settles, type Ref } from "../_harness.ts";
+import { journalOf } from "../_harness.ts";
+import { GatedDriver, makeSupervisor, WRITE, type RunResult } from "../_support.ts";
+import type { FakeResponse } from "../../../../packages/workflow/src/drivers/fake.ts";
+import type { JournalRecord } from "@afw/schemas";
+
+interface GatedRun {
+  readonly result: RunResult;
+  readonly records: JournalRecord[];
+}
+
+/**
+ * Run a three-member `parallel` holding all three in flight together, then release
+ * them to complete in the controlled order — so slot order cannot be an artefact of
+ * serial, in-order execution.
+ */
+async function runGated(label: string, script: string, entered: readonly string[]): Promise<GatedRun> {
+  const responses: Record<string, FakeResponse> = {
+    a: { kind: "value", value: "A" },
+    c: { kind: "value", value: "C" },
+    fail: { kind: "failure" },
+  };
+  const driver = new GatedDriver(responses, ["c", "a", "fail"]);
+  const { supervisor, workRoot } = makeSupervisor(label, { fake: driver }, { maxConcurrency: 3 });
+  const runP = supervisor.run(
+    { script, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE },
+    WRITE,
+  );
+  await Promise.all(entered.map((p) => driver.waitEntered(p)));
+  driver.release();
+  const result = await runP;
+  return { result, records: journalOf(workRoot, result.runId) };
+}
+
+const GOOD5 = "async function run(){ return await parallel([()=>agent('a'),()=>agent('fail'),()=>agent('c')]); }";
+const BAD5 = "async function run(){ return await parallel([()=>agent('c'),()=>agent('a'),()=>agent('fail')]); }";
+
+export const f5: Fixture = defineFixture<GatedRun>({
+  id: "F5",
+  subject: "5.C",
+  title: "parallel fills slots in INPUT order under a controlled COMPLETION order; a failing member settles null",
+  guarantee: (r) => JSON.stringify(r.result.value) === JSON.stringify(["A", null, "C"]),
+  good: () => runGated("f5-good", GOOD5, ["a", "fail", "c"]),
+  // Bad: the SAME members in a different INPUT order fill different slots (["C","A",null]).
+  bad: () => runGated("f5-bad", BAD5, ["a", "fail", "c"]),
+  expected: ([good]) => {
+    const rid = good!.result.runId;
+    const s = good!.records.filter((r): r is Extract<JournalRecord, { kind: "settle" }> => r.kind === "settle");
+    assertEqual(s.length, 3, "F5 has three settlements");
+    const byOp = new Map(s.map((x) => [x.opId, x]));
+    assertEqual(byOp.get(`${rid}-call-0`)!.value, "A", "F5 slot 0 is A");
+    assert(byOp.get(`${rid}-call-1`)!.failure !== undefined, "F5 slot 1 (failing member) records a failure");
+    assertEqual(byOp.get(`${rid}-call-1`)!.value, undefined, "F5 the failing member caches no value");
+    assertEqual(byOp.get(`${rid}-call-2`)!.value, "C", "F5 slot 2 is C");
+    // The completion order (c, a, fail) differs from the input/slot order.
+    const settleOrder = s.slice().sort((x, y) => x.settlementOrder - y.settlementOrder).map((x) => x.opId);
+    assertEqual(settleOrder, [`${rid}-call-2`, `${rid}-call-0`, `${rid}-call-1`], "F5 completion order differs from slot order");
+  },
+});
+
+export const f15: Fixture = defineFixture<Ref>({
+  id: "F15",
+  subject: "5.C",
+  title: "parallel with a thunk that throws synchronously resolves that slot to null; the barrier never rejects",
+  guarantee: (r) =>
+    r.result.status === "completed" && Array.isArray(r.result.value) && (r.result.value as unknown[])[1] === null,
+  good: () => runFake("f15-good", "async function run(){ return await parallel([()=>agent('a'), ()=>{ throw new Error('boom'); }]); }"),
+  // Bad: both members are agent calls, so slot 1 is a value, not null.
+  bad: () => runFake("f15-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b')]); }"),
+  expected: ([good]) => {
+    assertEqual(good!.result.value, ["fake:a", null], "F15 the throwing thunk's slot is null, slot 0 unaffected");
+  },
+});
+
+export const f36: Fixture = defineFixture<Ref>({
+  id: "F36",
+  subject: "5.C",
+  title: "parallel with a rejecting-promise thunk resolves to null; a held sibling proves the barrier is not a race",
+  guarantee: (r) =>
+    r.result.status === "completed" && JSON.stringify(r.result.value) === JSON.stringify(["fake:a", null, "fake:c"]),
+  // `c` is held (delayed) until after `a` settles, so the held sibling cannot win a race.
+  good: () =>
+    runFake(
+      "f36-good",
+      "async function run(){ return await parallel([()=>agent('a'), ()=>Promise.reject(new Error('r')), ()=>agent('c')]); }",
+      { responses: { a: { kind: "value", value: "fake:a", delayMs: 2 }, c: { kind: "value", value: "fake:c", delayMs: 30 } } },
+    ),
+  // Bad: all three members are agent calls, so slot 1 is a value, not null.
+  bad: () => runFake("f36-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b'), ()=>agent('c')]); }"),
+  expected: ([good]) => {
+    assertEqual(good!.result.value, ["fake:a", null, "fake:c"], "F36 the rejecting thunk's slot is null; held sibling still fills its slot");
+    // The held sibling settled after a — proving the barrier waited, not raced.
+    // Map each prompt to its settlement order via the journal (the rejecting thunk
+    // makes no agent call, so op ids are not simply the slot indices).
+    const orderOf = (prompt: string): number => {
+      const dispatch = dispatches(good!).find((d) => d.prompt === prompt);
+      return settles(good!).find((s) => s.opId === dispatch?.opId)?.settlementOrder ?? -1;
+    };
+    assert(orderOf("c") > orderOf("a") && orderOf("a") >= 0, "F36 the held sibling (c) settles after a");
+  },
+});
