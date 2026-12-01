@@ -10,7 +10,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { evidenceDigest, launchChallengeOf } from "@afw/schemas";
+import { evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
 import { installConfinedChildCreator, launcherIssuanceOf, readLauncherIssuance } from "../src/boundary/os-launcher.ts";
@@ -80,18 +80,21 @@ async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttem
 }
 
 function workerOf(c: EstablishedConfinement, n: string): ProbeAttemptWorker {
-  const a = c.spawn.assignment;
+  const issued = c.spawn;
+  const a = issued.assignment;
   return {
-    confinement: c, workerIdentity: c.identity.account, grantDigest: `grant-${n}`, grant: "workspace-write",
-    worktree: `worktrees/${n}`, brokerEndpoint: `127.0.0.1:70${n === "a" ? 1 : 2}`, runId: a.runId, heldOperation: a.opId,
+    confinement: c, workerIdentity: c.identity.account, grantDigest: evidenceDigest(issued.grantCanonical), grant: "workspace-write",
+    worktree: path.relative(resolveWorkRoot().workRoot, issued.checkout).split(path.sep).join("/"),
+    brokerEndpoint: issued.egress.allow[0]!, runId: a.runId, heldOperation: a.opId,
     controlIdentity: `control-${n}`, controlGrantDigest: `control-grant-${n}`, attemptId: a.attemptId,
   };
 }
 
 /** Assemble a handoff the way production does: the digest is (re)computed over whatever the attempt carries. */
 function attemptOf(request: ProbeAttemptRequest, workers: readonly [ProbeAttemptWorker, ProbeAttemptWorker], overrides: Partial<ProbeAttempt> = {}): ProbeAttempt {
+  const issued = workers.flatMap(w => launcherIssuanceOf(w.confinement)?.issuance ?? []);
   const base = {
-    attemptId: "attempt-1", request, configurationDigest: workers[0].confinement.receipts.configDigest,
+    attemptId: "attempt-1", request, configurationDigest: probeConfigurationDigestOf(issued),
     driver: { id: "claude-cli", version: "1.0.0" } as never, driverContext: {} as never,
     observer: { workerIdentity: "afw-observer", grantDigest: "observer-grant" }, runStore: "runs",
     workers, authorizedControls: ["egressDenied", "executorWrite"], launcher: { kind: "production" as const, revision: "afw-os-launcher/2" },
@@ -126,6 +129,11 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     expect(launch.subjectDigest).toBe(evidenceDigest(subject));
     expect(launch.workers.map((w) => w.workerChallenge)).toEqual([a.spawn.challenge, b.spawn.challenge]);
     expect(launch.workers.every((w) => readLauncherIssuance(w.issuanceDigest)?.attemptChallenge === request.challenge)).toBe(true);
+    expect(launch.configurationDigest).toBe(probeConfigurationDigestOf([issuedA.issuance, launcherIssuanceOf(b)!.issuance]));
+    Object.assign(attempt, { configurationDigest: sha("changed after verification") });
+    Object.assign(attempt, { handoffDigest: probeHandoffDigest(attempt) });
+    expect(isVerifiedProbeAttempt(attempt)).toBe(false);
+    expect(() => probeLaunchBindingOf(attempt)).toThrow("needs a verified production attempt");
   });
 
   test("a ROUTE substitution with a re-digested handoff FAILS: the workers were issued for another launch route", async () => {
@@ -160,6 +168,24 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       expect(attempt.handoffDigest).toBe(probeHandoffDigest(attempt)); // re-digested: the digest alone cannot catch it
       expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: "a worker was issued for another assignment" });
     }
+  });
+
+  test("re-digested checkout, broker, grant and configuration substitutions fail", async () => {
+    const launcher = launcherOf();
+    const request = requestOf();
+    const a = workerOf(await establishWorker(launcher, request, "a"), "a");
+    const b = workerOf(await establishWorker(launcher, request, "b"), "b");
+    for (const change of [
+      { worktree: "worktrees/substituted" },
+      { brokerEndpoint: "127.0.0.1:6999" },
+      { grant: "full" as const },
+      { grantDigest: sha("other grant") },
+    ]) {
+      const attempt = attemptOf(request, [a, { ...b, ...change }]);
+      expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: expect.stringContaining("issued resources") });
+    }
+    const attempt = attemptOf(request, [a, b], { configurationDigest: sha("other configuration") });
+    expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: expect.stringContaining("issued configuration") });
   });
 
   test("a copied establishment, a fabricated issuance, an unbound attempt or a stale outer challenge FAILS", async () => {

@@ -16,7 +16,7 @@
 // probe session or a probe report's launch binding, so a double on either side cannot
 // silently stand in for production.
 
-import { canonicalJson, evidenceDigest, isProvisioningItemId, launchChallengeOf } from "@afw/schemas";
+import { canonicalJson, evidenceDigest, isProvisioningItemId, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
 import type { Phase1DriverId, ProbeLaunchBinding, ProbeSubject, ProvisioningItemId } from "@afw/schemas";
 import type { AgentDriver, DispatchRequest, DriverContext } from "../drivers/types.ts";
 import {
@@ -139,16 +139,22 @@ export function probeHandoffDigest(
   });
 }
 
-/** Whether the real launcher issued this spawn and still holds it established (its dispatch admission registry). */
+/** @deprecated Probe handoffs use `launcherIssuanceOf` on the full live establishment. */
 export function launcherIssuedSpawn(spawn: EffectiveLaunchDescriptor): boolean {
   return establishedWorkerFor({ confinement: spawn } as unknown as DispatchRequest, spawn.route);
 }
 
-const verifiedAttempts = new WeakMap<ProbeAttempt, readonly [IssuanceView, IssuanceView]>();
+const verifiedAttempts = new WeakMap<ProbeAttempt, {
+  readonly views: readonly [IssuanceView, IssuanceView];
+  readonly digest: string;
+  readonly issuanceOf: IssuanceOf;
+}>();
 
 /** True only for an attempt `verifyProbeAttempt` accepted. */
 export function isVerifiedProbeAttempt(attempt: ProbeAttempt): boolean {
-  return verifiedAttempts.has(attempt);
+  const verified = verifiedAttempts.get(attempt);
+  return !!verified && attempt.lifecycle.state() === "established" &&
+    attempt.handoffDigest === verified.digest && probeHandoffDigest(attempt, verified.issuanceOf) === verified.digest;
 }
 
 /** The verdict on a handoff. */
@@ -187,6 +193,7 @@ export function verifyProbeAttempt(
   }
   const attempt = outcome.attempt;
   if (!attempt || typeof attempt !== "object") return fail("missing probe handoff: an opened outcome carries no attempt");
+  verifiedAttempts.delete(attempt);
   if (canonicalJson(attempt.request) !== canonicalJson(request)) return fail("mismatched probe handoff: the attempt answers another request");
   if (attempt.driver?.id !== request.driverId || attempt.driver?.id !== request.subject.driver) return fail("mismatched probe handoff: the attempt drives another driver");
   const controls = (list: readonly string[]) => [...new Set(list)].sort().join("\n");
@@ -206,13 +213,18 @@ export function verifyProbeAttempt(
     const { issuance } = view;
     if (issuance.attemptChallenge !== request.challenge) return fail("a worker's issuance is not bound to this attempt's challenge");
     if (issuance.route !== request.subject.mode) return fail("a worker was issued for another launch route");
+    if (issuance.launcherRevision !== attempt.launcher.revision) return fail("a worker was issued by another launcher revision");
     const assignment = issuance.assignment;
-    if (assignment.runId !== worker.runId || assignment.attemptId !== worker.attemptId || assignment.opId !== worker.heldOperation) {
+    if (assignment.runId !== worker.runId || assignment.attemptId !== worker.attemptId || assignment.opId !== worker.heldOperation ||
+        canonicalJson(assignment) !== canonicalJson(c.spawn.assignment)) {
       return fail("a worker was issued for another assignment");
     }
     const account = issuance.account.toLowerCase();
     if (account !== worker.workerIdentity.toLowerCase() || c.spawn.account.toLowerCase() !== account || c.identity.account.toLowerCase() !== account) {
       return fail("a worker identity is not its issued account");
+    }
+    if (!issuance.principal || issuance.principal !== c.spawn.principal || issuance.principal !== c.identity.principal) {
+      return fail("a worker identity is not its issued principal");
     }
     if (c.spawn.challenge !== issuance.workerChallenge || c.receipts.challenge !== issuance.workerChallenge || c.receipts.source !== "os-observer") {
       return fail("a worker's bootstrap observation does not bind its issued worker challenge");
@@ -220,14 +232,24 @@ export function verifyProbeAttempt(
     if (issuance.bootstrapDigest !== evidenceDigest(c.receipts) || issuance.configurationDigest !== bootstrapConfigDigest(c.spawn)) {
       return fail("a worker's bootstrap or configuration is not the issued one");
     }
+    if (!issuance.worktree || issuance.worktree !== worker.worktree || issuance.brokerEndpoint !== worker.brokerEndpoint ||
+        issuance.grant !== worker.grant || issuance.grantDigest !== worker.grantDigest) {
+      return fail("a worker's checkout, broker or grant differs from its issued resources");
+    }
     views.push(view);
   }
   if (views[0]!.issuance.workerChallenge === views[1]!.issuance.workerChallenge || views[0]!.issuanceDigest === views[1]!.issuanceDigest) {
     return fail("the two workers do not carry distinct launcher issuances");
   }
+  if (views[0]!.issuance.principal.toLowerCase() === views[1]!.issuance.principal.toLowerCase()) {
+    return fail("the two workers share an issued principal");
+  }
+  if (attempt.configurationDigest !== probeConfigurationDigestOf(views.map(view => view.issuance))) {
+    return fail("the attempt does not bind both workers' issued configuration and bootstrap");
+  }
   if (attempt.lifecycle?.state() !== "established") return fail("the probe attempt is not live");
   if (attempt.handoffDigest !== probeHandoffDigest(attempt, issuanceOf)) return fail("the probe handoff digest does not bind the attempt");
-  verifiedAttempts.set(attempt, [views[0]!, views[1]!]);
+  verifiedAttempts.set(attempt, { views: [views[0]!, views[1]!], digest: attempt.handoffDigest, issuanceOf });
   return { verified: true, attempt };
 }
 
@@ -237,8 +259,9 @@ export function verifyProbeAttempt(
  * configuration digest and each worker's launcher-issued challenge and issuance digest.
  */
 export function probeLaunchBindingOf(attempt: ProbeAttempt): ProbeLaunchBinding {
-  const views = verifiedAttempts.get(attempt);
-  if (!views) throw new Error("a launch binding needs a verified production attempt (verifyProbeAttempt)");
+  const verified = verifiedAttempts.get(attempt);
+  if (!verified || !isVerifiedProbeAttempt(attempt)) throw new Error("a launch binding needs a verified production attempt (verifyProbeAttempt)");
+  const { views } = verified;
   const { request } = attempt;
   return {
     launcherRevision: views[0].issuance.launcherRevision,
@@ -246,7 +269,7 @@ export function probeLaunchBindingOf(attempt: ProbeAttempt): ProbeLaunchBinding 
     subjectDigest: evidenceDigest(request.subject),
     nonce: request.nonce,
     attemptChallenge: request.challenge,
-    configurationDigest: attempt.configurationDigest,
+    configurationDigest: probeConfigurationDigestOf(views.map(view => view.issuance)),
     workers: [
       { account: views[0].issuance.account, workerChallenge: views[0].issuance.workerChallenge, issuanceDigest: views[0].issuanceDigest },
       { account: views[1].issuance.account, workerChallenge: views[1].issuance.workerChallenge, issuanceDigest: views[1].issuanceDigest },

@@ -28,8 +28,8 @@ export {
 export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
 export {
   verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest,
-  gate2ExercisedError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
-  type Gate2EvidenceBundle,
+  gate2ExercisedError, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
+  type Gate2EvidenceBundle, type Gate3Artifacts, type Phase1CandidateEvidence,
 } from "./evidence.ts";
 export { canonicalJson, isEvidenceDigest } from "./digest.ts";
 
@@ -57,7 +57,10 @@ export type {
   ProducerBackfill,
 } from "./review.ts";
 export { compileAuthorValidator } from "./author-validator.ts";
-export { validate, validateGateReportCandidate, phase1GateExit, formatErrors, type ValidationResult } from "./validate.ts";
+export {
+  validate, validateGateReportCandidate, phase1GateExit, THIRD_FAMILY_UNAVAILABLE, formatErrors,
+  type ValidationResult, type Phase1ReviewStage, type Phase1GateExit,
+} from "./validate.ts";
 
 // The Phase-1 exit-gate vocabulary (spec 11, 12, 14, 15, 16.3): the closed sets the
 // gate report, the legs, the provisioning declaration and the review rely on.
@@ -125,6 +128,7 @@ export {
   ACP_PEER_HARNESS,
   pinKeyOf,
   routePinChecks,
+  exercisedSubjectError,
   routeInventoryOf,
   routeInventoryDigest,
   REQUIRED_LEG_EVIDENCE,
@@ -140,6 +144,7 @@ export {
   gate3PrerequisiteAdmissible,
   gate3EvidenceErrors,
   launchChallengeOf,
+  probeConfigurationDigestOf,
   CODEX_CONFORMANCE_FORMAT,
   CODEX_PORTABLE_INSTALL_ROUTE,
   isRealDigest,
@@ -172,6 +177,7 @@ export type {
   DetectedItem,
   ProvisioningSnapshot,
   Phase1Pins,
+  Phase1RunnerTuple,
   RouteInventory,
   ProbeRouteEvidence,
   ConfinementEvidence,
@@ -192,6 +198,8 @@ export type {
   LaunchIssuanceRecord,
   LaunchIssuanceReader,
   CodexPortableConformance,
+  CodexInstallRunReceipt,
+  CodexInstallRunReader,
 } from "./phase1-gate.ts";
 
 export { loadYaml, parseYaml } from "./load-yaml.ts";

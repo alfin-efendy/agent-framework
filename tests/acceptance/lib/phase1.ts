@@ -20,10 +20,10 @@
 //   - the inventory classes and tag convention, the evidence layout and the list of
 //     offline acceptance self-test files.
 //
-// Everything is offline and side-effect free except the two explicit readers
-// (`readPhase1Pins`, `readProvisioningDeclaration`). Test doubles never live here.
+// Verification reads evidence through the injected readers. Test doubles never live here.
 
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import {
   aggregateOutcome,
@@ -38,11 +38,15 @@ import {
   REQUIRED_LEGS,
   isApplicablePrerequisite,
   detectedMissing,
+  checkRouteList,
   parsePhase1Pins,
   gate3EvidenceContextOf,
   gate3EvidenceErrors,
   gate3PrerequisiteAdmissible,
-  gate2ExercisedError,
+  verifyRouteEvidence,
+  gate3LegArtifactError,
+  exercisedSubjectError,
+  type Gate3Artifacts,
   type Gate3EvidenceContext,
   type LaunchIssuanceReader,
   type RouteRequirements,
@@ -53,6 +57,7 @@ import {
   type Phase1DriverId,
   type Phase1GateId,
   type Phase1Pins,
+  type Phase1RunnerTuple,
   type ProvisioningCheck,
   type ProvisioningDeclaration,
   type ProvisioningItemId,
@@ -63,6 +68,7 @@ import {
 } from "@afw/schemas";
 import type {
   CapabilityRecord,
+  CodexInstallRunReader,
   HarnessToolsRegistry,
   LegArtifactVerifiers,
   PhaseCommit,
@@ -183,6 +189,10 @@ export {
   isRealDigest,
   parseCodexPortableConformance,
   phase1GateExit,
+  THIRD_FAMILY_UNAVAILABLE,
+  validateGateReportCandidate,
+  probeConfigurationDigestOf,
+  exercisedSubjectError,
 } from "@afw/schemas";
 export type {
   RouteEntry,
@@ -223,6 +233,13 @@ export type {
   LaunchIssuanceRecord,
   LaunchIssuanceReader,
   CodexPortableConformance,
+  CodexInstallRunReader,
+  CodexInstallRunReceipt,
+  Phase1RunnerTuple,
+  Phase1CandidateEvidence,
+  Phase1ReviewStage,
+  Phase1GateExit,
+  Gate3Artifacts,
 } from "@afw/schemas";
 export {
   verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn, probeLaunchBindingOf, launcherIssuanceOf,
@@ -361,18 +378,21 @@ export function aggregatePhase1(
     readonly snapshot?: ProvisioningSnapshot;
     readonly routeOf?: (legName: string) => { readonly driver: string; readonly route: string; readonly subjectHarness: string } | undefined;
     readonly gate3?: Gate3EvidenceContext;
+    readonly gate3Artifacts?: Gate3Artifacts;
   },
 ): Phase1GateResult {
   const out: Phase1Leg[] = [];
   const index = new Map<string, number>();
   const missing = context?.snapshot ? new Set<string>(detectedMissing(context.snapshot)) : undefined;
+  const verified = context?.gate3 && gate3Verified.get(context.gate3);
+  const evidenceContext = verified?.context ?? context?.gate3;
   for (const leg of legs) {
     let normalized = normalizeLeg(leg, declaration);
     if (normalized.outcome === "unsupported") {
       const route = context?.routeOf?.(normalized.name);
       const ids = normalized.prerequisites ?? [];
-      const inapplicable = ids.filter((item) => id === "GATE-3" && context?.gate3
-        ? !gate3PrerequisiteAdmissible(normalized.name, item, context.gate3)
+      const inapplicable = ids.filter((item) => id === "GATE-3" && evidenceContext
+        ? !gate3PrerequisiteAdmissible(normalized.name, item, evidenceContext)
         : !isApplicablePrerequisite(id, normalized.name, item, route));
       const undetected = missing ? ids.filter((item) => !missing.has(item)) : [];
       if (inapplicable.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) not applicable to this leg: ${inapplicable.join(", ")}`);
@@ -400,9 +420,12 @@ export function aggregatePhase1(
   }
   if (id === "GATE-3") {
     // THE GATE-3 evidence rule, one implementation with the report check.
-    const errors = gate3EvidenceErrors(out, context?.gate3);
+    const errors = gate3EvidenceErrors(out, evidenceContext);
+    const probes = verified?.probes ?? new Map<string, ProbeReport>();
     for (const [i, leg] of out.entries()) {
-      const problem = errors.get(leg.name);
+      const problem = errors.get(leg.name) ?? (evidenceContext && gate3LegArtifactError(
+        leg, evidenceContext.revision, probes, context?.gate3Artifacts, verified?.issuanceOf,
+      ));
       if (problem) out[i] = failLeg(leg.name, leg.kind, problem);
     }
   }
@@ -431,19 +454,55 @@ export function probeLegsOf(
   return PHASE1_DRIVER_IDS.flatMap((driver) => summary.drivers[driver].routes.map((route) => probeLegOf(route, snapshot, evidenceOk(route))));
 }
 
+const gate3Verified = new WeakMap<Gate3EvidenceContext, {
+  readonly context: Gate3EvidenceContext;
+  readonly probes: ReadonlyMap<string, ProbeReport>;
+  readonly issuanceOf: LaunchIssuanceReader;
+}>();
+
 /**
- * The GATE-3 evidence context of a GATE-2 summary: only routes whose exercised evidence
- * VERIFIES (`gate2ExercisedError`, with the launcher's issuance records when given) and
- * the summary's declaration. The standalone GATE-3 aggregation checks real passes
- * against it.
+ * Check every summary link before making its exercised routes available to GATE-3.
+ * An inconsistent summary supplies no exercised selection.
  */
 export function gate3EvidenceContextFromSummary(
   summary: Pick<Gate2Summary, "revision" | "drivers" | "declaration">,
-  issuanceOf?: LaunchIssuanceReader,
+  issuanceOf: LaunchIssuanceReader,
+  runner: Phase1RunnerTuple,
 ): Gate3EvidenceContext {
-  const verified = PHASE1_DRIVER_IDS.flatMap((driver) => summary.drivers[driver].routes)
-    .filter((route) => route.outcome === "exercised" && gate2ExercisedError(route.report, route.record, issuanceOf) === undefined);
-  return gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: verified });
+  const verified: RouteOutcome[] = [];
+  const probes = new Map<string, ProbeReport>();
+  const ids = new Set<string>();
+  const launches = new Set<string>();
+  let valid = runner?.revision === summary.revision && runner.hostOS === "windows";
+  for (const driver of PHASE1_DRIVER_IDS) {
+    const routes = summary.drivers[driver].routes;
+    try {
+      checkRouteList(driver, routes);
+    } catch {
+      valid = false;
+    }
+    for (const route of routes) {
+      try {
+        const probe = verifyRouteEvidence(route, summary.revision, route.report, route.record, issuanceOf);
+        if (ids.has(probe.probeId) || route.driver !== driver || probe.subject.driver !== driver) throw new Error("invalid route link");
+        ids.add(probe.probeId);
+        if (probe.outcome !== "exercised") continue;
+        if (exercisedSubjectError(probe.subject, driver, route.route, runner.pins, runner.policy)) throw new Error("unverified runner tuple");
+        const launch = probe.launch!;
+        for (const token of [launch.attemptChallenge, ...launch.workers.map(worker => worker.issuanceDigest)]) {
+          if (launches.has(token)) throw new Error("reused launcher issuance or challenge");
+          launches.add(token);
+        }
+        verified.push(route);
+        probes.set(probe.probeId, structuredClone(probe));
+      } catch {
+        valid = false;
+      }
+    }
+  }
+  const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: valid ? verified : [] });
+  if (valid) gate3Verified.set(context, { context: structuredClone(context), probes, issuanceOf });
+  return context;
 }
 
 /** Convert a gate result to the report's gate object (copies arrays; throws on an empty leg list). */
@@ -467,6 +526,13 @@ export function toReportGate(result: Phase1GateResult): Phase1Gate {
 /** Read the pin slots from the repository's `scripts/pins.json` (`parsePhase1Pins`/`pinChecks` are re-exported above). */
 export function readPhase1Pins(repoRoot: string): Phase1Pins {
   return parsePhase1Pins(JSON.parse(readFileSync(path.join(repoRoot, "scripts", "pins.json"), "utf8")));
+}
+
+/** Read the committed pin values for the revision being assembled or finalized. */
+export function readPhase1PinsAtRevision(repoRoot: string, revision: string): Phase1Pins {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) throw new Error("pin lookup needs a complete Git revision");
+  const raw = execFileSync("git", ["show", `${revision}:scripts/pins.json`], { cwd: repoRoot, encoding: "utf8" });
+  return parsePhase1Pins(JSON.parse(raw));
 }
 
 /** The environment flag that grants live (paid) spend; defaults to NOT granted. */
@@ -649,12 +715,12 @@ export function probeSessionFromAttempt(attempt: ProbeAttempt, extras: {
 }): ProbeSession {
   if (!isVerifiedProbeAttempt(attempt)) throw new Error("a probe session needs a verified production attempt (verifyProbeAttempt)");
   const { request } = attempt;
+  const launch = probeLaunchBindingOf(attempt);
   if (extras.revision !== request.revision) throw new Error("a probe session must run at its attempt request's revision");
   return {
     attempt,
     driverId: request.driverId, route: request.route, subject: request.subject, probeId: request.probeId,
-    revision: request.revision, challenge: request.challenge, configurationDigest: attempt.configurationDigest,
-    launch: probeLaunchBindingOf(attempt),
+    revision: request.revision, challenge: request.challenge, configurationDigest: launch.configurationDigest, launch,
     liveSpend: extras.liveSpend, signal: extras.signal, daemon: extras.daemon,
     driver: attempt.driver, driverContext: attempt.driverContext, observer: attempt.observer, runStore: attempt.runStore,
     workers: attempt.workers, ...(extras.crossRun ? { crossRun: extras.crossRun } : {}),
@@ -861,8 +927,11 @@ export interface GateRunners {
  */
 export interface TrustedGateInputs {
   routeInventory(revision: string): RouteInventory;
+  /** Resolve the designated Windows tuple and central pin values at the supplied revision. */
+  runnerTuple(revision: string): Phase1RunnerTuple;
   /** The bundled codex decision and the conformance result it rests on, when codex-native is exempted. */
   codexPortableDecision(): Promise<{ readonly decision: unknown; readonly conformance: unknown } | undefined>;
+  readonly codexInstallRun: CodexInstallRunReader;
   /** The launcher's durable issuance records (`readLauncherIssuance`), for the launch bindings. */
   readonly launcherIssuance: LaunchIssuanceReader;
   readonly reviewVerifier: ReviewVerifier;

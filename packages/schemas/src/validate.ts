@@ -13,8 +13,8 @@
 
 import { createHash } from "node:crypto";
 import { budgetStateError } from "./budget-state.ts";
-import { phase1ReportError, routeEvidenceError } from "./evidence.ts";
-import type { JournalRecord } from "./types.ts";
+import { candidateSubjectError, phase1ReportError, routeEvidenceError, verifyPhase1CandidateEvidence, type Phase1CandidateEvidence } from "./evidence.ts";
+import type { JournalRecord, Phase1GateReport } from "./types.ts";
 import { compileAuthorValidator } from "./author-validator.ts";
 import type { ErrorObject } from "ajv";
 import { assertSchemaKey, getValidator, type SchemaKey } from "./registry.ts";
@@ -162,8 +162,10 @@ export function validate(schemaId: SchemaKey, instance: unknown): ValidationResu
  * applies, including the recomputed evidence digest; only the review is replaced by
  * a well-formed placeholder bound to the candidate's own revision and digest. A
  * candidate that already carries a review, or is not a Phase-1 report, is refused.
+ * Exercised routes, real GATE-3 passes and a Codex-native exemption additionally
+ * require the independent evidence supplied by the runner.
  */
-export function validateGateReportCandidate(candidate: unknown): ValidationResult {
+export function validateGateReportCandidate(candidate: unknown, evidence?: Phase1CandidateEvidence): ValidationResult {
   if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
     return { ok: false, errors: [syntheticError("candidate", "", "the gate-report candidate must be a JSON object")] };
   }
@@ -185,23 +187,52 @@ export function validateGateReportCandidate(candidate: unknown): ValidationResul
     boundEvidenceDigest: record["evidenceDigest"],
     receiptDigest: "sha-256:" + "0".repeat(64),
   };
-  return validate("gate-report", { ...record, independentVerification: placeholder });
+  const report = { ...record, independentVerification: placeholder };
+  const structural = validate("gate-report", report);
+  if (!structural.ok) return structural;
+  const phase1 = report as unknown as Phase1GateReport;
+  try {
+    const subjectError = candidateSubjectError(phase1);
+    if (subjectError) throw new Error(subjectError);
+    if (evidence) verifyPhase1CandidateEvidence(phase1, evidence);
+    else if (phase1.inventory.some(item => item.name === "codex-native" && item.liveProvisioning === "not-applicable")) {
+      throw new Error("a Codex-native exemption needs a verified independent install-run witness");
+    } else if (Object.values(phase1.drivers).some(driver => driver.routes.some(route => route.outcome === "exercised")) ||
+      phase1.gates.find(gate => gate.id === "GATE-3")!.legs.some(leg => leg.kind === "real" && leg.outcome === "pass")) {
+      throw new Error("an exercised route or a real GATE-3 pass needs independent candidate evidence");
+    }
+  } catch (error) {
+    return { ok: false, errors: [syntheticError("candidateEvidence", "", (error as Error).message)] };
+  }
+  return structural;
 }
+
+export const THIRD_FAMILY_UNAVAILABLE = "review.third-family-unavailable" as const;
+
+export type Phase1ReviewStage =
+  | { readonly stage: "initial" }
+  | { readonly stage: "finalize"; readonly review: "accepted" | "rejected" | "third-family-unavailable" };
+
+export type Phase1GateExit = { readonly exit: 0 | 1 | 2 | 3; readonly prerequisite?: typeof THIRD_FAMILY_UNAVAILABLE };
 
 /**
  * The gate runner's exit for an unsigned Phase-1 candidate (plan section 7 exit matrix):
  * 2 when the candidate is structurally invalid (`validateGateReportCandidate`); 1 when
  * any gate fails — a correctly reported failure (a failed probe, a regression, a
  * must-deliver gap) is an unsigned FAILURE candidate, never a structural exit; 3 when
- * nothing fails and a gate is withheld; when all three pass, 0 only with an accepted
- * review, else 1.
+ * nothing fails and a gate is withheld, or finalize detects an unavailable independent
+ * reviewer. A rejected supplied review fails. An all-pass initial run awaits review.
  */
-export function phase1GateExit(candidate: unknown, reviewAccepted: boolean): 0 | 1 | 2 | 3 {
-  if (!validateGateReportCandidate(candidate).ok) return 2;
+export function phase1GateExit(candidate: unknown, stage: Phase1ReviewStage, evidence?: Phase1CandidateEvidence): Phase1GateExit {
+  if (!validateGateReportCandidate(candidate, evidence).ok) return { exit: 2 };
   const outcomes = (candidate as { gates: readonly { outcome: string }[] }).gates.map((gate) => gate.outcome);
-  if (outcomes.includes("fail")) return 1;
-  if (outcomes.includes("unsupported")) return 3;
-  return reviewAccepted ? 0 : 1;
+  if (outcomes.includes("fail")) return { exit: 1 };
+  if (stage.stage === "finalize" && stage.review === "rejected") return { exit: 1 };
+  if (stage.stage === "finalize" && stage.review === "third-family-unavailable") {
+    return { exit: 3, prerequisite: THIRD_FAMILY_UNAVAILABLE };
+  }
+  if (outcomes.includes("unsupported")) return { exit: 3 };
+  return { exit: stage.stage === "finalize" && stage.review === "accepted" ? 0 : 1 };
 }
 
 /** Human-readable one-line summary of validation errors, for diagnostics. */

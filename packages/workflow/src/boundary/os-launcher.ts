@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { evidenceDigest } from "@afw/schemas";
+import { evidenceDigest, type LaunchIssuanceRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
@@ -126,21 +126,9 @@ export function establishedWorkerFor(req: DispatchRequest, mode: string): boolea
  * durably under the work root (`readLauncherIssuance`) for verification by another
  * process. It holds no secret.
  */
-export interface LauncherIssuance {
-  readonly launcherRevision: string;
+export interface LauncherIssuance extends LaunchIssuanceRecord {
   readonly assignment: OperationAssignment;
   readonly stepId: string;
-  /** The launch route (the probed subject's mode). */
-  readonly route: string;
-  readonly account: string;
-  readonly principal: string;
-  /** The outer attempt challenge the caller bound this worker to; null when none was supplied. */
-  readonly attemptChallenge: string | null;
-  /** The fresh challenge the launcher issued for this worker (the descriptor's and the bootstrap's). */
-  readonly workerChallenge: string;
-  readonly configurationDigest: string;
-  /** The digest of the verified bootstrap observation. */
-  readonly bootstrapDigest: string;
   readonly executableRevision: string;
 }
 const issuances = new WeakMap<EstablishedConfinement, { readonly issuance: LauncherIssuance; readonly issuanceDigest: string; readonly state: { live: boolean } }>();
@@ -319,14 +307,19 @@ export class OsBoundaryLauncher {
       });
       // The launcher-owned issuance: bound to the caller's outer attempt challenge and the
       // fresh worker challenge, kept for the live establishment and written durably.
+      const workRoot = resolveWorkRoot().workRoot;
+      const checkout = path.relative(workRoot, descriptor.checkout);
+      const insideWorkRoot = checkout !== "" && !path.isAbsolute(checkout) && checkout.split(path.sep)[0] !== "..";
       const issuance: LauncherIssuance = immutable({
         launcherRevision: LAUNCHER_REVISION, assignment: descriptor.assignment, stepId, route, account: identity.account,
         principal: identity.principal, attemptChallenge: request.challenge ?? null, workerChallenge: challenge,
         configurationDigest: bootstrapConfigDigest(descriptor), bootstrapDigest: evidenceDigest(receipts), executableRevision,
+        worktree: insideWorkRoot ? checkout.split(path.sep).join("/") : null,
+        brokerEndpoint: descriptor.egress.allow[0]!, grant: effective.grant.level, grantDigest: evidenceDigest(descriptor.grantCanonical),
       });
       const issuanceDigest = evidenceDigest(issuance);
-      mkdirSync(issuanceDirectory(resolveWorkRoot().workRoot), { recursive: true });
-      writeFileSync(path.join(issuanceDirectory(resolveWorkRoot().workRoot), issuanceDigest.slice("sha-256:".length) + ".json"),
+      mkdirSync(issuanceDirectory(workRoot), { recursive: true });
+      writeFileSync(path.join(issuanceDirectory(workRoot), issuanceDigest.slice("sha-256:".length) + ".json"),
         JSON.stringify(issuance), { flag: "wx", mode: 0o600 });
       const outcome: EstablishedConfinement = { established: true, boundary, identity, profile, receipts, fenceSource, spawn: descriptor };
       issuances.set(outcome, { issuance, issuanceDigest, state: issuanceState });

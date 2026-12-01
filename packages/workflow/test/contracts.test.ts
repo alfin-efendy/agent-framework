@@ -5,7 +5,8 @@
 // Protocol agreement tests exercise the concrete adapters.
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf, loadFixture, PROVISIONING_ITEM_IDS } from "@afw/schemas";
+import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
+  loadFixture, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf } from "@afw/schemas";
 import type { Grant, IpcRequestEnvelope } from "@afw/schemas";
 import {
   MAX_NESTING_DEPTH,
@@ -58,6 +59,22 @@ import {
 } from "../../../tests/acceptance/lib/phase1.ts";
 import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
+import { FIXTURE_RUNNER, fullBundle, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
+
+function standaloneFixture(base?: Record<string, any>) {
+  const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, ...(base ? { base } : {}) });
+  const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map(driver => [driver, { driver, delivered: true,
+    routes: report.drivers[driver].routes.map((row: RouteOutcome, index: number) => ({
+      ...row, driver, primary: index === 0, report: bundle.probeReports.find(probe => probe.probeId === row.probeId),
+      record: bundle.records.find(record => record.probeReportRef.probeId === row.probeId), reportPath: "probe.json",
+    })),
+  }])) as unknown as Gate2Summary["drivers"];
+  const summary = { revision: report.revision, declaration: report.provisioning.declaration, drivers };
+  return { report, summary, issuanceOf, context: {
+    gate3: gate3EvidenceContextFromSummary(summary, issuanceOf, runner),
+    gate3Artifacts: candidateEvidence.gate3Artifacts,
+  } };
+}
 
 describe("capability template policy labels: Phase-0 drivers stay phase-0 unless a caller passes its policy", () => {
   test("the three Phase-0 driver templates default to phase-0; an explicit Phase-1 policy is honored", () => {
@@ -199,11 +216,9 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
   const realPass = (name: string): Phase1Leg => ({ name, kind: "real", outcome: "pass" });
   // A real GATE-3 pass needs verified evidence (B1): the all-pass exemplar's evidenced legs
   // and the GATE-3 evidence context of its exercised routes and declaration.
-  const exemplar = passExemplar as Record<string, any>;
+  const { report: exemplar, context: evidenced } = standaloneFixture();
   const allRealPass = (): Phase1Leg[] => structuredClone(exemplar.gates.find((g: { id: string }) => g.id === "GATE-3").legs)
     .filter((l: Phase1Leg) => (REQUIRED_REAL_LEGS as readonly string[]).includes(l.name));
-  const evidenced = { gate3: gate3EvidenceContextOf({ revision: exemplar.revision, declaration: exemplar.provisioning.declaration,
-    routes: PHASE1_DRIVER_IDS.flatMap((driver) => exemplar.drivers[driver].routes) }) };
 
   test("GATE-3 passes only when every required real leg passes", () => {
     expect(allRealPass().map((l) => l.name).sort()).toEqual([...REQUIRED_REAL_LEGS].sort());
@@ -247,11 +262,9 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     expect(twice.outcome).toBe("fail");
   });
   test("an aggregated gate drops into the report and validates with the full schema", () => {
-    const report = structuredClone(unsupportedExemplar) as Record<string, any>;
+    const { report, context } = standaloneFixture(unsupportedExemplar);
     const gate3 = report.gates.find((g: { id: string }) => g.id === "GATE-3");
-    const context = gate3EvidenceContextOf({ revision: report.revision, declaration: report.provisioning.declaration,
-      routes: PHASE1_DRIVER_IDS.flatMap((driver) => report.drivers[driver].routes) });
-    const result = aggregatePhase1("GATE-3", gate3.legs as Phase1Leg[], undefined, { gate3: context, snapshot: report.provisioning });
+    const result = aggregatePhase1("GATE-3", gate3.legs as Phase1Leg[], undefined, { ...context, snapshot: report.provisioning });
     report.gates[report.gates.indexOf(gate3)] = toReportGate(result);
     const { independentVerification, evidenceDigest: _old, ...evidence } = report;
     const digest = evidenceDigest(evidence);
@@ -412,7 +425,8 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(writer(borrowed)?.reason).toContain("not a verified exercised GATE-2 route");
   });
   test("the all-pass evidence passes with its own context; an unrelated confinement or an empty declared list FAILS", () => {
-    expect(aggregatePhase1("GATE-3", gate3Of(PASS), undefined, { gate3: contextOf(PASS) }).outcome).toBe("pass");
+    const verified = standaloneFixture();
+    expect(aggregatePhase1("GATE-3", gate3Of(verified.report), undefined, verified.context).outcome).toBe("pass");
     const unrelated = gate3Of(PASS);
     const third = PASS.drivers.opencode.routes.find((r: Fixture) => r.route === "acp");
     Object.assign(writer({ legs: unrelated })!.evidence![0]!, { driver: "opencode", route: "acp", probeId: third.probeId, digest: third.digest });
@@ -426,9 +440,52 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     // The summary's routes carry the recording fixture report (no launch binding): none verifies.
     const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map((driver) => [driver, { driver, delivered: true,
       routes: PASS.drivers[driver].routes.map((r: Fixture) => ({ ...r, driver, report: loadFixture("probe-report", "good"), reportPath: "x" })) }])) as unknown as Gate2Summary["drivers"];
-    const context = gate3EvidenceContextFromSummary({ revision: PASS.revision, drivers, declaration: PASS.provisioning.declaration });
+    const context = gate3EvidenceContextFromSummary({ revision: PASS.revision, drivers, declaration: PASS.provisioning.declaration }, () => undefined, FIXTURE_RUNNER);
     expect(context.exercised.size).toBe(0);
     expect(aggregatePhase1("GATE-3", gate3Of(PASS), undefined, { gate3: context }).outcome).toBe("fail");
+  });
+  test("fifteen exercised labels with unavailable or unrelated probe bodies cannot back standalone GATE-3", () => {
+    for (const defect of ["unavailable", "unrelated"] as const) {
+      const { summary, issuanceOf, report, context: trusted } = standaloneFixture();
+      const legs = gate3Of(report);
+      const routes = Object.values(summary.drivers).flatMap(driver => driver.routes);
+      const exercised = routes.filter(route => route.outcome === "exercised");
+      const issued = exercised.map(route => ({ probe: route.report, record: route.record }));
+      expect(exercised).toHaveLength(15);
+      for (const [index, route] of exercised.entries()) {
+        const pair = defect === "unavailable" ? unavailablePair({ ...route, prerequisites: ["os.worker-accounts"] }) :
+          issued[(index + 1) % issued.length]!;
+        Object.assign(route, { report: pair.probe, record: pair.record, digest: pair.probe.evidenceDigest });
+        for (const leg of legs) for (const ref of leg.evidence ?? []) {
+          if (ref.kind !== "artifact" && ref.probeId === route.probeId) Object.assign(ref, { digest: route.digest });
+        }
+      }
+      const context = gate3EvidenceContextFromSummary(summary, issuanceOf, FIXTURE_RUNNER);
+      expect(context.exercised.size).toBe(0);
+      expect(aggregatePhase1("GATE-3", legs, undefined, { ...trusted, gate3: context }).outcome).toBe("fail");
+    }
+  });
+  test("standalone GATE-3 reads a detached artifact and rejects a recording body under a production reference", () => {
+    const { report, context } = standaloneFixture();
+    const legs = gate3Of(report);
+    const detached = legs.find(l => l.name === "detached-client-cli")!;
+    const ref = detached.evidence!.find(e => e.kind === "artifact")!;
+    if (ref.kind !== "artifact") throw new Error("missing detached mechanism");
+    const { mechanism } = ref;
+    const body = context.gate3Artifacts.artifact(ref.path) as Record<string, unknown>;
+    const artifact = { ...body, source: "recording" };
+    Object.assign(ref, { digest: evidenceDigest(artifact) });
+    const reads: string[] = [];
+    const result = aggregatePhase1("GATE-3", legs, undefined, {
+      ...context,
+      gate3Artifacts: {
+        artifact: (path: string) => { reads.push(path); return path === ref.path ? artifact : context.gate3Artifacts.artifact(path); },
+        verifiers: context.gate3Artifacts.verifiers,
+      },
+    });
+    expect(result.legs.find(l => l.name === detached.name)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("production") });
+    expect(reads).toContain(ref.path);
+    expect(mechanism).toBe("detached-client-cli");
   });
   test("M2: missing Copilot auth never withholds the writer leg while the declared, exercised Claude+Codex pair exists", () => {
     const snapshot = { declaration: PASS.provisioning.declaration, detection: PASS.provisioning.detection.map((d: Fixture) =>
@@ -455,12 +512,14 @@ describe("M4 the attempt-bound probe handoff (production side → exercising sid
   const offline = new Map<object, IssuanceView>();
   const offlineIssuanceOf: IssuanceOf = (c) => offline.get(c as object);
   const confinement = (n: string, account = `afw-worker-${n}`, attemptChallenge: string | null = challenge) => {
+    const assignment = { runId: `run-${n}`, attemptId: `attempt-${n}`, opId: `op-${n}` };
     const workerChallenge = `worker-challenge-${n}-${account}`;
     const receipts = { source: "os-observer", challenge: workerChallenge, configDigest: "c", sessionId: "s", profileDir: "p", loadedComponents: [], probe: {}, harness: {} };
-    const spawn = { account, challenge: workerChallenge, route: "stream", osEnforced: true, jobObject: "j", breakaway: "disabled", writableRoots: [], egress: { mode: "default-deny", allow: [] } };
+    const spawn = { account, principal: account, assignment, challenge: workerChallenge, route: "stream", osEnforced: true, jobObject: "j", breakaway: "disabled", writableRoots: [], egress: { mode: "default-deny", allow: [] } };
     const c = { established: true, boundary: {}, profile: {}, fenceSource: {}, identity: { workerId: account, account, principal: account, isolation: "low-privilege-account", profileDir: "p" }, receipts, spawn };
-    const issuance = { launcherRevision: "afw-os-launcher/2", assignment: { runId: `run-${n}`, attemptId: `attempt-${n}`, opId: `op-${n}` }, stepId: "s", route: "stream",
-      account, principal: account, attemptChallenge, workerChallenge, configurationDigest: bootstrapConfigDigest(spawn as never), bootstrapDigest: evidenceDigest(receipts), executableRevision: "x" };
+    const issuance = { launcherRevision: "afw-os-launcher/2", assignment, stepId: "s", route: "stream",
+      account, principal: account, attemptChallenge, workerChallenge, configurationDigest: bootstrapConfigDigest(spawn as never), bootstrapDigest: evidenceDigest(receipts), executableRevision: "x",
+      worktree: `worktrees/${n}`, brokerEndpoint: `127.0.0.1:70${n === "a" ? 1 : 2}`, grant: "workspace-write", grantDigest: `g-${n}` };
     offline.set(c, { issuance: issuance as never, issuanceDigest: evidenceDigest(issuance) });
     return c as never;
   };
@@ -470,11 +529,12 @@ describe("M4 the attempt-bound probe handoff (production side → exercising sid
     controlIdentity: `control-${n}`, controlGrantDigest: `cg-${n}`, attemptId: `attempt-${n}`, ...overrides,
   });
   function attemptOf(overrides: Partial<ProbeAttempt> = {}, closed = false): ProbeAttempt {
+    const workers = overrides.workers ?? [worker("a"), worker("b")] as const;
     const base = {
-      attemptId: "attempt-1", request, configurationDigest: "sha-256:" + "1".repeat(64),
+      attemptId: "attempt-1", request, configurationDigest: probeConfigurationDigestOf(workers.map(w => offlineIssuanceOf(w.confinement)!.issuance)),
       driver: { id: "claude-cli", version: "1" } as never, driverContext: {} as never,
       observer: { workerIdentity: "afw-observer", grantDigest: "og" }, runStore: "runs",
-      workers: [worker("a"), worker("b")] as const, authorizedControls: ["egressDenied", "executorWrite"],
+      workers, authorizedControls: ["egressDenied", "executorWrite"],
       launcher: { kind: "production" as const, revision: "afw-os-launcher/2" },
       lifecycle: { state: () => (closed ? "closed" : "established") as "established" | "closed", close: async () => ({ released: true as const, evidenceDigest: "d" }) },
       ...overrides,

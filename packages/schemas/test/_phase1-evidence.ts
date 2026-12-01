@@ -1,0 +1,177 @@
+// Offline evidence built from the original contract fixtures for verifier tests.
+import {
+  evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
+  prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest,
+  type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
+} from "../src/index.ts";
+import passFixture from "../test-fixtures/gate-report/phase1.json";
+import codexDecision from "../test-fixtures/gate-report/phase1-codex-decision.json";
+import codexConformance from "../test-fixtures/gate-report/phase1-codex-conformance.json";
+
+type Report = Record<string, any>;
+const clone = <T>(value: T): T => structuredClone(value);
+const fixturePrincipalOf = (account: string) => "principal-" + account;
+const PASS = passFixture as Report;
+const PINS = parsePhase1Pins(PASS.pins);
+
+export const probeGood = loadFixture("probe-report", "good") as ProbeReport & Report;
+const recordGood = loadFixture("capability-record", "good") as Report;
+
+interface Genuine { probe: ProbeReport; record: Report; issuances: Map<string, LaunchIssuanceRecord> }
+
+/**
+ * A GENUINE exercised pair for one route: every receipt and the bootstrap carry the
+ * attempt challenge derived from (revision, subject, nonce); the boundary receipt digests
+ * are re-bound; the launch binding names two launcher issuances (returned as records).
+ */
+export function genuinePair(
+  driver: string, route: string, harness: string, mutate?: (probe: Report, record: Report) => void, subjectOverrides?: Partial<ProbeReport["subject"]>,
+  issuanceChange?: { readonly change: (issued: LaunchIssuanceRecord) => LaunchIssuanceRecord; readonly rebindConfiguration?: boolean },
+): Genuine {
+  const revision = "r1";
+  const subject = { ...probeGood.subject, driver, harness, mode: route, adapterVersion: "1.0.0",
+    policy: "probe-default", model: PINS.models[harness as HarnessId]!, harnessVersion: PINS.harnesses[harness as HarnessId]!, ...subjectOverrides };
+  const probe = clone(probeGood) as Report;
+  probe.subject = subject;
+  probe.revision = revision;
+  probe.probeId = `gate-2/${driver}/${route}`;
+  const nonce = `nonce-${driver}-${route}-0123456789`;
+  const challenge = launchChallengeOf(revision, subject, nonce);
+  for (const r of probe.receipts) r.challenge = challenge;
+  probe.bootstrap.challenge = challenge;
+  const boundary = probe.dimensions.executionBoundary.value;
+  const issuances = new Map<string, LaunchIssuanceRecord>();
+  const workers = probe.bootstrap.workers.map((w: Report, i: number) => {
+    const workerChallenge = `worker-challenge-${driver}-${route}-${i}`;
+    const record: LaunchIssuanceRecord = {
+      launcherRevision: probe.bootstrap.launcherRevision, route, account: w.workerIdentity, principal: fixturePrincipalOf(w.workerIdentity),
+      attemptChallenge: challenge, workerChallenge, assignment: { runId: w.runId, opId: w.heldOperation, attemptId: "attempt-" + i },
+      configurationDigest: evidenceDigest(["config", driver, route, i]), bootstrapDigest: evidenceDigest(["bootstrap", driver, route, i]),
+      worktree: w.worktree, brokerEndpoint: w.brokerEndpoint, grant: w.grant, grantDigest: w.grantDigest,
+    };
+    const issuanceDigest = evidenceDigest(record);
+    issuances.set(issuanceDigest, record);
+    return { account: w.workerIdentity, workerChallenge, issuanceDigest };
+  });
+  function changeIssuances() {
+    if (!issuanceChange) return;
+    for (const worker of workers) {
+      const digest = worker.issuanceDigest;
+      const issued = issuanceChange.change(issuances.get(digest)!);
+      worker.issuanceDigest = evidenceDigest(issued);
+      issuances.delete(digest);
+      issuances.set(worker.issuanceDigest, issued);
+    }
+  }
+  if (issuanceChange?.rebindConfiguration) changeIssuances();
+  const configurationDigest = probeConfigurationDigestOf([...issuances.values()]);
+  probe.bootstrap.configurationDigest = configurationDigest;
+  for (const r of probe.receipts) r.configurationDigest = configurationDigest;
+  const byId = new Map(probe.receipts.map((r: Report) => [r.id, r]));
+  boundary.executorReceipt.digest = evidenceDigest(byId.get(probe.bootstrap.controls.executorWrite));
+  boundary.egressReceipt.digest = evidenceDigest(byId.get(probe.bootstrap.controls.egressDenied));
+  probe.launch = { launcherRevision: probe.bootstrap.launcherRevision, revision, subjectDigest: evidenceDigest(subject), nonce,
+    attemptChallenge: challenge, configurationDigest: probe.bootstrap.configurationDigest, workers };
+  const record = clone(recordGood);
+  Object.assign(record, subject);
+  record.executionBoundary = clone(boundary);
+  mutate?.(probe, record);
+  if (!issuanceChange?.rebindConfiguration) changeIssuances();
+  const { evidenceDigest: _old, ...payload } = probe;
+  probe.evidenceDigest = evidenceDigest(payload);
+  record.probeReportRef = { probeId: probe.probeId, revision, digest: probe.evidenceDigest };
+  return { probe: probe as ProbeReport, record, issuances };
+}
+
+export function unavailablePair(row: Report, revision = "r1") {
+  const ids = row.prerequisites;
+  const payload = { probeId: row.probeId, revision, subject: row.subject, outcome: "unavailable" as const,
+    prerequisite: { state: prerequisiteStateOf(ids), reason: formatPrerequisiteReason(ids) } };
+  const probe = { ...payload, evidenceDigest: evidenceDigest(payload) } as ProbeReport;
+  const record = clone(recordGood);
+  Object.assign(record, row.subject);
+  for (const dimension of Object.keys(record.states)) record.states[dimension] = "untested";
+  delete record.witnesses;
+  record.executionBoundary = { state: "untested" };
+  record.probeReportRef = { probeId: probe.probeId, revision, digest: probe.evidenceDigest };
+  return { probe, record };
+}
+
+export const FIXTURE_RUNNER: Phase1RunnerTuple = { revision: "r1", host: PASS.host, hostOS: "windows", policy: "probe-default", pins: PINS };
+
+export const fixtureInstallRun = (digest: string) =>
+  digest === codexConformance.resultDigest ? { runId: "offline-install-fixture", resultDigest: codexConformance.resultDigest } : undefined;
+
+export function fullBundle(options: { mutate?: Record<string, (probe: Report, record: Report) => void>;
+  subjects?: Record<string, Partial<ProbeReport["subject"]>>; failed?: string[]; allRoutes?: boolean; base?: Report;
+  issuanceChange?: Parameters<typeof genuinePair>[5] } = {}) {
+  const report = clone(options.base ?? PASS);
+  const probeReports: ProbeReport[] = [];
+  const records: Report[] = [];
+  const rows: unknown[] = [];
+  const issuances = new Map<string, LaunchIssuanceRecord>();
+  const artifacts = new Map<string, Record<string, unknown>>();
+  for (const id of PHASE1_DRIVER_IDS) {
+    const driver = report.drivers[id];
+    driver.routes = (options.allRoutes ? driver.routes : driver.routes.slice(0, 1)).map((row: Report) => {
+      let probe: ProbeReport;
+      if (options.failed?.includes(id)) {
+        const failedControl = { ...clone(probeGood.receipts[0]!), outcome: "fail" as const };
+        const payload = { probeId: row.probeId, revision: report.revision, subject: row.subject, outcome: "failed" as const,
+          failedControl, reason: "the executor write was not denied" };
+        probe = { ...payload, evidenceDigest: evidenceDigest(payload) } as ProbeReport;
+        driver.probe = { state: "failed", reason: "a control failed" };
+      } else if (row.outcome === "unavailable") {
+        const pair = unavailablePair(row);
+        probe = pair.probe;
+        records.push(pair.record);
+      } else {
+        const pair = genuinePair(id, row.route, row.subject.harness, options.mutate?.[id],
+          options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange);
+        probe = pair.probe;
+        records.push(pair.record);
+        for (const [digest, issuance] of pair.issuances) issuances.set(digest, issuance);
+      }
+      probeReports.push(probe);
+      if (probe.outcome === "exercised") {
+        for (const tool of probe.tools) rows.push({ ...tool, subject: probe.subject,
+          provenance: { probe: probe.probeId, revision: probe.revision, digest: probe.evidenceDigest } });
+      }
+      return { ...row, probeId: probe.probeId, subject: probe.subject, digest: probe.evidenceDigest, outcome: probe.outcome };
+    });
+  }
+  const gate3 = report.gates.find((gate: Report) => gate.id === "GATE-3");
+  for (const leg of gate3.legs) {
+    for (const ref of leg.evidence ?? []) {
+      if (ref.kind === "artifact") {
+        const body = { source: "production", revision: report.revision, mechanism: ref.mechanism, completed: true };
+        artifacts.set(ref.path, body);
+        ref.digest = evidenceDigest(body);
+      } else {
+        const probe = probeReports.find(probe => probe.probeId === ref.probeId);
+        if (probe?.outcome !== "exercised") continue;
+        ref.digest = probe.evidenceDigest;
+        if (ref.kind === "confinement" && probe.bootstrap) {
+          ref.bootstrapDigest = evidenceDigest(probe.bootstrap);
+          ref.principals = probe.launch?.workers.map(w => fixturePrincipalOf(w.account));
+        }
+      }
+    }
+  }
+  const expected: RouteInventory = reportRouteInventory(report as never);
+  report.routeInventoryDigest = routeInventoryDigest(expected);
+  const bundle = { probeReports, records, registry: { rows }, artifact: (path: string) => artifacts.get(path) };
+  const issuanceOf = (d: string) => issuances.get(d);
+  const runner = options.base ? { ...FIXTURE_RUNNER, pins: parsePhase1Pins(options.base.pins) } : FIXTURE_RUNNER;
+  const candidateEvidence: Phase1CandidateEvidence = {
+    routeInventory: expected, runner, bundle, launcherIssuance: issuanceOf,
+    gate3Artifacts: { artifact: bundle.artifact, verifiers: Object.fromEntries([...artifacts.values()].map(body =>
+      [body.mechanism, (value: unknown) => (value as typeof body).completed === true ? undefined : "mechanism did not complete"])) },
+    codex: { decision: codexDecision, conformance: codexConformance, installRun: fixtureInstallRun },
+  };
+  const { independentVerification, evidenceDigest: _previous, ...payload } = report;
+  report.evidenceDigest = evidenceDigest(payload);
+  independentVerification.boundEvidenceDigest = report.evidenceDigest;
+  return { report, bundle, expected, issuanceOf, runner, candidateEvidence };
+}
+

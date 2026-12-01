@@ -155,9 +155,10 @@ this section and a later section follows this section and raises the conflict.
    from a third family**, verified by the observed identity the W6-XMV resolver reports — not
    by a declared label. The natural candidate is an OpenCode no-login free model of a
    non-Anthropic, non-OpenAI family. If no third-family reviewer is reachable at finalize time
-   the gate reports exit 3 with `review.third-family-unavailable`; a same-family or
-   unknown-family review is never accepted. Codex reviews remain the interim per-wave quality
-   gate; they do not substitute for the final record.
+   finalize reports exit 3 with `review.third-family-unavailable` when the gates record no
+   failures. A supplied same-family or unknown-family review is rejected with exit 1.
+   Codex reviews remain the interim per-wave quality gate. The final record requires the
+   independent reviewer.
 4. **Re-baseline first.** W67-CONTRACT re-checks section 0 against the Wave-5 closing HEAD
    before publishing the contract and records any G2 item the Wave-5b commits already closed.
 5. **Wave-5b residuals folded into Wave-6 briefs** (small, known, not yet done; each owner adds
@@ -254,10 +255,12 @@ this section and a later section follows this section and raises the conflict.
    checkouts removed only when clean, per §7.1).
 8. **Round-B inputs the reworked contract can only reference** (binding; from the Round-A
    rework hand-back, commit d9dff14):
-   - **W7-GATE finalize order:** `validateGateReportCandidate` → `verifyDriverInventoryEvidence(
-     report, bundle, trusted.routeInventory(HEAD))` → `verifyLegEvidence(report, bundle,
-     trusted.legArtifactVerifiers)` → `verifyCodexPortableDecision` (when codex-native is
-     `not-applicable`) → `producerFamiliesFromTrailers(trusted.producerCommits())` →
+   - **W7-GATE finalize order:** `validateGateReportCandidate(candidate, evidence)` checks the
+     report, then the inventory, mechanism artifacts and any Codex install-run witness.
+     Build its evidence with `trusted.routeInventory(HEAD)`, `trusted.runnerTuple(HEAD)`,
+     `readLauncherIssuance`, and the trusted artifact and install-run readers.
+     `readPhase1PinsAtRevision` reads the committed pins. Then call
+     `producerFamiliesFromTrailers(trusted.producerCommits())` →
      `reviewDecision` using `trusted.reviewVerifier.verify(receipt)` and
      `trusted.modelFamilies.familyOfObservedModel`. Use `Phase0ReviewedGateReport` when touching
      the Phase-0 review.
@@ -267,7 +270,7 @@ this section and a later section follows this section and raises the conflict.
      The aggregate Phase-1 producer set is `{anthropic, openai}`.
    - **W6-WIRE / W6-XMV:** mint the `ReviewReceipt` for a reviewing turn and implement
      `ReviewVerifier` over the journal; implement `ProbeSessionFactory` (attempt-bound,
-     operator-only; verified by `verifyProbeAttempt` with `launcherIssuedSpawn`); build the
+     operator-only; verified by `verifyProbeAttempt` using live `launcherIssuanceOf`); build the
      `RouteEnumerator` with pin-key harness ids (`routeEntriesFromAcpRoutes` plus direct entries
      checked by `checkRouteList`).
    - **W6-PROBE:** route prerequisites are the applicable, detected-missing items, reason from
@@ -820,7 +823,7 @@ mismatched receipt on a provisioned runner fails the gate.
        `not-applicable` for codex-native with evidence).
      - Never a literal `true`. A must-deliver gap becomes a failing `deliverable:inventory` leg.
   3. **Review hardening.** A review is rejected, each with its own reason, when:
-     - it is absent or malformed;
+     - the supplied review is malformed;
      - `observedReviewerIdentity`'s family differs from `reviewerModelFamily`;
      - the reviewer family is unknown;
      - the reviewer family is in the **producer family set**, whose source is an open question
@@ -843,8 +846,9 @@ mismatched receipt on a provisioned runner fails the gate.
   | Structural: a gate result missing, duplicate or mis-identified; CI wiring regressed; candidate schema-invalid; finalize revision ≠ HEAD or bundled evidence fails re-verification | 2 | none |
   | Any gate fails. This includes missing Linux evidence, a must-deliver gap, an `unsupported` reason outside the vocabulary or on a declared item, and a correctly linked `failed` probe report (its failure receipt, no capability record, excluded from the registry input; `phase1GateExit`) — a reported failure is never structural | 1 | unsigned candidate |
   | A supplied review is rejected | 1 | unsigned candidate |
+  | No failure, finalize detects that no third-family reviewer is reachable | 3 | unsigned candidate with `review.third-family-unavailable` reported as the prerequisite |
   | No failure, at least one gate `unsupported` | 3 | unsigned candidate; with an accepted review, `--finalize` writes `gate-report.json` with `aggregateUnsupported: true` |
-  | All three pass, no accepted review | 1 | unsigned candidate |
+  | All three pass on the initial run, awaiting review | 1 | unsigned candidate |
   | All three pass and an accepted review (finalize) | 0 | `gate-report.json` with `aggregateUnsupported: false` |
 
 - **Self-tests:** every row of the exit matrix; every review rejection reason; Windows/Linux

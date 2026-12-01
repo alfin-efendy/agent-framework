@@ -20,6 +20,7 @@ import {
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import unsupportedFixture from "../test-fixtures/gate-report/phase1-unsupported.json";
+import { fullBundle } from "./_phase1-evidence.ts";
 
 type Report = Record<string, any>;
 
@@ -335,8 +336,11 @@ describe("the unsigned candidate (two-pass sign-off)", () => {
     return candidate;
   }
   test("a candidate validates under every rule except the review", () => {
-    expect(validateGateReportCandidate(candidateOf(PASS)).ok).toBe(true);
-    expect(validateGateReportCandidate(candidateOf(UNSUPPORTED)).ok).toBe(true);
+    const { report, candidateEvidence } = fullBundle({ allRoutes: true });
+    expect(formatErrors(validateGateReportCandidate(candidateOf(report), candidateEvidence).errors)).toBe("no errors");
+    expect(validateGateReportCandidate(candidateOf(PASS)).ok).toBe(false);
+    const withheld = fullBundle({ base: UNSUPPORTED, allRoutes: true });
+    expect(formatErrors(validateGateReportCandidate(candidateOf(withheld.report), withheld.candidateEvidence).errors)).toBe("no errors");
   });
   test("a signed, tampered, Phase-0 or non-object candidate is refused", () => {
     expect(validateGateReportCandidate(clone(PASS)).ok).toBe(false);

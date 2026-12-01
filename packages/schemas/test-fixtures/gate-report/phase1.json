@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:a1d93de54a3f9790fadde1ba54a85c64ebfd28d2244ac24c2b263dea48ec229b",
+  "evidenceDigest": "sha-256:ad0592322be7fd5e0e7af7c8937562a91a4641618664f52062ef108bd3ccfbc6",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,8 +76,8 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:a1d93de54a3f9790fadde1ba54a85c64ebfd28d2244ac24c2b263dea48ec229b",
-    "receiptDigest": "sha-256:cae5776c86ffc59863606e266f52d7d1865f1f60cdbd040c72d0d1826d3fb83d"
+    "boundEvidenceDigest": "sha-256:ad0592322be7fd5e0e7af7c8937562a91a4641618664f52062ef108bd3ccfbc6",
+    "receiptDigest": "sha-256:26f8ab8e602780e7631f4443fb9d945df2e9307119a3cea5c2963d64dcf9a9d6"
   },
   "phase": "phase-1",
   "gates": [
@@ -649,7 +649,7 @@
             "model": "pinned-claude-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-claude-version"
           },
           "requires": {
             "paid": true,
@@ -678,7 +678,7 @@
             "model": "pinned-codex-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-codex-version"
           },
           "requires": {
             "paid": true,
@@ -699,7 +699,7 @@
             "model": "pinned-codex-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-codex-version"
           },
           "requires": {
             "paid": true,
@@ -728,7 +728,7 @@
             "model": "pinned-agy-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-agy-version"
           },
           "requires": {
             "paid": true,
@@ -757,7 +757,7 @@
             "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-opencode-version"
           },
           "requires": {
             "paid": true,
@@ -778,7 +778,7 @@
             "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-opencode-version"
           },
           "requires": {
             "paid": true,
@@ -799,7 +799,7 @@
             "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-opencode-version"
           },
           "requires": {
             "paid": true,
@@ -820,7 +820,7 @@
             "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-opencode-version"
           },
           "requires": {
             "paid": false,
@@ -851,7 +851,7 @@
             "model": "pinned-pi-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-pi-version"
           },
           "requires": {
             "paid": true,
@@ -872,7 +872,7 @@
             "model": "pinned-pi-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-pi-version"
           },
           "requires": {
             "paid": true,
@@ -927,7 +927,7 @@
             "model": "pinned-hermes-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-hermes-version"
           },
           "requires": {
             "paid": true,
@@ -948,7 +948,7 @@
             "model": "pinned-hermes-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-hermes-version"
           },
           "requires": {
             "paid": true,
@@ -977,7 +977,7 @@
             "model": "pinned-copilot-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-copilot-version"
           },
           "requires": {
             "paid": true,
@@ -1006,7 +1006,7 @@
             "model": "pinned-claude-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-claude-version"
           },
           "requires": {
             "paid": true,
@@ -1029,7 +1029,7 @@
             "model": "pinned-codex-model",
             "hostOS": "windows",
             "policy": "probe-default",
-            "harnessVersion": "pinned-harness-version"
+            "harnessVersion": "pinned-codex-version"
           },
           "requires": {
             "paid": true,

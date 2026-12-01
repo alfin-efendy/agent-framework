@@ -9,10 +9,10 @@ import {
   gate3PrerequisiteAdmissible, INVENTORY_LEG, isApplicablePrerequisite, isCanonicalPrerequisiteList, isRealDigest, launchChallengeOf,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
-  routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf,
-  type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
+  routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
+  type CodexInstallRunReader, type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
-  type ProvisioningSnapshot, type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
+  type Phase1RunnerTuple, type ProvisioningSnapshot, type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
 } from "./phase1-gate.ts";
 import { formatErrors, validate } from "./validate.ts";
 
@@ -497,8 +497,8 @@ export function phase1ReportError(value: unknown): string | undefined {
  * revision, subject and nonce; the bootstrap and EVERY control receipt carry it and the
  * bound configuration digest (so controls copied from another route or revision fail);
  * two distinct workers equal to the bootstrap's, with distinct launcher-issued
- * challenges and issuance digests; with a reader, each issuance is the launcher's own
- * durable record for this attempt challenge, worker challenge, account and route.
+ * challenges and issuance digests. The reader resolves the launcher's durable records
+ * for this attempt, including each worker's principal, assignment and resources.
  */
 function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader): string | undefined {
   const launch = probe.launch;
@@ -516,33 +516,56 @@ function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader)
     return "a control receipt is not bound to this launch (copied controls)";
   }
   const [a, b] = launch.workers;
-  const accounts = (list: readonly string[]) => list.map(x => x.toLowerCase()).sort().join("|");
-  if (a.account.toLowerCase() === b.account.toLowerCase() || accounts([a.account, b.account]) !== accounts(boot.workers.map(w => w.workerIdentity))) {
+  const accounts = (list: readonly string[]) => list.map(x => x.toLowerCase()).sort();
+  if (a.account.toLowerCase() === b.account.toLowerCase() || !sameIds(accounts([a.account, b.account]), accounts(boot.workers.map(w => w.workerIdentity)))) {
     return "the launch workers are not the bootstrap's two distinct workers";
   }
   if (a.workerChallenge === b.workerChallenge || a.workerChallenge === launch.attemptChallenge || b.workerChallenge === launch.attemptChallenge ||
       a.issuanceDigest === b.issuanceDigest) {
     return "the launch workers do not carry fresh, distinct launcher-issued challenges and issuances";
   }
-  if (issuanceOf) {
-    for (const worker of launch.workers) {
-      const record = issuanceOf(worker.issuanceDigest);
-      if (!record || record.attemptChallenge !== launch.attemptChallenge || record.workerChallenge !== worker.workerChallenge ||
-          record.account.toLowerCase() !== worker.account.toLowerCase() || record.route !== probe.subject.mode ||
-          record.launcherRevision !== launch.launcherRevision) {
-        return "a launch worker is not the launcher's own issuance for this attempt, account and route";
-      }
+  if (!issuanceOf) return "launcher issuance verification is required for exercised evidence";
+  const issued = [];
+  for (const worker of launch.workers) {
+    const record = issuanceOf(worker.issuanceDigest);
+    if (!record || record.attemptChallenge !== launch.attemptChallenge || record.workerChallenge !== worker.workerChallenge ||
+        record.account.toLowerCase() !== worker.account.toLowerCase() || record.route !== probe.subject.mode ||
+        record.launcherRevision !== launch.launcherRevision) {
+      return "a launch worker is not the launcher's own issuance for this attempt, account and route";
     }
+    const serialized = boot.workers.find(w => w.workerIdentity.toLowerCase() === worker.account.toLowerCase())!;
+    if (!record.assignment?.attemptId || record.assignment.runId !== serialized.runId || record.assignment.opId !== serialized.heldOperation) {
+      return "a bootstrap worker does not match its issued assignment";
+    }
+    if (!record.worktree || record.worktree !== serialized.worktree || record.brokerEndpoint !== serialized.brokerEndpoint ||
+        record.grant !== serialized.grant || record.grantDigest !== serialized.grantDigest) {
+      return "a bootstrap worker does not match its issued checkout, broker or grant";
+    }
+    const injection = probe.injectionWorkers?.find(w => w.workerIdentity.toLowerCase() === worker.account.toLowerCase());
+    if (probe.injectionWorkers && (!injection || injection.attempt !== record.assignment.attemptId ||
+        injection.grantDigest !== record.grantDigest || injection.brokerEndpoint !== record.brokerEndpoint)) {
+      return "an injection worker does not match its issued assignment, broker or grant";
+    }
+    if (probe.receipts.some(r => r.workerIdentity.toLowerCase() === worker.account.toLowerCase() &&
+        ((r.attemptId !== undefined && r.attemptId !== record.assignment.attemptId) ||
+         (r.brokerEndpoint !== undefined && r.brokerEndpoint !== record.brokerEndpoint)))) {
+      return "a control does not match its issued assignment or broker";
+    }
+    if (!record.principal?.trim() || !isRealDigest(record.configurationDigest) || !isRealDigest(record.bootstrapDigest)) {
+      return "a launcher issuance lacks its principal, configuration or bootstrap digest";
+    }
+    issued.push(record);
   }
+  if (issued[0]!.principal.toLowerCase() === issued[1]!.principal.toLowerCase()) return "the workers have the same issued principal";
+  if (launch.configurationDigest !== probeConfigurationDigestOf(issued)) return "the controls do not bind the issued configuration and bootstrap";
   return undefined;
 }
 
 /**
  * An exercised GATE-2 route's probe report must carry an OBSERVED execution boundary,
  * the verified production-matched bootstrap (spec 12.2, Decision 5) and its launch
- * binding (`launchBindingError`; with `issuanceOf`, checked against the launcher's own
- * records). Returns the defect, or undefined. The GATE-2 engine uses it for the route's
- * evidence result.
+ * binding checked against the launcher's own records. The GATE-2 engine uses the
+ * returned defect for the route's evidence result.
  */
 export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecord, issuanceOf?: LaunchIssuanceReader): string | undefined {
   if (probe.outcome !== "exercised") return undefined;
@@ -560,6 +583,38 @@ export interface Gate2EvidenceBundle {
   readonly registry: unknown;
 }
 
+type RouteEvidenceLink = Pick<ReportRoute, "probeId" | "revision" | "digest" | "subject" | "outcome"> & {
+  readonly prerequisites?: readonly ProvisioningItemId[];
+};
+
+/** Verify the body, link, derived record and issuance together before using a route as evidence. */
+export function verifyRouteEvidence(
+  route: RouteEvidenceLink, revision: string, raw: unknown, record: unknown, issuanceOf: LaunchIssuanceReader,
+): ProbeReport {
+  const result = validate("probe-report", raw);
+  check(result.ok, formatErrors(result.errors));
+  const probe = raw as ProbeReport;
+  check(probe.probeId === route.probeId, "probe id mismatch");
+  check(probe.revision === route.revision && route.revision === revision, "revision mismatch");
+  check(probe.evidenceDigest === route.digest, "digest mismatch");
+  check(canonical(probe.subject) === canonical(route.subject), "subject mismatch");
+  check(probe.outcome === route.outcome, "outcome mismatch");
+  if (probe.outcome === "unavailable") {
+    const ids = route.prerequisites;
+    check(ids?.length && probe.prerequisite.state === prerequisiteStateOf(ids) && probe.prerequisite.reason === formatPrerequisiteReason(ids),
+      "prerequisite state or reason differs from the named items");
+  }
+  if (probe.outcome === "failed") {
+    check(record === undefined, "has a capability record for a failed probe");
+  } else {
+    check(record !== undefined, "has no capability record");
+    verifyCapabilityEvidence(record, probe);
+  }
+  const defect = gate2ExercisedError(probe, record as CapabilityRecord | undefined, issuanceOf);
+  check(!defect, defect ?? "");
+  return probe;
+}
+
 /**
  * Verify the driver inventory of a (structurally valid) Phase-1 report. FIRST against
  * the trusted, revision-bound route inventory (the EXPECTED rows: ordered route names,
@@ -572,12 +627,16 @@ export interface Gate2EvidenceBundle {
  * is retained and contributes no tool row).
  */
 export function verifyDriverInventoryEvidence(
-  report: Pick<Phase1Report, "revision" | "drivers" | "routeInventoryDigest">,
+  report: Pick<Phase1Report, "revision" | "drivers" | "routeInventoryDigest" | "host" | "pins">,
   bundle: Gate2EvidenceBundle,
   expected: RouteInventory,
   issuanceOf: LaunchIssuanceReader,
+  runner: Phase1RunnerTuple,
 ): ProbeReport[] {
   check(expected.revision === report.revision, "the trusted route inventory is for another revision");
+  check(runner?.revision === report.revision, "the trusted runner and pins are missing or for another revision");
+  check(runner.hostOS === "windows" && runner.host === report.host, "the report is for another designated Windows host");
+  check(canonical(parsePhase1Pins(report.pins)) === canonical(runner.pins), "the reported pins differ from the central pins at this revision");
   for (const id of PHASE1_DRIVER_IDS) {
     const rows = checkRouteList(id, expected.drivers[id]);
     const routes = routesOf(report, id);
@@ -618,24 +677,15 @@ export function verifyDriverInventoryEvidence(
       check(probe, where + " links a missing probe report");
       check(!linked.has(route.probeId), "probe report " + route.probeId + " is linked twice");
       linked.add(route.probeId);
-      check(probe.revision === route.revision && route.revision === report.revision, where + " revision mismatch");
-      check(probe.evidenceDigest === route.digest, where + " digest mismatch");
-      check(canonical(probe.subject) === canonical(route.subject), where + " subject mismatch");
-      check(probe.outcome === route.outcome, where + " outcome mismatch");
-      if (probe.outcome === "unavailable") {
-        const ids = route.prerequisites as readonly ProvisioningItemId[];
-        check(probe.prerequisite.state === prerequisiteStateOf(ids) && probe.prerequisite.reason === formatPrerequisiteReason(ids),
-          where + " prerequisite state or reason differs from the named items");
+      try {
+        verifyRouteEvidence(route, report.revision, probe, records.get(route.probeId), issuanceOf);
+        if (probe.outcome === "exercised") {
+          const defect = exercisedSubjectError(probe.subject, id, route.route, runner.pins, runner.policy);
+          check(!defect, defect ?? "");
+        }
+      } catch (error) {
+        throw new Error(where + ": " + (error as Error).message);
       }
-      const record = records.get(route.probeId);
-      if (probe.outcome === "failed") {
-        check(record === undefined, where + " has a capability record for a failed probe");
-      } else {
-        check(record !== undefined, where + " has no capability record");
-        verifyCapabilityEvidence(record, probe, { subject: probe.subject, revision: report.revision });
-      }
-      const exercisedDefect = gate2ExercisedError(probe, record as CapabilityRecord | undefined, issuanceOf);
-      check(!exercisedDefect, where + ": " + exercisedDefect);
       if (probe.outcome === "exercised") {
         const launch = probe.launch!;
         check(!challenges.has(launch.attemptChallenge), where + " reuses another route's attempt challenge (copied controls)");
@@ -657,53 +707,79 @@ export function verifyDriverInventoryEvidence(
 /**
  * Verify the evidence of every passing required real GATE-3 leg at finalize: each
  * route and confinement reference resolves to a bundled EXERCISED probe report of this
- * report that satisfies `gate2ExercisedError` (with the launcher's issuance records); a
- * confinement's bootstrap digest and its two worker principals equal that report's
- * production bootstrap; each artifact's digest holds and its mechanism verifier
+ * report that satisfies `gate2ExercisedError`. Confinement binds the report's production
+ * bootstrap digest and the actual principals from issuance. Each artifact's digest holds and its mechanism verifier
  * (injected, owned by the leg's task) accepts it. A missing verifier, artifact or
  * report fails closed.
  */
-export function verifyLegEvidence(
-  report: Phase1Report,
-  bundle: { readonly probeReports: readonly unknown[]; readonly artifact: (path: string) => unknown | undefined },
-  verifiers: LegArtifactVerifiers,
-  issuanceOf?: LaunchIssuanceReader,
-): void {
-  const byId = new Map<string, ProbeReport>();
-  for (const raw of bundle.probeReports) {
-    const result = validate("probe-report", raw);
-    check(result.ok, formatErrors(result.errors));
-    byId.set((raw as ProbeReport).probeId, raw as ProbeReport);
-  }
-  for (const leg of gateOf(report, "GATE-3").legs as readonly Leg[]) {
-    if (leg.kind !== "real" || leg.outcome !== "pass" || !(REQUIRED_REAL_LEGS as readonly string[]).includes(leg.name)) continue;
+export interface Gate3Artifacts {
+  readonly artifact: (path: string) => unknown | undefined;
+  readonly verifiers: Readonly<Partial<LegArtifactVerifiers>>;
+}
+
+/** Verify a single leg after checking the GATE-3 selection rule. */
+export function gate3LegArtifactError(
+  leg: EvidencedLeg, revision: string, verified: ReadonlyMap<string, ProbeReport>,
+  artifacts: Gate3Artifacts | undefined, issuanceOf?: LaunchIssuanceReader,
+): string | undefined {
+  if (leg.kind !== "real" || leg.outcome !== "pass" || !(REQUIRED_REAL_LEGS as readonly string[]).includes(leg.name)) return undefined;
+  try {
     const name = leg.name as RequiredRealLeg;
+    check(artifacts, name + " has no mechanism artifact reader");
     const referenced: ProbeReport[] = [];
     for (const ref of leg.evidence ?? []) {
       if (ref.kind === "artifact") continue;
-      const probe = byId.get(ref.probeId);
-      check(probe && probe.evidenceDigest === ref.digest && probe.outcome === "exercised", name + " references a probe report that is not bundled as exercised");
-      const defect = gate2ExercisedError(probe, undefined, issuanceOf);
-      check(!defect, name + ": " + defect);
-      if (ref.kind === "confinement" && probe.outcome === "exercised") {
+      const probe = verified.get(ref.probeId);
+      check(probe?.outcome === "exercised" && probe.revision === revision &&
+        probe.evidenceDigest === ref.digest && probe.subject.driver === ref.driver, name + " references a probe without verified exercised evidence");
+      if (ref.kind === "confinement") {
         const boot = probe.bootstrap!;
         check(evidenceDigest(boot) === ref.bootstrapDigest, name + " confinement does not bind the route's production bootstrap");
-        const workers = boot.workers.map(w => w.workerIdentity.toLowerCase()).sort().join("|");
-        check(workers === ref.principals.map(p => p.toLowerCase()).sort().join("|"), name + " confinement principals are not the bootstrap's two workers");
+        const principals = probe.launch!.workers.map(w => issuanceOf?.(w.issuanceDigest)?.principal?.toLowerCase());
+        check(principals.every(Boolean) && principals[0] !== principals[1] &&
+          sameIds(principals.sort() as string[], ref.principals.map(p => p.toLowerCase()).sort()),
+          name + " confinement principals are not the two distinct issued principals");
       }
       referenced.push(probe);
     }
     for (const ref of leg.evidence ?? []) {
       if (ref.kind !== "artifact") continue;
-      const artifact = bundle.artifact(ref.path);
+      check(ref.mechanism === name && ref.source === "production" && isGate3ArtifactPath(ref.path, revision),
+        name + " does not link its own production mechanism");
+      const artifact = artifacts.artifact(ref.path);
       check(artifact !== undefined, name + " artifact " + ref.path + " is not bundled");
       check(evidenceDigest(artifact) === ref.digest, name + " artifact " + ref.path + " digest mismatch");
-      const verify = Object.hasOwn(verifiers, ref.mechanism) ? verifiers[ref.mechanism] : undefined;
+      const body = artifact as { source?: unknown; revision?: unknown; mechanism?: unknown } | null;
+      check(body?.source === "production" && body.revision === revision && body.mechanism === name,
+        name + " artifact body must establish the production mechanism at this revision");
+      const verify = Object.hasOwn(artifacts.verifiers, name) ? artifacts.verifiers[name] : undefined;
       check(typeof verify === "function", name + " has no injected verifier for mechanism " + ref.mechanism);
-      const problem = verify(artifact, { revision: report.revision, leg: name, routes: referenced });
+      const problem = verify(artifact, { revision, leg: name, routes: referenced });
       check(problem === undefined, name + " artifact does not establish the leg: " + problem);
     }
+  } catch (error) {
+    return (error as Error).message;
   }
+  return undefined;
+}
+
+function verifyGate3Evidence(report: Phase1Report, probes: readonly ProbeReport[], artifacts: Gate3Artifacts, issuanceOf: LaunchIssuanceReader): void {
+  const legs = gateOf(report, "GATE-3").legs as readonly Leg[];
+  const errors = gate3EvidenceErrors(legs, reportGate3Context(report, checkProvisioning(report)));
+  check(errors.size === 0, [...errors.values()][0] ?? "");
+  const byId = new Map(probes.map(probe => [probe.probeId, probe]));
+  for (const leg of legs) {
+    const problem = gate3LegArtifactError(leg, report.revision, byId, artifacts, issuanceOf);
+    check(!problem, problem ?? "");
+  }
+}
+
+export function verifyLegEvidence(
+  report: Phase1Report, bundle: Gate2EvidenceBundle & Pick<Gate3Artifacts, "artifact">,
+  verifiers: Gate3Artifacts["verifiers"], issuanceOf: LaunchIssuanceReader, expected: RouteInventory, runner: Phase1RunnerTuple,
+): void {
+  verifyGate3Evidence(report, verifyDriverInventoryEvidence(report, bundle, expected, issuanceOf, runner),
+    { artifact: bundle.artifact, verifiers }, issuanceOf);
 }
 
 /**
@@ -713,7 +789,9 @@ export function verifyLegEvidence(
  * Codex through the portable install route at this revision, with an outcome matching
  * the decision (an accepted result: tests ran, none failed). Returns the decision.
  */
-export function verifyCodexPortableDecision(raw: unknown, report: Phase1Report, conformanceRaw: unknown): CodexPortableDecision {
+export function verifyCodexPortableDecision(
+  raw: unknown, report: Phase1Report, conformanceRaw: unknown, installRunOf: CodexInstallRunReader,
+): CodexPortableDecision {
   const decision = parseCodexPortableDecision(raw);
   const conformance = parseCodexPortableConformance(conformanceRaw);
   const item = report.inventory.find(i => i.name === "codex-native");
@@ -733,7 +811,45 @@ export function verifyCodexPortableDecision(raw: unknown, report: Phase1Report, 
   } else {
     check(conformance.outcome === "rejected" && conformance.tests.failed > 0, "a rejecting decision needs a conformance result that recorded the rejection");
   }
+  const run = installRunOf?.(conformance.resultDigest);
+  check(run?.runId?.trim() && run.resultDigest === conformance.resultDigest,
+    "the conformance result has no verified independent install-run witness");
   return decision;
+}
+
+/** Evidence read independently of the candidate at assembly and again at finalize. */
+export interface Phase1CandidateEvidence {
+  readonly routeInventory: RouteInventory;
+  readonly runner: Phase1RunnerTuple;
+  readonly bundle: Gate2EvidenceBundle;
+  readonly launcherIssuance: LaunchIssuanceReader;
+  readonly gate3Artifacts: Gate3Artifacts;
+  readonly codex?: { readonly decision: unknown; readonly conformance: unknown; readonly installRun: CodexInstallRunReader };
+}
+
+/**
+ * Candidate preflight catches a tuple inconsistent even with its own declared pins.
+ * The independent runner and revision pins are checked by the bundle verifier.
+ */
+export function candidateSubjectError(report: Phase1Report): string | undefined {
+  const pins = parsePhase1Pins(report.pins);
+  for (const id of PHASE1_DRIVER_IDS) {
+    for (const route of routesOf(report, id)) {
+      if (route.outcome !== "exercised") continue;
+      const problem = exercisedSubjectError(route.subject, id, route.route, pins);
+      if (problem) return "driver " + id + " route " + route.route + " " + problem;
+    }
+  }
+  return undefined;
+}
+
+export function verifyPhase1CandidateEvidence(report: Phase1Report, input: Phase1CandidateEvidence): void {
+  const probes = verifyDriverInventoryEvidence(report, input.bundle, input.routeInventory, input.launcherIssuance, input.runner);
+  verifyGate3Evidence(report, probes, input.gate3Artifacts, input.launcherIssuance);
+  if (report.inventory.some(item => item.name === "codex-native" && item.liveProvisioning === "not-applicable")) {
+    check(input.codex, "a Codex-native exemption needs a verified independent install-run witness");
+    verifyCodexPortableDecision(input.codex.decision, report, input.codex.conformance, input.codex.installRun);
+  }
 }
 
 /** Derive the platform summaries and GATE-1 result from the content-bound artifacts. */

@@ -833,6 +833,28 @@ export interface Phase1Pins {
   readonly models: Readonly<Record<HarnessId, string | null>>;
 }
 
+/** The runner and parsed central pin values independently resolved at the candidate revision. */
+export interface Phase1RunnerTuple {
+  readonly revision: string;
+  readonly host: string;
+  readonly hostOS: "windows";
+  readonly policy: string;
+  readonly pins: Phase1Pins;
+}
+
+/** Unavailable rows can carry placeholders for missing pins. This check is for exercised rows. */
+export function exercisedSubjectError(
+  subject: Subject, driver: Phase1DriverId, route: string, pins: Phase1Pins, policy?: string,
+): string | undefined {
+  if (subject.hostOS !== "windows") return "subject hostOS differs from the designated Windows runner";
+  if (policy !== undefined && subject.policy !== policy) return "subject policy differs from the designated runner";
+  const key = pinKeyOf(driver, route);
+  if (!key || subject.harness !== key) return "subject harness has no matching route pin slot";
+  if (subject.model !== pins.models[key]) return "subject model differs from the pinned model";
+  if (subject.harnessVersion !== pins.harnesses[key]) return "subject harnessVersion differs from the pinned harness version";
+  return undefined;
+}
+
 /** Parse the pin slots strictly: every harness must have both slots (a string or `null`). */
 export function parsePhase1Pins(raw: unknown): Phase1Pins {
   const root = raw as { harnesses?: Record<string, { version?: unknown }>; models?: Record<string, { id?: unknown }> } | null;
@@ -1200,9 +1222,25 @@ export interface LaunchIssuanceRecord {
   readonly launcherRevision: string;
   readonly route: string;
   readonly account: string;
+  readonly principal: string;
   /** The outer attempt challenge the establishing caller bound the worker to (null when unbound). */
   readonly attemptChallenge: string | null;
   readonly workerChallenge: string;
+  readonly assignment: { readonly runId: string; readonly opId: string; readonly attemptId: string };
+  readonly configurationDigest: string;
+  readonly bootstrapDigest: string;
+  readonly worktree: string | null;
+  readonly brokerEndpoint: string;
+  readonly grant: "read-only" | "workspace-write" | "full";
+  readonly grantDigest: string;
+}
+
+/** The attempt configuration carried by the serialized bootstrap and all controls. */
+export function probeConfigurationDigestOf(records: readonly LaunchIssuanceRecord[]): string {
+  return evidenceDigest({
+    format: "afw-probe-configuration/1",
+    workers: records.map(record => evidenceDigest(record)).sort(),
+  });
 }
 
 /** Reads the launcher's durable issuance record by its digest (injected; the launcher owns the records). */
@@ -1237,6 +1275,17 @@ export interface CodexPortableConformance {
   /** `evidenceDigest` over every other field. */
   readonly resultDigest: string;
 }
+
+/**
+ * Trusted receipt from the install runner's own execution record. The reader verifies
+ * that record and independently derives the conformance digest from the observed run.
+ */
+export interface CodexInstallRunReceipt {
+  readonly runId: string;
+  readonly resultDigest: string;
+}
+
+export type CodexInstallRunReader = (conformanceDigest: string) => CodexInstallRunReceipt | undefined;
 
 /**
  * The pinned-version portable-route decision: whether the PINNED Codex accepts the

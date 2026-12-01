@@ -11,18 +11,20 @@
 //   ACP peer pin keys (own properties) and phase-specific review types
 import { describe, expect, test } from "bun:test";
 import {
-  checkRouteList, evidenceDigest, formatErrors, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, launchChallengeOf, loadFixture, mintReviewReceipt,
+  checkRouteList, evidenceDigest, formatErrors, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, validate, validateGateReportCandidate,
-  verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, REQUIRED_REAL_LEGS,
-  type LaunchIssuanceRecord, type LegArtifactVerifiers, type ModelFamily, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
-  type Phase1GateReport, type Phase1ReviewRecord, type ProbeReport, type ReviewVerification, type RouteInventory,
+  verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS,
+  type ModelFamily, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
+  type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import unsupportedFixture from "../test-fixtures/gate-report/phase1-unsupported.json";
 import receiptFixture from "../test-fixtures/gate-report/phase1-review-receipt.json";
 import codexDecisionFixture from "../test-fixtures/gate-report/phase1-codex-decision.json";
 import codexConformanceFixture from "../test-fixtures/gate-report/phase1-codex-conformance.json";
+
+import { fullBundle, fixtureInstallRun, genuinePair, FIXTURE_RUNNER, probeGood } from "./_phase1-evidence.ts";
 
 type Report = Record<string, any>;
 const clone = <T>(value: T): T => structuredClone(value);
@@ -187,96 +189,10 @@ describe("a required real GATE-3 pass is bound to verified, declared, selected e
 
 // ---- The GATE-2 bundle at finalize -------------------------------------------------------
 
-const probeGood = loadFixture("probe-report", "good") as ProbeReport & Report;
-const recordGood = loadFixture("capability-record", "good") as Report;
-
-interface Genuine { probe: ProbeReport; record: Report; issuances: Map<string, LaunchIssuanceRecord> }
-
-/**
- * A GENUINE exercised pair for one route: every receipt and the bootstrap carry the
- * attempt challenge derived from (revision, subject, nonce); the boundary receipt digests
- * are re-bound; the launch binding names two launcher issuances (returned as records).
- */
-function genuinePair(driver: string, route: string, harness: string, mutate?: (probe: Report, record: Report) => void): Genuine {
-  const revision = "r1";
-  const subject = { ...probeGood.subject, driver, harness, mode: route, adapterVersion: "1.0.0" };
-  const probe = clone(probeGood) as Report;
-  probe.subject = subject;
-  probe.revision = revision;
-  probe.probeId = `gate-2/${driver}/${route}`;
-  const nonce = `nonce-${driver}-${route}-0123456789`;
-  const challenge = launchChallengeOf(revision, subject, nonce);
-  for (const r of probe.receipts) r.challenge = challenge;
-  probe.bootstrap.challenge = challenge;
-  const byId = new Map(probe.receipts.map((r: Report) => [r.id, r]));
-  const boundary = probe.dimensions.executionBoundary.value;
-  boundary.executorReceipt.digest = evidenceDigest(byId.get(probe.bootstrap.controls.executorWrite));
-  boundary.egressReceipt.digest = evidenceDigest(byId.get(probe.bootstrap.controls.egressDenied));
-  const issuances = new Map<string, LaunchIssuanceRecord>();
-  const workers = probe.bootstrap.workers.map((w: Report, i: number) => {
-    const workerChallenge = `worker-challenge-${driver}-${route}-${i}`;
-    const record: LaunchIssuanceRecord = { launcherRevision: probe.bootstrap.launcherRevision, route, account: w.workerIdentity, attemptChallenge: challenge, workerChallenge };
-    const issuanceDigest = evidenceDigest({ ...record, issued: [driver, route, i] });
-    issuances.set(issuanceDigest, record);
-    return { account: w.workerIdentity, workerChallenge, issuanceDigest };
-  });
-  probe.launch = { launcherRevision: probe.bootstrap.launcherRevision, revision, subjectDigest: evidenceDigest(subject), nonce,
-    attemptChallenge: challenge, configurationDigest: probe.bootstrap.configurationDigest, workers };
-  const record = clone(recordGood);
-  Object.assign(record, subject);
-  record.executionBoundary = clone(boundary);
-  mutate?.(probe, record);
-  const { evidenceDigest: _old, ...payload } = probe;
-  probe.evidenceDigest = evidenceDigest(payload);
-  record.probeReportRef = { probeId: probe.probeId, revision, digest: probe.evidenceDigest };
-  return { probe: probe as ProbeReport, record, issuances };
-}
-
-const BUNDLE_ROUTES: Record<string, [string, string, string[]]> = {
-  "claude-cli": ["stream", "claude", []], "codex-exec": ["exec", "codex", []], "agy-cli": ["stream", "agy", []], opencode: ["acp", "opencode", []],
-  "pi-rpc": ["rpc", "pi", []], hermes: ["acp", "hermes", []], copilot: ["json", "copilot", []], "acp-generic": ["claude-agent-acp", "claude", ["route.acp-generic.peer"]],
-};
-
-/** A whole inventory where every driver has one route (exercised unless overridden), with its bundle, trusted inventory and issuance reader. */
-function fullBundle(options: { mutate?: Record<string, (probe: Report, record: Report) => void>; failed?: string[] } = {}) {
-  const drivers: Record<string, unknown> = {};
-  const probeReports: ProbeReport[] = [];
-  const records: Report[] = [];
-  const rows: unknown[] = [];
-  const issuances = new Map<string, LaunchIssuanceRecord>();
-  for (const id of PHASE1_DRIVER_IDS) {
-    const [route, harness, routeItems] = BUNDLE_ROUTES[id]!;
-    const requires = { paid: true, routeItems };
-    if (options.failed?.includes(id)) {
-      const subject = { ...probeGood.subject, driver: id, harness, mode: route, adapterVersion: "1.0.0" };
-      const failedControl = { ...clone(probeGood.receipts[0]!), outcome: "fail" as const };
-      const payload = { probeId: `gate-2/${id}/${route}`, revision: "r1", subject, outcome: "failed" as const, failedControl, reason: "the executor write was not denied" };
-      const probe = { ...payload, evidenceDigest: evidenceDigest(payload) } as ProbeReport;
-      probeReports.push(probe);
-      drivers[id] = { delivered: true, probe: { state: "failed", reason: "a control failed" }, routes: [
-        { route, subject, requires, probeId: probe.probeId, revision: "r1", digest: probe.evidenceDigest, outcome: "failed" }] };
-      continue;
-    }
-    const { probe, record, issuances: own } = genuinePair(id, route, harness, options.mutate?.[id]);
-    for (const [k, v] of own) issuances.set(k, v);
-    probeReports.push(probe);
-    records.push(record);
-    if (probe.outcome === "exercised") {
-      for (const tool of probe.tools) rows.push({ ...tool, subject: probe.subject, provenance: { probe: probe.probeId, revision: probe.revision, digest: probe.evidenceDigest } });
-    }
-    drivers[id] = { delivered: true, probe: { state: "observed" }, routes: [
-      { route, subject: probe.subject, requires, probeId: probe.probeId, revision: "r1", digest: probe.evidenceDigest, outcome: probe.outcome }] };
-  }
-  const report = { revision: "r1", drivers } as Report;
-  const expected: RouteInventory = reportRouteInventory(report as never);
-  report.routeInventoryDigest = routeInventoryDigest(expected);
-  return { report, bundle: { probeReports, records, registry: { rows } }, expected, issuanceOf: (d: string) => issuances.get(d) };
-}
-
 describe("finalize compares the inventory against the TRUSTED route enumerator first", () => {
   test("a fully linked, genuinely launched bundle verifies against the trusted inventory and the launcher's issuances", () => {
     const { report, bundle, expected, issuanceOf } = fullBundle();
-    expect(verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf).length).toBe(8);
+    expect(verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER).length).toBe(8);
   });
   test("a coordinated omission of a fallback route, its leg and its artifacts validates as a report but FAILS at finalize", () => {
     const trusted = reportRouteInventory(UNSUPPORTED as never);
@@ -287,30 +203,60 @@ describe("finalize compares the inventory against the TRUSTED route enumerator f
     const signed = reviewed(omitted);
     expect(errorsOf(signed)).toBe("");
     const empty = { probeReports: [], records: [], registry: { rows: [] } };
-    expect(() => verifyDriverInventoryEvidence(signed as never, empty, trusted, () => undefined)).toThrow("driver codex-exec lists 1 route(s); the shipped table has 2");
+    const runner = { ...FIXTURE_RUNNER, pins: parsePhase1Pins(UNSUPPORTED.pins) };
+    expect(() => verifyDriverInventoryEvidence(signed as never, empty, trusted, () => undefined, runner)).toThrow("driver codex-exec lists 1 route(s); the shipped table has 2");
   });
   test("a substituted route, subject field, requirement, revision or digest fails", () => {
     const { report, bundle, expected, issuanceOf } = fullBundle();
     const renamed = clone(expected) as Report;
     renamed.drivers["hermes"] = [{ ...renamed.drivers["hermes"][0], route: "oneshot", subject: { ...renamed.drivers["hermes"][0].subject, mode: "oneshot" } }];
-    expect(() => verifyDriverInventoryEvidence(report as never, bundle, renamed as RouteInventory, issuanceOf)).toThrow("the shipped table lists oneshot");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, renamed as RouteInventory, issuanceOf, FIXTURE_RUNNER)).toThrow("the shipped table lists oneshot");
     const reversioned = clone(expected) as Report;
     reversioned.drivers["copilot"] = [{ ...reversioned.drivers["copilot"][0], subject: { ...reversioned.drivers["copilot"][0].subject, adapterVersion: "9.9.9" } }];
-    expect(() => verifyDriverInventoryEvidence(report as never, bundle, reversioned as RouteInventory, issuanceOf)).toThrow("subject adapterVersion differs");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, reversioned as RouteInventory, issuanceOf, FIXTURE_RUNNER)).toThrow("subject adapterVersion differs");
     const free = clone(expected) as Report;
     free.drivers["copilot"] = [{ ...free.drivers["copilot"][0], requires: { paid: false, routeItems: [] } }];
-    expect(() => verifyDriverInventoryEvidence(report as never, bundle, free as RouteInventory, issuanceOf)).toThrow("requirements differ from the shipped table");
-    expect(() => verifyDriverInventoryEvidence(report as never, bundle, { ...expected, revision: "r0" }, issuanceOf)).toThrow("for another revision");
-    expect(() => verifyDriverInventoryEvidence({ ...report, routeInventoryDigest: evidenceDigest({}) } as never, bundle, expected, issuanceOf)).toThrow("differs from the trusted inventory");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, free as RouteInventory, issuanceOf, FIXTURE_RUNNER)).toThrow("requirements differ from the shipped table");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, { ...expected, revision: "r0" }, issuanceOf, FIXTURE_RUNNER)).toThrow("for another revision");
+    expect(() => verifyDriverInventoryEvidence({ ...report, routeInventoryDigest: evidenceDigest({}) } as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow("differs from the trusted inventory");
   });
   test("a missing record or a registry that omits a tool fails", () => {
     const { report, bundle, expected, issuanceOf } = fullBundle();
-    expect(() => verifyDriverInventoryEvidence(report as never, { ...bundle, records: bundle.records.slice(1) }, expected, issuanceOf)).toThrow("has no capability record");
-    expect(() => verifyDriverInventoryEvidence(report as never, { ...bundle, registry: { rows: [] } }, expected, issuanceOf)).toThrow();
+    expect(() => verifyDriverInventoryEvidence(report as never, { ...bundle, records: bundle.records.slice(1) }, expected, issuanceOf, FIXTURE_RUNNER)).toThrow("has no capability record");
+    expect(() => verifyDriverInventoryEvidence(report as never, { ...bundle, registry: { rows: [] } }, expected, issuanceOf, FIXTURE_RUNNER)).toThrow();
   });
 });
 
 describe("copied controls: a launch binding ties every control to the concrete subject, revision and fresh challenges", () => {
+  test("a re-digested 16-route bundle cannot disagree with issued bootstrap or configuration digests", () => {
+    const positive = fullBundle({ allRoutes: true });
+    expect(verifyDriverInventoryEvidence(positive.report as never, positive.bundle, positive.expected, positive.issuanceOf, FIXTURE_RUNNER)).toHaveLength(16);
+    for (const field of ["configurationDigest", "bootstrapDigest"] as const) {
+      const { report, bundle, expected, issuanceOf, candidateEvidence } = fullBundle({
+        allRoutes: true, issuanceChange: { change: issued => ({ ...issued, [field]: evidenceDigest(field) }) },
+      });
+      expect(bundle.probeReports).toHaveLength(16);
+      const reason = "issued configuration and bootstrap";
+      expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow(reason);
+      const { independentVerification: _r, ...candidate } = report;
+      expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(reason);
+    }
+  });
+  test("a shared issued principal under different accounts fails even with both launch digests rebound", () => {
+    const { report, bundle, expected, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true, issuanceChange: {
+      change: issued => ({ ...issued, principal: "same-principal" }), rebindConfiguration: true,
+    } });
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow("same issued principal");
+    const { independentVerification: _r, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("same issued principal");
+  });
+  test("rebound controls cannot substitute another issued run assignment", () => {
+    const { report, bundle, expected, issuanceOf } = fullBundle({ allRoutes: true, issuanceChange: {
+      change: issued => ({ ...issued, assignment: { ...issued.assignment, runId: "another-run" } }), rebindConfiguration: true,
+    } });
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow("issued assignment");
+  });
+
   test("controls copied unchanged under a different subject/revision with every outer digest recomputed are REJECTED", () => {
     // Every route reuses the recording fixture's UNCHANGED bootstrap and control receipts; the
     // outer subject, revision, launch binding and digests are recomputed for each route.
@@ -324,26 +270,26 @@ describe("copied controls: a launch binding ties every control to the concrete s
     };
     const mutate = Object.fromEntries(PHASE1_DRIVER_IDS.map((id) => [id, copied]));
     const { report, bundle, expected, issuanceOf } = fullBundle({ mutate });
-    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf)).toThrow("the bootstrap is not bound to the launch");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow("the bootstrap is not bound to the launch");
     // Re-pointing the launch at the copied controls' challenge breaks the derivation instead.
     const repointed = (probe: Report, record: Report) => { copied(probe, record); probe.launch.attemptChallenge = probe.bootstrap.challenge; };
     const second = fullBundle({ mutate: { "claude-cli": repointed } });
-    expect(() => verifyDriverInventoryEvidence(second.report as never, second.bundle, second.expected, second.issuanceOf))
+    expect(() => verifyDriverInventoryEvidence(second.report as never, second.bundle, second.expected, second.issuanceOf, FIXTURE_RUNNER))
       .toThrow("the attempt challenge is not derived from this revision, subject and nonce");
   });
   test("a single copied receipt, a reused challenge, a forged issuance or a launch for another route is rejected", () => {
     const foreignReceipt = (probe: Report) => { probe.receipts[0].challenge = "another-route-challenge"; };
     const a = fullBundle({ mutate: { hermes: foreignReceipt } });
-    expect(() => verifyDriverInventoryEvidence(a.report as never, a.bundle, a.expected, a.issuanceOf)).toThrow();
+    expect(() => verifyDriverInventoryEvidence(a.report as never, a.bundle, a.expected, a.issuanceOf, FIXTURE_RUNNER)).toThrow();
     const b = fullBundle();
-    expect(() => verifyDriverInventoryEvidence(b.report as never, b.bundle, b.expected, () => undefined)).toThrow("not the launcher's own issuance");
+    expect(() => verifyDriverInventoryEvidence(b.report as never, b.bundle, b.expected, () => undefined, FIXTURE_RUNNER)).toThrow("not the launcher's own issuance");
     const wrongRoute = (d: string) => { const r = b.issuanceOf(d); return r && { ...r, route: "another-mode" }; };
-    expect(() => verifyDriverInventoryEvidence(b.report as never, b.bundle, b.expected, wrongRoute)).toThrow("not the launcher's own issuance");
+    expect(() => verifyDriverInventoryEvidence(b.report as never, b.bundle, b.expected, wrongRoute, FIXTURE_RUNNER)).toThrow("not the launcher's own issuance");
     const unbound = (d: string) => { const r = b.issuanceOf(d); return r && { ...r, attemptChallenge: null }; };
-    expect(() => verifyDriverInventoryEvidence(b.report as never, b.bundle, b.expected, unbound)).toThrow("not the launcher's own issuance");
+    expect(() => verifyDriverInventoryEvidence(b.report as never, b.bundle, b.expected, unbound, FIXTURE_RUNNER)).toThrow("not the launcher's own issuance");
     const sameWorkers = (probe: Report) => { probe.launch.workers[1].workerChallenge = probe.launch.workers[0].workerChallenge; };
     const c = fullBundle({ mutate: { opencode: sameWorkers } });
-    expect(() => verifyDriverInventoryEvidence(c.report as never, c.bundle, c.expected, c.issuanceOf)).toThrow("fresh, distinct launcher-issued challenges");
+    expect(() => verifyDriverInventoryEvidence(c.report as never, c.bundle, c.expected, c.issuanceOf, FIXTURE_RUNNER)).toThrow("fresh, distinct launcher-issued challenges");
   });
 });
 
@@ -361,7 +307,7 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
     expect(validate("capability-record", record).ok).toBe(true);
     expect(gate2ExercisedError(probe)).toContain("observed execution boundary");
     const { report, bundle, expected, issuanceOf } = fullBundle({ mutate: { "claude-cli": downgrade } });
-    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf)).toThrow("needs an observed execution boundary");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow("needs an observed execution boundary");
   });
   test("a pair without its launch binding is not GATE-2 exercised evidence; an intact pair is", () => {
     const { probe, record, issuances } = genuinePair("claude-cli", "stream", "claude");
@@ -434,21 +380,33 @@ describe("codex-native may be not-applicable only with a decision resting on a v
     rejects(PASS, (r) => { r.inventory.find((i: Report) => i.name === "hermes").decision = clone(codex(r).decision); }, "only codex-native carries");
   });
   test("the decision verifies only with its conformance result; a suite that never ran or a placeholder digest is rejected", () => {
-    expect(verifyCodexPortableDecision(codexDecisionFixture, PASS as never, codexConformanceFixture).decision).toBe("portable-accepted");
-    expect(() => verifyCodexPortableDecision(codexDecisionFixture, PASS as never, undefined)).toThrow("malformed codex portable conformance");
+    expect(verifyCodexPortableDecision(codexDecisionFixture, PASS as never, codexConformanceFixture, fixtureInstallRun).decision).toBe("portable-accepted");
+    expect(() => verifyCodexPortableDecision(codexDecisionFixture, PASS as never, undefined, fixtureInstallRun)).toThrow("malformed codex portable conformance");
     const neverRan = restamp(codexConformanceFixture as Report, { tests: { passed: 0, failed: 0 } }, "resultDigest");
     const reDecided = restamp(codexDecisionFixture as Report, { evidence: { suite: neverRan.suite, digest: neverRan.resultDigest } }, "decisionDigest");
     const neverRanReport = clone(PASS);
     codex(neverRanReport).decision.digest = reDecided.decisionDigest;
     codex(neverRanReport).decision.conformanceDigest = neverRan.resultDigest;
-    expect(() => verifyCodexPortableDecision(reDecided, neverRanReport as never, neverRan)).toThrow("ran and passed every test");
+    expect(() => verifyCodexPortableDecision(reDecided, neverRanReport as never, neverRan, fixtureInstallRun)).toThrow("ran and passed every test");
     const zero = restamp(codexDecisionFixture as Report, { evidence: { suite: "codex-portable-install-conformance", digest: "sha-256:" + "0".repeat(64) } }, "decisionDigest");
     expect(() => parseCodexPortableDecision(zero)).toThrow("malformed");
     const otherSuite = restamp(codexConformanceFixture as Report, { suite: "a-suite-that-never-ran" }, "resultDigest");
-    expect(() => verifyCodexPortableDecision(codexDecisionFixture, PASS as never, otherSuite)).toThrow("does not rest on the bundled conformance result");
+    expect(() => verifyCodexPortableDecision(codexDecisionFixture, PASS as never, otherSuite, fixtureInstallRun)).toThrow("does not rest on the bundled conformance result");
     const staleConformance = restamp(codexConformanceFixture as Report, { revision: "r0" }, "resultDigest");
-    expect(() => verifyCodexPortableDecision(codexDecisionFixture, PASS as never, staleConformance)).toThrow();
-    expect(() => verifyCodexPortableDecision({ ...clone(codexDecisionFixture), codexVersion: "other" }, PASS as never, codexConformanceFixture)).toThrow("digest mismatch");
+    expect(() => verifyCodexPortableDecision(codexDecisionFixture, PASS as never, staleConformance, fixtureInstallRun)).toThrow();
+    expect(() => verifyCodexPortableDecision({ ...clone(codexDecisionFixture), codexVersion: "other" }, PASS as never, codexConformanceFixture, fixtureInstallRun)).toThrow("digest mismatch");
+  });
+  test("a fully linked positive tally for an unexecuted install is rejected", () => {
+    const suite = "portable-install-unexecuted";
+    const tally = restamp(codexConformanceFixture, { suite, tests: { passed: 1, failed: 0 } }, "resultDigest");
+    const decision = restamp(codexDecisionFixture, { evidence: { suite, digest: tally.resultDigest } }, "decisionDigest");
+    const { report, candidateEvidence } = fullBundle({ allRoutes: true });
+    Object.assign(codex(report).decision, { digest: decision.decisionDigest, conformanceDigest: tally.resultDigest });
+    expect(() => verifyCodexPortableDecision(decision, reviewed(report) as never, tally, fixtureInstallRun)).toThrow("independent install-run");
+    const { independentVerification: _r, ...candidate } = reviewed(report);
+    const evidence = { ...candidateEvidence, codex: { decision, conformance: tally, installRun: fixtureInstallRun } };
+    expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain("independent install-run");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
   });
 });
 
@@ -457,33 +415,67 @@ describe("codex-native may be not-applicable only with a decision resting on a v
 describe("a correctly linked failed probe is a failure candidate (exit 1), never a structural exit 2", () => {
   test("a complete failure bundle verifies: the failed probe is retained, with no record and no tool rows", () => {
     const { report, bundle, expected, issuanceOf } = fullBundle({ failed: ["copilot"] });
-    expect(verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf).length).toBe(8);
+    expect(verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER).length).toBe(8);
   });
   test("the failure candidate validates and the runner exit is 1 (with or without a review)", () => {
-    const failure = clone(PASS);
-    Object.assign(routeOf(failure, "copilot", "json"), { outcome: "failed" });
-    failure.drivers.copilot.probe = { state: "failed", reason: "the executor write was not denied" };
-    Object.assign(leg(failure, "GATE-2", "probe:copilot/json"), { outcome: "fail", reason: "the route failed a control (a failed probe report is a failure)" });
-    Object.assign(gate(failure, "GATE-2"), { outcome: "fail", reason: "a control failed" });
-    const { independentVerification: _r, ...candidate } = reviewed(failure);
-    expect(validateGateReportCandidate(candidate).ok).toBe(true);
-    expect(phase1GateExit(candidate, false)).toBe(1);
-    expect(phase1GateExit(candidate, true)).toBe(1);
+    const { report, candidateEvidence } = fullBundle({ allRoutes: true, failed: ["copilot"] });
+    Object.assign(leg(report, "GATE-2", "probe:copilot/json"), { outcome: "fail", reason: "a control failed" });
+    Object.assign(gate(report, "GATE-2"), { outcome: "fail", reason: "a control failed" });
+    const { independentVerification: _r, ...candidate } = reviewed(report);
+    expect(validateGateReportCandidate(candidate, candidateEvidence).ok).toBe(true);
+    expect(phase1GateExit(candidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 1 });
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 1 });
   });
   test("the exit matrix: structural 2, withheld 3, all-pass 1 without and 0 with an accepted review", () => {
-    const candidateOf = (r: Report) => { const { independentVerification: _x, ...c } = clone(r); return c; };
-    expect(phase1GateExit(candidateOf(UNSUPPORTED), false)).toBe(3);
-    expect(phase1GateExit(candidateOf(PASS), false)).toBe(1);
-    expect(phase1GateExit(candidateOf(PASS), true)).toBe(0);
-    const tampered = candidateOf(PASS);
-    tampered.host = "another-host";
-    expect(phase1GateExit(tampered, true)).toBe(2);
+    const { report, candidateEvidence } = fullBundle({ allRoutes: true });
+    const { independentVerification: _r, ...candidate } = report;
+    const withheld = fullBundle({ base: UNSUPPORTED, allRoutes: true });
+    const { independentVerification: _u, ...withheldCandidate } = withheld.report;
+    expect(phase1GateExit(withheldCandidate, { stage: "initial" }, withheld.candidateEvidence)).toEqual({ exit: 3 });
+    expect(phase1GateExit(candidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 1 });
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 0 });
+    expect(phase1GateExit({ ...candidate, host: "another-host" }, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+  test("only finalize can return the third-family-unavailable prerequisite", () => {
+    const { report, candidateEvidence } = fullBundle({ allRoutes: true });
+    const { independentVerification: _r, ...candidate } = report;
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "third-family-unavailable" }, candidateEvidence))
+      .toEqual({ exit: 3, prerequisite: "review.third-family-unavailable" });
+    expect(phase1GateExit(candidate, { stage: "initial" }, candidateEvidence)).toEqual({ exit: 1 });
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "rejected" }, candidateEvidence)).toEqual({ exit: 1 });
   });
 });
 
 // ---- Pins and types ------------------------------------------------------------------------
 
 describe("the ACP peer pin keys use own properties only", () => {
+  test("an exercised report subject cannot change its model, harness version or Windows host", () => {
+    for (const [field, value] of [["model", "off-pin"], ["harnessVersion", "other-version"], ["hostOS", "linux"]] as const) {
+      const report = clone(PASS);
+      routeOf(report, "claude-cli", "stream").subject[field] = value;
+      const { independentVerification: _r, ...candidate } = reviewed(report);
+      expect(formatErrors(validateGateReportCandidate(candidate).errors)).toContain(field);
+    }
+  });
+  test("a fully linked off-pin or wrong-host bundle fails assembly and finalize against revision-bound inputs", () => {
+    for (const [field, value] of [["model", "off-pin"], ["harnessVersion", "other-version"], ["hostOS", "linux"], ["policy", "other-policy"]] as const) {
+      const { report, bundle, expected, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true, subjects: { "claude-cli": { [field]: value } } });
+      expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, FIXTURE_RUNNER)).toThrow(field);
+      const { independentVerification: _r, ...candidate } = report;
+      expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(field);
+      expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+    }
+    const { report, candidateEvidence } = fullBundle({ allRoutes: true, subjects: {
+      "claude-cli": { model: "off-pin" }, "acp-generic/claude-agent-acp": { model: "off-pin" },
+    } });
+    report.pins.models.claude.id = "off-pin";
+    const { independentVerification: _r, ...candidate } = reviewed(report);
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("central pins at this revision");
+    const valid = fullBundle({ allRoutes: true });
+    valid.report.host = "another-windows-host";
+    const { independentVerification: _other, ...wrongHost } = reviewed(valid.report);
+    expect(formatErrors(validateGateReportCandidate(wrongHost, valid.candidateEvidence).errors)).toContain("another designated Windows host");
+  });
   const pins = parsePhase1Pins(PASS.pins);
   test("a covered peer uses its harness's pins; an unmapped name — even an inherited property name — has no pin slot", () => {
     expect(pinKeyOf("acp-generic", "claude-agent-acp")).toBe("claude");
@@ -528,29 +520,35 @@ describe("phase-specific review types (compile-time; Phase-0 JSON unchanged)", (
 
 describe("finalize verifies every GATE-3 reference against its genuine probe report and every artifact through its verifier", () => {
   test("a confinement reference binds the route's production bootstrap and its two workers", () => {
-    const { probe, issuances } = genuinePair("claude-cli", "stream", "claude");
-    const boot = (probe as Report).bootstrap;
-    const artifact = { mechanism: "git-admin-denied", deniedWrites: 2 };
-    const report = {
-      revision: "r1",
-      gates: [{ id: "GATE-3", outcome: "pass", evidenceLevel: "local-verified", legs: [{
-        name: "git-admin-denied", kind: "real", outcome: "pass", evidence: [
-          { kind: "confinement", driver: "claude-cli", route: "stream", probeId: probe.probeId, digest: probe.evidenceDigest,
-            principals: boot.workers.map((w: Report) => w.workerIdentity), bootstrapDigest: evidenceDigest(boot) },
-          { kind: "artifact", mechanism: "git-admin-denied", path: "suites/gate-3/r1/git-admin-denied.json", digest: evidenceDigest(artifact), source: "production" },
-        ] }] }],
-    } as Report;
-    const verifiers = Object.fromEntries(REQUIRED_REAL_LEGS.map((name) => [name, () => undefined])) as unknown as LegArtifactVerifiers;
-    const bundle = { probeReports: [probe], artifact: (path: string) => (path === "suites/gate-3/r1/git-admin-denied.json" ? artifact : undefined) };
-    const issuanceOf = (d: string) => issuances.get(d);
-    expect(() => verifyLegEvidence(report as never, bundle, verifiers, issuanceOf)).not.toThrow();
-    expect(() => verifyLegEvidence(report as never, bundle, verifiers, () => undefined)).toThrow("not the launcher's own issuance");
-    expect(() => verifyLegEvidence(report as never, bundle, { ...verifiers, "git-admin-denied": () => "the observer saw a write" }, issuanceOf)).toThrow("does not establish the leg");
+    const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
+    const { verifiers } = candidateEvidence.gate3Artifacts;
+    const verify = (r = report, b = bundle, v = verifiers, read = issuanceOf) =>
+      verifyLegEvidence(r as never, b, v, read, expected, runner);
+    expect(() => verify()).not.toThrow();
+    expect(() => verify(report, bundle, verifiers, () => undefined)).toThrow("not the launcher's own issuance");
+    expect(() => verify(report, bundle, { ...verifiers, "git-admin-denied": () => "the observer saw a write" })).toThrow("does not establish the leg");
     const { ["git-admin-denied"]: _omit, ...partial } = verifiers;
-    expect(() => verifyLegEvidence(report as never, bundle, partial as LegArtifactVerifiers, issuanceOf)).toThrow("has no injected verifier");
-    expect(() => verifyLegEvidence(report as never, { ...bundle, artifact: () => ({ mechanism: "git-admin-denied", deniedWrites: 1 }) }, verifiers, issuanceOf)).toThrow("digest mismatch");
+    expect(() => verify(report, bundle, partial)).toThrow("has no injected verifier");
+    expect(() => verify(report, { ...bundle, artifact: () => ({ mechanism: "git-admin-denied", deniedWrites: 1 }) })).toThrow("digest mismatch");
     const samePrincipal = clone(report);
-    samePrincipal.gates[0].legs[0].evidence[0].principals = ["first", "first"];
-    expect(() => verifyLegEvidence(samePrincipal as never, bundle, verifiers, issuanceOf)).toThrow("principals are not the bootstrap's two workers");
+    leg(samePrincipal, "GATE-3", "git-admin-denied").evidence[0].principals = ["first", "first"];
+    expect(() => verify(samePrincipal)).toThrow("workers must be distinct principals");
+    const accounts = clone(report);
+    leg(accounts, "GATE-3", "git-admin-denied").evidence[0].principals = ["first", "second"];
+    expect(() => verify(accounts)).toThrow("are not the two distinct issued principals");
+  });
+  test("a re-digested artifact with the wrong source, revision or mechanism fails assembly and finalize", () => {
+    for (const [field, value] of [["source", "recording"], ["revision", "r0"], ["mechanism", "receiver-handshake"]] as const) {
+      const { report, candidateEvidence } = fullBundle({ allRoutes: true });
+      const ref = leg(report, "GATE-3", "detached-client-cli").evidence[0];
+      const artifact = candidateEvidence.gate3Artifacts.artifact;
+      const body = { ...artifact(ref.path) as Report, [field]: value };
+      ref.digest = evidenceDigest(body);
+      const { independentVerification: _r, ...candidate } = reviewed(report);
+      const evidence = { ...candidateEvidence, gate3Artifacts: { ...candidateEvidence.gate3Artifacts,
+        artifact: (path: string) => (path === ref.path ? body : artifact(path)) } };
+      expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain("artifact body must establish the production mechanism");
+      expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
+    }
   });
 });
