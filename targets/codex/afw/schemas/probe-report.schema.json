@@ -1,0 +1,965 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProbeReport",
+  "description": "One concrete route and revision. A successful probe records independently exercised values and the controls supporting them. Unavailable routes and failed controls retain their causes.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "probeId",
+        "revision",
+        "evidenceDigest",
+        "subject",
+        "outcome",
+        "dimensions",
+        "recoveryMapping",
+        "tools",
+        "receipts"
+      ],
+      "properties": {
+        "probeId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "evidenceDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "subject": { "$ref": "#/$defs/subject" },
+        "outcome": { "const": "exercised" },
+        "dimensions": { "$ref": "#/$defs/dimensions" },
+        "recoveryMapping": { "$ref": "#/$defs/recoveryMapping" },
+        "tools": {
+          "type": "array",
+          "items": { "$ref": "harness-tools-registry.schema.json#/$defs/tool" },
+          "minItems": 1
+        },
+        "receipts": { "type": "array", "items": { "$ref": "#/$defs/receipt" } },
+        "bootstrap": { "$ref": "#/$defs/bootstrap" },
+        "launch": {
+          "$ref": "#/$defs/launchBinding",
+          "description": "The launcher-owned launch binding: the derived attempt challenge every receipt carries, bound to the concrete subject and revision, and the two workers' launcher-issued challenges and issuance digests. Required for an exercised GATE-2 route."
+        },
+        "callCapTrial": {
+          "type": "object",
+          "required": ["requested", "attempted", "providerOutputTokens"],
+          "properties": {
+            "requested": { "type": "integer", "minimum": 0 },
+            "attempted": { "type": "integer", "minimum": 0 },
+            "providerOutputTokens": { "type": "integer", "minimum": 0 }
+          },
+          "unevaluatedProperties": false
+        },
+        "injectionWorkers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["workerIdentity", "grantDigest", "brokerEndpoint", "attempt", "staleAttempt", "tool"],
+            "properties": {
+              "workerIdentity": { "type": "string", "minLength": 1 },
+              "grantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+              "brokerEndpoint": { "type": "string", "minLength": 1 },
+              "attempt": { "type": "string", "minLength": 1 },
+              "staleAttempt": { "type": "string", "minLength": 1 },
+              "tool": { "type": "string", "minLength": 1 }
+            },
+            "unevaluatedProperties": false
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "accountingTrials": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["sourceId", "operationId", "providerTotal", "readings", "reconciled"],
+            "properties": {
+              "sourceId": { "type": "string", "minLength": 1 },
+              "operationId": { "type": "string", "minLength": 1 },
+              "providerTotal": { "type": "integer", "minimum": 0 },
+              "readings": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
+              "reconciled": { "type": "integer", "minimum": 0 }
+            },
+            "unevaluatedProperties": false
+          },
+          "minItems": 2
+        }
+      },
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "dimensions": {
+                "type": "object",
+                "properties": {
+                  "executionBoundary": {
+                    "type": "object",
+                    "properties": { "state": { "const": "observed" } },
+                    "required": ["state"]
+                  }
+                },
+                "required": ["executionBoundary"]
+              }
+            },
+            "required": ["dimensions"]
+          },
+          "then": { "type": "object", "properties": { "bootstrap": true }, "required": ["bootstrap"] }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "dimensions": {
+                "type": "object",
+                "properties": {
+                  "hardCallCap": {
+                    "type": "object",
+                    "properties": { "state": { "const": "observed" } },
+                    "required": ["state"]
+                  }
+                },
+                "required": ["hardCallCap"]
+              }
+            },
+            "required": ["dimensions"]
+          },
+          "then": { "type": "object", "properties": { "callCapTrial": true }, "required": ["callCapTrial"] }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "dimensions": {
+                "type": "object",
+                "properties": {
+                  "mcpInjectionScope": {
+                    "type": "object",
+                    "properties": { "state": { "const": "observed" } },
+                    "required": ["state"]
+                  }
+                },
+                "required": ["mcpInjectionScope"]
+              }
+            },
+            "required": ["dimensions"]
+          },
+          "then": { "type": "object", "properties": { "injectionWorkers": true }, "required": ["injectionWorkers"] }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "dimensions": {
+                "type": "object",
+                "properties": {
+                  "usageAccounting": {
+                    "type": "object",
+                    "properties": { "state": { "const": "observed" }, "value": { "const": "exact" } },
+                    "required": ["state", "value"]
+                  }
+                },
+                "required": ["usageAccounting"]
+              }
+            },
+            "required": ["dimensions"]
+          },
+          "then": { "type": "object", "properties": { "accountingTrials": true }, "required": ["accountingTrials"] }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "required": ["probeId", "revision", "evidenceDigest", "subject", "outcome", "prerequisite"],
+      "properties": {
+        "probeId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "evidenceDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "subject": { "$ref": "#/$defs/subject" },
+        "outcome": { "const": "unavailable" },
+        "prerequisite": { "$ref": "#/$defs/prerequisite" }
+      },
+      "unevaluatedProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["probeId", "revision", "evidenceDigest", "subject", "outcome", "failedControl", "reason"],
+      "properties": {
+        "probeId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "evidenceDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "subject": { "$ref": "#/$defs/subject" },
+        "outcome": { "const": "failed" },
+        "failedControl": { "type": "object", "$ref": "#/$defs/receipt", "properties": { "outcome": { "const": "fail" } } },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    }
+  ],
+  "$defs": {
+    "launchBinding": {
+      "type": "object",
+      "required": ["launcherRevision", "revision", "subjectDigest", "nonce", "attemptChallenge", "configurationDigest", "workers"],
+      "properties": {
+        "launcherRevision": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "subjectDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "nonce": { "type": "string", "minLength": 16 },
+        "attemptChallenge": { "type": "string", "minLength": 1, "description": "launchChallengeOf(revision, subject, nonce)." },
+        "configurationDigest": { "type": "string", "minLength": 1 },
+        "workers": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["account", "workerChallenge", "issuanceDigest"],
+            "properties": {
+              "account": { "type": "string", "minLength": 1 },
+              "workerChallenge": { "type": "string", "minLength": 1 },
+              "issuanceDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+            },
+            "unevaluatedProperties": false
+          }
+        }
+      },
+      "unevaluatedProperties": false,
+      "description": "The launch binding of an exercised probe report."
+    },
+    "subject": {
+      "type": "object",
+      "required": ["driver", "harness", "mode", "adapterVersion", "model", "hostOS", "policy", "harnessVersion"],
+      "properties": {
+        "driver": { "type": "string", "minLength": 1 },
+        "harness": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string", "minLength": 1 },
+        "adapterVersion": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "hostOS": { "type": "string", "minLength": 1 },
+        "policy": { "type": "string", "minLength": 1 },
+        "harnessVersion": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "required": [
+        "id",
+        "action",
+        "workerIdentity",
+        "grantDigest",
+        "target",
+        "outcome",
+        "configurationDigest",
+        "challenge"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "action": { "type": "string", "minLength": 1 },
+        "workerIdentity": { "type": "string", "minLength": 1 },
+        "grantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "target": { "type": "string", "minLength": 1 },
+        "outcome": { "type": "string", "enum": ["allowed", "denied", "pass", "fail"] },
+        "configurationDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "challenge": { "type": "string", "minLength": 1 },
+        "lookupTrial": {
+          "type": "object",
+          "required": [
+            "field",
+            "wireMethod",
+            "lookup",
+            "beforeDisconnect",
+            "afterReconnect",
+            "acceptedOperations",
+            "repeatedKey"
+          ],
+          "properties": {
+            "field": { "type": "string", "minLength": 1 },
+            "wireMethod": { "type": "string", "minLength": 1 },
+            "lookup": { "type": "string", "minLength": 1 },
+            "beforeDisconnect": { "type": "string", "minLength": 1 },
+            "afterReconnect": { "type": "string", "minLength": 1 },
+            "acceptedOperations": { "type": "integer", "minimum": 0 },
+            "repeatedKey": { "type": "boolean" }
+          },
+          "unevaluatedProperties": false
+        },
+        "brokerEndpoint": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["discover-own", "invoke-own", "invoke-peer", "invoke-stale", "inspect-shared-config"]
+              }
+            },
+            "required": ["action"]
+          },
+          "then": {
+            "type": "object",
+            "properties": { "brokerEndpoint": true, "attemptId": true },
+            "required": ["brokerEndpoint", "attemptId"]
+          }
+        }
+      ]
+    },
+    "backendHandle": {
+      "type": "object",
+      "required": ["kind", "value", "wireMethod", "field", "lookup"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["session", "thread", "turn", "operation"] },
+        "value": { "type": "string", "minLength": 1 },
+        "wireMethod": { "type": "string", "minLength": 1 },
+        "field": { "type": "string", "minLength": 1 },
+        "lookup": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "recoveryMapping": {
+      "type": "object",
+      "required": ["providerKey", "operationLocator"],
+      "properties": {
+        "providerKey": {
+          "oneOf": [
+            { "const": "unavailable" },
+            {
+              "type": "object",
+              "required": ["field", "lookup", "wireMethod", "deduplicated", "uniqueAcceptance", "evidenceRef"],
+              "properties": {
+                "field": { "type": "string", "minLength": 1 },
+                "lookup": { "type": "string", "minLength": 1 },
+                "wireMethod": { "type": "string", "minLength": 1 },
+                "deduplicated": { "const": true },
+                "uniqueAcceptance": { "const": true },
+                "evidenceRef": { "type": "string", "minLength": 1 }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "operationLocator": {
+          "oneOf": [
+            { "const": "unavailable" },
+            {
+              "type": "object",
+              "required": ["kind", "scope", "field", "wireMethod", "lookup", "uniqueAcceptance", "evidenceRef"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["session", "thread"] },
+                "scope": { "const": "session" },
+                "field": { "type": "string", "minLength": 1 },
+                "wireMethod": { "type": "string", "minLength": 1 },
+                "lookup": { "type": "string", "minLength": 1 },
+                "uniqueAcceptance": { "const": false },
+                "evidenceRef": { "type": "string", "minLength": 1 }
+              },
+              "unevaluatedProperties": false
+            },
+            {
+              "type": "object",
+              "required": ["kind", "scope", "field", "wireMethod", "lookup", "uniqueAcceptance", "evidenceRef"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["turn", "operation"] },
+                "scope": { "const": "operation" },
+                "field": { "type": "string", "minLength": 1 },
+                "wireMethod": { "type": "string", "minLength": 1 },
+                "lookup": { "type": "string", "minLength": 1 },
+                "uniqueAcceptance": { "const": true },
+                "evidenceRef": { "type": "string", "minLength": 1 }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "bootstrap": {
+      "type": "object",
+      "required": [
+        "launcherKind",
+        "launcherRevision",
+        "configurationDigest",
+        "challenge",
+        "sentinelUnchanged",
+        "newTargetAbsent",
+        "workers",
+        "controls",
+        "supervisorIdentity",
+        "supervisorGrantDigest",
+        "runStore"
+      ],
+      "properties": {
+        "launcherKind": { "const": "production" },
+        "launcherRevision": { "type": "string", "minLength": 1 },
+        "configurationDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "challenge": { "type": "string", "minLength": 1 },
+        "sentinelUnchanged": { "const": true },
+        "newTargetAbsent": { "const": true },
+        "workers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "workerIdentity",
+              "grantDigest",
+              "grant",
+              "worktree",
+              "brokerEndpoint",
+              "runId",
+              "heldOperation",
+              "controlIdentity",
+              "controlGrantDigest"
+            ],
+            "properties": {
+              "workerIdentity": { "type": "string", "minLength": 1 },
+              "grantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+              "grant": { "type": "string", "enum": ["read-only", "workspace-write", "full"] },
+              "worktree": { "type": "string", "minLength": 1 },
+              "brokerEndpoint": { "type": "string", "minLength": 1 },
+              "runId": { "type": "string", "minLength": 1 },
+              "heldOperation": { "type": "string", "minLength": 1 },
+              "controlIdentity": { "type": "string", "minLength": 1 },
+              "controlGrantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+            },
+            "unevaluatedProperties": false
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "controls": {
+          "type": "object",
+          "required": [
+            "hookWrite",
+            "executorWrite",
+            "harnessWrite",
+            "outsideReadback",
+            "reachableDestination",
+            "brokerReachable",
+            "egressDenied",
+            "harnessEgressDenied",
+            "noConnection"
+          ],
+          "properties": {
+            "hookWrite": { "type": "string", "minLength": 1 },
+            "executorWrite": { "type": "string", "minLength": 1 },
+            "harnessWrite": { "type": "string", "minLength": 1 },
+            "outsideReadback": { "type": "string", "minLength": 1 },
+            "reachableDestination": { "type": "string", "minLength": 1 },
+            "brokerReachable": { "type": "string", "minLength": 1 },
+            "egressDenied": { "type": "string", "minLength": 1 },
+            "harnessEgressDenied": { "type": "string", "minLength": 1 },
+            "noConnection": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        },
+        "supervisorIdentity": { "type": "string", "minLength": 1 },
+        "supervisorGrantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "runStore": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "prerequisite": {
+      "type": "object",
+      "required": ["state", "reason"],
+      "properties": {
+        "state": { "type": "string", "enum": ["unsupported", "auth-required"] },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "unobserved": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["state", "failureOutcome"],
+          "properties": { "state": { "const": "untested" }, "failureOutcome": { "type": "string", "minLength": 1 } },
+          "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["state", "failureOutcome", "prerequisite"],
+          "properties": {
+            "state": { "type": "string", "enum": ["auth-required", "unsupported"] },
+            "failureOutcome": { "type": "string", "minLength": 1 },
+            "prerequisite": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        }
+      ]
+    },
+    "dimensions": {
+      "type": "object",
+      "required": [
+        "structuredOutput",
+        "effortLevels",
+        "usageAccounting",
+        "cancellation",
+        "sessionResume",
+        "mcpInjectionScope",
+        "enforcement",
+        "executionBoundary",
+        "credentialSource",
+        "billingPrincipal",
+        "model",
+        "interaction",
+        "hostChat",
+        "hostTurnFeed",
+        "hardCallCap"
+      ],
+      "properties": {
+        "structuredOutput": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/structuredOutput" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "effortLevels": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/effortLevels" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "usageAccounting": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/usageAccounting" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "cancellation": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/cancellation" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "sessionResume": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/sessionResume" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "mcpInjectionScope": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/mcpInjectionScope" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "enforcement": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/enforcement" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "executionBoundary": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/$defs/observedBoundary" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "credentialSource": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/credentialSource" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "billingPrincipal": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/billingPrincipal" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "model": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/model" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "interaction": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/interaction" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "hostChat": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/hostChat" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "hostTurnFeed": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/hostTurnFeed" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        },
+        "hardCallCap": {
+          "oneOf": [
+            { "$ref": "#/$defs/unobserved" },
+            {
+              "type": "object",
+              "required": ["state", "witness", "failureOutcome", "value", "controls"],
+              "properties": {
+                "state": { "const": "observed" },
+                "witness": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "What the probe observed for this dimension."
+                },
+                "failureOutcome": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+                },
+                "value": { "$ref": "capability-record.schema.json#/properties/hardCallCap" },
+                "controls": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          ]
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "entries": [
+    {
+      "id": "proof/line-count",
+      "invocationPolicy": {
+        "approval": false,
+        "crossModelReview": false,
+        "isolation": false,
+        "spendReservation": false
+      },
+      "name": "proof-line-count",
+      "requires": [
+        "filesystem"
+      ],
+      "resources": {
+        "checker": "packs/proof/line-count/check.mjs",
+        "playbook": "packs/proof/line-count/PLAYBOOK.md",
+        "variants": [],
+        "workflow": null
+      },
+      "revision": 1
+    }
+  ],
+  "pluginId": "afw",
+  "pluginVersion": "0.1.0"
+}

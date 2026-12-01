@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PluginManifest",
+  "description": "Validates plugins/afw/plugin.afw.yaml: the hand-authored proof plugin manifest.",
+  "type": "object",
+  "required": ["id", "version", "entrypoints", "packs", "mcp", "hooks", "license"],
+  "properties": {
+    "id": {
+      "const": "afw",
+      "description": "Plugin id; fixed to the framework stem for Phase 0."
+    },
+    "version": {
+      "$ref": "#/$defs/semver"
+    },
+    "entrypoints": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/entrypoint" }
+    },
+    "packs": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/packRef" }
+    },
+    "mcp": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Reference (relative path) to the mcp.afw.yaml declaration."
+    },
+    "hooks": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Reference (relative path) to the hooks.afw.yaml declaration."
+    },
+    "license": {
+      "const": "Apache-2.0"
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "hostLegalName": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "Lower-case, hyphen-separated name usable as a host-legal skill folder name."
+    },
+    "entrypoint": {
+      "type": "object",
+      "required": ["name", "path", "description"],
+      "properties": {
+        "name": { "$ref": "#/$defs/hostLegalName" },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the entrypoint skill, folder name equal to name."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Entrypoint description; the trigger must sit in the first 60 characters (enforced by the description-limit static check)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "packRef": {
+      "type": "object",
+      "required": ["id", "enabledByDefault"],
+      "properties": {
+        "id": { "$ref": "#/$defs/hostLegalName" },
+        "enabledByDefault": {
+          "type": "boolean",
+          "description": "Whether the pack is enabled without an explicit opt-in."
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

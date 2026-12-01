@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Catalog",
+  "description": "Validates the generated catalog emitted into each target so resolution works identically through the runtime, an MCP tool, a bundled script and direct file reading. validate('catalog', ...) additionally rejects two entries that share an id/revision pair.",
+  "type": "object",
+  "required": ["entries"],
+  "properties": {
+    "pluginId": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    },
+    "pluginVersion": { "type": "string", "minLength": 1 },
+    "entries": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "variantSelector": {
+      "type": "object",
+      "properties": {
+        "harness": { "type": "string", "minLength": 1 },
+        "os": { "type": "string", "minLength": 1 },
+        "shell": { "type": "string", "minLength": 1 },
+        "engine": { "type": "string", "minLength": 1 },
+        "surface": { "type": "string", "minLength": 1 }
+      },
+      "minProperties": 1,
+      "unevaluatedProperties": false,
+      "description": "The one closed variant selector keyed by harness/os/shell/engine/surface, shared by authored and generated variants."
+    },
+    "variant": {
+      "type": "object",
+      "required": ["when", "path"],
+      "properties": {
+        "when": { "$ref": "#/$defs/variantSelector" },
+        "path": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "entry": {
+      "type": "object",
+      "required": ["id", "revision", "name", "resources", "requires", "invocationPolicy"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "description": "Logical id pack/playbook (the catalog key with revision)."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "description": "Host-legal name for the entry."
+        },
+        "resources": {
+          "type": "object",
+          "required": ["playbook", "checker", "workflow", "variants"],
+          "properties": {
+            "playbook": { "type": "string", "minLength": 1 },
+            "checker": { "type": "string", "minLength": 1 },
+            "workflow": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "description": "Workflow resource path, or explicit null when the entry has no workflow resource."
+            },
+            "variants": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/variant" },
+              "description": "Variant resources, or an explicit empty array when the entry has no variants."
+            }
+          },
+          "unevaluatedProperties": false,
+          "description": "Playbook/variant/checker/workflow resource paths; workflow and variants carry an explicit empty representation when absent."
+        },
+        "requires": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Required tool families."
+        },
+        "invocationPolicy": {
+          "type": "object",
+          "required": ["approval", "crossModelReview", "isolation", "spendReservation"],
+          "properties": {
+            "approval": { "type": "boolean" },
+            "crossModelReview": { "type": "boolean" },
+            "isolation": { "type": "boolean" },
+            "spendReservation": { "type": "boolean" }
+          },
+          "unevaluatedProperties": false
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

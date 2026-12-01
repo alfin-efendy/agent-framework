@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ErrorEnvelope",
+  "description": "The MCP kit error envelope (section 6). Every failure returned by a kit-built server uses it.",
+  "type": "object",
+  "required": ["code", "message", "remediation", "retriable"],
+  "properties": {
+    "code": {
+      "type": "string",
+      "minLength": 1
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1
+    },
+    "remediation": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required: a concrete action the caller can take."
+    },
+    "retriable": {
+      "type": "boolean"
+    },
+    "details": {
+      "description": "Optional structured details."
+    }
+  },
+  "unevaluatedProperties": false
+}

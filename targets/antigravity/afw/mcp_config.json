@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "afw": {
+      "command": "bun",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/server.mjs"
+      ],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "AFW_WORK_ROOT": "${AFW_WORK_ROOT}"
+      }
+    }
+  }
+}

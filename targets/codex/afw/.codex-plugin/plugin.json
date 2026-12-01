@@ -1,0 +1,21 @@
+{
+  "name": "afw",
+  "version": "0.1.0",
+  "description": "Count the lines in a file and verify the count. Use for the proof/line-count playbook; a deterministic checker recomputes the number, so a claimed count is never accepted as evidence.",
+  "author": {
+    "name": "Agent Framework"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "afw-loader-codex-afw-0-1-0"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "afw",
+    "shortDescription": "Count the lines in a file and verify the count. Use for the proof/line-count playbook; a deterministic checker recomputes the number, so a claimed count is never accepted as evidence.",
+    "developerName": "Agent Framework",
+    "category": "Productivity"
+  }
+}

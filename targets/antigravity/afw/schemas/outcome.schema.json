@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Outcome",
+  "description": "The outcome taxonomy (section 6): evidence, administrative or failure. Missing coverage is an explicit unknown, never an empty success. Target-derived text is marked untrusted.",
+  "type": "object",
+  "required": ["kind"],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": ["evidence", "administrative", "failure"]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/evidence" },
+    { "$ref": "#/$defs/administrative" },
+    { "$ref": "#/$defs/failure" }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "jsonValue": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "null" },
+        { "type": "array", "items": { "$ref": "#/$defs/jsonValue" } },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+        }
+      ],
+      "description": "Any JSON value (object, array, string, number, boolean or null)."
+    },
+    "evidenceLevel": {
+      "type": "string",
+      "enum": [
+        "verified",
+        "failed",
+        "unverified",
+        "needs-input",
+        "skipped",
+        "blocked",
+        "manually-confirmed",
+        "unknown"
+      ]
+    },
+    "hash": {
+      "type": "object",
+      "required": ["algo", "value"],
+      "properties": {
+        "algo": { "type": "string", "minLength": 1 },
+        "value": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["kind", "evidenceLevel", "hashes"],
+      "properties": {
+        "kind": { "const": "evidence" },
+        "evidenceLevel": { "$ref": "#/$defs/evidenceLevel" },
+        "hashes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/hash" },
+          "description": "Hashes carried as evidence (e.g. a SHA-256 over the value). A verified outcome carries at least one; an unknown-coverage outcome may carry none."
+        },
+        "value": {
+          "$ref": "#/$defs/jsonValue",
+          "description": "The evidence payload: any JSON value, including a scalar or null."
+        },
+        "untrusted": {
+          "type": "boolean",
+          "description": "True when the value is target-derived text and must be treated as untrusted."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "evidenceLevel": { "const": "verified" } },
+            "required": ["evidenceLevel"]
+          },
+          "then": {
+            "properties": { "hashes": { "type": "array", "minItems": 1 } }
+          }
+        }
+      ]
+    },
+    "administrative": {
+      "type": "object",
+      "required": ["kind", "handle", "status"],
+      "properties": {
+        "kind": { "const": "administrative" },
+        "handle": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A handle to the full result or operation."
+        },
+        "status": { "type": "string", "minLength": 1 }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "required": ["kind", "error"],
+      "properties": {
+        "kind": { "const": "failure" },
+        "error": {
+          "$ref": "error-envelope.schema.json",
+          "description": "The canonical error envelope (one definition, referenced not copied)."
+        }
+      }
+    }
+  }
+}

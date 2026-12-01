@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "node ./.cursor-plugin/afw-cursor-hook.mjs",
+        "matcher": "Write|Delete",
+        "timeout": 30,
+        "failClosed": true
+      }
+    ]
+  }
+}

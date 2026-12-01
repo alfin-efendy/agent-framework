@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HarnessToolsRegistry",
+  "description": "Validates the probed harness-tools registry (section 12.3): tool names, parameters and behavioural differences per harness, version, OS and mode (edit semantics, offsets, ask-user limits, conflicting host defaults). Rows are filled by the same probes, never from a fixed table or documentation; each row carries a non-empty provenance field, and an entry with empty provenance is a failure.",
+  "type": "object",
+  "required": ["rows"],
+  "properties": {
+    "rows": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/row" },
+      "description": "Zero rows are permitted for an absent host; tested rows are required for available modes (section 12.2)."
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "provenance": {
+      "type": "object",
+      "required": ["probe", "revision", "digest"],
+      "properties": {
+        "probe": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+      },
+      "unevaluatedProperties": false
+    },
+    "row": {
+      "type": "object",
+      "required": ["subject", "provenance", "toolName"],
+      "properties": {
+        "subject": { "$ref": "probe-report.schema.json#/$defs/subject" },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "toolName": { "type": "string", "minLength": 1 },
+        "parameters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/parameter" },
+          "description": "The observed tool parameters."
+        },
+        "behaviour": {
+          "type": "object",
+          "properties": {
+            "editSemantics": { "type": "string", "minLength": 1 },
+            "offsets": {
+              "type": "string",
+              "enum": ["zero-based", "one-based", "unknown"],
+              "description": "The tool's offset convention, where it applies."
+            },
+            "askUserLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The observed ask-user limit, where the harness imposes one."
+            },
+            "conflictingDefaults": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Conflicting host defaults recorded for the worker-profile exclusions."
+            }
+          },
+          "unevaluatedProperties": false,
+          "description": "Behavioural differences this row records (section 12.3)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "parameter": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "minLength": 1 },
+        "required": { "type": "boolean" },
+        "description": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "tool": {
+      "type": "object",
+      "required": ["toolName"],
+      "properties": {
+        "toolName": { "type": "string", "minLength": 1 },
+        "parameters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/parameter" },
+          "description": "The observed tool parameters."
+        },
+        "behaviour": {
+          "type": "object",
+          "properties": {
+            "editSemantics": { "type": "string", "minLength": 1 },
+            "offsets": {
+              "type": "string",
+              "enum": ["zero-based", "one-based", "unknown"],
+              "description": "The tool's offset convention, where it applies."
+            },
+            "askUserLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The observed ask-user limit, where the harness imposes one."
+            },
+            "conflictingDefaults": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Conflicting host defaults recorded for the worker-profile exclusions."
+            }
+          },
+          "unevaluatedProperties": false,
+          "description": "Behavioural differences this row records (section 12.3)."
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

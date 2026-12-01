@@ -1,0 +1,17 @@
+{
+  "afw": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/deny-outside-worktree.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

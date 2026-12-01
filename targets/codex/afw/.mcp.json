@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "afw": {
+      "type": "stdio",
+      "command": "bun",
+      "args": [
+        "mcp/server.mjs"
+      ],
+      "env": {},
+      "env_vars": [
+        "AFW_WORK_ROOT",
+        "AFW_CATALOG_PATH",
+        "AFW_HEADER_RECORD_PATH",
+        "AFW_HEADER_RECORD_NAME"
+      ],
+      "cwd": "."
+    }
+  }
+}

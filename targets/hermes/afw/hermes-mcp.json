@@ -1,0 +1,18 @@
+{
+  "mcp_servers": {
+    "afw": {
+      "command": "bun",
+      "args": [
+        "mcp/server.mjs"
+      ],
+      "cwd": ".",
+      "env": {
+        "AFW_WORK_ROOT": "${env:AFW_WORK_ROOT}",
+        "AFW_CATALOG_PATH": "${env:AFW_CATALOG_PATH}",
+        "AFW_HEADER_RECORD_PATH": "${env:AFW_HEADER_RECORD_PATH}",
+        "AFW_HEADER_RECORD_NAME": "${env:AFW_HEADER_RECORD_NAME}"
+      },
+      "enabled": true
+    }
+  }
+}

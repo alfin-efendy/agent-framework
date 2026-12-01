@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "node \"${PLUGIN_ROOT}/com.github.copilot/hooks/afw-copilot-hook.mjs\"",
+        "powershell": "node \"${env:PLUGIN_ROOT}/com.github.copilot/hooks/afw-copilot-hook.mjs\"",
+        "timeoutSec": 30
+      }
+    ]
+  }
+}

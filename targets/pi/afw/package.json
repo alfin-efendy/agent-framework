@@ -1,0 +1,23 @@
+{
+  "name": "afw",
+  "version": "0.1.0",
+  "description": "Count the lines in a file and verify the count. Use for the proof/line-count playbook; a deterministic checker recomputes the number, so a claimed count is never accepted as evidence.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/afw.js"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "afw": {
+    "loaderToken": "afw-loader-pi-afw-0-1-0",
+    "catalog": "catalog.json"
+  }
+}

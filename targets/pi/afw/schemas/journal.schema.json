@@ -1,0 +1,1099 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JournalRecord",
+  "description": "One durable workflow record. The run-open selects the legacy or tagged format for the complete journal.",
+  "type": "object",
+  "required": ["kind"],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": [
+        "run-open",
+        "dispatch",
+        "settle",
+        "reconcile",
+        "scaffold-base",
+        "scaffold-text",
+        "replay-invocation",
+        "handle-checkpoint",
+        "candidate",
+        "receipt",
+        "verification-denied",
+        "publication",
+        "revocation",
+        "cancellation-request",
+        "writer-fenced",
+        "effect-disposition",
+        "budget-observation",
+        "human-decision"
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/runOpen" },
+    { "$ref": "#/$defs/dispatch" },
+    { "$ref": "#/$defs/settle" },
+    { "$ref": "#/$defs/reconcile" },
+    { "$ref": "#/$defs/scaffoldBase" },
+    { "$ref": "#/$defs/scaffoldText" },
+    { "$ref": "#/$defs/runOpen1" },
+    { "$ref": "#/$defs/dispatch1" },
+    { "$ref": "#/$defs/replayInvocation" },
+    { "$ref": "#/$defs/reconcileDone" },
+    { "$ref": "#/$defs/reconcileBlocked" },
+    { "$ref": "#/$defs/handleCheckpoint" },
+    { "$ref": "#/$defs/candidate" },
+    { "$ref": "#/$defs/receipt" },
+    { "$ref": "#/$defs/denial" },
+    { "$ref": "#/$defs/publication" },
+    { "$ref": "#/$defs/revocation" },
+    { "$ref": "#/$defs/cancellationRequest" },
+    { "$ref": "#/$defs/writerFenced" },
+    { "$ref": "#/$defs/effectDisposition" },
+    { "$ref": "#/$defs/budgetObservation" },
+    { "$ref": "#/$defs/humanDecision" }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "format": {
+      "const": "afw-journal/phase-1",
+      "description": "The Phase-1 format tag that discriminates each new record and binds it to the run-open format (section 13.3)."
+    },
+    "jsonValue": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "null" },
+        { "type": "array", "items": { "$ref": "#/$defs/jsonValue" } },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/jsonValue" }
+        }
+      ],
+      "description": "Any JSON value (object, array, string, number, boolean or null)."
+    },
+    "grantLevel": {
+      "type": "string",
+      "enum": ["read-only", "workspace-write", "full"]
+    },
+    "grant": {
+      "type": "object",
+      "required": ["level", "tools", "network"],
+      "properties": {
+        "level": { "$ref": "#/$defs/grantLevel" },
+        "tools": {
+          "type": "object",
+          "required": ["allow", "deny"],
+          "properties": {
+            "allow": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Allowed tool families (explicit empty array when none are added)."
+            },
+            "deny": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Denied tool families (explicit empty array when none are removed)."
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "network": {
+          "type": "string",
+          "enum": ["off", "broker-only", "on"],
+          "description": "Network restriction of the grant (section 9.6)."
+        }
+      },
+      "unevaluatedProperties": false,
+      "description": "A grant as level plus the tool allow/deny and network restrictions of section 9.6, not a bare level."
+    },
+    "scriptIdentity": {
+      "type": "object",
+      "required": ["id", "hash"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "hash": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "checkerReceipt": {
+      "type": "object",
+      "required": ["outcome", "evidenceLevel", "revision", "digest"],
+      "properties": {
+        "outcome": { "type": "string", "minLength": 1 },
+        "evidenceLevel": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "digest": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "resultToolReceipt": {
+      "type": "object",
+      "required": ["attemptId", "outputDigest"],
+      "properties": {
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The single accepted attempt the result-tool submission was bound to (section 9.7)."
+        },
+        "outputDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "SHA-256 over the accepted output bytes."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "durableReceipt": {
+      "type": "object",
+      "required": ["branch", "commit", "checkerReceipt"],
+      "properties": {
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "minLength": 1 },
+        "checkerReceipt": { "$ref": "#/$defs/checkerReceipt" }
+      },
+      "unevaluatedProperties": false,
+      "description": "The durable operation-bound receipt a crash-after-effect op reconciles from: branch, commit and the worktree checker receipt (section 9.5)."
+    },
+    "runOpen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "runId",
+        "script",
+        "args",
+        "argsIdentity",
+        "callerGrant",
+        "projectPolicy",
+        "resolvedGrant",
+        "runCapabilityDigest"
+      ],
+      "properties": {
+        "kind": { "const": "run-open" },
+        "runId": { "type": "string", "minLength": 1 },
+        "script": { "$ref": "#/$defs/scriptIdentity" },
+        "args": {
+          "$ref": "#/$defs/jsonValue",
+          "description": "The args passed verbatim to the script, recorded so replay reproduces them (F9)."
+        },
+        "argsIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Hash identity of the args passed to the script."
+        },
+        "callerGrant": {
+          "$ref": "#/$defs/grant",
+          "description": "Trusted evidence of the caller's own grant."
+        },
+        "projectPolicy": {
+          "$ref": "#/$defs/grant",
+          "description": "Project policy read once from the trusted on-disk afw.policy.yaml."
+        },
+        "resolvedGrant": {
+          "$ref": "#/$defs/grant",
+          "description": "The effective grant: intersection(caller ceiling, project policy, requested), with its tool and network restrictions preserved."
+        },
+        "runCapabilityDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the minted run capability; cannot be derived from the run id."
+        },
+        "parentRunId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a child run: the parent run id bound to the child credential (required together with childCredentialDigest)."
+        },
+        "childCredentialDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a child run: digest of the supervisor-issued, parent-bound child credential (required together with parentRunId)."
+        }
+      },
+      "dependentRequired": {
+        "parentRunId": ["childCredentialDigest"],
+        "childCredentialDigest": ["parentRunId"]
+      }
+    },
+    "dispatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "opId",
+        "callIdentity",
+        "driver",
+        "driverVersion",
+        "model",
+        "effort",
+        "prompt",
+        "options",
+        "attachments",
+        "worktree"
+      ],
+      "properties": {
+        "kind": { "const": "dispatch" },
+        "opId": { "type": "string", "minLength": 1 },
+        "callIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical call identity: position in the call structure."
+        },
+        "driver": { "type": "string", "minLength": 1 },
+        "driverVersion": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string" },
+        "options": {
+          "type": "object",
+          "description": "Resolved dispatch options (explicit empty object when none apply)."
+        },
+        "attachments": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Resolved attachments (explicit empty array when none)."
+        },
+        "worktree": {
+          "type": "object",
+          "required": ["path", "baseCommit", "owner"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "baseCommit": { "type": "string", "minLength": 1 },
+            "owner": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Recorded worktree ownership, written before dispatch (section 9.6)."
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "inputDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "The grant-bound strict-prefix input identity computed under the ORIGINAL effective step grant at dispatch time (section 6.1). Persisted so a resume under a narrowed ceiling compares the live hash against the recorded identity rather than recomputing it under the current (narrowed) grant."
+        }
+      }
+    },
+    "settle": {
+      "oneOf": [
+        { "$ref": "#/$defs/legacySettle" },
+        { "$ref": "#/$defs/textSuccess" },
+        { "$ref": "#/$defs/structuredSuccess" },
+        { "$ref": "#/$defs/toolSuccess" },
+        { "$ref": "#/$defs/failure1" }
+      ]
+    },
+    "legacySettle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "opId", "usage", "sideEffect", "outputSource", "settlementOrder"],
+      "properties": {
+        "kind": { "const": "settle" },
+        "opId": { "type": "string", "minLength": 1 },
+        "value": {
+          "$ref": "#/$defs/jsonValue",
+          "description": "The validated result for a success: a structured object, a plain-text string, or an explicit null (all preserved). Cached only after full host validation."
+        },
+        "failure": {
+          "$ref": "error-envelope.schema.json",
+          "description": "The canonical error envelope for a failure settlement (no separate copy)."
+        },
+        "usage": { "type": "object" },
+        "nativeSessionId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "minLength": 1 },
+        "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
+        "outputSource": {
+          "type": "string",
+          "enum": ["native", "result-tool", "repair", "text"],
+          "description": "The accepted structured-output source (section 9.7); recorded for every settle, success or failure. `text` is the plain-text terminal settlement of a schema-less call (no schema flag, no result-tool receipt), which the legacy (Phase-0) supervisor records truthfully until the Phase-1 supervisor journal (W4-SUP) lands."
+        },
+        "settlementOrder": { "type": "integer", "minimum": 0, "description": "Settlement order visible to the script." },
+        "resultToolReceipt": {
+          "$ref": "#/$defs/resultToolReceipt",
+          "description": "The attempt-bound receipt required on result-tool success. Historical failure receipts remain readable."
+        }
+      },
+      "oneOf": [
+        {
+          "properties": { "value": true, "failure": false },
+          "required": ["value"],
+          "description": "A success settlement: a value (structured object, plain-text string or explicit null) and no failure."
+        },
+        {
+          "properties": { "value": false, "failure": true },
+          "required": ["failure"],
+          "description": "A failure settlement: the canonical error envelope and no value."
+        }
+      ],
+      "allOf": [
+        {
+          "if": { "properties": { "outputSource": { "const": "result-tool" }, "value": true }, "required": ["outputSource", "value"] },
+          "then": { "properties": { "resultToolReceipt": true }, "required": ["resultToolReceipt"] }
+        },
+        {
+          "if": { "properties": { "outputSource": { "const": "text" } }, "required": ["outputSource"] },
+          "then": { "properties": { "value": { "type": "string" }, "resultToolReceipt": false } }
+        },
+        {
+          "if": { "properties": { "sideEffect": { "const": "written" } }, "required": ["sideEffect"] },
+          "then": {
+            "properties": { "branch": true, "commit": true },
+            "required": ["branch", "commit"],
+            "description": "A settlement that produced an effect carries the branch and commit evidence the supervisor verified (section 9.5)."
+          }
+        }
+      ]
+    },
+    "reconcile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "opId", "resolution"],
+      "properties": {
+        "kind": { "const": "reconcile" },
+        "opId": { "type": "string", "minLength": 1 },
+        "resolution": {
+          "type": "string",
+          "enum": ["done", "blocked"],
+          "description": "done when reconciled from a durable operation-bound receipt; blocked when the durable evidence is insufficient."
+        },
+        "receipt": {
+          "$ref": "#/$defs/durableReceipt",
+          "description": "The complete durable receipt; present and complete for done, omitted or insufficient for blocked."
+        },
+        "backendHandle": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The durable provider handle required by a legacy completed reconciliation."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the op was left blocked (required when resolution is blocked)."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "resolution": { "const": "done" } }, "required": ["resolution"] },
+          "then": {
+            "required": ["receipt", "backendHandle"],
+            "properties": {
+              "backendHandle": true,
+              "receipt": {
+                "type": "object",
+                "properties": {
+                  "checkerReceipt": {
+                    "type": "object",
+                    "properties": { "outcome": { "const": "pass" }, "evidenceLevel": { "const": "verified" } }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "resolution": { "const": "blocked" } }, "required": ["resolution"] },
+          "then": { "properties": { "reason": true }, "required": ["reason"] }
+        }
+      ]
+    },
+    "scaffoldBase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "runId", "treeHash"],
+      "properties": {
+        "kind": { "const": "scaffold-base" },
+        "runId": { "type": "string", "minLength": 1 },
+        "treeHash": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Pristine-base tree hash recorded before any text slot is filled (Phase 3; reserved now)."
+        },
+        "treeHashAlgo": { "type": "string", "enum": ["sha-256", "sha-512"] }
+      }
+    },
+    "scaffoldText": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "runId", "slots"],
+      "properties": {
+        "kind": { "const": "scaffold-text" },
+        "runId": { "type": "string", "minLength": 1 },
+        "slots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "digest"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "digest": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Digest of the accepted text-slot content (Phase 3; reserved now)."
+              }
+            },
+            "unevaluatedProperties": false
+          }
+        }
+      }
+    },
+    "handleCheckpoint": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "backendHandle"],
+      "properties": {
+        "kind": { "const": "handle-checkpoint" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "backendHandle": { "$ref": "probe-report.schema.json#/$defs/backendHandle" }
+      },
+      "additionalProperties": false
+    },
+    "candidate": {
+      "type": "object",
+      "required": [
+        "kind",
+        "format",
+        "runId",
+        "opId",
+        "attemptId",
+        "candidateId",
+        "tree",
+        "expectedBase",
+        "fullDiffDigest",
+        "payload"
+      ],
+      "properties": {
+        "kind": { "const": "candidate" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "candidateId": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "tree": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "expectedBase": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "fullDiffDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "payload": { "$ref": "#/$defs/payload" }
+      },
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "allOf": [{ "$ref": "#/$defs/commitReceiptFields" }],
+      "required": ["kind", "format"],
+      "properties": { "kind": { "const": "receipt" }, "format": { "$ref": "#/$defs/format" } },
+      "unevaluatedProperties": false
+    },
+    "publication": {
+      "type": "object",
+      "allOf": [{ "$ref": "#/$defs/publishedCandidateFields" }],
+      "required": ["kind", "format"],
+      "properties": { "kind": { "const": "publication" }, "format": { "$ref": "#/$defs/format" } },
+      "unevaluatedProperties": false
+    },
+    "revocation": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "cause"],
+      "properties": {
+        "kind": { "const": "revocation" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "cause": { "type": "string", "enum": ["timeout", "stop", "superseded"] },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "budgetObservation": {
+      "type": "object",
+      "required": ["kind", "format", "observation"],
+      "properties": {
+        "kind": { "const": "budget-observation" },
+        "format": { "$ref": "#/$defs/format" },
+        "observation": { "$ref": "budget.schema.json#/$defs/observation" },
+        "opId": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "humanDecision": {
+      "type": "object",
+      "required": ["kind", "format", "approval"],
+      "properties": {
+        "kind": { "const": "human-decision" },
+        "format": { "$ref": "#/$defs/format" },
+        "approval": { "$ref": "approval.schema.json" }
+      },
+      "additionalProperties": false
+    },
+    "budgetBinding": {
+      "type": "object",
+      "required": ["mode", "total", "identity"],
+      "properties": {
+        "mode": { "$ref": "budget.schema.json#/properties/mode" },
+        "total": { "$ref": "budget.schema.json#/properties/total" },
+        "identity": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "runOpen1": {
+      "type": "object",
+      "required": [
+        "kind",
+        "runId",
+        "script",
+        "args",
+        "argsIdentity",
+        "callerGrant",
+        "projectPolicy",
+        "resolvedGrant",
+        "runCapabilityDigest",
+        "format"
+      ],
+      "properties": {
+        "budget": { "$ref": "#/$defs/budgetBinding" },
+        "kind": { "const": "run-open" },
+        "runId": { "type": "string", "minLength": 1 },
+        "script": {
+          "type": "object",
+          "required": ["id", "hash"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "hash": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+          },
+          "additionalProperties": false
+        },
+        "args": {
+          "$ref": "#/$defs/jsonValue",
+          "description": "The args passed verbatim to the script, recorded so replay reproduces them (F9)."
+        },
+        "argsIdentity": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "callerGrant": { "$ref": "grant.schema.json" },
+        "projectPolicy": { "$ref": "grant.schema.json" },
+        "resolvedGrant": { "$ref": "grant.schema.json" },
+        "runCapabilityDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the minted run capability; cannot be derived from the run id."
+        },
+        "parentRunId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a child run: the parent run id bound to the child credential (required together with childCredentialDigest)."
+        },
+        "childCredentialDigest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "For a child run: digest of the supervisor-issued, parent-bound child credential (required together with parentRunId)."
+        },
+        "format": { "$ref": "#/$defs/format" }
+      },
+      "dependentRequired": { "parentRunId": ["childCredentialDigest"], "childCredentialDigest": ["parentRunId"] },
+      "additionalProperties": false
+    },
+    "replayInvocation": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "previousScriptDigest", "scriptDigest", "argsIdentity"],
+      "properties": {
+        "kind": { "const": "replay-invocation" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "previousScriptDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "scriptDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "argsIdentity": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "dispatch1": {
+      "type": "object",
+      "required": [
+        "kind",
+        "opId",
+        "callIdentity",
+        "driver",
+        "driverVersion",
+        "route",
+        "model",
+        "effort",
+        "prompt",
+        "options",
+        "attachments",
+        "worktree",
+        "format",
+        "runId",
+        "attemptId",
+        "deadlineAt",
+        "admissionOrder",
+        "inputDigest",
+        "resolvedGrant",
+        "effectIdentity",
+        "outputSource"
+      ],
+      "properties": {
+        "kind": { "const": "dispatch" },
+        "opId": { "type": "string", "minLength": 1 },
+        "callIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical call identity: position in the call structure."
+        },
+        "driver": { "type": "string", "minLength": 1 },
+        "route": { "type": "string", "minLength": 1 },
+        "driverVersion": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string" },
+        "options": {
+          "type": "object",
+          "properties": { "schema": { "oneOf": [{ "type": "boolean" }, { "type": "object", "additionalProperties": true }] } },
+          "additionalProperties": true,
+          "description": "Resolved options, including the original author schema for every structured output mode."
+        },
+        "attachments": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Resolved attachments (explicit empty array when none)."
+        },
+        "worktree": {
+          "type": "object",
+          "required": ["path", "baseCommit", "owner"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "baseCommit": { "type": "string", "minLength": 1 },
+            "owner": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Recorded worktree ownership, written before dispatch (section 9.6)."
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "deadlineAt": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "admissionOrder": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "inputDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "resolvedGrant": { "$ref": "grant.schema.json" },
+        "effectIdentity": { "type": "string", "minLength": 1 },
+        "outputSource": { "type": "string", "enum": ["native", "result-tool", "repair", "text"] },
+        "assignment": { "$ref": "#/$defs/assignment" },
+        "recovery": {
+          "type": "object",
+          "required": ["mapping", "probeId", "reportDigest", "route"],
+          "properties": {
+            "mapping": { "$ref": "probe-report.schema.json#/$defs/recoveryMapping" },
+            "probeId": { "type": "string", "minLength": 1 },
+            "reportDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+            "route": { "type": "string", "minLength": 1 },
+            "requestKey": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "if": { "properties": { "outputSource": { "const": "text" } } },
+      "then": { "properties": { "options": { "type": "object", "properties": { "schema": false } } } },
+      "else": { "properties": { "options": { "type": "object", "properties": { "schema": true }, "required": ["schema"] } } },
+      "additionalProperties": false
+    },
+    "checker": {
+      "type": "object",
+      "required": ["id", "revision", "digest"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "digest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "permittedChange": {
+      "type": "object",
+      "required": ["path", "kinds"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*(?:^|/)(?:[.]|[.][.])(?:/|$))(?!.*//)(?!.*[/]$)(?!.*[:\\\\\\u0000]).+$"
+        },
+        "kinds": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["add", "modify", "delete", "rename", "mode", "symlink"] },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "assignment": {
+      "type": "object",
+      "required": [
+        "runId",
+        "opId",
+        "attemptId",
+        "branch",
+        "expectedBase",
+        "permitted",
+        "checker",
+        "inputDigest",
+        "deadlineAt"
+      ],
+      "properties": {
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "expectedBase": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "permitted": { "type": "array", "items": { "$ref": "#/$defs/permittedChange" } },
+        "checker": { "$ref": "#/$defs/checker" },
+        "inputDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "deadlineAt": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      },
+      "additionalProperties": false
+    },
+    "payload": {
+      "type": "object",
+      "required": ["value", "digest"],
+      "properties": {
+        "value": { "$ref": "#/$defs/jsonValue" },
+        "resultToolReceipt": { "$ref": "#/$defs/resultToolReceipt" },
+        "digest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "commitReceiptFields": {
+      "type": "object",
+      "required": [
+        "runId",
+        "opId",
+        "attemptId",
+        "branch",
+        "candidateId",
+        "tree",
+        "expectedBase",
+        "scopeDigest",
+        "fullDiffDigest",
+        "payloadDigest",
+        "checker",
+        "checkerOutcome"
+      ],
+      "properties": {
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "candidateId": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "tree": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "expectedBase": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "scopeDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "fullDiffDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "payloadDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
+        "checker": { "$ref": "#/$defs/checker" },
+        "checkerOutcome": {
+          "type": "object",
+          "required": ["outcome", "exitCode", "evidence", "evidenceDigest"],
+          "properties": {
+            "outcome": { "const": "pass" },
+            "exitCode": { "const": 0 },
+            "evidence": { "$ref": "#/$defs/jsonValue" },
+            "evidenceDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "commitReceipt": {
+      "$ref": "#/$defs/commitReceiptFields",
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "denial": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "candidateId", "outcome", "evidence", "evidenceDigest"],
+      "properties": {
+        "kind": { "const": "verification-denied" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "candidateId": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "outcome": { "type": "string", "enum": ["scope-denied", "checker-failed", "unverified"] },
+        "evidence": { "$ref": "#/$defs/jsonValue" },
+        "evidenceDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "publishedCandidateFields": {
+      "type": "object",
+      "required": ["runId", "opId", "attemptId", "branch", "candidateId"],
+      "properties": {
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "candidateId": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
+      }
+    },
+    "publishedCandidate": {
+      "$ref": "#/$defs/publishedCandidateFields",
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "reconcileDone": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "resolution", "receipt", "publication"],
+      "properties": {
+        "reason": false,
+        "kind": { "const": "reconcile" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "resolution": { "const": "done" },
+        "receipt": { "$ref": "#/$defs/commitReceipt" },
+        "publication": { "$ref": "#/$defs/publishedCandidate" },
+        "backendHandle": { "$ref": "probe-report.schema.json#/$defs/backendHandle" }
+      },
+      "additionalProperties": false
+    },
+    "reconcileBlocked": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "resolution", "reason"],
+      "properties": {
+        "receipt": false,
+        "backendHandle": false,
+        "kind": { "const": "reconcile" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "resolution": { "const": "blocked" },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "cancellationRequest": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "driver"],
+      "properties": {
+        "kind": { "const": "cancellation-request" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "driver": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "writerFenced": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "observation", "evidenceDigest"],
+      "properties": {
+        "kind": { "const": "writer-fenced" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "observation": { "type": "string", "enum": ["terminated", "fenced"] },
+        "evidenceDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "effectDisposition": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "opId", "attemptId", "effect", "evidenceDigest"],
+      "properties": {
+        "kind": { "const": "effect-disposition" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "effect": { "type": "string", "enum": ["denied", "none"] },
+        "evidenceDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "textSuccess": {
+      "type": "object",
+      "required": [
+        "kind",
+        "format",
+        "runId",
+        "opId",
+        "attemptId",
+        "outputSource",
+        "settlementOrder",
+        "usage",
+        "sideEffect",
+        "value"
+      ],
+      "properties": {
+        "failure": false,
+        "resultToolReceipt": false,
+        "kind": { "const": "settle" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "outputSource": { "const": "text" },
+        "settlementOrder": { "type": "integer", "minimum": 0, "description": "Settlement order visible to the script." },
+        "usage": { "type": "object" },
+        "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
+        "value": { "type": "string" },
+        "nativeSessionId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "sideEffect": { "const": "written" } }, "required": ["sideEffect"] },
+          "then": {
+            "properties": { "branch": true, "commit": true },
+            "required": ["branch", "commit"],
+            "description": "A settlement that produced an effect carries the branch and commit evidence the supervisor verified (section 9.5)."
+          }
+        }
+      ]
+    },
+    "structuredSuccess": {
+      "type": "object",
+      "required": [
+        "kind",
+        "format",
+        "runId",
+        "opId",
+        "attemptId",
+        "outputSource",
+        "settlementOrder",
+        "usage",
+        "sideEffect",
+        "value"
+      ],
+      "properties": {
+        "failure": false,
+        "resultToolReceipt": false,
+        "kind": { "const": "settle" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "outputSource": { "type": "string", "enum": ["native", "repair"] },
+        "settlementOrder": { "type": "integer", "minimum": 0, "description": "Settlement order visible to the script." },
+        "usage": { "type": "object" },
+        "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
+        "value": { "$ref": "#/$defs/jsonValue" },
+        "nativeSessionId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "sideEffect": { "const": "written" } }, "required": ["sideEffect"] },
+          "then": {
+            "properties": { "branch": true, "commit": true },
+            "required": ["branch", "commit"],
+            "description": "A settlement that produced an effect carries the branch and commit evidence the supervisor verified (section 9.5)."
+          }
+        }
+      ]
+    },
+    "toolSuccess": {
+      "type": "object",
+      "required": [
+        "kind",
+        "format",
+        "runId",
+        "opId",
+        "attemptId",
+        "outputSource",
+        "settlementOrder",
+        "usage",
+        "sideEffect",
+        "value",
+        "resultToolReceipt"
+      ],
+      "properties": {
+        "failure": false,
+        "kind": { "const": "settle" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "outputSource": { "const": "result-tool" },
+        "settlementOrder": { "type": "integer", "minimum": 0, "description": "Settlement order visible to the script." },
+        "usage": { "type": "object" },
+        "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
+        "value": { "$ref": "#/$defs/jsonValue" },
+        "resultToolReceipt": {
+          "type": "object",
+          "required": ["attemptId", "outputDigest"],
+          "properties": {
+            "attemptId": { "type": "string", "minLength": 1 },
+            "outputDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          },
+          "additionalProperties": false
+        },
+        "nativeSessionId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "sideEffect": { "const": "written" } }, "required": ["sideEffect"] },
+          "then": {
+            "properties": { "branch": true, "commit": true },
+            "required": ["branch", "commit"],
+            "description": "A settlement that produced an effect carries the branch and commit evidence the supervisor verified (section 9.5)."
+          }
+        }
+      ]
+    },
+    "failure1": {
+      "type": "object",
+      "required": [
+        "kind",
+        "format",
+        "runId",
+        "opId",
+        "attemptId",
+        "outputSource",
+        "settlementOrder",
+        "usage",
+        "sideEffect",
+        "failure"
+      ],
+      "properties": {
+        "value": false,
+        "resultToolReceipt": false,
+        "kind": { "const": "settle" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "opId": { "type": "string", "minLength": 1 },
+        "attemptId": { "type": "string", "minLength": 1 },
+        "outputSource": { "type": "string", "enum": ["native", "result-tool", "repair", "text"] },
+        "settlementOrder": { "type": "integer", "minimum": 0, "description": "Settlement order visible to the script." },
+        "usage": { "type": "object" },
+        "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
+        "failure": { "$ref": "error-envelope.schema.json" },
+        "nativeSessionId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "sideEffect": { "const": "written" } }, "required": ["sideEffect"] },
+          "then": {
+            "properties": { "branch": true, "commit": true },
+            "required": ["branch", "commit"],
+            "description": "A settlement that produced an effect carries the branch and commit evidence the supervisor verified (section 9.5)."
+          }
+        }
+      ]
+    }
+  }
+}

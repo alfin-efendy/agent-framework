@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HooksManifest",
+  "description": "Validates hooks.afw.yaml. Per-host adapter fields are generated, not authored.",
+  "type": "object",
+  "required": ["events"],
+  "properties": {
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/hookEvent" }
+    }
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "hookEvent": {
+      "type": "object",
+      "required": ["event", "handler"],
+      "properties": {
+        "event": {
+          "type": "string",
+          "enum": ["session-start", "pre-tool", "post-tool", "finish-gate", "subagent-start"]
+        },
+        "handler": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Shared-implementation handler id invoked for this event."
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

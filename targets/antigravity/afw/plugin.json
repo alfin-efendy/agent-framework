@@ -1,0 +1,17 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "afw",
+  "displayName": "afw",
+  "description": "Count the lines in a file and verify the count. Use for the proof/line-count playbook; a deterministic checker recomputes the number, so a claimed count is never accepted as evidence.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Agent Framework"
+  },
+  "license": "Apache-2.0",
+  "extensions": {
+    "dev.afw": {
+      "afwLoaderToken": "afw-loader-antigravity-afw-0-1-0",
+      "afwCatalog": "catalog.json"
+    }
+  }
+}

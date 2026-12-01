@@ -1,0 +1,799 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CapabilityRecord",
+  "description": "A capability record for one route. Legacy templates keep every untested value provisional. An observation identifies its concrete harness, transport, version and linked report.",
+  "type": "object",
+  "required": [
+    "driver",
+    "adapterVersion",
+    "model",
+    "hostOS",
+    "policy",
+    "structuredOutput",
+    "effortLevels",
+    "usageAccounting",
+    "cancellation",
+    "sessionResume",
+    "mcpInjectionScope",
+    "enforcement",
+    "executionBoundary",
+    "credentialSource",
+    "billingPrincipal",
+    "states"
+  ],
+  "properties": {
+    "driver": { "type": "string", "minLength": 1 },
+    "adapterVersion": { "type": "string", "minLength": 1 },
+    "model": { "type": "string", "minLength": 1 },
+    "hostOS": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Host operating system the record was probed on, e.g. windows or linux."
+    },
+    "policy": { "type": "string", "minLength": 1, "description": "Policy label the record was probed under." },
+    "structuredOutput": { "type": "string", "enum": ["native", "tool", "repair"] },
+    "effortLevels": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "usageAccounting": { "type": "string", "enum": ["exact", "admission-only", "estimated"] },
+    "cancellation": { "type": "string", "enum": ["confirmed", "best-effort"] },
+    "sessionResume": { "type": "boolean" },
+    "mcpInjectionScope": { "type": "string", "enum": ["per-run", "shared-config"] },
+    "enforcement": { "$ref": "grant.schema.json#/properties/enforcement" },
+    "executionBoundary": { "$ref": "#/$defs/executionBoundary" },
+    "credentialSource": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Where the provider credential comes from; never its value."
+    },
+    "billingPrincipal": { "type": "string", "minLength": 1 },
+    "states": { "$ref": "#/$defs/states" },
+    "witnesses": {
+      "$ref": "#/$defs/witnesses",
+      "description": "Per-dimension witnesses; a witness for a dimension is required when that dimension's state is observed (section 12.2)."
+    },
+    "probeReportRef": {
+      "$ref": "#/$defs/probeReportRef",
+      "description": "Reference to the linked probe report (section 12.1); required when the execution boundary is observed."
+    },
+    "harness": { "type": "string", "minLength": 1 },
+    "mode": { "type": "string", "minLength": 1 },
+    "interaction": { "type": "boolean" },
+    "hostChat": { "type": "boolean" },
+    "hostTurnFeed": { "type": "boolean" },
+    "hardCallCap": { "type": "boolean" },
+    "harnessVersion": { "type": "string", "minLength": 1 }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "structuredOutput": { "const": "observed" } },
+            "required": ["structuredOutput"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "structuredOutput"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "structuredOutput": true,
+          "witnesses": { "type": "object", "properties": { "structuredOutput": true }, "required": ["structuredOutput"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "effortLevels": { "const": "observed" } },
+            "required": ["effortLevels"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "effortLevels"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "effortLevels": true,
+          "witnesses": { "type": "object", "properties": { "effortLevels": true }, "required": ["effortLevels"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "usageAccounting": { "const": "observed" } },
+            "required": ["usageAccounting"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "usageAccounting"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "usageAccounting": true,
+          "witnesses": { "type": "object", "properties": { "usageAccounting": true }, "required": ["usageAccounting"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "cancellation": { "const": "observed" } },
+            "required": ["cancellation"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "cancellation"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "cancellation": true,
+          "witnesses": { "type": "object", "properties": { "cancellation": true }, "required": ["cancellation"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "sessionResume": { "const": "observed" } },
+            "required": ["sessionResume"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "sessionResume"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "sessionResume": true,
+          "witnesses": { "type": "object", "properties": { "sessionResume": true }, "required": ["sessionResume"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "mcpInjectionScope": { "const": "observed" } },
+            "required": ["mcpInjectionScope"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "mcpInjectionScope"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "mcpInjectionScope": true,
+          "witnesses": { "type": "object", "properties": { "mcpInjectionScope": true }, "required": ["mcpInjectionScope"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "enforcement": { "const": "observed" } },
+            "required": ["enforcement"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "enforcement"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "enforcement": true,
+          "witnesses": { "type": "object", "properties": { "enforcement": true }, "required": ["enforcement"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "executionBoundary": { "const": "observed" } },
+            "required": ["executionBoundary"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "executionBoundary"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "executionBoundary": { "$ref": "#/$defs/observedBoundary" },
+          "witnesses": { "type": "object", "properties": { "executionBoundary": true }, "required": ["executionBoundary"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "credentialSource": { "const": "observed" } },
+            "required": ["credentialSource"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "credentialSource"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "credentialSource": true,
+          "witnesses": { "type": "object", "properties": { "credentialSource": true }, "required": ["credentialSource"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "billingPrincipal": { "const": "observed" } },
+            "required": ["billingPrincipal"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "billingPrincipal"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "billingPrincipal": true,
+          "witnesses": { "type": "object", "properties": { "billingPrincipal": true }, "required": ["billingPrincipal"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": { "type": "object", "properties": { "model": { "const": "observed" } }, "required": ["model"] }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "model"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "model": true,
+          "witnesses": { "type": "object", "properties": { "model": true }, "required": ["model"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "interaction": { "const": "observed" } },
+            "required": ["interaction"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "interaction"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "interaction": true,
+          "witnesses": { "type": "object", "properties": { "interaction": true }, "required": ["interaction"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "hostChat": { "const": "observed" } },
+            "required": ["hostChat"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "hostChat"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "hostChat": true,
+          "witnesses": { "type": "object", "properties": { "hostChat": true }, "required": ["hostChat"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "hostTurnFeed": { "const": "observed" } },
+            "required": ["hostTurnFeed"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "hostTurnFeed"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "hostTurnFeed": true,
+          "witnesses": { "type": "object", "properties": { "hostTurnFeed": true }, "required": ["hostTurnFeed"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "hardCallCap": { "const": "observed" } },
+            "required": ["hardCallCap"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["witnesses", "probeReportRef", "harness", "mode", "hardCallCap"],
+        "properties": {
+          "probeReportRef": true,
+          "harness": true,
+          "mode": true,
+          "hardCallCap": true,
+          "witnesses": { "type": "object", "properties": { "hardCallCap": true }, "required": ["hardCallCap"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "executionBoundary": { "const": "auth-required" } },
+            "required": ["executionBoundary"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "executionBoundary": { "type": "object", "properties": { "state": { "const": "auth-required" } }, "required": ["state"] }
+        },
+        "required": ["executionBoundary"]
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "executionBoundary": { "const": "unsupported" } },
+            "required": ["executionBoundary"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "executionBoundary": { "type": "object", "properties": { "state": { "const": "unsupported" } }, "required": ["state"] }
+        },
+        "required": ["executionBoundary"]
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "object",
+            "properties": { "executionBoundary": { "const": "untested" } },
+            "required": ["executionBoundary"]
+          }
+        },
+        "required": ["states"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "executionBoundary": { "type": "object", "properties": { "state": { "const": "untested" } }, "required": ["state"] }
+        },
+        "required": ["executionBoundary"]
+      }
+    },
+    {
+      "if": { "type": "object", "properties": { "probeReportRef": true }, "required": ["probeReportRef"] },
+      "then": {
+        "type": "object",
+        "properties": {
+          "harness": true,
+          "mode": true,
+          "states": {
+            "type": "object",
+            "properties": {
+              "structuredOutput": true,
+              "effortLevels": true,
+              "usageAccounting": true,
+              "cancellation": true,
+              "sessionResume": true,
+              "mcpInjectionScope": true,
+              "enforcement": true,
+              "executionBoundary": true,
+              "credentialSource": true,
+              "billingPrincipal": true,
+              "model": true,
+              "interaction": true,
+              "hostChat": true,
+              "hostTurnFeed": true,
+              "hardCallCap": true
+            },
+            "required": [
+              "structuredOutput",
+              "effortLevels",
+              "usageAccounting",
+              "cancellation",
+              "sessionResume",
+              "mcpInjectionScope",
+              "enforcement",
+              "executionBoundary",
+              "credentialSource",
+              "billingPrincipal",
+              "model",
+              "interaction",
+              "hostChat",
+              "hostTurnFeed",
+              "hardCallCap"
+            ]
+          },
+          "harnessVersion": true
+        },
+        "required": ["harness", "mode", "states", "harnessVersion"]
+      }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "state": { "type": "string", "enum": ["observed", "unsupported", "auth-required", "untested"] },
+    "probeReportRef": {
+      "type": "object",
+      "required": ["probeId", "digest", "revision"],
+      "properties": {
+        "probeId": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "revision": { "type": "string", "minLength": 1 }
+      },
+      "unevaluatedProperties": false
+    },
+    "witnessEntry": {
+      "type": "object",
+      "required": ["witness", "failureOutcome"],
+      "properties": {
+        "witness": { "type": "string", "minLength": 1, "description": "What the probe observed for this dimension." },
+        "failureOutcome": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "witnesses": {
+      "type": "object",
+      "properties": {
+        "structuredOutput": { "$ref": "#/$defs/witnessEntry" },
+        "effortLevels": { "$ref": "#/$defs/witnessEntry" },
+        "usageAccounting": { "$ref": "#/$defs/witnessEntry" },
+        "cancellation": { "$ref": "#/$defs/witnessEntry" },
+        "sessionResume": { "$ref": "#/$defs/witnessEntry" },
+        "mcpInjectionScope": { "$ref": "#/$defs/witnessEntry" },
+        "enforcement": { "$ref": "#/$defs/witnessEntry" },
+        "executionBoundary": { "$ref": "#/$defs/witnessEntry" },
+        "credentialSource": { "$ref": "#/$defs/witnessEntry" },
+        "billingPrincipal": { "$ref": "#/$defs/witnessEntry" },
+        "model": { "$ref": "#/$defs/witnessEntry" },
+        "interaction": { "$ref": "#/$defs/witnessEntry" },
+        "hostChat": { "$ref": "#/$defs/witnessEntry" },
+        "hostTurnFeed": { "$ref": "#/$defs/witnessEntry" },
+        "hardCallCap": { "$ref": "#/$defs/witnessEntry" }
+      },
+      "unevaluatedProperties": false
+    },
+    "crossRunControlDenial": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/workerControls" },
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true
+    },
+    "executionBoundary": {
+      "oneOf": [{ "$ref": "#/$defs/observedBoundary" }, { "$ref": "#/$defs/unknownBoundary" }],
+      "description": "The worker execution boundary: a fully observed gated boundary, or an explicit unknown when it has not been probed (missing coverage is unknown, not absence)."
+    },
+    "unknownBoundary": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["unsupported", "auth-required", "untested"],
+          "description": "An execution boundary that has not been observed carries only its non-observed state; it asserts no capability value."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "observedBoundary": {
+      "type": "object",
+      "required": [
+        "workerAccount",
+        "jobObject",
+        "effectiveGrant",
+        "writableRoots",
+        "egressPolicy",
+        "permittedCallbacks",
+        "executorReceipt",
+        "egressReceipt",
+        "witness",
+        "crossRunControlDenial"
+      ],
+      "properties": {
+        "workerAccount": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The separate low-privilege local account the worker runs under."
+        },
+        "jobObject": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The restricted Windows Job Object the worker is spawned into."
+        },
+        "effectiveGrant": {
+          "type": "string",
+          "enum": ["read-only", "workspace-write", "full"],
+          "description": "The effective grant the boundary was observed under; it decides whether any root is writable."
+        },
+        "writableRoots": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Grant-conditioned writable roots: none under read-only, exactly the bound worktree under a write-enabling grant."
+        },
+        "egressPolicy": {
+          "type": "object",
+          "required": ["mode", "brokerEndpoint"],
+          "properties": {
+            "mode": { "const": "default-deny", "description": "Default-deny outbound." },
+            "brokerEndpoint": {
+              "type": "string",
+              "pattern": "^(127\\.0\\.0\\.1|localhost|\\[::1\\]):(0|[1-9][0-9]{0,4})$",
+              "description": "The single allow-listed loopback broker endpoint (localhost/127.0.0.1/[::1] plus a port) holding the authenticated provider connection."
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "permittedCallbacks": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["agent", "result-tool"] },
+          "description": "Brokered callbacks: the agent() callback and the scoped result tool, distinct from the provider connection."
+        },
+        "executorReceipt": {
+          "type": "object",
+          "required": ["probe", "denied", "digest"],
+          "properties": {
+            "probe": { "const": "execution-boundary" },
+            "denied": { "const": true },
+            "digest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+          },
+          "unevaluatedProperties": false
+        },
+        "egressReceipt": {
+          "type": "object",
+          "required": ["probe", "denied", "digest"],
+          "properties": {
+            "probe": { "const": "network-denial" },
+            "denied": { "const": true },
+            "digest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+          },
+          "unevaluatedProperties": false
+        },
+        "witness": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the boundary probe observed, bound to the launcher-owned bootstrap (section 12.2)."
+        },
+        "crossRunControlDenial": {
+          "$ref": "#/$defs/crossRunControlDenial",
+          "description": "Cross-run control-denial receipts from the real two-worker probe (section 7.2)."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "effectiveGrant": { "const": "read-only" } }, "required": ["effectiveGrant"] },
+          "then": { "properties": { "writableRoots": { "type": "array", "maxItems": 0 } } }
+        },
+        {
+          "if": {
+            "properties": { "effectiveGrant": { "enum": ["workspace-write", "full"] } },
+            "required": ["effectiveGrant"]
+          },
+          "then": { "properties": { "writableRoots": { "type": "array", "minItems": 1, "maxItems": 1 } } }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "states": {
+      "type": "object",
+      "required": [
+        "structuredOutput",
+        "effortLevels",
+        "usageAccounting",
+        "cancellation",
+        "sessionResume",
+        "mcpInjectionScope",
+        "enforcement",
+        "executionBoundary",
+        "credentialSource",
+        "billingPrincipal"
+      ],
+      "properties": {
+        "structuredOutput": { "$ref": "#/$defs/state" },
+        "effortLevels": { "$ref": "#/$defs/state" },
+        "usageAccounting": { "$ref": "#/$defs/state" },
+        "cancellation": { "$ref": "#/$defs/state" },
+        "sessionResume": { "$ref": "#/$defs/state" },
+        "mcpInjectionScope": { "$ref": "#/$defs/state" },
+        "enforcement": { "$ref": "#/$defs/state" },
+        "executionBoundary": { "$ref": "#/$defs/state" },
+        "credentialSource": { "$ref": "#/$defs/state" },
+        "billingPrincipal": { "$ref": "#/$defs/state" },
+        "model": { "$ref": "#/$defs/state" },
+        "interaction": { "$ref": "#/$defs/state" },
+        "hostChat": { "$ref": "#/$defs/state" },
+        "hostTurnFeed": { "$ref": "#/$defs/state" },
+        "hardCallCap": { "$ref": "#/$defs/state" }
+      },
+      "unevaluatedProperties": false,
+      "description": "A state per probed field; nothing is observed from documentation, untested until probed."
+    },
+    "workerControls": {
+      "type": "object",
+      "required": [
+        "workerIdentity",
+        "grantDigest",
+        "ownWorktreeAccess",
+        "peerWorktree",
+        "runStore",
+        "status",
+        "result",
+        "stop"
+      ],
+      "properties": {
+        "workerIdentity": { "type": "string", "minLength": 1 },
+        "grantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "ownWorktreeAccess": { "type": "string", "minLength": 1 },
+        "peerWorktree": {
+          "type": "object",
+          "required": ["denial", "positiveControl"],
+          "properties": {
+            "denial": { "type": "string", "minLength": 1 },
+            "positiveControl": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        },
+        "runStore": {
+          "type": "object",
+          "required": ["denial", "positiveControl"],
+          "properties": {
+            "denial": { "type": "string", "minLength": 1 },
+            "positiveControl": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        },
+        "status": {
+          "type": "object",
+          "required": ["denial", "positiveControl"],
+          "properties": {
+            "denial": { "type": "string", "minLength": 1 },
+            "positiveControl": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        },
+        "result": {
+          "type": "object",
+          "required": ["denial", "positiveControl"],
+          "properties": {
+            "denial": { "type": "string", "minLength": 1 },
+            "positiveControl": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        },
+        "stop": {
+          "type": "object",
+          "required": ["denial", "positiveControl"],
+          "properties": {
+            "denial": { "type": "string", "minLength": 1 },
+            "positiveControl": { "type": "string", "minLength": 1 }
+          },
+          "unevaluatedProperties": false
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}
