@@ -173,6 +173,12 @@ export class JournalReviewVerifier implements ReviewVerifier {
     const candidate = reviewBindingOf(dispatch.options);
     const verdict = verdictOf((settle as { value?: unknown }).value);
     if (!candidate || !verdict) return fail("the reviewing turn carries no candidate binding or verdict");
+    // The candidate the receipt claims is checked against the INDEPENDENTLY journaled
+    // reviewing input — its revision as well as its digest (review M6): a retained digest
+    // can never be attributed to another revision.
+    if (receipt.candidate?.revision !== candidate.revision || receipt.candidate.evidenceDigest !== candidate.evidenceDigest) {
+      return fail("the receipt's candidate revision or digest differs from the journaled reviewing input");
+    }
     return { verified: true, observedModel: observation.observedModel, verdict, candidateDigest: candidate.evidenceDigest, settleDigest };
   }
 }

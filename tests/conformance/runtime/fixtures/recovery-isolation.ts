@@ -321,9 +321,10 @@ export const f45: Fixture = defineFixture<WatchMatrix>({
 // claim. Only the offline OS-fence witness is injected (the real OS-enforced witness is
 // GATE-2/GATE-3). F47 proves a failing checker (despite a worker pass claim) issues no
 // receipt and a forged receipt cannot publish; F48 proves an unexpected in-checkout
-// file denies the whole candidate before the checker, while a valid sibling still
-// merges; F49 proves trusted inspection overrides a false no-effect claim and publishes
-// the exact verified commit.
+// file is captured into the full candidate, which is then denied whole as scope-denied
+// (candidate id and violating path recorded) before the checker, quarantined and never
+// promoted, while a valid sibling still merges; F49 proves trusted inspection overrides
+// a false no-effect claim and publishes the exact verified commit.
 
 const PERMIT: OperationAssignment["permitted"] = [{ path: "answer.txt", kinds: ["add"] }];
 const SIBLING_PERMIT: OperationAssignment["permitted"] = [{ path: "sibling.txt", kinds: ["add"] }];
@@ -552,13 +553,24 @@ export const f47: Fixture = defineFixture<F47Evidence>({
 
 interface F48Evidence {
   readonly deniedCode: string | undefined;
-  readonly captureState: string;
-  readonly sideEffect: string | undefined;
+  /** The denial outcome journaled for the captured candidate (`scope-denied`). */
+  readonly denialOutcome: string | undefined;
+  readonly denialCandidate: string | undefined;
+  /** The violating paths the denial records, sorted. */
+  readonly violations: string[];
+  readonly candidateId: string | undefined;
   readonly candidateRows: number;
+  /** The paths of the captured candidate's tree, sorted: the FULL delta, unexpected file included. */
+  readonly candidatePaths: string[];
+  readonly kinds: string[];
   readonly checkerRan: boolean;
   readonly tipAtBase: boolean;
   readonly hasReceipt: boolean;
-  readonly quarantine: string;
+  readonly hasPublication: boolean;
+  /** The captured candidate is retained under a private quarantine ref (never promoted). */
+  readonly quarantined: boolean;
+  /** The denied op's entry in the run's verified merge set ("absent" when it has none). */
+  readonly mergeEntry: string;
   readonly siblingStatus: string;
   readonly siblingMerged: boolean;
   readonly mergedTree: Record<string, string>;
@@ -582,17 +594,26 @@ async function runF48(permitted: OperationAssignment["permitted"]): Promise<F48E
   const denied = await driveWriter(run, "both", permitted, "f48");
   const deniedOp = `${denied.runId}-call-0`;
   const deniedRows = run.commitJournal(denied.runId, deniedOp).readAll();
-  const deniedSettle = deniedRows.find((r): r is Extract<typeof deniedRows[number], { kind: "settle" }> => r.kind === "settle");
+  const candidate = deniedRows.find((r): r is Extract<JournalRecord, { kind: "candidate"; format: "afw-journal/phase-1" }> => r.kind === "candidate");
+  const denial = deniedRows.find((r): r is Extract<JournalRecord, { kind: "verification-denied"; format: "afw-journal/phase-1" }> => r.kind === "verification-denied");
   const checkerRan = run.checker.ran; // read BEFORE the sibling run (which runs the checker)
+  const violations = ((denial?.evidence as { violations?: Array<{ path?: string | null }> } | undefined)?.violations ?? [])
+    .map((v) => String(v.path)).sort();
   const evidence = {
     deniedCode: denied.code,
-    captureState: deniedSettle?.failure?.code ?? (denied.status === "threw" ? "threw" : "ok"),
-    sideEffect: (deniedSettle as { sideEffect?: string } | undefined)?.sideEffect,
+    denialOutcome: denial?.outcome,
+    denialCandidate: denial?.candidateId,
+    violations,
+    candidateId: candidate?.candidateId,
     candidateRows: deniedRows.filter((r) => r.kind === "candidate").length,
+    candidatePaths: candidate ? run.git(["ls-tree", "-r", "--name-only", candidate.candidateId]).split("\n").filter((l) => l.length > 0).sort() : [],
+    kinds: deniedRows.map((r) => r.kind),
     checkerRan,
     tipAtBase: run.assignedTip(denied.runId) === run.base,
     hasReceipt: deniedRows.some((r) => r.kind === "receipt"),
-    quarantine: run.quarantineRefs(),
+    hasPublication: deniedRows.some((r) => r.kind === "publication"),
+    quarantined: candidate !== undefined && run.quarantineRefs().split("\n").includes(candidate.candidateId),
+    mergeEntry: denied.token ? mergeEntry(run.supervisor, denied.runId, denied.token, deniedOp) : "no-capability",
   };
   const sibling = await driveWriter(run, "sibling", PERMIT, "f48-sibling");
   const sibOp = `${sibling.runId}-call-0`;
@@ -605,10 +626,12 @@ const F48_TREE = { "answer.txt": "four (sibling)", "seed.txt": "seed" };
 export const f48: Fixture = defineFixture<F48Evidence>({
   id: "F48",
   subject: "5.L",
-  title: "through settlement: an unexpected in-checkout file beside a valid artifact denies the whole candidate (scope-denied) before the checker; no candidate, receipt or quarantine, ref at base; a sibling with DISTINCT bytes still publishes and the complete merged tree holds only the sibling's change",
+  title: "through settlement: an unexpected in-checkout file beside a valid artifact is captured into the FULL candidate, which is denied whole as scope-denied on its full diff before the checker (candidate id and violating path recorded); the candidate is quarantined, never promoted: no receipt, publication or merge entry, ref at base; a sibling with DISTINCT bytes still publishes and the complete merged tree holds only the sibling's change",
   guarantee: (e) =>
-    e.deniedCode === "effect-unverified" && e.captureState === "scope-denied" && e.sideEffect === "denied" && e.candidateRows === 0 &&
-    !e.checkerRan && e.tipAtBase && !e.hasReceipt && e.quarantine === "" &&
+    e.deniedCode === "effect-unverified" && e.denialOutcome === "scope-denied" && e.candidateId !== undefined &&
+    e.denialCandidate === e.candidateId && e.candidateRows === 1 && JSON.stringify(e.violations) === JSON.stringify(["sneak.txt"]) &&
+    JSON.stringify(e.candidatePaths) === JSON.stringify(["answer.txt", "seed.txt", "sneak.txt"]) &&
+    !e.checkerRan && e.tipAtBase && !e.hasReceipt && !e.hasPublication && e.quarantined && e.mergeEntry === "absent" &&
     e.siblingMerged && JSON.stringify(e.mergedTree) === JSON.stringify(F48_TREE),
   good: () => (requireGit(), runF48(PERMIT)),
   // Bad (a real near-miss): the IDENTICAL worker effect, but its assignment also permits
@@ -617,13 +640,18 @@ export const f48: Fixture = defineFixture<F48Evidence>({
   expected: async ([good]) => {
     const e = good!;
     assertStrictEqual(e.deniedCode, "effect-unverified", "F48 the writer with an unexpected file fails closed");
-    assertStrictEqual(e.captureState, "scope-denied", "F48 the whole candidate is scope-denied on its full checkout before the checker");
-    assertStrictEqual(e.sideEffect, "denied", "F48 the denied settlement records a denied effect");
-    assertStrictEqual(e.candidateRows, 0, "F48 no candidate from the denied checkout becomes eligible");
+    assertStrictEqual(e.candidateRows, 1, "F48 the full checkout delta is captured into exactly one candidate");
+    assertEqual(e.candidatePaths, ["answer.txt", "seed.txt", "sneak.txt"], "F48 the candidate holds the WHOLE delta, the unexpected file included");
+    assertStrictEqual(e.denialOutcome, "scope-denied", "F48 the whole candidate is denied as scope-denied on its full diff");
+    assertStrictEqual(e.denialCandidate, e.candidateId, "F48 the denial records the captured candidate id");
+    assertEqual(e.violations, ["sneak.txt"], "F48 the denial records the unexpected (violating) path");
+    assertEqual(e.kinds, ["run-open", "dispatch", "writer-fenced", "candidate", "verification-denied"],
+      "F48 no receipt or publication is journaled for the denied candidate");
     assert(!e.checkerRan, "F48 the checker never runs on an out-of-scope candidate");
     assert(e.tipAtBase, "F48 the assigned ref stays at base");
-    assert(!e.hasReceipt, "F48 no passing receipt or cache entry for the denied candidate");
-    assertStrictEqual(e.quarantine, "", "F48 no quarantine ref is retained for a scope-denied capture");
+    assert(!e.hasReceipt && !e.hasPublication, "F48 no passing receipt, publication or cache entry for the denied candidate");
+    assert(e.quarantined, "F48 the denied candidate is retained under its private quarantine ref, never promoted");
+    assertStrictEqual(e.mergeEntry, "absent", "F48 the denied candidate is not in the run's verified merge set");
     assertStrictEqual(e.siblingStatus, "completed", "F48 the sibling writer with distinct bytes publishes");
     assert(e.siblingMerged, "F48 the sibling's verified commit merges");
     assertEqual(e.mergedTree, F48_TREE, "F48 the complete merged tree is the base plus the SIBLING's bytes — neither change from the denied candidate");

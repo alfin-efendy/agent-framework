@@ -188,19 +188,26 @@ export class SupervisorIpcServer {
           return await this.handleChild(message, context, params);
         case "status": {
           if (authority.kind !== "owner") return this.unauthorized(message);
-          const card = this.supervisor.status(authority.runId, authority.runCapability!);
+          // Every card is authorized against the connection's LIVE reader grant (a
+          // sessionless or expired reader fails closed to read-only; review B2).
+          const card = this.supervisor.status(authority.runId, authority.runCapability!,
+            { liveReaderGrant: () => this.readerGrant(context.peer) });
           return reply(message.id, card);
         }
         case "result": {
           if (authority.kind !== "owner") return this.unauthorized(message);
           const wait = params["wait"] === true;
+          const liveReaderGrant = () => this.readerGrant(context.peer);
+          // The read is authorized BEFORE the first card is streamed (review B2); a reader
+          // whose live grant no longer covers the producing grant receives no card at all.
+          this.supervisor.authorizeRead(authority.runId, authority.runCapability!, liveReaderGrant);
           if (wait) {
             // Stream the current card before the final result (spec 8.2/8.3).
-            try { await context.progress(this.supervisor.status(authority.runId, authority.runCapability!)); }
+            try { await context.progress(this.supervisor.status(authority.runId, authority.runCapability!, { liveReaderGrant })); }
             catch { /* progress is best-effort and only on the waiting route */ }
           }
           const result = await this.supervisor.result(authority.runId, authority.runCapability!, {
-            wait, liveReaderGrant: () => this.readerGrant(context.peer),
+            wait, liveReaderGrant,
             ...(context.signal ? { signal: context.signal } : {}),
             // Subscribe to LIVE changes so a later phase/question/approval reaches this
             // waiter (#8); progress is relayed only on the waiting route for this run.

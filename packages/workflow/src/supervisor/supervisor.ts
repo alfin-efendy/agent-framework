@@ -96,10 +96,18 @@ import { AdmissionOwner } from "./admission-owner.ts";
 import { BudgetMetering, routeMetering, type TelemetryReconciliation, type UsageReadingFields } from "./budget-metering.ts";
 import { BudgetRefusalError } from "../budget/errors.ts";
 import { resolveFamilyPair, scrubFamilyStamps, stampFamily, admitPeerCall, stampObservedReply } from "./cross-model.ts";
-import type { ModelFamilyResolver, ModelFamily } from "../contracts/model-family.ts";
 import {
-  confinedPreContext, establishConfinedWorker, readOnlyAssignment, type ConfinedAttempt, type ConfinedWorkerLauncher,
+  CROSS_MODEL_REFUSAL_PREFIX, CROSS_MODEL_STAMP_FIELDS, type ModelFamilyResolver, type ModelFamily,
+} from "../contracts/model-family.ts";
+import {
+  confinedPreContext, confinedRouteOf, establishConfinedWorker, readOnlyAssignment, type ConfinedAttempt, type ConfinedWorkerLauncher,
 } from "./confined-dispatch.ts";
+import {
+  lookupProviderOperation, prepareProviderRecovery, providerLookupReason, providerRecoveryOf,
+  type ProviderLookupOutcome, type ProviderRecoveryPlan, type ProviderRecoveryStatus,
+} from "./provider-recovery.ts";
+import { admitHostTurnFeed, type HostTurnFeedAdmission } from "./host-turn-feed.ts";
+import { durablePendingReplacements, recoveredWriterUsage, runDirectoriesOf } from "./recovery-residuals.ts";
 import { recordTurnObservation, reviewReceiptPath } from "./review-receipt.ts";
 import type { ReviewReceipt } from "@afw/schemas";
 import { WriterDeadlines, type FencedWriterAttemptReport, type LateRefusal, type WriterReconciliation } from "./writer-deadline.ts";
@@ -484,6 +492,13 @@ interface EffectDispatch {
    * verify -> publish), never the Phase-0 worker-commits path.
    */
   readonly writer?: WriterBinding;
+  /**
+   * The cross-model binding of a `peer` call (spec 11): its observed family is decided
+   * from the transport-observed model BEFORE the settlement is journaled or any writer
+   * effect is captured, and the decision is persisted with it — a refused result is
+   * journaled as a failure and never published, cached or released on replay.
+   */
+  readonly crossModel?: { readonly resolver: ModelFamilyResolver; readonly family: ModelFamily };
 }
 
 /** The resolved, pre-dispatch write request for a fenced-capture writer (spec 7.3 step 1). */
@@ -591,6 +606,16 @@ function replayInputDigest(input: unknown): string {
 
 const WRITER_BRANCH_OPTION = "__afwWriterBranch";
 
+/**
+ * The durable dispatch-record marker of an operation re-homed into a FRESH checkout
+ * after a revoked writer tainted the run's checkout (spec 6.6; plan 1.1 item 8 (ii)):
+ * the checkout's directory name, cut by `WriterDeadlines.checkoutFor` next to the run's
+ * checkout. A resume binds the recorded dispatch to exactly that fresh checkout (never
+ * the tainted one) instead of blocking it, and later work continues there.
+ */
+const FRESH_CHECKOUT_OPTION = "__afwFreshCheckout";
+const FRESH_CHECKOUT_NAME = /^fresh-[0-9]+-[0-9a-f]{8}$/;
+
 /** The refusal-file binding of a call refused for a cap no route can admit (never an input digest). */
 const INVALID_CAP_DIGEST = "invalid-output-token-cap";
 
@@ -601,7 +626,18 @@ function writerTask(opId: string): string {
 function replayOptions(options: Readonly<Record<string, unknown>>): Record<string, unknown> {
   const clean = { ...options };
   delete clean[WRITER_BRANCH_OPTION];
+  delete clean[FRESH_CHECKOUT_OPTION];
   return clean;
+}
+
+/**
+ * A credential child's request with every request-supplied turn field removed (review
+ * M2): the child's turn is EXACTLY its live parent's (`parentTreeOf`), and a parent with
+ * no turn leaves the child with none — a request can never attach the child to a turn.
+ */
+function withoutTurn<T extends { readonly turnIdentity?: string; readonly budgetTotal?: number | null }>(request: T): Omit<T, "turnIdentity" | "budgetTotal"> {
+  const { turnIdentity: _turn, budgetTotal: _total, ...rest } = request;
+  return rest;
 }
 
 /** A reply the supervisor delivers without its own stamp: every reserved stamp field is dropped. */
@@ -749,6 +785,12 @@ export class Supervisor {
    * in-process offline path resolves it from this registration.
    */
   private readonly hostCeilings = new Map<string, { grant: Grant; expiresAt: number }>();
+  /**
+   * The decision projector of each run whose pending replacement was re-gated without a
+   * live run state (a fresh supervisor after a restart, spec 9.3): the receiver's seeded
+   * redactor, so the decision is still projected before it is journaled.
+   */
+  private readonly dormantDecisionRuns = new Map<string, <T>(value: T, sink: RedactionSink) => RedactionOutcome<T>>();
   private readonly registryWriter: RegistryWriter;
   private boundControlAddress?: string;
 
@@ -805,7 +847,10 @@ export class Supervisor {
     // non-admitted projection — never fall through and write the unredacted record (spec
     // 13.1). A credential-bearing decision/answer leaves ZERO write; a clean one is
     // written scrubbed. A decision write requires the run's redactor.
-    const project = state?.project;
+    // A run with no live state here (a pending replacement re-gated by a fresh supervisor
+    // after a restart, spec 9.3) is projected through the receiver's seeded redactor: the
+    // decision record carries only the capability DIGEST, never a bearer.
+    const project = state?.project ?? this.dormantDecisionRuns.get(runId);
     if (!project) {
       throw new Error("refusing to journal a human-decision without the run's redactor");
     }
@@ -826,7 +871,7 @@ export class Supervisor {
     // and released after, so a resume that would consume the decision cannot interleave;
     // when another owner holds the run the decision is refused and stays pending.
     let transient: (() => void) | undefined;
-    if (state!.observed.phase === "blocked") {
+    if (!state || state.observed.phase === "blocked") {
       transient = tryAcquireRunLock(runDir(this.opts.workRoot, runId));
       if (!transient) throw new Error("refusing to journal a human-decision while another owner holds the run");
     }
@@ -1417,8 +1462,12 @@ export class Supervisor {
         budgetTotal: () => ledger!.total,
         // On replay the budget cursor reproduces the recorded reads in order; a live run
         // (or any read past the cached-to-live handoff) reads the live ledger directly.
-        budgetSpent: () => budgetReplay ? budgetReplay.spent() : ledger!.spent(),
-        budgetRemaining: () => budgetReplay ? budgetReplay.remaining() : ledger!.remaining(),
+        // Every read the ledger records is bound to THIS run (spec 6.4, 6.6), including a
+        // read the cursor hands off to the live ledger, so a later replay matches it to
+        // this run and never to a sibling or child on the shared turn tape.
+        budgetSpent: () => budgetReplay ? ledger!.readsBoundTo(runId, () => budgetReplay!.spent()) : ledger!.spent(runId),
+        budgetRemaining: () => budgetReplay
+          ? ledger!.readsBoundTo(runId, () => budgetReplay!.remaining()) : ledger!.remaining(runId),
       } : {}),
       // Connect the inspected log sink to the run's OWNED log (spec 13.1): each `log()`
       // line (already redacted by the sandbox through this run's redactor) is appended
@@ -1721,7 +1770,20 @@ export class Supervisor {
             throw err;
           }
         }
-        const refusal = driver.preflight?.(req);
+        // A confined route's preflight receives the TRUSTED pre-dispatch context (review B3):
+        // the host, work root, model, the operator's route probe evidence and the run's
+        // credential inspector, so a provisioned shipping adapter is judged on its real
+        // evidence. A named fallback peer's checks depend on the issued descriptor and its
+        // fallback authorization, so it is judged after establishment instead (below); every
+        // confined route is preflighted again there with the full production context.
+        const refusal = confinedLaunch
+          ? (driver.routeIdentity === undefined ? driver.preflight?.(req, {
+              ...confinedPreContext(confinedLaunch, driver, req, {
+                hostOS: this.opts.hostOS ?? (process.platform === "win32" ? "windows" : process.platform), workRoot: this.opts.workRoot,
+              }),
+              redactor: state.redactor,
+            }) : undefined)
+          : driver.preflight?.(req);
         if (refusal) {
           runRefusal = new ControlError(redactEnvelope(refusal, redact));
           throw runRefusal;
@@ -1767,7 +1829,14 @@ export class Supervisor {
         if (replay && !diverged) {
           const cached = cache.get(callIdentity);
           const recorded = cached?.dispatch;
-          const matchingResult = !resolvedFamily && cached && recorded?.inputDigest === inputsHash && replayInputDigest({
+          // A peer call's recorded result is reusable ONLY with its durable observed-family
+          // decision (spec 11): a recorded refusal replays as a refusal (zero dispatch, the
+          // value is never released); an acceptance replays with its recorded stamp, and only
+          // for the same resolved family. Without a decision the result is never reused.
+          const peerDecision = resolvedFamily && recorded ? this.recordedCrossModel(dir, recorded.opId) : undefined;
+          const peerReusable = !resolvedFamily || (peerDecision !== undefined && (peerDecision.refusal !== undefined ||
+            peerDecision.stamp[CROSS_MODEL_STAMP_FIELDS.resolvedFamily] === resolvedFamily));
+          const matchingResult = peerReusable && cached && recorded?.inputDigest === inputsHash && replayInputDigest({
             ...digestInput, prompt: recorded.prompt, model: recorded.model, effort: recorded.effort,
             options: replayOptions(recorded.options), attachments: recorded.attachments, driver: recorded.driver,
             driverVersion: recorded.driverVersion, worktreeBase: recorded.worktree?.baseCommit,
@@ -1791,6 +1860,12 @@ export class Supervisor {
             // A cached replay dispatches no worker, so this attempt's credential is
             // never handed to one; revoke it immediately rather than leave it live.
             revokeAttempt();
+            if (resolvedFamily) {
+              if (cached.outcome !== "value" || !peerDecision || peerDecision.refusal !== undefined) return { ok: false };
+              const reused = scrubFamilyStamps(cached.value);
+              return { ok: true, value: reused && typeof reused === "object" && !Array.isArray(reused)
+                ? { ...(reused as Record<string, unknown>), ...peerDecision.stamp } : reused };
+            }
             return cached.outcome === "value" ? { ok: true, value: scrubFamilyStamps(cached.value) } : { ok: false };
           }
           diverged = true;
@@ -1912,6 +1987,11 @@ export class Supervisor {
           }) : undefined;
           const checkout = privateWriter?.binding ?? await this.writerDeadlines.checkoutFor(runId, worktree, this.repoDir());
           const branch = privateWriter?.branch ?? assigned.branch;
+          // A FRESH checkout cut after a taint is recorded durably in the dispatch record
+          // (its directory name), so a resume binds this op to it, never the tainted one.
+          const freshCheckout = !privateWriter && checkout.path !== worktree.path &&
+            path.dirname(checkout.path) === path.dirname(worktree.path) && FRESH_CHECKOUT_NAME.test(path.basename(checkout.path))
+            ? path.basename(checkout.path) : undefined;
           if (scheduler.isAborted(treeId)) {
             if (privateWriter) await this.worktrees.remove(this.repoDir(), checkout.path);
             throw new SchedulerAborted(treeId);
@@ -1926,7 +2006,8 @@ export class Supervisor {
             model: resolved.model.value,
             effort: resolved.effort.value,
             prompt: call.prompt,
-            options: { ...replayOptions(call.opts), ...(privateWriter ? { [WRITER_BRANCH_OPTION]: branch } : {}) },
+            options: { ...replayOptions(call.opts), ...(privateWriter ? { [WRITER_BRANCH_OPTION]: branch } : {}),
+              ...(freshCheckout ? { [FRESH_CHECKOUT_OPTION]: freshCheckout } : {}) },
             attachments: [],
             worktree: checkout,
             // The grant-bound strict-prefix input identity (spec 6.1), computed above
@@ -1970,29 +2051,66 @@ export class Supervisor {
           // failure and rejects the run fail-closed (zero workers launched).
           let driverContext: DriverContext | undefined;
           if (confinedLaunch) {
+            const deadlineAt = writerBinding?.assignment.deadlineAt ?? Date.now() + (timeoutMs ?? 6 * 60 * 60 * 1000);
             const assignment = writerBinding?.assignment ?? readOnlyAssignment({
               runId, opId, attemptId: req.attemptId, branch, base: checkout.baseCommit,
-              inputDigest: "sha-256:" + inputsHash, deadlineAt: Date.now() + (timeoutMs ?? 6 * 60 * 60 * 1000),
+              inputDigest: "sha-256:" + inputsHash, deadlineAt,
             });
+            const outputSource = writeRequest?.outputSource ?? (schema === undefined ? "text" : writerOutputRung(driver, req) ?? "native");
+            const refuseConfined = (envelope: ErrorEnvelope): never => {
+              this.writeSettleFailure(state, { opId, outcome: "failure", usage: {}, sideEffect: "none", outputSource: "text", raw: {} },
+                envelope, nextPosition());
+              runRefusal = new ControlError(redactEnvelope(envelope, redact));
+              throw runRefusal;
+            };
+            // The provider-acceptance recovery plan (spec 3.1, F41) is bound BEFORE the
+            // worker is established: with the route's verified probe report the dispatch
+            // and any provider key are persisted and every backend handle is checkpointed;
+            // an unprobed route records its probe prerequisite (never a pass); evidence
+            // that does not verify refuses the dispatch.
+            let recoveryPlan: ProviderRecoveryPlan | undefined;
+            const selected = confinedRouteOf(confinedLaunch, driver, req);
+            if (selected) {
+              try {
+                recoveryPlan = prepareProviderRecovery({
+                  runDir: dir, runId, position: call.position, driver, request: req, route: selected.route, stepGrant, outputSource,
+                  deadlineAt, evidence: selected.recovery, redactor: this.writerRedactor(state),
+                  capabilityDigest: state.capability.digest, entrypoint: state.entrypoint,
+                });
+              } catch (err) {
+                if (err instanceof ControlError) refuseConfined(err.envelope);
+                throw err;
+              }
+              if (recoveryPlan.kind === "prepared" && recoveryPlan.requestKey !== undefined) {
+                req = { ...req, requestKey: recoveryPlan.requestKey };
+              }
+            }
             const established = await establishConfinedWorker({
-              launch: confinedLaunch, driver, request: req, assignment, stepGrant,
-              outputSource: writeRequest?.outputSource ?? (schema === undefined ? "text" : writerOutputRung(driver, req) ?? "native"),
+              launch: confinedLaunch, driver, request: req, assignment, stepGrant, outputSource,
               runDir: dir, hostOS: this.opts.hostOS ?? (process.platform === "win32" ? "windows" : process.platform),
               workRoot: this.opts.workRoot, redactor: state.redactor,
             });
-            if (!established.established) {
-              this.writeSettleFailure(state, { opId, outcome: "failure", usage: {}, sideEffect: "none", outputSource: "text", raw: {} },
-                established.error.envelope, nextPosition());
-              runRefusal = new ControlError(redactEnvelope(established.error.envelope, redact));
-              throw runRefusal;
-            }
-            confined = established.attempt;
+            if (!established.established) refuseConfined(established.error.envelope);
+            const attempt = (established as Extract<typeof established, { established: true }>).attempt;
+            confined = attempt;
             // Attach the launcher's verified confinement to the request (the transport's
             // `open` admits only this exact descriptor) and use the returned fence source
             // as the writer's independent witness (replacing the unestablished `undefined`).
-            req = { ...req, confinement: confined.confinement.spawn };
-            if (writerBinding) writerBinding = { ...writerBinding, fenceSource: confined.fenceSource };
-            driverContext = confined.context;
+            req = { ...req, confinement: attempt.confinement.spawn };
+            if (writerBinding) writerBinding = { ...writerBinding, fenceSource: attempt.fenceSource };
+            driverContext = attempt.context;
+            if (recoveryPlan?.kind === "prepared") {
+              // Every locator the driver reports is checkpointed durably on the plan's
+              // tagged journal (bound to the route's mapping) before it is acknowledged.
+              const plan = recoveryPlan;
+              const local = attempt.context.onBackendHandle?.bind(attempt.context);
+              driverContext = { ...attempt.context, onBackendHandle: (handle) => { plan.onBackendHandle(handle); local?.(handle); } };
+            }
+            // The descriptor-dependent checks run against the ESTABLISHED context (review
+            // B3): the issued descriptor, the fallback authorization and the route evidence.
+            // A refusal here is journaled and the worker is never opened or dispatched.
+            const late = driver.preflight?.(req, driverContext);
+            if (late) refuseConfined(late);
           }
           if (writerBinding) {
             // Register the live attempt with the deadline/stop lifecycle (spec 6.6, F29).
@@ -2007,11 +2125,15 @@ export class Supervisor {
           this.notifyWatchers(state);
           observed.lastResolved = { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value };
 
+          const crossModel = resolvedFamily && familyResolver ? { resolver: familyResolver, family: resolvedFamily as ModelFamily } : undefined;
           const effectCtx: EffectDispatch = { request, callIdentity, opId, branch,
-            ...(writerBinding ? { writer: writerBinding } : {}) };
+            ...(writerBinding ? { writer: writerBinding } : {}), ...(crossModel ? { crossModel } : {}) };
           if (writerBinding) {
-            return unstamped(await this.dispatchFencedWriter(state, driver, req, timeoutMs, schema, nextPosition, effectCtx, revokeAttempt,
-              driverContext));
+            // A peer writer's reply is stamped (and its family decided) inside the
+            // settlement, before any capture; every other writer reply is unstamped.
+            const written = await this.dispatchFencedWriter(state, driver, req, timeoutMs, schema, nextPosition, effectCtx, revokeAttempt,
+              driverContext);
+            return crossModel ? written : unstamped(written);
           }
 
           // Deadline (spec 6.6, 4.3, F39/F29): race the dispatch against the step
@@ -2040,17 +2162,14 @@ export class Supervisor {
           }
 
           const reply = await this.settle(state, settlement, schema, nextPosition, effectCtx);
+          // The runtime's observation (and a reviewing turn's receipt) is minted only for a
+          // DURABLY accepted turn: a refused peer result never reaches here as `ok`.
           if (reply.ok) this.recordObservation(state, { opId, callIdentity, driver, route: confined?.confinement.spawn.route,
             observedModel: settlement.observedModel, options: call.opts });
+          // Spec 11: a peer call's family was decided from the TRANSPORT-observed model and
+          // persisted inside the settlement; its delivered value carries that stamp.
+          if (crossModel) return reply;
           if (!reply.ok || !resolvedFamily) return unstamped(reply);
-          if (familyResolver) {
-            // Spec 11: stamp the family of the TRANSPORT-observed model; a missing,
-            // unknown or different observed family refuses the cross-model acceptance
-            // (the value is not delivered as accepted), recorded durably.
-            const stamped = stampObservedReply(reply.value, familyResolver, resolvedFamily as ModelFamily, settlement.observedModel);
-            this.recordCrossModel(state, opId, stamped.observation);
-            return stamped.observation.refusal ? { ok: false } : { ok: true, value: stamped.value };
-          }
           const observedFamily = families?.observe({ runId, opId, driverId });
           return { ok: true, value: stampFamily(reply.value, resolvedFamily, observedFamily) };
         } catch (err) {
@@ -2070,8 +2189,11 @@ export class Supervisor {
             // the sandbox turning the dispatch error into a guest rejection the
             // workflow catches — into a reported completion (non-blocking: launcher
             // refusal through the run-level rejection path).
+            // Only an unprovisioned boundary is "unavailable" (a runner prerequisite); a
+            // binding the launcher refused (wrong descriptor, route, executable or output)
+            // is a `failed` defect and never reported as provisioning (review M7).
             runRefusal = controlError(
-              "execution-boundary-unavailable",
+              err.envelope.code === "launcher-boundary-unprovisioned" ? "execution-boundary-unavailable" : "execution-boundary-failed",
               redact(
                 `the launcher refused to spawn a restricted worker for ${callIdentity}: ` +
                   err.envelope.message,
@@ -2231,13 +2353,48 @@ export class Supervisor {
     } catch { /* the observation is evidence for later verification; its absence verifies nothing */ }
   }
 
-  /** Durably record one cross-model observation (stamp and refusal) of a settled peer call. */
+  /**
+   * Durably record the cross-model DECISION (stamp and refusal) of a settled peer call
+   * BEFORE its settlement is journaled or its effect captured (spec 11). It is the
+   * evidence replay enforces, so it is fail-closed: a decision that cannot be recorded
+   * refuses the acceptance (the throw is handled by the caller as a refusal).
+   */
   private recordCrossModel(state: RunState, opId: string, observation: { readonly stamp: unknown; readonly refusal?: string }): void {
+    writeDurableJson(path.join(state.dir, "cross-model", `${opId}.json`), {
+      opId, stamp: observation.stamp, ...(observation.refusal ? { refusal: observation.refusal } : {}),
+    });
+  }
+
+  /** The recorded cross-model decision of an op, if one is durable and well-formed. */
+  private recordedCrossModel(dir: string, opId: string): { readonly stamp: Record<string, unknown>; readonly refusal?: string } | undefined {
+    if (!/^[A-Za-z0-9._-]+$/.test(opId)) return undefined;
+    const row = readJsonIfPresent<{ opId?: unknown; stamp?: unknown; refusal?: unknown }>(path.join(dir, "cross-model", `${opId}.json`));
+    if (!row || row.opId !== opId || !row.stamp || typeof row.stamp !== "object" || Array.isArray(row.stamp)) return undefined;
+    if (row.refusal !== undefined && typeof row.refusal !== "string") return undefined;
+    return { stamp: row.stamp as Record<string, unknown>, ...(typeof row.refusal === "string" ? { refusal: row.refusal } : {}) };
+  }
+
+  /**
+   * Decide a peer call's observed family from the TRANSPORT-observed model and persist
+   * the decision (spec 11), before anything of the settlement is journaled, cached or
+   * published. Returns the stamped value to deliver, or `refused` (the decision could not
+   * be made or recorded, or the observed family is unknown or differs).
+   */
+  private decideCrossModel(state: RunState, opId: string, value: unknown, observedModel: string | undefined,
+    binding: NonNullable<EffectDispatch["crossModel"]>): { readonly refused: false; readonly value: unknown } | { readonly refused: true; readonly code: string } {
+    const stamped = stampObservedReply(value, binding.resolver, binding.family, observedModel);
     try {
-      writeDurableJson(path.join(state.dir, "cross-model", `${opId}.json`), {
-        opId, stamp: observation.stamp, ...(observation.refusal ? { refusal: observation.refusal } : {}),
-      });
-    } catch { /* the delivered reply already carries (or refuses) the stamp */ }
+      this.recordCrossModel(state, opId, stamped.observation);
+    } catch {
+      return { refused: true, code: "observed-family-unrecorded" };
+    }
+    return stamped.observation.refusal ? { refused: true, code: stamped.observation.refusal } : { refused: false, value: stamped.value };
+  }
+
+  /** The settled failure of a peer call whose observed-family decision refused it (spec 11). */
+  private crossModelFailure(code: string): ErrorEnvelope {
+    return makeErrorEnvelope({ code: "cross-model-refused", message: `the peer result was refused (${CROSS_MODEL_REFUSAL_PREFIX}${code})`,
+      remediation: "route the peer call to a model of the declared different family; the refused result is never released", retriable: false });
   }
 
   /**
@@ -2950,6 +3107,19 @@ export class Supervisor {
         value = validation.value;
       }
 
+      // A peer call's observed family is decided and persisted BEFORE the settlement is
+      // journaled (spec 11): a refused result is settled as a failure, so neither replay
+      // nor a later reader can ever release it as an accepted value.
+      let delivered: unknown = value;
+      if (ctx.crossModel) {
+        const decision = this.decideCrossModel(state, settlement.opId, value, settlement.observedModel, ctx.crossModel);
+        if (decision.refused) {
+          this.writeSettleFailure(state, { ...settlement, sideEffect: "none" }, this.crossModelFailure(decision.code), nextPosition());
+          return { ok: false };
+        }
+        delivered = decision.value;
+      }
+
       // Side-effecting op: verify the commit BINDINGS (operation id, assigned branch,
       // the Git commit object, the committed-artifact digest), then make the
       // operation-bound receipt and backend handle durable (fsync) BEFORE
@@ -2976,7 +3146,7 @@ export class Supervisor {
         ...(settlement.resultToolReceipt ? { resultToolReceipt: settlement.resultToolReceipt } : {}),
       } as JournalRecord;
       state.journal.appendSync(record);
-      return { ok: true, value };
+      return { ok: true, value: delivered };
     }
 
     // failure / skipped
@@ -3265,6 +3435,19 @@ export class Supervisor {
       }
       value = validation.value;
     }
+    // A peer writer's observed family is decided and persisted BEFORE its effect is
+    // captured (spec 11): a refused writer is settled as a failure with nothing captured,
+    // verified or published — the assigned ref and every destination stay unchanged.
+    let delivered: unknown = value;
+    if (ctx.crossModel) {
+      const decision = this.decideCrossModel(state, settlement.opId, value, settlement.observedModel, ctx.crossModel);
+      if (decision.refused) {
+        this.writeSettleFailure(state, { ...settlement, sideEffect: "none" }, this.crossModelFailure(decision.code), nextPosition());
+        if (state.ledger) this.metering.releaseReservation(state.ledger, settlement.opId);
+        return { ok: false };
+      }
+      delivered = decision.value;
+    }
     const valueDigest = commitDigest(value);
     const toolReceipt = writer.outputSource === "result-tool" ? settlement.resultToolReceipt : undefined;
     if (settlement.outputSource !== writer.outputSource || (writer.outputSource === "result-tool" &&
@@ -3295,7 +3478,7 @@ export class Supervisor {
           ...(toolReceipt ? { resultToolReceipt: toolReceipt } : {}),
         } as JournalRecord;
         state.journal.appendSync(record);
-        return { ok: true, value };
+        return { ok: true, value: delivered };
       }
       // A still-fenced (pending) or scope-denied candidate fails the op CLOSED; the ref
       // never left base and nothing is cached. A pending capture keeps its reservation.
@@ -3330,7 +3513,7 @@ export class Supervisor {
       ...(toolReceipt ? { resultToolReceipt: toolReceipt } : {}),
     } as JournalRecord;
     state.journal.appendSync(record);
-    return { ok: true, value };
+    return { ok: true, value: delivered };
   }
 
   private async persistEffectReceipt(
@@ -3421,6 +3604,7 @@ export class Supervisor {
     const replacements = new Map<string, writerRecovery.ReplacementRecord>();
     const assignments = new Map<string, CreatedWorktree>();
     const blockedReasons = new Map<string, string>();
+    const freshCheckouts: Array<{ readonly opId: string; readonly binding: WorktreeBinding }> = [];
     for (const record of replay.records) {
       if (record.kind === "dispatch") {
         const positional = `${runId}-${record.callIdentity}`;
@@ -3439,7 +3623,16 @@ export class Supervisor {
           branch: recordedBranch, repository: assigned.repository,
           binding: { ...assigned.binding, path: path.join(path.dirname(assigned.binding.path), task) },
         };
-        const assignment = replacement?.worktree ?? (privateWriter || assigned);
+        // An op re-homed into a fresh checkout after a taint (spec 6.6) is bound to the
+        // checkout its dispatch record names — cut next to the run's checkout from the same
+        // base — never to the tainted run checkout; anything else stays blocked below.
+        const recordedFresh = (record.options as Record<string, unknown>)[FRESH_CHECKOUT_OPTION];
+        const freshCheckout = !privateWriter && typeof recordedFresh === "string" && FRESH_CHECKOUT_NAME.test(recordedFresh) ? {
+          branch: assigned.branch, repository: assigned.repository,
+          binding: { ...assigned.binding, path: path.join(path.dirname(assigned.binding.path), recordedFresh) },
+        } : undefined;
+        if (freshCheckout) freshCheckouts.push({ opId: record.opId, binding: freshCheckout.binding });
+        const assignment = replacement?.worktree ?? (privateWriter || freshCheckout || assigned);
         assignments.set(record.opId, assignment);
         const binding = assignment.binding;
         if (sameRun && ((!replacement && !ordinary) ||
@@ -3464,6 +3657,25 @@ export class Supervisor {
       const schema = (dispatch.options as { schema?: Record<string, unknown> | boolean } | undefined)?.schema;
       let normal = settled.get(opId);
       const prior = done.get(opId);
+      // Provider acceptance recovers separately from local publication (spec 6.1, 7.3,
+      // F41): a pending op with a provider-recovery plan is looked up READ-ONLY on its
+      // recorded route — the original acceptance by key or operation handle, an ambiguous
+      // or unprobed route reported as such — and never submitted again. A non-writer op
+      // stays blocked on that recorded outcome; a fenced writer's local commit recovery
+      // below proceeds independently of it.
+      if (sameRun && !normal && !prior) {
+        const provider = await lookupProviderOperation({ runDir: runDir(this.opts.workRoot, runId), runId, opId,
+          driver: this.opts.drivers[dispatch.driver], redactor: this.writerRedactor(state) });
+        if (provider && !existsSync(this.commitJournalPath(runId, opId))) {
+          blocked.add(opId);
+          if (!blockedReasons.has(opId)) {
+            const reason = redact(providerLookupReason(provider));
+            journal.appendSync({ kind: "reconcile", opId, resolution: "blocked", reason });
+            blockedReasons.set(opId, reason);
+          }
+          continue;
+        }
+      }
       // A fenced checkout-only writer reconciles from its tagged commit journal per the
       // spec 7.3 recovery table (never the Phase-0 worker receipt, never a redispatch):
       // a pending op resumes the durable capture -> verify -> publish sequence exactly
@@ -3541,14 +3753,23 @@ export class Supervisor {
         if (fenced.kind === "written") {
           if (!normal) {
             // Settle ONCE: the recovered effect's single legacy settlement (spec 7.3 step 4).
+            // Its usage is the writer's last AUTHENTICATED reading for exactly this run and
+            // op on the turn tape (the debit its origin charged before capture), never a
+            // lost `{}`; with no reading a metered route was already faulted by
+            // `restoreMetering` (unknown is never zero spend). The ledger is not charged
+            // again: per-source cumulative dedup and the restored metering keep it once.
             const position = settlementCounter++;
             journal.appendSync({
-              kind: "settle", opId, value: fenced.value as never, usage: {}, sideEffect: "written",
+              kind: "settle", opId, value: fenced.value as never,
+              usage: recoveredWriterUsage(state.ledger?.observations(), runId, opId), sideEffect: "written",
               outputSource: fenced.outputSource, settlementOrder: position,
               branch: fenced.publication.branch, commit: fenced.publication.candidateId,
               ...(fenced.resultToolReceipt ? { resultToolReceipt: fenced.resultToolReceipt } : {}),
             } as JournalRecord);
             order.set(opId, position);
+            // The published effect is accounted: return its unused cap reservation to the
+            // shared turn (retained instead while a metered route's usage is unknown).
+            if (state.ledger) this.metering.releaseReservation(state.ledger, opId);
           }
           completedEffects.set(dispatch.callIdentity, opId);
           if (this.opts.drivers[dispatch.driver]?.version !== dispatch.driverVersion) blocked.add(opId);
@@ -3611,6 +3832,13 @@ export class Supervisor {
     for (const [opId] of [...order].sort((a, b) => a[1] - b[1])) {
       const dispatch = dispatches.get(opId);
       if (dispatch && cache.get(dispatch.callIdentity)?.dispatch.opId === opId) recordedSettlementOrder.push(dispatch.callIdentity);
+    }
+    // Later work resumes in the most recently recorded fresh checkout, never the tainted
+    // run checkout it replaced (spec 6.6); a checkout that no longer exists is not reused
+    // (the next op then gets a new fresh checkout, still never the tainted one).
+    const latestFresh = freshCheckouts.at(-1);
+    if (sameRun && latestFresh && existsSync(latestFresh.binding.path)) {
+      this.writerDeadlines.restoreFresh(runId, state.worktree, latestFresh.binding);
     }
     return { settlementCounter, blockedOps: [...blocked] };
   }
@@ -3686,6 +3914,9 @@ export class Supervisor {
     });
     if (decision === "approved") return { kind: "approved", ...identity, supersededCommit, revision: state.revision };
     if (decision === "denied") return { kind: "denied", opId: identity.opId };
+    // A pending replacement already durable in the decisions log (raised before a
+    // restart) is RE-GATED, never raised a second time (spec 9.3; plan 1.1 item 8 (iv)).
+    if (!this.pendingDecisions.pendingItem(identity.opId)) this.regateDurableReplacements(state.runId, state.dir, state.capability.digest);
     if (!this.pendingDecisions.pendingItem(identity.opId)) {
       // The pending replacement names the NEW operation intent (spec 9.3), journaled under
       // the live run lock before the run blocks; an authenticated human decides it later.
@@ -3704,6 +3935,46 @@ export class Supervisor {
     state.observed.pending = this.pendingDecisions.pendingFor(state.runId);
     this.notifyWatchers(state);
     return { kind: "pending", opId: identity.opId, gateId: identity.gateId };
+  }
+
+  /**
+   * Re-gate every undecided pending replacement of one run from its durable decisions log
+   * (spec 9.3): each is registered with the run's durable capability digest and NO new
+   * row is journaled, so the authenticated human can decide it on this supervisor and a
+   * later resume finds it pending instead of raising a duplicate. Returns how many were
+   * re-gated now (an item already pending here is left as is).
+   */
+  private regateDurableReplacements(runId: string, dir: string, capabilityDigest: string | undefined): number {
+    if (!capabilityDigest || !/^[a-f0-9]{64}$/.test(capabilityDigest)) return 0;
+    let regated = 0;
+    for (const pending of durablePendingReplacements(dir, runId)) {
+      if (this.pendingDecisions.pendingItem(pending.opId)) continue;
+      try {
+        void this.pendingDecisions.restore({ pending, capabilityDigest }).then(() => this.afterDecision(runId));
+        regated += 1;
+      } catch { /* an invalid durable row is never re-gated (fail closed) */ }
+    }
+    if (regated > 0 && !this.runs.has(runId) && !this.dormantDecisionRuns.has(runId)) {
+      const seeded = createRedactor({ secrets: [...(this.opts.credentialSeeds ?? [])] });
+      this.dormantDecisionRuns.set(runId, (value, sink) => seeded.project(value, sink));
+    }
+    return regated;
+  }
+
+  /**
+   * Reload, at supervisor startup, every pending committed-writer replacement durable in
+   * the work root's runs (spec 9.3; plan 1.1 item 8 (iv)): a fresh supervisor re-gates the
+   * SAME items (decidable by an authenticated human, then consumed by the next resume)
+   * and never raises a duplicate pending row. Trusted composition calls this once at
+   * startup (the daemon does); it is idempotent. Returns how many items were re-gated.
+   */
+  reloadPendingReplacements(): number {
+    let total = 0;
+    for (const { runId, dir } of runDirectoriesOf(registryRoot(this.opts.workRoot))) {
+      const digest = readJsonIfPresent<{ digest: string }>(path.join(dir, "capability.json"))?.digest;
+      total += this.regateDurableReplacements(runId, dir, digest);
+    }
+    return total;
   }
 
   /**
@@ -4183,6 +4454,67 @@ export class Supervisor {
   }
 
   /**
+   * Admit a PROBED host-usage feed for a shared turn (spec 6.2, 12.2; F27), trusted
+   * composition only — never a client route. The feed is admitted only with the probe
+   * attestation the contract defines (`hostTurnFeed` observed true on the host's verified
+   * capability record and probe report) and only for the turn it attests; anything else
+   * is refused `host-feed-unattested` with zero effect (no turn opened, no observation).
+   * Once admitted, the turn is ONE Workflow-compatible authority: the host's readings
+   * authenticate through its feed, every worker reading only as one this supervisor
+   * minted from an observed settlement, and runs joining the turn identity share it.
+   */
+  openHostTurn(admission: HostTurnFeedAdmission): { readonly identity: string; readonly mode: "workflow-compatible";
+    readonly probeId: string; readonly reportDigest: string } {
+    const verdict = admitHostTurnFeed(admission);
+    if (!verdict.admitted) {
+      throw controlError("host-feed-unattested", verdict.reason,
+        "admit only a host integration whose turn feed a GATE-2 probe observed, for the turn it attests");
+    }
+    if (this.admissionOwner.has(admission.identity)) {
+      throw controlError("host-feed-unattested", "the shared turn is already open under another admission",
+        "admit the host feed before any run joins the turn");
+    }
+    const feed = admission.feed;
+    const composed = {
+      observeTurn: () => feed.observeTurn(),
+      authenticate: (evidence: unknown, identity: string): SourceReading & { readonly turnIdentity: string } =>
+        evidence && typeof evidence === "object" && this.issuedUsageReadings.has(evidence)
+          ? { ...(evidence as SourceReading), turnIdentity: identity }
+          : feed.authenticate(evidence, identity),
+    };
+    this.admissionOwner.open({ mode: "workflow-compatible", identity: admission.identity, total: admission.total, feed: composed,
+      ...(admission.store ? { store: admission.store } : {}) });
+    return { identity: admission.identity, mode: "workflow-compatible", probeId: verdict.probeId, reportDigest: verdict.reportDigest };
+  }
+
+  /**
+   * Charge one host reading to an admitted host turn (spec 6.2, 6.4): authenticated by the
+   * turn's attested feed, deduplicated per source. A turn without an admitted feed is
+   * refused (`host-feed-unattested`) and nothing is recorded.
+   */
+  recordHostUsage(identity: string, evidence: unknown): void {
+    const ledger = this.admissionOwner.has(identity) ? this.admissionOwner.authorityFor(identity) : undefined;
+    if (!ledger || ledger.mode !== "workflow-compatible") {
+      throw controlError("host-feed-unattested", "no probed host feed is admitted for this turn",
+        "admit the host integration's attested feed for the turn first");
+    }
+    ledger.charge(evidence);
+  }
+
+  /**
+   * The provider-recovery plan and the last resume lookup of one operation (spec 3.1,
+   * F41), authenticated by the run capability. An unprobed route reports its prerequisite.
+   */
+  operationRecoveryOf(runId: string, capabilityToken: string, opId: string):
+      { readonly plan?: ProviderRecoveryStatus; readonly lookup?: ProviderLookupOutcome } {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; the recovery record is refused",
+        "present the run capability delivered at run creation");
+    }
+    return providerRecoveryOf(runDir(this.opts.workRoot, runId), opId);
+  }
+
+  /**
    * Reconcile a run's revoked (timed-out or stopped) fenced writers (spec 6.6, 7.3;
    * F29), authenticated by the run capability. Each attempt proceeds to inspection only
    * on an independent fence witness: its whole late diff is quarantined under a private
@@ -4317,7 +4649,7 @@ export class Supervisor {
     const capability = mintRunCapability(runId);
     return this.beginDetached(
       {
-        ...request,
+        ...withoutTurn(request),
         ...resolved,
         runId,
         callerGrant: cred.ceiling,
@@ -4406,8 +4738,15 @@ export class Supervisor {
       // approval emits a card whose runId matches this run (identity-checked), and the
       // subscription is removed on reply. The sink only forwards cards for THIS run.
       const live = this.runs.get(runId);
+      // Every streamed card is re-authorized against the LIVE reader grant at delivery
+      // (review B2): once the reader narrows below the producing grant, notifications
+      // are suppressed (the final read is then refused as well).
       const sink = opts.onProgress
-        ? (card: ProgressCard) => { if (card.runId === runId) opts.onProgress!(card); }
+        ? (card: ProgressCard) => {
+            if (card.runId !== runId) return;
+            try { authorizeRead(); } catch { return; }
+            opts.onProgress!(card);
+          }
         : undefined;
       if (sink && live) live.watchers.add(sink);
       const aborted = Promise.withResolvers<never>();
@@ -4439,6 +4778,26 @@ export class Supervisor {
       return { status: "running" };
     }
     throw controlError("unknown-run", `no run ${runId} is known to this supervisor`, "start the run first");
+  }
+
+  /**
+   * Authorize one read of a run against the reader's LIVE grant before anything of the
+   * run is delivered (spec 6.1; review B2): the run capability is required, and a reader
+   * whose current authority has narrowed below the producing grant is refused
+   * `reader-grant-insufficient` before the first card is streamed.
+   */
+  authorizeRead(runId: string, capabilityToken: string, liveReaderGrant: () => Grant): void {
+    if (!this.verifyRunCapability(runId, capabilityToken)) {
+      throw controlError("unauthorized", "the run capability is missing or wrong; the read is refused",
+        "present the run capability delivered at run creation");
+    }
+    const producer = this.runGrant(runId);
+    const reader = liveReaderGrant();
+    if (producer && raisesAbove(producer, reader)) {
+      throw controlError("reader-grant-insufficient",
+        "the run was produced under authority the current reader no longer holds; the read is refused",
+        "read with a grant at least as broad as the producing run's resolved grant");
+    }
   }
 
   /**
@@ -4657,7 +5016,7 @@ export class Supervisor {
     const tree = this.parentTreeOf(cred);
     return this.run(
       {
-        ...request,
+        ...withoutTurn(request),
         callerGrant: cred.ceiling,
         requestedGrant: requested,
         parentRunId: cred.parentRunId,

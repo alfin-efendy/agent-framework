@@ -40,7 +40,8 @@ async function openWorker(launcher: OsBoundaryLauncher, attempt: ProbeAttempt, i
   const req = {
     opId: spawn.assignment.opId, runId: spawn.assignment.runId, attemptId: spawn.assignment.attemptId, stepId: spawn.stepId,
     worktree: { path: spawn.checkout, owner: spawn.assignment.runId, baseCommit: spawn.assignment.expectedBase },
-    grant: { level: "workspace-write", tools: { allow: [], deny: [] }, network: "broker-only" }, confinement: spawn,
+    // Each worker opens under its OWN issued grant (the two workers are differently authorized).
+    grant: JSON.parse(spawn.grantCanonical), confinement: spawn,
   } as unknown as DispatchRequest;
   const child = await OsBoundaryLauncher.prototype.open.call(launcher, req, spawn.executable, [], spawn.route, "text");
   await child.exited;
@@ -101,12 +102,16 @@ describe("the probe session factory (production side of the handoff)", () => {
     const genuineDriver = mutable.driver;
     mutable.driver = new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" });
     expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: false, reason: expect.stringContaining("driver instance") });
-    // A wrong-version driver with the same id is rejected too.
-    const wrongVersion = new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" });
-    Object.defineProperty(wrongVersion, "version", { value: "9.9.9" });
-    mutable.driver = wrongVersion;
-    expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: false });
     mutable.driver = genuineDriver;
+    expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: true });
+    // A version-ONLY mismatch (review N3): the version of the ORIGINAL sealed instance is
+    // changed in place, so the instance guard still passes and only the version check can
+    // refuse it; restoring the version restores the verification.
+    const sealed = genuineDriver as { version: string };
+    const genuineVersion = sealed.version;
+    Object.defineProperty(sealed, "version", { value: "9.9.9", configurable: true, writable: true });
+    expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: false });
+    Object.defineProperty(sealed, "version", { value: genuineVersion, configurable: true, writable: true });
     expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: true });
   });
 

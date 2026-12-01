@@ -137,6 +137,24 @@ export class PendingDecisions {
   }
 
   /**
+   * Re-gate a pending item that is ALREADY durable in the decisions log (spec 9.3): a
+   * fresh supervisor reloads it so an authenticated human can decide it after a restart.
+   * Nothing is journaled here — the durable pending row is the one already recorded, so
+   * a restart never raises a duplicate. The decision path is exactly `suspend`'s.
+   */
+  restore(input: { readonly pending: Pending; readonly capabilityDigest: string }): Promise<DecisionOutcome> {
+    const { pending } = input;
+    if (pending.kind !== "pending" || this.items.has(pending.opId)) {
+      throw new Error(`a pending item already exists for operation ${pending.opId}`);
+    }
+    const checked = validate("approval", pending);
+    if (!checked.ok) throw new Error(`refusing to re-gate an invalid pending item: ${formatErrors(checked.errors)}`);
+    return new Promise<DecisionOutcome>((resolve) => {
+      this.items.set(pending.opId, { pending: structuredClone(pending), capabilityDigest: input.capabilityDigest, resolve });
+    });
+  }
+
+  /**
    * Resolve a decision against its pending item. Validates the binding (run,
    * exact revision, human identity, run-capability digest and target kind) and,
    * for a question, the answer. On a valid first decision it journals the decision

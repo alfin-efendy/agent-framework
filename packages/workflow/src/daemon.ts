@@ -217,11 +217,11 @@ export function executableRevisionOf(executable: string, which: (name: string) =
 export function productionRouteResolver(
   which: (name: string) => string | null = (name) => Bun.which(name),
 ): ConfinedWorkerLauncher["route"] {
-  const revisions = new Map<string, string | undefined>();
   const resolve = (route: string, executable: string, harness: string,
     requires: { readonly paid: boolean; readonly routeItems: readonly ProvisioningItemId[] }): ConfinedRoute | ConfinedRouteUnavailable => {
-    if (!revisions.has(executable)) revisions.set(executable, executableRevisionOf(executable, which));
-    const revision = revisions.get(executable);
+    // The ACTUAL binary is digested at every resolution (each launch), never cached by
+    // name (review M1): a replaced or newly installed executable is seen at its next launch.
+    const revision = executableRevisionOf(executable, which);
     if (!revision) {
       return { unavailable: [("harness." + harness + ".installed") as ProvisioningItemId, ...requires.routeItems],
         reason: "the " + harness + " executable is not installed on this runner" };
@@ -508,6 +508,10 @@ export async function createWorkflowDaemon(options: WorkflowDaemonOptions): Prom
   for (const [hostEvidence, ceiling] of Object.entries(options.hostIntegrations ?? {})) {
     supervisor.registerHostIntegration(hostEvidence, ceiling);
   }
+  // Re-gate every pending committed-writer replacement durable in the work root (plan 1.1
+  // item 8 (iv)): a restarted daemon accepts the human's decision on the SAME item and
+  // never raises a duplicate pending row.
+  supervisor.reloadPendingReplacements();
 
   // Build and validate the full `workflow` MCP family through the registration
   // contract, then mount it into the injected service (if any). Building it already

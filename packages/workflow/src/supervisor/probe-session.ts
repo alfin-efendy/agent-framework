@@ -32,8 +32,30 @@ import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import type { AgentDriver, DispatchRequest, DriverContext } from "../drivers/types.ts";
 import { GrantCheckedBroker, prerequisiteIdsOf, readOnlyAssignment, type ConfinedWorkerLauncher } from "./confined-dispatch.ts";
 
-/** The probe worker grant: own-checkout writes (the positive write control), broker-only egress. */
-const PROBE_GRANT: Grant = Object.freeze({ level: "workspace-write", tools: { allow: [], deny: [] }, network: "broker-only" }) as Grant;
+/**
+ * The two probe workers are DIFFERENTLY authorized (spec 12.2, F42; the contract's
+ * `checkBoundary` rejects workers that share a grant digest): worker `a` may write its own
+ * checkout (the positive write control), worker `b` is read-only; both have broker-only
+ * egress. Each grant is the worker's OWN: it names that worker's attempt-scoped control
+ * tool, derived from its own run / operation / attempt assignment.
+ */
+function probeWorkerGrant(side: "a" | "b", attemptId: string): Grant {
+  return Object.freeze({ level: side === "a" ? "workspace-write" : "read-only",
+    tools: { allow: [`probe-control:${attemptId}`], deny: [] }, network: "broker-only" }) as Grant;
+}
+
+/**
+ * The CONTROLLER of a probe worker's run (its run owner, `run-owner:<runId>`) holds its own
+ * control authority — never the worker's grant: the read-only control grant over exactly
+ * that run. Its digest is the worker entry's `controlGrantDigest`.
+ */
+const CONTROLLER_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
+function controllerGrantDigest(controlIdentity: string): string {
+  return evidenceDigest({ controller: controlIdentity, grant: grantCanonicalString(CONTROLLER_GRANT) });
+}
+
+/** The supervisor's own (observer) authority in a probe attempt. */
+const SUPERVISOR_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
 
 /** What the factory needs from the trusted composition. */
 export interface ProbeSessionFactoryOptions {
@@ -76,6 +98,8 @@ interface Leased {
   readonly opId: string;
   readonly attemptId: string;
   readonly checkout: string;
+  /** The worker's OWN grant (see `probeWorkerGrant`). */
+  readonly grant: Grant;
 }
 
 /**
@@ -99,6 +123,17 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           ? { opened: false, state: "unsupported", prerequisites, reason: resolved.reason }
           : { opened: false, state: "failed", reason: resolved.reason };
       }
+      // The requested subject is bound to the EXACT configured adapter, its selected route
+      // and that route's executable BEFORE either worker is leased (review B4): a subject
+      // naming another mode, route or adapter version than the one the trusted resolver
+      // selected for this adapter is refused, so a handoff can never attest a route the
+      // configured adapter did not resolve (or another route's executable).
+      if (request.subject.mode !== resolved.route || request.route !== resolved.route ||
+          request.subject.adapterVersion !== driver.version) {
+        return { opened: false, state: "failed",
+          reason: `the probe subject (route ${request.subject.mode}, adapter ${request.subject.adapterVersion}) does not match ` +
+            `the configured ${request.driverId} adapter's selected route ${resolved.route} (adapter ${driver.version})` };
+      }
       const attemptId = "probe-" + randomUUID();
       const base = baseOf(options.repoDir);
       const deadlineAt = Date.now() + 60 * 60 * 1000;
@@ -107,7 +142,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         let released = true;
         for (const worker of leased) {
           const witness = await observeIssuedFence(worker.confinement.fenceSource, worker.confinement.spawn.assignment,
-            worker.checkout, grantCanonicalString(PROBE_GRANT)).catch(() => undefined);
+            worker.checkout, grantCanonicalString(worker.grant)).catch(() => undefined);
           if (!witness) released = false;
         }
         return released;
@@ -117,6 +152,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         const opId = `${runId}-held`;
         const workerAttempt = `${opId}-a1`;
         const stepId = "probe";
+        const grant = probeWorkerGrant(side, workerAttempt);
         mkdirSync(path.join(registryRoot(options.workRoot), runId), { recursive: true });
         const checkout = path.join(options.workRoot, "worktrees", runId);
         mkdirSync(checkout, { recursive: true });
@@ -124,7 +160,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           return { opened: false, state: "failed", reason: "the probe checkout must resolve inside the external work root" };
         }
         const workerId = `afw-probe-${attemptId}-${side}`;
-        const owner: BrokerAuthority = { workerId, runId, stepId, attemptId: workerAttempt, grant: PROBE_GRANT };
+        const owner: BrokerAuthority = { workerId, runId, stepId, attemptId: workerAttempt, grant };
         let broker: PerWorkerBrokerEndpoint<BrokerAuthority>;
         try {
           broker = new PerWorkerBrokerEndpoint<BrokerAuthority>({ authority: owner, callbacks: ["agent", "question", "result-tool"] },
@@ -137,9 +173,9 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         let outcome: LaunchOutcome;
         try {
           outcome = await options.launcher.establish({
-            workerId, assignment, stepId, broker, challenge: request.challenge, route: request.subject.mode,
+            workerId, assignment, stepId, broker, challenge: request.challenge, route: resolved.route,
             executable: resolved.executable, executableRevision: resolved.executableRevision, outputSource: "text",
-            config: { grant: PROBE_GRANT, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker",
+            config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker",
               jobObject: `afw-probe-job-${side}` },
           });
         } catch (err) {
@@ -158,10 +194,10 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         }
         const dispatch = {
           opId, callIdentity: "call-0", runId, stepId, attemptId: workerAttempt, prompt: "", model: request.subject.model ?? "default",
-          effort: "default", grant: PROBE_GRANT, worktree: { path: checkout, baseCommit: base, owner: runId, branch: assignment.branch },
+          effort: "default", grant, worktree: { path: checkout, baseCommit: base, owner: runId, branch: assignment.branch },
           interaction: "autonomous", timeoutMs: 60_000, attachments: [], options: {}, confinement: outcome.spawn,
         } as unknown as DispatchRequest;
-        leased.push({ confinement: outcome, broker, request: dispatch, runId, opId, attemptId: workerAttempt, checkout });
+        leased.push({ confinement: outcome, broker, request: dispatch, runId, opId, attemptId: workerAttempt, checkout, grant });
       }
       const issuances = leased.map((worker) => launcherIssuanceOf(worker.confinement));
       if (issuances.some((view) => !view)) {
@@ -193,7 +229,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           runId: issuance.assignment.runId,
           heldOperation: issuance.assignment.opId,
           controlIdentity: `run-owner:${issuance.assignment.runId}`,
-          controlGrantDigest: issuance.grantDigest,
+          controlGrantDigest: controllerGrantDigest(`run-owner:${issuance.assignment.runId}`),
           attemptId: issuance.assignment.attemptId,
         };
       }) as unknown as readonly [ProbeAttemptWorker, ProbeAttemptWorker];
@@ -207,11 +243,11 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
       const driverContext: DriverContext = {
         hostOS: subject.hostOS, workRoot: options.workRoot, policy: subject.policy, model: subject.model,
         harness: subject.harness, harnessVersion: subject.harnessVersion,
-        broker: new GrantCheckedBroker(first.broker, PROBE_GRANT), signal: abort.signal, probeRevision: request.revision,
+        broker: new GrantCheckedBroker(first.broker, first.grant), signal: abort.signal, probeRevision: request.revision,
         ...(routeIdentity ? { fallbackAuthorization: {
           peer: routeIdentity.peer, credentialSource: routeIdentity.credentialSource, billingPrincipal: routeIdentity.billingPrincipal,
           runId: first.runId, stepId: first.request.stepId, attemptId: first.attemptId, opId: first.opId, launch: "os-process" as const,
-          grant: PROBE_GRANT,
+          grant: first.grant,
         } } : {}),
       };
       let state: "established" | "closed" = "established";
@@ -238,7 +274,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         attempt = bindProbeAttemptDispatch({
           attemptId, request, configurationDigest: probeConfigurationDigestOf(views.map((view) => view.issuance)),
           driver, driverContext, lifecycle,
-          observer: { workerIdentity: "afw-supervisor", grantDigest: evidenceDigest(grantCanonicalString(PROBE_GRANT)) },
+          observer: { workerIdentity: "afw-supervisor", grantDigest: evidenceDigest(grantCanonicalString(SUPERVISOR_GRANT)) },
           runStore: workRootRelative(registryRoot(options.workRoot)) ?? "runs",
           workers, authorizedControls: [...request.controls], launcher: { kind: "production", revision: LAUNCHER_REVISION },
         });

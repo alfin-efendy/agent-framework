@@ -31,7 +31,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, writeFileSync } from "node:f
 import * as path from "node:path";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import { isProvisioningItemId } from "@afw/schemas";
-import type { ProvisioningItemId } from "@afw/schemas";
+import type { ProbeReport, ProvisioningItemId } from "@afw/schemas";
 import { ControlError } from "../contracts/control-error.ts";
 import type { BackendHandle } from "../contracts/backend-handle.ts";
 import type {
@@ -54,6 +54,43 @@ export interface ConfinedRouteRequirements {
   readonly paid?: boolean;
   /** The route-level provisioning items the route needs (e.g. `route.acp-generic.peer`). */
   readonly routeItems?: readonly ProvisioningItemId[];
+  /**
+   * The tools the route's peer requires to operate (spec 7.6, F43 "a fallback requiring
+   * it"): a route (typically a named fallback peer) that cannot run without a tool. Every
+   * named tool must be carried by the STEP grant (allowed and not denied); otherwise the
+   * route is refused before any worker is established or dispatched.
+   */
+  readonly tools?: readonly string[];
+}
+
+/**
+ * A route's VERIFIED provider-recovery evidence (spec 3.1, F41): the GATE-2 capability
+ * record and its linked probe report for the exact selected route, and the subject and
+ * revision they must verify against. Operator-supplied (from the W6-PROBE records) with
+ * the route's other probe evidence; never from a request.
+ */
+export interface RouteRecoveryEvidence {
+  readonly record: unknown;
+  readonly report: unknown;
+  readonly expected: { readonly subject: Extract<ProbeReport, { outcome: "exercised" }>["subject"]; readonly revision: string };
+}
+
+/** The operator's per-route probe evidence (see `ConfinedWorkerLauncher.evidence`). */
+export type ConfinedRouteEvidence = Pick<DriverContext, "harness" | "harnessVersion" | "probeRevision" | "observed"> & {
+  /** The route's verified provider-recovery evidence (F41); absent until the route is probed. */
+  readonly recovery?: RouteRecoveryEvidence;
+};
+
+/** The driver-context part of the route evidence (the recovery evidence never enters a driver context). */
+function contextEvidence(evidence: ConfinedRouteEvidence | undefined): Pick<DriverContext, "harness" | "harnessVersion" | "probeRevision" | "observed"> {
+  if (!evidence) return {};
+  const { recovery: _recovery, ...rest } = evidence;
+  return rest;
+}
+
+/** The required tools the step grant does not carry (allowed and not denied). */
+export function missingRouteTools(requires: ConfinedRouteRequirements | undefined, grant: Grant): string[] {
+  return [...new Set(requires?.tools ?? [])].filter((tool) => !grant.tools.allow.includes(tool) || grant.tools.deny.includes(tool));
 }
 
 /** The trusted resolution of one `os-process` driver's selected route. */
@@ -99,9 +136,11 @@ export interface ConfinedWorkerLauncher {
    * harness, its version, the probe revision and the observed rung selection. It is
    * merged into the pre-dispatch and dispatch contexts, so a structured writer's rung
    * and the dispatch's settings must match what the route was observed to do. Absent,
-   * an evidence-bound structured route attests nothing (refused before dispatch).
+   * an evidence-bound structured route attests nothing (refused before dispatch). Its
+   * optional `recovery` (the route's capability record and probe report) drives the
+   * provider-acceptance recovery plan of each dispatch (F41); it never enters a context.
    */
-  evidence?(driver: AgentDriver, route: string): Pick<DriverContext, "harness" | "harnessVersion" | "probeRevision" | "observed"> | undefined;
+  evidence?(driver: AgentDriver, route: string): ConfinedRouteEvidence | undefined;
 }
 
 /**
@@ -114,7 +153,20 @@ export function confinedPreContext(launch: ConfinedWorkerLauncher, driver: Agent
   const resolved = launch.route(driver, request);
   const route = resolved && !("unavailable" in resolved) ? resolved.route : undefined;
   const evidence = route ? launch.evidence?.(driver, route) : undefined;
-  return { hostOS: base.hostOS, workRoot: base.workRoot, policy: "dispatch", model: request.model, ...(evidence ?? {}) };
+  return { hostOS: base.hostOS, workRoot: base.workRoot, policy: "dispatch", model: request.model, ...contextEvidence(evidence) };
+}
+
+/**
+ * The selected route of a confined dispatch and its operator-supplied recovery evidence
+ * (F41), resolved through the same trusted resolver the establishment uses. `undefined`
+ * when the route does not resolve (the establishment then refuses it).
+ */
+export function confinedRouteOf(launch: ConfinedWorkerLauncher, driver: AgentDriver, request: DispatchRequest):
+    { readonly route: string; readonly recovery?: RouteRecoveryEvidence } | undefined {
+  const resolved = launch.route(driver, request);
+  if (!resolved || "unavailable" in resolved) return undefined;
+  const recovery = launch.evidence?.(driver, resolved.route)?.recovery;
+  return { route: resolved.route, ...(recovery ? { recovery } : {}) };
 }
 
 /** The established confined attempt the dispatch path drives. */
@@ -263,6 +315,20 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
       `the route of driver "${driver.id}" did not resolve to an executable name and a binary content digest`,
       "resolve the executable by name and pin the content digest of the resolved binary", { state: "failed", driver: driver.id }) };
   }
+  // A route whose requirement names a tool the STEP grant does not carry is refused here,
+  // before any broker, worker or dispatch exists (spec 7.6, F43 "a fallback requiring
+  // it"): a named fallback peer (one bound by a fallback authorization) is refused
+  // `fallback-tool-denied`, any other route `route-tool-denied`. The grant is the
+  // receiver-derived step grant, so a narrowed resume that removed the tool refuses it.
+  const missingTools = missingRouteTools(resolved.requires, stepGrant);
+  if (missingTools.length > 0) {
+    const fallback = driver.routeIdentity !== undefined;
+    return { established: false, error: refusal(fallback ? "fallback-tool-denied" : "route-tool-denied",
+      `the ${fallback ? "fallback " : ""}route ${resolved.route} of driver "${driver.id}" requires ${missingTools.join(", ")}, ` +
+        "which the step grant does not carry",
+      "grant the required tool to the step, or select a route that does not require it",
+      { route: resolved.route, driver: driver.id, fallback, tools: missingTools }) };
+  }
   const workerId = workerIdOf(request.attemptId);
   const owner: BrokerAuthority = {
     workerId, runId: request.runId, stepId: request.stepId, attemptId: request.attemptId, grant: stepGrant,
@@ -298,10 +364,22 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
     return { established: false, error: launchRefusal(outcome, resolved.route, resolved.requires) };
   }
   const confinement = outcome;
-  // A launcher that does not present a verified OS confinement is never accepted.
-  if (confinement.boundary.confinement !== "os-enforced" || confinement.spawn.osEnforced !== true ||
-      confinement.spawn.route !== resolved.route || confinement.spawn.executableRevision !== resolved.executableRevision ||
-      grantCanonicalString(stepGrant) !== confinement.spawn.grantCanonical) {
+  // A launcher that does not present a verified OS confinement is never accepted, and the
+  // COMPLETE issued binding is confirmed before any dispatch (review M1): the route, the
+  // executable name and its binary digest, the grant, the step, the exact durable
+  // assignment, the checkout and the per-worker broker as the only egress destination.
+  const spawn = confinement.spawn as typeof confinement.spawn & {
+    readonly executable?: string; readonly stepId?: string; readonly checkout?: string; readonly assignment?: OperationAssignment;
+  };
+  if (confinement.boundary.confinement !== "os-enforced" || spawn.osEnforced !== true ||
+      spawn.route !== resolved.route || spawn.executableRevision !== resolved.executableRevision ||
+      spawn.executable !== resolved.executable || spawn.stepId !== request.stepId ||
+      typeof spawn.checkout !== "string" || path.resolve(spawn.checkout) !== path.resolve(request.worktree.path) ||
+      !spawn.assignment || spawn.assignment.runId !== assignment.runId || spawn.assignment.opId !== assignment.opId ||
+      spawn.assignment.attemptId !== assignment.attemptId || spawn.assignment.inputDigest !== assignment.inputDigest ||
+      spawn.egress.allow.length !== 1 || spawn.egress.allow[0] !== broker.endpoint ||
+      grantCanonicalString(stepGrant) !== spawn.grantCanonical) {
+    try { broker.close(); } catch { /* the launcher claimed it */ }
     return { established: false, error: refusal("execution-boundary-failed",
       "the launcher returned an establishment that does not bind this route, binary and grant",
       "inspect the launcher; a mismatched establishment is never dispatched", { state: "failed", route: resolved.route }) };
@@ -310,7 +388,7 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
   const routeIdentity = driver.routeIdentity;
   const evidence = launch.evidence?.(driver, resolved.route);
   const context: DriverContext = {
-    hostOS: input.hostOS, workRoot: input.workRoot, policy: "dispatch", model: request.model, ...(evidence ?? {}),
+    hostOS: input.hostOS, workRoot: input.workRoot, policy: "dispatch", model: request.model, ...contextEvidence(evidence),
     broker: new GrantCheckedBroker(broker, stepGrant), signal: abort.signal,
     onBackendHandle: (handle) => recordHandle(input.runDir, request.opId, request.attemptId, handle),
     ...(input.redactor ? { redactor: input.redactor } : {}),

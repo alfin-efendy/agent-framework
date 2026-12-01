@@ -8,10 +8,14 @@
 //   2. captureCandidate — at successful completion, after the worker is fenced,
 //      capture the entire final checkout delta against the expected base into one
 //      immutable, single-parent candidate under a private quarantine ref; the
-//      assigned branch still points at its base.
+//      assigned branch still points at its base. The WHOLE delta is captured,
+//      out-of-scope paths included (an unexpected in-checkout file is captured, not
+//      skipped), so the scope decision is made on the exact candidate in step 3.
 //   3. verifyCandidate — apply section 7.4 to that exact object; on pass fsync a
-//      receipt, on failure fsync a denial. A failing checker cannot produce a
-//      receipt (the schema forbids a non-pass outcome).
+//      receipt, on failure fsync a denial. An unexpected file denies the whole
+//      candidate as `scope-denied` with its candidate id and violating paths; the
+//      candidate stays quarantined and is never promoted. A failing checker cannot
+//      produce a receipt (the schema forbids a non-pass outcome).
 //   4. publish — CAS-advance the assigned ref from the expected base to the
 //      receipt's exact commit id, then fsync the publication record.
 //   5. merge — an explicit merge of an authorized set of published, passing
@@ -173,7 +177,13 @@ export class SupervisorCommitService implements CommitService {
       if (git(this.repository, ["show-ref", "--verify", "--hash", ref]).code === 0) {
         throw new Error("Quarantine ref has no durable payload checkpoint");
       }
-      const treeResult = captureTree(this.repository, dispatch.worktree.path, assignment, journal);
+      // Capture the ENTIRE fenced delta (spec 7.3 step 2), out-of-scope paths included:
+      // an unexpected in-checkout file becomes part of the one immutable candidate, and
+      // step 3 denies that whole candidate as `scope-denied` on its full diff, recording
+      // the candidate id and the violating paths (spec 7.4, F48). Only content that can
+      // never be a candidate (a nested `.git`, a special file, credential-bearing bytes)
+      // is still refused before any candidate exists.
+      const treeResult = captureTree(this.repository, dispatch.worktree.path, assignment, journal, true);
       const settlement = { ...binding, kind: "settle", outputSource: dispatch.outputSource,
         settlementOrder: rows.filter(row => row.kind === "settle").length, usage: completion.usage ?? {} };
       if ("reason" in treeResult) {
@@ -272,9 +282,16 @@ export class SupervisorCommitService implements CommitService {
     for (const commit of commits) {
       const receipt = rows.find((row): row is Extract<JournalRecord, { kind: "receipt"; format: "afw-journal/phase-1" }> =>
         row.kind === "receipt" && "format" in row && row.candidateId === commit);
-      const publication = rows.some(row => row.kind === "publication" && "format" in row && row.candidateId === commit);
+      const publication = rows.find((row): row is Extract<JournalRecord, { kind: "publication"; format: "afw-journal/phase-1" }> =>
+        row.kind === "publication" && "format" in row && row.candidateId === commit);
       if (!receipt) return unverified(`No passing receipt for commit ${commit}`);
       if (!publication) return unverified(`No durable publication for commit ${commit}`);
+      // Verified-set membership is re-established UNDER the merge lock (review N2): the
+      // assigned ref must still equal the published commit, so a ref moved after the
+      // selection was taken can never be merged.
+      if (assignedRefTip(this.repository, publication.branch) !== commit) {
+        return unverified(`The assigned ref of commit ${commit} no longer equals its publication`);
+      }
       if (receipt.expectedBase !== integrationBase) return unverified(`Commit ${commit} was verified against a different base`);
       // The immutable object must still match its receipt (single parent + full diff).
       const identity = git(this.repository, ["show", "-s", "--format=%T %P", commit, "--"]);

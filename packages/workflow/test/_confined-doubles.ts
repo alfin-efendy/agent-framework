@@ -50,8 +50,9 @@ const bootstrapRunner = {
   },
 };
 
-const idle = (): ConfinedProcess => ({
-  stdout: (async function* () {})(), stdin: { async write() {}, async end() {} }, exited: Promise.resolve(0), async cancel() {},
+const idle = (text = ""): ConfinedProcess => ({
+  stdout: (async function* () { if (text) yield new TextEncoder().encode(text); })(),
+  stdin: { async write() {}, async end() {} }, exited: Promise.resolve(0), async cancel() {},
 });
 
 const key = (a: { runId: string; opId: string; attemptId: string }) => `${a.runId}\n${a.opId}\n${a.attemptId}`;
@@ -80,6 +81,8 @@ export function confinedLauncher(options: {
    * principal twice.
    */
   readonly principal?: (account: string) => string;
+  /** The bytes a confined child writes to stdout (a scripted harness wire; default none). */
+  readonly childStdout?: (descriptor: EffectiveLaunchDescriptor, args: readonly string[]) => string;
 } = {}): ConfinedLauncherFixture {
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
   const leaseRoot = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "confined-lease-"));
@@ -109,7 +112,7 @@ export function confinedLauncher(options: {
     async open(descriptor, args) {
       opened.push({ descriptor, args: [...args] });
       created.set(key(descriptor.assignment), descriptor);
-      return idle();
+      return idle(options.childStdout?.(descriptor, args) ?? "");
     },
     async bootstrap() { return idle(); },
     async finishBootstrap() { return true; },

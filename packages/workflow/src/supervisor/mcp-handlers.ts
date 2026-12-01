@@ -293,12 +293,16 @@ export function createSupervisorMcpFamily(
   return createWorkflowMcpRegistration({ supervisor, projectPolicy, ...(options.readerGrant ? { readerGrant: options.readerGrant } : {}) });
 }
 
-/** The live reader grant of one request, or undefined when the composition binds none. */
+/**
+ * The live reader grant of one request (plan 1.1 item 9b; review B2). EVERY status,
+ * progress and result delivery is authorized against it. A composition that binds no
+ * resolver, or a connection with no live grant, fails CLOSED to the read-only default —
+ * a direct mount never skips the reader check.
+ */
 function liveReader(
   supervisor: Supervisor, resolve: SupervisorMcpFamilyOptions["readerGrant"], request: SupervisorHandlerRequest,
-): { readonly liveReaderGrant: () => Grant } | Record<string, never> {
-  if (!resolve) return {};
-  return { liveReaderGrant: () => resolve(request) ?? supervisor.resolvedGrantFallback() };
+): { readonly liveReaderGrant: () => Grant } {
+  return { liveReaderGrant: () => resolve?.(request) ?? supervisor.resolvedGrantFallback() };
 }
 
 type ForwardWorkflow = (

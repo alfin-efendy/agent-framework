@@ -328,6 +328,22 @@ export class WriterDeadlines {
   }
 
   /**
+   * Restore, on resume, the fresh checkout a run's recorded dispatch was re-homed into
+   * (spec 6.6; plan 1.1 item 8 (ii)). The run checkout it replaced was tainted when the
+   * op was dispatched, so it is marked tainted again and the recorded fresh checkout
+   * becomes the run's current one: later work continues there, never in the tainted
+   * checkout, and the fresh checkout is retired at run end like one cut live.
+   */
+  restoreFresh(runId: string, main: WorktreeBinding, fresh: WorktreeBinding): void {
+    if (fresh.path === main.path || fresh.baseCommit !== main.baseCommit || fresh.owner !== main.owner) return;
+    this.taint(runId, main.path, main);
+    const run = this.checkouts.get(runId)!;
+    if (run.tainted.has(fresh.path)) return;
+    if (!run.fresh.includes(fresh.path)) run.fresh.push(fresh.path);
+    run.current = { path: fresh.path, baseCommit: fresh.baseCommit, owner: fresh.owner };
+  }
+
+  /**
    * Revoke a live writer attempt under its commit-journal run lock (spec 6.6, 7.3).
    * A timeout is recorded only once the durable deadline has passed. If publication
    * already won the lock the revocation is refused and the published effect stands.

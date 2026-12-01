@@ -26,10 +26,30 @@ import type { Budget } from "@afw/schemas";
 import { BudgetState } from "@afw/schemas";
 import { SharedAdmissionAuthority } from "../contracts/budget-authority.ts";
 import type {
-  AdmissionAuthority, AdmissionDecision, AdmissionOptions, AdmissionRequest,
+  AdmissionAuthority, AdmissionDecision, AdmissionOptions, AdmissionRequest, AdmissionStore,
   BudgetMode, BudgetObservation, BudgetOperation,
 } from "../contracts/admission.ts";
 import { BudgetRefusalError } from "./errors.ts";
+
+/**
+ * The ledger's durable adapter over the injected observation store (spec 6.4, 6.6). A
+ * script-visible `spent()` / `remaining()` read recorded while a run is bound is
+ * persisted with that run in its observation (`readObservation.runId`), so a replay
+ * cursor matches the read to the same run on a shared turn tape. The shared authority
+ * folds the read into its in-memory state unchanged: the reading run never changes a
+ * balance, only the durable attribution. Every other observation passes through as is.
+ */
+class RunBoundReadStore implements AdmissionStore {
+  reader: string | undefined;
+  constructor(private readonly inner: AdmissionStore) {}
+  read(binding: Pick<AdmissionOptions, "identity" | "mode" | "total">): readonly BudgetObservation[] {
+    return this.inner.read(binding);
+  }
+  append(identity: string, expectedLength: number, event: BudgetObservation): void {
+    this.inner.append(identity, expectedLength,
+      event.kind === "read" && this.reader !== undefined ? { ...event, runId: this.reader } : event);
+  }
+}
 
 /** A non-recording projection of the ledger for the run report and status card (spec 6.2, 9.2). */
 export interface BudgetReport {
@@ -48,11 +68,13 @@ export class BudgetLedger implements AdmissionAuthority {
   readonly mode: BudgetMode;
   readonly total: number | null;
   private readonly authority: SharedAdmissionAuthority;
+  private readonly reads: RunBoundReadStore;
 
   constructor(private readonly options: AdmissionOptions) {
     this.mode = options.mode;
     this.total = options.total;
-    this.authority = new SharedAdmissionAuthority(options, true);
+    this.reads = new RunBoundReadStore(options.store);
+    this.authority = new SharedAdmissionAuthority({ ...options, store: this.reads }, true);
   }
 
   // --- AdmissionAuthority, delegated to the wave-1 shared authority ---
@@ -63,11 +85,39 @@ export class BudgetLedger implements AdmissionAuthority {
   faultSource(source: string): string { return this.authority.faultSource(source); }
   release(op: BudgetOperation): void { this.authority.release(op); }
 
-  /** The script-visible accounted spend; records an ordered read, throws on fault (spec 6.3, 6.4). */
-  spent(): number { return this.authority.spent(); }
+  /**
+   * The script-visible accounted spend; records an ordered read, throws on fault (spec
+   * 6.3, 6.4). With `runId` the durable read observation names the reading run.
+   */
+  spent(runId?: string): number {
+    return runId === undefined ? this.authority.spent() : this.readsBoundTo(runId, () => this.authority.spent());
+  }
 
-  /** The script-visible balance; `Infinity` when there is no target; records a read, throws on fault. */
-  remaining(): number { return this.authority.remaining(); }
+  /**
+   * The script-visible balance; `Infinity` when there is no target; records a read,
+   * throws on fault. With `runId` the durable read observation names the reading run.
+   */
+  remaining(runId?: string): number {
+    return runId === undefined ? this.authority.remaining() : this.readsBoundTo(runId, () => this.authority.remaining());
+  }
+
+  /**
+   * Run `read` with every script-visible read it records on this ledger bound to
+   * `runId` (spec 6.4, 6.6): a replay cursor that hands a read off to the live ledger
+   * records it as the same run's read. Synchronous, so no other run's read interleaves;
+   * a nested binding to a different run is refused rather than misattributed.
+   */
+  readsBoundTo<T>(runId: string, read: () => T): T {
+    if (typeof runId !== "string" || runId.trim() === "") throw new Error("A run-bound budget read requires the reading run");
+    const outer = this.reads.reader;
+    if (outer !== undefined && outer !== runId) throw new Error("A budget read is already bound to another run");
+    this.reads.reader = runId;
+    try {
+      return read();
+    } finally {
+      this.reads.reader = outer;
+    }
+  }
 
   // --- Script-facing admission and runtime accounting ---
 
