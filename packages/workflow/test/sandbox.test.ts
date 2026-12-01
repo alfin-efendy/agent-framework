@@ -473,8 +473,8 @@ describe("sandbox: the cross-model `peer` option (spec 6.1, 11)", () => {
   test("a well-formed peer label is admitted verbatim: carried on the call and in its options (journaled, hashed)", async () => {
     const { host, dispatched } = makeHost();
     const r = await runSandbox(
-      "async function run(args){ return await agent('p', { profile: 'producer', peer: args.reviewer }); }",
-      { reviewer: "reviewer-label" },
+      "async function run(){ return await agent('p', { profile: 'producer', peer: 'reviewer-label' }); }",
+      null,
       host,
     );
     expect(r.failed).toBe(false);
@@ -490,9 +490,11 @@ describe("sandbox: the cross-model `peer` option (spec 6.1, 11)", () => {
 
   for (const [label, value] of [
     ["an empty label", ""], ["a label with whitespace", "two words"], ["a number", 7], ["an object", { label: "x" }],
-    ["null", null], ["a label longer than 128 characters", "x".repeat(129)],
+    ["null", null], ["a label longer than 128 characters", "x".repeat(129)], ["a well-formed label", "reviewer-label"],
   ] as const) {
-    test(`a malformed peer (${label}) from data is refused at the call site, before admission (zero dispatch)`, async () => {
+    test(`a peer read from data (${label}) is refused before evaluation: zero admission, zero dispatch`, async () => {
+      // A peer from data cannot be proven before evaluation, whatever its value; the
+      // call-site check (`INVALID_PEER_MESSAGE`) stays behind it as defence in depth.
       let admitted = 0;
       const { host, dispatched } = makeHost();
       const admit = host.admit.bind(host);
@@ -503,12 +505,13 @@ describe("sandbox: the cross-model `peer` option (spec 6.1, 11)", () => {
         host,
       );
       expect(r.failed).toBe(true);
-      expect(r.error).toContain("invalid cross-model peer");
+      expect(r.preflightFailed).toBe(true);
+      expect(r.error).toContain("single string literal label");
       expect([admitted, dispatched.length]).toEqual([0, 0]);
     });
   }
 
-  test("an earlier valid call still dispatches; the malformed peer stops the script at its own call site", async () => {
+  test("a peer from data reached only after an earlier valid call rejects the whole module: even the first call never dispatches", async () => {
     const { host, dispatched } = makeHost();
     const r = await runSandbox(
       "async function run(args){ await agent('first', { profile: 'a', peer: 'b' }); return await agent('second', { profile: 'a', peer: args.bad }); }",
@@ -516,6 +519,52 @@ describe("sandbox: the cross-model `peer` option (spec 6.1, 11)", () => {
       host,
     );
     expect(r.failed).toBe(true);
-    expect(dispatched.map((call) => call.prompt)).toEqual(["first"]);
+    expect(r.preflightFailed).toBe(true);
+    expect(dispatched).toEqual([]);
+  });
+
+  // Each form a peer could arrive through unprovably (GUIDE.md "Writing agent() options"),
+  // placed AFTER a valid first call: the module is refused before evaluation, so the first
+  // call is never admitted or dispatched.
+  for (const [label, options] of [
+    ["a wrapped options literal", "({ profile: 'a', peer: 'reviewer' })"],
+    ["a wrapped peer literal", "{ profile: 'a', peer: ('reviewer') }"],
+    ["a conditional peer literal", "{ profile: 'a', peer: args.x ? 'reviewer' : 'sibling' }"],
+    ["a conditional options choice carrying a peer", "args.x ? { profile: 'a', peer: 'reviewer' } : { profile: 'a' }"],
+    ["an indirect computed key", "{ profile: 'a', [args.k]: 'reviewer' }"],
+    ["a duplicate declaration through a spread", "{ profile: 'a', ...{ peer: 'sibling' }, peer: 'reviewer' }"],
+    ["a spread carrying a peer", "{ profile: 'a', ...{ peer: 'reviewer' } }"],
+    ["a spread of data carrying a peer", "{ profile: 'a', ...args.extra }"],
+    ["options passed by reference", "args.options"],
+  ] as const) {
+    test(`${label} is refused before evaluation with zero admission and zero dispatch`, async () => {
+      let admitted = 0;
+      const { host, dispatched } = makeHost();
+      const admit = host.admit.bind(host);
+      host.admit = (call) => { admitted += 1; admit(call); };
+      const r = await runSandbox(
+        `async function run(args){ await agent('first', { profile: 'a', peer: 'reviewer' }); return await agent('second', ${options}); }`,
+        { x: true, k: "peer", extra: { peer: "reviewer" }, options: { profile: "a", peer: "reviewer" } },
+        host,
+      );
+      expect(r.failed).toBe(true);
+      expect(r.preflightFailed).toBe(true);
+      expect([admitted, dispatched.length]).toEqual([0, 0]);
+    });
+  }
+
+  test("the supported forms still run: a conditional choice without a peer and a spread of an inline literal", async () => {
+    const { host, dispatched } = makeHost();
+    const r = await runSandbox(
+      "async function run(args){ await agent('first', args.x ? { profile: 'a' } : { profile: 'b' }); " +
+        "return await agent('second', { ...{ timeoutMs: 5 }, profile: 'a', peer: 'reviewer' }); }",
+      { x: true },
+      host,
+    );
+    expect(r.failed).toBe(false);
+    expect(dispatched.map((call) => [call.prompt, call.opts["profile"], call.peer ?? null])).toEqual([
+      ["first", "a", null], ["second", "a", "reviewer"],
+    ]);
+    expect(dispatched[1]!.opts["timeoutMs"]).toBe(5);
   });
 });

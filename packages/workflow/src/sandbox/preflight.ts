@@ -16,11 +16,17 @@
 //      `Math.random`, timers, `performance.now`, host randomness/IO) is rejected
 //      before evaluation (fixtures F8, F35).
 //
-// The same walk also checks a cross-model `peer` written in an `agent()` options
-// literal (spec 11): a malformed or non-string literal, a label assembled at runtime
-// (concatenation or a template), an accessor or method, a computed key or a repeated
-// `peer` is rejected before evaluation; a value reference is validated by the sandbox
-// at the call site, before admission.
+// The same walk also checks every `agent()` call's options against the SUPPORTED
+// OPTION FORMS (spec 11; documented for authors in plugins/afw/workflows/GUIDE.md,
+// "Writing agent() options"), so every cross-model `peer` a call can declare is proven
+// before evaluation: a `peer` is one string literal holding a routing label, declared
+// once in a plain options literal written directly as the second argument. Options a
+// peer could arrive through unprovably (a reference or computed value, a spread of
+// anything but an inline literal, a computed key, an accessor, a `__proto__` key, a
+// spread argument) and every other `peer` form (a reference, a label assembled at
+// runtime, a wrapped or conditional literal, a repeated peer, or one inside a spread
+// or a conditional options choice) are rejected before evaluation.
+// The sandbox still validates the admitted label at the call site (defence in depth).
 //
 // The preflight resolves lexical bindings throughout the module, including
 // deferred functions. It permits local bindings, the documented script API and
@@ -349,40 +355,108 @@ export function preflightScript(source: string): PreflightResult {
     }
   };
 
-  // The cross-model `peer` option (spec 11): written in the source, it must be a whole
-  // routing label — a well-formed string literal, or a value reference (a binding,
-  // argument, member or call result) the sandbox validates at the call site. A
-  // non-string or malformed literal, a label ASSEMBLED by concatenation or a template,
-  // an accessor/method, a computed key or a repeated `peer` is rejected here, before the
-  // module is evaluated, so no earlier call can have dispatched.
-  const checkPeerOption = (options: ts.ObjectLiteralExpression): void => {
+  // The SUPPORTED `agent()` OPTION FORMS (spec 11; GUIDE.md "Writing agent() options").
+  // Every cross-model `peer` a call can declare must be proven here, before the module
+  // is evaluated, so no earlier call can have dispatched. The options argument is:
+  //   - absent; or
+  //   - a PLAIN OPTIONS LITERAL written directly as the second argument: every member a
+  //     data property (`key: value`) or a shorthand (`key`) whose key is written plainly
+  //     (a name, a string or a number), or a spread of an inline plain options literal
+  //     — no other spread, no computed key, accessor, method or `__proto__` key; or
+  //   - a conditional or parenthesised choice between plain options literals.
+  // A `peer` is declared at most once, directly in the plain options literal written as
+  // the second argument (never inside a spread, a conditional or parentheses, so it is
+  // never chosen or merged at runtime), as ONE string literal holding a routing label.
+  // Every other form is refused. Diagnostics name the restriction and never echo
+  // script text.
+  const checkAgentCall = (call: ts.CallExpression): void => {
+    if (call.arguments.some(ts.isSpreadElement)) {
+      fail("agent() arguments must be written directly, not passed through a spread: the options could carry a cross-model peer the preflight cannot prove (spec 11).");
+      return;
+    }
+    const options = call.arguments[1];
+    if (options === undefined) return;
+    if (ts.isObjectLiteralExpression(options)) {
+      checkOptionsLiteral(options, true);
+      return;
+    }
+    const choices: ts.ObjectLiteralExpression[] = [];
+    if (!collectOptionChoices(options, choices)) {
+      fail("agent() options must be a plain object literal written at the call site, not a value referenced or computed at runtime: it could carry a cross-model peer the preflight cannot prove (spec 11).");
+      return;
+    }
+    for (const choice of choices) checkOptionsLiteral(choice, false);
+  };
+
+  /** Check one plain options literal; `direct` when it is written directly as the agent() options. */
+  const checkOptionsLiteral = (options: ts.ObjectLiteralExpression, direct: boolean): void => {
     let declared = false;
-    for (const property of options.properties) {
-      if (ts.isSpreadAssignment(property)) continue; // a spread is data; the sandbox validates its result
-      const name = property.name;
-      const key = name === undefined ? undefined
-        : ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text
-          : ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined;
-      if (key !== "peer") continue;
-      if (name !== undefined && ts.isComputedPropertyName(name)) { fail("The cross-model peer must be a plain property, not a computed key (spec 11)."); return; }
-      if (declared) { fail("The cross-model peer is declared more than once (spec 11)."); return; }
-      declared = true;
-      if (ts.isShorthandPropertyAssignment(property)) continue; // a binding reference, validated at the call site
-      if (!ts.isPropertyAssignment(property)) { fail("The cross-model peer must be a data property, not an accessor or method (spec 11)."); return; }
-      let value: ts.Expression = property.initializer;
-      while (ts.isParenthesizedExpression(value)) value = value.expression;
-      if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) {
-        // The literal is never echoed: a preflight diagnostic carries no script text.
-        if (!isRoutingLabel(value.text)) fail("The cross-model peer is not a routing label (spec 11).");
-      } else if (ts.isTemplateExpression(value) || (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.PlusToken)) {
-        fail("The cross-model peer must be a whole routing label, not one assembled at runtime (spec 11).");
-      } else if (ts.isNumericLiteral(value) || ts.isBigIntLiteral(value) || ts.isPrefixUnaryExpression(value) ||
-          value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword ||
-          ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isRegularExpressionLiteral(value) ||
-          ts.isFunctionExpression(value) || ts.isArrowFunction(value) || ts.isClassExpression(value) ||
-          (ts.isIdentifier(value) && value.text === "undefined" && !resolves("undefined"))) {
-        fail("The cross-model peer must be a routing label string (spec 11).");
+    for (const member of options.properties) {
+      if (error !== undefined) return;
+      if (ts.isSpreadAssignment(member)) {
+        // Only an inline plain options literal (or a choice between them) may be spread:
+        // its members are visible here, and it may not carry the peer.
+        const spread: ts.ObjectLiteralExpression[] = [];
+        if (!collectOptionChoices(member.expression, spread)) {
+          fail("agent() options may spread only an inline plain options literal: a spread of a value referenced or computed at runtime could carry a cross-model peer the preflight cannot prove (spec 11).");
+          return;
+        }
+        for (const inner of spread) checkOptionsLiteral(inner, false);
+        continue;
       }
+      const name = member.name;
+      if (ts.isComputedPropertyName(name)) {
+        fail("agent() options must write every key plainly, not as a computed key: it could name a cross-model peer the preflight cannot prove (spec 11).");
+        return;
+      }
+      const key = ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : undefined;
+      if (key === undefined) {
+        fail("agent() options must write every key plainly, as a name, a string or a number (spec 11).");
+        return;
+      }
+      if (key === "__proto__") {
+        fail("agent() options must not name a __proto__ key: it could supply an inherited cross-model peer (spec 11).");
+        return;
+      }
+      if (!ts.isPropertyAssignment(member) && !ts.isShorthandPropertyAssignment(member)) {
+        fail(key === "peer"
+          ? "The cross-model peer must be a data property, not an accessor or method (spec 11)."
+          : "agent() options must be data properties, not accessors or methods (spec 11).");
+        return;
+      }
+      if (key !== "peer") continue;
+      if (!direct) {
+        fail("The cross-model peer must be declared in a plain options literal written directly as the agent() options, not inside a spread, a conditional or a parenthesised options expression (spec 11).");
+        return;
+      }
+      if (declared) {
+        fail("The cross-model peer is declared more than once (spec 11).");
+        return;
+      }
+      declared = true;
+      if (ts.isShorthandPropertyAssignment(member)) {
+        fail("The cross-model peer must be a single string literal label, not a binding reference resolved at runtime (spec 11).");
+        return;
+      }
+      checkPeerValue(member.initializer);
+    }
+  };
+
+  /** A `peer` value must be ONE string literal holding a routing label, written as is. */
+  const checkPeerValue = (value: ts.Expression): void => {
+    if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) {
+      // The literal is never echoed: a preflight diagnostic carries no script text.
+      if (!isRoutingLabel(value.text)) fail("The cross-model peer is not a routing label (spec 11).");
+    } else if (ts.isParenthesizedExpression(value)) {
+      fail("The cross-model peer must be a single string literal label written as is, not wrapped in parentheses (spec 11).");
+    } else if (ts.isConditionalExpression(value) || (ts.isBinaryExpression(value) && CHOICE_OPERATORS.has(value.operatorToken.kind))) {
+      fail("The cross-model peer must be a single string literal label, not one chosen by a condition at runtime (spec 11).");
+    } else if (ts.isTemplateExpression(value) || (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.PlusToken)) {
+      fail("The cross-model peer must be a whole routing label, not one assembled at runtime (spec 11).");
+    } else if (isNonStringLiteral(value)) {
+      fail("The cross-model peer must be a routing label string (spec 11).");
+    } else {
+      fail("The cross-model peer must be a single string literal label: a value referenced or computed at runtime cannot be proven before evaluation (spec 11).");
     }
   };
 
@@ -436,8 +510,7 @@ export function preflightScript(source: string): PreflightResult {
     if (ts.isPropertyAccessExpression(node)) checkMember(node);
     if (ts.isElementAccessExpression(node)) accesses.push(node);
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "agent" && !resolves("agent")) {
-      const options = node.arguments[1];
-      if (options !== undefined && ts.isObjectLiteralExpression(options)) checkPeerOption(options);
+      checkAgentCall(node);
     }
     if (ts.isNewExpression(node)) checkNew(node);
     if (node.kind === ts.SyntaxKind.ThisKeyword) fail("The implicit receiver is unavailable in a workflow.");
@@ -506,6 +579,37 @@ export function preflightScript(source: string): PreflightResult {
     }).outputText;
   }
   return { ok: true, meta, source: prepared };
+}
+
+/** Binary operators that choose between operands at runtime (a `peer` must not be chosen). */
+const CHOICE_OPERATORS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+]);
+
+/**
+ * Collect the plain options literals a conditional or parenthesised `agent()` options
+ * expression chooses between. False when any branch is not (a choice between) object
+ * literals — such options are refused.
+ */
+function collectOptionChoices(expr: ts.Expression, out: ts.ObjectLiteralExpression[]): boolean {
+  if (ts.isParenthesizedExpression(expr)) return collectOptionChoices(expr.expression, out);
+  if (ts.isConditionalExpression(expr)) {
+    return collectOptionChoices(expr.whenTrue, out) && collectOptionChoices(expr.whenFalse, out);
+  }
+  if (!ts.isObjectLiteralExpression(expr)) return false;
+  out.push(expr);
+  return true;
+}
+
+/** True for a literal (or literal-like value) that is not a string: never a routing label. */
+function isNonStringLiteral(value: ts.Expression): boolean {
+  return ts.isNumericLiteral(value) || ts.isBigIntLiteral(value) || ts.isPrefixUnaryExpression(value) ||
+    value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword ||
+    ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isRegularExpressionLiteral(value) ||
+    ts.isFunctionExpression(value) || ts.isArrowFunction(value) || ts.isClassExpression(value) ||
+    (ts.isIdentifier(value) && value.text === "undefined");
 }
 
 /** True when `node` is an object/array literal built only from literals. */

@@ -13,11 +13,13 @@ import {
 } from "../src/contracts/model-family.ts";
 import {
   createModelFamilyResolver, isObservedModelId, isRoutingLabel, TrustedModelFamilyResolver,
-  type TrustedModelRouting,
+  type TrustedModelRouting, type TrustedRouteLabel,
 } from "../src/routing/index.ts";
 
+const MODELS = { "model-a-1": "anthropic", "model-o-1": "openai", "model-g-1": "google", "free-model-x": "minimax" } as const;
+const PINS = { claude: "model-a-1", codex: "model-o-1", opencode: "free-model-x", agy: null } as const;
 const ROUTING: TrustedModelRouting = {
-  models: { "model-a-1": "anthropic", "model-o-1": "openai", "model-g-1": "google", "free-model-x": "minimax" },
+  models: MODELS,
   profiles: {
     producer: { model: "model-a-1" },
     reviewer: { model: "model-o-1" },
@@ -28,7 +30,7 @@ const ROUTING: TrustedModelRouting = {
     "unknown-model": { model: "model-unlisted" },
   },
   routes: { "review-route": { model: "model-g-1" } },
-  pinnedModels: { claude: "model-a-1", codex: "model-o-1", opencode: "free-model-x", agy: null },
+  pinnedModels: PINS,
 };
 
 describe("routing-label and observed-model grammars", () => {
@@ -94,6 +96,40 @@ describe("the trusted resolver maps labels and observed models over the closed v
     expect(() => new TrustedModelFamilyResolver({ profiles: { p: {} } })).toThrow("names no model, harness or family");
     expect(() => new TrustedModelFamilyResolver({ pinnedModels: { "not-a-harness": "m" } as never })).toThrow("not a harness id");
     expect(() => new TrustedModelFamilyResolver({ profiles: { p: { family: "nobody" as never } } })).toThrow("closed model-family vocabulary");
+  });
+
+  test("a nested entry is read from its OWN fields: an inherited or accessor field throws at construction", () => {
+    // Each field below would resolve if read through the prototype chain or a getter.
+    const inherited = Object.create({ model: "model-a-1" }) as TrustedRouteLabel;
+    expect(() => new TrustedModelFamilyResolver({ models: MODELS, profiles: { p: inherited } })).toThrow("inherits model");
+    const inheritedFamily = Object.assign(Object.create({ family: "openai" }), { model: "model-a-1" }) as TrustedRouteLabel;
+    expect(() => new TrustedModelFamilyResolver({ models: MODELS, routes: { r: inheritedFamily } })).toThrow("inherits family");
+    class EntryWithAccessor { get harness(): string { return "codex"; } }
+    expect(() => new TrustedModelFamilyResolver({ pinnedModels: PINS, profiles: { p: new EntryWithAccessor() } })).toThrow("inherits harness");
+    const ownAccessor = Object.defineProperty({}, "model", { get: () => "model-a-1", enumerable: true }) as TrustedRouteLabel;
+    expect(() => new TrustedModelFamilyResolver({ models: MODELS, profiles: { p: ownAccessor } })).toThrow("not an accessor");
+    // An inherited table or table row is malformed the same way.
+    const inheritedTables = Object.create({ profiles: { p: { model: "model-a-1" } } }) as TrustedModelRouting;
+    expect(() => new TrustedModelFamilyResolver(inheritedTables)).toThrow("inherits profiles");
+    const accessorRow = Object.defineProperty({}, "model-a-1", { get: () => "anthropic", enumerable: true }) as Record<string, "anthropic">;
+    expect(() => new TrustedModelFamilyResolver({ models: accessorRow })).toThrow("not an accessor");
+    // The control: the same entries written as own data fields resolve.
+    expect(createModelFamilyResolver({ models: MODELS, profiles: { p: { model: "model-a-1" } } }).familyOfLabel("p")).toBe("anthropic");
+  });
+
+  test("every identity source an entry supplies must agree: an explicit model never hides a dissenting harness pin", () => {
+    const pins = { claude: "model-a-1", codex: "model-o-1", agy: null } as const;
+    const models = { "model-a-1": "anthropic", "model-o-1": "openai", "model-o-2": "openai" } as const;
+    const dissent = createModelFamilyResolver({ models, pinnedModels: pins,
+      profiles: { p: { model: "model-a-1", harness: "codex" } }, routes: { r: { model: "model-o-1", harness: "claude", family: "openai" } } });
+    expect(dissent.familyOfLabel("p")).toBeUndefined(); // the model is anthropic, the harness pin openai
+    expect(dissent.familyOfLabel("r")).toBeUndefined(); // the declared family and model agree, the pin dissents
+    const agree = createModelFamilyResolver({ models, pinnedModels: pins,
+      profiles: { p: { model: "model-o-2", harness: "codex" }, unpinned: { model: "model-o-2", harness: "agy" }, bare: { harness: "agy" } } });
+    expect(agree.familyOfLabel("p")).toBe("openai"); // model and pin are both openai
+    expect(agree.familyOfLabel("unpinned")).toBe("openai"); // an unpinned harness supplies no identity to dissent with
+    expect(agree.familyOfLabel("bare")).toBeUndefined(); // ...and alone names no family
+    expect(admitCrossModelPair(dissent, "p", "r")).toEqual({ admitted: false, refusal: "missing-model-family" });
   });
 
   test("the resolver's tables are copied: mutating the input after construction changes nothing", () => {

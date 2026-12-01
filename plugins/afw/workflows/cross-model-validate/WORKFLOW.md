@@ -8,21 +8,25 @@ independent gates.
 ## Inputs (`args`)
 
 - `task` (string): the work to produce and validate.
-- `producer` `{ label }`: the producing role's capability/tier label.
-- `reviewer` `{ label }`: the reviewing role's capability/tier label.
 
-The workflow carries **no** family registry in its args. Labels are resolved to model
-families by the **trusted runtime** alone (its routing config), so neither the caller
-nor a worker can assert a family to fake cross-model independence. Labels and tiers are
-named; no concrete model version appears.
+The two roles are the fixed routing labels `producer` and `reviewer`, written as
+literals in the script. A cross-model `peer` must be one string-literal label the static
+preflight proves before the script is evaluated (spec sections 4.2 and 11; see "Writing
+`agent()` options" in `../GUIDE.md`), so the pair cannot come from `args`. The
+**trusted** routing configuration (the run's project profiles, the route table or a
+pinned model) decides which model answers to each label, so neither the caller nor a
+worker can redirect the pair or assert a family to fake cross-model independence. The
+workflow carries **no** family registry and reads no role from its args; any other
+`args` field is ignored. No concrete model version appears.
 
 ## Roles it fans out
 
-1. **Produce** — one call to the producer. It declares the reviewer as its cross-model
-   `peer`, so the trusted side can resolve both families and refuse a same-/missing-
-   family pair **before** this call dispatches.
-2. **Validate** — one call to the reviewer with the producer's checked evidence (only
-   when resolution and the observed producer identity pass).
+1. **Produce**: one call with `profile: 'producer'`. It declares `reviewer` as its
+   cross-model `peer`, so the trusted side can resolve both families and refuse a same-/
+   missing-family pair **before** this call dispatches.
+2. **Validate**: one call with `profile: 'reviewer'` (declaring `producer` as its
+   `peer`) and the producer's checked evidence, only when resolution and the observed
+   producer identity pass.
 
 ## Verification — two gates
 
@@ -80,9 +84,11 @@ families (bring-your-own credentials). It is required there and is not faked her
 }
 ```
 
-`refused` is true only for a pre-dispatch resolution refusal (its result carries only
-the labels, the reason and `accepted: false` — the trusted side refused before telling
-the workflow anything else). `reason` is present only when the result is not accepted;
+`producerLabel` and `reviewerLabel` are always `producer` and `reviewer`, the labels
+the two calls declared. `refused` is true only for a pre-dispatch resolution refusal
+(its result carries only the labels, the reason and `accepted: false` — the trusted
+side refused before telling the workflow anything else). `reason` is present only when
+the result is not accepted;
 the `resolved*`/`observed*` families and `verdict` are present once their dispatch has
 happened. `observedProducerModel` / `observedReviewerModel` record the actual model ids
 the transport reported (from `__observedModel`), and are present only when it reported

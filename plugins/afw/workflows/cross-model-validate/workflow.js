@@ -4,14 +4,18 @@
 // The cross-family claim rests on the TRUSTED side (the supervisor/transport), never
 // on caller args or a family a worker asserts for itself:
 //
-//   1. Trusted RESOLUTION (pre-dispatch). A role is a capability/tier LABEL. The
-//      workflow DECLARES the cross-model partner to the runtime (the `peer` option on
-//      the producing call); the trusted side resolves BOTH labels to model families
-//      through its own trusted routing — not a registry the caller passes in `args`,
-//      and not a family a worker claims. If a label does not resolve, or two labels
-//      resolve to the same family (even when the labels differ), the runtime refuses
-//      BEFORE any dispatch, so the `agent()` call throws at the call site and the
-//      workflow returns `refused: true` with ZERO agent calls.
+//   1. Trusted RESOLUTION (pre-dispatch). The two roles are the fixed routing labels
+//      `producer` and `reviewer`, written as literals: a cross-model `peer` must be one
+//      string-literal label the static preflight proves before the script is evaluated
+//      (spec 4.2, 11), so the pair is fixed in this source and cannot come from `args`.
+//      The workflow DECLARES the cross-model partner to the runtime (the `peer` option
+//      on each call); the trusted side resolves BOTH labels to model families through
+//      its own trusted routing (the run's project profiles, the route table or a pinned
+//      model) — not a registry or a label the caller passes in `args`, and not a family
+//      a worker claims. If a label does not resolve, or the two labels resolve to the
+//      same family, the runtime refuses BEFORE any dispatch, so the `agent()` call
+//      throws at the call site and the workflow returns `refused: true` with ZERO agent
+//      calls.
 //
 //   2. OBSERVED identity (post-dispatch). On each settlement the transport itself
 //      reports the model that ACTUALLY answered; the runtime resolves its family and
@@ -43,8 +47,8 @@
 //   {
 //     pattern: "cross-model-validate",
 //     task: string,
-//     producerLabel: string,
-//     reviewerLabel: string,
+//     producerLabel: "producer",          // the fixed label the producing call declared
+//     reviewerLabel: "reviewer",          // the fixed label the reviewing call declared
 //     refused: boolean,                   // true only for a PRE-dispatch resolution refusal
 //     reason?: string,                    // present only when NOT accepted
 //     resolvedProducerFamily?: string,    // the trusted resolution (reported post-dispatch)
@@ -67,9 +71,11 @@ function normalizeVerdict(reply) {
   return VERDICTS.indexOf(v) === -1 ? 'escalate' : v;
 }
 
-function roleLabel(value) {
-  return (value && typeof value === 'object' && typeof value.label === 'string') ? value.label : '';
-}
+// The two role labels. They must equal the literal `profile` / `peer` labels written in
+// the two `agent()` calls below (a `peer` cannot be a reference, so the calls spell
+// them out); the trusted routing decides which model answers to each.
+const PRODUCER_LABEL = 'producer';
+const REVIEWER_LABEL = 'reviewer';
 
 // The trusted stamp fields the runtime writes on each delivered cross-model reply
 // (`__resolvedFamily`, `__observedFamily`, `__observedModel`). They come from the
@@ -106,8 +112,8 @@ function refusalReason(err) {
 
 async function run(args) {
   const task = typeof args.task === 'string' ? args.task : '';
-  const producerLabel = roleLabel(args.producer);
-  const reviewerLabel = roleLabel(args.reviewer);
+  const producerLabel = PRODUCER_LABEL;
+  const reviewerLabel = REVIEWER_LABEL;
 
   // Gate 1 — trusted resolution, declared to the runtime via `peer`. A same-/missing-
   // family pair is refused BEFORE dispatch: the call throws, and we report the refusal
@@ -117,7 +123,7 @@ async function run(args) {
     produced = await agent(
       'Produce a result for the task: ' + task,
       {
-        phase: 'Produce', profile: producerLabel, peer: reviewerLabel,
+        phase: 'Produce', profile: 'producer', peer: 'reviewer',
         schema: { type: 'object', properties: { result: { type: 'string' } }, required: ['result'] }
       }
     );
@@ -156,7 +162,7 @@ async function run(args) {
   const review = await agent(
     'Independently validate this checked evidence and return a verdict: ' + evidence,
     {
-      phase: 'Validate', profile: reviewerLabel, peer: producerLabel,
+      phase: 'Validate', profile: 'reviewer', peer: 'producer',
       schema: { type: 'object', properties: { verdict: { type: 'string' } }, required: ['verdict'] }
     }
   );

@@ -6,6 +6,7 @@
 // input identity. So two runs that differ ONLY in the declared peer (both admitted,
 // both resolving to the same peer family) produce dispatch records with different
 // input digests, and each record names its own peer.
+// Supervisor-composed: it exercises the `SupervisorOptions.modelFamilyResolver` option (landed with W6-WIRE).
 
 import { expect, test } from "bun:test";
 import { join } from "node:path";

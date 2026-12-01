@@ -48,9 +48,10 @@ These are not optional conveniences; they are what makes the patterns trustworth
    projection.** Families are resolved by the **trusted runtime**, never from a registry
    the caller passes in `args` or a family a worker asserts for itself. The producing
    call declares its reviewer as a cross-model `peer`, so the trusted side refuses a
-   same-/missing-family pair *before any dispatch* (zero agent calls). The `peer` is a
-   routing label (a profile, route or pinned-model name); a malformed or assembled one is
-   rejected before the script runs. After dispatch the runtime stamps each delivered
+   same-/missing-family pair *before any dispatch* (zero agent calls). The `peer` is one
+   string-literal routing label (a profile, route or pinned-model name) written in the
+   call's plain options literal; every other form is refused before the script runs (see
+   "Writing `agent()` options" below). After dispatch the runtime stamps each delivered
    reply with `__resolvedFamily`, `__observedFamily` and `__observedModel` — the family
    and model the transport itself reported for that turn (spec sections 3.1 and 11); the
    script requires each observed family to match its resolution and fails closed on an
@@ -67,6 +68,52 @@ for example a reviewing lens, a "deep" or "fast" tier, or a model family — and
 to `agent()` through the `profile` option. No script names a concrete model version,
 a vendor product or a reference project. This keeps a saved workflow portable across
 harnesses and stable as the underlying models change (program design D16).
+
+A cross-model pair is the one exception to selecting roles from `args`. Its `peer` must
+be a literal the preflight can prove (below), so a call that declares a `peer` names
+both of its roles with fixed literal labels: cross-model validate uses `producer` and
+`reviewer`. The trusted routing configuration (the project profiles, the route table or
+a pinned model) decides which models answer to those labels, so neither the caller's
+`args` nor a worker can redirect the pair.
+
+## Writing `agent()` options — the supported forms
+
+Before the script is evaluated, the static preflight (spec section 4.2) proves what
+each `agent()` call can declare as its cross-model `peer` (spec section 11). It accepts
+only these forms for the options (the second argument):
+
+- **No options:** `agent(prompt)`.
+- **A plain options literal written directly as the second argument:**
+  `agent(prompt, { phase: 'Scan', profile: role, schema: SCHEMA })`. Every member is a
+  data property `key: value` or a shorthand `key` whose key is written plainly (a name,
+  a quoted string or a number), or a spread of an inline plain options literal
+  (`{ ...{ timeoutMs: 120 }, phase: 'Scan' }`). Option values other than `peer` may be
+  any permitted expression.
+- **A conditional or parenthesised choice between plain options literals:**
+  `agent(prompt, last ? { phase: 'Check' } : {})`.
+
+A `peer` is declared at most once, as one string literal holding a routing label,
+directly in the plain options literal written as the second argument — never inside a
+spread, a conditional choice or parentheses, so it is never merged or chosen at
+runtime: `{ profile: 'producer', peer: 'reviewer' }`.
+
+The preflight refuses an `agent()` call before evaluation, so with zero dispatch, when:
+
+- its options take any other form: a variable, a call, a member read or any other
+  computed value (`agent(prompt, opts)`), or arguments passed through a spread
+  (`agent(...call)`);
+- its options literal spreads anything but an inline plain options literal
+  (`{ ...base }`), or contains a computed key (`{ [key]: value }`), an accessor or a
+  method, or a `__proto__` key;
+- it declares `peer` more than once, as a shorthand, inside a spread, a conditional
+  choice or a parenthesised options expression, or with any value other than one string
+  literal: a binding or `args` reference, a call result, a concatenation or template (a
+  label assembled at runtime), a parenthesised (wrapped) literal or a conditional
+  choice;
+- its `peer` literal is not a routing label.
+
+The diagnostic names the restriction and never repeats the literal. The runtime still
+validates the label at the call site, as defence in depth.
 
 ## The closed decision vocabulary
 
@@ -96,7 +143,9 @@ status rendering.
   script API (`agent`, `parallel`, `pipeline`, `workflow`, `budget`, `log`, `meta`,
   `args`) and the allow-listed deterministic intrinsics (`JSON`, `Math` without
   `random`, `Object.keys/values/entries`, `Array`, `Number`, `String`, `Map`, `Set`).
-- Select roles by capability/tier from `args`; never hard-code a model version.
+- Select roles by capability/tier from `args`; never hard-code a model version. A
+  cross-model pair uses fixed literal role labels instead (see above).
+- Write every `agent()` options argument in one of the supported forms above.
 - Treat every worker reply as a claim. Drive acceptance from an independent check,
   and normalise every verdict through the closed vocabulary.
 - Return a single data object — the output contract — documented in the pattern's

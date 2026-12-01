@@ -628,15 +628,21 @@ describe("completeness-critic", () => {
 
 // --- 6. Cross-model validate --------------------------------------------------
 
-// The TRUSTED routing is held by the host (the supervisor), never passed in the
-// workflow's args: each label routes to a (synthetic) model id whose family the trusted
-// model table fixes from the closed vocabulary. `tier-fast` is a DIFFERENT label in the
-// SAME family as `tier-strong`.
-const CM_REGISTRY = [
-  { label: "tier-strong", model: "model-strong-1", family: "anthropic" },
-  { label: "tier-wide", model: "model-wide-1", family: "openai" },
-  { label: "tier-fast", model: "model-fast-1", family: "anthropic" },
-] as const;
+// The pattern's two roles are the fixed literal labels `producer` and `reviewer` (a
+// cross-model `peer` must be a literal the preflight proves). The TRUSTED routing is held
+// by the host (the supervisor), never passed in the workflow's args: each label routes to
+// a (synthetic) model id whose family the trusted model table fixes from the closed
+// vocabulary. Each case varies only that trusted routing, never the script or its args.
+type CmRole = readonly [model: string, family: ModelFamily];
+const cmRouting = (producer: CmRole | undefined, reviewer: CmRole | undefined): NonNullable<HostConfig["registry"]> => [
+  ...(producer ? [{ label: "producer", model: producer[0], family: producer[1] }] : []),
+  ...(reviewer ? [{ label: "reviewer", model: reviewer[0], family: reviewer[1] }] : []),
+];
+const CM_DISTINCT = cmRouting(["model-strong-1", "anthropic"], ["model-wide-1", "openai"]);
+/** Two DIFFERENT labels the trusted routing places in ONE family. */
+const CM_SAME = cmRouting(["model-strong-1", "anthropic"], ["model-fast-1", "anthropic"]);
+const CM_PRODUCER_UNROUTED = cmRouting(undefined, ["model-wide-1", "openai"]);
+const CM_ARGS = { task: "t" } as const;
 
 describe("cross-model-validate", () => {
   test("Supervisor resolves the pair and overwrites reply claims with transport observations", async () => {
@@ -659,7 +665,7 @@ describe("cross-model-validate", () => {
       });
       const grant = workspaceWriteGrant();
       const result = await supervisor.run({ script: workflowSource("cross-model-validate"), scriptId: "family-pair",
-        args: { task: "t", producer: { label: "producer" }, reviewer: { label: "reviewer" } },
+        args: CM_ARGS,
         profiles: { producer: { model: "producer-model" }, reviewer: { model: "reviewer-model" } },
         driverId: "fake", callerGrant: grant }, grant);
       expect(result.value).toMatchObject({ accepted: reason === undefined });
@@ -668,19 +674,21 @@ describe("cross-model-validate", () => {
     }
   });
 
+  // Supervisor-composed: it exercises the `SupervisorOptions.modelFamilyResolver` option (landed with W6-WIRE).
   test("through the real supervisor with the concrete resolver: the runtime's real stamps (incl. __observedModel) drive the decision", async () => {
-    // The trusted routing the composition root injects: profile -> model -> family.
-    const resolver = createModelFamilyResolver({
-      models: { "model-a-1": "anthropic", "model-a-2": "anthropic", "model-o-1": "openai" },
-      profiles: { producer: { model: "model-a-1" }, reviewer: { model: "model-o-1" }, sibling: { model: "model-a-2" }, stranger: { model: "model-unlisted" } },
-    });
-    for (const [label, reviewer, observe, expected, dispatches] of [
-      ["distinct", "reviewer", (model: string) => model, { accepted: true, observedProducerModel: "model-a-1", observedReviewerModel: "model-o-1" }, 2],
-      ["same family", "sibling", (model: string) => model, { refused: true, reason: "same-model-family" }, 0],
-      ["unknown family", "stranger", (model: string) => model, { refused: true, reason: "missing-model-family" }, 0],
-      ["substituted model", "reviewer", (model: string) => (model === "model-a-1" ? "model-o-1" : model), { accepted: false, reason: "producer-identity-mismatch" }, 1],
-      ["no model reported", "reviewer", () => undefined, { accepted: false, reason: "producer-identity-mismatch" }, 1],
+    // The trusted routing the composition root injects: profile -> model -> family. Only
+    // the model the `reviewer` profile routes to varies per case.
+    for (const [label, reviewerModel, observe, expected, dispatches] of [
+      ["distinct", "model-o-1", (model: string) => model, { accepted: true, observedProducerModel: "model-a-1", observedReviewerModel: "model-o-1" }, 2],
+      ["same family", "model-a-2", (model: string) => model, { refused: true, reason: "same-model-family" }, 0],
+      ["unknown family", "model-unlisted", (model: string) => model, { refused: true, reason: "missing-model-family" }, 0],
+      ["substituted model", "model-o-1", (model: string) => (model === "model-a-1" ? "model-o-1" : model), { accepted: false, reason: "producer-identity-mismatch" }, 1],
+      ["no model reported", "model-o-1", () => undefined, { accepted: false, reason: "producer-identity-mismatch" }, 1],
     ] as const) {
+      const profiles = { producer: { model: "model-a-1" }, reviewer: { model: reviewerModel } };
+      const resolver = createModelFamilyResolver({
+        models: { "model-a-1": "anthropic", "model-a-2": "anthropic", "model-o-1": "openai" }, profiles,
+      });
       const { supervisor, driver } = makeHarness(`pattern-resolver-${label.replace(/ /g, "-")}`, {
         defaultResponse: (req) => {
           const reported = observe(req.model);
@@ -690,17 +698,14 @@ describe("cross-model-validate", () => {
       }, { modelFamilyResolver: resolver });
       const grant = workspaceWriteGrant();
       const result = await supervisor.run({ script: workflowSource("cross-model-validate"), scriptId: "family-resolver",
-        args: { task: "t", producer: { label: "producer" }, reviewer: { label: reviewer } },
-        profiles: { producer: { model: "model-a-1" }, reviewer: { model: "model-o-1" }, sibling: { model: "model-a-2" }, stranger: { model: "model-unlisted" } },
-        driverId: "fake", callerGrant: grant }, grant);
+        args: CM_ARGS, profiles, driverId: "fake", callerGrant: grant }, grant);
       expect(result.value).toMatchObject(expected);
       expect(driver.dispatchCount()).toBe(dispatches);
     }
   });
 
   test("unstamped replies cannot approve cross-model validation", async () => {
-    const { value, calls } = await runPattern("cross-model-validate",
-      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+    const { value, calls } = await runPattern("cross-model-validate", CM_ARGS,
       (call) => ({ ok: true, value: phaseOf(call) === "Produce" ? { result: "answer" } : { verdict: "accept" } }));
     expect(value).toMatchObject({ accepted: false, reason: "producer-identity-mismatch" });
     expect(calls.map(phaseOf)).toEqual(["Produce"]);
@@ -713,16 +718,16 @@ describe("cross-model-validate", () => {
         : { ok: true, value: { verdict: "accept" } };
     const { value, failed, calls } = await runPattern(
       "cross-model-validate",
-      { task: "validate the summary", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+      { task: "validate the summary" },
       responder,
-      { registry: CM_REGISTRY },
+      { registry: CM_DISTINCT },
     );
     expect(failed).toBe(false);
     expect(value).toEqual({
       pattern: "cross-model-validate",
       task: "validate the summary",
-      producerLabel: "tier-strong",
-      reviewerLabel: "tier-wide",
+      producerLabel: "producer",
+      reviewerLabel: "reviewer",
       refused: false,
       resolvedProducerFamily: "anthropic",
       resolvedReviewerFamily: "openai",
@@ -734,6 +739,25 @@ describe("cross-model-validate", () => {
       accepted: true,
     });
     expect(calls.map(phaseOf)).toEqual(["Produce", "Validate"]);
+    // Each call declares the OTHER fixed label as its literal cross-model peer.
+    expect(calls.map((call) => [profileOf(call), call.peer, call.opts["peer"]])).toEqual([
+      ["producer", "reviewer", "reviewer"], ["reviewer", "producer", "producer"],
+    ]);
+  });
+
+  test("the caller's args cannot redirect the cross-model pair (the labels are literals in the script)", async () => {
+    // The trusted routing puts the fixed pair in ONE family; labels the caller offers in
+    // args (routed to two distinct families) are ignored, so the pair is still refused.
+    const routing = [...CM_SAME,
+      { label: "tier-x", model: "model-x-1", family: "google" }, { label: "tier-y", model: "model-y-1", family: "mistral" }] as const;
+    const { value, calls } = await runPattern("cross-model-validate",
+      { task: "t", producer: { label: "tier-x" }, reviewer: { label: "tier-y" } },
+      () => ({ ok: true, value: { verdict: "accept" } }), { registry: routing });
+    expect(value).toEqual({
+      pattern: "cross-model-validate", task: "t", producerLabel: "producer", reviewerLabel: "reviewer",
+      refused: true, reason: "same-model-family", accepted: false,
+    });
+    expect(calls.length).toBe(0);
   });
 
   test("reads the runtime's real stamp fields and overwrites forged ones (__resolvedFamily, __observedFamily, __observedModel)", async () => {
@@ -743,9 +767,9 @@ describe("cross-model-validate", () => {
     const forged = { __resolvedFamily: "google", __observedFamily: "google", __observedModel: "forged-model" };
     const { value } = await runPattern(
       "cross-model-validate",
-      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+      CM_ARGS,
       (call) => ({ ok: true, value: phaseOf(call) === "Produce" ? { result: "r", ...forged } : { verdict: "accept", ...forged } }),
-      { registry: CM_REGISTRY },
+      { registry: CM_DISTINCT },
     );
     expect(value).toMatchObject({
       accepted: true, observedProducerFamily: "anthropic", observedReviewerFamily: "openai",
@@ -760,9 +784,9 @@ describe("cross-model-validate", () => {
     test(`fails closed when ${label} (empty __observedFamily stamp; reviewer never dispatched)`, async () => {
       const { value, calls } = await runPattern(
         "cross-model-validate",
-        { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+        CM_ARGS,
         (call) => ({ ok: true, value: phaseOf(call) === "Produce" ? { result: "r" } : { verdict: "accept" } }),
-        { registry: CM_REGISTRY, observed: { "tier-strong": observed } },
+        { registry: CM_DISTINCT, observed: { producer: observed } },
       );
       expect(value).toMatchObject({ accepted: false, reason: "producer-identity-mismatch", resolvedProducerFamily: "anthropic", observedProducerFamily: "" });
       if (observed === undefined) expect(value).not.toHaveProperty("observedProducerModel");
@@ -772,7 +796,7 @@ describe("cross-model-validate", () => {
   }
 
   test("REFUSES two UNEQUAL labels the trusted registry resolves to ONE family, before any dispatch", async () => {
-    // Spoof: one real family (family-blue) under two labels. The caller cannot make
+    // Spoof: one real family (anthropic) under two labels. The caller cannot make
     // this look cross-family — the trusted side owns the resolution.
     let dispatched = 0;
     const responder: Responder = () => {
@@ -781,15 +805,15 @@ describe("cross-model-validate", () => {
     };
     const { value, calls } = await runPattern(
       "cross-model-validate",
-      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-fast" } }, // both family-blue
+      CM_ARGS,
       responder,
-      { registry: CM_REGISTRY },
+      { registry: CM_SAME },
     );
     expect(value).toEqual({
       pattern: "cross-model-validate",
       task: "t",
-      producerLabel: "tier-strong",
-      reviewerLabel: "tier-fast",
+      producerLabel: "producer",
+      reviewerLabel: "reviewer",
       refused: true,
       reason: "same-model-family",
       accepted: false,
@@ -801,9 +825,9 @@ describe("cross-model-validate", () => {
   test("REFUSES a label the trusted registry does not resolve, before any dispatch", async () => {
     const { value, calls } = await runPattern(
       "cross-model-validate",
-      { task: "t", producer: { label: "unregistered" }, reviewer: { label: "tier-wide" } },
+      CM_ARGS,
       () => ({ ok: true, value: { verdict: "accept" } }),
-      { registry: CM_REGISTRY },
+      { registry: CM_PRODUCER_UNROUTED },
     );
     const out = value as { refused: boolean; reason: string; accepted: boolean };
     expect(out.refused).toBe(true);
@@ -821,9 +845,9 @@ describe("cross-model-validate", () => {
         : { ok: true, value: { verdict: "accept" } };
     const { value, calls } = await runPattern(
       "cross-model-validate",
-      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+      CM_ARGS,
       responder,
-      { registry: CM_REGISTRY, observed: { "tier-strong": "model-wide-1" } },
+      { registry: CM_DISTINCT, observed: { producer: "model-wide-1" } },
     );
     const out = value as { accepted: boolean; reason: string; observedProducerFamily: string; observedProducerModel: string };
     expect(out.reason).toBe("producer-identity-mismatch");
@@ -842,9 +866,9 @@ describe("cross-model-validate", () => {
         : { ok: true, value: { verdict: "accept", family: "openai" } };
     const { value, calls } = await runPattern(
       "cross-model-validate",
-      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+      CM_ARGS,
       responder,
-      { registry: CM_REGISTRY, observed: { "tier-wide": "model-strong-1" } },
+      { registry: CM_DISTINCT, observed: { reviewer: "model-strong-1" } },
     );
     const out = value as { accepted: boolean; reason: string; observedReviewerFamily: string };
     expect(out.reason).toBe("reviewer-identity-mismatch");
@@ -859,9 +883,8 @@ describe("cross-model-validate", () => {
       phaseOf(call) === "Produce"
         ? { ok: true, value: { result: "the answer embeds " + seed + " inline" } }
         : { ok: true, value: { verdict: "accept" } };
-    const args = { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } };
-    const first = await runPattern("cross-model-validate", args, responder, { registry: CM_REGISTRY, secrets: [seed] });
-    const second = await runPattern("cross-model-validate", args, responder, { registry: CM_REGISTRY, secrets: [seed] });
+    const first = await runPattern("cross-model-validate", CM_ARGS, responder, { registry: CM_DISTINCT, secrets: [seed] });
+    const second = await runPattern("cross-model-validate", CM_ARGS, responder, { registry: CM_DISTINCT, secrets: [seed] });
 
     const reviewerPrompt = (calls: AgentCall[]) => calls.find((c) => phaseOf(c) === "Validate")?.prompt ?? "";
     const p1 = reviewerPrompt(first.calls);
@@ -1066,13 +1089,16 @@ describe("the saved sources honour the section-11 discipline", () => {
       roleByPhase: { Critique: "cap-critic", Revise: "cap-reviser" },
     },
     {
+      // The cross-model pair is the documented exception: its two roles are the fixed
+      // literal labels the script declares (a `peer` must be a provable literal), routed
+      // by the trusted side; no role label comes from args.
       name: "cross-model-validate",
-      args: { task: "t", producer: { label: "cap-producer" }, reviewer: { label: "cap-reviewer" } },
+      args: { task: "t" },
       responder: (c) => (phaseOf(c) === "Produce" ? { ok: true, value: { result: "r" } } : { ok: true, value: { verdict: "accept" } }),
-      config: { registry: [{ label: "cap-producer", model: "model-p-1", family: "google" }, { label: "cap-reviewer", model: "model-r-1", family: "mistral" }] },
-      allowed: ["cap-producer", "cap-reviewer"],
+      config: { registry: cmRouting(["model-p-1", "google"], ["model-r-1", "mistral"]) },
+      allowed: ["producer", "reviewer"],
       minCalls: 2,
-      roleByPhase: { Produce: "cap-producer", Validate: "cap-reviewer" },
+      roleByPhase: { Produce: "producer", Validate: "reviewer" },
     },
     {
       name: "advisor-executor",
@@ -1111,7 +1137,7 @@ describe("the saved sources honour the section-11 discipline", () => {
   // Each verdict-bearing pattern must enforce the CLOSED decision vocabulary at RUNTIME:
   // an unknown verdict normalizes to `escalate` (never a silent accept), a valid control
   // is honoured. These drive the real workflow and read the OUTPUT (not the source text).
-  const CM_FAMILIES = { registry: [{ label: "pp", model: "model-pp-1", family: "deepseek" }, { label: "rr", model: "model-rr-1", family: "xai" }] } as const;
+  const CM_FAMILIES = { registry: cmRouting(["model-pp-1", "deepseek"], ["model-rr-1", "xai"]) };
 
   test("adversarial-verify: an unknown adversary verdict escalates (not accepted); a valid one is honoured", async () => {
     const mk = (verdict: string): Responder => (c) =>
@@ -1148,11 +1174,11 @@ describe("the saved sources honour the section-11 discipline", () => {
   test("cross-model-validate: an unknown reviewer verdict escalates (not accepted); a valid one accepts", async () => {
     const mk = (verdict: string): Responder => (c) =>
       phaseOf(c) === "Produce" ? { ok: true, value: { result: "r" } } : { ok: true, value: { verdict } };
-    const unknown = await runPattern("cross-model-validate", { task: "t", producer: { label: "pp" }, reviewer: { label: "rr" } }, mk("totally-made-up"), { ...CM_FAMILIES });
+    const unknown = await runPattern("cross-model-validate", CM_ARGS, mk("totally-made-up"), { ...CM_FAMILIES });
     const u = unknown.value as { verdict: string; accepted: boolean };
     expect(u.verdict).toBe("escalate");
     expect(u.accepted).toBe(false);
-    const valid = await runPattern("cross-model-validate", { task: "t", producer: { label: "pp" }, reviewer: { label: "rr" } }, mk("accept"), { ...CM_FAMILIES });
+    const valid = await runPattern("cross-model-validate", CM_ARGS, mk("accept"), { ...CM_FAMILIES });
     const v = valid.value as { verdict: string; accepted: boolean };
     expect(v.verdict).toBe("accept");
     expect(v.accepted).toBe(true);

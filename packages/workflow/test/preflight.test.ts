@@ -150,15 +150,27 @@ test("the frozen workflow workspace pins the parser that actually evaluates pref
 });
 
 describe("static preflight: the cross-model `peer` option (spec 11)", () => {
-  test("a literal routing label or a value reference passes", () => {
+  test("a single literal routing label in a plain options literal passes", () => {
     for (const source of [
       "async function run(){ return await agent('p', { profile: 'a', peer: 'reviewer-label' }); }",
       "async function run(){ return await agent('p', { profile: 'a', peer: `opencode/free-model` }); }",
+      "async function run(){ return await agent('p', { profile: 'a', 'peer': 'reviewer' }); }",
+      "async function run(){ return await agent('p', { profile: 'a', \"peer\": 'claude-cli:m-1' }); }",
+    ]) expect(ok(source)).toBe(true);
+  });
+
+  test("a peer that is a reference or a computed value is refused before evaluation (it cannot be proven)", () => {
+    for (const source of [
       "async function run(args){ return await agent('p', { profile: 'a', peer: args.reviewer }); }",
       "async function run(args){ const peer = args.reviewer; return await agent('p', { profile: 'a', peer }); }",
+      "async function run(){ const label = 'reviewer'; return await agent('p', { profile: 'a', peer: label }); }",
       "function label(v){ return v.label; } async function run(args){ return await agent('p', { profile: 'a', peer: label(args.reviewer) }); }",
-      "async function run(){ return await agent('p', { profile: 'a', 'peer': 'reviewer' }); }",
-    ]) expect(ok(source)).toBe(true);
+      "async function run(args){ return await agent('p', { profile: 'a', peer: args['reviewer'] }); }",
+    ]) {
+      const r = preflightScript(source);
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("single string literal label");
+    }
   });
 
   test("a malformed or non-string literal peer is rejected before evaluation", () => {
@@ -193,5 +205,83 @@ describe("static preflight: the cross-model `peer` option (spec 11)", () => {
 
   test("a locally bound function named agent is not the workflow operation (its options are not inspected)", () => {
     expect(ok("async function run(){ function agent(p, o){ return o; } return agent('p', { peer: 7 }); }")).toBe(true);
+  });
+});
+
+// The supported `agent()` option forms (spec 11; plugins/afw/workflows/GUIDE.md "Writing
+// agent() options"). Each refused form below is one a peer could arrive through without
+// the preflight proving it; each carries an otherwise ADMISSIBLE or a malformed literal,
+// and is refused before evaluation either way.
+const UNPROVABLE_PEER_FORMS: ReadonlyArray<readonly [label: string, options: string, restriction: string]> = [
+  ["a wrapped options literal", "({ profile: 'a', peer: 'reviewer' })", "written directly"],
+  ["a wrapped malformed options literal", "({ peer: 'bad label!' })", "written directly"],
+  ["a wrapped peer literal", "{ profile: 'a', peer: ('reviewer') }", "wrapped in parentheses"],
+  ["a wrapped assembled peer", "{ peer: ('rev' + 'iewer') }", "wrapped in parentheses"],
+  ["a conditional peer literal", "{ profile: 'a', peer: args.x ? 'reviewer' : 'sibling' }", "chosen by a condition"],
+  ["a defaulted peer literal", "{ profile: 'a', peer: args.x || 'reviewer' }", "chosen by a condition"],
+  ["a conditional options choice carrying a peer", "args.x ? { peer: 'reviewer' } : {}", "written directly"],
+  ["a conditional options choice carrying a malformed peer", "args.x ? {} : { peer: 'bad label!' }", "written directly"],
+  ["an indirect computed key", "{ [args.k]: 'reviewer' }", "computed key"],
+  ["an assembled computed key", "{ ['pe' + 'er']: 'bad label!' }", "computed key"],
+  ["a literal computed key", "{ ['peer']: 'reviewer' }", "computed key"],
+  ["a duplicate declaration through a spread (spread first)", "{ ...{ peer: 'sibling' }, peer: 'reviewer' }", "inside a spread"],
+  ["a duplicate declaration through a spread (spread last)", "{ peer: 'reviewer', ...{ peer: 'bad label!' } }", "inside a spread"],
+  ["a spread carrying a peer", "{ profile: 'a', ...{ peer: 'reviewer' } }", "inside a spread"],
+  ["a spread of a binding carrying a peer", "{ ...args.options }", "spread only an inline"],
+  ["a spread of a conditional choice carrying a peer", "{ ...(args.x ? { peer: 'reviewer' } : {}) }", "inside a spread"],
+  ["options passed by reference", "args.options", "plain object literal"],
+  ["options built by a call", "Object.fromEntries([['peer', 'reviewer']])", "plain object literal"],
+  ["a __proto__ key carrying a peer", "{ __proto__: { peer: 'reviewer' } }", "__proto__"],
+  ["a repeated peer", "{ peer: 'reviewer', peer: 'sibling' }", "more than once"],
+  ["a shorthand peer", "{ peer }", "binding reference"],
+  ["an accessor named peer", "{ get peer(){ return 'reviewer'; } }", "data property"],
+  ["an accessor beside a literal peer", "{ peer: 'reviewer', get phase(){ return 'Scan'; } }", "accessors or methods"],
+];
+
+describe("static preflight: the supported agent() option forms (spec 11)", () => {
+  const script = (options: string) =>
+    `async function run(args){ const peer = 'reviewer'; await agent('first', { profile: 'a', peer: 'reviewer' }); return await agent('second', ${options}); }`;
+
+  test("the supported forms pass: no options, a plain literal, a conditional or parenthesised choice without a peer, a spread of an inline literal", () => {
+    for (const options of [
+      "{ phase: args.phase, profile: args.role, schema: { type: 'object' }, budget: 3 }",
+      "{ 'profile': 'a', 7: 'numeric key', peer: 'reviewer' }",
+      "{ profile: 'a', schema: { ...{ type: 'object' } } }", // a spread INSIDE an option value
+      "args.last ? { phase: 'Check' } : {}",
+      "({ phase: 'Scan' })",
+      "{ ...{ write: { permitted: [] } }, timeoutMs: 120, peer: 'reviewer' }",
+      "{ ...(args.x ? { timeoutMs: 1 } : { timeoutMs: 2 }), profile: 'a' }",
+    ]) expect(preflightScript(script(options)).error).toBeUndefined();
+    expect(ok("async function run(){ return await agent('only a prompt'); }")).toBe(true);
+    expect(ok("async function run(){ const schema = { type: 'object' }; return await agent('p', { schema }); }")).toBe(true);
+  });
+
+  for (const [label, options, restriction] of UNPROVABLE_PEER_FORMS) {
+    test(`${label} is refused before evaluation, naming the restriction`, () => {
+      const r = preflightScript(script(options));
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain(restriction);
+      expect(r.source).toBeUndefined(); // nothing is prepared for evaluation
+    });
+  }
+
+  test("a spread argument list is refused (the options position is unprovable)", () => {
+    expect(why("async function run(args){ return await agent(...args.call); }")).toContain("not passed through a spread");
+    expect(why("async function run(){ return await agent('p', ...[{ peer: 'bad label!' }]); }")).toContain("not passed through a spread");
+    expect(why("async function run(){ return await agent(...['p', { peer: 'reviewer' }]); }")).toContain("not passed through a spread");
+  });
+
+  test("an escaped peer key is still the peer", () => {
+    expect(why("async function run(){ return await agent('p', { pe\\u0065r: 'bad label!' }); }")).toContain("not a routing label");
+    expect(why("async function run(){ return await agent('p', { 'pe\\u0065r': 'reviewer', peer: 'sibling' }); }")).toContain("more than once");
+  });
+
+  test("no refusal echoes the literal it refused", () => {
+    const marker = "privatemarkertext";
+    for (const [, options] of UNPROVABLE_PEER_FORMS) {
+      const error = why(script(options.replaceAll("reviewer", marker).replaceAll("bad label!", marker)));
+      expect(error.length).toBeGreaterThan(0);
+      expect(error).not.toContain(marker);
+    }
   });
 });

@@ -3,9 +3,11 @@
 // A routing LABEL names one entry of the trusted routing configuration: a project
 // profile, a route-table entry or a pinned model id (which may be provider-qualified,
 // `provider/model`, or harness-qualified, `harness:model`). The cross-model `peer`
-// option carries such a label; the sandbox admits it only when it matches this
-// grammar, the static preflight rejects a malformed or assembled one before the
-// module is evaluated, and the trusted resolver maps it to a model family.
+// option carries such a label: the static preflight admits only ONE string literal
+// matching this grammar, written in a plain `agent()` options literal (a malformed,
+// referenced, assembled, wrapped or conditional one is rejected before the module is
+// evaluated), the sandbox re-checks the grammar at the call site, and the trusted
+// resolver maps the label to a model family.
 //
 // An OBSERVED model id is the model a transport itself reported for a turn (its init,
 // session or terminal evidence). It is metadata copied from the transport, so its
