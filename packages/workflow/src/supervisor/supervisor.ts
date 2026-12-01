@@ -92,7 +92,7 @@ import { AgentCapExceeded, Scheduler, SchedulerAborted } from "./scheduler.ts";
 import { AdmissionOwner } from "./admission-owner.ts";
 import { BudgetMetering, routeMetering, type TelemetryReconciliation, type UsageReadingFields } from "./budget-metering.ts";
 import { BudgetRefusalError } from "../budget/errors.ts";
-import { resolveFamilyPair, stampFamily } from "./cross-model.ts";
+import { resolveFamilyPair, scrubFamilyStamps, stampFamily } from "./cross-model.ts";
 import { WriterDeadlines, type FencedWriterAttemptReport, type LateRefusal, type WriterReconciliation } from "./writer-deadline.ts";
 import { BudgetLedger } from "../budget/index.ts";
 import { JournalAdmissionStore } from "../contracts/budget-authority.ts";
@@ -555,6 +555,9 @@ function replayInputDigest(input: unknown): string {
 
 const WRITER_BRANCH_OPTION = "__afwWriterBranch";
 
+/** The refusal-file binding of a call refused for a cap no route can admit (never an input digest). */
+const INVALID_CAP_DIGEST = "invalid-output-token-cap";
+
 function writerTask(opId: string): string {
   return "writer-" + sha256(opId).slice(0, 24);
 }
@@ -563,6 +566,31 @@ function replayOptions(options: Readonly<Record<string, unknown>>): Record<strin
   const clean = { ...options };
   delete clean[WRITER_BRANCH_OPTION];
   return clean;
+}
+
+/** A reply the supervisor delivers without its own stamp: every reserved stamp field is dropped. */
+function unstamped(reply: AgentReply): AgentReply {
+  return reply.ok ? { ok: true, value: scrubFamilyStamps(reply.value) } : reply;
+}
+
+/** The structured-output rung a trusted writer route attests before dispatch (spec 7.3, 7.4). */
+type WriterOutputRung = "native" | "result-tool" | "repair";
+
+/**
+ * The optional capability a fenced-capture writer route declares to attest its
+ * structured-output rung for one request. It is read structurally from the trusted
+ * adapter object (never from a worker). A route that declares nothing, or answers with
+ * anything other than a known rung, has no verified rung and a structured writer on it
+ * is refused before dispatch. The `AgentDriver` contract does not declare it yet.
+ */
+interface StructuredWriterRoute {
+  writerOutputSource?(request: DispatchRequest): unknown;
+}
+
+function writerOutputRung(driver: AgentDriver, request: DispatchRequest): WriterOutputRung | undefined {
+  const route = driver as AgentDriver & StructuredWriterRoute;
+  const rung = typeof route.writerOutputSource === "function" ? route.writerOutputSource(request) : undefined;
+  return rung === "native" || rung === "result-tool" || rung === "repair" ? rung : undefined;
 }
 
 /**
@@ -1224,7 +1252,6 @@ export class Supervisor {
     // which ops are cached lives in the (legacy) run journal, so the supervisor supplies
     // those cached op ids to the cursor explicitly.
     let budgetReplay: ReturnType<typeof replayBudget> | undefined;
-    const noRecordedAdmission = Symbol("no recorded admission");
     const historicalCalls = new Set(replay?.records.flatMap((row) => row.kind === "dispatch" && !("format" in row)
       ? [row.callIdentity] : []));
     for (const observation of ledger?.observations() ?? []) {
@@ -1238,22 +1265,18 @@ export class Supervisor {
       if (existsSync(budgetPath)) {
         const budgetRecords = new Journal(budgetPath, undefined, undefined, redactor).readAll();
         const observations = budgetObservationsInOrder(budgetRecords);
-        // Legacy budget reads do not name their run. A shared tape cannot establish
-        // which run a read belongs to, so only an unambiguous tape authorizes reuse.
-        const mixedRuns = observations.some((entry) => "runId" in entry && entry.runId !== undefined && entry.runId !== runId);
-        if (!mixedRuns && observations.length > 0) {
+        if (observations.length > 0) {
+          // The run-bound cursor (spec 6.4, 6.6) yields only THIS run's observations, so a
+          // sibling's or a child's entries on the shared turn tape can neither satisfy nor
+          // displace this run's next event. Legacy reads name no run: on a shared tape they
+          // are attributed to no run (every read goes live), on a solo tape to its opener.
+          const shared = observations.some((entry) => "runId" in entry && entry.runId !== undefined && entry.runId !== runId);
           const cachedOps = new Set([...cache.values()].map((entry) => entry.dispatch.opId));
-          // The replay cursor supports live fallback. A cache lookup must instead
-          // surface that boundary so the live admission uses a new operation id.
-          const historicalLedger = new Proxy(ledger, {
-            get(target, key) {
-              if (key === "requireAdmission") return () => { throw noRecordedAdmission; };
-              const value: unknown = Reflect.get(target, key);
-              return typeof value === "function" ? value.bind(target) : value;
-            },
-          });
+          const supersededOps = this.supersededBudgetOps(runId, replay.records, observations, cache, cachedOps);
           const owner: BudgetReplayOwner = {
-            ledger: historicalLedger, generation: `${runId}-resume-${randomUUID()}`, current: [], cachedOps,
+            ledger, generation: `${runId}-resume-${randomUUID()}`, current: [], runId, cachedOps, supersededOps,
+            unboundReads: shared ? "none" : "opener",
+            ownsGeneration: (generation) => generation?.startsWith(`${runId}-resume-`) ?? false,
             ownsRun: (id) => this.admissionOwner.ownsRun(request.turnIdentity!, id),
             authorizeRead: () => true,
           };
@@ -1536,9 +1559,36 @@ export class Supervisor {
         // A per-call cap admitted before dispatch (spec 4.3, F39) goes on the wire ONLY to
         // the exact enforcing route it was admitted against; any drift between the admitted
         // route and the resolved driver is refused fail-closed (zero dispatch).
-        const outputTokenCap = typeof call.opts["budget"] === "number" ? call.opts["budget"] : undefined;
+        const requestedCap = call.opts["budget"];
+        const outputTokenCap = typeof requestedCap === "number" && Number.isSafeInteger(requestedCap) && requestedCap >= 0
+          ? requestedCap : undefined;
         if (Object.hasOwn(call.opts, "budget") && outputTokenCap === undefined) {
           revokeAttempt();
+          // Spec 6.4: a pre-dispatch admission refusal is an observation on the turn tape. A
+          // cap no route can admit (non-numeric, fractional or negative) is decided by the
+          // ledger as the canonical invalid cap 0, so it is recorded like any refusal; a
+          // replay before divergence matches that recorded refusal instead of recording again.
+          if (!ledger) throw new BudgetRefusalError("call-budget-refused");
+          const invalidCap = (id: string) => ({ runId, opId: id, outputTokenCap: 0 });
+          const refusedHere = historicalRefusal?.digest === INVALID_CAP_DIGEST;
+          if (replay && !diverged && budgetReplay && refusedHere) {
+            const recorded = budgetReplay.matchAdmission(invalidCap(historicalRefusal!.opId));
+            if (recorded.kind === "match" && !recorded.decision.admitted) throw new BudgetRefusalError(recorded.decision.reason);
+          }
+          // An invalid cap at a position that recorded none is a changed position: it ends
+          // reuse for the suffix. One that recorded the same refusal before keeps the prefix.
+          if (replay && !diverged && !refusedHere) {
+            diverged = true;
+            replayGate.diverge();
+          }
+          budgetReplay?.handoff();
+          try {
+            ledger.requireAdmission(invalidCap(opId));
+          } catch (error) {
+            if (error instanceof BudgetRefusalError) writeDurableJson(refusalFile, { opId, digest: INVALID_CAP_DIGEST });
+            throw error;
+          }
+          // Unreachable: the ledger refuses every cap of 0.
           throw new BudgetRefusalError("call-budget-refused");
         }
         const capRoute = outputTokenCap !== undefined && routeMetering(driver).enforcesOutputCap ? driverId : undefined;
@@ -1574,10 +1624,8 @@ export class Supervisor {
           try {
             writeRequest = this.resolveWriteRequest(call, stepGrant, callIdentity, redact);
             if (schema !== undefined) {
-              const selection = (driver as AgentDriver & {
-                writerOutputSource?: (request: DispatchRequest) => "native" | "result-tool" | "repair";
-              }).writerOutputSource?.(req);
-              if (selection !== "native" && selection !== "result-tool" && selection !== "repair") {
+              const selection = writerOutputRung(driver, req);
+              if (selection === undefined) {
                 throw controlError("writer-output-unverified", "The writer route has no verified structured output rung.",
                   "Select a route that attests the structured output rung before dispatch.");
               }
@@ -1639,25 +1687,26 @@ export class Supervisor {
             options: replayOptions(recorded.options), attachments: recorded.attachments, driver: recorded.driver,
             driverVersion: recorded.driverVersion, worktreeBase: recorded.worktree?.baseCommit,
           }) === recorded.inputDigest;
-          let matchedAdmission = !ledger;
+          // The budget cursor only MATCHES a recorded decision (spec 6.4): it never admits.
+          // A recorded refusal replays with zero dispatch; a recorded reservation is the one
+          // the cached op already consumed, so nothing new is admitted; a miss ends the
+          // cached budget prefix and later reads hand off to the live ledger on their own.
           if (budgetReplay && (matchingResult || historicalRefusal?.digest === inputsHash)) {
-            try {
-              budgetReplay.requireAdmission(admission(matchingResult ? recorded!.opId : historicalRefusal!.opId));
-              matchedAdmission = true;
-            } catch (error) {
-              if (error !== noRecordedAdmission) {
-                revokeAttempt();
-                throw error;
-              }
+            const recordedAdmission = budgetReplay.matchAdmission(admission(matchingResult ? recorded!.opId : historicalRefusal!.opId));
+            if (recordedAdmission.kind === "match" && !recordedAdmission.decision.admitted) {
+              revokeAttempt();
+              throw new BudgetRefusalError(recordedAdmission.decision.reason);
             }
           }
-          if (matchingResult && matchedAdmission) {
+          // A matching recorded result dispatches nothing and so needs no admission: its
+          // original reservation and debit stand once on the tape (zero double charge).
+          if (matchingResult) {
             await replayGate.release(callIdentity);
             settlementOrder.push(recorded!.opId);
             // A cached replay dispatches no worker, so this attempt's credential is
             // never handed to one; revoke it immediately rather than leave it live.
             revokeAttempt();
-            return cached.outcome === "value" ? { ok: true, value: cached.value } : { ok: false };
+            return cached.outcome === "value" ? { ok: true, value: scrubFamilyStamps(cached.value) } : { ok: false };
           }
           diverged = true;
           // From the first changed/undispatched call on, nothing further is cached,
@@ -1709,7 +1758,7 @@ export class Supervisor {
               throw controlError("replacement-unresolved", "The replacement did not publish a verified effect.",
                 "Resolve the replacement before proceeding with dependent work.");
             }
-            return reply;
+            return unstamped(reply);
           } catch (err) {
             if (err instanceof InjectedFault) {
               faulted = err;
@@ -1834,7 +1883,7 @@ export class Supervisor {
           const effectCtx: EffectDispatch = { request, callIdentity, opId, branch,
             ...(writerBinding ? { writer: writerBinding } : {}) };
           if (writerBinding) {
-            return await this.dispatchFencedWriter(state, driver, req, timeoutMs, schema, nextPosition, effectCtx, revokeAttempt);
+            return unstamped(await this.dispatchFencedWriter(state, driver, req, timeoutMs, schema, nextPosition, effectCtx, revokeAttempt));
           }
 
           // Deadline (spec 6.6, 4.3, F39/F29): race the dispatch against the step
@@ -1859,11 +1908,11 @@ export class Supervisor {
             settlement.failure?.code === "needs-input" &&
             req.interaction === "may-ask"
           ) {
-            return await this.suspendForQuestion(state, req, settlement, schema, nextPosition);
+            return unstamped(await this.suspendForQuestion(state, req, settlement, schema, nextPosition));
           }
 
           const reply = await this.settle(state, settlement, schema, nextPosition, effectCtx);
-          if (!reply.ok || !resolvedFamily) return reply;
+          if (!reply.ok || !resolvedFamily) return unstamped(reply);
           const observedFamily = families?.observe({ runId, opId, driverId });
           return { ok: true, value: stampFamily(reply.value, resolvedFamily, observedFamily) };
         } catch (err) {
@@ -2290,6 +2339,42 @@ export class Supervisor {
     this.metering.bind({ identity, runId: state.runId, opId, driver, metered, cap });
   }
 
+  /**
+   * This run's operations that are no longer the current op of their call (spec 6.1,
+   * 6.4): an earlier generation after a revision, or a writer an approved replacement
+   * superseded. The budget cursor skips their recorded admissions instead of treating
+   * them as the end of the cached prefix. An op qualifies only when its call has a cached
+   * op, it is not that cached op, and it is not the call's latest recorded admission (a
+   * later refusal stays the call's current decision). The ops of a call with no cached op
+   * stay as boundaries. A legacy dispatch row maps an op to its call (this also covers a
+   * replacement op id); otherwise the positional prefix of the op id names it.
+   */
+  private supersededBudgetOps(
+    runId: string, records: readonly JournalRecord[], observations: ReturnType<typeof budgetObservationsInOrder>,
+    cache: ReadonlyMap<string, CachedSettle>, cachedOps: ReadonlySet<string>,
+  ): Set<string> {
+    const callOf = new Map<string, string>();
+    for (const row of records) {
+      if (row.kind === "dispatch" && !("format" in row)) callOf.set(row.opId, row.callIdentity);
+    }
+    const ownOps = new Map(callOf);
+    const latest = new Map<string, string>();
+    for (const event of observations) {
+      if ((event.kind !== "reservation" && event.kind !== "admission-refused") || event.runId !== runId) continue;
+      const call = callOf.get(event.opId) ??
+        (event.opId.startsWith(`${runId}-`) ? event.opId.slice(runId.length + 1).split("-g-")[0] : undefined);
+      if (!call) continue;
+      ownOps.set(event.opId, call);
+      latest.set(call, event.opId);
+    }
+    const superseded = new Set<string>();
+    for (const [opId, call] of ownOps) {
+      if (cachedOps.has(opId) || !cache.has(call) || latest.get(call) === opId) continue;
+      superseded.add(opId);
+    }
+    return superseded;
+  }
+
   private restoreMetering(state: RunState, ledger: BudgetLedger, records: readonly JournalRecord[]): void {
     const observations = ledger.observations();
     const settlements = new Map(records.flatMap((row) => row.kind === "settle" && !("format" in row) ? [[row.opId, row]] : []));
@@ -2305,12 +2390,15 @@ export class Supervisor {
         event.source === dispatch.opId);
       const accounted = observations.some((event) => (event.kind === "debit" || event.kind === "telemetry-recovered") &&
         event.source === dispatch.opId);
+      // The saved file can only ADD the metered declaration: the route's own current
+      // declaration is re-checked, so lost usage on a metered route is never zero spend.
+      const metered = saved.metered === true || routeMetering(driver).metered;
       this.metering.bind({ identity: ledger.identity, runId: state.runId, opId: dispatch.opId, driver, cap: saved.cap,
-        metered: saved.metered, accounted, ...(fault?.kind === "telemetry-fault" ? { faultId: fault.faultId } : {}) });
+        metered, accounted, ...(fault?.kind === "telemetry-fault" ? { faultId: fault.faultId } : {}) });
       const settled = settlements.get(dispatch.opId);
       if (settled?.sideEffect === "pending") this.metering.holdForInspection(dispatch.opId);
       if (!fault && !accounted && settled) this.chargeUsage(ledger, state.runId, dispatch.opId, settled.usage);
-      if (!fault && !accounted && !settled && saved.metered) this.metering.timedOut(ledger, dispatch.opId);
+      if (!fault && !accounted && !settled && metered) this.metering.timedOut(ledger, dispatch.opId);
     }
   }
 
@@ -2394,6 +2482,7 @@ export class Supervisor {
     nextPosition: () => number,
     late?: Promise<Settlement>,
     revokeCredential?: () => void,
+    claimSettle?: () => boolean,
   ): Promise<boolean> {
     // A fenced-capture writer: under its commit-journal run lock, CLOSE the attempt
     // (revocation + owning-driver cancellation request + pending settlement, fsynced)
@@ -2405,6 +2494,10 @@ export class Supervisor {
       if (!decision.revoked) return false;
       if (state.ledger) this.metering.holdForInspection(req.opId);
     }
+    // One legacy settlement per op: a stop-revoked writer whose settlement is already
+    // being refused (`refuseRevokedWriter`) owns the op's settle, so the deadline writes
+    // none and leaves the call to that path.
+    if (claimSettle && !claimSettle()) return false;
     revokeCredential?.();
     const failure = makeErrorEnvelope({
       code: "deadline-exceeded",
@@ -2425,10 +2518,41 @@ export class Supervisor {
     late?.then((settlement) => this.onLateSettlement(state, req.opId, settlement), () => undefined);
     // The cancellation REQUEST is recorded immediately; it reaches the owning driver.
     state.observed.cancellations.set(req.opId, "requested");
+    // The cancellation itself is best-effort; a failed RECONCILIATION (a fence or
+    // disposition integrity check) is an authority alarm, recorded durably, never dropped.
     void Promise.resolve().then(() => driver.cancel(req.opId)).then((cancel) => {
       if (cancel.cancelled === "confirmed") state.observed.cancellations.set(req.opId, "confirmed");
-    }).catch(() => undefined).then(() => writer ? this.writerDeadlines.reconcile(req.opId) : undefined).catch(() => undefined);
+    }).catch(() => undefined).then(() => writer ? this.writerDeadlines.reconcile(req.opId) : undefined)
+      .catch((error: unknown) => this.recordWriterIntegrityFault(state, req.opId, error));
     return true;
+  }
+
+  /** The durable integrity-fault record of one writer op under its run directory. */
+  private writerIntegrityPath(dir: string, opId: string): string {
+    return path.join(dir, "writer-integrity", `${opId}.json`);
+  }
+
+  /**
+   * A background reconciliation of a revoked writer failed (spec 6.6, 7.3), typically a
+   * fence-witness or disposition integrity check. The writer stays pending (its checkout,
+   * slot and reservation are retained, nothing is inspected, retired or published); the
+   * failure is recorded durably as a typed `writer-integrity-fault` envelope under the
+   * run directory and surfaced on the fenced-writer report, also after a restart.
+   */
+  private recordWriterIntegrityFault(state: RunState, opId: string, error: unknown): void {
+    try {
+      const failure = redactEnvelope(makeErrorEnvelope({
+        code: "writer-integrity-fault",
+        message: `the reconciliation of the revoked writer ${opId} failed: ${error instanceof Error ? error.message : String(error)}`,
+        remediation: "inspect the writer's commit journal and checkout; the writer stays pending until the fault is resolved",
+        retriable: false,
+      }), state.redact);
+      writeDurableJson(this.writerIntegrityPath(state.dir, opId), { opId, failure });
+      this.writerDeadlines.recordIntegrityFault(opId, failure.message);
+      this.notifyWatchers(state);
+    } catch {
+      // The record could not be written: the writer still stays pending (fail closed).
+    }
   }
 
   /**
@@ -2443,7 +2567,7 @@ export class Supervisor {
     try {
       if (this.writerDeadlines.isWriter(opId)) {
         await this.writerDeadlines.refuseLate(opId, settlement);
-        await this.writerDeadlines.reconcile(opId);
+        await this.writerDeadlines.reconcile(opId).catch((error: unknown) => this.recordWriterIntegrityFault(state, opId, error));
       }
       if (state.ledger) this.chargeUsage(state.ledger, state.runId, opId, settlement.usage);
     } catch {
@@ -2461,7 +2585,10 @@ export class Supervisor {
     settlement: Settlement,
     nextPosition: () => number,
     writer: WriterBinding,
+    claimSettle: () => boolean,
   ): Promise<AgentReply> {
+    // The deadline already settled this op (and refuses its late settlement itself).
+    if (!claimSettle()) return { ok: false };
     await this.writerDeadlines.refuseLate(writer.assignment.opId, settlement);
     const failure = makeErrorEnvelope({
       code: "attempt-revoked",
@@ -2831,7 +2958,11 @@ export class Supervisor {
     const writer = ctx.writer!;
     const worker = driver.dispatch(req);
     let timeoutDecision: Promise<boolean> | undefined;
-    const timeOut = () => timeoutDecision ??= this.onDeadline(state, driver, req, nextPosition, worker, revokeCredential);
+    // Exactly one legacy settlement per op: the deadline path and the revoked-writer
+    // refusal race for it (a stop can revoke the attempt before the deadline fires).
+    let settleClaimed = false;
+    const claimSettle = (): boolean => settleClaimed ? false : (settleClaimed = true);
+    const timeOut = () => timeoutDecision ??= this.onDeadline(state, driver, req, nextPosition, worker, revokeCredential, claimSettle);
     const deadline = Promise.withResolvers<AgentReply>();
     const cancelTimer = timeoutMs === undefined ? undefined : (this.opts.timer ?? realDeadlineTimer)(timeoutMs, () => {
       void timeOut().then((revoked) => { if (revoked) deadline.resolve({ ok: false }); }, deadline.reject);
@@ -2841,14 +2972,14 @@ export class Supervisor {
       try {
         settlement = await worker;
         if (timeoutDecision && await timeoutDecision) return { ok: false };
-        if (this.writerDeadlines.isRevoked(ctx.opId)) return this.refuseRevokedWriter(state, settlement, nextPosition, writer);
+        if (this.writerDeadlines.isRevoked(ctx.opId)) return this.refuseRevokedWriter(state, settlement, nextPosition, writer, claimSettle);
         return await this.settleFencedWriterSteps(state, settlement, schema, nextPosition, ctx);
       } catch (error) {
         if (error instanceof InjectedFault) throw error;
         if (timeoutDecision || (timeoutMs !== undefined && Date.now() >= writer.assignment.deadlineAt)) {
           if (await timeOut()) return { ok: false };
         }
-        if (settlement && this.writerDeadlines.isRevoked(ctx.opId)) return this.refuseRevokedWriter(state, settlement, nextPosition, writer);
+        if (settlement && this.writerDeadlines.isRevoked(ctx.opId)) return this.refuseRevokedWriter(state, settlement, nextPosition, writer, claimSettle);
         throw error;
       }
     })();
@@ -2867,11 +2998,36 @@ export class Supervisor {
     nextPosition: () => number,
     ctx: EffectDispatch,
   ): Promise<AgentReply> {
-    const writer = ctx.writer!;
     if (settlement.opId !== ctx.opId) {
       throw controlError("effect-unverified", "the worker did not return a settlement for the dispatched writer operation",
         "inspect the operation and its checker evidence before continuing");
     }
+    // A writer holds its reservation from bind until its effect is inspected. Once a
+    // non-revoked writer has SETTLED, its usage is accounted here, so every terminal
+    // outcome returns the unused cap to the shared turn (spec 4.3, 6.6): a failure, a
+    // scope or checker denial, an invalid reply or a failed publication releases it as
+    // surely as a publication does. Only a still-fenced (pending) capture keeps it.
+    let retainReservation = false;
+    try {
+      return await this.settleFencedWriterEffect(state, settlement, schema, nextPosition, ctx, () => { retainReservation = true; });
+    } catch (error) {
+      if (!(error instanceof InjectedFault) && !retainReservation && state.ledger) {
+        this.metering.releaseReservation(state.ledger, settlement.opId);
+      }
+      throw error;
+    }
+  }
+
+  /** The settled writer's capture -> verify -> publish (see `settleFencedWriterSteps`). */
+  private async settleFencedWriterEffect(
+    state: RunState,
+    settlement: Settlement,
+    schema: Record<string, unknown> | boolean | undefined,
+    nextPosition: () => number,
+    ctx: EffectDispatch,
+    retainReservation: () => void,
+  ): Promise<AgentReply> {
+    const writer = ctx.writer!;
     if (state.ledger) {
       this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
       if (state.ledger.capOverrun({ runId: state.runId, opId: settlement.opId })) {
@@ -2884,6 +3040,7 @@ export class Supervisor {
       const failure = settlement.failure ?? makeErrorEnvelope({ code: "driver-failure", message: "the writer reported a failure",
         remediation: "inspect the driver output and retry", retriable: true });
       this.writeSettleFailure(state, settlement, failure, nextPosition());
+      if (state.ledger) this.metering.releaseReservation(state.ledger, settlement.opId);
       return { ok: false };
     }
 
@@ -2933,7 +3090,8 @@ export class Supervisor {
         return { ok: true, value };
       }
       // A still-fenced (pending) or scope-denied candidate fails the op CLOSED; the ref
-      // never left base and nothing is cached.
+      // never left base and nothing is cached. A pending capture keeps its reservation.
+      if (captured.state === "pending") retainReservation();
       const reason = captured.state === "pending" ? "the writer is still fenced; no effect could be captured" :
         `the captured candidate was ${"reason" in captured ? captured.reason : captured.state}`;
       throw controlError("effect-unverified", reason, "inspect the quarantined candidate and the assigned scope");
@@ -3108,7 +3266,9 @@ export class Supervisor {
         const commitPath = this.commitJournalPath(runId, opId);
         if (existsSync(commitPath)) {
           try {
-            const tagged = new Journal(commitPath, this.repoDir(), undefined, state.redactor);
+            // The same admission secret set as a live writer's journal (seeds, the run's live
+            // secrets and the live bearers), so a restored late inspection admits identically.
+            const tagged = new Journal(commitPath, this.repoDir(), undefined, this.writerRedactor(state));
             const rows = tagged.readAll();
             const bound = rows.find((row) => row.kind === "dispatch" && "format" in row);
             const revoked = rows.find((row) => row.kind === "revocation");
@@ -3124,6 +3284,10 @@ export class Supervisor {
               this.writerDeadlines.restoreRevocation({ runId, opId, driverId: bound.driver, binding: writer,
                 checkout: bound.worktree.path, grant: bound.resolvedGrant }, revoked.cause, state.worktree,
                 () => state.scheduler.restoreHeldSlot());
+              const integrity = readJsonIfPresent<{ opId?: unknown; failure?: { message?: unknown } }>(this.writerIntegrityPath(state.dir, opId));
+              if (integrity?.opId === opId && typeof integrity.failure?.message === "string") {
+                this.writerDeadlines.recordIntegrityFault(opId, integrity.failure.message);
+              }
               if (!normal) {
                 const position = settlementCounter++;
                 const failure = makeErrorEnvelope({ code: revoked.cause === "timeout" ? "deadline-exceeded" : "run-stopped",
@@ -4250,7 +4414,13 @@ export class Supervisor {
     if (existsSync(state.worktree.path) && !this.writerDeadlines.isPendingCheckout(state.runId, state.worktree.path)) {
       await this.worktrees.remove(this.repoDir(), state.worktree.path);
     }
-    await this.writerDeadlines.cleanupSettled(state.runId, state.worktree.path);
+    // A settled writer's private checkout is retired only when clean (spec 7.1); one that
+    // is not is retained and recorded durably for inspection, never force-removed.
+    for (const retained of await this.writerDeadlines.cleanupSettled(state.runId, state.worktree.path)) {
+      try {
+        writeDurableJson(path.join(state.dir, "retained-checkouts", `${retained.opId}.json`), retained);
+      } catch { /* the checkout itself is retained either way */ }
+    }
     // Likewise any clean fresh checkout cut after a revoked writer tainted the run's.
     await this.writerDeadlines.cleanupFresh(state.runId, (checkout) => this.worktrees.remove(this.repoDir(), checkout));
   }

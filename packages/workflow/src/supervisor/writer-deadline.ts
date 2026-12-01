@@ -37,7 +37,7 @@ import * as path from "node:path";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import type { JournalRecord } from "@afw/schemas";
 import { observeIssuedFence } from "../boundary/os-launcher.ts";
-import { captureTree } from "../candidate-tree.ts";
+import { captureTree, checkoutEqualsTree } from "../candidate-tree.ts";
 import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import { assignedRefTip, noChangeEvidenceDigest } from "../journal/verified-object.ts";
 import type { Journal } from "../journal/journal.ts";
@@ -101,6 +101,20 @@ export interface FencedWriterAttemptReport extends WriterReconciliation {
   readonly runId: string;
   readonly driverId: string;
   readonly revoked: boolean;
+  /** A recorded reconciliation integrity fault (the attempt then stays pending). */
+  readonly integrityFault?: string;
+  /** Why a settled writer's checkout was retained instead of retired (spec 7.1). */
+  readonly retainedCheckout?: string;
+}
+
+/** A settled writer's checkout retained at run end because it was not clean (spec 7.1). */
+export interface RetainedCheckout {
+  readonly runId: string;
+  readonly opId: string;
+  readonly checkout: string;
+  /** The durably retained tree the checkout was compared with (publication or base). */
+  readonly retainedTree: string;
+  readonly reason: string;
 }
 
 interface LiveWriter {
@@ -112,6 +126,8 @@ interface LiveWriter {
   readonly grant: Grant;
   revoked: boolean;
   cause?: RevocationCause;
+  integrityFault?: string;
+  retainedCheckout?: string | undefined;
   reconciled?: WriterReconciliation;
   reconciling?: Promise<WriterReconciliation> | undefined;
   heldSlot?: (() => void) | undefined;
@@ -251,15 +267,34 @@ export class WriterDeadlines {
       live.revoked && live.reconciled?.state !== "reconciled");
   }
 
-  async cleanupSettled(runId: string, mainCheckout: string): Promise<void> {
+  /**
+   * Retire the private checkouts of a run's SETTLED writers (spec 7.1: only a clean
+   * checkout is removed). A settled writer's checkout is clean when its whole content is
+   * exactly what was durably retained: the published candidate's tree, or the expected
+   * base for a no-change settlement. Then nothing in it can be lost and it is retired.
+   * Any other content (a file written after capture, say) is RETAINED and returned, so
+   * the caller records it; it is never force-removed.
+   */
+  async cleanupSettled(runId: string, mainCheckout: string): Promise<RetainedCheckout[]> {
+    const retained: RetainedCheckout[] = [];
     for (const live of this.writers.values()) {
       if (live.runId !== runId || live.checkout === mainCheckout || live.revoked || !existsSync(live.checkout)) continue;
       const rows = attemptRows(live.binding.journal.readAll(), live.binding.assignment);
       if (!rows.some((row) => row.kind === "writer-fenced")) continue;
-      if (rows.some((row) => row.kind === "publication" || (row.kind === "settle" && row.sideEffect === "none"))) {
+      const publication = rows.find((row) => row.kind === "publication");
+      const unchanged = rows.some((row) => row.kind === "settle" && row.sideEffect === "none");
+      if (!publication && !unchanged) continue;
+      const durable = publication?.kind === "publication" ? publication.candidateId : live.binding.assignment.expectedBase;
+      if (checkoutEqualsTree(live.binding.repository, live.checkout, durable)) {
         await this.retire(live);
+        live.retainedCheckout = undefined;
+      } else {
+        const reason = "the settled writer's checkout differs from its durably retained tree";
+        live.retainedCheckout = reason;
+        retained.push({ runId, opId: live.opId, checkout: live.checkout, retainedTree: durable, reason });
       }
     }
+    return retained;
   }
 
   async recoverAppliedPublication(opId: string, receipt: CommitReceipt): Promise<PublishOutcome | undefined> {
@@ -435,7 +470,19 @@ export class WriterDeadlines {
       ...(live.reconciled ?? { opId: live.opId, attemptId: live.binding.assignment.attemptId,
         state: live.revoked ? "pending" as const : "not-revoked" as const }),
       runId: live.runId, driverId: live.driverId, revoked: live.revoked,
+      ...(live.integrityFault !== undefined ? { integrityFault: live.integrityFault } : {}),
+      ...(live.retainedCheckout !== undefined ? { retainedCheckout: live.retainedCheckout } : {}),
     }));
+  }
+
+  /**
+   * Record that a reconciliation of a revoked attempt failed an integrity check (a fence
+   * witness or disposition that differs from the durable record). The attempt is not
+   * reconciled: it stays pending, keeps its checkout, slot and reservation.
+   */
+  recordIntegrityFault(opId: string, reason: string): void {
+    const live = this.writers.get(opId);
+    if (live && live.reconciled?.state !== "reconciled") live.integrityFault = reason;
   }
 
   /** Remove the run's clean fresh checkouts at run end (a dirty one is retained, never forced). */

@@ -111,6 +111,46 @@ export function captureTree(repo: string, checkout: string, a: OperationAssignme
   return { tree: applyEdits(repo, a.expectedBase, edits, a.runId) };
 }
 
+/**
+ * Whether a checkout's WHOLE filesystem content (ignored and untracked files included,
+ * the top-level `.git` link excluded) is exactly the tree of `revision`: the same paths,
+ * blob identities and modes, computed as `captureTree` computes them. Read-only: it
+ * writes no Git object and no index. Any unreadable or unsupported entry is "not equal".
+ */
+export function checkoutEqualsTree(repo: string, checkout: string, revision: string): boolean {
+  try {
+    const expected = treeEntries(repo, revision);
+    const algorithm = revision.length === 64 ? "sha256" : "sha1";
+    if (lstatSync(checkout).isSymbolicLink()) return false;
+    const seen = new Set<string>();
+    const walk = (directory: string, prefix: string): boolean => {
+      for (const file of readdirSync(directory, { withFileTypes: true })) {
+        if (!prefix && file.name === ".git") continue;
+        const name = prefix + file.name;
+        const full = path.join(directory, file.name);
+        const stat = lstatSync(full);
+        if (stat.isDirectory() && !stat.isSymbolicLink()) {
+          if (!walk(full, name + "/")) return false;
+          continue;
+        }
+        if (!stat.isFile() && !stat.isSymbolicLink()) return false;
+        const entry = expected.get(name);
+        if (!entry) return false;
+        const bytes = stat.isSymbolicLink() ? readlinkSync(full, { encoding: "buffer" }) : readFileSync(full);
+        const executable = process.platform === "win32" ? entry.mode === "100755" : (stat.mode & 0o111) !== 0;
+        const mode = stat.isSymbolicLink() ? "120000" : executable ? "100755" : "100644";
+        const oid = createHash(algorithm).update("blob " + bytes.length + "\0").update(bytes).digest("hex");
+        if (!identical(entry, { oid, mode })) return false;
+        seen.add(name);
+      }
+      return true;
+    };
+    return walk(checkout, "") && seen.size === expected.size;
+  } catch {
+    return false;
+  }
+}
+
 /** Reject overlapping approved paths, including directory/file prefix collisions. */
 export function expectedMergeTree(repo: string, baseId: string, commits: readonly string[], runId: string): string {
   const base = treeEntries(repo, baseId);

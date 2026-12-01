@@ -45,12 +45,23 @@ class FixtureCommitService extends SupervisorCommitService {
     if (!source) return;
     fixtureSources.add(source);
     if (!restoreObserver) {
+      // A suite that ran earlier in this process may have installed its own persistent
+      // observer (the shared git-double fixture does). Restoring this spy must hand that
+      // observer back, not drop it, or every later fixture writer stays "still fenced".
+      const current = launcherBoundary.observeIssuedFence as typeof genuineObservation & {
+        getMockImplementation?: () => typeof genuineObservation | undefined;
+      };
+      const prior = typeof current.getMockImplementation === "function" ? current.getMockImplementation() : undefined;
+      const fallback = prior ?? genuineObservation;
       const observer = spyOn(launcherBoundary, "observeIssuedFence").mockImplementation(async (worker, assignment, checkout, boundGrant) => {
-        if (!worker || !fixtureSources.has(worker)) return genuineObservation(worker, assignment, checkout, boundGrant);
+        if (!worker || !fixtureSources.has(worker)) return fallback(worker, assignment, checkout, boundGrant);
         const witness = await worker.observe(assignment);
         return witness && { ...witness, bindingDigest: digest(assignment) };
       });
-      restoreObserver = () => observer.mockRestore();
+      restoreObserver = () => {
+        observer.mockRestore();
+        if (prior) spyOn(launcherBoundary, "observeIssuedFence").mockImplementation(prior);
+      };
     }
   }
 }
