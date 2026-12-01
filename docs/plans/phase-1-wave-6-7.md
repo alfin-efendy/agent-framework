@@ -224,7 +224,18 @@ this section and a later section follows this section and raises the conflict.
      `phase1Verification`, provisioning vocabulary) are not yet described in any spec/README
      text; **W67-INT** owns that documentation update in Round C (same commit as the wiring),
      under the instruction-contract lint.
-7. **Round-B dispatch order (binding).** The cross-family review of the Wave-5b authority fix
+7. **Round-B dispatch order (binding; amended after contract re-review #3).** The contract's
+   Round-B gate is applied per SEAM rather than per round: a task starts as soon as every seam
+   it consumes is `ok` in the latest contract review. After re-review #3 (feeac3e) that means
+   **W7-EVID** (GATE-1 evidence shape, self-test list, CI config) and **W6-WIRE** (merge op,
+   resolver + stamps, metering, review receipt; its `ProbeSessionFactory` deliverable is done
+   LAST against the then-current contract) start immediately; **W6-XMV** starts once the
+   capability-record policy fix in `drivers/**` is committed; **W6-OSB, W6-EMIT, W6-PROBE,
+   W6-DIM, W6-X, W6-DETACH and W7-GATE** (all consumers of the GATE-2/GATE-3 evidence
+   verification seams still `loose`) start only after the contract owner's fix pass (round 4,
+   by the reviewing family itself) and re-review #4 are sound. The budgeted-replay fix below is
+   committed (cf10c30), so W6-WIRE's prerequisite is met.
+   Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
    and the tape cursor stops at a superseded op's reservation (sibling/child reservations switch
@@ -302,6 +313,18 @@ this section and a later section follows this section and raises the conflict.
      refuse an unsupported effort like the ACP routes (F24 wrong-route control on every route).
    - **W6-PROBE / W6-DIM (M6 host integration):** a probed, turn-attested host-usage feed so F21's
      shared-turn budget leg stops standing in a host-turn run for the host's consumption.
+10. **The offline gate must cover `tests/gate` and `tests/replay` (binding).** `ci:tier1` is
+    `bun test packages servers plugins tests/conformance`; the Phase-0 gate-runner tests under
+    `tests/gate/**` and the recorded-journal replay suite under `tests/replay/**` are outside it,
+    and seven of their tests were red at HEAD for several commits without any gate noticing
+    (`capabilities.test.ts` expecting a Phase-0 record policy `"phase-0"`; six replay recordings
+    predating the grant-bound `inputDigest`, which the B4 rule makes ineligible for reuse). Until
+    W7-EVID lands, every verification run and every commit gate in this plan uses
+    `bun test packages servers plugins tests/conformance tests/gate tests/replay --timeout 30000`.
+    **W7-EVID** adds `tests/gate` and `tests/replay` to the mandatory CI suites (both platforms) and
+    to `ci:tier1` itself in the same commit as its CI changes. The replay recordings are regenerated
+    only through the suite's own recorder, never hand-edited; a recording that cannot be reproduced
+    by the current runtime is a finding, not a fixture to patch.
 
 ---
 

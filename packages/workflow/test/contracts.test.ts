@@ -30,6 +30,10 @@ import {
   routeEntriesFromAcpRoutes,
   OPENCODE_ROUTES,
   HERMES_ROUTES,
+  claudeCliTemplate,
+  codexExecTemplate,
+  acpGenericTemplate,
+  capabilityTemplates,
   verifyProbeAttempt,
   isVerifiedProbeAttempt,
   probeHandoffDigest,
@@ -54,6 +58,17 @@ import {
 } from "../../../tests/acceptance/lib/phase1.ts";
 import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
+
+describe("capability template policy labels: Phase-0 drivers stay phase-0 unless a caller passes its policy", () => {
+  test("the three Phase-0 driver templates default to phase-0; an explicit Phase-1 policy is honored", () => {
+    for (const make of [claudeCliTemplate, codexExecTemplate, acpGenericTemplate]) expect(make("windows", "default").policy).toBe("phase-0");
+    const shipped = capabilityTemplates();
+    for (const id of ["claude-cli", "codex-exec", "acp-generic"]) expect(shipped[id]!.policy).toBe("phase-0");
+    for (const id of ["agy-cli", "pi-rpc", "copilot"]) expect(shipped[id]!.policy).toBe("phase-1");
+    expect(claudeCliTemplate("windows", "default", "phase-1").policy).toBe("phase-1");
+    expect(codexExecTemplate("linux", "m", "phase-1")).toMatchObject({ policy: "phase-1", hostOS: "linux", model: "m" });
+  });
+});
 
 describe("fixed runtime limits (spec 4.1, 6.6)", () => {
   test("one nesting level, the per-tree agent cap and the pure-item limit are fixed", () => {

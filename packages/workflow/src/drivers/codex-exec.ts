@@ -55,14 +55,19 @@ function untestedStates(): CapabilityRecord["states"] {
  * `executionBoundary` — are filled by the reproducible capability probe on the
  * Windows runner (GATE-2), never here. W3-INT aggregates this template into
  * `capability.ts`.
+ *
+ * `codex-exec` is a Phase-0 driver: its template keeps the Phase-0 policy label by
+ * default (the shipped template set, the Phase-0 codex probe and the G-A..G-E runner).
+ * A Phase-1 caller passes its policy explicitly; a live driver record always carries
+ * its dispatch context's policy.
  */
-export function codexExecTemplate(hostOS = "windows", model = "default"): CapabilityRecord {
+export function codexExecTemplate(hostOS = "windows", model = "default", policy = "phase-0"): CapabilityRecord {
   const record: CapabilityRecord = {
     driver: "codex-exec",
     adapterVersion: "0.0.0",
     model,
     hostOS,
-    policy: "phase-1",
+    policy,
     structuredOutput: "native",
     effortLevels: ["low", "medium", "high"],
     usageAccounting: "admission-only",
