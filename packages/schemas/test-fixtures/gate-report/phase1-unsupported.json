@@ -1,30 +1,83 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:a08fdaf70e645ae019855af7204dde911d07cb47f8cfb29206a6640c87c5e0f2",
+  "evidenceDigest": "sha-256:4d91f13750fbd2f303436f6af6a13170b0e626e3cdfc508515a41d9c087aee80",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
     "harnesses": {
-      "claude": "pinned",
-      "opencode": "pinned"
+      "claude": {
+        "version": "2.1.314",
+        "note": "claude harness pin"
+      },
+      "codex": {
+        "version": null,
+        "note": "codex harness pin"
+      },
+      "agy": {
+        "version": null,
+        "note": "agy harness pin"
+      },
+      "opencode": {
+        "version": "2.2.5",
+        "note": "opencode harness pin"
+      },
+      "pi": {
+        "version": null,
+        "note": "pi harness pin"
+      },
+      "hermes": {
+        "version": null,
+        "note": "hermes harness pin"
+      },
+      "copilot": {
+        "version": null,
+        "note": "copilot harness pin"
+      }
     },
     "models": {
-      "claude": "pinned",
-      "opencode": "pinned"
+      "claude": {
+        "id": null,
+        "note": "claude model pin"
+      },
+      "codex": {
+        "id": null,
+        "note": "codex model pin"
+      },
+      "agy": {
+        "id": null,
+        "note": "agy model pin"
+      },
+      "opencode": {
+        "id": null,
+        "note": "opencode model pin"
+      },
+      "pi": {
+        "id": null,
+        "note": "pi model pin"
+      },
+      "hermes": {
+        "id": null,
+        "note": "hermes model pin"
+      },
+      "copilot": {
+        "id": null,
+        "note": "copilot model pin"
+      }
     }
   },
   "independentVerification": {
     "reviewerModelFamily": "alibaba",
     "observedReviewerIdentity": "third-family-reviewer-model-01",
     "observedReviewerFamily": "alibaba",
-    "producerIdentity": "phase-1-producers",
+    "producerIdentity": "Produced-By-Family trailers over the phase range",
     "producerFamilies": [
       "anthropic",
       "openai"
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:a08fdaf70e645ae019855af7204dde911d07cb47f8cfb29206a6640c87c5e0f2"
+    "boundEvidenceDigest": "sha-256:4d91f13750fbd2f303436f6af6a13170b0e626e3cdfc508515a41d9c087aee80",
+    "receiptDigest": "sha-256:bb1bdef0b6283a3c72d3eefdf6ffa0cfb209417df0d8c781811ab2fc3ce359d4"
   },
   "phase": "phase-1",
   "gates": [
@@ -165,7 +218,7 @@
           "name": "probe:agy-cli/stream",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned, harness.agy.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -174,7 +227,9 @@
             "os.egress-rule-group",
             "harness.agy.installed",
             "harness.agy.version-pinned",
-            "harness.agy.model-pinned"
+            "harness.agy.model-pinned",
+            "harness.agy.auth",
+            "operator.live-spend-consent"
           ]
         },
         {
@@ -226,54 +281,21 @@
           "name": "probe:opencode/free-model",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.opencode.model-pinned, route.opencode-free-model.reachable",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.opencode.model-pinned",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
             "os.worker-credential-refs",
             "os.process-creation-right",
             "os.egress-rule-group",
-            "harness.opencode.model-pinned",
-            "route.opencode-free-model.reachable"
+            "harness.opencode.model-pinned"
           ]
         },
         {
           "name": "probe:pi-rpc/rpc",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned",
-          "prerequisites": [
-            "os.worker-accounts",
-            "os.worker-sids",
-            "os.worker-credential-refs",
-            "os.process-creation-right",
-            "os.egress-rule-group",
-            "harness.pi.installed",
-            "harness.pi.version-pinned",
-            "harness.pi.model-pinned"
-          ]
-        },
-        {
-          "name": "probe:pi-rpc/json",
-          "kind": "real",
-          "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned",
-          "prerequisites": [
-            "os.worker-accounts",
-            "os.worker-sids",
-            "os.worker-credential-refs",
-            "os.process-creation-right",
-            "os.egress-rule-group",
-            "harness.pi.installed",
-            "harness.pi.version-pinned",
-            "harness.pi.model-pinned"
-          ]
-        },
-        {
-          "name": "probe:pi-rpc/acp",
-          "kind": "real",
-          "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, route.pi-acp.peer",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -283,14 +305,52 @@
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
-            "route.pi-acp.peer"
+            "harness.pi.auth",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:pi-rpc/json",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned",
+            "harness.pi.auth",
+            "operator.live-spend-consent"
+          ]
+        },
+        {
+          "name": "probe:pi-rpc/acp",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, route.pi-acp.peer, operator.live-spend-consent",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "harness.pi.installed",
+            "harness.pi.version-pinned",
+            "harness.pi.model-pinned",
+            "harness.pi.auth",
+            "route.pi-acp.peer",
+            "operator.live-spend-consent"
           ]
         },
         {
           "name": "probe:hermes/acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -299,14 +359,16 @@
             "os.egress-rule-group",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
-            "harness.hermes.model-pinned"
+            "harness.hermes.model-pinned",
+            "harness.hermes.auth",
+            "operator.live-spend-consent"
           ]
         },
         {
           "name": "probe:hermes/oneshot",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -315,14 +377,16 @@
             "os.egress-rule-group",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
-            "harness.hermes.model-pinned"
+            "harness.hermes.model-pinned",
+            "harness.hermes.auth",
+            "operator.live-spend-consent"
           ]
         },
         {
           "name": "probe:copilot/json",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned, harness.copilot.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -331,35 +395,42 @@
             "os.egress-rule-group",
             "harness.copilot.installed",
             "harness.copilot.version-pinned",
-            "harness.copilot.model-pinned"
+            "harness.copilot.model-pinned",
+            "harness.copilot.auth",
+            "operator.live-spend-consent"
           ]
         },
         {
           "name": "probe:acp-generic/claude-agent-acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, route.acp-generic.peer",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, route.acp-generic.peer, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
             "os.worker-credential-refs",
             "os.process-creation-right",
             "os.egress-rule-group",
-            "route.acp-generic.peer"
+            "harness.claude.model-pinned",
+            "route.acp-generic.peer",
+            "operator.live-spend-consent"
           ]
         },
         {
           "name": "probe:acp-generic/codex-acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, route.acp-generic.peer",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.codex.version-pinned, harness.codex.model-pinned, route.acp-generic.peer, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
             "os.worker-credential-refs",
             "os.process-creation-right",
             "os.egress-rule-group",
-            "route.acp-generic.peer"
+            "harness.codex.version-pinned",
+            "harness.codex.model-pinned",
+            "route.acp-generic.peer",
+            "operator.live-spend-consent"
           ]
         }
       ]
@@ -373,22 +444,58 @@
         {
           "name": "detached-client-cli",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "detached-client-cli",
+              "path": "suites/gate-3/r1/detached-client-cli.json",
+              "digest": "sha-256:c906e68762c61e117598c6ba6c78b2f3a9a6637c47b62963f0da2ad7a5742fe5",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "detached-client-mcp",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "detached-client-mcp",
+              "path": "suites/gate-3/r1/detached-client-mcp.json",
+              "digest": "sha-256:32b04cb1eac4a34d2800f6a33271cf34b648e0d17bf480496baecaf153ec8cbf",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "detached-client-library",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "detached-client-library",
+              "path": "suites/gate-3/r1/detached-client-library.json",
+              "digest": "sha-256:4639623e3ca98ecf41ddd21c2cb0461021c4710805c8ffc20477922bdaf6a081",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "narrowed-grant-receiver",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "narrowed-grant-receiver",
+              "path": "suites/gate-3/r1/narrowed-grant-receiver.json",
+              "digest": "sha-256:ab80771f3fc8e689417eb6f6e8e337d37d0d9519d17c0c4e1ae9a458e1fcf9f2",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "narrowed-grant-os-denial",
@@ -629,7 +736,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned, harness.agy.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -656,7 +763,9 @@
             "os.egress-rule-group",
             "harness.agy.installed",
             "harness.agy.version-pinned",
-            "harness.agy.model-pinned"
+            "harness.agy.model-pinned",
+            "harness.agy.auth",
+            "operator.live-spend-consent"
           ]
         }
       ]
@@ -768,8 +877,7 @@
             "os.worker-credential-refs",
             "os.process-creation-right",
             "os.egress-rule-group",
-            "harness.opencode.model-pinned",
-            "route.opencode-free-model.reachable"
+            "harness.opencode.model-pinned"
           ]
         }
       ]
@@ -778,7 +886,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -805,7 +913,9 @@
             "os.egress-rule-group",
             "harness.pi.installed",
             "harness.pi.version-pinned",
-            "harness.pi.model-pinned"
+            "harness.pi.model-pinned",
+            "harness.pi.auth",
+            "operator.live-spend-consent"
           ]
         },
         {
@@ -832,7 +942,9 @@
             "os.egress-rule-group",
             "harness.pi.installed",
             "harness.pi.version-pinned",
-            "harness.pi.model-pinned"
+            "harness.pi.model-pinned",
+            "harness.pi.auth",
+            "operator.live-spend-consent"
           ]
         },
         {
@@ -860,7 +972,9 @@
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
-            "route.pi-acp.peer"
+            "harness.pi.auth",
+            "route.pi-acp.peer",
+            "operator.live-spend-consent"
           ]
         }
       ]
@@ -869,7 +983,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -896,7 +1010,9 @@
             "os.egress-rule-group",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
-            "harness.hermes.model-pinned"
+            "harness.hermes.model-pinned",
+            "harness.hermes.auth",
+            "operator.live-spend-consent"
           ]
         },
         {
@@ -923,7 +1039,9 @@
             "os.egress-rule-group",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
-            "harness.hermes.model-pinned"
+            "harness.hermes.model-pinned",
+            "harness.hermes.auth",
+            "operator.live-spend-consent"
           ]
         }
       ]
@@ -932,7 +1050,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned, harness.copilot.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -959,7 +1077,9 @@
             "os.egress-rule-group",
             "harness.copilot.installed",
             "harness.copilot.version-pinned",
-            "harness.copilot.model-pinned"
+            "harness.copilot.model-pinned",
+            "harness.copilot.auth",
+            "operator.live-spend-consent"
           ]
         }
       ]
@@ -968,14 +1088,14 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, route.acp-generic.peer"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, harness.claude.model-pinned, route.acp-generic.peer, operator.live-spend-consent"
       },
       "routes": [
         {
           "route": "claude-agent-acp",
           "subject": {
             "driver": "acp-generic",
-            "harness": "acp-peer",
+            "harness": "claude",
             "mode": "claude-agent-acp",
             "adapterVersion": "1.0.0",
             "model": "pinned-probe-model",
@@ -993,14 +1113,16 @@
             "os.worker-credential-refs",
             "os.process-creation-right",
             "os.egress-rule-group",
-            "route.acp-generic.peer"
+            "harness.claude.model-pinned",
+            "route.acp-generic.peer",
+            "operator.live-spend-consent"
           ]
         },
         {
           "route": "codex-acp",
           "subject": {
             "driver": "acp-generic",
-            "harness": "acp-peer",
+            "harness": "codex",
             "mode": "codex-acp",
             "adapterVersion": "1.0.0",
             "model": "pinned-probe-model",
@@ -1018,7 +1140,10 @@
             "os.worker-credential-refs",
             "os.process-creation-right",
             "os.egress-rule-group",
-            "route.acp-generic.peer"
+            "harness.codex.version-pinned",
+            "harness.codex.model-pinned",
+            "route.acp-generic.peer",
+            "operator.live-spend-consent"
           ]
         }
       ]
@@ -1105,9 +1230,9 @@
     },
     {
       "name": "codex-native",
-      "implemented": false,
-      "offlineValidated": false,
-      "liveProvisioning": "not-applicable"
+      "implemented": true,
+      "offlineValidated": true,
+      "liveProvisioning": "unprovisioned"
     },
     {
       "name": "codex-portable-install",
@@ -1962,5 +2087,170 @@
       }
     }
   },
-  "aggregateUnsupported": true
+  "aggregateUnsupported": true,
+  "provisioning": {
+    "declaration": {
+      "items": [],
+      "harnesses": []
+    },
+    "detection": [
+      {
+        "id": "os.windows-host",
+        "present": true
+      },
+      {
+        "id": "os.worker-accounts",
+        "present": false
+      },
+      {
+        "id": "os.worker-sids",
+        "present": false
+      },
+      {
+        "id": "os.worker-credential-refs",
+        "present": false
+      },
+      {
+        "id": "os.process-creation-right",
+        "present": false
+      },
+      {
+        "id": "os.egress-rule-group",
+        "present": false
+      },
+      {
+        "id": "harness.claude.installed",
+        "present": true
+      },
+      {
+        "id": "harness.claude.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.claude.model-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.claude.auth",
+        "present": true
+      },
+      {
+        "id": "harness.codex.installed",
+        "present": true
+      },
+      {
+        "id": "harness.codex.version-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.codex.model-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.codex.auth",
+        "present": true
+      },
+      {
+        "id": "harness.agy.installed",
+        "present": false
+      },
+      {
+        "id": "harness.agy.version-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.agy.model-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.agy.auth",
+        "present": false
+      },
+      {
+        "id": "harness.opencode.installed",
+        "present": true
+      },
+      {
+        "id": "harness.opencode.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.opencode.model-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.opencode.auth",
+        "present": true
+      },
+      {
+        "id": "harness.pi.installed",
+        "present": false
+      },
+      {
+        "id": "harness.pi.version-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.pi.model-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.pi.auth",
+        "present": false
+      },
+      {
+        "id": "harness.hermes.installed",
+        "present": false
+      },
+      {
+        "id": "harness.hermes.version-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.hermes.model-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.hermes.auth",
+        "present": false
+      },
+      {
+        "id": "harness.copilot.installed",
+        "present": false
+      },
+      {
+        "id": "harness.copilot.version-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.copilot.model-pinned",
+        "present": false
+      },
+      {
+        "id": "harness.copilot.auth",
+        "present": false
+      },
+      {
+        "id": "route.pi-acp.peer",
+        "present": false
+      },
+      {
+        "id": "route.acp-generic.peer",
+        "present": false
+      },
+      {
+        "id": "route.opencode-free-model.reachable",
+        "present": true
+      },
+      {
+        "id": "operator.live-spend-consent",
+        "present": false
+      },
+      {
+        "id": "operator.harness-provisioning",
+        "present": true
+      }
+    ]
+  },
+  "routeInventoryDigest": "sha-256:bd6794f7616a864b967897243760dce06ef83d0404b109c3d0acc893bafc1a78"
 }

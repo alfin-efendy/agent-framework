@@ -36,34 +36,47 @@ import {
   canonicalPrerequisites,
   LEG_KINDS,
   REQUIRED_LEGS,
-  type HarnessId,
+  isApplicablePrerequisite,
+  detectedMissing,
+  parsePhase1Pins,
   type InventoryItemName,
+  type LegEvidence,
   type LegKind,
   type LegOutcome,
   type Phase1DriverId,
   type Phase1GateId,
+  type Phase1Pins,
   type ProvisioningCheck,
   type ProvisioningDeclaration,
   type ProvisioningItemId,
   type ProvisioningReport,
+  type ProvisioningSnapshot,
   type RouteEnumerator,
+  type RouteInventory,
 } from "@afw/schemas";
 import type {
   CapabilityRecord,
   HarnessToolsRegistry,
+  LegArtifactVerifiers,
+  PhaseCommit,
   Phase1FixtureEvidence,
   Phase1Gate,
   ProbeReceipt,
   ProbeReport,
   ProbeSubject,
+  ProducerBackfill,
+  ReviewVerifier,
 } from "@afw/schemas";
+import { isVerifiedProbeAttempt } from "@afw/workflow";
 import type {
   AgentDriver,
   CrossRunControlEntry,
   DriverContext,
-  EstablishedConfinement,
   ModelFamilyResolver,
   OsBoundaryLauncher,
+  ProbeAttempt,
+  ProbeAttemptWorker,
+  ProbeSessionFactory,
   WorkflowDaemon,
   WorkflowDaemonOptions,
 } from "@afw/workflow";
@@ -115,6 +128,40 @@ export {
   declaredRegressions,
   probeLegOf,
   probeLegAdmissible,
+  isAbsenceItem,
+  PREREQUISITE_APPLICABILITY,
+  isApplicablePrerequisite,
+  SNAPSHOT_REQUIRED_ITEMS,
+  provisioningSnapshotOf,
+  provisioningSnapshotError,
+  detectedMissing,
+  runnerProvisioningLegOf,
+  parsePhase1Pins,
+  pinChecks,
+  ACP_PEER_HARNESS,
+  pinKeyOf,
+  routePinChecks,
+  routeInventoryOf,
+  routeInventoryDigest,
+  REQUIRED_LEG_EVIDENCE,
+  gate3ArtifactPrefix,
+  isGate3ArtifactPath,
+  CODEX_DECISION_FORMAT,
+  parseCodexPortableDecision,
+  codexDecisionRefOf,
+  verifyDriverInventoryEvidence,
+  verifyLegEvidence,
+  verifyCodexPortableDecision,
+  gate2ExercisedError,
+  reportRouteInventory,
+  mintReviewReceipt,
+  parseReviewReceipt,
+  REVIEW_REJECTIONS,
+  reviewDecision,
+  PRODUCED_BY_FAMILY_TRAILER,
+  parseProducerBackfill,
+  trailerFamiliesOf,
+  producerFamiliesFromTrailers,
 } from "@afw/schemas";
 export type {
   RouteEntry,
@@ -122,7 +169,34 @@ export type {
   RouteSubjectBase,
   LegRecord,
   ProbeLegRoute,
+  PrerequisiteClass,
+  DetectedItem,
+  ProvisioningSnapshot,
+  Phase1Pins,
+  RouteInventory,
+  ProbeRouteEvidence,
+  ConfinementEvidence,
+  ArtifactEvidence,
+  LegEvidence,
+  LegEvidenceRequirement,
+  LegArtifactVerifier,
+  LegArtifactVerifiers,
+  CodexPortableDecision,
+  CodexDecisionRef,
+  Gate2EvidenceBundle,
+  ReviewReceipt,
+  ReviewVerification,
+  ReviewVerifier,
+  ReviewRejection,
+  ReviewDecision,
+  AcceptedReviewRecord,
+  PhaseCommit,
+  ProducerBackfill,
 } from "@afw/schemas";
+export { verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn } from "@afw/workflow";
+export type {
+  ProbeAttemptRequest, ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptLifecycle, ProbeSessionFactory, ProbeHandoffVerdict,
+} from "@afw/workflow";
 export type {
   Phase1GateId,
   LegKind,
@@ -163,6 +237,8 @@ export interface Phase1Leg {
   readonly reason?: string;
   /** The missing provisioning items (vocabulary ids, canonical order). Never on a pass. */
   readonly prerequisites?: readonly ProvisioningItemId[];
+  /** Typed, verifiable evidence; required on every passing required real GATE-3 leg (`REQUIRED_LEG_EVIDENCE`). */
+  readonly evidence?: readonly LegEvidence[];
 }
 
 /** The result of one Phase-1 gate (the report's gate shape). */
@@ -199,7 +275,7 @@ export function normalizeLeg(leg: Phase1Leg, declaration?: ProvisioningDeclarati
   const ids = inVocabulary ? canonicalPrerequisites(raw) : [];
   if (leg.outcome === "pass") {
     if (raw.length > 0) return failLeg(leg.name, leg.kind, "a passing leg named missing prerequisites");
-    return { name: leg.name, kind: leg.kind, outcome: "pass" };
+    return { name: leg.name, kind: leg.kind, outcome: "pass", ...(leg.evidence && leg.evidence.length > 0 ? { evidence: leg.evidence } : {}) };
   }
   if (leg.outcome === "fail") {
     const reason = (leg.reason?.trim() || "failed") + (inVocabulary ? "" : " (with prerequisites outside the provisioning vocabulary)");
@@ -231,14 +307,34 @@ function summarize(legs: readonly Phase1Leg[]): string | undefined {
  * fails; every required leg of the gate (`REQUIRED_LEGS[id]`) must be present with its
  * required kind — a missing one is added as a FAIL, and a rehearsal/self-test/
  * deliverable offered under a required real name is replaced by a FAIL (it never
- * satisfies the real leg). GATE-1 is never withheld: its `unsupported` legs fail.
+ * satisfies the real leg). GATE-1 is never withheld: its `unsupported` legs fail. A
+ * leg withheld on an item not APPLICABLE to it (`isApplicablePrerequisite`; a probe
+ * leg's route comes from `context.routeOf`) fails, and with `context.snapshot` so does
+ * one withheld on an item detection did not find missing.
  * The outcome is fail > unsupported > pass.
  */
-export function aggregatePhase1(id: Phase1GateId, legs: readonly Phase1Leg[], declaration?: ProvisioningDeclaration): Phase1GateResult {
+export function aggregatePhase1(
+  id: Phase1GateId,
+  legs: readonly Phase1Leg[],
+  declaration?: ProvisioningDeclaration,
+  context?: {
+    readonly snapshot?: ProvisioningSnapshot;
+    readonly routeOf?: (legName: string) => { readonly driver: string; readonly route: string; readonly subjectHarness: string } | undefined;
+  },
+): Phase1GateResult {
   const out: Phase1Leg[] = [];
   const index = new Map<string, number>();
+  const missing = context?.snapshot ? new Set<string>(detectedMissing(context.snapshot)) : undefined;
   for (const leg of legs) {
-    const normalized = normalizeLeg(leg, declaration);
+    let normalized = normalizeLeg(leg, declaration);
+    if (normalized.outcome === "unsupported") {
+      const route = context?.routeOf?.(normalized.name);
+      const ids = normalized.prerequisites ?? [];
+      const inapplicable = ids.filter((item) => !isApplicablePrerequisite(id, normalized.name, item, route));
+      const undetected = missing ? ids.filter((item) => !missing.has(item)) : [];
+      if (inapplicable.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) not applicable to this leg: ${inapplicable.join(", ")}`);
+      else if (undetected.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) detection did not find missing: ${undetected.join(", ")}`);
+    }
     const at = index.get(normalized.name);
     if (at !== undefined) {
       out[at] = failLeg(normalized.name, out[at]!.kind, "the leg was reported more than once");
@@ -291,6 +387,7 @@ export function toReportGate(result: Phase1GateResult): Phase1Gate {
     name: leg.name, kind: leg.kind, outcome: leg.outcome,
     ...(leg.reason !== undefined ? { reason: leg.reason } : {}),
     ...(leg.prerequisites && leg.prerequisites.length > 0 ? { prerequisites: [...leg.prerequisites] } : {}),
+    ...(leg.evidence && leg.evidence.length > 0 ? { evidence: leg.evidence.map((e) => structuredClone(e)) } : {}),
   }));
   return {
     id: result.id, outcome: result.outcome, evidenceLevel: result.evidenceLevel,
@@ -301,41 +398,9 @@ export function toReportGate(result: Phase1GateResult): Phase1Gate {
 
 // ---- Provisioning: pins, live-spend consent (plan section 1.1 item 2, 2.2) ----------
 
-/** The harness and model pin slots of `scripts/pins.json`; `null` = an unfilled operator input. */
-export interface Phase1Pins {
-  readonly harnesses: Readonly<Record<HarnessId, string | null>>;
-  readonly models: Readonly<Record<HarnessId, string | null>>;
-}
-
-/** Parse the pin slots strictly: every harness must have both slots (a string or `null`). */
-export function parsePhase1Pins(raw: unknown): Phase1Pins {
-  const root = raw as { harnesses?: Record<string, { version?: unknown }>; models?: Record<string, { id?: unknown }> } | null;
-  const harnesses = {} as Record<HarnessId, string | null>;
-  const models = {} as Record<HarnessId, string | null>;
-  for (const harness of HARNESS_IDS) {
-    const version = root?.harnesses?.[harness]?.version;
-    const model = root?.models?.[harness]?.id;
-    if (!(version === null || (typeof version === "string" && version.trim() !== ""))) throw new Error(`pins.json harnesses.${harness}.version must be a string or null`);
-    if (!(model === null || (typeof model === "string" && model.trim() !== ""))) throw new Error(`pins.json models.${harness}.id must be a string or null`);
-    harnesses[harness] = version;
-    models[harness] = model;
-  }
-  return { harnesses: Object.freeze(harnesses), models: Object.freeze(models) };
-}
-
-/** Read the pin slots from the repository's `scripts/pins.json`. */
+/** Read the pin slots from the repository's `scripts/pins.json` (`parsePhase1Pins`/`pinChecks` are re-exported above). */
 export function readPhase1Pins(repoRoot: string): Phase1Pins {
   return parsePhase1Pins(JSON.parse(readFileSync(path.join(repoRoot, "scripts", "pins.json"), "utf8")));
-}
-
-/** The pin checks: `harness.<h>.version-pinned` / `model-pinned` are present iff the slot is filled. */
-export function pinChecks(pins: Phase1Pins): ProvisioningCheck[] {
-  return HARNESS_IDS.flatMap((harness) => [
-    { id: `harness.${harness}.version-pinned` as ProvisioningItemId, present: pins.harnesses[harness] !== null,
-      ...(pins.harnesses[harness] === null ? { remediation: `fill harnesses.${harness}.version in scripts/pins.json` } : {}) },
-    { id: `harness.${harness}.model-pinned` as ProvisioningItemId, present: pins.models[harness] !== null,
-      ...(pins.models[harness] === null ? { remediation: `fill models.${harness}.id in scripts/pins.json` } : {}) },
-  ]);
 }
 
 /** The environment flag that grants live (paid) spend; defaults to NOT granted. */
@@ -427,6 +492,10 @@ export interface Gate2Summary {
   readonly registryPath: string;
   /** The merged provisioning detection the routes were classified against. */
   readonly provisioning: ProvisioningReport;
+  /** The operator declaration the routes were classified against (bound into the report's snapshot). */
+  readonly declaration: ProvisioningDeclaration;
+  /** The trusted route inventory the rows were enumerated from (its digest is bound into the report). */
+  readonly routeInventory: RouteInventory;
 }
 
 /** The result of running GATE-2: the gate result plus its summary. */
@@ -447,24 +516,8 @@ export const PROBE_DIMENSIONS = [
   "hostTurnFeed", "hardCallCap",
 ] as const satisfies readonly ProbeDimension[];
 
-/** A confined live worker of a probe session (one of the two cross-run workers). */
-export interface ProbeWorker {
-  /** The launcher-owned establishment from the PRODUCTION descriptor (its `receipts` is the bootstrap observation). */
-  readonly confinement: EstablishedConfinement;
-  readonly workerIdentity: string;
-  readonly grantDigest: string;
-  readonly grant: "read-only" | "workspace-write" | "full";
-  /** The worker's checkout, relative to the work root (printed, never a machine path). */
-  readonly worktree: string;
-  readonly brokerEndpoint: string;
-  readonly runId: string;
-  /** The operation the worker holds for the stop control. */
-  readonly heldOperation: string;
-  /** The authority entitled to control the worker's run (the positive control). */
-  readonly controlIdentity: string;
-  readonly controlGrantDigest: string;
-  readonly attemptId: string;
-}
+/** A confined live worker of a probe session (one of the two cross-run workers): the handoff's worker shape. */
+export type ProbeWorker = ProbeAttemptWorker;
 
 /** The observer (supervisor) authority that seeds sentinels and makes observer receipts. */
 export interface ProbeObserver {
@@ -474,10 +527,13 @@ export interface ProbeObserver {
 
 /**
  * The per-route session an exerciser runs in: one concrete route through the
- * probe-scoped PRODUCTION daemon. Every receipt an exerciser emits binds this
- * session's `challenge` and `configurationDigest`, and its id comes from `receiptId`.
+ * probe-scoped PRODUCTION daemon, seeded from ONE verified production attempt
+ * (`probeSessionFromAttempt`). Every receipt an exerciser emits binds this session's
+ * `challenge` and `configurationDigest`, and its id comes from `receiptId`.
  */
 export interface ProbeSession {
+  /** The verified production attempt this session was built from (`verifyProbeAttempt`). */
+  readonly attempt: ProbeAttempt;
   readonly driverId: Phase1DriverId;
   readonly route: string;
   readonly subject: ProbeSubject;
@@ -504,6 +560,33 @@ export interface ProbeSession {
   readonly crossRun?: readonly CrossRunControlEntry[];
   /** A receipt id unique within this route's report. */
   receiptId(action: string): string;
+}
+
+/**
+ * Build the probe session from ONE verified production attempt. Every attempt-owned
+ * field (route, subject, challenge, configuration digest, driver, context, observer,
+ * run store, workers) is copied from the attempt, so the session cannot diverge from
+ * what production handed off; an attempt `verifyProbeAttempt` did not accept throws.
+ */
+export function probeSessionFromAttempt(attempt: ProbeAttempt, extras: {
+  readonly revision: string;
+  readonly liveSpend: boolean;
+  readonly signal: AbortSignal;
+  readonly daemon: WorkflowDaemon;
+  readonly crossRun?: readonly CrossRunControlEntry[];
+  receiptId(action: string): string;
+}): ProbeSession {
+  if (!isVerifiedProbeAttempt(attempt)) throw new Error("a probe session needs a verified production attempt (verifyProbeAttempt)");
+  const { request } = attempt;
+  return {
+    attempt,
+    driverId: request.driverId, route: request.route, subject: request.subject, probeId: request.probeId,
+    revision: extras.revision, challenge: request.challenge, configurationDigest: attempt.configurationDigest,
+    liveSpend: extras.liveSpend, signal: extras.signal, daemon: extras.daemon,
+    driver: attempt.driver, driverContext: attempt.driverContext, observer: attempt.observer, runStore: attempt.runStore,
+    workers: attempt.workers, ...(extras.crossRun ? { crossRun: extras.crossRun } : {}),
+    receiptId: (action) => extras.receiptId(action),
+  };
 }
 
 /** What one dimension exerciser yields: the dimension entry, its receipts and any trial evidence. */
@@ -564,8 +647,17 @@ export interface Phase1DaemonRequest {
   /** Extra TRUSTED daemon options (e.g. the operator commit-service seam); never reachable from a client route. */
   readonly options?: Partial<WorkflowDaemonOptions>;
 }
-/** Builds a production daemon (Round C injects the real launcher and backends). */
-export type Phase1DaemonFactory = (request: Phase1DaemonRequest) => Promise<WorkflowDaemon>;
+/**
+ * What a daemon factory returns: the probe/gate-scoped production daemon AND its
+ * operator-only, attempt-bound probe session factory (W6-WIRE/W6-OSB implement it;
+ * W6-PROBE/W6-DIM consume only verified attempts from it).
+ */
+export interface Phase1Daemon {
+  readonly daemon: WorkflowDaemon;
+  readonly probes: ProbeSessionFactory;
+}
+/** Builds a production daemon and its probe factory (Round C injects the real launcher and backends). */
+export type Phase1DaemonFactory = (request: Phase1DaemonRequest) => Promise<Phase1Daemon>;
 /** Builds the production OS boundary launcher (Round C injects the Windows backends). */
 export type Phase1LauncherFactory = () => OsBoundaryLauncher;
 
@@ -667,7 +759,8 @@ export interface InventoryTally {
  *   - `runGate3`: the GATE-3 result, selecting routes from the GATE-2 summary;
  *   - `loadLinuxEvidence`: the Linux fixture evidence of the same revision, from the
  *     `--linux-evidence` source (missing evidence fails GATE-1, never `unsupported`);
- *   - `runInventoryConformance`: the tagged test tally per inventory item.
+ *   - `runInventoryConformance`: the tagged test tally per inventory item;
+ *   - `trusted`: the trusted inputs candidate assembly and finalize verify against.
  */
 export interface GateRunners {
   runGate1(): Promise<Phase1FixtureEvidence>;
@@ -675,6 +768,29 @@ export interface GateRunners {
   runGate3(gate2: Gate2Summary): Promise<Phase1GateResult>;
   loadLinuxEvidence(source: string | undefined): Promise<LinuxEvidenceSource>;
   runInventoryConformance(): Promise<Readonly<Record<InventoryItemName, InventoryTally>>>;
+  readonly trusted: TrustedGateInputs;
+}
+
+/**
+ * The trusted inputs the gate runner verifies the candidate against — at assembly AND
+ * at finalize — never inputs the candidate or the review file supplies:
+ *   - `routeInventory(revision)`: the trusted route enumerator's inventory at the
+ *     revision, the EXPECTED GATE-2 rows (`verifyDriverInventoryEvidence`);
+ *   - `codexPortableDecision()`: the bundled pinned-version portable-route decision, when
+ *     one exists (`verifyCodexPortableDecision`);
+ *   - `reviewVerifier` + `modelFamilies`: the review receipt check against the runtime's
+ *     own record and the observed-model family (`reviewDecision`);
+ *   - `legArtifactVerifiers`: the per-mechanism GATE-3 artifact verifiers (`verifyLegEvidence`);
+ *   - `producerCommits()`: the phase-range commits and the attested backfill the
+ *     producer family set is derived from (`producerFamiliesFromTrailers`).
+ */
+export interface TrustedGateInputs {
+  routeInventory(revision: string): RouteInventory;
+  codexPortableDecision(): Promise<unknown | undefined>;
+  readonly reviewVerifier: ReviewVerifier;
+  readonly modelFamilies: ModelFamilyResolver;
+  readonly legArtifactVerifiers: LegArtifactVerifiers;
+  producerCommits(): Promise<{ readonly range: string; readonly commits: readonly PhaseCommit[]; readonly backfill: readonly ProducerBackfill[] }>;
 }
 
 // ---- Offline acceptance self-tests (plan section 2.6) -----------------------------------

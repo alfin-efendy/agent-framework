@@ -205,12 +205,17 @@ this section and a later section follows this section and raises the conflict.
      single exported `probeLegOf(...)` (Round-A); neither re-implements the mapping.
    - **The required GATE-2 `inventory` leg** is produced by W7-GATE / Round C; W6-PROBE
      self-tests that aggregate GATE-2 stub it explicitly (never silently omit it).
-   - **W7-GATE at finalize:** re-resolve `observedReviewerIdentity` through the W6-XMV
-     resolver and require it to equal `observedReviewerFamily` (the schema cannot run the
-     resolver); derive `producerFamilies` from the `Produced-By-Family:` commit trailers over
-     the phase range (plus the attested backfill in §1.1 item 3); compute `evidenceDigest`
-     with `evidenceDigest()` over the report minus `evidenceDigest` and
-     `independentVerification`.
+   - **W7-GATE at finalize:** the review is accepted only through the Round-A **trusted
+     review receipt / injected verifier**: the reviewer's model identity is taken from the
+     reviewer run's own TRANSPORT-observed settlement evidence (never from a string in the
+     review file), resolved to a family through the W6-XMV resolver, and bound together with
+     the verdict to the candidate's exact revision and evidence digest. Re-classifying a
+     self-asserted identity string is not acceptance (contract review B1). Derive
+     `producerFamilies` from the `Produced-By-Family:` commit trailers over the phase range
+     (plus the attested backfill in §1.1 item 3) through the exported pure function; a
+     reviewer family inside that set, an unknown family, a stale binding or a failed verdict
+     each reject with its own reason. Compute `evidenceDigest` with `evidenceDigest()` over
+     the report minus `evidenceDigest` and `independentVerification`.
    - **`supervisor/cross-model.ts`** (added by the Wave-5b authority fix) uses plain-string
      families: W6-WIRE moves the call site onto `ModelFamilyResolver`, `admitCrossModelPair`
      and `observeCrossModelReply`; W6-XMV supplies the concrete resolver. Stamp names already
@@ -219,6 +224,23 @@ this section and a later section follows this section and raises the conflict.
      `phase1Verification`, provisioning vocabulary) are not yet described in any spec/README
      text; **W67-INT** owns that documentation update in Round C (same commit as the wiring),
      under the instruction-contract lint.
+7. **Round-B dispatch order (binding).** The cross-family review of the Wave-5b authority fix
+   (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
+   unchanged resume because a cache hit was made to depend on a budget-tape reservation match
+   and the tape cursor stops at a superseded op's reservation (sibling/child reservations switch
+   replay off; a published replacement re-gates approval). The fix is a journal-side cursor that
+   SKIPS superseded/foreign entries (journal owner) plus a supervisor-side change (a matching
+   result reuses without a tape match, budget reads hand off to live, a miss still takes fresh
+   admission under a distinct op id). **That fix lands and is verified BEFORE W6-WIRE starts**,
+   because W6-WIRE is the sole `supervisor.ts` owner and drives budgeted resumes. The other nine
+   Round-B tasks do not depend on it and start as soon as the contract re-review is sound. The
+   same fix also closes the review's supervisor-side minors (failed/denied capped writers release
+   their reservation; `onDeadline` reconcile integrity errors are surfaced, not swallowed; no
+   double legacy settle when a stop-revoke and the deadline race; restored revoked writers use the
+   writer redactor; `writerOutputSource` declared on `AgentDriver` rather than read through a
+   cast; stamp keys scrubbed on every call; a non-numeric `budget` refusal records an
+   observation; `restoreMetering` re-checks the route's metered capability; published writers'
+   checkouts removed only when clean, per §7.1).
 
 ---
 
@@ -803,8 +825,11 @@ mismatched receipt on a provisioned runner fails the gate.
     - `bun run gate:cross-harness` exits 3. The detached and receiver legs pass, the rehearsals
       pass, and the confinement legs are `unsupported` with their ids.
     - `bun run gate --linux-evidence <file>` exits 3 and writes the unsigned candidate.
-    - After the Codex review, `bun run gate --finalize <candidate> --review <file>` exits 3 and
-      writes `gate-report.json` with `aggregateUnsupported: true`.
+    - After the independent third-family review (§1.1 item 3: a reviewer outside the producer
+      family set derived from the commit trailers, its receipt verified against the runtime
+      record; a Codex review is the interim per-wave gate and never this record),
+      `bun run gate --finalize <candidate> --review <receipt>` exits 3 and writes
+      `gate-report.json` with `aggregateUnsupported: true`.
   - Any `fail`, and any exit 2, is a defect to fix before review.
 
 ---

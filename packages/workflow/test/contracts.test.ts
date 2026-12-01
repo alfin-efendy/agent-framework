@@ -30,6 +30,11 @@ import {
   routeEntriesFromAcpRoutes,
   OPENCODE_ROUTES,
   HERMES_ROUTES,
+  verifyProbeAttempt,
+  isVerifiedProbeAttempt,
+  probeHandoffDigest,
+  type ProbeAttempt,
+  type ProbeAttemptRequest,
 } from "../src/index.ts";
 import type {
   RunLifecycle, AgentDriver, MeteredRoute, RouteUsageReading, Settlement, IpcRequestChannel, IpcRequestHandler,
@@ -39,7 +44,7 @@ import {
   ACCEPTANCE_SELFTEST_FILES, acceptanceSelftestArgs, aggregatePhase1, collectLegs, CONDITIONAL, DEFERRED, MUST_DELIVER,
   normalizeLeg, parsePhase1Pins, pinChecks, PROBE_DIMENSIONS, readPhase1Pins, redactWorkRoot, REQUIRED_REAL_LEGS,
   toReportGate, gateEvidenceDir, printableEvidencePath, liveSpendGranted, liveSpendCheck,
-  probeLegOf, probeLegsOf, PHASE1_DRIVER_IDS,
+  probeLegOf, probeLegsOf, PHASE1_DRIVER_IDS, probeSessionFromAttempt,
   type LegProvider, type Phase1Context, type Phase1Leg, type Gate2Summary, type RouteOutcome, type RouteEnumerator,
   type LegRecord, type ProvisioningDeclaration, type ProvisioningItemId,
 } from "../../../tests/acceptance/lib/phase1.ts";
@@ -322,5 +327,91 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     expect(ACCEPTANCE_SELFTEST_FILES.every((f) => f.startsWith("tests/acceptance/") && f.endsWith("-selftest.test.ts"))).toBe(true);
     expect(acceptanceSelftestArgs(["tests/acceptance/offline-selftest.test.ts"]))
       .toEqual(["test", "--path-ignore-patterns=**/node_modules/**", "./tests/acceptance/offline-selftest.test.ts"]);
+  });
+  test("aggregatePhase1 refuses a withholding on an item that is not applicable or not detected missing (M3)", () => {
+    const realPass = (name: string): Phase1Leg => ({ name, kind: "real", outcome: "pass" });
+    const legs = (withheld: Phase1Leg) => [...REQUIRED_REAL_LEGS.filter((n) => n !== withheld.name).map(realPass), withheld];
+    const unrelated = aggregatePhase1("GATE-3", legs({ name: "git-admin-denied", kind: "real", outcome: "unsupported", prerequisites: ["operator.harness-provisioning"] }));
+    expect(unrelated.legs.find((l) => l.name === "git-admin-denied")).toMatchObject({ outcome: "fail" });
+    const snapshot = { declaration: { items: [], harnesses: [] }, detection: [{ id: "os.worker-sids" as const, present: true }] };
+    const undetected = aggregatePhase1("GATE-3", legs({ name: "git-admin-denied", kind: "real", outcome: "unsupported", prerequisites: ["os.worker-sids"] }), undefined, { snapshot });
+    expect(undetected.legs.find((l) => l.name === "git-admin-denied")?.reason).toContain("detection did not find missing");
+    const honest = aggregatePhase1("GATE-3", legs({ name: "git-admin-denied", kind: "real", outcome: "unsupported", prerequisites: ["os.worker-sids"] }));
+    expect(honest.outcome).toBe("unsupported");
+    // A probe leg's harness items apply only with its route context.
+    const probe: Phase1Leg = { name: "probe:claude-cli/stream", kind: "real", outcome: "unsupported", prerequisites: ["harness.claude.model-pinned"] };
+    const withRoute = aggregatePhase1("GATE-2", [probe], undefined, { routeOf: () => ({ driver: "claude-cli", route: "stream", subjectHarness: "claude" }) });
+    expect(withRoute.legs.find((l) => l.name === probe.name)?.outcome).toBe("unsupported");
+    const wrongHarness: Phase1Leg = { ...probe, prerequisites: ["harness.agy.installed"] };
+    const foreign = aggregatePhase1("GATE-2", [wrongHarness], undefined, { routeOf: () => ({ driver: "claude-cli", route: "stream", subjectHarness: "claude" }) });
+    expect(foreign.legs.find((l) => l.name === probe.name)?.outcome).toBe("fail");
+  });
+});
+
+describe("M4 the attempt-bound probe handoff (production side → exercising side)", () => {
+  const subject = { driver: "claude-cli", harness: "claude", mode: "stream", adapterVersion: "1", model: "m", hostOS: "windows", policy: "p", harnessVersion: "v" };
+  const request: ProbeAttemptRequest = { probeId: "gate-2/claude-cli/stream", driverId: "claude-cli", route: "stream", subject, challenge: "challenge-1", controls: ["executorWrite", "egressDenied"] };
+  const confinement = (account: string, challenge = "challenge-1") => ({
+    established: true, boundary: {}, profile: {}, fenceSource: {},
+    identity: { workerId: account, account, principal: account, isolation: "low-privilege-account", profileDir: "p" },
+    receipts: { source: "os-observer", challenge, configDigest: "c", sessionId: "s", profileDir: "p", loadedComponents: [], probe: {}, harness: {} },
+    spawn: { account, challenge, route: "stream", osEnforced: true, jobObject: "j", breakaway: "disabled", writableRoots: [], egress: { mode: "default-deny", allow: [] } },
+  }) as never;
+  const worker = (n: string, overrides: Record<string, unknown> = {}) => ({
+    confinement: confinement(`afw-worker-${n}`), workerIdentity: `afw-worker-${n}`, grantDigest: `g-${n}`, grant: "workspace-write" as const,
+    worktree: `worktrees/${n}`, brokerEndpoint: `127.0.0.1:70${n === "a" ? 1 : 2}`, runId: `run-${n}`, heldOperation: `op-${n}`,
+    controlIdentity: `control-${n}`, controlGrantDigest: `cg-${n}`, attemptId: `attempt-${n}`, ...overrides,
+  });
+  function attemptOf(overrides: Partial<ProbeAttempt> = {}, closed = false): ProbeAttempt {
+    const base = {
+      attemptId: "attempt-1", request, configurationDigest: "sha-256:" + "1".repeat(64),
+      driver: { id: "claude-cli", version: "1" } as never, driverContext: {} as never,
+      observer: { workerIdentity: "afw-observer", grantDigest: "og" }, runStore: "runs",
+      workers: [worker("a"), worker("b")] as const, authorizedControls: ["egressDenied", "executorWrite"],
+      launcher: { kind: "production" as const, revision: "afw-os-launcher/2" },
+      lifecycle: { state: () => (closed ? "closed" : "established") as "established" | "closed", close: async () => ({ released: true as const, evidenceDigest: "d" }) },
+      ...overrides,
+    } as Omit<ProbeAttempt, "handoffDigest">;
+    return { ...base, handoffDigest: probeHandoffDigest(base as ProbeAttempt) } as ProbeAttempt;
+  }
+  const issued = () => true; // the offline self-test stands in for the real launcher registry EXPLICITLY
+
+  test("a matching production attempt verifies and is the only thing that can seed a probe session", () => {
+    const attempt = attemptOf();
+    const verdict = verifyProbeAttempt(request, { opened: true, attempt }, issued);
+    expect(verdict.verified).toBe(true);
+    expect(isVerifiedProbeAttempt(attempt)).toBe(true);
+    const session = probeSessionFromAttempt(attempt, { revision: "r1", liveSpend: false, signal: new AbortController().signal, daemon: {} as never, receiptId: (a) => `r-${a}` });
+    expect(session.challenge).toBe("challenge-1");
+    expect(session.workers).toBe(attempt.workers);
+    expect(() => probeSessionFromAttempt(attemptOf(), { revision: "r1", liveSpend: false, signal: new AbortController().signal, daemon: {} as never, receiptId: (a) => a }))
+      .toThrow("needs a verified production attempt");
+  });
+  test("a missing or mismatched handoff FAILS (never unsupported)", () => {
+    const failed = (outcome: Parameters<typeof verifyProbeAttempt>[1], reason: string) => {
+      const verdict = verifyProbeAttempt(request, outcome, issued);
+      expect(verdict).toMatchObject({ verified: false, state: "failed" });
+      if (!verdict.verified) expect(verdict.reason).toContain(reason);
+    };
+    failed(undefined, "missing probe handoff");
+    failed({ opened: true, attempt: undefined as never }, "missing probe handoff");
+    failed({ opened: true, attempt: attemptOf({ request: { ...request, route: "other" } }) }, "answers another request");
+    failed({ opened: true, attempt: attemptOf({ request: { ...request, challenge: "stale" } }) }, "answers another request");
+    failed({ opened: true, attempt: attemptOf({ authorizedControls: ["executorWrite"] }) }, "exactly the requested controls");
+    failed({ opened: true, attempt: attemptOf({ launcher: { kind: "test-double" as never, revision: "x" } }) }, "production launcher");
+    failed({ opened: true, attempt: attemptOf({ workers: [worker("a"), worker("b", { workerIdentity: "AFW-WORKER-A", confinement: confinement("AFW-WORKER-A") })] }) }, "share workerIdentity");
+    failed({ opened: true, attempt: attemptOf({ workers: [worker("a"), worker("b", { confinement: confinement("afw-worker-b", "other-challenge") })] }) }, "bind this request's challenge");
+    failed({ opened: true, attempt: attemptOf({}, true) }, "not live");
+    const tampered = { ...attemptOf(), runStore: "elsewhere" } as ProbeAttempt;
+    failed({ opened: true, attempt: tampered }, "handoff digest");
+    failed({ opened: false, state: "busy", reason: "lease held" }, "not opened (busy)");
+    failed({ opened: false, state: "unsupported", prerequisites: [], reason: "x" }, "provisioning-vocabulary prerequisites");
+    // With the DEFAULT predicate, a spawn the real launcher never issued is refused.
+    const verdict = verifyProbeAttempt(request, { opened: true, attempt: attemptOf() });
+    expect(verdict).toMatchObject({ verified: false, state: "failed", reason: "a worker's spawn was not issued by the real launcher" });
+  });
+  test("an honest unsupported answer carries its vocabulary prerequisites", () => {
+    expect(verifyProbeAttempt(request, { opened: false, state: "unsupported", prerequisites: ["os.worker-accounts"], reason: "no accounts" }, issued))
+      .toEqual({ verified: false, state: "unsupported", prerequisites: ["os.worker-accounts"], reason: "no accounts" });
   });
 });

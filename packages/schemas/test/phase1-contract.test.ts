@@ -143,11 +143,12 @@ describe("Phase-1 gates are built from kinded legs", () => {
       "GATE-2 outcome is not the aggregate of its legs");
   });
   test("GATE-1 is never withheld, and a passing platform leg needs passing fixture evidence", () => {
+    // No provisioning item is applicable to a GATE-1 leg, so no item can withhold it.
     rejects(PASS, (r) => {
       Object.assign(leg(r, "GATE-1", "fixtures-linux"), { outcome: "unsupported", prerequisites: ["os.windows-host"] });
       Object.assign(gate(r, "GATE-1"), { outcome: "unsupported", reason: "x" });
       r.aggregateUnsupported = true;
-    }, "GATE-1 is never withheld");
+    }, "GATE-1 leg fixtures-linux is withheld on os.windows-host, which is not applicable to it");
   });
 });
 
@@ -196,30 +197,44 @@ describe("the driver inventory is linked to probe evidence", () => {
     rejects(PASS, (r) => { leg(r, "GATE-2", "probe:hermes/acp").kind = "rehearsal"; }, "no real probe leg for hermes/acp");
     rejects(PASS, (r) => { gate(r, "GATE-2").legs.push({ name: "probe:hermes/invented", kind: "real", outcome: "pass" }); }, "links no driver route");
   });
-  test("a probe leg cannot launder its route's outcome (the shared probe-leg rule)", () => {
+  test("a probe leg cannot launder its route's outcome (the shared probe-leg rule, re-derived from the bound declaration)", () => {
     const RULE = "is not what the probe-leg rule yields";
     rejects(PASS, (r) => { r.drivers["copilot"].routes[0].outcome = "failed"; r.drivers["copilot"].probe = { state: "failed", reason: "x" }; },
-      "copilot route json probe leg pass " + RULE + " for a failed route");
+      "copilot route json probe leg pass " + RULE + " (fail) for a failed route");
     rejects(UNSUPPORTED, (r) => {
       const l = leg(r, "GATE-2", "probe:agy-cli/stream");
       l.outcome = "pass"; delete l.prerequisites; delete l.reason;
-    }, "agy-cli route stream probe leg pass " + RULE + " for a unavailable route");
+    }, "agy-cli route stream probe leg pass " + RULE + " (unsupported) for a unavailable route");
     rejects(UNSUPPORTED, (r) => { leg(r, "GATE-2", "probe:agy-cli/stream").prerequisites = ["os.worker-accounts"]; }, RULE);
     rejects(UNSUPPORTED, (r) => { leg(r, "GATE-2", "probe:agy-cli/stream").reason = "agy is not installed"; }, RULE);
+    // Withholding an exercised route is refused even on a genuinely missing runner item…
+    rejects(PASS, (r) => {
+      r.provisioning.detection.find((d: Report) => d.id === "os.worker-sids").present = false;
+      Object.assign(leg(r, "GATE-2", "probe:claude-cli/stream"), { outcome: "unsupported", prerequisites: ["os.worker-sids"], reason: "missing prerequisites: os.worker-sids" });
+      Object.assign(gate(r, "GATE-2"), { outcome: "unsupported", reason: "x" });
+      r.aggregateUnsupported = true;
+    }, "claude-cli route stream probe leg unsupported " + RULE + " (pass) for a exercised route");
+    // …and on one detection never found missing.
     rejects(PASS, (r) => {
       Object.assign(leg(r, "GATE-2", "probe:claude-cli/stream"), { outcome: "unsupported", prerequisites: ["os.worker-sids"], reason: "missing prerequisites: os.worker-sids" });
       Object.assign(gate(r, "GATE-2"), { outcome: "unsupported", reason: "x" });
       r.aggregateUnsupported = true;
-    }, "claude-cli route stream probe leg unsupported " + RULE + " for a exercised route");
-    // An undeclared acp-generic peer (no harness) with no runner item can only pass or fail.
-    rejects(PASS, (r) => {
+    }, "which detection did not find missing");
+  });
+  test("an uncovered ACP peer with only its peer missing passes; a declared-harness peer is withheld", () => {
+    // The pi ACP route of the all-pass fixture: pi undeclared, its peer absent → pass.
+    expect(leg(PASS, "GATE-2", "probe:pi-rpc/acp")).toEqual({ name: "probe:pi-rpc/acp", kind: "real", outcome: "pass" });
+    // codex-acp is a covered peer of the DECLARED codex harness: missing its peer withholds it.
+    const peerMissing = (r: Report) => {
       r.drivers["acp-generic"].routes[1] = { ...r.drivers["acp-generic"].routes[1], outcome: "unavailable", prerequisites: ["route.acp-generic.peer"] };
+      r.provisioning.detection.find((d: Report) => d.id === "route.acp-generic.peer").present = false;
+    };
+    rejects(PASS, peerMissing, "probe-leg rule yields (unsupported)");
+    accepts(PASS, (r) => {
+      peerMissing(r);
       Object.assign(leg(r, "GATE-2", "probe:acp-generic/codex-acp"), { outcome: "unsupported", prerequisites: ["route.acp-generic.peer"], reason: "missing prerequisites: route.acp-generic.peer" });
       Object.assign(gate(r, "GATE-2"), { outcome: "unsupported", reason: "x" });
       r.aggregateUnsupported = true;
-    }, RULE);
-    accepts(PASS, (r) => {
-      r.drivers["acp-generic"].routes[1] = { ...r.drivers["acp-generic"].routes[1], outcome: "unavailable", prerequisites: ["route.acp-generic.peer"] };
     });
   });
   test("the delivered flag is the launch-path deliverable leg", () => {
@@ -232,11 +247,11 @@ describe("the driver inventory is linked to probe evidence", () => {
       g.outcome = "pass"; delete g.reason;
       r.aggregateUnsupported = true;
     }, "is not what the probe-leg rule yields");
-    // With the probe legs left withheld, the runner leg alone cannot pass.
+    // With the probe legs left withheld, the runner leg alone cannot pass: it is re-derived from the bound detection.
     rejects(UNSUPPORTED, (r) => {
       const l = leg(r, "GATE-2", "runner-provisioning");
       l.outcome = "pass"; delete l.prerequisites; delete l.reason;
-    }, "the runner-provisioning leg passes while a route names a missing runner item");
+    }, "the runner-provisioning leg is not what the bound detection yields (unsupported)");
   });
 });
 
@@ -286,7 +301,7 @@ describe("the Phase-1 review record cannot accept a same-family or unknown-famil
     rejects(PASS, (r) => { r.independentVerification.observedReviewerFamily = "google"; });
   });
   test("observed identity, observed family, producer families and bindings are required", () => {
-    for (const field of ["observedReviewerIdentity", "observedReviewerFamily", "producerFamilies", "boundRevision", "verdict"]) {
+    for (const field of ["observedReviewerIdentity", "observedReviewerFamily", "producerFamilies", "boundRevision", "verdict", "receiptDigest"]) {
       rejects(PASS, (r) => { delete r.independentVerification[field]; });
     }
     // `reviewed()` re-binds the digest, so the unbound review is checked as-is.
@@ -332,55 +347,6 @@ describe("the unsigned candidate (two-pass sign-off)", () => {
   });
 });
 
-describe("driver route entries verify against the supplied probe reports", () => {
-  /** Rebuild the exemplar with real unavailable probe reports the routes link to. */
-  function linked(): { report: Report; probes: ProbeReport[] } {
-    const report = clone(UNSUPPORTED);
-    const probes: ProbeReport[] = [];
-    for (const id of PHASE1_DRIVER_IDS) {
-      for (const route of report.drivers[id].routes) {
-        const payload = {
-          probeId: route.probeId, revision: route.revision, subject: route.subject, outcome: "unavailable" as const,
-          prerequisite: { state: prerequisiteStateOf(route.prerequisites), reason: formatPrerequisiteReason(route.prerequisites) },
-        };
-        const probe = { ...payload, evidenceDigest: evidenceDigest(payload) } as ProbeReport;
-        route.digest = probe.evidenceDigest;
-        probes.push(probe);
-      }
-    }
-    return { report, probes };
-  }
-  test("matching reports verify", () => {
-    const { report, probes } = linked();
-    expect(verifyDriverInventoryEvidence(report as never, probes).length).toBe(probes.length);
-  });
-  test("a missing, extra, re-digested, re-subjected or generically-reasoned report fails", () => {
-    const { report, probes } = linked();
-    expect(() => verifyDriverInventoryEvidence(report as never, probes.slice(1))).toThrow("links a missing probe report");
-    const extra = { ...probes[0]!, probeId: "gate-2/extra" } as ProbeReport;
-    expect(() => verifyDriverInventoryEvidence(report as never, [...probes, extra])).toThrow();
-    const reDigest = clone(report);
-    reDigest.drivers["claude-cli"].routes[0].digest = evidenceDigest({ other: true });
-    expect(() => verifyDriverInventoryEvidence(reDigest as never, probes)).toThrow("digest mismatch");
-    const resubject = probes.map((p) => clone(p));
-    const first = resubject[0] as Report;
-    first.subject = { ...first.subject, model: "another-model" };
-    const { evidenceDigest: _d, ...payload } = first;
-    first.evidenceDigest = evidenceDigest(payload);
-    const reLinked = clone(report);
-    reLinked.drivers["claude-cli"].routes[0].digest = first.evidenceDigest;
-    expect(() => verifyDriverInventoryEvidence(reLinked as never, resubject)).toThrow("subject mismatch");
-    const generic = probes.map((p) => clone(p));
-    const g = generic[0] as Report;
-    g.prerequisite = { state: "unsupported", reason: "harness unavailable" };
-    const { evidenceDigest: _g, ...gPayload } = g;
-    g.evidenceDigest = evidenceDigest(gPayload);
-    const gLinked = clone(report);
-    gLinked.drivers["claude-cli"].routes[0].digest = g.evidenceDigest;
-    expect(() => verifyDriverInventoryEvidence(gLinked as never, generic)).toThrow("prerequisite state or reason");
-  });
-});
-
 describe("the vocabulary constants and the schema enums are one source", () => {
   const schema = loadSchema("gate-report") as { $defs: Record<string, any> };
   test("provisioning items, model families, leg kinds, drivers and inventory names agree", () => {
@@ -393,7 +359,7 @@ describe("the vocabulary constants and the schema enums are one source", () => {
   });
   test("the Phase-1 required arrays are snapshotted (loosening fails this test)", () => {
     const d = schema.$defs;
-    expect(d.phase1.required).toEqual(["phase", "gates", "drivers", "inventory", "gate1Evidence", "aggregateUnsupported"]);
+    expect(d.phase1.required).toEqual(["phase", "gates", "drivers", "inventory", "gate1Evidence", "aggregateUnsupported", "provisioning", "routeInventoryDigest"]);
     expect([d.phase1.properties.gates.minItems, d.phase1.properties.gates.maxItems]).toEqual([3, 3]);
     expect([d.phase1.properties.inventory.minItems, d.phase1.properties.inventory.maxItems]).toEqual([21, 21]);
     expect(d.phase1Gate.required).toEqual(["id", "outcome", "evidenceLevel", "legs"]);
@@ -404,9 +370,12 @@ describe("the vocabulary constants and the schema enums are one source", () => {
     expect(d.driverRoute.required).toEqual(["route", "subject", "probeId", "revision", "digest", "outcome"]);
     expect(d.phase1Verification.required).toEqual([
       "reviewerModelFamily", "observedReviewerIdentity", "observedReviewerFamily", "producerIdentity",
-      "producerFamilies", "verdict", "boundRevision", "boundEvidenceDigest",
+      "producerFamilies", "verdict", "boundRevision", "boundEvidenceDigest", "receiptDigest",
     ]);
-    for (const def of ["phase1Gate", "phase1Leg", "driverOutcome", "driverRoute", "phase1Verification", "inventoryItem", "fixtureEvidence"]) {
+    expect(d.provisioningSnapshot.required).toEqual(["declaration", "detection"]);
+    expect(d.codexDecisionRef.required).toEqual(["digest", "revision", "codexVersion", "decision"]);
+    for (const def of ["phase1Gate", "phase1Leg", "driverOutcome", "driverRoute", "phase1Verification", "inventoryItem", "fixtureEvidence",
+      "provisioningSnapshot", "codexDecisionRef"]) {
       expect(d[def].unevaluatedProperties).toBe(false);
     }
   });

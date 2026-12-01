@@ -1,0 +1,11 @@
+{
+  "format": "afw-codex-portable-decision/1",
+  "revision": "r1",
+  "codexVersion": "pinned-codex-version",
+  "decision": "portable-accepted",
+  "evidence": {
+    "suite": "codex-portable-install-conformance",
+    "digest": "sha-256:34674493b382d03426753904ec205ea45d1d695fa01cd18ad6774c16443d0ea7"
+  },
+  "decisionDigest": "sha-256:e8fe390aa620fa12f1976d81b7661365caee8bb949825edb922933f4bbcafc46"
+}

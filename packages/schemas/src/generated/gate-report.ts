@@ -62,6 +62,10 @@ boundRevision: string
  * The candidate evidence digest the review is bound to; the gate runner rejects a mismatch (stale).
  */
 boundEvidenceDigest: string
+/**
+ * The digest of the trusted review receipt (minted by the runtime that carried the reviewing turn, verified at finalize by the injected review verifier) this record was derived from.
+ */
+receiptDigest: string
 }
 /**
  * The closed canonical model-family vocabulary; an unresolvable family is not representable.
@@ -116,6 +120,11 @@ export type Phase1 = {
  * The Phase-1 discriminator.
  */
 phase: "phase-1"
+provisioning: ProvisioningSnapshot
+/**
+ * The digest of the table-owned route inventory (route names, order, primary, subject base fields); finalize compares it with the trusted route enumerator at the revision.
+ */
+routeInventoryDigest: string
 /**
  * The digest over the report minus evidenceDigest and independentVerification; recomputed by the semantic check.
  */
@@ -159,6 +168,11 @@ linux: FixtureEvidence
  */
 aggregateUnsupported: boolean
 }
+/**
+ * The closed provisioning vocabulary (plan section 2.2); an unsupported reason outside it is a failure.
+ */
+export type ProvisioningItem = ("os.windows-host" | "os.worker-accounts" | "os.worker-sids" | "os.worker-credential-refs" | "os.process-creation-right" | "os.egress-rule-group" | "harness.claude.installed" | "harness.claude.version-pinned" | "harness.claude.model-pinned" | "harness.claude.auth" | "harness.codex.installed" | "harness.codex.version-pinned" | "harness.codex.model-pinned" | "harness.codex.auth" | "harness.agy.installed" | "harness.agy.version-pinned" | "harness.agy.model-pinned" | "harness.agy.auth" | "harness.opencode.installed" | "harness.opencode.version-pinned" | "harness.opencode.model-pinned" | "harness.opencode.auth" | "harness.pi.installed" | "harness.pi.version-pinned" | "harness.pi.model-pinned" | "harness.pi.auth" | "harness.hermes.installed" | "harness.hermes.version-pinned" | "harness.hermes.model-pinned" | "harness.hermes.auth" | "harness.copilot.installed" | "harness.copilot.version-pinned" | "harness.copilot.model-pinned" | "harness.copilot.auth" | "route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable" | "operator.live-spend-consent" | "operator.harness-provisioning")
+export type HarnessId = ("claude" | "codex" | "agy" | "opencode" | "pi" | "hermes" | "copilot")
 export type Phase1Gate = ({
 id: ("GATE-1" | "GATE-2" | "GATE-3")
 /**
@@ -226,11 +240,17 @@ outcome: ("pass" | "fail" | "unsupported")
  */
 reason?: string
 /**
- * The missing provisioning items, in canonical vocabulary order.
+ * The missing provisioning items, in canonical vocabulary order; each must be applicable to the leg, detected missing and undeclared.
  *
  * @minItems 1
  */
 prerequisites?: [ProvisioningItem, ...(ProvisioningItem)[]]
+/**
+ * Typed, verifiable evidence references; required for every passing required real GATE-3 leg (REQUIRED_LEG_EVIDENCE).
+ *
+ * @minItems 1
+ */
+evidence?: [LegEvidence, ...(LegEvidence)[]]
 } & {
 /**
  * A short, stable leg name, unique within its gate.
@@ -246,16 +266,46 @@ outcome: ("pass" | "fail" | "unsupported")
  */
 reason?: string
 /**
- * The missing provisioning items, in canonical vocabulary order.
+ * The missing provisioning items, in canonical vocabulary order; each must be applicable to the leg, detected missing and undeclared.
  *
  * @minItems 1
  */
 prerequisites?: [ProvisioningItem, ...(ProvisioningItem)[]]
-})
 /**
- * The closed provisioning vocabulary (plan section 2.2); an unsupported reason outside it is a failure.
+ * Typed, verifiable evidence references; required for every passing required real GATE-3 leg (REQUIRED_LEG_EVIDENCE).
+ *
+ * @minItems 1
  */
-export type ProvisioningItem = ("os.windows-host" | "os.worker-accounts" | "os.worker-sids" | "os.worker-credential-refs" | "os.process-creation-right" | "os.egress-rule-group" | "harness.claude.installed" | "harness.claude.version-pinned" | "harness.claude.model-pinned" | "harness.claude.auth" | "harness.codex.installed" | "harness.codex.version-pinned" | "harness.codex.model-pinned" | "harness.codex.auth" | "harness.agy.installed" | "harness.agy.version-pinned" | "harness.agy.model-pinned" | "harness.agy.auth" | "harness.opencode.installed" | "harness.opencode.version-pinned" | "harness.opencode.model-pinned" | "harness.opencode.auth" | "harness.pi.installed" | "harness.pi.version-pinned" | "harness.pi.model-pinned" | "harness.pi.auth" | "harness.hermes.installed" | "harness.hermes.version-pinned" | "harness.hermes.model-pinned" | "harness.hermes.auth" | "harness.copilot.installed" | "harness.copilot.version-pinned" | "harness.copilot.model-pinned" | "harness.copilot.auth" | "route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable" | "operator.live-spend-consent" | "operator.harness-provisioning")
+evidence?: [LegEvidence, ...(LegEvidence)[]]
+})
+export type LegEvidence = ({
+kind: "probe-route"
+driver: ("claude-cli" | "codex-exec" | "agy-cli" | "opencode" | "pi-rpc" | "hermes" | "copilot" | "acp-generic")
+route: string
+probeId: string
+digest: Sha256Digest
+} | {
+kind: "confinement"
+driver: ("claude-cli" | "codex-exec" | "agy-cli" | "opencode" | "pi-rpc" | "hermes" | "copilot" | "acp-generic")
+route: string
+probeId: string
+digest: Sha256Digest
+/**
+ * The two distinct worker principals of the production bootstrap.
+ *
+ * @minItems 2
+ * @maxItems 2
+ */
+principals: [string, string]
+bootstrapDigest: Sha256Digest
+} | {
+kind: "artifact"
+mechanism: ("detached-client-cli" | "detached-client-mcp" | "detached-client-library" | "narrowed-grant-receiver" | "narrowed-grant-os-denial" | "writers-two-harnesses" | "git-admin-denied" | "cross-run-denials" | "negative-writers" | "interrupt-race-resumers" | "exact-two-commit-merge" | "cross-model-live" | "same-family-rejected-live")
+path: string
+digest: Sha256Digest
+source: "production"
+})
+export type Sha256Digest = string
 export type DriverRoute = ({
 /**
  * The route name from the driver's shipped route table.
@@ -354,6 +404,30 @@ deferred: string[]
  */
 checks: [Phase0Check, Phase0Check, Phase0Check, Phase0Check, Phase0Check]
 }
+/**
+ * The operator declaration and the independent detection snapshot the outcomes were derived from; bound by the evidence digest and re-derived by the semantic check and at finalize.
+ */
+export interface ProvisioningSnapshot {
+/**
+ * The operator declaration (runner/provisioning.json): declared items and declared harnesses (each implying its four harness items).
+ */
+declaration: {
+items: ProvisioningItem[]
+harnesses: HarnessId[]
+}
+/**
+ * The independent detection, one entry per item, canonical order; covers every runner item, every pin item, live-spend consent and every declared item.
+ *
+ * @minItems 1
+ */
+detection: [{
+id: ProvisioningItem
+present: boolean
+}, ...({
+id: ProvisioningItem
+present: boolean
+})[]]
+}
 export interface DriverOutcome {
 /**
  * The driver's shipping launch path is delivered (a deliverable, independent of the live probe); equals the outcome of its GATE-2 launch-path deliverable leg.
@@ -394,6 +468,22 @@ name: ("portable" | "opencode" | "hermes" | "hermes-loader" | "hermes-validator"
 implemented: boolean
 offlineValidated: boolean
 liveProvisioning: ("provisioned" | "unprovisioned" | "deferred" | "not-applicable")
+decision?: CodexDecisionRef
+}
+/**
+ * codex-native only: the pinned-version portable-route decision; a not-applicable codex-native requires a portable-accepted decision for this revision and the pinned Codex version.
+ */
+export interface CodexDecisionRef {
+/**
+ * The decision artifact's decisionDigest.
+ */
+digest: string
+revision: string
+/**
+ * The pinned Codex version the decision was established against.
+ */
+codexVersion: string
+decision: ("portable-accepted" | "portable-rejected")
 }
 export interface FixtureEvidence {
 revision: string

@@ -1,12 +1,17 @@
-import { createHash } from "node:crypto";
+import { canonicalJson, evidenceDigest } from "./digest.ts";
 import type { CapabilityRecord } from "./generated/capability-record.ts";
 import type { DriverRoute, GateReport, Phase1Gate, Phase1Leg } from "./generated/gate-report.ts";
 import type { HarnessToolsRegistry } from "./generated/harness-tools-registry.ts";
 import type { ProbeReport, Receipt, Subject } from "./generated/probe-report.ts";
 import {
-  aggregateOutcome, CONDITIONAL_INVENTORY, DEFERRED_INVENTORY, deriveDriverState, fixtureLeg, formatPrerequisiteReason,
-  INVENTORY_LEG, isCanonicalPrerequisiteList, launchPathLeg, MUST_DELIVER_INVENTORY, PHASE1_DRIVER_IDS, prerequisiteStateOf,
-  probeLeg, probeLegAdmissible, REQUIRED_LEGS, RUNNER_PROVISIONING_LEG, type LegRecord, type ProvisioningItemId,
+  aggregateOutcome, checkRouteList, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems, DEFERRED_INVENTORY, deriveDriverState,
+  detectedMissing, fixtureLeg, formatPrerequisiteReason, gate3ArtifactPrefix, INVENTORY_LEG, isApplicablePrerequisite,
+  isCanonicalPrerequisiteList, isGate3ArtifactPath, launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableDecision, parsePhase1Pins,
+  PHASE1_DRIVER_IDS, pinChecks, pinKeyOf, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEG_EVIDENCE,
+  REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf,
+  type ArtifactEvidence, type CodexPortableDecision, type ConfinementEvidence, type LegArtifactVerifiers, type LegEvidence,
+  type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProbeRouteEvidence, type ProvisioningItemId,
+  type ProvisioningSnapshot, type RequiredRealLeg, type RouteEntry, type RouteInventory,
 } from "./phase1-gate.ts";
 import { formatErrors, validate } from "./validate.ts";
 
@@ -14,18 +19,8 @@ type Exercised = Extract<ProbeReport, { outcome: "exercised" }>;
 type Dimension = keyof Exercised["dimensions"];
 type Actor = Pick<Receipt, "workerIdentity" | "grantDigest">;
 
-/** Ordered JSON arrays and recursively sorted object keys define the signed bytes. */
-function canonical(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
-  const record = value as Record<string, unknown>;
-  return "{" + Object.keys(record).sort().map(key =>
-    JSON.stringify(key) + ":" + canonical(record[key])).join(",") + "}";
-}
-
-export function evidenceDigest(value: unknown): string {
-  return "sha-256:" + createHash("sha256").update(canonical(value)).digest("hex");
-}
+const canonical = canonicalJson;
+export { evidenceDigest };
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -248,6 +243,7 @@ export function verifyHarnessToolsEvidence(value: unknown, routeReports: readonl
 }
 
 type Phase1Report = Extract<GateReport, { phase: "phase-1" }>;
+type Leg = Omit<Phase1Leg, "evidence"> & { readonly evidence?: readonly LegEvidence[] };
 
 function legOf(gate: Phase1Gate, name: string): Phase1Leg {
   const leg = gate.legs.find(l => l.name === name);
@@ -255,15 +251,86 @@ function legOf(gate: Phase1Gate, name: string): Phase1Leg {
   return leg;
 }
 
-const isOsItem = (id: string) => id.startsWith("os.");
+function gateOf(report: Phase1Report, id: Phase1GateId): Phase1Gate {
+  return report.gates.find(g => g.id === id)!;
+}
 
-/** Legs: unique names, canonical prerequisites, the required legs with their kinds, and the aggregate. */
-function checkGateLegs(report: Phase1Report): void {
+function sameIds(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const x = a ?? [];
+  const y = b ?? [];
+  return x.length === y.length && x.every((value, index) => value === y[index]);
+}
+
+/**
+ * A recorded leg against the leg THE rule yields: a failure is always admissible (a
+ * failure never launders: evidence that did not verify fails its leg); a rule-yielded
+ * failure must be recorded as a failure; otherwise the outcome, prerequisites and (for
+ * a withheld leg) the exact reason must equal the rule's.
+ */
+function matchesRule(actual: Phase1Leg, expected: LegRecord): boolean {
+  if (actual.name !== expected.name || actual.kind !== expected.kind) return false;
+  if (actual.outcome === "fail") return true;
+  if (expected.outcome === "fail" || actual.outcome !== expected.outcome) return false;
+  if (actual.outcome === "pass") return (actual.prerequisites ?? []).length === 0;
+  return sameIds(actual.prerequisites, expected.prerequisites) && actual.reason === expected.reason;
+}
+
+/** The table-owned route inventory the report itself lists (primary = first entry). */
+export function reportRouteInventory(report: Pick<Phase1Report, "revision" | "drivers">): RouteInventory {
+  const drivers = {} as Record<Phase1DriverId, readonly RouteEntry[]>;
+  for (const id of PHASE1_DRIVER_IDS) {
+    drivers[id] = (report.drivers[id].routes as readonly DriverRoute[]).map((route, index) => ({
+      route: route.route, primary: index === 0,
+      subject: { driver: route.subject.driver, harness: route.subject.harness, mode: route.subject.mode, adapterVersion: route.subject.adapterVersion },
+    }));
+  }
+  return { revision: report.revision, drivers };
+}
+
+/** The bound provisioning snapshot and the report pins agree, and the snapshot is complete. */
+function checkProvisioning(report: Phase1Report): ProvisioningSnapshot {
+  const snapshot = report.provisioning as unknown as ProvisioningSnapshot;
+  const problem = provisioningSnapshotError(snapshot);
+  check(!problem, problem ?? "");
+  let pins: Phase1Pins;
+  try {
+    pins = parsePhase1Pins(report.pins);
+  } catch {
+    throw new Error("the report pins do not carry the seven harness and model pin slots");
+  }
+  const detected = new Map(snapshot.detection.map(d => [d.id, d.present] as const));
+  for (const pin of pinChecks(pins)) {
+    check(detected.get(pin.id) === pin.present, "the detection snapshot disagrees with the pinned slot for " + pin.id);
+  }
+  return snapshot;
+}
+
+/**
+ * Every withheld leg: each prerequisite APPLICABLE to the leg, independently DETECTED
+ * missing and UNDECLARED (a declared missing item is a regression, recorded as a
+ * failure). Leg names unique, the required legs present with their kinds, the
+ * aggregate, and GATE-1 never withheld.
+ */
+function checkGateLegs(report: Phase1Report, snapshot: ProvisioningSnapshot): void {
+  const missing = new Set<string>(detectedMissing(snapshot));
+  const declared = new Set<string>(declaredItems(snapshot.declaration));
+  const routeOfProbeLeg = new Map<string, { driver: string; route: string; subjectHarness: string }>();
+  for (const id of PHASE1_DRIVER_IDS) {
+    for (const route of report.drivers[id].routes as readonly DriverRoute[]) {
+      routeOfProbeLeg.set(probeLeg(id, route.route), { driver: id, route: route.route, subjectHarness: route.subject.harness });
+    }
+  }
   for (const gate of report.gates) {
     const names = gate.legs.map(l => l.name);
     check(new Set(names).size === names.length, gate.id + " repeats a leg name");
     for (const leg of gate.legs) {
       check(!leg.prerequisites || isCanonicalPrerequisiteList(leg.prerequisites), gate.id + " leg " + leg.name + " lists prerequisites out of canonical order");
+      if (leg.outcome !== "unsupported") continue;
+      for (const id of leg.prerequisites as readonly ProvisioningItemId[]) {
+        check(isApplicablePrerequisite(gate.id, leg.name, id, routeOfProbeLeg.get(leg.name)), gate.id + " leg " + leg.name + " is withheld on " + id + ", which is not applicable to it");
+        check(missing.has(id), gate.id + " leg " + leg.name + " is withheld on " + id + ", which detection did not find missing");
+        check(!declared.has(id), gate.id + " leg " + leg.name + " is withheld on the declared item " + id + " (a regression is a failure)");
+      }
     }
     for (const required of REQUIRED_LEGS[gate.id]) {
       const leg = gate.legs.find(l => l.name === required.name);
@@ -272,19 +339,24 @@ function checkGateLegs(report: Phase1Report): void {
     }
     check(gate.outcome === aggregateOutcome(gate.legs.map(l => l.outcome)), gate.id + " outcome is not the aggregate of its legs");
   }
-  const gate1 = report.gates.find(g => g.id === "GATE-1")!;
+  const gate1 = gateOf(report, "GATE-1");
   check(gate1.legs.every(l => l.outcome !== "unsupported"), "GATE-1 is never withheld: missing or mismatched fixture evidence fails it");
   for (const platform of ["windows", "linux"] as const) {
     check(legOf(gate1, fixtureLeg(platform)).outcome !== "pass" || report.gate1Evidence[platform].allPassed, "GATE-1 " + platform + " leg passes without passing fixture evidence");
   }
 }
 
-/** Driver inventory: each route linked to this revision and driver, one real probe leg per route, the state derived. */
-function checkDriverInventory(report: Phase1Report): void {
-  const gate2 = report.gates.find(g => g.id === "GATE-2")!;
+/**
+ * Driver inventory: each route linked to this revision and driver, its prerequisites
+ * detected missing, its ONE real probe leg re-derived by THE probe-leg rule from the
+ * bound declaration, the runner leg re-derived from the bound detection, the state
+ * derived, and the bound route-inventory digest equal to the listed routes.
+ */
+function checkDriverInventory(report: Phase1Report, snapshot: ProvisioningSnapshot): void {
+  const gate2 = gateOf(report, "GATE-2");
+  const missing = new Set<string>(detectedMissing(snapshot));
   const probeIds = new Set<string>();
   const linkedLegs = new Set<string>();
-  let osMissing = false;
   for (const id of PHASE1_DRIVER_IDS) {
     const driver = report.drivers[id];
     const routeNames = new Set<string>();
@@ -297,13 +369,14 @@ function checkDriverInventory(report: Phase1Report): void {
       check(!probeIds.has(route.probeId), "probe report " + route.probeId + " is linked twice");
       probeIds.add(route.probeId);
       check(!route.prerequisites || isCanonicalPrerequisiteList(route.prerequisites), where + " lists prerequisites out of canonical order");
+      for (const item of route.prerequisites ?? []) check(missing.has(item), where + " names " + item + ", which detection did not find missing");
       const leg = gate2.legs.find(l => l.name === probeLeg(id, route.route));
       check(leg && leg.kind === "real", "GATE-2 has no real probe leg for " + id + "/" + route.route);
       linkedLegs.add(leg.name);
-      if (route.outcome === "unavailable") osMissing ||= route.prerequisites!.some(isOsItem);
-      // The one shared probe-leg rule (`probeLegOf`), under every declaration the report cannot see.
-      check(probeLegAdmissible(route, leg as LegRecord), where + " probe leg " + leg.outcome +
-        " is not what the probe-leg rule yields for a " + route.outcome + " route with these prerequisites");
+      // THE probe-leg rule, re-derived from the declaration bound into this report.
+      const expected = probeLegOf(route, snapshot.declaration, true);
+      check(matchesRule(leg, expected), where + " probe leg " + leg.outcome + " is not what the probe-leg rule yields (" +
+        expected.outcome + ") for a " + route.outcome + " route under the bound declaration");
     }
     const state = deriveDriverState(driver.routes as readonly DriverRoute[]);
     check(driver.probe.state === state, "driver " + id + " probe state " + driver.probe.state + " is not the state its routes support (" + state + ")");
@@ -314,46 +387,120 @@ function checkDriverInventory(report: Phase1Report): void {
     check(driver.delivered === (legOf(gate2, launchPathLeg(id)).outcome === "pass"), "driver " + id + " delivered flag disagrees with its launch-path leg");
   }
   for (const leg of gate2.legs) check(!leg.name.startsWith("probe:") || linkedLegs.has(leg.name), "GATE-2 probe leg " + leg.name + " links no driver route");
-  check(!osMissing || legOf(gate2, RUNNER_PROVISIONING_LEG).outcome !== "pass", "the runner-provisioning leg passes while a route names a missing runner item");
+  const runner = runnerProvisioningLegOf(snapshot);
+  check(matchesRule(legOf(gate2, RUNNER_PROVISIONING_LEG), runner),
+    "the runner-provisioning leg is not what the bound detection yields (" + runner.outcome + ")");
+  const osMissing = [...missing].some(item => item.startsWith("os."));
   if (gate2.outcome === "pass") {
     for (const id of PHASE1_DRIVER_IDS) {
       const state = report.drivers[id].probe.state;
       check(state !== "failed" && state !== "untested", "GATE-2 cannot pass with driver " + id + " " + state);
     }
-    check(!osMissing, "GATE-2 cannot pass while a route names a missing runner item");
+    check(!osMissing, "GATE-2 cannot pass while a runner item is detected missing");
   }
+  check(report.routeInventoryDigest === routeInventoryDigest(reportRouteInventory(report)), "the bound route-inventory digest does not match the listed routes");
 }
 
-/** Inventory classes and the inventory leg: a must-deliver gap can never pass. */
-function checkInventory(report: Phase1Report): void {
-  const gate2 = report.gates.find(g => g.id === "GATE-2")!;
+/** Inventory classes, the codex-native decision and the inventory leg: a must-deliver gap can never pass. */
+function checkInventory(report: Phase1Report, pins: Phase1Pins): void {
+  const gate2 = gateOf(report, "GATE-2");
   const items = new Map(report.inventory.map(item => [item.name, item] as const));
   for (const name of DEFERRED_INVENTORY) check(items.get(name)!.liveProvisioning === "deferred", "deferred inventory item " + name + " must report liveProvisioning deferred");
   for (const name of MUST_DELIVER_INVENTORY) {
     const live = items.get(name)!.liveProvisioning;
     check(live !== "deferred" && live !== "not-applicable", "must-deliver inventory item " + name + " cannot be " + live);
   }
+  for (const item of report.inventory) check(!item.decision || item.name === "codex-native", "only codex-native carries a portable-route decision");
   const gaps: string[] = MUST_DELIVER_INVENTORY.filter(name => !(items.get(name)!.implemented && items.get(name)!.offlineValidated));
   for (const name of CONDITIONAL_INVENTORY) {
     const item = items.get(name)!;
     check(item.liveProvisioning !== "deferred", "conditional inventory item " + name + " cannot be deferred");
-    if (item.liveProvisioning !== "not-applicable" && !(item.implemented && item.offlineValidated)) gaps.push(name);
+    if (item.liveProvisioning === "not-applicable") {
+      const decision = item.decision;
+      check(decision, "codex-native is not-applicable without a pinned-version portable-route decision");
+      check(decision.decision === "portable-accepted", "a portable-rejected decision cannot exempt codex-native");
+      check(decision.revision === report.revision, "the codex portable-route decision is stale (another revision)");
+      check(pins.harnesses.codex !== null && decision.codexVersion === pins.harnesses.codex,
+        "the codex portable-route decision was not established for the pinned Codex version");
+    } else if (!(item.implemented && item.offlineValidated)) {
+      gaps.push(name);
+    }
   }
   check(gaps.length === 0 || legOf(gate2, INVENTORY_LEG).outcome !== "pass", "the inventory leg passes with a must-deliver gap: " + gaps.join(", "));
 }
 
 /**
- * The Phase-1 semantic report check (after structural validation): the legs, the
- * linked driver inventory, the inventory classes, the derived aggregate exit, the
- * revision-bound GATE-1 platform artifacts and the evidence digest the review binds.
+ * A passing required real GATE-3 leg carries typed evidence (REQUIRED_LEG_EVIDENCE):
+ * its own production artifact; confinement references to EXERCISED routes of this
+ * report with two DISTINCT principals; and, for the writer and cross-model legs, two
+ * exercised routes on distinct harnesses (writers, one selected pair) or distinct models.
+ */
+function checkGate3Evidence(report: Phase1Report): void {
+  const exercised = new Map<string, DriverRoute & { driverId: Phase1DriverId }>();
+  for (const id of PHASE1_DRIVER_IDS) {
+    for (const route of report.drivers[id].routes as readonly DriverRoute[]) {
+      if (route.outcome === "exercised") exercised.set(route.probeId, { ...route, driverId: id });
+    }
+  }
+  const linkedRoute = (ref: { driver: string; route: string; probeId: string; digest: string }, where: string) => {
+    const route = exercised.get(ref.probeId);
+    check(route && route.driverId === ref.driver && route.route === ref.route && route.digest === ref.digest,
+      where + " references " + ref.driver + "/" + ref.route + ", which is not an exercised GATE-2 route of this report");
+    return route;
+  };
+  let writerPair: string | undefined;
+  for (const leg of gateOf(report, "GATE-3").legs as readonly Leg[]) {
+    if (leg.kind !== "real" || leg.outcome !== "pass" || !(REQUIRED_REAL_LEGS as readonly string[]).includes(leg.name)) continue;
+    const name = leg.name as RequiredRealLeg;
+    const requirement = REQUIRED_LEG_EVIDENCE[name];
+    const where = "GATE-3 real pass " + name;
+    const evidence = leg.evidence ?? [];
+    check(evidence.length > 0, where + " carries no evidence: a real label alone never passes");
+    const artifacts = evidence.filter((e): e is ArtifactEvidence => e.kind === "artifact");
+    check(artifacts.length > 0 && artifacts.every(a => a.mechanism === name && isGate3ArtifactPath(a.path, report.revision)),
+      where + " needs its own production artifact under " + gate3ArtifactPrefix(report.revision));
+    const confinements = evidence.filter((e): e is ConfinementEvidence => e.kind === "confinement");
+    check(!requirement.confinement || confinements.length > 0, where + " needs a production-bootstrap confinement reference");
+    for (const c of confinements) {
+      linkedRoute(c, where);
+      check(c.principals[0].toLowerCase() !== c.principals[1].toLowerCase(), where + " confinement names one principal twice: the workers must be distinct principals");
+    }
+    const routes = evidence.filter((e): e is ProbeRouteEvidence => e.kind === "probe-route");
+    if (requirement.probeRoutes === 0) {
+      check(routes.length === 0, where + " carries route references it does not use");
+      continue;
+    }
+    check(routes.length === 2 && routes[0]!.probeId !== routes[1]!.probeId, where + " needs exactly two distinct exercised GATE-2 routes");
+    const [a, b] = routes.map(r => linkedRoute(r, where));
+    if (requirement.pairing === "distinct-harnesses") {
+      const harnessOf = (r: DriverRoute & { driverId: Phase1DriverId }) => pinKeyOf(r.driverId, r.route) ?? r.subject.harness;
+      check(harnessOf(a!) !== harnessOf(b!), where + " needs routes on two distinct harnesses");
+      const pair = [a!.probeId, b!.probeId].sort().join("|");
+      check(writerPair === undefined || writerPair === pair, where + " uses another route pair than the other writer legs");
+      writerPair = pair;
+    } else {
+      check(a!.subject.model !== b!.subject.model, where + " needs routes of two distinct models");
+    }
+  }
+}
+
+/**
+ * The Phase-1 semantic report check (after structural validation): the bound
+ * provisioning snapshot and pins, the legs (applicable, detected, undeclared withheld
+ * items), the linked driver inventory with every probe leg and the runner leg
+ * re-derived, the route-inventory binding, the inventory classes and codex-native
+ * decision, the GATE-3 evidence, the derived aggregate exit, the revision-bound GATE-1
+ * platform artifacts and the evidence digest the review binds.
  */
 export function phase1ReportError(value: unknown): string | undefined {
   const report = value as GateReport;
   if (report.phase !== "phase-1") return undefined;
   try {
-    checkGateLegs(report);
-    checkDriverInventory(report);
-    checkInventory(report);
+    const snapshot = checkProvisioning(report);
+    checkGateLegs(report, snapshot);
+    checkDriverInventory(report, snapshot);
+    checkInventory(report, parsePhase1Pins(report.pins));
+    checkGate3Evidence(report);
     const outcomes = report.gates.map(g => g.outcome);
     check(report.aggregateUnsupported === (!outcomes.includes("fail") && outcomes.includes("unsupported")), "aggregateUnsupported does not match the gate outcomes");
   } catch (error) {
@@ -363,23 +510,68 @@ export function phase1ReportError(value: unknown): string | undefined {
 }
 
 /**
- * Verify every driver route entry of a (structurally valid) Phase-1 report against the
- * supplied probe reports: each report validates, is linked by exactly one route with
- * the same probe id, revision, digest, subject and outcome, and an unavailable route's
- * report carries the state and EXACT ordered reason its prerequisites imply. A report
- * no route links, or a route whose report is missing, fails.
+ * An exercised GATE-2 route's probe report must carry an OBSERVED execution boundary
+ * and the verified production-matched bootstrap (spec 12.2, Decision 5). Returns the
+ * defect, or undefined. The GATE-2 engine uses it for the route's evidence result.
+ */
+export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecord): string | undefined {
+  if (probe.outcome !== "exercised") return undefined;
+  if (probe.dimensions.executionBoundary.state !== "observed") return "an exercised GATE-2 route needs an observed execution boundary";
+  if (!probe.bootstrap || probe.bootstrap.launcherKind !== "production") return "an exercised GATE-2 route needs the verified production-matched bootstrap";
+  if (record && record.states.executionBoundary !== "observed") return "the exercised route's capability record does not carry the observed execution boundary";
+  return undefined;
+}
+
+/** The GATE-2 evidence bundle verified at finalize. */
+export interface Gate2EvidenceBundle {
+  readonly probeReports: readonly unknown[];
+  /** One mechanically derived record per exercised or unavailable route (none for a failed one). */
+  readonly records: readonly unknown[];
+  readonly registry: unknown;
+}
+
+/**
+ * Verify the driver inventory of a (structurally valid) Phase-1 report. FIRST against
+ * the trusted, revision-bound route inventory (the EXPECTED rows: ordered route names
+ * and table-owned subject fields, and the bound digest), THEN against the bundle:
+ * every probe report validates and is linked by exactly one route (probe id, revision,
+ * digest, subject, outcome; an unavailable report's exact state and reason); every
+ * exercised route carries an observed boundary and the production bootstrap; every
+ * record verifies against its report; the registry equals the exercised tools.
  */
 export function verifyDriverInventoryEvidence(
-  report: Pick<Phase1Report, "revision" | "drivers">,
-  probeReports: readonly unknown[],
+  report: Pick<Phase1Report, "revision" | "drivers" | "routeInventoryDigest">,
+  bundle: Gate2EvidenceBundle,
+  expected: RouteInventory,
 ): ProbeReport[] {
+  check(expected.revision === report.revision, "the trusted route inventory is for another revision");
+  for (const id of PHASE1_DRIVER_IDS) {
+    const rows = checkRouteList(id, expected.drivers[id]);
+    const routes = report.drivers[id].routes as readonly DriverRoute[];
+    check(routes.length === rows.length, "driver " + id + " lists " + routes.length + " route(s); the shipped table has " + rows.length);
+    rows.forEach((row, index) => {
+      const route = routes[index]!;
+      check(route.route === row.route, "driver " + id + " route " + index + " is " + route.route + "; the shipped table lists " + row.route);
+      for (const field of ["driver", "harness", "mode", "adapterVersion"] as const) {
+        check(route.subject[field] === row.subject[field], "driver " + id + " route " + row.route + " subject " + field + " differs from the shipped table");
+      }
+    });
+  }
+  check(report.routeInventoryDigest === routeInventoryDigest(expected), "the bound route-inventory digest differs from the trusted inventory");
   const byId = new Map<string, ProbeReport>();
-  for (const raw of probeReports) {
+  for (const raw of bundle.probeReports) {
     const result = validate("probe-report", raw);
     check(result.ok, formatErrors(result.errors));
     const probe = raw as ProbeReport;
     check(!byId.has(probe.probeId), "duplicate probe report " + probe.probeId);
     byId.set(probe.probeId, probe);
+  }
+  const records = new Map<string, unknown>();
+  for (const raw of bundle.records) {
+    const ref = (raw as CapabilityRecord | null)?.probeReportRef;
+    check(ref && typeof ref.probeId === "string", "a bundled capability record has no probe report link");
+    check(!records.has(ref.probeId), "two bundled records link probe report " + ref.probeId);
+    records.set(ref.probeId, raw);
   }
   const linked = new Set<string>();
   for (const id of PHASE1_DRIVER_IDS) {
@@ -398,10 +590,88 @@ export function verifyDriverInventoryEvidence(
         check(probe.prerequisite.state === prerequisiteStateOf(ids) && probe.prerequisite.reason === formatPrerequisiteReason(ids),
           where + " prerequisite state or reason differs from the named items");
       }
+      const record = records.get(route.probeId);
+      if (probe.outcome === "failed") {
+        check(record === undefined, where + " has a capability record for a failed probe");
+      } else {
+        check(record !== undefined, where + " has no capability record");
+        verifyCapabilityEvidence(record, probe, { subject: probe.subject, revision: report.revision });
+      }
+      const exercisedDefect = gate2ExercisedError(probe, record as CapabilityRecord | undefined);
+      check(!exercisedDefect, where + ": " + exercisedDefect);
     }
   }
   check(linked.size === byId.size, "a supplied probe report is linked by no driver route");
+  check(records.size === [...linked].filter(id => byId.get(id)!.outcome !== "failed").length, "a bundled capability record links no route");
+  verifyHarnessToolsEvidence(bundle.registry, bundle.probeReports);
   return [...byId.values()];
+}
+
+/**
+ * Verify the evidence of every passing required real GATE-3 leg at finalize: each
+ * route and confinement reference resolves to a bundled EXERCISED probe report of this
+ * report that satisfies `gate2ExercisedError`; a confinement's bootstrap digest and its
+ * two worker principals equal that report's production bootstrap; each artifact's
+ * digest holds and its mechanism verifier (injected, owned by the leg's task) accepts
+ * it. A missing verifier, artifact or report fails closed.
+ */
+export function verifyLegEvidence(
+  report: Phase1Report,
+  bundle: { readonly probeReports: readonly unknown[]; readonly artifact: (path: string) => unknown | undefined },
+  verifiers: LegArtifactVerifiers,
+): void {
+  const byId = new Map<string, ProbeReport>();
+  for (const raw of bundle.probeReports) {
+    const result = validate("probe-report", raw);
+    check(result.ok, formatErrors(result.errors));
+    byId.set((raw as ProbeReport).probeId, raw as ProbeReport);
+  }
+  for (const leg of gateOf(report, "GATE-3").legs as readonly Leg[]) {
+    if (leg.kind !== "real" || leg.outcome !== "pass" || !(REQUIRED_REAL_LEGS as readonly string[]).includes(leg.name)) continue;
+    const name = leg.name as RequiredRealLeg;
+    const referenced: ProbeReport[] = [];
+    for (const ref of leg.evidence ?? []) {
+      if (ref.kind === "artifact") continue;
+      const probe = byId.get(ref.probeId);
+      check(probe && probe.evidenceDigest === ref.digest && probe.outcome === "exercised", name + " references a probe report that is not bundled as exercised");
+      const defect = gate2ExercisedError(probe);
+      check(!defect, name + ": " + defect);
+      if (ref.kind === "confinement" && probe.outcome === "exercised") {
+        const boot = probe.bootstrap!;
+        check(evidenceDigest(boot) === ref.bootstrapDigest, name + " confinement does not bind the route's production bootstrap");
+        const workers = boot.workers.map(w => w.workerIdentity.toLowerCase()).sort().join("|");
+        check(workers === ref.principals.map(p => p.toLowerCase()).sort().join("|"), name + " confinement principals are not the bootstrap's two workers");
+      }
+      referenced.push(probe);
+    }
+    for (const ref of leg.evidence ?? []) {
+      if (ref.kind !== "artifact") continue;
+      const artifact = bundle.artifact(ref.path);
+      check(artifact !== undefined, name + " artifact " + ref.path + " is not bundled");
+      check(evidenceDigest(artifact) === ref.digest, name + " artifact " + ref.path + " digest mismatch");
+      const verify = verifiers[ref.mechanism];
+      check(typeof verify === "function", name + " has no injected verifier for mechanism " + ref.mechanism);
+      const problem = verify(artifact, { revision: report.revision, leg: name, routes: referenced });
+      check(problem === undefined, name + " artifact does not establish the leg: " + problem);
+    }
+  }
+}
+
+/**
+ * Verify the bundled codex-native portable-route decision against the report: the
+ * artifact parses and its digest holds, it equals the inventory item's reference, it
+ * is for this revision and the pinned Codex version. Returns the parsed decision.
+ */
+export function verifyCodexPortableDecision(raw: unknown, report: Phase1Report): CodexPortableDecision {
+  const decision = parseCodexPortableDecision(raw);
+  const item = report.inventory.find(i => i.name === "codex-native");
+  const ref = item?.decision;
+  check(ref, "codex-native carries no portable-route decision reference");
+  check(canonical(codexDecisionRefOf(decision)) === canonical(ref), "the bundled codex decision differs from the inventory reference");
+  check(decision.revision === report.revision, "the codex portable-route decision is stale (another revision)");
+  const pins = parsePhase1Pins(report.pins);
+  check(pins.harnesses.codex !== null && decision.codexVersion === pins.harnesses.codex, "the codex decision was not established for the pinned Codex version");
+  return decision;
 }
 
 /** Derive the platform summaries and GATE-1 result from the content-bound artifacts. */

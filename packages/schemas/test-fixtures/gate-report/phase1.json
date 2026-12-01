@@ -1,30 +1,83 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:679ba1cf4b306d0d67d00ce25b22054cccd1470759b6285de14d447d7838a348",
+  "evidenceDigest": "sha-256:0b25b0657846c878dcb8e8ba95770fc51173f41bb993fafcfa682d59c793b075",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
     "harnesses": {
-      "claude": "pinned",
-      "opencode": "pinned"
+      "claude": {
+        "version": "pinned-claude-version",
+        "note": "claude harness pin"
+      },
+      "codex": {
+        "version": "pinned-codex-version",
+        "note": "codex harness pin"
+      },
+      "agy": {
+        "version": "pinned-agy-version",
+        "note": "agy harness pin"
+      },
+      "opencode": {
+        "version": "pinned-opencode-version",
+        "note": "opencode harness pin"
+      },
+      "pi": {
+        "version": "pinned-pi-version",
+        "note": "pi harness pin"
+      },
+      "hermes": {
+        "version": "pinned-hermes-version",
+        "note": "hermes harness pin"
+      },
+      "copilot": {
+        "version": "pinned-copilot-version",
+        "note": "copilot harness pin"
+      }
     },
     "models": {
-      "claude": "pinned",
-      "opencode": "pinned"
+      "claude": {
+        "id": "pinned-claude-model",
+        "note": "claude model pin"
+      },
+      "codex": {
+        "id": "pinned-codex-model",
+        "note": "codex model pin"
+      },
+      "agy": {
+        "id": "pinned-agy-model",
+        "note": "agy model pin"
+      },
+      "opencode": {
+        "id": "pinned-opencode-model",
+        "note": "opencode model pin"
+      },
+      "pi": {
+        "id": "pinned-pi-model",
+        "note": "pi model pin"
+      },
+      "hermes": {
+        "id": "pinned-hermes-model",
+        "note": "hermes model pin"
+      },
+      "copilot": {
+        "id": "pinned-copilot-model",
+        "note": "copilot model pin"
+      }
     }
   },
   "independentVerification": {
     "reviewerModelFamily": "alibaba",
     "observedReviewerIdentity": "third-family-reviewer-model-01",
     "observedReviewerFamily": "alibaba",
-    "producerIdentity": "phase-1-producers",
+    "producerIdentity": "Produced-By-Family trailers over the phase range",
     "producerFamilies": [
       "anthropic",
       "openai"
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:679ba1cf4b306d0d67d00ce25b22054cccd1470759b6285de14d447d7838a348"
+    "boundEvidenceDigest": "sha-256:0b25b0657846c878dcb8e8ba95770fc51173f41bb993fafcfa682d59c793b075",
+    "receiptDigest": "sha-256:10db8001b93bd357af84f9f099e1eed350e61d0947ff3d068aa4c4925ae545c7"
   },
   "phase": "phase-1",
   "gates": [
@@ -195,67 +248,376 @@
         {
           "name": "detached-client-cli",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "detached-client-cli",
+              "path": "suites/gate-3/r1/detached-client-cli.json",
+              "digest": "sha-256:c906e68762c61e117598c6ba6c78b2f3a9a6637c47b62963f0da2ad7a5742fe5",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "detached-client-mcp",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "detached-client-mcp",
+              "path": "suites/gate-3/r1/detached-client-mcp.json",
+              "digest": "sha-256:32b04cb1eac4a34d2800f6a33271cf34b648e0d17bf480496baecaf153ec8cbf",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "detached-client-library",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "detached-client-library",
+              "path": "suites/gate-3/r1/detached-client-library.json",
+              "digest": "sha-256:4639623e3ca98ecf41ddd21c2cb0461021c4710805c8ffc20477922bdaf6a081",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "narrowed-grant-receiver",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "artifact",
+              "mechanism": "narrowed-grant-receiver",
+              "path": "suites/gate-3/r1/narrowed-grant-receiver.json",
+              "digest": "sha-256:ab80771f3fc8e689417eb6f6e8e337d37d0d9519d17c0c4e1ae9a458e1fcf9f2",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "narrowed-grant-os-denial",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "narrowed-grant-os-denial",
+              "path": "suites/gate-3/r1/narrowed-grant-os-denial.json",
+              "digest": "sha-256:ccb0f1b10e1f05e03aa4fb8796945d00b3d35232fc742c208b2daaa175dc5129",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "writers-two-harnesses",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "codex-exec",
+              "route": "exec",
+              "probeId": "gate-2/codex-exec/exec",
+              "digest": "sha-256:4d856d4dd70de1c4c85f2422d617922cb8b724a25fbf066e43ac9c1c514d7799"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "writers-two-harnesses",
+              "path": "suites/gate-3/r1/writers-two-harnesses.json",
+              "digest": "sha-256:05d4ce7301963be67f82db11fa06b1017fa0e01224c100de42070f47a1dcf573",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "git-admin-denied",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "git-admin-denied",
+              "path": "suites/gate-3/r1/git-admin-denied.json",
+              "digest": "sha-256:7b4f880cd4e2c33c0ea133244834fd3e0f771ecd6b3151e12ce6517a236ac0d1",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "cross-run-denials",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "cross-run-denials",
+              "path": "suites/gate-3/r1/cross-run-denials.json",
+              "digest": "sha-256:bf33c609d4b1f74692ea5796511734cbaf7207277ea024f68196c853a0b3d0bd",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "negative-writers",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "codex-exec",
+              "route": "exec",
+              "probeId": "gate-2/codex-exec/exec",
+              "digest": "sha-256:4d856d4dd70de1c4c85f2422d617922cb8b724a25fbf066e43ac9c1c514d7799"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "negative-writers",
+              "path": "suites/gate-3/r1/negative-writers.json",
+              "digest": "sha-256:7ccb2262a87e845ac203292a22630251dba44cbf61c99e60ce7208a230f5d420",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "interrupt-race-resumers",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "codex-exec",
+              "route": "exec",
+              "probeId": "gate-2/codex-exec/exec",
+              "digest": "sha-256:4d856d4dd70de1c4c85f2422d617922cb8b724a25fbf066e43ac9c1c514d7799"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "interrupt-race-resumers",
+              "path": "suites/gate-3/r1/interrupt-race-resumers.json",
+              "digest": "sha-256:7aa21c0142a5e553a69b2d11a96fcfe561e039169b83444cff68bd39483c77e4",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "exact-two-commit-merge",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "codex-exec",
+              "route": "exec",
+              "probeId": "gate-2/codex-exec/exec",
+              "digest": "sha-256:4d856d4dd70de1c4c85f2422d617922cb8b724a25fbf066e43ac9c1c514d7799"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "exact-two-commit-merge",
+              "path": "suites/gate-3/r1/exact-two-commit-merge.json",
+              "digest": "sha-256:d8c7f82f1e3e4eb6e38cc7d3e7b35650eca0108f100efe26e56264a6b44304c9",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "cross-model-live",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "opencode",
+              "route": "acp",
+              "probeId": "gate-2/opencode/acp",
+              "digest": "sha-256:00744e5dc7f11acd7e7fb37440c5ab75b87cd6cbec240fe4b95b44f71b1ab631"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "cross-model-live",
+              "path": "suites/gate-3/r1/cross-model-live.json",
+              "digest": "sha-256:738155b58dc734ec50696bf7fa71b40987cc3bdaf4740e2fbe8f7b8cdccbb6b5",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "same-family-rejected-live",
           "kind": "real",
-          "outcome": "pass"
+          "outcome": "pass",
+          "evidence": [
+            {
+              "kind": "confinement",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
+              "principals": [
+                "afw-worker-a",
+                "afw-worker-b"
+              ],
+              "bootstrapDigest": "sha-256:27d176fc3ab0efbb5e4d16a7d2ba774fc193b0ebd36f93090daa0e70d5daf019"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "claude-cli",
+              "route": "stream",
+              "probeId": "gate-2/claude-cli/stream",
+              "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621"
+            },
+            {
+              "kind": "probe-route",
+              "driver": "opencode",
+              "route": "acp",
+              "probeId": "gate-2/opencode/acp",
+              "digest": "sha-256:00744e5dc7f11acd7e7fb37440c5ab75b87cd6cbec240fe4b95b44f71b1ab631"
+            },
+            {
+              "kind": "artifact",
+              "mechanism": "same-family-rejected-live",
+              "path": "suites/gate-3/r1/same-family-rejected-live.json",
+              "digest": "sha-256:383f6674df2ae53edcc69c0634688a3957feabb051f8ced68ff75ee6497cdca3",
+              "source": "production"
+            }
+          ]
         },
         {
           "name": "commit-service-rehearsal",
@@ -284,7 +646,7 @@
             "harness": "claude",
             "mode": "stream",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-claude-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -309,7 +671,7 @@
             "harness": "codex",
             "mode": "exec",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-codex-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -326,7 +688,7 @@
             "harness": "codex",
             "mode": "app-server",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-codex-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -351,7 +713,7 @@
             "harness": "agy",
             "mode": "stream",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-agy-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -376,7 +738,7 @@
             "harness": "opencode",
             "mode": "acp",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -393,7 +755,7 @@
             "harness": "opencode",
             "mode": "standalone",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -410,7 +772,7 @@
             "harness": "opencode",
             "mode": "http",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -427,7 +789,7 @@
             "harness": "opencode",
             "mode": "free-model",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-opencode-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -452,7 +814,7 @@
             "harness": "pi",
             "mode": "rpc",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-pi-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -469,7 +831,7 @@
             "harness": "pi",
             "mode": "json",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-pi-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -486,7 +848,7 @@
             "harness": "pi",
             "mode": "acp",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-pi-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -514,7 +876,7 @@
             "harness": "hermes",
             "mode": "acp",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-hermes-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -531,7 +893,7 @@
             "harness": "hermes",
             "mode": "oneshot",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-hermes-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -556,7 +918,7 @@
             "harness": "copilot",
             "mode": "json",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-copilot-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -578,10 +940,10 @@
           "route": "claude-agent-acp",
           "subject": {
             "driver": "acp-generic",
-            "harness": "acp-peer",
+            "harness": "claude",
             "mode": "claude-agent-acp",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-claude-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -595,10 +957,10 @@
           "route": "codex-acp",
           "subject": {
             "driver": "acp-generic",
-            "harness": "acp-peer",
+            "harness": "codex",
             "mode": "codex-acp",
             "adapterVersion": "1.0.0",
-            "model": "pinned-probe-model",
+            "model": "pinned-codex-model",
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
@@ -694,7 +1056,13 @@
       "name": "codex-native",
       "implemented": false,
       "offlineValidated": false,
-      "liveProvisioning": "not-applicable"
+      "liveProvisioning": "not-applicable",
+      "decision": {
+        "digest": "sha-256:e8fe390aa620fa12f1976d81b7661365caee8bb949825edb922933f4bbcafc46",
+        "revision": "r1",
+        "codexVersion": "pinned-codex-version",
+        "decision": "portable-accepted"
+      }
     },
     {
       "name": "codex-portable-install",
@@ -1549,5 +1917,174 @@
       }
     }
   },
-  "aggregateUnsupported": false
+  "aggregateUnsupported": false,
+  "provisioning": {
+    "declaration": {
+      "items": [],
+      "harnesses": [
+        "claude",
+        "codex",
+        "opencode"
+      ]
+    },
+    "detection": [
+      {
+        "id": "os.windows-host",
+        "present": true
+      },
+      {
+        "id": "os.worker-accounts",
+        "present": true
+      },
+      {
+        "id": "os.worker-sids",
+        "present": true
+      },
+      {
+        "id": "os.worker-credential-refs",
+        "present": true
+      },
+      {
+        "id": "os.process-creation-right",
+        "present": true
+      },
+      {
+        "id": "os.egress-rule-group",
+        "present": true
+      },
+      {
+        "id": "harness.claude.installed",
+        "present": true
+      },
+      {
+        "id": "harness.claude.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.claude.model-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.claude.auth",
+        "present": true
+      },
+      {
+        "id": "harness.codex.installed",
+        "present": true
+      },
+      {
+        "id": "harness.codex.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.codex.model-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.codex.auth",
+        "present": true
+      },
+      {
+        "id": "harness.agy.installed",
+        "present": true
+      },
+      {
+        "id": "harness.agy.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.agy.model-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.agy.auth",
+        "present": true
+      },
+      {
+        "id": "harness.opencode.installed",
+        "present": true
+      },
+      {
+        "id": "harness.opencode.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.opencode.model-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.opencode.auth",
+        "present": true
+      },
+      {
+        "id": "harness.pi.installed",
+        "present": true
+      },
+      {
+        "id": "harness.pi.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.pi.model-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.pi.auth",
+        "present": true
+      },
+      {
+        "id": "harness.hermes.installed",
+        "present": true
+      },
+      {
+        "id": "harness.hermes.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.hermes.model-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.hermes.auth",
+        "present": true
+      },
+      {
+        "id": "harness.copilot.installed",
+        "present": true
+      },
+      {
+        "id": "harness.copilot.version-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.copilot.model-pinned",
+        "present": true
+      },
+      {
+        "id": "harness.copilot.auth",
+        "present": true
+      },
+      {
+        "id": "route.pi-acp.peer",
+        "present": false
+      },
+      {
+        "id": "route.acp-generic.peer",
+        "present": true
+      },
+      {
+        "id": "route.opencode-free-model.reachable",
+        "present": true
+      },
+      {
+        "id": "operator.live-spend-consent",
+        "present": true
+      },
+      {
+        "id": "operator.harness-provisioning",
+        "present": true
+      }
+    ]
+  },
+  "routeInventoryDigest": "sha-256:bd6794f7616a864b967897243760dce06ef83d0404b109c3d0acc893bafc1a78"
 }

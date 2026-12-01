@@ -183,6 +183,7 @@ export function validateGateReportCandidate(candidate: unknown): ValidationResul
     verdict: "fail",
     boundRevision: record["revision"],
     boundEvidenceDigest: record["evidenceDigest"],
+    receiptDigest: "sha-256:" + "0".repeat(64),
   };
   return validate("gate-report", { ...record, independentVerification: placeholder });
 }

@@ -26,7 +26,35 @@ export {
 } from "./registry.ts";
 
 export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
-export { verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest } from "./evidence.ts";
+export {
+  verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest,
+  gate2ExercisedError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
+  type Gate2EvidenceBundle,
+} from "./evidence.ts";
+export { canonicalJson, isEvidenceDigest } from "./digest.ts";
+
+// The independent review: trusted receipt, injected verifier, decision, producer families.
+export {
+  REVIEW_RECEIPT_FORMAT,
+  mintReviewReceipt,
+  parseReviewReceipt,
+  REVIEW_REJECTIONS,
+  reviewDecision,
+  PRODUCED_BY_FAMILY_TRAILER,
+  parseProducerBackfill,
+  trailerFamiliesOf,
+  producerFamiliesFromTrailers,
+} from "./review.ts";
+export type {
+  ReviewReceipt,
+  ReviewVerification,
+  ReviewVerifier,
+  ReviewRejection,
+  AcceptedReviewRecord,
+  ReviewDecision,
+  PhaseCommit,
+  ProducerBackfill,
+} from "./review.ts";
 export { compileAuthorValidator } from "./author-validator.ts";
 export { validate, validateGateReportCandidate, formatErrors, type ValidationResult } from "./validate.ts";
 
@@ -83,6 +111,27 @@ export {
   declaredRegressions,
   probeLegOf,
   probeLegAdmissible,
+  isAbsenceItem,
+  PREREQUISITE_APPLICABILITY,
+  isApplicablePrerequisite,
+  SNAPSHOT_REQUIRED_ITEMS,
+  provisioningSnapshotOf,
+  provisioningSnapshotError,
+  detectedMissing,
+  runnerProvisioningLegOf,
+  parsePhase1Pins,
+  pinChecks,
+  ACP_PEER_HARNESS,
+  pinKeyOf,
+  routePinChecks,
+  routeInventoryOf,
+  routeInventoryDigest,
+  REQUIRED_LEG_EVIDENCE,
+  gate3ArtifactPrefix,
+  isGate3ArtifactPath,
+  CODEX_DECISION_FORMAT,
+  parseCodexPortableDecision,
+  codexDecisionRefOf,
 } from "./phase1-gate.ts";
 export type {
   Phase1GateId,
@@ -107,6 +156,20 @@ export type {
   RouteEnumerator,
   LegRecord,
   ProbeLegRoute,
+  PrerequisiteClass,
+  DetectedItem,
+  ProvisioningSnapshot,
+  Phase1Pins,
+  RouteInventory,
+  ProbeRouteEvidence,
+  ConfinementEvidence,
+  ArtifactEvidence,
+  LegEvidence,
+  LegEvidenceRequirement,
+  LegArtifactVerifier,
+  LegArtifactVerifiers,
+  CodexPortableDecision,
+  CodexDecisionRef,
 } from "./phase1-gate.ts";
 
 export { loadYaml, parseYaml } from "./load-yaml.ts";
@@ -175,6 +238,9 @@ export type {
   GateReport,
   Phase0GateReport,
   Phase1GateReport,
+  PhaseGateReport,
+  Phase0ReviewedGateReport,
+  Phase0ReviewRecord,
   Phase1Gate,
   Phase1GateLeg,
   Phase1DriverOutcome,

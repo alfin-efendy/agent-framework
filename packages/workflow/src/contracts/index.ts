@@ -72,6 +72,13 @@ export {
   admitCrossModelPair,
   observeCrossModelReply,
 } from "./model-family.ts";
+// The attempt-bound probe handoff (production side → exercising side).
+export { probeHandoffDigest, launcherIssuedSpawn, isVerifiedProbeAttempt, verifyProbeAttempt } from "./probe-handoff.ts";
+export type {
+  ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
+  ProbeHandoffVerdict,
+} from "./probe-handoff.ts";
+
 // GATE-2 route enumeration: the builder from the shipped `AcpRoute` table shape.
 export { routeEntriesFromAcpRoutes, checkRouteList, ROUTE_NAME_PATTERN } from "./route-enumeration.ts";
 export type { RouteEntry, RouteEnumerator, RouteSubjectBase } from "./route-enumeration.ts";
