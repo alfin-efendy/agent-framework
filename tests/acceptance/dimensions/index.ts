@@ -67,7 +67,7 @@ export function createExerciserSet(instruments: DimensionInstruments = {}): Exer
   };
 }
 
-export { controlActionsOf, failedControlsOf, ExerciserDefect } from "./derive.ts";
+export { failedControlsOf, ExerciserDefect } from "./derive.ts";
 export { BOOTSTRAP_ROLES } from "./execution-boundary.ts";
 export {
   cancellationExerciser, billingPrincipalExerciser, credentialSourceExerciser, effortLevelsExerciser, enforcementExerciser,

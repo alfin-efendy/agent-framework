@@ -8,7 +8,7 @@
 // `@afw/schemas` verifiers over the result.
 
 import { evidenceDigest, loadFixture, type CapabilityRecord, type HarnessToolsRegistry, type ProbeReport } from "@afw/schemas";
-import { PROBE_DIMENSIONS, type DimensionExercise, type ExerciserSet, type ProbeDimension, type ProbeSession } from "../../lib/phase1.ts";
+import { inspectedTools, PROBE_DIMENSIONS, type DimensionExercise, type ExerciserSet, type ProbeDimension, type ProbeSession } from "../../lib/phase1.ts";
 import { failedControlsOf } from "../derive.ts";
 import type { ExercisedReport, Receipt } from "../types.ts";
 
@@ -37,7 +37,8 @@ export async function exerciseRoute(set: ExerciserSet, session: ProbeSession, re
   const payload = {
     ...base, outcome: "exercised" as const,
     dimensions: Object.fromEntries(PROBE_DIMENSIONS.map((d) => [d, exercises[d].entry])),
-    recoveryMapping: recovery.recoveryMapping, tools: tools.tools, receipts,
+    // The contract's assembly guard: an exercised route is serialized only after a nonempty inspection.
+    recoveryMapping: recovery.recoveryMapping, tools: inspectedTools(tools), receipts,
     launch: structuredClone(session.launch),
     ...(pick("bootstrap") ? { bootstrap: pick("bootstrap") } : {}),
     ...(pick("callCapTrial") ? { callCapTrial: pick("callCapTrial") } : {}),

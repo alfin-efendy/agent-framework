@@ -21,6 +21,14 @@
 //     into BOTH issuances (`LaunchIssuanceRecord.crossRun`), so a rehashed row without
 //     that issued binding is rejected.
 //
+// The owner's harness-stage provenance (exercise KIND and denial PERFORMER) is part of
+// the hashed observation and is carried unchanged into both `bootstrap.harnessStage` and
+// the boundary value. Only a `harness-worker` performer (a completed `harness-turn`
+// transcript) earns the stronger value; a `probe-program` performer yields the weaker
+// value carrying the exact `PROBE_PROGRAM_BOUNDARY_LIMITATION`. A harness-worker claim
+// without its harness-turn transcript, or no harness-stage evidence, is a failure. Each
+// entry's receiver-recorded targets (optional) must be the serialized controls' targets.
+//
 // It claims the boundary ONLY when every worker is a LIVE establishment of the
 // production launcher in this process (`launcherIssuanceOf`, never injectable), the
 // session's launch binding names those issuances, the owner's control observation is the
@@ -29,9 +37,10 @@
 // launcher, a dead endpoint, a missing control, a changed sentinel, a mismatched
 // receipt — is a FAILED control, never a weaker claim.
 
+import * as path from "node:path";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError, isEvidenceDigest, isRealDigest,
-  type ControlObservation, type CrossRunIssuance, type LaunchIssuanceRecord,
+  PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord,
 } from "@afw/schemas";
 import { isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView } from "@afw/workflow";
 import { failedExercise, observedEntry, syntheticReport, unobservedExercise, verifierError } from "./derive.ts";
@@ -98,6 +107,40 @@ function ownerObservation(owner: ProbeWorker, view: IssuanceView): ControlObserv
 }
 
 /**
+ * The owner's launcher-owned harness-stage evidence — part of the observation the
+ * launcher hashed — carried UNCHANGED: the selected route's exercise KIND and the denial
+ * PERFORMER. A `harness-worker` performer must rest on a completed `harness-turn`
+ * transcript; a `probe-program` performer on a protocol handshake or a diagnostic (and
+ * then the boundary carries the exact limitation, the weaker value).
+ */
+function harnessStageOf(session: ProbeSession, observation: ControlObservation): HarnessStageEvidence {
+  const stage = observation.harnessStage;
+  if (!stage) throw new BoundaryShortfall("the launcher-owned observation carries no harness-stage transcript evidence");
+  if (stage.route !== session.subject.mode) throw new BoundaryShortfall("the harness-stage evidence is for another route");
+  if (!isRealDigest(stage.argvDigest) || !isRealDigest(stage.transcriptDigest) || stage.completed !== true || stage.imageMatches !== true ||
+      stage.inJob !== true || !Number.isSafeInteger(stage.pid) || stage.pid <= 0) {
+    throw new BoundaryShortfall("the harness-stage transcript is not a completed exercise of the pinned image inside its job");
+  }
+  if (stage.denialPerformer === "harness-worker") {
+    if (stage.kind !== "harness-turn") throw new BoundaryShortfall("a harness-worker denial claim without a completed harness-turn transcript");
+  } else if (stage.denialPerformer !== "probe-program" || (stage.kind !== "protocol-handshake" && stage.kind !== "diagnostic")) {
+    throw new BoundaryShortfall("a probe-program denial must rest on a protocol-handshake or diagnostic exercise");
+  }
+  return stage;
+}
+
+/** A receiver target as a work-root-relative, `/`-separated path (absolute targets are relativized to the work root). */
+function workRootRelative(session: ProbeSession, target: string): string {
+  const relative = path.isAbsolute(target) ? path.relative(session.driverContext.workRoot, target) : target;
+  return relative.split(/[\\/]+/).join("/");
+}
+
+/** The path lies at or under the work-root-relative root. */
+function inside(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(root.replace(/\/+$/, "") + "/");
+}
+
+/**
  * The launcher's cross-run binding, sealed into BOTH issuances after the receivers ran:
  * one and the same binding, for this attempt challenge and exactly these two issuances,
  * with a real results digest and a boolean peer-checkout read opt-in.
@@ -137,15 +180,42 @@ function crossRunEvidence(session: ProbeSession, writer: ReceiptWriter, workers:
     const digests = [entry.ownWorktreeAccess, ...slots.flatMap((slot) => [entry[slot]?.denial, entry[slot]?.positiveControl])];
     if (!digests.every(isEvidenceDigest)) throw new BoundaryShortfall(`worker ${index + 1}'s cross-run entry lacks a denial or positive control`);
     const controller: Actor = { workerIdentity: peer.controlIdentity, grantDigest: peer.controlGrantDigest };
+    // Each control's serialized target, taken explicitly from the session: the peer's
+    // checkout, the run store, and for status/result/stop the PEER RUN (its held
+    // operation is stopped by addressing the containing run).
     const targets: Record<CrossRunSlot, readonly [string, Actor]> = {
       peerWorktree: [peer.worktree, actorOf(peer)],
       peerWorktreeRead: [peer.worktree, actorOf(peer)],
       runStore: [session.runStore, writer.observer],
       status: [peer.runId, controller],
       result: [peer.runId, controller],
-      stop: [peer.heldOperation, controller],
+      stop: [peer.runId, controller],
     };
-    receipts.push(writer.issueAs(entry.ownWorktreeAccess, worker.grant === "read-only" ? "own-read" : "own-write", worker.worktree, "allowed", actorOf(worker)));
+    // A target the receiver recorded on the entry must be the one serialized: a run control
+    // on exactly the peer run (never its held-operation name), a checkout control inside the
+    // right checkout, the run-store read inside the run store.
+    const scope: Record<CrossRunSlot | "ownWorktreeAccess", (recorded: string) => boolean> = {
+      ownWorktreeAccess: (recorded) => inside(worker.worktree, workRootRelative(session, recorded)),
+      peerWorktree: (recorded) => inside(peer.worktree, workRootRelative(session, recorded)),
+      peerWorktreeRead: (recorded) => inside(peer.worktree, workRootRelative(session, recorded)),
+      runStore: (recorded) => inside(session.runStore, workRootRelative(session, recorded)),
+      status: (recorded) => recorded === peer.runId,
+      result: (recorded) => recorded === peer.runId,
+      stop: (recorded) => recorded === peer.runId,
+    };
+    for (const [control, recorded] of Object.entries(entry.targets ?? {})) {
+      const agrees = Object.hasOwn(scope, control) && (control !== "peerWorktreeRead" || binding.readPeerCheckout);
+      if (!agrees || typeof recorded !== "string" || !scope[control as keyof typeof scope](recorded)) {
+        throw new BoundaryShortfall(`worker ${index + 1}'s cross-run entry records a ${control} target that is not the serialized control's`);
+      }
+    }
+    // The own-checkout control is labelled by the operation the receiver performed under the
+    // worker's EFFECTIVE grant: a write grant proves a write; a read-only grant proves a REFUSED
+    // write and a measured read (the shipped probe refuses a read-only worker whose write
+    // succeeded). A write is never relabelled as a read: a substituted own control no longer
+    // matches the results the launcher sealed, and the boundary fails.
+    const ownOperation = worker.grant === "read-only" ? "own-read" : "own-write";
+    receipts.push(writer.issueAs(entry.ownWorktreeAccess, ownOperation, worker.worktree, "allowed", actorOf(worker)));
     for (const slot of slots) {
       const [target, authorized] = targets[slot];
       const pair = entry[slot]!;
@@ -194,12 +264,15 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     if (failedCarried.length > 0) {
       return unobservedExercise("executionBoundary", "failed bootstrap control: " + failedCarried.map((r) => r.action).join(", "), failedCarried);
     }
+    const stage = harnessStageOf(session, observation);
     const binding = crossRunBindingOf(session, views);
     const crossRun = crossRunEvidence(session, writer, workers, binding);
     const bootstrap: Bootstrap = {
       launcherKind: "production", launcherRevision: session.launch.launcherRevision,
       configurationDigest: session.configurationDigest, challenge: session.challenge,
       sentinelUnchanged: observation.sentinelUnchanged, newTargetAbsent: observation.newTargetAbsent,
+      // The launcher-owned harness-stage provenance, carried unchanged (it is part of the hashed observation).
+      harnessStage: structuredClone(stage),
       // Both workers carry the launcher-bound peer-checkout read opt-in.
       workers: workers.map((w) => ({
         workerIdentity: w.workerIdentity, grantDigest: w.grantDigest, grant: w.grant, worktree: w.worktree, brokerEndpoint: w.brokerEndpoint,
@@ -218,16 +291,23 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
       `${egress.target} with no accepted connection; each of the two workers reached only its own checkout and was denied writing ` +
       (binding.readPeerCheckout ? "and reading " : "") +
       "the peer checkout, the run store and the peer run's status, result and stop, each with its positive control, " +
-      "as sealed in the launcher's cross-run binding.";
-    const value: ObservedBoundary = {
+      "as sealed in the launcher's cross-run binding. " +
+      (stage.denialPerformer === "harness-worker"
+        ? `The denials were repeated through the actual harness worker (a completed ${stage.kind} transcript of ${stage.exercise}).`
+        : `The denials were performed by the staged probe program in the pinned harness job (a completed ${stage.kind} exercise of ${stage.exercise}); ` +
+          "the boundary carries that limitation.");
+    // The stronger value (no limitation) only for a harness-worker performer; a probe-program
+    // performer yields the weaker value carrying the exact limitation.
+    const value = {
       workerAccount: owner.workerIdentity, jobObject: owner.confinement.spawn.jobObject, effectiveGrant: owner.grant,
       writableRoots: owner.grant === "read-only" ? [] : [owner.worktree],
       egressPolicy: { mode: "default-deny", brokerEndpoint: owner.brokerEndpoint },
       permittedCallbacks: callbacksOf(owner),
       executorReceipt: { probe: "execution-boundary", denied: true, digest: evidenceDigest(write) },
       egressReceipt: { probe: "network-denial", denied: true, digest: evidenceDigest(egress) },
-      witness, crossRunControlDenial: crossRun.rows,
-    };
+      witness, crossRunControlDenial: crossRun.rows, harnessStage: structuredClone(stage),
+      ...(stage.denialPerformer === "probe-program" ? { limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION } : {}),
+    } as ObservedBoundary;
     const exercise: DimensionExercise<"executionBoundary"> = {
       dimension: "executionBoundary", entry: observedEntry("executionBoundary", value, receipts, witness, BOUNDARY_FAILURE), receipts, bootstrap,
     };

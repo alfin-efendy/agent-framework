@@ -1,12 +1,12 @@
 // The one derivation gate of every dimension entry (plan section 2 rule 4, section 4
 // W6-DIM; spec 12.2).
 //
-//   - `controlActionsOf` is the exerciser-side statement of the control names the
-//     verifier's `requiredActions()` expects (packages/schemas/src/evidence.ts). It is
-//     not a second source of truth: `observedEntry` refuses any control set that is not
-//     EXACTLY these actions, and `selfVerify` then runs the entry through the verifier
-//     itself (`validate("probe-report")`), so a drift between the two can only surface
-//     as a thrown `ExerciserDefect`, never as accepted evidence.
+//   - The control names come from the verifier's own exported `requiredActions()`
+//     (`@afw/schemas`, the shared action mapping) — there is no exerciser-side mirror.
+//     `observedEntry` refuses any control set that is not EXACTLY these actions, and
+//     `selfVerify` still runs every observed entry through the verifier itself
+//     (`validate("probe-report")`), so a structural defect surfaces as a thrown
+//     `ExerciserDefect`, never as accepted evidence.
 //   - `observedEntry` is the ONLY place a dimension entry is marked observed. It is
 //     called only after an exerciser has derived every control outcome from trusted
 //     observations; it refuses a failed or missing control.
@@ -15,7 +15,7 @@
 //     fails before completing its control set yields a FAILED control (outcome `fail`),
 //     never a weaker claim and never an observed one.
 
-import { evidenceDigest, formatErrors, validate } from "@afw/schemas";
+import { evidenceDigest, formatErrors, requiredActions, validate } from "@afw/schemas";
 import { PROBE_DIMENSIONS } from "../lib/phase1.ts";
 import { ReceiptWriter, UnportableEvidenceError, type ReceiptExtras } from "./receipts.ts";
 import type {
@@ -25,33 +25,7 @@ import type {
 /** A defect in the exerciser itself: it produced evidence the verifier rejects. Never caught. */
 export class ExerciserDefect extends Error {}
 
-/** The control names the verifier requires for an observed value of a dimension (empty for the structurally checked ones). */
-export function controlActionsOf<D extends ProbeDimension>(dimension: D, value: ValueOf<D>): string[] {
-  const v = value as unknown;
-  switch (dimension) {
-    case "structuredOutput": return ["accepted-" + String(v)];
-    case "effortLevels": return [...(v as string[]).map((effort) => "wire-effort-" + effort), "unsupported-effort-refused"];
-    case "model": return ["wire-model-" + String(v), "unsupported-model-refused"];
-    case "usageAccounting": return v === "exact" ? ["terminal-totals", "source-deltas", "duplicate-reconciled"]
-      : v === "admission-only" ? ["pre-dispatch-refusal"] : ["usage-estimate"];
-    case "hostTurnFeed": return v ? ["turn-id", "host-debit", "worker-debits", "duplicate-reconciled", "missing-source-recovered"] : ["feed-unavailable"];
-    case "hardCallCap": return ["over-limit-request"];
-    case "cancellation": return v === "confirmed" ? ["cancel-owner", "tree-terminated", "late-result-refused"] : ["cancel-owner"];
-    case "sessionResume": return v ? ["same-session", "unique-prior-turn"] : ["resume-unavailable"];
-    case "enforcement": return Object.entries(v as Record<string, string>).flatMap(([permission, layer]) =>
-      layer === "none" ? [permission + "-unrestricted"] : [permission + "-allowed", permission + "-denied-" + layer]);
-    case "interaction": return v ? ["question-delivered", "authenticated-answer-resumed"] : ["interaction-unavailable"];
-    case "hostChat": return v ? ["card-delivered", "host-receipt"] : ["posting-unavailable"];
-    case "credentialSource": return ["credential-route-" + String(v), "unauthorized-fallback-refused"];
-    case "billingPrincipal": return ["billing-route-" + String(v), "unauthorized-fallback-refused"];
-    case "mcpInjectionScope":
-    case "executionBoundary":
-      return [];
-    default: throw new ExerciserDefect("unknown dimension " + String(dimension));
-  }
-}
-
-/** Dimensions whose controls the verifier checks structurally (`checkInjection`, `checkBoundary`). */
+/** Dimensions whose controls the verifier checks structurally (`checkInjection`, `checkBoundary`; no listed actions). */
 const STRUCTURAL: readonly ProbeDimension[] = ["mcpInjectionScope", "executionBoundary"];
 
 /**
@@ -68,7 +42,7 @@ export function observedEntry<D extends ProbeDimension>(
   if (new Set(ids).size !== ids.length) throw new ExerciserDefect(dimension + ": a control is referenced twice");
   if (controls.some((receipt) => receipt.outcome === "fail")) throw new ExerciserDefect(dimension + ": a failed control can never support an observed value");
   if (!STRUCTURAL.includes(dimension)) {
-    const expected = controlActionsOf(dimension, value);
+    const expected = requiredActions(dimension, value);
     const actions = controls.map((receipt) => receipt.action);
     const exact = actions.length === expected.length && new Set(actions).size === actions.length &&
       expected.every((action) => controls.some((receipt) => receipt.action === action && receipt.outcome === "pass"));

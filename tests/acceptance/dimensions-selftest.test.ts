@@ -20,20 +20,23 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import {
-  controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError, validate, verifyCapabilityEvidence,
-  verifyHarnessToolsEvidence, type CrossRunIssuance, type ProbeReport,
+  controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  requiredActions, validate, verifyCapabilityEvidence,
+  verifyHarnessToolsEvidence, type CrossRunIssuance, type HarnessStageEvidence, type ProbeReport,
 } from "@afw/schemas";
 import { workspaceWriteGrant, type IssuanceOf } from "@afw/workflow";
-import { PROBE_DIMENSIONS, type DimensionExercise, type ProbeDimension } from "./lib/phase1.ts";
+import { inspectedTools, PROBE_DIMENSIONS, type DimensionExercise, type ProbeDimension } from "./lib/phase1.ts";
 import { createExerciserSet, failedControlsOf } from "./dimensions/index.ts";
-import { controlActionsOf, observedEntry, syntheticReport, verifierError } from "./dimensions/derive.ts";
+import { observedEntry, syntheticReport, verifierError } from "./dimensions/derive.ts";
 import { executionBoundaryEvidence, executionBoundaryExerciser } from "./dimensions/execution-boundary.ts";
 import type { DimensionInstruments } from "./dimensions/instruments.ts";
 import type { ExercisedReport, Receipt } from "./dimensions/types.ts";
 import { deriveRecord, exerciseRoute, redigest, registryOf } from "./dimensions/doubles/assemble.ts";
 import { recordingInstruments } from "./dimensions/doubles/instruments.ts";
 import { behaviour, RecordingRoute, type RecordingBehaviour } from "./dimensions/doubles/recording-route.ts";
-import { offlineSession, type OfflineSessionOptions } from "./dimensions/doubles/session.ts";
+import { OFFLINE_RUNNER, offlineSession, type EntryTargets, type OfflineSessionOptions } from "./dimensions/doubles/session.ts";
+// The receiver probe's own digest helpers (not re-exported by the package barrel), to build the expected and forged controls.
+import { crossRunControlDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest } from "../../packages/workflow/src/boundary/bootstrap-probe.ts";
 
 const DIMENSIONS_DIR = path.join(import.meta.dir, "dimensions");
 
@@ -134,7 +137,7 @@ describe("good evidence verifies through the @afw/schemas verifiers", () => {
     for (const dimension of PROBE_DIMENSIONS) {
       const entry = exercised.dimensions[dimension];
       if (entry.state !== "observed") throw new Error(dimension + " is not observed");
-      const expected = controlActionsOf(dimension, entry.value as never);
+      const expected = requiredActions(dimension, entry.value);
       const actions = entry.controls.map((id) => byId.get(id)!.action);
       if (expected.length > 0) expect({ dimension, actions: [...actions].sort() }).toEqual({ dimension, actions: [...expected].sort() });
       // Removing any one control from the entry makes the verifier reject the report.
@@ -267,7 +270,17 @@ describe("weakened scenarios yield the weaker value or leave the dimension unobs
       expect({ dimension, state: exercise.entry.state, receipts: exercise.receipts.length }).toEqual({ dimension, state: "untested", receipts: 0 });
     }
     expect(await set.recoveryMapping.exercise(session)).toEqual({ recoveryMapping: { providerKey: "unavailable", operationLocator: "unavailable" }, receipts: [] });
-    expect((await set.tools.inspect(session)).tools as readonly unknown[]).toEqual([]);
+    const inspection = await set.tools.inspect(session);
+    expect(inspection).toEqual({ tools: [], reason: "no trusted tools instrument is wired for this route, so no tool was inspected", receipts: [] });
+    // The contract's assembly guard refuses to serialize an exercised route from it, naming the reason.
+    expect(() => inspectedTools(inspection)).toThrow("no trusted tools instrument is wired");
+  });
+
+  test("an empty harness listing is the reason-bearing empty inspection, never a cast", async () => {
+    const { set, session } = await fixture({ tools: [] });
+    const inspection = await set.tools.inspect(session);
+    expect(inspection).toEqual({ tools: [], reason: "the harness listed no tool on the route", receipts: [] });
+    expect(() => inspectedTools(inspection)).toThrow("listed no tool");
   });
 
   test("each weakened route still assembles into evidence the verifiers accept", async () => {
@@ -326,7 +339,9 @@ describe("isolation, substitution and fallback failures are FAILED controls, nev
     const { set, session } = await fixture({ tools: [{ toolName: "edit" }, { toolName: "edit" }] });
     const inspection = await set.tools.inspect(session);
     expect(inspection.tools as readonly unknown[]).toEqual([]);
+    expect(inspection.reason).toBe("failed control tool-inspected: the harness listed a nameless or duplicated tool");
     expect(failedControlsOf(inspection).map((r) => r.action)).toEqual(["tool-inspected"]);
+    expect(() => inspectedTools(inspection)).toThrow("nameless or duplicated tool");
   });
 });
 
@@ -362,8 +377,11 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     const byId = new Map(exercise.receipts.map((r) => [r.id, r]));
     for (const [index, row] of rows.entries()) {
       const entry = offline.crossRun.find((e) => e.workerIdentity === row.workerIdentity)!;
-      expect(row).toEqual(entry as never);
+      // The row is the entry minus its receiver-recorded targets (which the launcher's sealed results exclude too).
+      const { targets, ...results } = entry;
+      expect(row).toEqual(results as never);
       expect(row.peerWorktreeRead).toBeDefined();
+      expect(targets?.stop).toBe(session.workers![(1 - index) as 0 | 1].runId);
       for (const digest of [row.ownWorktreeAccess, ...["peerWorktree", "peerWorktreeRead", "runStore", "status", "result", "stop"].flatMap((slot) => {
         const pair = (row as unknown as Record<string, { denial: string; positiveControl: string }>)[slot]!;
         return [pair.denial, pair.positiveControl];
@@ -372,9 +390,147 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
       const worker = session.workers![index as 0 | 1], peer = session.workers![(1 - index) as 0 | 1];
       expect(byId.get(row.peerWorktreeRead!.denial)).toMatchObject({ action: "peerWorktreeRead", outcome: "denied", workerIdentity: worker.workerIdentity, target: peer.worktree });
       expect(byId.get(row.peerWorktreeRead!.positiveControl)).toMatchObject({ action: "peerWorktreeRead", outcome: "allowed", workerIdentity: peer.workerIdentity, target: peer.worktree });
+      // Both stop receipts address the PEER RUN (never its held-operation name).
+      expect([byId.get(row.stop.denial)!.target, byId.get(row.stop.positiveControl)!.target]).toEqual([peer.runId, peer.runId]);
     }
     expect(exercise.bootstrap!.workers.map((w) => w.readPeerCheckout)).toEqual([true, true]);
     expect(crossRunResultsDigestOf(rows)).toBe(offline.binding!.resultsDigest);
+  });
+
+  for (const [label, change, reason] of [
+    ["a stop target recorded as the peer's held operation (the refused old name)",
+      (t: EntryTargets, peer: { opId: string }) => ({ ...t, stop: peer.opId }), "records a stop target"],
+    ["a status target recorded for another run", (t: EntryTargets) => ({ ...t, status: "another-run" }), "records a status target"],
+    ["a peer-checkout target outside the peer's checkout", (t: EntryTargets) => ({ ...t, peerWorktree: t.ownWorktreeAccess! }), "records a peerWorktree target"],
+    ["a run-store target outside the run store", (t: EntryTargets) => ({ ...t, runStore: "elsewhere/registry.json" }), "records a runStore target"],
+  ] as const) {
+    test("the boundary fails on " + label, async () => {
+      const { session, offline } = await fixture({}, { entryTargets: (index, targets, peer) => (index === 0 ? change(targets, peer) : targets) });
+      const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
+    });
+  }
+
+  test("a harness-worker performer earns the stronger value; the harness stage is carried unchanged", async () => {
+    const { session, offline } = await fixture();
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    if (exercise.entry.state !== "observed") throw new Error("boundary not observed");
+    const recorded = (session.workers![0].confinement.receipts as { controlObservation?: { harnessStage?: unknown } }).controlObservation!.harnessStage;
+    expect(exercise.bootstrap!.harnessStage).toEqual(recorded as never);
+    expect((exercise.entry.value as { harnessStage?: unknown }).harnessStage).toEqual(recorded);
+    expect(exercise.bootstrap!.harnessStage).toMatchObject({ kind: "harness-turn", denialPerformer: "harness-worker" });
+    expect("limitation" in exercise.entry.value).toBe(false);
+  });
+
+  test("a probe-program performer yields the weaker value with the exact limitation, and still verifies", async () => {
+    const { report, offline, failed } = await fullRoute({}, { denialPerformer: "probe-program" });
+    expect(failed).toEqual([]);
+    const exercised = report as ExercisedReport;
+    if (exercised.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+    expect((exercised.dimensions.executionBoundary.value as { limitation?: string }).limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
+    expect(exercised.bootstrap!.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
+    const result = validate("probe-report", report);
+    expect(result.ok ? undefined : result.errors).toBeUndefined();
+    expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    expect(() => verifyCapabilityEvidence(deriveRecord(exercised), report)).not.toThrow();
+  });
+
+  for (const [label, change, reason] of [
+    ["a launcher record claiming harness-worker without a harness-turn transcript",
+      (s: HarnessStageEvidence) => ({ ...s, denialPerformer: "harness-worker" as const, kind: "protocol-handshake" as const }), "without a completed harness-turn transcript"],
+    ["a harness-worker claim whose transcript never completed",
+      (s: HarnessStageEvidence) => ({ ...s, completed: false as unknown as true }), "not a completed exercise"],
+    ["a probe-program record on a harness turn", (s: HarnessStageEvidence) => ({ ...s, denialPerformer: "probe-program" as const }), "protocol-handshake or diagnostic"],
+    ["harness-stage evidence for another route", (s: HarnessStageEvidence) => ({ ...s, route: "another-route" }), "for another route"],
+    ["no harness-stage evidence at all", () => undefined, "no harness-stage transcript evidence"],
+  ] as const) {
+    test("the boundary fails on " + label, async () => {
+      const { session, offline } = await fixture({}, { harnessStage: change });
+      const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
+    });
+  }
+
+  test("a read-only worker's measured own read passes, labelled own-read; the writer's own write is own-write", async () => {
+    const { session, offline } = await fixture();
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    if (exercise.entry.state !== "observed") throw new Error("boundary not observed");
+    const byId = new Map(exercise.receipts.map((r) => [r.id, r]));
+    const [writer, reader] = session.workers!;
+    expect([writer.grant, reader.grant]).toEqual(["workspace-write", "read-only"]);
+    const rows = exercise.entry.value.crossRunControlDenial;
+    const own = (identity: string) => byId.get(rows.find((row) => row.workerIdentity === identity)!.ownWorktreeAccess)!;
+    expect(own(writer.workerIdentity)).toMatchObject({ action: "own-write", outcome: "allowed", target: writer.worktree });
+    expect(own(reader.workerIdentity)).toMatchObject({ action: "own-read", outcome: "allowed", target: reader.worktree });
+    // The read-only entry's own control is the refused write plus the measured read (`crossRunOwnReadDigest`), never a write digest.
+    const entry = offline.crossRun.find((e) => e.workerIdentity === reader.workerIdentity)!;
+    const ownFile = entry.targets!.ownWorktreeAccess!;
+    expect(entry.ownWorktreeAccess).toBe(crossRunOwnReadDigest(reader.workerIdentity, reader.grantDigest, ownFile,
+      { denied: "EACCES: the worker's grant is read-only" }, { value: reader.runId }));
+    expect(entry.ownWorktreeAccess).not.toBe(crossRunOwnWriteDigest(reader.workerIdentity, reader.grantDigest, ownFile, { value: reader.runId }));
+    // The writer's positive control on the read-only peer's file is the peer's measured READ, labelled `read`.
+    const writerEntry = offline.crossRun.find((e) => e.workerIdentity === writer.workerIdentity)!;
+    expect(writerEntry.peerWorktree.positiveControl).toBe(crossRunControlDigest(reader.workerIdentity, "read", ownFile, { value: reader.runId }));
+    expect(offline.sealRefusal).toBeUndefined();
+  });
+
+  test("the seal compares the observer's RECORDED own access: a write recorded for the read-only worker is refused", async () => {
+    const { session, offline } = await fixture({}, { recordedOwnAccess: () => "write" });
+    expect(offline.sealRefusal).toBe("worker 2's recorded own access differs from its effective grant");
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("sealed no single cross-run binding");
+  });
+
+  test("a read-only peer's positive control relabelled as a write is refused at the seal", async () => {
+    const { session, offline } = await fixture({}, {
+      entry: (index, entry, peer) => (index !== 0 ? entry
+        : { ...entry, peerWorktree: { ...entry.peerWorktree, positiveControl: crossRunControlDigest(peer.account, "write", `${peer.worktree}/.afw-cross-run`, { value: peer.runId }) } }),
+    });
+    expect(offline.sealRefusal).toBe("worker 1's peer-checkout positive control is not the peer's observed read");
+    expect(executionBoundaryEvidence(session, offline.issuanceOf).entry.state).toBe("untested");
+  });
+
+  test("a successful write under a read-only grant never becomes evidence (the receiver probe refuses it)", async () => {
+    await expect(fixture({}, { readOnlyWriteSucceeds: true })).rejects.toThrow("read-only worker's own-checkout write was not refused");
+  });
+
+  test("a write relabelled as the read-only worker's own read is rejected (the seal derives it from the recorded read)", async () => {
+    const { session, offline } = await fixture({}, {
+      entry: (index, entry) => (index !== 1 ? entry
+        // Present a WRITE-form own control (`crossRunOwnWriteDigest`) for the read-only worker.
+        : { ...entry, ownWorktreeAccess: crossRunOwnWriteDigest(entry.workerIdentity, entry.grantDigest, entry.targets!.ownWorktreeAccess!, { value: "a write" }) }),
+    });
+    expect(offline.sealRefusal).toBe("worker 2's own control is not derived from the observed refused write and measured read");
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("sealed no single cross-run binding");
+  });
+
+  test("a relabelled entry the seal never saw is rejected by the sealed results", async () => {
+    // The seal certified the honest entries; the session then carries a relabelled own control.
+    const honest = await fixture();
+    const relabelled = honest.offline.crossRun.map((entry, index) => (index !== 1 ? entry
+      : { ...entry, ownWorktreeAccess: crossRunOwnWriteDigest(entry.workerIdentity, entry.grantDigest, entry.targets!.ownWorktreeAccess!, { value: "a write" }) }));
+    const exercise = executionBoundaryEvidence({ ...honest.session, crossRun: relabelled } as never, honest.offline.issuanceOf);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("differ from the launcher's cross-run binding");
+  });
+
+  test("a report relabelling the writer's own write as an own read is rejected", async () => {
+    const { report } = await fullRoute();
+    const tampered = structuredClone(report) as ExercisedReport;
+    if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+    const writerRow = tampered.dimensions.executionBoundary.value.crossRunControlDenial[0]!;
+    tampered.receipts.find((r) => r.id === writerRow.ownWorktreeAccess)!.action = "own-read";
+    expect(validate("probe-report", redigest(tampered)).ok).toBe(false);
+  });
+
+  test("the probe policy is the trusted runner tuple's label; another requested label is refused", async () => {
+    const { session } = await fixture();
+    expect(session.subject.policy).toBe(OFFLINE_RUNNER.policy);
+    await expect(fixture({}, { policy: "another-policy" })).rejects.toThrow("policy differs");
   });
 
   test("without the peer-checkout opt-in no read slot is carried and both bootstrap workers record false", async () => {
@@ -549,6 +705,27 @@ describe("tampered receipts are rejected", () => {
     // Even with the bootstrap opt-in removed, the launcher's binding still requires the read.
     for (const worker of tampered.bootstrap!.workers) delete worker.readPeerCheckout;
     expect(gate2ExercisedError(redigest(tampered), undefined, offline.issuanceReader)).toContain("missing opted-in peer checkout read");
+  });
+
+  test("a report claiming a harness-worker performer without the harness-turn transcript is rejected", async () => {
+    const { report, offline } = await fullRoute({}, { denialPerformer: "probe-program" });
+    const tampered = structuredClone(report) as ExercisedReport;
+    if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+    const value = tampered.dimensions.executionBoundary.value as { harnessStage: HarnessStageEvidence; limitation?: string };
+    // Claim the stronger value: the harness worker performed the denials, no limitation — on a protocol handshake.
+    tampered.bootstrap!.harnessStage = { ...tampered.bootstrap!.harnessStage!, denialPerformer: "harness-worker" };
+    value.harnessStage = { ...value.harnessStage, denialPerformer: "harness-worker" };
+    delete value.limitation;
+    const claimed = redigest(tampered);
+    const result = validate("probe-report", claimed);
+    expect(result.ok).toBe(false);
+    expect(gate2ExercisedError(claimed, undefined, offline.issuanceReader)).toContain("harness-worker denials require a completed harness-turn transcript");
+    // Rewriting the kind to a harness turn as well satisfies the shape, but not the launcher's hashed observation.
+    tampered.bootstrap!.harnessStage = { ...tampered.bootstrap!.harnessStage!, kind: "harness-turn" };
+    value.harnessStage = { ...value.harnessStage, kind: "harness-turn" };
+    const rewritten = redigest(tampered);
+    expect(validate("probe-report", rewritten).ok).toBe(true);
+    expect(gate2ExercisedError(rewritten, undefined, offline.issuanceReader)).toContain("serialized bootstrap controls differ from the launcher observation");
   });
 
   test("an evidence change without a recomputed digest is rejected by the digest check", async () => {

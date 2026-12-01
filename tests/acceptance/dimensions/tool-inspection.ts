@@ -2,39 +2,49 @@
 //
 // Each tool the harness itself listed on the route becomes one probed tool row with one
 // passing `tool-inspected` receipt (recorded by the observer, target = the tool name).
-// Rows come only from what the probe observed, never from a fixed table. A malformed or
-// duplicated listing, or an instrument failure, is a FAILED control and yields no rows.
-// No wired instrument (or no live workers) yields no rows.
+// Rows come only from what the probe observed, never from a fixed table. A malformed,
+// duplicated or schema-invalid listing, or an instrument failure, is a FAILED control
+// and yields the reason-bearing EMPTY result. No live workers, no wired instrument or an
+// empty listing yields the empty result with its exact reason. The GATE-2 engine
+// serializes an exercised route only through the contract's `inspectedTools` guard, so
+// an empty result can never become an exercised report.
 
 import { syntheticReport, verifierError } from "./derive.ts";
 import { present, unique } from "./facts.ts";
 import { ReceiptWriter } from "./receipts.ts";
 import type { DimensionInstruments } from "./instruments.ts";
-import type { ProbedTool, ProbeSession } from "./types.ts";
+import type { ExercisedReport, ProbedTool, ProbeSession, Receipt } from "./types.ts";
 import type { ToolInspection, ToolInspector } from "../lib/phase1.ts";
+
+/** The reason-bearing empty inspection (no rows), with the receipts of any control that ran. */
+function noTools(reason: string, receipts: readonly Receipt[] = []): ToolInspection {
+  return { tools: [], reason, receipts };
+}
 
 export function toolInspector(instrument?: DimensionInstruments["tools"]): ToolInspector {
   return {
     async inspect(session: ProbeSession): Promise<ToolInspection> {
-      if (!session.workers || session.workers.length !== 2 || !instrument) return { tools: [] as unknown as ToolInspection["tools"], receipts: [] };
+      if (!session.workers || session.workers.length !== 2) return noTools("the route has no two established confined workers, so no tool was inspected");
+      if (!instrument) return noTools("no trusted tools instrument is wired for this route, so no tool was inspected");
       const writer = new ReceiptWriter(session);
+      const failed = (reason: string) => noTools(reason, [writer.issue("tool-inspected", "tool-listing", "fail", writer.observer)]);
       let tools: readonly ProbedTool[];
       try {
         tools = (await instrument(session, {})).tools;
-        const names = tools.map((tool) => tool.toolName);
-        if (!names.every(present) || !unique(names)) throw new Error("malformed tool listing");
       } catch {
-        const failed = writer.issue("tool-inspected", "tool-listing", "fail", writer.observer);
-        return { tools: [] as unknown as ToolInspection["tools"], receipts: [failed] };
+        return failed("failed control tool-inspected: the trusted tools instrument failed before listing the tools");
       }
-      const rows = tools.map((tool) => structuredClone(tool));
+      const names = tools.map((tool) => tool.toolName);
+      if (!names.every(present) || !unique(names)) return failed("failed control tool-inspected: the harness listed a nameless or duplicated tool");
+      const [first, ...rest] = tools.map((tool) => structuredClone(tool));
+      if (first === undefined) return noTools("the harness listed no tool on the route");
+      const rows: ExercisedReport["tools"] = [first, ...rest];
       const receipts = rows.map((tool) => writer.issue("tool-inspected", tool.toolName, "pass", writer.observer));
       // A listed row the report schema does not admit is a failed inspection, never a dropped row.
-      if (rows.length > 0 && verifierError(syntheticReport(session, { receipts, tools: rows }))) {
-        const failed = writer.issue("tool-inspected", "tool-listing", "fail", writer.observer);
-        return { tools: [] as unknown as ToolInspection["tools"], receipts: [failed] };
+      if (verifierError(syntheticReport(session, { receipts, tools: rows }))) {
+        return failed("failed control tool-inspected: a listed tool row is not admitted by the report schema");
       }
-      return { tools: rows as unknown as ToolInspection["tools"], receipts };
+      return { tools: rows, receipts };
     },
   };
 }
