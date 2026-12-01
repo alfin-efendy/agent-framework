@@ -1,31 +1,38 @@
 // Cross-model validate (spec section 11).
 //
 // A producer makes a result; a reviewer of a DIFFERENT model family validates it.
-// Two independent gates make the cross-family claim real:
+// The cross-family claim rests on the TRUSTED side (the supervisor/transport), never
+// on caller args or a family a worker asserts for itself:
 //
-//   1. Trusted RESOLUTION (pre-dispatch). A role is a capability/tier LABEL; its
-//      model family is resolved through a TRUSTED registry (`args.registry`), not
-//      from a family string the role asserts for itself. If two labels resolve to
-//      the same family (even when the labels differ), or a label does not resolve,
-//      the workflow refuses BEFORE any dispatch — zero agent calls.
+//   1. Trusted RESOLUTION (pre-dispatch). A role is a capability/tier LABEL. The
+//      workflow DECLARES the cross-model partner to the runtime (the `peer` option on
+//      the producing call); the trusted side resolves BOTH labels to model families
+//      through its own trusted routing — not a registry the caller passes in `args`,
+//      and not a family a worker claims. If a label does not resolve, or two labels
+//      resolve to the same family (even when the labels differ), the runtime refuses
+//      BEFORE any dispatch, so the `agent()` call throws at the call site and the
+//      workflow returns `refused: true` with ZERO agent calls.
 //
-//   2. OBSERVED identity (post-dispatch). The runtime/driver reports the family
-//      that actually answered, on each settlement (the trusted transport, not the
-//      worker's own words). The workflow requires each observed family to match its
-//      resolved family and the two observed families to differ; otherwise it does
-//      not accept.
+//   2. OBSERVED identity (post-dispatch). On each settlement the trusted transport
+//      reports the family that ACTUALLY answered (stamped on the delivered reply, not
+//      taken from the worker's own words). The workflow requires each observed family
+//      to match its resolved family; because resolution already guaranteed the two
+//      families differ, matching each observed identity to its resolution entails that
+//      two distinct real models answered. A substituted model (observed != resolved)
+//      is not accepted.
 //
 // The reviewer receives ONLY the producer's checked, credential-free evidence
-// projection: the producer's result returns through the credential-redaction
-// boundary (spec 13.1), and that projected value — never raw producer output — is
-// what the reviewer is handed.
+// projection: the producer's result returns through the credential-redaction boundary
+// (spec 13.1) before the workflow ever holds it, so the raw producer output — and any
+// credential in it — can never be forwarded to the reviewer.
 //
-// Offline (Tier 1) this script proves resolution, the same-/missing-family refusal
-// (zero dispatch), the observed-identity checks, and the credential-free projection.
-// The LIVE run with ACTUAL distinct real model families (the real observed-identity
-// check and its same-family negative control) runs in GATE-3 (wave 6); its
-// prerequisite is a provisioned runner with two authenticated real families. That
-// part is honestly deferred, not faked.
+// Offline (Tier 1) this script proves the declaration, the same-/missing-family
+// refusal (zero dispatch), the observed-identity checks against the trusted stamps,
+// and the credential-free projection on direct delivery and on a deterministic
+// reproduction. The LIVE run with ACTUAL distinct real model families (the real
+// observed-identity check and its same-family negative control) runs in GATE-3
+// (wave 6); its prerequisite is a provisioned runner with two authenticated real
+// families. That part is honestly deferred, not faked.
 //
 // Output contract (deterministic against the fake driver):
 //   {
@@ -33,13 +40,13 @@
 //     task: string,
 //     producerLabel: string,
 //     reviewerLabel: string,
-//     producerFamily: string,            // resolved (trusted registry)
-//     reviewerFamily: string,            // resolved (trusted registry)
-//     refused: boolean,                  // true only for a PRE-dispatch refusal
-//     reason?: string,                   // present only when NOT accepted
-//     observedProducerFamily?: string,   // present once a producer dispatch happened
-//     observedReviewerFamily?: string,   // present once a reviewer dispatch happened
-//     verdict?: <verdict>,               // present when the reviewer ran
+//     refused: boolean,                   // true only for a PRE-dispatch resolution refusal
+//     reason?: string,                    // present only when NOT accepted
+//     resolvedProducerFamily?: string,    // the trusted resolution (reported post-dispatch)
+//     resolvedReviewerFamily?: string,    // the trusted resolution (reported post-dispatch)
+//     observedProducerFamily?: string,    // the transport-observed identity (post-dispatch)
+//     observedReviewerFamily?: string,    // the transport-observed identity (post-dispatch)
+//     verdict?: <verdict>,                // present when the reviewer ran
 //     accepted: boolean
 //   }
 
@@ -57,87 +64,92 @@ function roleLabel(value) {
   return (value && typeof value === 'object' && typeof value.label === 'string') ? value.label : '';
 }
 
-// Resolve a label to its model family through the TRUSTED registry (never from a
-// family the role asserts about itself).
-function familyFor(registry, label) {
-  if (label === '') return '';
-  const hit = registry.find((entry) => entry && typeof entry === 'object' && entry.label === label);
-  return (hit && typeof hit.family === 'string') ? hit.family : '';
+// The trusted family resolution/observation the runtime stamps on each settlement.
+// These come from the trusted side, never from a family the worker asserts.
+function resolvedFamilyOf(reply) {
+  return (reply !== null && typeof reply === 'object' && typeof reply.__resolvedFamily === 'string') ? reply.__resolvedFamily : '';
+}
+function observedFamilyOf(reply) {
+  return (reply !== null && typeof reply === 'object' && typeof reply.__observedFamily === 'string') ? reply.__observedFamily : '';
 }
 
-// The family that actually answered, reported by the runtime/driver on the
-// settlement (the trusted transport). Offline the host stands in for the driver.
-function observedFamily(reply) {
-  return (reply !== null && typeof reply === 'object' && typeof reply.family === 'string') ? reply.family : '';
+// The trusted side refuses a same-/missing-family pair by throwing at the call site
+// with a `cross-model:<reason>` message. Any other error is a real failure and is
+// not swallowed.
+function refusalReason(err) {
+  const message = (err !== null && typeof err === 'object' && typeof err.message === 'string') ? err.message : String(err);
+  return message.indexOf('cross-model:') === 0 ? message.slice('cross-model:'.length) : '';
 }
 
 async function run(args) {
   const task = typeof args.task === 'string' ? args.task : '';
   const producerLabel = roleLabel(args.producer);
   const reviewerLabel = roleLabel(args.reviewer);
-  const registry = Array.isArray(args.registry) ? args.registry : [];
 
-  const producerFamily = familyFor(registry, producerLabel);
-  const reviewerFamily = familyFor(registry, reviewerLabel);
-
-  // Gate 1 — trusted resolution, BEFORE any dispatch (zero agent calls on refusal).
-  if (producerFamily === '' || reviewerFamily === '') {
+  // Gate 1 — trusted resolution, declared to the runtime via `peer`. A same-/missing-
+  // family pair is refused BEFORE dispatch: the call throws, and we report the refusal
+  // with zero agent calls. The families are resolved by the trusted side alone.
+  let produced;
+  try {
+    produced = await agent(
+      'Produce a result for the task: ' + task,
+      {
+        phase: 'Produce', profile: producerLabel, peer: reviewerLabel,
+        schema: { type: 'object', properties: { result: { type: 'string' } }, required: ['result'] }
+      }
+    );
+  } catch (err) {
+    const reason = refusalReason(err);
+    if (reason === '') throw err;
     return {
       pattern: 'cross-model-validate', task: task,
       producerLabel: producerLabel, reviewerLabel: reviewerLabel,
-      producerFamily: producerFamily, reviewerFamily: reviewerFamily,
-      refused: true, reason: 'missing-model-family', accepted: false
+      refused: true, reason: reason, accepted: false
     };
   }
-  if (producerFamily === reviewerFamily) {
-    return {
-      pattern: 'cross-model-validate', task: task,
-      producerLabel: producerLabel, reviewerLabel: reviewerLabel,
-      producerFamily: producerFamily, reviewerFamily: reviewerFamily,
-      refused: true, reason: 'same-model-family', accepted: false
-    };
-  }
 
-  // Produce. The producer's result returns through the redaction boundary, so what
-  // the workflow holds is already the checked, credential-free projection.
-  const produced = await agent(
-    'Produce a result for the task: ' + task,
-    { phase: 'Produce', profile: producerLabel,
-      schema: { type: 'object', properties: { result: { type: 'string' } }, required: ['result'] } }
-  );
-  const observedProducerFamily = observedFamily(produced);
-  if (observedProducerFamily !== producerFamily) {
+  const resolvedProducerFamily = resolvedFamilyOf(produced);
+  const observedProducerFamily = observedFamilyOf(produced);
+
+  // A substituted producer (the family that answered is not the resolved one) is
+  // rejected before the reviewer is even dispatched.
+  if (observedProducerFamily !== resolvedProducerFamily) {
     return {
       pattern: 'cross-model-validate', task: task,
       producerLabel: producerLabel, reviewerLabel: reviewerLabel,
-      producerFamily: producerFamily, reviewerFamily: reviewerFamily,
       refused: false, reason: 'producer-identity-mismatch',
-      observedProducerFamily: observedProducerFamily, accepted: false
+      resolvedProducerFamily: resolvedProducerFamily,
+      observedProducerFamily: observedProducerFamily,
+      accepted: false
     };
   }
 
-  // Hand the reviewer ONLY the producer's checked projection (never raw output).
+  // Hand the reviewer ONLY the producer's checked projection. `produced.result`
+  // already returned through the credential-redaction boundary, so the workflow
+  // cannot forward raw producer output or any credential in it.
   const evidence = (produced !== null && typeof produced === 'object' && typeof produced.result === 'string')
     ? produced.result : '';
   const review = await agent(
     'Independently validate this checked evidence and return a verdict: ' + evidence,
-    { phase: 'Validate', profile: reviewerLabel,
-      schema: { type: 'object', properties: { verdict: { type: 'string' } }, required: ['verdict'] } }
+    {
+      phase: 'Validate', profile: reviewerLabel,
+      schema: { type: 'object', properties: { verdict: { type: 'string' } }, required: ['verdict'] }
+    }
   );
-  const observedReviewerFamily = observedFamily(review);
+  const resolvedReviewerFamily = resolvedFamilyOf(review);
+  const observedReviewerFamily = observedFamilyOf(review);
   const verdict = normalizeVerdict(review);
 
-  // The reviewer must be a DIFFERENT observed family that matches its resolution.
-  let reason = '';
-  if (observedReviewerFamily !== reviewerFamily) reason = 'reviewer-identity-mismatch';
-  else if (observedReviewerFamily === observedProducerFamily) reason = 'observed-same-family';
+  // Gate 2 — the reviewer that actually answered must be the resolved family.
+  const reason = (observedReviewerFamily !== resolvedReviewerFamily) ? 'reviewer-identity-mismatch' : '';
   const accepted = reason === '' && verdict === 'accept';
 
   const result = {
     pattern: 'cross-model-validate', task: task,
     producerLabel: producerLabel, reviewerLabel: reviewerLabel,
-    producerFamily: producerFamily, reviewerFamily: reviewerFamily,
     refused: false,
+    resolvedProducerFamily: resolvedProducerFamily,
+    resolvedReviewerFamily: resolvedReviewerFamily,
     observedProducerFamily: observedProducerFamily,
     observedReviewerFamily: observedReviewerFamily,
     verdict: verdict,

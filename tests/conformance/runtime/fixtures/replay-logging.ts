@@ -14,9 +14,8 @@ import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual } from "./_assert.ts";
 import { journalOf, makeFakeHarness } from "../_harness.ts";
 import { gitDouble, HOST_OS, makeSupervisor, READ, WRITE } from "../_support.ts";
-import { intersectGrants, planReplay, type Grant, type CurrentCall } from "@afw/workflow";
+import { type Grant } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
-import { dispatchInputDigest } from "../../../../packages/workflow/src/journal/input-digest.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import {
   JournalAdmissionStore,
@@ -395,89 +394,103 @@ interface ReaderEvidence {
   readonly coveringOk: boolean;
 }
 
-const F43_BROAD: Grant = { level: "workspace-write", tools: { allow: ["inspect"], deny: [] }, network: "broker-only" };
-const F43_NARROW: Grant = { level: "workspace-write", tools: { allow: [], deny: [] }, network: "broker-only" };
-const F43_BASE = "c".repeat(40);
-const F43_ARGS_IDENTITY = "args-f43";
-// Three sequential reader calls; only B inherits the optional tool permission.
-const F43_READERS = [
-  { call: "reader-A", allow: [] as string[] },
-  { call: "reader-B", allow: ["inspect"] },
-  { call: "reader-C", allow: [] as string[] },
-] as const;
-
-/** The effective step grant, exactly as the supervisor's `resolveStepGrant` derives it:
- *  `intersect(run grant, { the requested tool narrowing })` (narrowing only). */
-function f43StepGrant(run: Grant, allow: readonly string[]): Grant {
-  return intersectGrants([run, { level: run.level, tools: { allow: [...allow], deny: [] }, network: run.network }]);
-}
-
-/** The REAL canonical input digest (grant-sensitive, spec 6.1) for one reader call. */
-function f43Digest(call: string, run: Grant, allow: readonly string[]): string {
-  return dispatchInputDigest(F43_ARGS_IDENTITY, {
-    driver: "fake", driverVersion: "0.0.0", route: "local", model: "m", effort: "low",
-    prompt: call, options: {}, outputSource: "text", attachments: [],
-    worktree: { baseCommit: F43_BASE }, resolvedGrant: f43StepGrant(run, allow),
-  });
-}
-
-function f43Dispatch(call: string, inputDigest: string, order: number): JournalRecord {
-  return {
-    kind: "dispatch", format: "afw-journal/phase-1", runId: "run-x", opId: `op-${call}`, attemptId: `at-${call}`,
-    callIdentity: call, effectIdentity: `eff-${call}`, driver: "fake", driverVersion: "0.0.0",
-    route: "local", model: "m", effort: "low", prompt: call, options: {}, attachments: [],
-    worktree: { path: "w", owner: "run-x", baseCommit: F43_BASE }, resolvedGrant: {},
-    outputSource: "text", deadlineAt: 0, admissionOrder: order, inputDigest,
-  } as unknown as JournalRecord;
-}
-function f43Settle(call: string, order: number, value: unknown): JournalRecord {
-  return {
-    kind: "settle", format: "afw-journal/phase-1", runId: "run-x", opId: `op-${call}`, attemptId: `at-${call}`,
-    outputSource: "text", settlementOrder: order, usage: {}, sideEffect: "none", value,
-  } as unknown as JournalRecord;
-}
+// The trusted host ceiling allows the optional tool B inherits; the narrowed ceiling
+// removes it from the trusted project policy. A and C explicitly restrict their tools to
+// none per call, so narrowing the ceiling cannot change their effective grant.
+const F43_CEILING: Grant = { level: "workspace-write", tools: { allow: ["inspect"], deny: [] }, network: "broker-only" };
+const F43_NARROWED: Grant = { level: "workspace-write", tools: { allow: [], deny: [] }, network: "broker-only" };
+// Three sequential reader calls A (call-0), B (call-1), C (call-2). Only B inherits the
+// run grant (and so the optional tool); A and C narrow their per-call tools to none.
+const F43_SCRIPT =
+  "async function run(){" +
+  " const a = await agent('reader-A', { permissions: { tools: { allow: [] } } });" +
+  " const b = await agent('reader-B');" +
+  " const c = await agent('reader-C', { permissions: { tools: { allow: [] } } });" +
+  " return [a, b, c]; }";
 
 interface F43Evidence {
-  readonly newDispatches: string[];
-  readonly reused: string[];
-  readonly firstDivergence: string | undefined;
-  readonly aDigestUnchanged: boolean;
+  readonly unchangedDelta: string[];
+  readonly narrowedDelta: string[];
+  readonly originalValue: unknown;
+  readonly narrowedValue: unknown;
+  readonly aReused: boolean;
   readonly bDigestChanged: boolean;
   readonly cDigestUnchanged: boolean;
   readonly refusedCode: string | undefined;
   readonly coveringOk: boolean;
 }
 
+/** The recorded grant-bound input digest (spec 6.1) per call identity in a journal. */
+function f43Digests(records: JournalRecord[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const r of records) {
+    if (r.kind === "dispatch") {
+      const d = r as { callIdentity: string; inputDigest?: string };
+      if (d.inputDigest) map.set(d.callIdentity, d.inputDigest);
+    }
+  }
+  return map;
+}
+
 /**
- * Drive the SHIPPED strict-prefix replay engine (`planReplay`, spec 6.1) over a
- * recorded prefix whose per-position input digests are the REAL, grant-sensitive
- * `dispatchInputDigest`. The record is produced under the BROAD ceiling; the replay
- * presents the SAME positions under either the same (control) or a NARROWED ceiling.
- * Because the effective grant is part of the digest, narrowing changes ONLY B's digest
- * — so the engine cache-hits A, diverges at B, and invalidates the suffix (C).
+ * Drive the SHIPPED supervisor and its real strict-prefix replay (spec 6.1): an original
+ * run under the BROAD ceiling, then a byte-identical replay under either the same ceiling
+ * (control) or a NARROWED one. Because the recorded dispatch persists each position's
+ * grant-bound input digest, and the live resumed dispatch recomputes under the current
+ * ceiling, narrowing changes ONLY B's effective grant -> B diverges, A (which restricts
+ * its own tools) cache-hits, and C re-runs on the invalidated suffix. The dispatch deltas
+ * come from the REAL fake-driver counter; the digests come from the REAL journals.
  */
 export async function runF43(narrowOnReplay: boolean): Promise<F43Evidence> {
-  const records = F43_READERS.flatMap((r, i) => [
-    f43Dispatch(r.call, f43Digest(r.call, F43_BROAD, r.allow), i),
-    f43Settle(r.call, i, `fake:${r.call}`),
-  ]);
-  const ceiling = narrowOnReplay ? F43_NARROW : F43_BROAD;
-  const current: CurrentCall[] = F43_READERS.map((r) => ({
-    callIdentity: r.call, inputDigest: f43Digest(r.call, ceiling, r.allow), driver: "fake", driverVersion: "0.0.0", worktreeBase: F43_BASE,
-  }));
-  const plan = planReplay(records, current);
-  const reused = plan.reusable.map((x) => x.callIdentity);
-  const newDispatches = F43_READERS.map((r) => r.call).filter((c) => !reused.includes(c));
+  const workRoot = freshWorkRoot("f43");
+  const counterPath = path.join(workRoot, "dispatch-counter.log");
+  const driver = new FakeDriver({ counterPath });
+  const supervisor = new Supervisor({ workRoot, drivers: { fake: driver }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  const log = (): string[] => driver.dispatchedOpIds();
 
-  const digestUnchanged = (r: (typeof F43_READERS)[number]) => f43Digest(r.call, ceiling, r.allow) === f43Digest(r.call, F43_BROAD, r.allow);
+  const original = await supervisor.run(
+    { script: F43_SCRIPT, scriptId: "f43", args: null, driverId: "fake", callerGrant: F43_CEILING },
+    F43_CEILING,
+  );
+  const records = journalOf(workRoot, original.runId);
+  const origDigests = f43Digests(records);
+
+  // Byte-identical replay under the chosen ceiling (a fresh run id over the SAME recorded
+  // journal, exactly as `afw resume` replays the strict prefix).
+  const ceiling = narrowOnReplay ? F43_NARROWED : F43_CEILING;
+  const before = log().length;
+  const replay = await supervisor.run(
+    { script: F43_SCRIPT, scriptId: "f43", args: null, driverId: "fake", callerGrant: F43_CEILING, runId: `${original.runId}-r` },
+    ceiling,
+    { records },
+  );
+  const narrowedDelta = log().slice(before).map((id) => id.replace(`${replay.runId}-`, ""));
+  const replayDigests = f43Digests(journalOf(workRoot, replay.runId));
+
+  // The unchanged-ceiling control: a second fresh replay under the broad ceiling re-uses
+  // the whole prefix (zero new dispatch).
+  const beforeU = log().length;
+  const unchanged = await supervisor.run(
+    { script: F43_SCRIPT, scriptId: "f43", args: null, driverId: "fake", callerGrant: F43_CEILING, runId: `${original.runId}-u` },
+    F43_CEILING,
+    { records },
+  );
+  const unchangedDelta = log().slice(beforeU).map((id) => id.replace(`${unchanged.runId}-`, ""));
+
   const reader = await runReaderGrant();
   return {
-    newDispatches,
-    reused,
-    firstDivergence: plan.firstDivergenceCallIdentity,
-    aDigestUnchanged: digestUnchanged(F43_READERS[0]),
-    bDigestChanged: !digestUnchanged(F43_READERS[1]),
-    cDigestUnchanged: digestUnchanged(F43_READERS[2]),
+    unchangedDelta,
+    narrowedDelta,
+    originalValue: original.value,
+    narrowedValue: replay.value,
+    // A is a cache hit on the narrowed replay (not re-dispatched).
+    aReused: !narrowedDelta.includes("call-0"),
+    // B re-dispatched, and its live narrowed identity (grant allow []) differs from its
+    // recorded identity (grant allow ['inspect']) — the removed tool is part of the digest.
+    bDigestChanged: replayDigests.has("call-1") && origDigests.get("call-1") !== replayDigests.get("call-1"),
+    // C re-dispatched, yet its effective grant is unchanged (it restricts its own tools),
+    // so its digest is identical in both journals — it re-runs only on the invalidated suffix.
+    cDigestUnchanged: replayDigests.has("call-2") && origDigests.get("call-2") === replayDigests.get("call-2"),
     refusedCode: reader.refusedCode,
     coveringOk: reader.coveringOk,
   };
@@ -526,22 +539,22 @@ export const f43: Fixture = defineFixture<F43Evidence>({
   subject: "5.K",
   title: "strict-prefix replay under a narrowed host ceiling: A cache-hits, B re-runs with a changed digest, C re-runs on the invalidated suffix (0/1/1); a narrowed direct read is refused",
   guarantee: (e) =>
-    JSON.stringify(e.reused) === JSON.stringify(["reader-A"]) &&
-    JSON.stringify(e.newDispatches) === JSON.stringify(["reader-B", "reader-C"]) &&
-    e.firstDivergence === "reader-B" &&
-    e.aDigestUnchanged && e.bDigestChanged && e.cDigestUnchanged &&
+    JSON.stringify(e.unchangedDelta) === JSON.stringify([]) &&
+    JSON.stringify(e.narrowedDelta) === JSON.stringify(["call-1", "call-2"]) &&
+    e.aReused && e.bDigestChanged && e.cDigestUnchanged &&
     e.refusedCode === "reader-grant-insufficient" && e.coveringOk,
   good: () => runF43(true),
-  // Bad: replaying WITHOUT narrowing the ceiling matches the digest at all three
-  // positions, so the whole prefix reuses and B never diverges (no 0/1/1).
+  // Bad: replaying WITHOUT narrowing the ceiling re-uses the whole prefix (zero new
+  // dispatch at every position), so B never diverges — no 0/1/1.
   bad: () => runF43(false),
   expected: ([good]) => {
-    assertEqual(good!.reused, ["reader-A"], "F43 A cache-hits: same effective grant, same digest (0 new dispatches)");
-    assertEqual(good!.newDispatches, ["reader-B", "reader-C"], "F43 new dispatch counts are 0/1/1 — B re-runs, C re-runs on the suffix");
-    assertStrictEqual(good!.firstDivergence, "reader-B", "F43 the first divergence is exactly B (its grant and digest changed)");
-    assert(good!.aDigestUnchanged, "F43 A's effective grant and input digest are unchanged under the narrowed ceiling");
-    assert(good!.bDigestChanged, "F43 B's effective grant and input digest change (the removed tool is part of the digest)");
-    assert(good!.cDigestUnchanged, "F43 C runs once DESPITE its unchanged digest — the invalidated strict-prefix suffix");
+    assertEqual(good!.originalValue, ["fake:reader-A", "fake:reader-B", "fake:reader-C"], "F43 the original run threads the three readers");
+    assertEqual(good!.unchangedDelta, [], "F43 an unchanged-ceiling replay re-dispatches zero (whole prefix reused)");
+    assertEqual(good!.narrowedDelta, ["call-1", "call-2"], "F43 the real narrowed resume re-dispatches exactly B then C (0/1/1) at the fake driver");
+    assertEqual(good!.narrowedValue, ["fake:reader-A", "fake:reader-B", "fake:reader-C"], "F43 the narrowed resume still returns all three positions (A cached, B+C re-run)");
+    assert(good!.aReused, "F43 A cache-hits: its effective grant is unchanged, so its recorded digest matches live (0 dispatch)");
+    assert(good!.bDigestChanged, "F43 B's re-dispatched input digest differs from the recorded one (the removed tool is part of the grant-bound digest)");
+    assert(good!.cDigestUnchanged, "F43 C re-runs once DESPITE an identical input digest in both journals — the invalidated strict-prefix suffix");
     assertStrictEqual(good!.refusedCode, "reader-grant-insufficient", "F43 a direct read with a reader grant narrowed below the producing grant is refused");
     assert(good!.coveringOk, "F43 a reader whose live grant still covers the producing grant reads the value");
   },

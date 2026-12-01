@@ -1407,6 +1407,13 @@ export class Supervisor {
             options: call.opts as Record<string, never>,
             attachments: [],
             worktree: { path: worktree.path, baseCommit: worktree.baseCommit, owner: worktree.owner },
+            // The grant-bound strict-prefix input identity (spec 6.1), computed above
+            // under THIS dispatch's effective step grant. Persisting it means a resume
+            // under a narrowed ceiling reconstructs the recorded identity from disk
+            // (loadReplay) instead of recomputing it under the current grant — so a
+            // position whose step grant lost a tool diverges (F43/F12), while an
+            // unchanged position stays a cache hit.
+            inputDigest: inputsHash,
           } as JournalRecord;
           // Written BEFORE dispatch; a fault here stops the op reaching the driver.
           journal.appendSync(dispatchRecord);
@@ -2102,11 +2109,21 @@ export class Supervisor {
     for (const [opId, dispatch] of dispatches) {
       if (blocked.has(opId)) continue;
       const schema = (dispatch.options as { schema?: Record<string, unknown> | boolean } | undefined)?.schema;
-      // Re-derive the step grant from the run's resolved grant + the recorded options
-      // `permissions`, so the replay hash binds the SAME effective grant the live
-      // dispatch bound (B7/spec 6.1); a resume under a narrower grant then diverges.
+      // The recorded dispatch persists its grant-bound input identity (spec 6.1),
+      // computed at dispatch time under the ORIGINAL effective step grant. Use that
+      // RECORDED digest as the cached entry's hash — never recompute it under the
+      // current (possibly narrowed) run grant. The live resumed dispatch recomputes
+      // its hash under the CURRENT grant, so a position whose step grant narrowed at
+      // resume diverges from the recorded identity (cache miss → re-dispatch, and the
+      // strict prefix invalidates its suffix), while an unchanged position matches
+      // and is a cache hit. A legacy record lacking the digest (e.g. a hand-built or
+      // pre-Phase-1 journal) falls back to re-deriving the identity, but never under a
+      // grant broader than the run's current authority (spec 6.1: never reuse an
+      // absent legacy grant as evidence for a cache read — the fallback uses the
+      // current run grant, so it cannot over-admit a narrowed resume).
+      const recordedDigest = (dispatch as { inputDigest?: string }).inputDigest;
       const stepGrant = this.resolveStepGrant(resolvedGrant, (dispatch.options as { permissions?: unknown } | undefined)?.permissions);
-      const inputsHash = sha256(JSON.stringify({
+      const inputsHash = recordedDigest ?? sha256(JSON.stringify({
         prompt: dispatch.prompt, model: dispatch.model, effort: dispatch.effort,
         schema: schema ?? null, options: dispatch.options, driver: dispatch.driver,
         driverVersion: dispatch.driverVersion, worktreeBase: dispatch.worktree?.baseCommit,

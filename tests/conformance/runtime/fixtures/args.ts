@@ -13,10 +13,18 @@ import { journalOf, makeFakeHarness, recordsOfKind } from "../_harness.ts";
 import { makeSupervisor, WRITE } from "../_support.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 
 const ARGS = { n: 7, tags: ["a", "b"], nested: { k: "v" } };
 const SECRET = "synthetic-credential-marker-not-a-real-value";
+// The same seeded shape is submitted at BOTH the top-level and child-creation receivers,
+// so the two refusals are compared on identical input (not different shapes).
+const SEEDED_ARGS = { nested: { token: SECRET } };
+/** The durable args identity exactly as the run-open records it: sha256 over the args JSON. */
+function argsIdentityOf(args: unknown): string {
+  return createHash("sha256").update(JSON.stringify(args ?? null), "utf8").digest("hex");
+}
 
 interface F9Evidence {
   readonly topLevelRefused: string | undefined;
@@ -38,7 +46,7 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
   let diag = "";
   try {
     const r = await refusal.supervisor.run(
-      { script: "async function run(a){ return a; }", scriptId: "f9-top", args: SECRET, driverId: "fake", callerGrant: WRITE },
+      { script: "async function run(a){ return a; }", scriptId: "f9-top", args: SEEDED_ARGS, driverId: "fake", callerGrant: WRITE },
       WRITE,
     );
     topLevelRefused = r.status === "failed" ? r.error : undefined;
@@ -57,6 +65,12 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
   const startOpen = recordsOfKind(journalOf(safe.workRoot, start.runId), "run-open")[0]!;
   const resumed = await safe.supervisor.resume(start.runId, start.capabilityToken, WRITE);
   const resumeOpen = recordsOfKind(journalOf(safe.workRoot, start.runId), "run-open")[0]!;
+  // The replay identity is verified INDEPENDENTLY: the recorded run-open identity is the
+  // actual digest of ARGS (not merely equal to itself), the recorded args are verbatim
+  // ARGS, and BOTH the start and the resume delivered the verbatim args — so the resumed
+  // run demonstrably reused the same admitted args (same durable identity), not a stale or
+  // re-derived one.
+  const expectedArgsIdentity = argsIdentityOf(ARGS);
 
   // Child-creation route: safe args verbatim; seeded child args refused credential-bearing-input.
   const childHarness = makeFakeHarness("f9-child", {}, { credentialSeeds: [SECRET] });
@@ -69,7 +83,7 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
   const childCred2 = childHarness.supervisor.childCredentialOf(parent.runId)!;
   let childSeededRefused: string | undefined;
   try {
-    await childHarness.supervisor.createChildRun(childCred2.token, { script: "async function run(a){ return a; }", scriptId: "f9-child-seeded", args: { child: { token: SECRET } }, driverId: "fake" }, WRITE);
+    await childHarness.supervisor.createChildRun(childCred2.token, { script: "async function run(a){ return a; }", scriptId: "f9-child-seeded", args: SEEDED_ARGS, driverId: "fake" }, WRITE);
   } catch (error) {
     childSeededRefused = envelopeCode(error);
   }
@@ -92,7 +106,12 @@ async function runF9(seedKnown: boolean): Promise<F9Evidence> {
     topLevelRefused,
     startVerbatim: JSON.stringify(start.value) === JSON.stringify(ARGS),
     resumeVerbatim: JSON.stringify(resumed.value) === JSON.stringify(ARGS),
-    argsIdentityStable: startOpen.argsIdentity === resumeOpen.argsIdentity && JSON.stringify(startOpen.args) === JSON.stringify(ARGS),
+    argsIdentityStable:
+      startOpen.argsIdentity === expectedArgsIdentity &&
+      resumeOpen.argsIdentity === expectedArgsIdentity &&
+      JSON.stringify(startOpen.args) === JSON.stringify(ARGS) &&
+      JSON.stringify(start.value) === JSON.stringify(ARGS) &&
+      JSON.stringify(resumed.value) === JSON.stringify(ARGS),
     childSafeVerbatim: JSON.stringify(childSafe.value) === JSON.stringify(ARGS),
     childSeededRefused,
     noRunOpenOnRefusal,

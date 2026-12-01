@@ -143,10 +143,42 @@ class OverlapDriver implements AgentDriver {
   }
 }
 
+/**
+ * The SERIAL control for F37's bad reference: y's stage 1 is held until x finishes stage
+ * 2, so the two items run strictly one-after-another (no overlap). The result is a COMPLETE
+ * two-item `["x2","y2"]` — identical in shape to the good reference — so the ONLY thing that
+ * distinguishes it is the settlement ORDER (x-s1 settles before y-s2, the opposite of
+ * overlap). This isolates F37's ordering assertion from any result-shape difference.
+ */
+class SerialDriver implements AgentDriver {
+  readonly id = "fake";
+  readonly version = "0.0.0";
+  readonly launch = "in-process" as const;
+  private readonly inner = new FakeDriver({});
+  private readonly xDone: { promise: Promise<void>; resolve: () => void };
+  constructor() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => { resolve = r; });
+    this.xDone = { promise, resolve };
+  }
+  capability(ctx: DriverContext): ReturnType<FakeDriver["capability"]> {
+    return this.inner.capability(ctx);
+  }
+  async dispatch(req: DispatchRequest): Promise<Settlement> {
+    const value = ({ "x-s1": "x1", "x-s2": "x2", "y-s1": "y1", "y-s2": "y2" } as Record<string, string>)[req.prompt] ?? `fake:${req.prompt}`;
+    if (req.prompt === "y-s1") await this.xDone.promise; // y cannot start stage 1 until x finishes stage 2
+    const settlement: Settlement = { opId: req.opId, outcome: "value", value, usage: { driver: "fake" }, sideEffect: "none", outputSource: "repair", raw: { prompt: req.prompt } };
+    if (req.prompt === "x-s2") this.xDone.resolve();
+    return settlement;
+  }
+  async cancel(opId: string): Promise<CancelResult> {
+    return { opId, cancelled: "best-effort" };
+  }
+}
+
 const F37_PROGRAM = "async function run(){ return await pipeline(['x', 'y'], [ function(prev){ return agent(prev + '-s1'); }, function(prev, orig){ return agent(orig + '-s2'); } ]); }";
 
-async function runOverlap(label: string, script: string): Promise<Ref> {
-  const driver = new OverlapDriver();
+async function runOverlap(label: string, script: string, driver: AgentDriver = new OverlapDriver()): Promise<Ref> {
   const { supervisor, workRoot } = makeSupervisor(label, { fake: driver }, { maxConcurrency: 4 });
   const result = await supervisor.run({ script, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
   return { result, harness: { supervisor, driver: new FakeDriver({}), workRoot }, records: journalOf(workRoot, result.runId) };
@@ -170,12 +202,10 @@ export const f37: Fixture = defineFixture<Ref>({
     settleOrderOfPrompt(r, "y-s2") >= 0 &&
     settleOrderOfPrompt(r, "y-s2") < settleOrderOfPrompt(r, "x-s1"),
   good: () => runOverlap("f37-good", F37_PROGRAM),
-  // Bad: a single-stage, single-item pipeline cannot show cross-item stage overlap.
-  bad: () =>
-    runOverlap(
-      "f37-bad",
-      "async function run(){ return await pipeline(['y'], [ function(prev){ return agent(prev + '-s1'); } ]); }",
-    ),
+  // Bad: the SAME two-item/two-stage pipeline run strictly serially (y's stage 1 waits for
+  // x's stage 2). The result is the identical COMPLETE `["x2","y2"]`, so the row is rejected
+  // ONLY because the settlement order shows no overlap (y-s2 does NOT settle before x-s1).
+  bad: () => runOverlap("f37-bad", F37_PROGRAM, new SerialDriver()),
   expected: ([good]) => {
     assertEqual(good!.result.value, ["x2", "y2"], "F37 both items complete");
     assert(

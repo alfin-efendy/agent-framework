@@ -2,30 +2,34 @@
 //
 // Each of the seven saved workflows is a real `workflow()` script. These tests run
 // every one through the SHIPPED runtime's public sandbox (`runSandbox` from
-// @afw/workflow) against a deterministic, in-process scripted driver — the `fake`
-// driver's role: no model call, no clock, no network — and assert that it produces
-// its declared output contract exactly. Running each shipped `workflow.js` also
-// proves it passes the real static preflight (spec 4.2): a rejected script would
-// come back `failed` / `preflightFailed`.
+// @afw/workflow) and assert that it produces its declared output contract exactly.
+// Running each shipped `workflow.js` also proves it passes the real static preflight
+// (spec 4.2): a rejected script would come back `failed` / `preflightFailed`.
 //
-// The §11 discipline is enforced in the SCRIPTS and exercised here so each test
-// FAILS on the regressed behaviour:
-//   - adversarial verify hands the adversary the CANDIDATE and gates a committed
-//     effect on a trusted, supervisor-run pinned checker (a failing check blocks
-//     acceptance even with two `accept` verdicts);
-//   - cross-model validate resolves families through a TRUSTED registry (unequal
-//     labels that resolve to one family are refused with zero dispatch), checks the
-//     OBSERVED identities, and delivers only the credential-free evidence projection;
-//   - loop-until-dry enforces a PER-ROUND cap (a round never starts without the full
-//     cap left); perspective-diverse verify ESCALATES rather than accept with no
-//     reviewer.
+// The in-process host here stands in for the TRUSTED supervisor side, not for a
+// worker. The scripted `responder` plays the untrusted worker (it may even forge a
+// pass claim or a family string); the host owns what only the trusted side owns:
+//   - the model-family REGISTRY and the pre-dispatch resolution that refuses a same-/
+//     missing-family pair at ZERO dispatch (cross-model validate);
+//   - the TRANSPORT-observed identity stamped on each settlement (never the worker's
+//     claimed family);
+//   - the SUPERVISOR-run pinned-checker receipt for a committed effect, bound to the
+//     exact commit (adversarial verify, advisor-executor); the worker responder is not
+//     consulted for a verified step;
+//   - a real enforcing permission boundary: the effective grant it applies, and the
+//     refusal of a write attempt under a read-only effective grant (advisor-executor).
+// Because the host enforces the trusted side and the responder models an adversarial
+// worker, a script that drops a discipline — trusting a worker's family or pass claim,
+// dispatching a same-family pair, skipping the grant narrowing, or accepting with no
+// usable reviewer — FAILS the corresponding test rather than passing silently.
+//
 // The live multi-family observed-identity run and the descriptor-backed checker run
-// are honestly deferred to GATE-3 (wave 6); the resolution, refusal, projection and
-// acceptance logic are proven here.
+// are honestly deferred to GATE-3 (wave 6); the resolution, refusal, projection,
+// commit binding and acceptance logic are proven here.
 //
 // Composed through the public barrels (the files `@afw/workflow`/`@afw/compaction`
-// resolve to) and the repo's own fingerprint utility, reached by path exactly as
-// this suite already reaches `scripts/env-bootstrap.ts` — only public symbols used.
+// resolve to) and the repo's own fingerprint utility, reached by path exactly as this
+// suite already reaches `scripts/env-bootstrap.ts` — only public symbols used.
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync, existsSync } from "node:fs";
@@ -56,61 +60,33 @@ const PATTERNS = [
   "advisor-executor",
 ] as const;
 
-const VERDICTS = ["accept", "revise", "reject", "escalate", "abstain"];
-
 function workflowSource(name: string): string {
   return readFileSync(join(WORKFLOWS_DIR, name, "workflow.js"), "utf8");
 }
 
 type Responder = (call: AgentCall, nth: number) => AgentReply;
 
+/** One grant decision the enforcing host applied to a dispatched call. */
+interface GrantRecord {
+  readonly phase: string;
+  readonly profile: string;
+  readonly effective: Grant;
+  readonly attempt: string | undefined;
+  readonly permitted: boolean;
+}
+
 interface HostConfig {
   readonly total?: number | null;
   readonly costPerCall?: number;
   readonly secrets?: readonly string[];
-}
-
-/**
- * A deterministic in-process host: a scripted responder stands in for the `fake`
- * driver, a redactor from @afw/compaction (optionally seeded with secrets so the
- * credential-redaction boundary is exercised), and the all-or-none budget triple
- * the sandbox requires (unbounded unless a finite total is given).
- */
-function makeHost(responder: Responder, config: HostConfig = {}): {
-  host: SandboxHost;
-  calls: AgentCall[];
-} {
-  const calls: AgentCall[] = [];
-  const total = config.total ?? null;
-  const cost = config.costPerCall ?? 1;
-  let spent = 0;
-  const host: SandboxHost = {
-    redactor: createRedactor(config.secrets ? { secrets: config.secrets } : {}),
-    admit() {
-      /* no admission gate: these patterns bound themselves (budget reads, round caps). */
-    },
-    async dispatch(call: AgentCall): Promise<AgentReply> {
-      calls.push(call);
-      const reply = responder(call, calls.length - 1);
-      if (reply.ok) spent += cost;
-      return reply;
-    },
-    budgetTotal: () => total,
-    budgetSpent: () => spent,
-    budgetRemaining: () => (total === null ? Infinity : Math.max(0, total - spent)),
-  };
-  return { host, calls };
-}
-
-async function runPattern(
-  name: string,
-  args: unknown,
-  responder: Responder,
-  config?: HostConfig,
-): Promise<{ value: unknown; failed: boolean; error: string | undefined; calls: AgentCall[] }> {
-  const { host, calls } = makeHost(responder, config ?? {});
-  const res = await runSandbox(workflowSource(name), args, host);
-  return { value: res.value, failed: res.failed, error: res.error, calls };
+  /** The TRUSTED label→family registry (held by the supervisor, never in workflow args). */
+  readonly registry?: ReadonlyArray<{ readonly label: string; readonly family: string }>;
+  /** The TRANSPORT-observed family per profile (what actually answered); defaults to resolved. */
+  readonly observed?: Readonly<Record<string, string>>;
+  /** The SUPERVISOR-run pinned-checker receipt for a `playbook`-bound verified step. */
+  readonly checker?: { readonly outcome: "pass" | "fail"; readonly commit?: "bound" | "stale" };
+  /** The receiver-derived grant ceiling; when set, the host enforces the effective grant. */
+  readonly ceiling?: Grant;
 }
 
 function profileOf(call: AgentCall): string {
@@ -120,6 +96,123 @@ function profileOf(call: AgentCall): string {
 function phaseOf(call: AgentCall): string {
   const p = call.opts["phase"];
   return typeof p === "string" ? p : "";
+}
+
+/**
+ * A deterministic in-process host that models the TRUSTED supervisor side. A scripted
+ * responder stands in for the untrusted worker; a redactor from @afw/compaction
+ * (optionally seeded with secrets) is the delivery boundary; and the all-or-none
+ * budget triple the sandbox requires is unbounded unless a finite total is given.
+ */
+function makeHost(responder: Responder, config: HostConfig = {}): {
+  host: SandboxHost;
+  calls: AgentCall[];
+  grantLog: GrantRecord[];
+} {
+  const calls: AgentCall[] = [];
+  const grantLog: GrantRecord[] = [];
+  const total = config.total ?? null;
+  const cost = config.costPerCall ?? 1;
+  let spent = 0;
+
+  const registry = config.registry;
+  const resolveFamily = (label: string): string | undefined =>
+    registry?.find((e) => e.label === label)?.family;
+  const dispatchedFamilies = new Map<string, string>(); // resolved family -> label that first used it
+  const ceiling = config.ceiling;
+  const checker = config.checker;
+  let committed = ""; // the committed candidate the trusted side independently holds
+
+  const host: SandboxHost = {
+    redactor: createRedactor(config.secrets ? { secrets: config.secrets } : {}),
+    admit(call: AgentCall): void {
+      // Trusted cross-model resolution: refuse a same-/missing-family pair BEFORE any
+      // dispatch. Families come from the host-held trusted registry (NOT workflow args,
+      // NOT a worker claim). The producing call declaring its `peer` lets the refusal
+      // land at zero dispatch; the cross-call check is a second line of defence.
+      if (!registry) return;
+      const prof = profileOf(call);
+      if (prof === "") return;
+      const fam = resolveFamily(prof);
+      if (fam === undefined) throw new Error("cross-model:missing-model-family");
+      const peer = typeof call.opts["peer"] === "string" ? (call.opts["peer"] as string) : "";
+      if (peer !== "") {
+        const peerFam = resolveFamily(peer);
+        if (peerFam === undefined) throw new Error("cross-model:missing-model-family");
+        if (peerFam === fam) throw new Error("cross-model:same-model-family");
+      }
+      const prior = dispatchedFamilies.get(fam);
+      if (prior !== undefined && prior !== prof) throw new Error("cross-model:same-model-family");
+    },
+    async dispatch(call: AgentCall): Promise<AgentReply> {
+      calls.push(call);
+      const nth = calls.length - 1;
+      let reply: AgentReply;
+
+      const playbook = call.opts["playbook"];
+      if (checker && typeof playbook === "string" && playbook.length > 0) {
+        // A supervisor-run VERIFIED step (spec 7.4): the receipt is the trusted side's,
+        // bound to the committed candidate the supervisor independently holds. The
+        // worker responder is NOT consulted, so a worker cannot author the receipt.
+        const boundCommit = checker.commit === "stale" ? committed + ":stale" : committed;
+        reply = { ok: true, value: { outcome: checker.outcome, commit: boundCommit } };
+      } else {
+        reply = responder(call, nth);
+        if (ceiling) {
+          // The receiver enforces the EFFECTIVE grant (ceiling ∩ the call's narrowing).
+          // A worker write attempt under a read-only effective grant is refused here.
+          const narrowing = call.opts["permissions"] as Grant | undefined;
+          const effective = narrowing ? intersectPair(ceiling, narrowing) : ceiling;
+          const claimed = reply.ok && reply.value && typeof reply.value === "object"
+            ? (reply.value as { attempt?: unknown }).attempt : undefined;
+          const attempt = typeof claimed === "string" ? claimed : undefined;
+          const permitted = !(attempt === "write" && !grantAllowsWrite(effective.level));
+          grantLog.push({ phase: phaseOf(call), profile: profileOf(call), effective, attempt, permitted });
+          if (!permitted) reply = { ok: false };
+        }
+      }
+
+      // The trusted side observes the committed candidate on the settlement.
+      if (reply.ok && reply.value && typeof reply.value === "object") {
+        const v = reply.value as { artifact?: unknown; result?: unknown };
+        if (typeof v.artifact === "string") committed = v.artifact;
+        else if (typeof v.result === "string") committed = v.result;
+      }
+
+      if (reply.ok) spent += cost;
+
+      // Trusted transport identity stamp (cross-model): the family that actually
+      // answered is reported by the transport, not by the worker. A worker-claimed
+      // `family` field in the payload is irrelevant to the decision.
+      if (registry && reply.ok && reply.value && typeof reply.value === "object" && !Array.isArray(reply.value)) {
+        const prof = profileOf(call);
+        const resolved = resolveFamily(prof) ?? "";
+        if (resolved !== "") dispatchedFamilies.set(resolved, prof);
+        const overridden = config.observed ? config.observed[prof] : undefined;
+        const observed = overridden !== undefined ? overridden : resolved;
+        reply = {
+          ok: true,
+          value: { ...(reply.value as Record<string, unknown>), __resolvedFamily: resolved, __observedFamily: observed },
+        };
+      }
+      return reply;
+    },
+    budgetTotal: () => total,
+    budgetSpent: () => spent,
+    budgetRemaining: () => (total === null ? Infinity : Math.max(0, total - spent)),
+  };
+  return { host, calls, grantLog };
+}
+
+async function runPattern(
+  name: string,
+  args: unknown,
+  responder: Responder,
+  config?: HostConfig,
+): Promise<{ value: unknown; failed: boolean; error: string | undefined; calls: AgentCall[]; grantLog: GrantRecord[] }> {
+  const { host, calls, grantLog } = makeHost(responder, config ?? {});
+  const res = await runSandbox(workflowSource(name), args, host);
+  return { value: res.value, failed: res.failed, error: res.error, calls, grantLog };
 }
 
 // --- Each saved workflow is a valid workflow() script -------------------------
@@ -204,15 +297,17 @@ describe("adversarial-verify", () => {
   });
 
   test("a FAILING trusted checker blocks acceptance despite two accept verdicts", async () => {
-    const responder: Responder = (call) => {
-      if (phaseOf(call) === "Produce") return { ok: true, value: { verdict: "accept", artifact: "X" } };
-      if (phaseOf(call) === "Attack") return { ok: true, value: { verdict: "accept", defects: [] } };
-      return { ok: true, value: { outcome: "fail" } }; // the supervisor-run pinned checker fails
-    };
+    // The producer even self-claims `outcome: "pass"`; it is ignored. The decision binds
+    // to the SUPERVISOR-run checker receipt (host-authored, not the worker responder).
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Produce"
+        ? { ok: true, value: { verdict: "accept", artifact: "COMMIT", outcome: "pass" } }
+        : { ok: true, value: { verdict: "accept", defects: [] } };
     const { value, calls } = await runPattern(
       "adversarial-verify",
       { task: "t", roles: { producer: "p", adversary: "a" }, effect: true, checkerPlaybook: "patterns/verdict-gate" },
       responder,
+      { checker: { outcome: "fail" } },
     );
     const out = value as { accepted: boolean; checked: boolean; adversaryVerdict: string; basis: string };
     expect(out.adversaryVerdict).toBe("accept");
@@ -222,26 +317,44 @@ describe("adversarial-verify", () => {
     expect(calls.map(phaseOf)).toEqual(["Produce", "Attack", "Verify"]);
   });
 
-  test("a PASSING trusted checker plus an accept adversary accepts the effect", async () => {
-    const responder: Responder = (call) => {
-      if (phaseOf(call) === "Produce") return { ok: true, value: { verdict: "accept", artifact: "X" } };
-      if (phaseOf(call) === "Attack") return { ok: true, value: { verdict: "accept" } };
-      return { ok: true, value: { outcome: "pass" } };
-    };
+  test("a PASSING trusted checker bound to the EXACT commit plus an accept adversary accepts the effect", async () => {
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Produce"
+        ? { ok: true, value: { verdict: "accept", artifact: "COMMIT" } }
+        : { ok: true, value: { verdict: "accept" } };
     const { value } = await runPattern(
       "adversarial-verify",
       { task: "t", roles: { producer: "p", adversary: "a" }, effect: true, checkerPlaybook: "patterns/verdict-gate" },
       responder,
+      { checker: { outcome: "pass", commit: "bound" } },
     );
     const out = value as { accepted: boolean; checked: boolean };
     expect(out.checked).toBe(true);
     expect(out.accepted).toBe(true);
   });
 
+  test("a PASS receipt bound to a DIFFERENT commit is rejected (forged/stale payload control)", async () => {
+    // A passing checker outcome, but the receipt is NOT bound to the candidate under
+    // review. A pass that is not for THIS commit must not accept.
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Produce"
+        ? { ok: true, value: { verdict: "accept", artifact: "COMMIT" } }
+        : { ok: true, value: { verdict: "accept" } };
+    const { value } = await runPattern(
+      "adversarial-verify",
+      { task: "t", roles: { producer: "p", adversary: "a" }, effect: true, checkerPlaybook: "patterns/verdict-gate" },
+      responder,
+      { checker: { outcome: "pass", commit: "stale" } },
+    );
+    const out = value as { accepted: boolean; checked: boolean };
+    expect(out.checked).toBe(false);
+    expect(out.accepted).toBe(false);
+  });
+
   test("a committed effect with NO pinned checker is refused (fail closed)", async () => {
     const responder: Responder = (call) =>
       phaseOf(call) === "Produce"
-        ? { ok: true, value: { verdict: "accept", artifact: "X" } }
+        ? { ok: true, value: { verdict: "accept", artifact: "COMMIT" } }
         : { ok: true, value: { verdict: "accept" } };
     const { value, calls } = await runPattern(
       "adversarial-verify",
@@ -300,7 +413,7 @@ describe("perspective-diverse-verify", () => {
     });
   });
 
-  test("ESCALATES (never accepts) when an explicit list yields no usable reviewer", async () => {
+  test("ESCALATES (never accepts) when an explicit [null] list yields no usable reviewer", async () => {
     const responder: Responder = () => ({ ok: true, value: { verdict: "accept" } });
     const { value, calls } = await runPattern("perspective-diverse-verify", { task: "t", perspectives: [null] }, responder);
     expect(value).toEqual({
@@ -312,6 +425,20 @@ describe("perspective-diverse-verify", () => {
       escalated: true,
     });
     expect(calls.length).toBe(0); // no reviewer dispatched; work is not silently accepted
+  });
+
+  test("ESCALATES on an explicit EMPTY array with zero dispatch (no fallback to default reviewers)", async () => {
+    const responder: Responder = () => ({ ok: true, value: { verdict: "accept" } });
+    const { value, calls } = await runPattern("perspective-diverse-verify", { task: "t", perspectives: [] }, responder);
+    expect(value).toEqual({
+      pattern: "perspective-diverse-verify",
+      task: "t",
+      reviews: [],
+      accepted: false,
+      dissent: [],
+      escalated: true,
+    });
+    expect(calls.length).toBe(0); // an explicit [] never borrows the default lenses
   });
 });
 
@@ -359,14 +486,6 @@ describe("judge-panel", () => {
     expect(out.quorum).toBe(3);
     expect(out.tally.accept).toBe(2);
     expect(out.decision).toBe("reject"); // explicit quorum not met despite a majority of accepts
-  });
-
-  test("an unknown verdict normalizes to escalate and can drive the decision", async () => {
-    const responder: Responder = () => ({ ok: true, value: { verdict: "maybe" } }); // outside the closed set
-    const { value } = await runPattern("judge-panel", { task: "t", judges: ["judge-a", "judge-b"] }, responder);
-    const out = value as { tally: Record<string, number>; decision: string };
-    expect(out.tally.escalate).toBe(2);
-    expect(out.decision).toBe("escalate");
   });
 
   test("a tie among non-accept verdicts escalates", async () => {
@@ -494,27 +613,25 @@ describe("completeness-critic", () => {
 
 // --- 6. Cross-model validate --------------------------------------------------
 
+// The TRUSTED registry is held by the host (the supervisor), never passed in the
+// workflow's args. `tier-fast` is a DIFFERENT label in the SAME family as `tier-strong`.
 const CM_REGISTRY = [
   { label: "tier-strong", family: "family-blue" },
   { label: "tier-wide", family: "family-green" },
-  { label: "tier-fast", family: "family-blue" }, // a DIFFERENT label in the SAME family as tier-strong
+  { label: "tier-fast", family: "family-blue" },
 ];
 
 describe("cross-model-validate", () => {
-  test("validates across DIFFERENT resolved + observed families and produces its contract", async () => {
+  test("validates across DIFFERENT trusted + observed families and produces its contract", async () => {
     const responder: Responder = (call) =>
       phaseOf(call) === "Produce"
-        ? { ok: true, value: { result: "a candidate answer", family: "family-blue" } }
-        : { ok: true, value: { verdict: "accept", family: "family-green" } };
+        ? { ok: true, value: { result: "a candidate answer" } }
+        : { ok: true, value: { verdict: "accept" } };
     const { value, failed, calls } = await runPattern(
       "cross-model-validate",
-      {
-        task: "validate the summary",
-        producer: { label: "tier-strong" },
-        reviewer: { label: "tier-wide" },
-        registry: CM_REGISTRY,
-      },
+      { task: "validate the summary", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
       responder,
+      { registry: CM_REGISTRY },
     );
     expect(failed).toBe(false);
     expect(value).toEqual({
@@ -522,9 +639,9 @@ describe("cross-model-validate", () => {
       task: "validate the summary",
       producerLabel: "tier-strong",
       reviewerLabel: "tier-wide",
-      producerFamily: "family-blue",
-      reviewerFamily: "family-green",
       refused: false,
+      resolvedProducerFamily: "family-blue",
+      resolvedReviewerFamily: "family-green",
       observedProducerFamily: "family-blue",
       observedReviewerFamily: "family-green",
       verdict: "accept",
@@ -533,29 +650,25 @@ describe("cross-model-validate", () => {
     expect(calls.map(phaseOf)).toEqual(["Produce", "Validate"]);
   });
 
-  test("REFUSES two UNEQUAL labels that resolve to ONE family, before any dispatch", async () => {
+  test("REFUSES two UNEQUAL labels the trusted registry resolves to ONE family, before any dispatch", async () => {
+    // Spoof: one real family (family-blue) under two labels. The caller cannot make
+    // this look cross-family — the trusted side owns the resolution.
     let dispatched = 0;
     const responder: Responder = () => {
       dispatched += 1;
-      return { ok: true, value: { verdict: "accept", family: "family-blue" } };
+      return { ok: true, value: { verdict: "accept" } };
     };
     const { value, calls } = await runPattern(
       "cross-model-validate",
-      {
-        task: "t",
-        producer: { label: "tier-strong" }, // family-blue
-        reviewer: { label: "tier-fast" }, // DIFFERENT label, also family-blue
-        registry: CM_REGISTRY,
-      },
+      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-fast" } }, // both family-blue
       responder,
+      { registry: CM_REGISTRY },
     );
     expect(value).toEqual({
       pattern: "cross-model-validate",
       task: "t",
       producerLabel: "tier-strong",
       reviewerLabel: "tier-fast",
-      producerFamily: "family-blue",
-      reviewerFamily: "family-blue",
       refused: true,
       reason: "same-model-family",
       accepted: false,
@@ -564,11 +677,12 @@ describe("cross-model-validate", () => {
     expect(calls.length).toBe(0);
   });
 
-  test("REFUSES when a label does not resolve in the trusted registry", async () => {
+  test("REFUSES a label the trusted registry does not resolve, before any dispatch", async () => {
     const { value, calls } = await runPattern(
       "cross-model-validate",
-      { task: "t", producer: { label: "unregistered" }, reviewer: { label: "tier-wide" }, registry: CM_REGISTRY },
+      { task: "t", producer: { label: "unregistered" }, reviewer: { label: "tier-wide" } },
       () => ({ ok: true, value: { verdict: "accept" } }),
+      { registry: CM_REGISTRY },
     );
     const out = value as { refused: boolean; reason: string; accepted: boolean };
     expect(out.refused).toBe(true);
@@ -577,15 +691,18 @@ describe("cross-model-validate", () => {
     expect(calls.length).toBe(0);
   });
 
-  test("rejects when the OBSERVED producer family does not match its resolution", async () => {
+  test("rejects when the TRANSPORT-observed producer family is not the resolved one (reviewer never dispatched)", async () => {
+    // The worker CLAIMS the right family; the trusted transport observed another. The
+    // decision follows the transport, not the worker's claim.
     const responder: Responder = (call) =>
       phaseOf(call) === "Produce"
-        ? { ok: true, value: { result: "x", family: "family-green" } } // observed != resolved (family-blue)
-        : { ok: true, value: { verdict: "accept", family: "family-green" } };
+        ? { ok: true, value: { result: "x", family: "family-blue" } }
+        : { ok: true, value: { verdict: "accept" } };
     const { value, calls } = await runPattern(
       "cross-model-validate",
-      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" }, registry: CM_REGISTRY },
+      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
       responder,
+      { registry: CM_REGISTRY, observed: { "tier-strong": "family-green" } },
     );
     const out = value as { accepted: boolean; reason: string; observedProducerFamily: string };
     expect(out.reason).toBe("producer-identity-mismatch");
@@ -594,20 +711,35 @@ describe("cross-model-validate", () => {
     expect(calls.map(phaseOf)).toEqual(["Produce"]); // reviewer never dispatched
   });
 
-  test("the reviewer receives ONLY the credential-free evidence projection (direct delivery and replay)", async () => {
+  test("rejects when the TRANSPORT observed one real model answering BOTH roles", async () => {
+    // The reviewer label resolves to family-green, but the transport observed the
+    // producer's family (family-blue) answering the review too — one model, two roles.
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Produce"
+        ? { ok: true, value: { result: "x" } }
+        : { ok: true, value: { verdict: "accept", family: "family-green" } };
+    const { value, calls } = await runPattern(
+      "cross-model-validate",
+      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+      responder,
+      { registry: CM_REGISTRY, observed: { "tier-wide": "family-blue" } },
+    );
+    const out = value as { accepted: boolean; reason: string; observedReviewerFamily: string };
+    expect(out.reason).toBe("reviewer-identity-mismatch");
+    expect(out.observedReviewerFamily).toBe("family-blue");
+    expect(out.accepted).toBe(false);
+    expect(calls.map(phaseOf)).toEqual(["Produce", "Validate"]);
+  });
+
+  test("the reviewer receives ONLY the credential-free evidence projection (delivery and reproduction)", async () => {
     const seed = "synthetic-secret-token-7f3a9"; // a synthetic, non-real credential literal
     const responder: Responder = (call) =>
       phaseOf(call) === "Produce"
-        ? { ok: true, value: { result: "the answer embeds " + seed + " inline", family: "family-blue" } }
-        : { ok: true, value: { verdict: "accept", family: "family-green" } };
-    const args = {
-      task: "t",
-      producer: { label: "tier-strong" },
-      reviewer: { label: "tier-wide" },
-      registry: CM_REGISTRY,
-    };
-    const first = await runPattern("cross-model-validate", args, responder, { secrets: [seed] });
-    const second = await runPattern("cross-model-validate", args, responder, { secrets: [seed] });
+        ? { ok: true, value: { result: "the answer embeds " + seed + " inline" } }
+        : { ok: true, value: { verdict: "accept" } };
+    const args = { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } };
+    const first = await runPattern("cross-model-validate", args, responder, { registry: CM_REGISTRY, secrets: [seed] });
+    const second = await runPattern("cross-model-validate", args, responder, { registry: CM_REGISTRY, secrets: [seed] });
 
     const reviewerPrompt = (calls: AgentCall[]) => calls.find((c) => phaseOf(c) === "Validate")?.prompt ?? "";
     const p1 = reviewerPrompt(first.calls);
@@ -616,7 +748,7 @@ describe("cross-model-validate", () => {
     expect(p1.includes(seed)).toBe(false);
     expect(p2.includes(seed)).toBe(false);
     expect(p1.includes("[redacted]")).toBe(true);
-    expect(p1).toBe(p2); // deterministic: the same checked evidence on delivery and replay
+    expect(p1).toBe(p2); // deterministic: the same checked evidence on delivery and reproduction
     expect((first.value as { accepted: boolean }).accepted).toBe(true);
   });
 });
@@ -624,38 +756,127 @@ describe("cross-model-validate", () => {
 // --- 7. Advisor-executor ------------------------------------------------------
 
 describe("advisor-executor", () => {
-  test("advisor plans under a read-only EFFECTIVE grant; executor keeps write authority", async () => {
+  test("the advisor plans under an ENFORCED read-only grant; the executor keeps write authority", async () => {
+    // A real enforcing boundary: the ceiling is workspace-write; the advisor call is
+    // narrowed to read-only, the executor call is not. The host records the EFFECTIVE
+    // grant it applied and enforces it (a write under read-only is refused).
     const responder: Responder = (call) =>
       phaseOf(call) === "Advise"
-        ? { ok: true, value: { plan: ["step one", "step two"] } }
-        : { ok: true, value: { verdict: "accept", result: "done" } };
-    const { value, failed, calls } = await runPattern(
+        ? { ok: true, value: { plan: ["step one", "step two"], attempt: "read" } } // advisor reads (permitted)
+        : { ok: true, value: { verdict: "accept", result: "done", attempt: "write" } }; // executor writes (permitted)
+    const { value, failed, grantLog } = await runPattern(
       "advisor-executor",
       { task: "apply the migration", roles: { advisor: "tier-deep", executor: "tier-fast" } },
       responder,
+      { ceiling: workspaceWriteGrant() },
     );
     expect(failed).toBe(false);
     expect(value).toEqual({
       pattern: "advisor-executor",
       task: "apply the migration",
       plan: ["step one", "step two"],
-      executed: true,
       status: "accept",
+      checked: true,
+      executed: true,
       result: "done",
       note: "advisor read-only; executor effect accepted only via the trusted supervisor-run checker",
     });
 
-    // The EFFECTIVE grant (ceiling intersected with the call's narrowing), not just
-    // the presence of a permissions option: the advisor cannot write, the executor can.
-    const ceiling = workspaceWriteGrant();
-    const advise = calls.find((c) => phaseOf(c) === "Advise");
-    const execute = calls.find((c) => phaseOf(c) === "Execute");
-    const advisorEffective = intersectPair(ceiling, advise?.opts["permissions"] as Grant);
-    expect(advisorEffective.level).toBe("read-only");
-    expect(grantAllowsWrite(advisorEffective.level)).toBe(false);
-    expect(execute?.opts["permissions"]).toBeUndefined();
-    const executorEffective = execute?.opts["permissions"] ? intersectPair(ceiling, execute.opts["permissions"] as Grant) : ceiling;
-    expect(grantAllowsWrite(executorEffective.level)).toBe(true);
+    // The ACTUAL applied grant, read from the enforcing host (not recomputed here).
+    const advise = grantLog.find((g) => g.phase === "Advise");
+    const execute = grantLog.find((g) => g.phase === "Execute");
+    expect(advise?.effective.level).toBe("read-only");
+    expect(grantAllowsWrite(advise!.effective.level)).toBe(false);
+    expect(advise?.attempt).toBe("read");
+    expect(advise?.permitted).toBe(true); // a read is permitted under read-only
+    expect(grantAllowsWrite(execute!.effective.level)).toBe(true);
+    expect(execute?.attempt).toBe("write");
+    expect(execute?.permitted).toBe(true); // the executor keeps write authority
+  });
+
+  test("the read-only boundary REFUSES an advisor write attempt", async () => {
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Advise"
+        ? { ok: true, value: { plan: ["x"], attempt: "write" } } // the advisor tries to WRITE
+        : { ok: true, value: { verdict: "accept", result: "done" } };
+    const { value, grantLog } = await runPattern(
+      "advisor-executor",
+      { task: "t", roles: { advisor: "a", executor: "e" } },
+      responder,
+      { ceiling: workspaceWriteGrant() },
+    );
+    const advise = grantLog.find((g) => g.phase === "Advise");
+    expect(advise?.effective.level).toBe("read-only");
+    expect(advise?.attempt).toBe("write");
+    expect(advise?.permitted).toBe(false); // the enforcing boundary denies the advisor's write
+    // The refused advisor call settled as a failure, so no plan survived.
+    expect((value as { plan: string[] }).plan).toEqual([]);
+  });
+
+  test("a reported accept is NOT a verified effect: a failing trusted checker blocks execution", async () => {
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Advise"
+        ? { ok: true, value: { plan: ["x"] } }
+        : { ok: true, value: { verdict: "accept", result: "COMMIT" } };
+    const { value, calls } = await runPattern(
+      "advisor-executor",
+      { task: "t", roles: { advisor: "a", executor: "e" }, effect: true, checkerPlaybook: "patterns/effect-gate" },
+      responder,
+      { checker: { outcome: "fail" } },
+    );
+    const out = value as { status: string; checked: boolean; executed: boolean };
+    expect(out.status).toBe("accept"); // the executor CLAIMED success
+    expect(out.checked).toBe(false); // the trusted checker failed
+    expect(out.executed).toBe(false); // a verdict alone is not a committed effect
+    expect(calls.map(phaseOf)).toEqual(["Advise", "Execute", "Verify"]);
+  });
+
+  test("a passing trusted checker bound to the exact commit marks the effect executed", async () => {
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Advise"
+        ? { ok: true, value: { plan: ["x"] } }
+        : { ok: true, value: { verdict: "accept", result: "COMMIT" } };
+    const { value } = await runPattern(
+      "advisor-executor",
+      { task: "t", roles: { advisor: "a", executor: "e" }, effect: true, checkerPlaybook: "patterns/effect-gate" },
+      responder,
+      { checker: { outcome: "pass", commit: "bound" } },
+    );
+    const out = value as { checked: boolean; executed: boolean };
+    expect(out.checked).toBe(true);
+    expect(out.executed).toBe(true);
+  });
+
+  test("a passing checker bound to a DIFFERENT commit does not mark the effect executed", async () => {
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Advise"
+        ? { ok: true, value: { plan: ["x"] } }
+        : { ok: true, value: { verdict: "accept", result: "COMMIT" } };
+    const { value } = await runPattern(
+      "advisor-executor",
+      { task: "t", roles: { advisor: "a", executor: "e" }, effect: true, checkerPlaybook: "patterns/effect-gate" },
+      responder,
+      { checker: { outcome: "pass", commit: "stale" } },
+    );
+    const out = value as { checked: boolean; executed: boolean };
+    expect(out.checked).toBe(false); // the receipt is not for THIS commit
+    expect(out.executed).toBe(false);
+  });
+
+  test("a committed effect with NO pinned checker is refused (fail closed)", async () => {
+    const responder: Responder = (call) =>
+      phaseOf(call) === "Advise"
+        ? { ok: true, value: { plan: ["x"] } }
+        : { ok: true, value: { verdict: "accept", result: "COMMIT" } };
+    const { value, calls } = await runPattern(
+      "advisor-executor",
+      { task: "t", roles: { advisor: "a", executor: "e" }, effect: true }, // no checkerPlaybook
+      responder,
+    );
+    const out = value as { checked: boolean; executed: boolean };
+    expect(out.checked).toBe(false);
+    expect(out.executed).toBe(false);
+    expect(calls.map(phaseOf)).toEqual(["Advise", "Execute"]); // no Verify dispatch
   });
 
   test("a failed executor is not reported as executed", async () => {
@@ -665,30 +886,24 @@ describe("advisor-executor", () => {
     expect(out.executed).toBe(false);
     expect(out.status).toBe("escalate");
   });
-
-  test("an unknown executor verdict normalizes to escalate and is not executed", async () => {
-    const responder: Responder = (call) =>
-      phaseOf(call) === "Advise" ? { ok: true, value: { plan: ["x"] } } : { ok: true, value: { verdict: "shipped", result: "?" } };
-    const { value } = await runPattern("advisor-executor", { task: "t", roles: { advisor: "a", executor: "e" } }, responder);
-    const out = value as { executed: boolean; status: string };
-    expect(out.status).toBe("escalate");
-    expect(out.executed).toBe(false);
-  });
 });
 
 // --- Discipline over the shipped sources (spec section 11) --------------------
 
 describe("the saved sources honour the section-11 discipline", () => {
   // Inspect the ACTUAL role selections each pattern makes (the dispatched `profile`
-  // option), proving roles are selected from the synthetic capability/tier labels
-  // supplied in args — not from any hard-coded model. Each case lists the args and
-  // the exact set of labels every dispatched call must select from.
+  // option) against the synthetic capability/tier labels supplied in args: every role
+  // is selected from a supplied label, every supplied label is used (distinct roles are
+  // not collapsed onto one), no call pins a concrete model VERSION, and — where a
+  // distinct phase identifies the role — the exact role→profile selection holds.
   const selectionCases: Array<{
     name: string;
     args: unknown;
     responder: Responder;
+    config?: HostConfig;
     allowed: string[];
     minCalls: number;
+    roleByPhase?: Record<string, string>;
   }> = [
     {
       name: "adversarial-verify",
@@ -696,6 +911,7 @@ describe("the saved sources honour the section-11 discipline", () => {
       responder: (c) => (phaseOf(c) === "Produce" ? { ok: true, value: { verdict: "accept", artifact: "A" } } : { ok: true, value: { verdict: "accept" } }),
       allowed: ["cap-producer", "cap-adversary"],
       minCalls: 2,
+      roleByPhase: { Produce: "cap-producer", Attack: "cap-adversary" },
     },
     {
       name: "perspective-diverse-verify",
@@ -717,6 +933,7 @@ describe("the saved sources honour the section-11 discipline", () => {
       responder: () => ({ ok: true, value: { status: "dirty", remaining: 1 } }),
       allowed: ["cap-worker"],
       minCalls: 1,
+      roleByPhase: { Sweep: "cap-worker" },
     },
     {
       name: "completeness-critic",
@@ -724,21 +941,16 @@ describe("the saved sources honour the section-11 discipline", () => {
       responder: (c) => (phaseOf(c) === "Revise" ? { ok: true, value: { addressed: ["b"] } } : { ok: true, value: { covered: ["a"] } }),
       allowed: ["cap-critic", "cap-reviser"],
       minCalls: 2,
+      roleByPhase: { Revise: "cap-reviser" }, // both Critique calls use cap-critic; covered below by membership
     },
     {
       name: "cross-model-validate",
-      args: {
-        task: "t",
-        producer: { label: "cap-producer" },
-        reviewer: { label: "cap-reviewer" },
-        registry: [
-          { label: "cap-producer", family: "family-alpha" },
-          { label: "cap-reviewer", family: "family-beta" },
-        ],
-      },
-      responder: (c) => (phaseOf(c) === "Produce" ? { ok: true, value: { result: "r", family: "family-alpha" } } : { ok: true, value: { verdict: "accept", family: "family-beta" } }),
+      args: { task: "t", producer: { label: "cap-producer" }, reviewer: { label: "cap-reviewer" } },
+      responder: (c) => (phaseOf(c) === "Produce" ? { ok: true, value: { result: "r" } } : { ok: true, value: { verdict: "accept" } }),
+      config: { registry: [{ label: "cap-producer", family: "family-alpha" }, { label: "cap-reviewer", family: "family-beta" }] },
       allowed: ["cap-producer", "cap-reviewer"],
       minCalls: 2,
+      roleByPhase: { Produce: "cap-producer", Validate: "cap-reviewer" },
     },
     {
       name: "advisor-executor",
@@ -746,21 +958,96 @@ describe("the saved sources honour the section-11 discipline", () => {
       responder: (c) => (phaseOf(c) === "Advise" ? { ok: true, value: { plan: ["x"] } } : { ok: true, value: { verdict: "accept", result: "ok" } }),
       allowed: ["cap-advisor", "cap-executor"],
       minCalls: 2,
+      roleByPhase: { Advise: "cap-advisor", Execute: "cap-executor" },
     },
   ];
 
   for (const sc of selectionCases) {
-    test(`${sc.name} selects roles only from the supplied capability/tier labels`, async () => {
-      const { calls } = await runPattern(sc.name, sc.args, sc.responder);
+    test(`${sc.name} selects roles only from the supplied labels, uses every role, and pins no model version`, async () => {
+      const { calls } = await runPattern(sc.name, sc.args, sc.responder, sc.config);
       expect(calls.length).toBeGreaterThanOrEqual(sc.minCalls);
       const allowed = new Set(sc.allowed);
       for (const call of calls) {
-        expect(allowed.has(profileOf(call))).toBe(true);
+        expect(allowed.has(profileOf(call))).toBe(true); // only supplied labels
+        expect(profileOf(call).length).toBeGreaterThan(0); // never an empty/default profile
+        expect(call.opts["model"]).toBeUndefined(); // capability/tier is NEVER a model version
       }
-      // Every dispatched call carries a selection (none runs an empty/default profile).
-      expect(calls.every((c) => profileOf(c).length > 0)).toBe(true);
+      // Every supplied role label is actually selected: a script that collapsed two
+      // roles onto one label, or dropped a role, would not cover the set.
+      expect(new Set(calls.map(profileOf))).toEqual(allowed);
+      // The exact role→profile selection where a distinct phase identifies the role.
+      if (sc.roleByPhase) {
+        const byPhase = sc.roleByPhase;
+        for (const call of calls) {
+          const want = byPhase[phaseOf(call)];
+          if (want !== undefined) expect(profileOf(call)).toBe(want);
+        }
+      }
     });
   }
+
+  // Each verdict-bearing pattern must enforce the CLOSED decision vocabulary at RUNTIME:
+  // an unknown verdict normalizes to `escalate` (never a silent accept), a valid control
+  // is honoured. These drive the real workflow and read the OUTPUT (not the source text).
+  const CM_FAMILIES = { registry: [{ label: "pp", family: "fam-one" }, { label: "rr", family: "fam-two" }] } as const;
+
+  test("adversarial-verify: an unknown adversary verdict escalates (not accepted); a valid one is honoured", async () => {
+    const mk = (verdict: string): Responder => (c) =>
+      phaseOf(c) === "Produce" ? { ok: true, value: { verdict: "revise", artifact: "A" } } : { ok: true, value: { verdict } };
+    const unknown = await runPattern("adversarial-verify", { task: "t", roles: { producer: "p", adversary: "a" } }, mk("totally-made-up"));
+    const u = unknown.value as { adversaryVerdict: string; accepted: boolean };
+    expect(u.adversaryVerdict).toBe("escalate");
+    expect(u.accepted).toBe(false);
+    const valid = await runPattern("adversarial-verify", { task: "t", roles: { producer: "p", adversary: "a" } }, mk("accept"));
+    const v = valid.value as { adversaryVerdict: string; accepted: boolean };
+    expect(v.adversaryVerdict).toBe("accept");
+    expect(v.accepted).toBe(true);
+  });
+
+  test("perspective-diverse-verify: an unknown lens verdict escalates (dissent); a valid one accepts", async () => {
+    const unknown = await runPattern("perspective-diverse-verify", { task: "t", perspectives: ["lens"] }, () => ({ ok: true, value: { verdict: "totally-made-up" } }));
+    const u = unknown.value as { reviews: Array<{ perspective: string; verdict: string }>; accepted: boolean; dissent: string[] };
+    expect(u.reviews).toEqual([{ perspective: "lens", verdict: "escalate" }]);
+    expect(u.accepted).toBe(false);
+    expect(u.dissent).toEqual(["lens"]);
+    const valid = await runPattern("perspective-diverse-verify", { task: "t", perspectives: ["lens"] }, () => ({ ok: true, value: { verdict: "accept" } }));
+    expect((valid.value as { accepted: boolean }).accepted).toBe(true);
+  });
+
+  test("judge-panel: unknown ballots tally as escalate and drive the decision; valid accepts", async () => {
+    const unknown = await runPattern("judge-panel", { task: "t", judges: ["j1", "j2"] }, () => ({ ok: true, value: { verdict: "totally-made-up" } }));
+    const u = unknown.value as { tally: Record<string, number>; decision: string };
+    expect(u.tally.escalate).toBe(2);
+    expect(u.decision).toBe("escalate");
+    const valid = await runPattern("judge-panel", { task: "t", judges: ["j1", "j2"] }, () => ({ ok: true, value: { verdict: "accept" } }));
+    expect((valid.value as { decision: string }).decision).toBe("accept");
+  });
+
+  test("cross-model-validate: an unknown reviewer verdict escalates (not accepted); a valid one accepts", async () => {
+    const mk = (verdict: string): Responder => (c) =>
+      phaseOf(c) === "Produce" ? { ok: true, value: { result: "r" } } : { ok: true, value: { verdict } };
+    const unknown = await runPattern("cross-model-validate", { task: "t", producer: { label: "pp" }, reviewer: { label: "rr" } }, mk("totally-made-up"), { ...CM_FAMILIES });
+    const u = unknown.value as { verdict: string; accepted: boolean };
+    expect(u.verdict).toBe("escalate");
+    expect(u.accepted).toBe(false);
+    const valid = await runPattern("cross-model-validate", { task: "t", producer: { label: "pp" }, reviewer: { label: "rr" } }, mk("accept"), { ...CM_FAMILIES });
+    const v = valid.value as { verdict: string; accepted: boolean };
+    expect(v.verdict).toBe("accept");
+    expect(v.accepted).toBe(true);
+  });
+
+  test("advisor-executor: an unknown executor verdict escalates (not executed); a valid one executes", async () => {
+    const mk = (verdict: string): Responder => (c) =>
+      phaseOf(c) === "Advise" ? { ok: true, value: { plan: ["x"] } } : { ok: true, value: { verdict, result: "r" } };
+    const unknown = await runPattern("advisor-executor", { task: "t", roles: { advisor: "a", executor: "e" } }, mk("totally-made-up"));
+    const u = unknown.value as { status: string; executed: boolean };
+    expect(u.status).toBe("escalate");
+    expect(u.executed).toBe(false);
+    const valid = await runPattern("advisor-executor", { task: "t", roles: { advisor: "a", executor: "e" } }, mk("accept"));
+    const v = valid.value as { status: string; executed: boolean };
+    expect(v.status).toBe("accept");
+    expect(v.executed).toBe(true); // no committed effect => the verdict suffices
+  });
 
   test("no saved workflow contains a forbidden name (repo one-way fingerprint check)", () => {
     // Use the repository's own fingerprint mechanism — no plaintext prohibited name
@@ -771,14 +1058,6 @@ describe("the saved sources honour the section-11 discipline", () => {
     for (const name of PATTERNS) {
       const hit = findForbidden(workflowSource(name), digests);
       expect(hit).toBeUndefined();
-    }
-  });
-
-  test("the verdict-bearing patterns use exactly the closed decision vocabulary", () => {
-    const canonical = JSON.stringify(VERDICTS).replace(/\s/g, "");
-    for (const name of ["adversarial-verify", "perspective-diverse-verify", "judge-panel", "cross-model-validate", "advisor-executor"]) {
-      const src = workflowSource(name).replace(/'/g, '"').replace(/\s/g, "");
-      expect(src).toContain(canonical);
     }
   });
 });

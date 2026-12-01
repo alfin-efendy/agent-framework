@@ -9,9 +9,12 @@
 //   - When the run commits an EFFECT (`args.effect: true`), acceptance ALSO rests
 //     on a trusted, supervisor-run pinned checker over the committed result (spec
 //     7.4). That check is a `verified`-playbook step (`args.checkerPlaybook`): its
-//     outcome is the supervisor's, not a worker's. A failing check blocks
-//     acceptance even when every verdict says "accept"; an effect with no pinned
-//     checker is refused (fail closed).
+//     receipt is the SUPERVISOR's, not a worker's, and it is bound to the EXACT
+//     commit under review — the workflow accepts only when the trusted receipt
+//     reports `outcome: "pass"` AND its bound commit is the candidate being accepted.
+//     A failing check, a receipt bound to a different/stale commit, or an effect with
+//     no pinned checker all block acceptance (fail closed) even when every worker
+//     verdict says "accept". A worker's own `outcome` claim is never the receipt.
 //
 // Roles are named by capability/tier through `args.roles`.
 //
@@ -95,8 +98,11 @@ async function run(args) {
   const defects = attack === null ? [] : stringList(attack.defects);
 
   // For a committed effect, acceptance ALSO requires the trusted supervisor-run
-  // checker (a `verified` playbook). Its `outcome` is the supervisor's, not the
-  // worker's claim. No pinned checker for an effect => fail closed.
+  // checker (a `verified` playbook). Its receipt is the supervisor's, not the
+  // worker's claim, and it must be bound to the EXACT commit under review: the
+  // workflow presents the candidate it is accepting (`commit: work`) and accepts only
+  // when the receipt reports `outcome: "pass"` AND its `commit` is that same candidate.
+  // No pinned checker for an effect => fail closed.
   let checked = true;
   if (effect) {
     if (checkerPlaybook === '') {
@@ -105,11 +111,12 @@ async function run(args) {
       const receipt = await agent(
         'Run the pinned checker over the committed effect. Candidate: ' + work,
         {
-          phase: 'Verify', profile: producer, playbook: checkerPlaybook,
-          schema: { type: 'object', properties: { outcome: { type: 'string' } }, required: ['outcome'] }
+          phase: 'Verify', profile: producer, playbook: checkerPlaybook, commit: work,
+          schema: { type: 'object', properties: { outcome: { type: 'string' }, commit: { type: 'string' } }, required: ['outcome'] }
         }
       );
-      checked = receipt !== null && typeof receipt === 'object' && receipt.outcome === 'pass';
+      checked = receipt !== null && typeof receipt === 'object'
+        && receipt.outcome === 'pass' && receipt.commit === work;
     }
   }
 

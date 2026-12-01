@@ -359,6 +359,10 @@ baseCommit: string
  */
 owner: string
 }
+/**
+ * The grant-bound strict-prefix input identity computed under the ORIGINAL effective step grant at dispatch time (section 6.1). Persisted so a resume under a narrowed ceiling compares the live hash against the recorded identity rather than recomputing it under the current (narrowed) grant.
+ */
+inputDigest?: string
 }
 /**
  * The canonical error envelope for a failure settlement (no separate copy).

@@ -223,11 +223,15 @@ describe("journal and strict-prefix replay", () => {
     const harness = makeHarness("replay-driver");
     const first = await harness.supervisor.run(baseRequest(), workspaceWriteGrant());
     expect(harness.driver.dispatchCount()).toBe(2);
-    // Tamper the recorded execution identity: a DIFFERENT driver version. The
-    // current execution's driver (fake 0.0.0) no longer matches, so the cached
-    // result must not be reused — every call re-dispatches.
+    // Tamper the recorded execution identity: a DIFFERENT driver version, reflected
+    // in the recorded grant-bound input digest (spec 6.1) the way a result cut under
+    // driver 9.9.9 would record it. The current execution's driver (fake 0.0.0) no
+    // longer matches that recorded identity, so the cached result must not be reused —
+    // every call re-dispatches.
     const records = journalOf(harness.workRoot, first.runId).map((r) =>
-      r.kind === "dispatch" ? ({ ...r, driverVersion: "9.9.9" } as JournalRecord) : r,
+      r.kind === "dispatch"
+        ? ({ ...r, driverVersion: "9.9.9", inputDigest: "9".repeat(64) } as JournalRecord)
+        : r,
     );
     const replay = await harness.supervisor.run(
       { ...baseRequest(`${first.runId}-dv`) },
@@ -245,10 +249,12 @@ describe("journal and strict-prefix replay", () => {
     const first = await harness.supervisor.run(baseRequest(), workspaceWriteGrant());
     expect(harness.driver.dispatchCount()).toBe(2);
     // Tamper the recorded worktree base: a result cut from a different base is a
-    // different execution and must not be reused.
+    // different execution and must not be reused. The recorded grant-bound input
+    // digest (spec 6.1) binds the base, so a record cut from a different base records
+    // a different identity the current execution cannot match.
     const records = journalOf(harness.workRoot, first.runId).map((r) =>
       r.kind === "dispatch"
-        ? ({ ...r, worktree: { ...r.worktree, baseCommit: "f".repeat(40) } } as JournalRecord)
+        ? ({ ...r, worktree: { ...r.worktree, baseCommit: "f".repeat(40) }, inputDigest: "e".repeat(64) } as JournalRecord)
         : r,
     );
     const replay = await harness.supervisor.run(

@@ -31,26 +31,31 @@ These are not optional conveniences; they are what makes the patterns trustworth
 1. **Acceptance of a produced effect rests on a trusted, supervisor-run checker over
    the committed result — never on a worker's claim.** A worker (producer, adversary,
    judge, critic or executor) may *report* a verdict, but a reported verdict is
-   evidence of an opinion, not of a fact. Adversarial verify, completeness critic and
-   advisor-executor therefore separate the worker's self-claim from the decision: the
-   decision is driven by an independent check. When a pattern accepts a committed
-   change, the real acceptance is the runtime's pinned checker over the committed diff
-   (spec section 7.4) — bind it by selecting a playbook whose evidence level is
-   `verified`, so the supervisor runs the checker and the worker never certifies its
-   own effect. These scripts encode the "never trust the self-claim" shape; the
-   trusted checker is the runtime's, and it is exercised end-to-end on real writers in
-   GATE-3.
+   evidence of an opinion, not of a fact. Adversarial verify and advisor-executor
+   therefore separate the worker's self-claim from the decision: the decision is driven
+   by an independent check. When a pattern accepts a committed change, the real
+   acceptance is the runtime's pinned checker over the committed diff (spec section 7.4)
+   — bind it by selecting a playbook whose evidence level is `verified`, so the
+   supervisor runs the checker and the worker never certifies its own effect. The
+   checker's receipt must be bound to the **exact** commit under review: acceptance
+   requires a passing receipt *for that candidate*, so a pass receipt for a different or
+   stale commit is not accepted. These scripts encode the "never trust the self-claim"
+   shape; the trusted checker is the runtime's, and it is exercised end-to-end on real
+   writers in GATE-3.
 
 2. **Cross-model validate requires the producer and reviewer to be different model
    families, and the reviewer receives only the independently checked evidence
-   projection.** The script refuses, before any dispatch, when the two roles resolve to
-   the same family. The *runtime* additionally verifies the actual producer and
-   reviewer families from observed identities (spec section 3.1) — the script checks
-   the declared families; the live, observed-identity check and its same-family
-   negative control run in GATE-3 (wave 6). The reviewer is handed the producer's
-   result through the ordinary delivery path, which passes the credential-redaction
-   boundary (spec section 13.1), so the reviewer only ever sees the credential-free,
-   checked projection.
+   projection.** Families are resolved by the **trusted runtime**, never from a registry
+   the caller passes in `args` or a family a worker asserts for itself. The producing
+   call declares its reviewer as a cross-model `peer`, so the trusted side refuses a
+   same-/missing-family pair *before any dispatch* (zero agent calls). After dispatch the
+   runtime stamps the family that actually answered each role (the observed transport
+   identity, spec section 3.1); the script requires each observed family to match its
+   resolution, so a substituted model is not accepted. The live run with two real model
+   families and its same-family negative control run in GATE-3 (wave 6). The reviewer is
+   handed the producer's result through the ordinary delivery path, which passes the
+   credential-redaction boundary (spec section 13.1), so the reviewer only ever sees the
+   credential-free, checked projection — on direct delivery and on replay.
 
 ## Naming: capabilities and tiers, never model versions
 
