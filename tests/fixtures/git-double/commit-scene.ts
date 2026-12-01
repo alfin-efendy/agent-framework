@@ -68,7 +68,10 @@ export function git(repo: string, args: readonly string[], env?: NodeJS.ProcessE
 export class StubChecker implements CheckerRunner {
   ran = false;
   seen: CheckerInvocation | undefined;
-  constructor(private readonly produce: (inv: CheckerInvocation) => CheckerResult) {}
+  constructor(private readonly produce: (inv: CheckerInvocation) => CheckerResult | Promise<CheckerResult>) {}
+  admitsPin(checker: CheckerInvocation["checker"]): boolean {
+    return checker.id === "check-answer" && checker.revision === 1 && checker.digest === digest("checker");
+  }
   async run(inv: CheckerInvocation): Promise<CheckerResult> {
     this.ran = true;
     this.seen = inv;

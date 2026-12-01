@@ -118,6 +118,7 @@ export interface LegacySettleView {
   readonly failure?: unknown;
   readonly branch?: string;
   readonly commit?: string;
+  readonly resultToolReceipt?: unknown;
 }
 
 /** The outcome of reconciling one op against its tagged commit journal. */
@@ -131,6 +132,7 @@ export type WriterReconciliation =
       readonly receipt: CommitReceipt;
       readonly publication: PublishedCandidate;
       readonly outputSource: "text" | "native" | "result-tool" | "repair";
+      readonly resultToolReceipt?: CandidateCapture["payload"]["resultToolReceipt"];
       /** True when this resume completed the durable sequence (false when a settled effect was revalidated). */
       readonly recovered: boolean;
       /** True when the pinned checker was rerun on the immutable candidate during this recovery. */
@@ -218,12 +220,14 @@ export async function reconcileFencedWriter(input: {
     }
     const branchMatches = settled.branch === a.branch || settled.branch === "refs/heads/" + a.branch;
     if (!branchMatches || settled.commit !== publication.candidateId || receipt.candidateId !== publication.candidateId ||
-        !isDeepStrictEqual(settled.value, candidate.payload.value)) {
+        !isDeepStrictEqual(settled.value, candidate.payload.value) || (dispatch.outputSource === "result-tool" &&
+          (!candidate.payload.resultToolReceipt || !isDeepStrictEqual(settled.resultToolReceipt, candidate.payload.resultToolReceipt)))) {
       return blocked("the settled written effect differs from its receipt and publication");
     }
     return {
       kind: "written", value: candidate.payload.value, receipt: strip(receipt), publication: strip(publication),
       outputSource: dispatch.outputSource, recovered: false, reverified: false,
+      ...(candidate.payload.resultToolReceipt ? { resultToolReceipt: candidate.payload.resultToolReceipt } : {}),
     };
   }
 
@@ -270,6 +274,7 @@ export async function reconcileFencedWriter(input: {
   return {
     kind: "written", value: captured.payload.value, receipt: outcome.receipt, publication: outcome.publication,
     outputSource: dispatch.outputSource, recovered: true, reverified,
+    ...(captured.payload.resultToolReceipt ? { resultToolReceipt: captured.payload.resultToolReceipt } : {}),
   };
 }
 

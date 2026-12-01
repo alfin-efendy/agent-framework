@@ -37,12 +37,12 @@ import * as path from "node:path";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import type { JournalRecord } from "@afw/schemas";
 import { observeIssuedFence } from "../boundary/os-launcher.ts";
-import { runScratch } from "../candidate-tree.ts";
+import { captureTree } from "../candidate-tree.ts";
 import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
-import { noChangeEvidenceDigest } from "../journal/verified-object.ts";
+import { assignedRefTip, noChangeEvidenceDigest } from "../journal/verified-object.ts";
 import type { Journal } from "../journal/journal.ts";
 import type {
-  CommitService, OperationAssignment, ValidatedPayload, WriterFenceSource,
+  CommitReceipt, CommitService, OperationAssignment, PublishOutcome, ValidatedPayload, WriterFenceSource,
 } from "../contracts/commit-service.ts";
 import type { Settlement, WorktreeBinding } from "../drivers/types.ts";
 import type { GitRunner } from "../worktree.ts";
@@ -55,11 +55,11 @@ export interface FencedWriterBinding {
   readonly repository: string;
   readonly assignment: OperationAssignment;
   readonly fenceSource: WriterFenceSource | undefined;
-  readonly outputSource: "text" | "native";
+  readonly outputSource: Settlement["outputSource"];
 }
 
 /** Why an attempt was closed. */
-export type RevocationCause = "timeout" | "stop";
+export type RevocationCause = "timeout" | "stop" | "superseded";
 
 /** The outcome of a revocation request. */
 export type RevocationOutcome =
@@ -170,41 +170,41 @@ export function lateQuarantineRef(assignment: OperationAssignment): string {
  * single-parent commit retained under the private late-quarantine ref. A clean
  * checkout is a `none` disposition. The assigned branch is never touched.
  */
-function inspectAndQuarantine(binding: FencedWriterBinding, checkout: string):
+function inspectAndQuarantine(binding: FencedWriterBinding, checkout: string, journal: Journal):
     { effect: "none"; evidenceDigest: string } |
-    { effect: "denied"; evidenceDigest: string; ref: string; commit: string } {
+    { effect: "denied"; evidenceDigest: string; ref?: string; commit?: string } {
   const { repository, assignment } = binding;
   const base = assignment.expectedBase;
   const baseTree = trustedGit(repository, ["rev-parse", base + "^{tree}"]);
   if (!existsSync(checkout)) {
-    return { effect: "none", evidenceDigest: digest({ ...assignment, checkout: "absent", baseTree }) };
+    return { effect: "denied", evidenceDigest: digest({ ...assignment, checkout: "absent", baseTree }) };
   }
-  const scratch = runScratch(assignment.runId, "late-");
-  try {
-    const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, "index") };
-    trustedGit(checkout, ["read-tree", base], env);
-    trustedGit(checkout, ["add", "--all", "--force", "--", "."], env);
-    const tree = trustedGit(checkout, ["write-tree"], env);
+  const captured = captureTree(repository, checkout, assignment, journal, true);
+  if ("reason" in captured) {
+    return { effect: "denied", evidenceDigest: digest({ assignment, refusal: captured.reason }) };
+  }
+  const { tree } = captured;
     if (tree === baseTree) return { effect: "none", evidenceDigest: noChangeEvidenceDigest(repository, assignment, tree) };
     const committer = {
       ...process.env, GIT_AUTHOR_NAME: "afw-supervisor", GIT_AUTHOR_EMAIL: "supervisor@afw.local",
       GIT_COMMITTER_NAME: "afw-supervisor", GIT_COMMITTER_EMAIL: "supervisor@afw.local",
     };
-    const commit = trustedGit(repository, ["commit-tree", tree, "-p", base, "-m", "afw quarantined late diff"], committer);
     const ref = lateQuarantineRef(assignment);
     // Create-only: an existing quarantine ref for this attempt must already hold this exact object.
     const existing = spawnSync("git", ["show-ref", "--verify", "--hash", ref], { cwd: repository, encoding: "utf8", windowsHide: true });
+    let commit: string;
     if (existing.status === 0) {
-      if (existing.stdout.trim() !== commit) throw new Error("The late-quarantine ref differs from the inspected checkout");
+      commit = existing.stdout.trim();
+      if (trustedGit(repository, ["show", "-s", "--format=%T %P", commit]) !== `${tree} ${base}`) {
+        throw new Error("The late-quarantine ref differs from the inspected checkout");
+      }
     } else {
+      commit = trustedGit(repository, ["commit-tree", tree, "-p", base, "-m", "afw quarantined late diff"], committer);
       trustedGit(repository, ["update-ref", ref, commit, "0".repeat(commit.length)]);
     }
     const changed = trustedGit(repository, ["diff", "--name-only", "--no-renames", base, commit, "--"]).split("\n").filter(Boolean).sort();
     return { effect: "denied", ref, commit, evidenceDigest: digest({ runId: assignment.runId, opId: assignment.opId,
       attemptId: assignment.attemptId, base, quarantined: commit, tree, changed }) };
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
 }
 
 /** The supervisor-owned fenced-writer deadline/stop coordinator. */
@@ -220,6 +220,22 @@ export class WriterDeadlines {
     this.writers.set(input.opId, { ...input, revoked: false });
   }
 
+  restoreRevocation(input: { runId: string; opId: string; driverId: string; binding: FencedWriterBinding; checkout: string; grant: Grant },
+    cause: RevocationCause, main: WorktreeBinding, holdSlot: () => () => void): void {
+    if (this.writers.has(input.opId)) return;
+    const rows = attemptRows(input.binding.journal.readAll(), input.binding.assignment);
+    const disposition = rows.find((row) => row.kind === "effect-disposition");
+    const fence = rows.find((row) => row.kind === "writer-fenced");
+    const reconciled = disposition && fence && !existsSync(input.checkout) ? {
+      opId: input.opId, attemptId: input.binding.assignment.attemptId, checkout: input.checkout, state: "reconciled" as const,
+      cause, retired: true, fence: fence.observation, effect: disposition.effect, evidenceDigest: disposition.evidenceDigest,
+    } : undefined;
+    this.writers.set(input.opId, { ...input, revoked: true, cause,
+      ...(reconciled ? { reconciled } : { heldSlot: holdSlot() }) });
+    this.taint(input.runId, input.checkout, main);
+    if (reconciled) this.deps.onReconciled?.(input.runId, input.opId);
+  }
+
   /** Whether the op is a registered fenced-capture writer. */
   isWriter(opId: string): boolean {
     return this.writers.has(opId);
@@ -228,6 +244,31 @@ export class WriterDeadlines {
   /** Whether the writer attempt was revoked (deadline or stop). */
   isRevoked(opId: string): boolean {
     return this.writers.get(opId)?.revoked === true;
+  }
+
+  isPendingCheckout(runId: string, checkout: string): boolean {
+    return [...this.writers.values()].some((live) => live.runId === runId && live.checkout === checkout &&
+      live.revoked && live.reconciled?.state !== "reconciled");
+  }
+
+  async cleanupSettled(runId: string, mainCheckout: string): Promise<void> {
+    for (const live of this.writers.values()) {
+      if (live.runId !== runId || live.checkout === mainCheckout || live.revoked || !existsSync(live.checkout)) continue;
+      const rows = attemptRows(live.binding.journal.readAll(), live.binding.assignment);
+      if (!rows.some((row) => row.kind === "writer-fenced")) continue;
+      if (rows.some((row) => row.kind === "publication" || (row.kind === "settle" && row.sideEffect === "none"))) {
+        await this.retire(live);
+      }
+    }
+  }
+
+  async recoverAppliedPublication(opId: string, receipt: CommitReceipt): Promise<PublishOutcome | undefined> {
+    const live = this.writers.get(opId);
+    if (!live) return undefined;
+    return this.owned(live.binding.journal, async (journal) => {
+      if (assignedRefTip(live.binding.repository, receipt.branch) !== receipt.candidateId) return undefined;
+      return journal.publish(receipt);
+    });
   }
 
   /**
@@ -270,14 +311,23 @@ export class WriterDeadlines {
     const won = await this.owned(live.binding.journal, async (journal) => {
       const rows = journal.readAll();
       const mine = attemptRows(rows, assignment);
-      if (mine.some((row) => row.kind === "revocation")) return true;
+      const prior = mine.find((row) => row.kind === "revocation");
       // Publication (or a no-change settlement) already won the lock: the attempt is closed.
-      if (mine.some((row) => row.kind === "publication" || row.kind === "settle")) return false;
+      if (!prior && mine.some((row) => row.kind === "publication" || row.kind === "settle")) return false;
+      const tip = assignedRefTip(live.binding.repository, assignment.branch);
+      if (!prior && tip !== assignment.expectedBase) {
+        const accepted = mine.find((row) => row.kind === "receipt");
+        if (!accepted || accepted.candidateId !== tip) throw new Error("The assigned ref moved without its exact durable receipt");
+        const { kind: _kind, format: _format, ...receipt } = accepted;
+        const repaired = await journal.publish(receipt);
+        if (!repaired.published) throw new Error(`Could not reconcile the applied publication: ${repaired.reason}`);
+        return false;
+      }
       const ids = { format: FORMAT, runId: assignment.runId, opId: assignment.opId, attemptId: assignment.attemptId };
-      journal.append({ ...ids, kind: "revocation", cause,
+      if (!prior) journal.append({ ...ids, kind: "revocation", cause,
         reason: cause === "timeout" ? "the step deadline expired before the writer settled" : "the run was stopped before the writer settled" });
-      journal.append({ ...ids, kind: "cancellation-request", driver: live.driverId });
-      journal.append({ ...ids, kind: "settle", outputSource, usage: {}, sideEffect: "pending",
+      if (!mine.some((row) => row.kind === "cancellation-request")) journal.append({ ...ids, kind: "cancellation-request", driver: live.driverId });
+      if (!mine.some((row) => row.kind === "settle")) journal.append({ ...ids, kind: "settle", outputSource, usage: {}, sideEffect: "pending",
         settlementOrder: rows.filter((row) => row.kind === "settle").length,
         failure: makeErrorEnvelope({
           code: cause === "timeout" ? "deadline-exceeded" : "run-stopped",
@@ -285,13 +335,13 @@ export class WriterDeadlines {
           remediation: "await the fence witness; the late diff is quarantined and never published",
           retriable: true,
         }) });
-      return true;
+      return prior?.cause ?? cause;
     });
     if (!won) return { revoked: false, reason: "already-settled" };
     live.revoked = true;
-    live.cause = cause;
+    live.cause = won;
     this.taint(live.runId, live.checkout, main);
-    return { revoked: true, cause };
+    return { revoked: true, cause: won };
   }
 
   /**
@@ -425,7 +475,7 @@ export class WriterDeadlines {
         throw new Error("The fence witness differs from the recorded fence");
       }
       if (!fenced) journal.append({ ...ids, kind: "writer-fenced", observation: witness.observation, evidenceDigest: witness.evidenceDigest });
-      const inspection = inspectAndQuarantine(live.binding, live.checkout);
+      const inspection = inspectAndQuarantine(live.binding, live.checkout, journal);
       const disposition = mine.find((row) => row.kind === "effect-disposition");
       if (disposition) {
         if (disposition.effect !== inspection.effect || disposition.evidenceDigest !== inspection.evidenceDigest) {
@@ -442,7 +492,8 @@ export class WriterDeadlines {
     const outcome: WriterReconciliation = {
       ...base, state: "reconciled", fence: witness.observation, effect: inspected.effect,
       evidenceDigest: inspected.evidenceDigest, retired,
-      ...(inspected.effect === "denied" ? { quarantineRef: inspected.ref, quarantineCommit: inspected.commit } : {}),
+      ...(inspected.effect === "denied" && inspected.ref && inspected.commit
+        ? { quarantineRef: inspected.ref, quarantineCommit: inspected.commit } : {}),
     };
     live.reconciled = outcome;
     const slot = live.heldSlot;

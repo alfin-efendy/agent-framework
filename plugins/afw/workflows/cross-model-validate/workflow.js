@@ -113,7 +113,7 @@ async function run(args) {
 
   // A substituted producer (the family that answered is not the resolved one) is
   // rejected before the reviewer is even dispatched.
-  if (observedProducerFamily !== resolvedProducerFamily) {
+  if (!resolvedProducerFamily.trim() || !observedProducerFamily.trim() || observedProducerFamily !== resolvedProducerFamily) {
     return {
       pattern: 'cross-model-validate', task: task,
       producerLabel: producerLabel, reviewerLabel: reviewerLabel,
@@ -132,7 +132,7 @@ async function run(args) {
   const review = await agent(
     'Independently validate this checked evidence and return a verdict: ' + evidence,
     {
-      phase: 'Validate', profile: reviewerLabel,
+      phase: 'Validate', profile: reviewerLabel, peer: producerLabel,
       schema: { type: 'object', properties: { verdict: { type: 'string' } }, required: ['verdict'] }
     }
   );
@@ -141,7 +141,9 @@ async function run(args) {
   const verdict = normalizeVerdict(review);
 
   // Gate 2 — the reviewer that actually answered must be the resolved family.
-  const reason = (observedReviewerFamily !== resolvedReviewerFamily) ? 'reviewer-identity-mismatch' : '';
+  const reason = (!resolvedReviewerFamily.trim() || !observedReviewerFamily.trim() ||
+    observedReviewerFamily !== resolvedReviewerFamily || resolvedReviewerFamily === resolvedProducerFamily)
+    ? 'reviewer-identity-mismatch' : '';
   const accepted = reason === '' && verdict === 'accept';
 
   const result = {

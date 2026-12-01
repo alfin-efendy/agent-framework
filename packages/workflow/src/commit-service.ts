@@ -205,21 +205,30 @@ export class SupervisorCommitService implements CommitService {
   }
 
   async verifyCandidate(assignment: OperationAssignment, candidate: CandidateCapture): Promise<VerificationVerdict> {
-    return this.journal.withOwner(async journal => {
+    const checkpoint = (journal: Journal) => {
       const mine = attemptRows(journal.readAll(), assignment);
       if (!isDeepStrictEqual(mine.find(r => r.kind === "dispatch")?.assignment, assignment)) throw new Error("The durable assignment differs");
       const captured = mine.find(row => row.kind === "candidate");
       if (!captured || captured.candidateId !== candidate.candidateId) throw new Error("Missing exact candidate checkpoint");
       if (mine.some(row => row.kind === "revocation")) throw new Error("Attempt was revoked");
       const denial = mine.find(row => row.kind === "verification-denied");
-      if (denial) return { verdict: denial.outcome, denial: body(denial) };
+      if (denial) return { recorded: { verdict: denial.outcome, denial: body(denial) } as VerificationVerdict };
       const receipt = mine.find(row => row.kind === "receipt");
-      if (receipt) return { verdict: "pass", receipt: body(receipt) };
+      if (receipt) return { recorded: { verdict: "pass", receipt: body(receipt) } as VerificationVerdict };
       if (Date.now() >= assignment.deadlineAt || assignedRefTip(this.repository, assignment.branch) !== assignment.expectedBase) {
         throw new Error("Verification requires a live assignment at its base");
       }
       retainCheckpoint(this.repository, assignment, captured.candidateId);
-      const verdict = await this.verification.verify(assignment, body(captured), journal);
+      return { captured: body(captured) };
+    };
+    const initial = await this.journal.withOwner(async journal => checkpoint(journal));
+    if (initial.recorded) return initial.recorded;
+    const verdict = await this.verification.verify(assignment, initial.captured, this.journal);
+    return this.journal.withOwner(async journal => {
+      // The checker reads an immutable candidate without holding the close lock.
+      // Its result can become durable only if this attempt still owns the ref.
+      const current = checkpoint(journal);
+      if (current.recorded) return current.recorded;
       if (verdict.verdict === "pass") {
         const evidence = journal.projectEvidence(verdict.receipt.checkerOutcome.evidence);
         const receipt = { ...verdict.receipt, checkerOutcome: { ...verdict.receipt.checkerOutcome, evidence, evidenceDigest: digest(evidence) } };

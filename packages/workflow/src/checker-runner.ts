@@ -49,6 +49,7 @@ export type CheckerResult =
 
 /** Runs a pinned checker against an immutable candidate view and reports a trusted result. */
 export interface CheckerRunner {
+  admitsPin?(checker: CheckerIdentity, permittedPaths: readonly string[]): boolean;
   run(invocation: CheckerInvocation): Promise<CheckerResult>;
 }
 
@@ -93,6 +94,16 @@ function safeName(name: string): boolean {
 /** Run the pinned, standalone JavaScript checker with filesystem reads restricted to its snapshot. */
 export class ProcessCheckerRunner implements CheckerRunner {
   constructor(private readonly options: ProcessCheckerOptions) {}
+
+  admitsPin(checker: CheckerIdentity, permittedPaths: readonly string[]): boolean {
+    const { command, artifact = permittedPaths.length === 1 ? permittedPaths[0] : undefined } = this.options.resolve(checker);
+    if (!command || !artifact || !safeName(artifact) || !permittedPaths.includes(artifact)) return false;
+    try {
+      return "sha-256:" + createHash("sha256").update(readFileSync(command)).digest("hex") === checker.digest;
+    } catch {
+      return false;
+    }
+  }
 
   async run(inv: CheckerInvocation): Promise<CheckerResult> {
     const { checker, artifactView } = inv;

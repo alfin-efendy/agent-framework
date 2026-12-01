@@ -90,7 +90,9 @@ import {
 import { ownsRunLock, tryAcquireRunLock } from "./run-lock.ts";
 import { AgentCapExceeded, Scheduler, SchedulerAborted } from "./scheduler.ts";
 import { AdmissionOwner } from "./admission-owner.ts";
-import { BudgetMetering, admissionRouteFor, routeMetering, type TelemetryReconciliation, type UsageReadingFields } from "./budget-metering.ts";
+import { BudgetMetering, routeMetering, type TelemetryReconciliation, type UsageReadingFields } from "./budget-metering.ts";
+import { BudgetRefusalError } from "../budget/errors.ts";
+import { resolveFamilyPair, stampFamily } from "./cross-model.ts";
 import { WriterDeadlines, type FencedWriterAttemptReport, type LateRefusal, type WriterReconciliation } from "./writer-deadline.ts";
 import { BudgetLedger } from "../budget/index.ts";
 import { JournalAdmissionStore } from "../contracts/budget-authority.ts";
@@ -243,6 +245,11 @@ export interface SupervisorOptions {
    * a revoked writer stays pending fail-closed (never inspected, never cleaned up).
    */
   readonly writerFence?: (assignment: OperationAssignment) => WriterFenceSource | undefined;
+  /** Trusted profile resolution and transport observation. Absent until a host wires both. */
+  readonly modelFamilies?: {
+    resolve(profile: string): string | undefined;
+    observe(operation: { runId: string; opId: string; driverId: string }): string | undefined;
+  };
 }
 
 /** Schedule a deadline callback after `ms`; returns a cancel function. */
@@ -453,7 +460,8 @@ interface WriteRequest {
   /** The pinned checker identity/revision/digest bound before dispatch. */
   readonly checker: CheckerIdentity;
   /** Whether the author's call carried a structured schema (determines the capture output source). */
-  readonly structured: boolean;
+  readonly schema?: boolean | Record<string, unknown>;
+  readonly outputSource: Settlement["outputSource"];
 }
 
 /** The durable binding of a fenced-capture writer op to its commit service (spec 7.3). */
@@ -467,14 +475,13 @@ interface WriterBinding {
   /** The run's writer fence source, if established (undefined offline; the test factory supplies its own). */
   readonly fenceSource: WriterFenceSource | undefined;
   /** The capture/settle output source (text for a schema-less writer, native otherwise). */
-  readonly outputSource: "text" | "native";
+  readonly outputSource: Settlement["outputSource"];
 }
 
 interface CachedSettle {
   readonly outcome: "value" | "failure";
   readonly value?: unknown;
-  /** The hash of the recorded dispatch inputs, for strict-prefix divergence. */
-  readonly inputsHash: string;
+  readonly dispatch: Extract<JournalRecord, { kind: "dispatch" }>;
 }
 
 /** The observed state of a run, rendered into status/stop truthfully (B12). */
@@ -537,6 +544,25 @@ interface RunState {
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function replayInputDigest(input: unknown): string {
+  return sha256(JSON.stringify(input, (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+  }));
+}
+
+const WRITER_BRANCH_OPTION = "__afwWriterBranch";
+
+function writerTask(opId: string): string {
+  return "writer-" + sha256(opId).slice(0, 24);
+}
+
+function replayOptions(options: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const clean = { ...options };
+  delete clean[WRITER_BRANCH_OPTION];
+  return clean;
 }
 
 /**
@@ -606,6 +632,7 @@ export class Supervisor {
   private readonly childCredentialsByRun = new Map<string, ChildCredential>();
   /** The cross-run admission owner keyed by the shared turn identity (spec 6.2/6.6). */
   private readonly admissionOwner = new AdmissionOwner();
+  private readonly budgetOwners = new Map<string, string>();
   /**
    * The worker-usage readings this supervisor has itself issued from an observed
    * settlement (spec 6.3/6.4). The turn ledger's trusted usage adapter authenticates
@@ -936,7 +963,14 @@ export class Supervisor {
 
     const policyGrant = this.resolveProjectPolicy(projectPolicy);
     const requested = request.requestedGrant ?? request.callerGrant;
-    const resolvedGrant = intersectGrants([request.callerGrant, policyGrant, requested]);
+    const origin = sameRun ? replay?.records.find((row) => row.kind === "run-open" && !("format" in row)) : undefined;
+    if (sameRun && (!origin || origin.kind !== "run-open" || origin.runId !== runId ||
+        origin.runCapabilityDigest !== readJsonIfPresent<{ digest: string }>(this.capabilityPath(runId))?.digest ||
+        origin.argsIdentity !== sha256(JSON.stringify(request.args ?? null)))) {
+      throw controlError("resume-authority-unavailable", "The original run authority could not be verified.", "Inspect the original run journal.");
+    }
+    const resolvedGrant = intersectGrants([request.callerGrant, policyGrant, requested,
+      ...(origin?.kind === "run-open" ? [origin.resolvedGrant] : [])]);
 
     const defaultDriver = this.opts.drivers[request.driverId];
     if (!defaultDriver) {
@@ -1099,7 +1133,7 @@ export class Supervisor {
     // concurrency slot.
     let ledger: BudgetLedger | undefined;
     if (request.turnIdentity) {
-      ledger = this.openTurnLedger(request, runId, dir, treeId, redactor, resolvedGrant, capability);
+      ledger = this.openTurnLedger(request, runId, dir, treeId, redactor, resolvedGrant, capability, sameRun);
     }
 
     const state: RunState = {
@@ -1163,17 +1197,18 @@ export class Supervisor {
     // Build the replay cache from the recorded journal, reconciling pending ops.
     const cache = new Map<string, CachedSettle>();
     const recordedSettlementOrder: string[] = [];
-    const completedEffects = new Set<string>();
+    const completedEffects = new Map<string, string>();
     const blockedOps: string[] = [];
     let settlementCounter = 0;
     if (replay) {
+      if (ledger && sameRun) this.restoreMetering(state, ledger, replay.records);
       const outcome = await this.loadReplay(
         runId,
         journal,
         replay,
         cache,
         recordedSettlementOrder,
-        assigned, sameRun, completedEffects, redact, resolvedGrant,
+        assigned, sameRun, completedEffects, redact, state,
       );
       settlementCounter = outcome.settlementCounter;
       blockedOps.push(...outcome.blockedOps);
@@ -1189,14 +1224,36 @@ export class Supervisor {
     // which ops are cached lives in the (legacy) run journal, so the supervisor supplies
     // those cached op ids to the cursor explicitly.
     let budgetReplay: ReturnType<typeof replayBudget> | undefined;
-    if (replay && ledger && request.turnIdentity) {
+    const noRecordedAdmission = Symbol("no recorded admission");
+    const historicalCalls = new Set(replay?.records.flatMap((row) => row.kind === "dispatch" && !("format" in row)
+      ? [row.callIdentity] : []));
+    for (const observation of ledger?.observations() ?? []) {
+      if ((observation.kind === "reservation" || observation.kind === "admission-refused") && observation.runId === runId) {
+        const callIdentity = observation.opId.slice(runId.length + 1).split("-g-")[0];
+        if (callIdentity && /^call-[0-9]+$/.test(callIdentity)) historicalCalls.add(callIdentity);
+      }
+    }
+    if (replay && ledger && request.turnIdentity && this.budgetOwners.get(request.turnIdentity) === runId) {
       const budgetPath = this.budgetJournalPath(dir);
       if (existsSync(budgetPath)) {
         const budgetRecords = new Journal(budgetPath, undefined, undefined, redactor).readAll();
-        if (budgetObservationsInOrder(budgetRecords).length > 0) {
-          const cachedOps = new Set([...cache.keys()].map((callIdentity) => `${runId}-${callIdentity}`));
+        const observations = budgetObservationsInOrder(budgetRecords);
+        // Legacy budget reads do not name their run. A shared tape cannot establish
+        // which run a read belongs to, so only an unambiguous tape authorizes reuse.
+        const mixedRuns = observations.some((entry) => "runId" in entry && entry.runId !== undefined && entry.runId !== runId);
+        if (!mixedRuns && observations.length > 0) {
+          const cachedOps = new Set([...cache.values()].map((entry) => entry.dispatch.opId));
+          // The replay cursor supports live fallback. A cache lookup must instead
+          // surface that boundary so the live admission uses a new operation id.
+          const historicalLedger = new Proxy(ledger, {
+            get(target, key) {
+              if (key === "requireAdmission") return () => { throw noRecordedAdmission; };
+              const value: unknown = Reflect.get(target, key);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
           const owner: BudgetReplayOwner = {
-            ledger, generation: `${runId}-resume-${randomUUID()}`, current: [], cachedOps,
+            ledger: historicalLedger, generation: `${runId}-resume-${randomUUID()}`, current: [], cachedOps,
             ownsRun: (id) => this.admissionOwner.ownsRun(request.turnIdentity!, id),
             authorizeRead: () => true,
           };
@@ -1234,6 +1291,8 @@ export class Supervisor {
     // refusal surfaces as a hard refusal rather than a soft failed-run result.
     let runRefusal: ControlError | undefined;
     let diverged = !replay; // a fresh run is always "live"
+    const families = this.opts.modelFamilies;
+    const resolvedFamilies = new Map<number, string>();
     // The client-facing relay of THIS execution's journaled log lines (spec 5 F31).
     const logRelay: unknown[][] = [];
     const logExecution = randomUUID();
@@ -1256,23 +1315,9 @@ export class Supervisor {
         // The scheduler enforces the per-tree agent cap across the whole run tree,
         // atomically (spec 6.6, F19/F21); a refusal throws before any dispatch.
         scheduler.admitAgent({ runId, treeId });
-        // #3: route the same admission through the turn owner's shared BudgetLedger, so a
-        // call is also admitted against the shared TOKEN budget (a per-call `budget` is
-        // the output-token cap). A refusal throws before dispatch (budget exhaustion),
-        // even when a concurrency slot is free.
-        if (ledger) {
-          const cap = typeof call.opts["budget"] === "number" ? (call.opts["budget"] as number) : undefined;
-          // A per-call cap is admitted only against a route that ENFORCES it on the wire
-          // (spec 4.3): the call's resolved driver must declare `enforcesOutputCap`, else
-          // no route is named and the ledger refuses the cap (`call-budget-refused`).
-          const route = cap !== undefined ? admissionRouteFor(call.opts, request, this.opts.drivers) : undefined;
-          const req = { runId, opId: `${runId}-call-${call.callIndex}`, ...(route !== undefined ? { route } : {}),
-            ...(cap !== undefined ? { outputTokenCap: cap } : {}) };
-          // On replay the budget cursor reproduces the recorded reservation of a cached op
-          // and hands off to the live ledger for the first new op; a live run admits direct.
-          if (budgetReplay) budgetReplay.requireAdmission(req);
-          else ledger.requireAdmission(req);
-          if (cap !== undefined) this.metering.recordAdmittedCap(req.opId, route, cap);
+        if (Object.hasOwn(call.opts, "peer")) {
+          resolvedFamilies.set(call.callIndex, resolveFamilyPair(call.opts["profile"], call.opts["peer"],
+            (profile) => families?.resolve(profile)));
         }
       },
       // #3: expose the SAME shared-turn balance to scripts (the `budget` global reads
@@ -1305,7 +1350,12 @@ export class Supervisor {
       dispatch: async (call: AgentCall): Promise<AgentReply> => {
         if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
         const callIdentity = `call-${call.callIndex}`;
-        const opId = `${runId}-${callIdentity}`;
+        const resolvedFamily = resolvedFamilies.get(call.callIndex);
+        const positionalOp = `${runId}-${callIdentity}`;
+        const refusalFile = path.join(dir, "budget-refusals", `${callIdentity}.json`);
+        const historicalRefusal = replay && readJsonIfPresent<{ opId: string; digest: string }>(refusalFile);
+        const opId = sameRun && (historicalCalls.has(callIdentity) || historicalRefusal)
+          ? `${positionalOp}-g-${randomUUID()}` : positionalOp;
 
         // Resolve the driver PER call: an explicit `driver`, else a named
         // `profile`'s driver, else the run default. One run can therefore drive
@@ -1486,13 +1536,14 @@ export class Supervisor {
         // A per-call cap admitted before dispatch (spec 4.3, F39) goes on the wire ONLY to
         // the exact enforcing route it was admitted against; any drift between the admitted
         // route and the resolved driver is refused fail-closed (zero dispatch).
-        const admittedCap = this.metering.admittedCap(opId);
-        if (admittedCap && (admittedCap.route !== driverId || !routeMetering(driver).enforcesOutputCap)) {
-          runRefusal = controlError("call-budget-refused",
-            redact(`the call ${callIdentity} was admitted with an output cap for a route that does not enforce it`),
-            "select a route that enforces the per-call output cap, or omit the call's budget");
-          throw runRefusal;
+        const outputTokenCap = typeof call.opts["budget"] === "number" ? call.opts["budget"] : undefined;
+        if (Object.hasOwn(call.opts, "budget") && outputTokenCap === undefined) {
+          revokeAttempt();
+          throw new BudgetRefusalError("call-budget-refused");
         }
+        const capRoute = outputTokenCap !== undefined && routeMetering(driver).enforcesOutputCap ? driverId : undefined;
+        const admission = (id: string) => ({ runId, opId: id,
+          ...(outputTokenCap === undefined ? {} : { outputTokenCap }), ...(capRoute ? { route: capRoute } : {}) });
 
         let req: DispatchRequest = {
           opId,
@@ -1511,7 +1562,6 @@ export class Supervisor {
           attachments: [],
           options: call.opts,
           workerEnv: workerEnvAttempt,
-          ...(admittedCap ? { outputCap: admittedCap.cap } : {}),
         };
         // A fenced-capture writer (spec 7.3/7.4): resolve and TRUSTED-side clamp the
         // write request (permitted paths/kinds + pinned checker) BEFORE dispatch. A
@@ -1523,6 +1573,16 @@ export class Supervisor {
         if (driver.requiresFencedCapture && stepGrant.level !== "read-only") {
           try {
             writeRequest = this.resolveWriteRequest(call, stepGrant, callIdentity, redact);
+            if (schema !== undefined) {
+              const selection = (driver as AgentDriver & {
+                writerOutputSource?: (request: DispatchRequest) => "native" | "result-tool" | "repair";
+              }).writerOutputSource?.(req);
+              if (selection !== "native" && selection !== "result-tool" && selection !== "repair") {
+                throw controlError("writer-output-unverified", "The writer route has no verified structured output rung.",
+                  "Select a route that attests the structured output rung before dispatch.");
+              }
+              writeRequest = { ...writeRequest, schema, outputSource: selection };
+            }
           } catch (err) {
             if (err instanceof ControlError) { runRefusal = new ControlError(redactEnvelope(err.envelope, redact)); throw runRefusal; }
             throw err;
@@ -1543,28 +1603,57 @@ export class Supervisor {
         // prompt, model, effort, schema, options, driver id/version, the worktree base
         // AND the effective step grant (B7/spec 6.1) — so a result produced under a
         // different (e.g. broader) grant is never reused for a narrower execution.
-        const inputsHash = sha256(
-          JSON.stringify({
+        const digestInput = {
             prompt: call.prompt,
             model: resolved.model.value,
             effort: resolved.effort.value,
-            schema: schema ?? null,
-            options: call.opts,
+            options: replayOptions(call.opts),
+            attachments: req.attachments,
             driver: driver.id,
             driverVersion: driver.version,
             worktreeBase: worktree.baseCommit,
             grant: grantCanonicalString(stepGrant),
-          }),
-        );
+            args: request.args,
+            position: call.position,
+        };
+        const inputsHash = replayInputDigest(digestInput);
+        const admitLive = (id: string): void => {
+          try {
+            budgetReplay?.handoff();
+            if (ledger) ledger.requireAdmission(admission(id));
+          } catch (error) {
+            if (error instanceof BudgetRefusalError) writeDurableJson(refusalFile, { opId: id, digest: inputsHash });
+            revokeAttempt();
+            throw error;
+          }
+        };
 
         // Strict-prefix replay: before divergence, a recorded settle whose inputs
         // match returns from cache with ZERO new dispatch, released in RECORDED
         // settlement order (so a parallel race resolves identically on replay).
         if (replay && !diverged) {
           const cached = cache.get(callIdentity);
-          if (cached && cached.inputsHash === inputsHash) {
+          const recorded = cached?.dispatch;
+          const matchingResult = !resolvedFamily && cached && recorded?.inputDigest === inputsHash && replayInputDigest({
+            ...digestInput, prompt: recorded.prompt, model: recorded.model, effort: recorded.effort,
+            options: replayOptions(recorded.options), attachments: recorded.attachments, driver: recorded.driver,
+            driverVersion: recorded.driverVersion, worktreeBase: recorded.worktree?.baseCommit,
+          }) === recorded.inputDigest;
+          let matchedAdmission = !ledger;
+          if (budgetReplay && (matchingResult || historicalRefusal?.digest === inputsHash)) {
+            try {
+              budgetReplay.requireAdmission(admission(matchingResult ? recorded!.opId : historicalRefusal!.opId));
+              matchedAdmission = true;
+            } catch (error) {
+              if (error !== noRecordedAdmission) {
+                revokeAttempt();
+                throw error;
+              }
+            }
+          }
+          if (matchingResult && matchedAdmission) {
             await replayGate.release(callIdentity);
-            settlementOrder.push(opId);
+            settlementOrder.push(recorded!.opId);
             // A cached replay dispatches no worker, so this attempt's credential is
             // never handed to one; revoke it immediately rather than leave it live.
             revokeAttempt();
@@ -1576,7 +1665,8 @@ export class Supervisor {
           replayGate.diverge();
         }
 
-        if (completedEffects.has(opId)) {
+        const predecessor = completedEffects.get(callIdentity);
+        if (predecessor) {
           // A previously COMMITTED writer in a strict-prefix-invalidated suffix blocks
           // dependent work for explicit resolution (spec 6.1): it is never silently re-run
           // or reused. Only the authenticated human approval of a NEW, distinct replacement
@@ -1585,14 +1675,14 @@ export class Supervisor {
           // superseded commit is excluded), verified before any dependent reader proceeds.
           const replacement = writeRequest
             ? await this.authorizeWriterReplacement(state, {
-                opId, callIdentity, inputsHash, stepGrant, write: writeRequest, base: worktree.baseCommit,
+                opId: predecessor, callIdentity, inputsHash, stepGrant, write: writeRequest, base: worktree.baseCommit,
               })
             : undefined;
           if (!replacement || replacement.kind !== "approved") {
-            blockedOps.push(opId);
+            blockedOps.push(predecessor);
             throw replacement?.kind === "pending"
               ? controlError("replacement-approval-required",
-                  `the committed writer ${opId} is superseded; the replacement ${replacement.opId} awaits authorized approval`,
+                  `the committed writer ${predecessor} is superseded; the replacement ${replacement.opId} awaits authorized approval`,
                   "approve the pending replacement operation for this exact revision, then resume")
               : replacement?.kind === "denied"
                 ? controlError("replacement-denied", `the replacement ${replacement.opId} was denied`,
@@ -1602,8 +1692,10 @@ export class Supervisor {
           }
           revokeAttempt(); // the superseded attempt's credential never reaches a worker
           try {
-            return await this.dispatchReplacementWriter(state, {
-              request, callIdentity, position: call.position, replacement, supersedes: opId, driver, req, stepGrant,
+            admitLive(replacement.opId);
+            const reply = await this.dispatchReplacementWriter(state, {
+              request, callIdentity, position: call.position, replacement, supersedes: predecessor, driver,
+              req: { ...req, ...(outputTokenCap !== undefined ? { outputCap: outputTokenCap } : {}) }, stepGrant,
               write: writeRequest!, schema, timeoutMs, model: resolved.model.value, effort: resolved.effort.value,
               inputsHash, worktree, scheduler, treeId, timings, createOptions: opts,
               nextPosition: () => {
@@ -1611,18 +1703,20 @@ export class Supervisor {
                 return settlementCounter++;
               },
             });
+            if (!reply.ok || !writerRecovery.publishedCommitOf(this.commitJournalPath(runId, replacement.opId),
+              this.repoDir(), state.redactor)) {
+              blockedOps.push(predecessor);
+              throw controlError("replacement-unresolved", "The replacement did not publish a verified effect.",
+                "Resolve the replacement before proceeding with dependent work.");
+            }
+            return reply;
           } catch (err) {
             if (err instanceof InjectedFault) {
               faulted = err;
               throw err;
             }
-            if (err instanceof ControlError && err.envelope.code === "effect-unverified") {
-              runRefusal = new ControlError(redactEnvelope(err.envelope, redact));
-              throw runRefusal;
-            }
-            // A replacement whose durable assignment exists without a recorded dispatch is
-            // left for explicit resolution: dependent work blocks, nothing is re-run.
-            if (err instanceof ControlError && err.envelope.code === "replacement-unresolved") blockedOps.push(opId);
+            // A failed replacement leaves the committed position unresolved.
+            if (!blockedOps.includes(predecessor)) blockedOps.push(predecessor);
             throw err;
           }
         }
@@ -1660,22 +1754,30 @@ export class Supervisor {
         // Live dispatch under the concurrency cap (queues when saturated; a queued
         // acquire is refused once the tree is stopped, spec 6.6, F10/F21).
         const queuedAt = now();
+        admitLive(opId);
+        if (outputTokenCap !== undefined) req = { ...req, outputCap: outputTokenCap };
         const release = await scheduler.acquire(treeId);
         const startedAt = now();
         timings.push({ opId, queuedAt, startedAt });
-        observed.activeOps.set(opId, { driver, driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value });
-        observed.lastResolved = { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value };
         try {
           if (runRefusal || blockedOps.length) throw runRefusal ?? new Error("replay blocked");
-          if (!assigned.checkoutPresent) {
+          if (!writeRequest && !assigned.checkoutPresent) {
             checkoutReady ??= this.worktrees.restore(assigned, opts);
             await checkoutReady;
           }
           // Once a revoked writer has tainted the run's checkout, this operation is
           // dispatched in a FRESH checkout of the base (spec 6.6), never the one the
           // closed attempt may still write; an untainted run keeps its checkout.
-          const checkout = await this.writerDeadlines.checkoutFor(runId, worktree, this.repoDir());
-          if (checkout.path !== worktree.path) req = { ...req, worktree: { ...checkout, branch: assigned.branch } };
+          const privateWriter = writeRequest ? await this.worktrees.create({
+            ...opts, task: writerTask(opId), baseCommit: worktree.baseCommit,
+          }) : undefined;
+          const checkout = privateWriter?.binding ?? await this.writerDeadlines.checkoutFor(runId, worktree, this.repoDir());
+          const branch = privateWriter?.branch ?? assigned.branch;
+          if (scheduler.isAborted(treeId)) {
+            if (privateWriter) await this.worktrees.remove(this.repoDir(), checkout.path);
+            throw new SchedulerAborted(treeId);
+          }
+          req = { ...req, worktree: { ...checkout, branch } };
           const dispatchRecord: JournalRecord = {
             kind: "dispatch",
             opId,
@@ -1685,9 +1787,9 @@ export class Supervisor {
             model: resolved.model.value,
             effort: resolved.effort.value,
             prompt: call.prompt,
-            options: call.opts as Record<string, never>,
+            options: { ...replayOptions(call.opts), ...(privateWriter ? { [WRITER_BRANCH_OPTION]: branch } : {}) },
             attachments: [],
-            worktree: { path: worktree.path, baseCommit: worktree.baseCommit, owner: worktree.owner },
+            worktree: checkout,
             // The grant-bound strict-prefix input identity (spec 6.1), computed above
             // under THIS dispatch's effective step grant. Persisting it means a resume
             // under a narrowed ceiling reconstructs the recorded identity from disk
@@ -1701,7 +1803,8 @@ export class Supervisor {
           // Bind the live op to its owning route's declared metering and admitted cap, so
           // its settlement is accounted as a charge, a telemetry loss or zero spend (6.3).
           if (ledger) {
-            this.metering.bind({ identity: ledger.identity, runId, opId, driver, cap: admittedCap?.cap ?? null });
+            this.bindMetering(state, opId, driver, outputTokenCap ?? null);
+            if (writeRequest) this.metering.holdForInspection(opId);
           }
 
           // A fenced-capture writer: bind its assignment durably BEFORE dispatch (spec
@@ -1712,18 +1815,27 @@ export class Supervisor {
             writerBinding = this.bindWriterAssignment({
               runId, opId, attemptId: req.attemptId, driver, stepGrant,
               prompt: call.prompt, model: resolved.model.value, effort: resolved.effort.value,
-              write: writeRequest, worktree: checkout, branch: assigned.branch, repository: this.repoDir(),
-              position: call.position, redactor: state.redactor, ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              write: writeRequest, worktree: checkout, branch, repository: this.repoDir(),
+              position: call.position, redactor: this.writerRedactor(state), ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             });
             // Register the live attempt with the deadline/stop lifecycle (spec 6.6, F29).
             this.writerDeadlines.register({ runId, opId, driverId: driver.id, binding: writerBinding,
               checkout: checkout.path, grant: stepGrant });
           }
 
+          observed.activeOps.set(opId, { driver, driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value });
+          observed.lastResolved = { driverId: driver.id, model: resolved.model.value, effort: resolved.effort.value };
+
           const nextPosition = () => {
             settlementOrder.push(opId);
             return settlementCounter++;
           };
+
+          const effectCtx: EffectDispatch = { request, callIdentity, opId, branch,
+            ...(writerBinding ? { writer: writerBinding } : {}) };
+          if (writerBinding) {
+            return await this.dispatchFencedWriter(state, driver, req, timeoutMs, schema, nextPosition, effectCtx, revokeAttempt);
+          }
 
           // Deadline (spec 6.6, 4.3, F39/F29): race the dispatch against the step
           // deadline. On expiry the CALL resolves to null independently of the
@@ -1739,13 +1851,6 @@ export class Supervisor {
             return { ok: false };
           }
           const settlement = raced.settlement;
-          // A writer whose attempt a STOP revoked before it settled: its result is late —
-          // refused under the commit-journal lock, never settled as success, cached or
-          // published (spec 6.6, 7.3); the call resolves to null.
-          if (writerBinding && this.writerDeadlines.isRevoked(opId)) {
-            return await this.refuseRevokedWriter(state, settlement, nextPosition, writerBinding);
-          }
-
           // Needs-input (spec 9.3, F45/F46): a worker that declines pending input,
           // under a `may-ask` interaction, suspends THIS call on a pending question
           // until an authenticated human answers; it never guesses a value.
@@ -1757,17 +1862,10 @@ export class Supervisor {
             return await this.suspendForQuestion(state, req, settlement, schema, nextPosition);
           }
 
-          const effectCtx: EffectDispatch = {
-            request,
-            callIdentity,
-            opId,
-            branch: assigned.branch,
-            ...(writerBinding ? { writer: writerBinding } : {}),
-          };
-          if (writerBinding) {
-            return await this.settleFencedWriter(state, settlement, schema, nextPosition, effectCtx);
-          }
-          return await this.settle(state, settlement, schema, nextPosition, effectCtx);
+          const reply = await this.settle(state, settlement, schema, nextPosition, effectCtx);
+          if (!reply.ok || !resolvedFamily) return reply;
+          const observedFamily = families?.observe({ runId, opId, driverId });
+          return { ok: true, value: stampFamily(reply.value, resolvedFamily, observedFamily) };
         } catch (err) {
           if (err instanceof InjectedFault) {
             faulted = err;
@@ -1807,6 +1905,7 @@ export class Supervisor {
           // Revoke this attempt's child credential on settlement/timeout: a finished or
           // timed-out worker can no longer create children (B6, spec 9.4).
           revokeAttempt();
+          if (ledger) this.metering.timedOut(ledger, opId);
           // A revoked writer still pending inspection keeps its capacity until it is
           // fenced and inspected (spec 6.6); every other op returns its slot now.
           if (!this.writerDeadlines.holdSlot(opId, release)) release();
@@ -2117,20 +2216,29 @@ export class Supervisor {
    */
   private openTurnLedger(
     request: RunRequest, runId: string, dir: string, treeId: string,
-    redactor: Redactor, resolvedGrant: Grant, capability: RunCapability,
+    redactor: Redactor, resolvedGrant: Grant, capability: RunCapability, sameRun: boolean,
   ): BudgetLedger {
     const identity = request.turnIdentity!;
+    const ownerFile = path.join(dir, "budget-owner.json");
+    const savedOwner = readJsonIfPresent<{ identity: string; owner: string }>(ownerFile);
+    if ((existsSync(ownerFile) && (!savedOwner || savedOwner.identity !== identity || !isRunId(savedOwner.owner))) ||
+        (sameRun && !savedOwner && !existsSync(this.budgetJournalPath(dir)))) {
+      throw new Error("The original budget ledger owner could not be verified");
+    }
+    const owner = this.budgetOwners.get(identity) ?? savedOwner?.owner ?? runId;
+    if (savedOwner && savedOwner.owner !== owner) throw new Error("The budget ledger owner changed");
     let ledger: BudgetLedger;
     if (this.admissionOwner.has(identity)) {
       ledger = this.admissionOwner.authorityFor(identity);
     } else {
       const total = request.budgetTotal ?? null;
-      const budgetPath = this.budgetJournalPath(dir);
+      const budgetPath = this.budgetJournalPath(runDir(this.opts.workRoot, owner));
       // No lock owner: the budget journal self-locks its own subdirectory per operation,
       // so it never contends with the main run journal and a snapshot reads after the run.
       mkdirSync(path.dirname(budgetPath), { recursive: true });
       const budgetJournal = new Journal(budgetPath, undefined, undefined, redactor);
       if (!existsSync(budgetPath)) {
+        if (owner !== runId) throw new Error("The original budget journal is missing");
         budgetJournal.appendSync({
           kind: "run-open", format: "afw-journal/phase-1", runId,
           budget: { mode: "standalone", total, identity },
@@ -2140,12 +2248,20 @@ export class Supervisor {
           runCapabilityDigest: capability.digest,
         } as unknown as JournalRecord);
       }
+      const header = budgetJournal.readAll()[0] as Extract<JournalRecord, { kind: "run-open"; format: string }> | undefined;
+      if (header?.kind !== "run-open" || !("format" in header) || header.runId !== owner ||
+          header.budget?.identity !== identity || header.budget.total !== total || header.budget.mode !== "standalone") {
+        throw new Error("The original budget journal does not match this turn");
+      }
       ledger = this.admissionOwner.open({
         mode: "standalone", identity, total,
         store: new JournalAdmissionStore(budgetJournal),
         authenticate: this.usageAuthenticator(),
       });
     }
+    this.budgetOwners.set(identity, owner);
+    if (!savedOwner) writeDurableJson(ownerFile, { identity, owner });
+    if (owner !== runId && !this.admissionOwner.ownsRun(identity, owner)) this.admissionOwner.registerRoot(identity, owner);
     if (request.parentRunId) this.admissionOwner.registerChild(identity, runId, request.parentRunId);
     else this.admissionOwner.registerRoot(identity, runId, treeId);
     return ledger;
@@ -2164,6 +2280,38 @@ export class Supervisor {
     // settlement without a valid count is telemetry LOSS (the source faults and admission
     // closes until verified recovery); an unmetered route keeps zero spend, never a fault.
     this.metering.account(ledger, runId, opId, usage, (fields) => this.mintUsageReading(fields));
+  }
+
+  private bindMetering(state: RunState, opId: string, driver: AgentDriver, cap: number | null): void {
+    const identity = state.ledger!.identity;
+    const metered = routeMetering(driver).metered;
+    writeDurableJson(path.join(state.dir, "metering", `${opId}.json`), { identity, opId, driver: driver.id,
+      driverVersion: driver.version, metered, cap });
+    this.metering.bind({ identity, runId: state.runId, opId, driver, metered, cap });
+  }
+
+  private restoreMetering(state: RunState, ledger: BudgetLedger, records: readonly JournalRecord[]): void {
+    const observations = ledger.observations();
+    const settlements = new Map(records.flatMap((row) => row.kind === "settle" && !("format" in row) ? [[row.opId, row]] : []));
+    for (const dispatch of records) {
+      if (dispatch.kind !== "dispatch" || "format" in dispatch || !isRunId(dispatch.opId)) continue;
+      const saved = readJsonIfPresent<{ identity: string; opId: string; driver: string; driverVersion: string;
+        cap: number | null; metered: boolean }>(path.join(state.dir, "metering", `${dispatch.opId}.json`));
+      const driver = this.opts.drivers[dispatch.driver];
+      if (!saved || saved.identity !== ledger.identity || saved.opId !== dispatch.opId ||
+          saved.driver !== dispatch.driver || saved.driverVersion !== dispatch.driverVersion ||
+          driver?.version !== dispatch.driverVersion) continue;
+      const fault = observations.findLast((event) => (event.kind === "telemetry-fault" || event.kind === "telemetry-recovered") &&
+        event.source === dispatch.opId);
+      const accounted = observations.some((event) => (event.kind === "debit" || event.kind === "telemetry-recovered") &&
+        event.source === dispatch.opId);
+      this.metering.bind({ identity: ledger.identity, runId: state.runId, opId: dispatch.opId, driver, cap: saved.cap,
+        metered: saved.metered, accounted, ...(fault?.kind === "telemetry-fault" ? { faultId: fault.faultId } : {}) });
+      const settled = settlements.get(dispatch.opId);
+      if (settled?.sideEffect === "pending") this.metering.holdForInspection(dispatch.opId);
+      if (!fault && !accounted && settled) this.chargeUsage(ledger, state.runId, dispatch.opId, settled.usage);
+      if (!fault && !accounted && !settled && saved.metered) this.metering.timedOut(ledger, dispatch.opId);
+    }
   }
 
   /**
@@ -2245,16 +2393,19 @@ export class Supervisor {
     req: DispatchRequest,
     nextPosition: () => number,
     late?: Promise<Settlement>,
-  ): Promise<void> {
+    revokeCredential?: () => void,
+  ): Promise<boolean> {
     // A fenced-capture writer: under its commit-journal run lock, CLOSE the attempt
     // (revocation + owning-driver cancellation request + pending settlement, fsynced)
     // BEFORE the call resolves, so steps 2-4 of section 7.3 can never publish any
     // effect of it; its checkout is tainted and its reservation retained (spec 6.6).
     const writer = this.writerDeadlines.isWriter(req.opId);
     if (writer) {
-      await this.writerDeadlines.revoke(req.opId, "timeout", state.worktree);
+      const decision = await this.writerDeadlines.revoke(req.opId, "timeout", state.worktree);
+      if (!decision.revoked) return false;
       if (state.ledger) this.metering.holdForInspection(req.opId);
     }
+    revokeCredential?.();
     const failure = makeErrorEnvelope({
       code: "deadline-exceeded",
       message: `the step deadline of ${req.timeoutMs} ms expired; the call resolves to null`,
@@ -2274,15 +2425,10 @@ export class Supervisor {
     late?.then((settlement) => this.onLateSettlement(state, req.opId, settlement), () => undefined);
     // The cancellation REQUEST is recorded immediately; it reaches the owning driver.
     state.observed.cancellations.set(req.opId, "requested");
-    try {
-      const cancel = await driver.cancel(req.opId);
+    void Promise.resolve().then(() => driver.cancel(req.opId)).then((cancel) => {
       if (cancel.cancelled === "confirmed") state.observed.cancellations.set(req.opId, "confirmed");
-    } catch {
-      /* a cancellation that could not be delivered stays an unconfirmed request */
-    }
-    // Only an independent fence witness lets the closed writer proceed to inspection
-    // now (a confirmed process exit); otherwise its effect stays pending and fenced.
-    if (writer) await this.writerDeadlines.reconcile(req.opId);
+    }).catch(() => undefined).then(() => writer ? this.writerDeadlines.reconcile(req.opId) : undefined).catch(() => undefined);
+    return true;
   }
 
   /**
@@ -2293,6 +2439,7 @@ export class Supervisor {
    * settled, cached, promoted or merged.
    */
   private async onLateSettlement(state: RunState, opId: string, settlement: Settlement): Promise<void> {
+    if (settlement.opId !== opId) return;
     try {
       if (this.writerDeadlines.isWriter(opId)) {
         await this.writerDeadlines.refuseLate(opId, settlement);
@@ -2341,6 +2488,7 @@ export class Supervisor {
     schema: Record<string, unknown> | boolean | undefined,
     nextPosition: () => number,
   ): Promise<AgentReply> {
+    if (state.ledger && settlement.opId === req.opId) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
     // The worker's needs-input message may carry a credential (its own, a seeded
     // secret, or a capability it observed). Project it through the configured redactor
     // BEFORE it becomes the pending question — which is journaled (the pending/decision
@@ -2434,6 +2582,15 @@ export class Supervisor {
         "inspect the operation and its checker evidence before continuing");
     }
 
+    if (state.ledger) {
+      this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
+      if (state.ledger.capOverrun({ runId: state.runId, opId: settlement.opId })) {
+        const failure = makeErrorEnvelope({ code: "output-cap-overrun", message: "The route exceeded its admitted output cap.",
+          remediation: "Select a route that enforces the admitted cap.", retriable: false });
+        this.writeSettleFailure(state, settlement, failure, nextPosition());
+        return { ok: false };
+      }
+    }
     if (settlement.outcome === "value") {
       const evidence = state.project(settlement.value ?? null, "journal");
       if (evidence.kind !== "admitted") throw controlError("projection-failed", "Unsafe worker evidence", "inspect the step");
@@ -2485,12 +2642,6 @@ export class Supervisor {
         ...(settlement.resultToolReceipt ? { resultToolReceipt: settlement.resultToolReceipt } : {}),
       } as JournalRecord;
       state.journal.appendSync(record);
-      // Charge the worker's observed cumulative output-token usage to the shared-turn
-      // ledger once (spec 6.3/6.4), AFTER the settle is durable. Only a LIVE dispatch
-      // reaches settle, so a replayed cached settle never re-charges; a driver with no
-      // numeric token meter charges nothing. Recorded as an ordered debit in the budget
-      // journal so replay reproduces the exact spend without double-charging.
-      if (state.ledger) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
       return { ok: true, value };
     }
 
@@ -2512,6 +2663,10 @@ export class Supervisor {
   /** The tagged commit journal for one fenced-capture writer op (separate from the legacy run journal). */
   private commitJournalPath(runId: string, opId: string): string {
     return path.join(runDir(this.opts.workRoot, runId), "commits", opId, "journal.jsonl");
+  }
+
+  private writerRedactor(state: RunState): Redactor {
+    return createRedactor({ secrets: [...(this.opts.credentialSeeds ?? []), ...state.secrets, ...this.credentials.liveBearers()] });
   }
 
   /**
@@ -2587,8 +2742,10 @@ export class Supervisor {
       refuse(`the writer ${callIdentity} has an invalid pinned checker identity`);
     }
     const checker: CheckerIdentity = { id: c["id"] as string, revision: c["revision"] as number, digest: c["digest"] as string };
-    const structured = "schema" in call.opts && call.opts["schema"] !== undefined;
-    return { permitted, checker, structured };
+    if (!this.opts.checkerRunner?.admitsPin?.(checker, permitted.map((change) => change.path))) {
+      refuse(`the writer ${callIdentity} requires a runnable pinned checker`);
+    }
+    return { permitted, checker, outputSource: "text" };
   }
 
   /**
@@ -2611,7 +2768,7 @@ export class Supervisor {
     // (spec 4.3, 6.6): capture, verification and publication must finish before it, and a
     // timeout revocation is recorded only once it has passed. Otherwise a long window.
     const deadlineAt = Date.now() + (input.timeoutMs ?? 6 * 60 * 60 * 1000);
-    const outputSource: "text" | "native" = write.structured ? "native" : "text";
+    const outputSource = write.outputSource;
     const commitJournalPath = this.commitJournalPath(runId, opId);
     // The commit journal self-locks its own subdirectory (the SQLite run lock), so the
     // directory must exist before the first append acquires that lock.
@@ -2630,7 +2787,7 @@ export class Supervisor {
       format: "afw-journal/phase-1", kind: "dispatch", runId, opId, attemptId,
       callIdentity: logicalCallIdentity(position), effectIdentity: effectIdentity(runId, position, 0),
       driver: driver.id, driverVersion: driver.version, route: "local", model: input.model, effort: input.effort, prompt: input.prompt,
-      options: write.structured ? { schema: true } : {}, attachments: [],
+      options: write.schema === undefined ? {} : { schema: write.schema }, attachments: [],
       worktree: { path: worktree.path, owner: runId, baseCommit: base }, resolvedGrant: stepGrant,
       outputSource, deadlineAt, admissionOrder: 0, inputDigest: "",
       assignment: { runId, opId, attemptId, branch, expectedBase: base, permitted, checker, inputDigest: "", deadlineAt },
@@ -2643,7 +2800,7 @@ export class Supervisor {
     // runner (GATE-2/GATE-3); offline the injected commit-service factory supplies its
     // own deterministic witness, so an unestablished run passes `undefined` and a real
     // (unfenced) service would stay `pending` rather than ever fabricate a fence.
-    return { journal, repository, assignment, fenceSource: undefined, outputSource };
+    return { journal, repository, assignment, fenceSource: this.opts.writerFence?.(assignment), outputSource };
   }
 
   /**
@@ -2664,28 +2821,41 @@ export class Supervisor {
    * journal refuses publication of the closed attempt; a settlement of a revoked attempt
    * is then refused (recorded as a late refusal) and resolves to null, never cached.
    */
-  private async settleFencedWriter(
-    state: RunState,
-    settlement: Settlement,
+  private async dispatchFencedWriter(
+    state: RunState, driver: AgentDriver, req: DispatchRequest, timeoutMs: number | undefined,
     schema: Record<string, unknown> | boolean | undefined,
     nextPosition: () => number,
     ctx: EffectDispatch,
+    revokeCredential: () => void,
   ): Promise<AgentReply> {
     const writer = ctx.writer!;
-    if (this.writerDeadlines.isRevoked(ctx.opId)) return await this.refuseRevokedWriter(state, settlement, nextPosition, writer);
-    let positioned = false;
-    try {
-      return await this.settleFencedWriterSteps(state, settlement, schema, () => {
-        positioned = true;
-        return nextPosition();
-      }, ctx);
-    } catch (err) {
-      // A revocation that won the lock mid-settlement closes the attempt: refuse it
-      // (nothing was settled, published or cached) rather than surface a raw failure.
-      if (!positioned && !(err instanceof InjectedFault) && this.writerDeadlines.isRevoked(ctx.opId)) {
-        return await this.refuseRevokedWriter(state, settlement, nextPosition, writer);
+    const worker = driver.dispatch(req);
+    let timeoutDecision: Promise<boolean> | undefined;
+    const timeOut = () => timeoutDecision ??= this.onDeadline(state, driver, req, nextPosition, worker, revokeCredential);
+    const deadline = Promise.withResolvers<AgentReply>();
+    const cancelTimer = timeoutMs === undefined ? undefined : (this.opts.timer ?? realDeadlineTimer)(timeoutMs, () => {
+      void timeOut().then((revoked) => { if (revoked) deadline.resolve({ ok: false }); }, deadline.reject);
+    });
+    const work = (async (): Promise<AgentReply> => {
+      let settlement: Settlement | undefined;
+      try {
+        settlement = await worker;
+        if (timeoutDecision && await timeoutDecision) return { ok: false };
+        if (this.writerDeadlines.isRevoked(ctx.opId)) return this.refuseRevokedWriter(state, settlement, nextPosition, writer);
+        return await this.settleFencedWriterSteps(state, settlement, schema, nextPosition, ctx);
+      } catch (error) {
+        if (error instanceof InjectedFault) throw error;
+        if (timeoutDecision || (timeoutMs !== undefined && Date.now() >= writer.assignment.deadlineAt)) {
+          if (await timeOut()) return { ok: false };
+        }
+        if (settlement && this.writerDeadlines.isRevoked(ctx.opId)) return this.refuseRevokedWriter(state, settlement, nextPosition, writer);
+        throw error;
       }
-      throw err;
+    })();
+    try {
+      return await Promise.race([work, deadline.promise]);
+    } finally {
+      cancelTimer?.();
     }
   }
 
@@ -2701,6 +2871,13 @@ export class Supervisor {
     if (settlement.opId !== ctx.opId) {
       throw controlError("effect-unverified", "the worker did not return a settlement for the dispatched writer operation",
         "inspect the operation and its checker evidence before continuing");
+    }
+    if (state.ledger) {
+      this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
+      if (state.ledger.capOverrun({ runId: state.runId, opId: settlement.opId })) {
+        throw controlError("effect-unverified", "The writer exceeded its admitted output cap.",
+          "Select a route that enforces the admitted cap.");
+      }
     }
     // A worker failure never publishes an effect; settle it as a failure (ref at base).
     if (settlement.outcome !== "value") {
@@ -2723,7 +2900,14 @@ export class Supervisor {
       }
       value = validation.value;
     }
-    const payload: ValidatedPayload = { value: value as never, digest: commitDigest(value) };
+    const valueDigest = commitDigest(value);
+    const toolReceipt = writer.outputSource === "result-tool" ? settlement.resultToolReceipt : undefined;
+    if (settlement.outputSource !== writer.outputSource || (writer.outputSource === "result-tool" &&
+        (toolReceipt?.attemptId !== writer.assignment.attemptId || toolReceipt.outputDigest !== valueDigest.slice(8)))) {
+      throw controlError("effect-unverified", "The writer reply differs from the admitted output rung or its accepted receipt.",
+        "Inspect the writer transport and submission evidence.");
+    }
+    const payload: ValidatedPayload = { value: value as never, digest: valueDigest, ...(toolReceipt ? { resultToolReceipt: toolReceipt } : {}) };
     const service = this.commitServiceFor(writer.journal, writer.repository, writer.fenceSource);
     const completion: WriterCompletion = {
       reportedEffect: settlement.sideEffect === "written" ? "written" : "none",
@@ -2736,14 +2920,16 @@ export class Supervisor {
     const captured = await service.captureCandidate(writer.assignment, payload, completion);
     if ("state" in captured) {
       if (captured.state === "unchanged") {
+        if (state.ledger) this.metering.releaseReservation(state.ledger, settlement.opId);
         // The trusted inspection found no change: settle success with no effect, never
         // a ref move — even if the worker claimed it wrote (F49 clean control).
         const record: JournalRecord = {
           kind: "settle", opId: settlement.opId, value: value as never, usage: settlement.usage,
           sideEffect: "none", outputSource: writer.outputSource, settlementOrder: nextPosition(),
+          ...(settlement.nativeSessionId ? { nativeSessionId: settlement.nativeSessionId } : {}),
+          ...(toolReceipt ? { resultToolReceipt: toolReceipt } : {}),
         } as JournalRecord;
         state.journal.appendSync(record);
-        if (state.ledger) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
         return { ok: true, value };
       }
       // A still-fenced (pending) or scope-denied candidate fails the op CLOSED; the ref
@@ -2762,20 +2948,22 @@ export class Supervisor {
     }
 
     // Step 4: CAS-advance the assigned ref from base to the receipt's exact commit id.
-    const published = await service.publish(verdict.receipt);
+    let published = await service.publish(verdict.receipt);
+    if (!published.published) published = await this.writerDeadlines.recoverAppliedPublication(ctx.opId, verdict.receipt) ?? published;
     if (!published.published) {
       throw controlError("effect-unverified", `the verified candidate could not be published: ${published.reason}`,
         "the assigned ref stays at base; only a verified publication is eligible for a merge");
     }
+    if (state.ledger) this.metering.releaseReservation(state.ledger, settlement.opId);
 
     const record: JournalRecord = {
       kind: "settle", opId: settlement.opId, value: value as never, usage: settlement.usage,
       sideEffect: "written", outputSource: writer.outputSource, settlementOrder: nextPosition(),
       branch: writer.assignment.branch, commit: captured.candidateId,
       ...(settlement.nativeSessionId ? { nativeSessionId: settlement.nativeSessionId } : {}),
+      ...(toolReceipt ? { resultToolReceipt: toolReceipt } : {}),
     } as JournalRecord;
     state.journal.appendSync(record);
-    if (state.ledger) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
     return { ok: true, value };
   }
 
@@ -2822,6 +3010,7 @@ export class Supervisor {
     failure: ErrorEnvelope,
     settlementOrder: number,
   ): void {
+    if (state.ledger) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
     const redactedFailure = redactEnvelope(failure, state.redact);
     const sideEffect = settlement.sideEffect === "denied" || settlement.sideEffect === "pending"
       ? settlement.sideEffect : "none";
@@ -2847,9 +3036,9 @@ export class Supervisor {
     recordedSettlementOrder: string[],
     assigned: CreatedWorktree,
     sameRun: boolean,
-    completedEffects: Set<string>,
+    completedEffects: Map<string, string>,
     redact: (value: string) => string,
-    resolvedGrant: Grant,
+    state: RunState,
   ): Promise<{ settlementCounter: number; blockedOps: string[] }> {
     type Dispatch = Extract<JournalRecord, { kind: "dispatch" }>;
     const dispatches = new Map<string, Dispatch>();
@@ -2864,18 +3053,30 @@ export class Supervisor {
     // revision back it. The op it supersedes leaves the recorded release order.
     const capabilityDigest = readJsonIfPresent<{ digest: string }>(this.capabilityPath(runId))?.digest;
     const replacements = new Map<string, writerRecovery.ReplacementRecord>();
+    const assignments = new Map<string, CreatedWorktree>();
     const blockedReasons = new Map<string, string>();
     for (const record of replay.records) {
       if (record.kind === "dispatch") {
-        const replacement = sameRun && record.opId !== `${runId}-${record.callIdentity}`
+        const positional = `${runId}-${record.callIdentity}`;
+        const ordinary = record.opId === positional || (record.opId.startsWith(`${positional}-g-`) &&
+          /^[0-9a-f-]{36}$/.test(record.opId.slice(positional.length + 3)));
+        const replacement = sameRun && !ordinary && isRunId(record.opId)
           ? writerRecovery.approvedReplacementFor(runDir(this.opts.workRoot, runId), {
               runId, opId: record.opId, callIdentity: record.callIdentity, checkout: record.worktree?.path,
               baseCommit: record.worktree?.baseCommit, owner: record.worktree?.owner, capabilityDigest,
             })
           : undefined;
         if (replacement) replacements.set(record.opId, replacement);
-        const binding = replacement?.worktree.binding ?? assigned.binding;
-        if (sameRun && ((!replacement && record.opId !== `${runId}-${record.callIdentity}`) ||
+        const recordedBranch = (record.options as Record<string, unknown>)[WRITER_BRANCH_OPTION];
+        const task = writerTask(record.opId);
+        const privateWriter = recordedBranch === `afw/${runId}/${task}` && record.worktree && {
+          branch: recordedBranch, repository: assigned.repository,
+          binding: { ...assigned.binding, path: path.join(path.dirname(assigned.binding.path), task) },
+        };
+        const assignment = replacement?.worktree ?? (privateWriter || assigned);
+        assignments.set(record.opId, assignment);
+        const binding = assignment.binding;
+        if (sameRun && ((!replacement && !ordinary) ||
             !/^call-[0-9]+$/.test(record.callIdentity) || record.worktree?.owner !== runId ||
             record.worktree.path !== binding.path || record.worktree.baseCommit !== binding.baseCommit)) {
           blocked.add(record.opId);
@@ -2892,32 +3093,10 @@ export class Supervisor {
         blockedReasons.set(record.opId, record.reason);
       }
     }
-    const superseded = new Set([...replacements.values()].map((r) => r.supersedes.opId));
-
     for (const [opId, dispatch] of dispatches) {
       if (blocked.has(opId)) continue;
       const schema = (dispatch.options as { schema?: Record<string, unknown> | boolean } | undefined)?.schema;
-      // The recorded dispatch persists its grant-bound input identity (spec 6.1),
-      // computed at dispatch time under the ORIGINAL effective step grant. Use that
-      // RECORDED digest as the cached entry's hash — never recompute it under the
-      // current (possibly narrowed) run grant. The live resumed dispatch recomputes
-      // its hash under the CURRENT grant, so a position whose step grant narrowed at
-      // resume diverges from the recorded identity (cache miss → re-dispatch, and the
-      // strict prefix invalidates its suffix), while an unchanged position matches
-      // and is a cache hit. A legacy record lacking the digest (e.g. a hand-built or
-      // pre-Phase-1 journal) falls back to re-deriving the identity, but never under a
-      // grant broader than the run's current authority (spec 6.1: never reuse an
-      // absent legacy grant as evidence for a cache read — the fallback uses the
-      // current run grant, so it cannot over-admit a narrowed resume).
-      const recordedDigest = (dispatch as { inputDigest?: string }).inputDigest;
-      const stepGrant = this.resolveStepGrant(resolvedGrant, (dispatch.options as { permissions?: unknown } | undefined)?.permissions);
-      const inputsHash = recordedDigest ?? sha256(JSON.stringify({
-        prompt: dispatch.prompt, model: dispatch.model, effort: dispatch.effort,
-        schema: schema ?? null, options: dispatch.options, driver: dispatch.driver,
-        driverVersion: dispatch.driverVersion, worktreeBase: dispatch.worktree?.baseCommit,
-        grant: grantCanonicalString(stepGrant),
-      }));
-      const normal = settled.get(opId);
+      let normal = settled.get(opId);
       const prior = done.get(opId);
       // A fenced checkout-only writer reconciles from its tagged commit journal per the
       // spec 7.3 recovery table (never the Phase-0 worker receipt, never a redispatch):
@@ -2925,8 +3104,58 @@ export class Supervisor {
       // once; a settled written effect is reused only after its receipt, publication and
       // exact ref are revalidated; anything insufficient or mismatched blocks.
       if (sameRun && !prior) {
+        const assignment = assignments.get(opId) ?? assigned;
+        const commitPath = this.commitJournalPath(runId, opId);
+        if (existsSync(commitPath)) {
+          try {
+            const tagged = new Journal(commitPath, this.repoDir(), undefined, state.redactor);
+            const rows = tagged.readAll();
+            const bound = rows.find((row) => row.kind === "dispatch" && "format" in row);
+            const revoked = rows.find((row) => row.kind === "revocation");
+            if (revoked?.kind === "revocation" && bound?.kind === "dispatch" && "format" in bound && bound.assignment) {
+              if (bound.runId !== runId || bound.opId !== opId || bound.driver !== dispatch.driver ||
+                  bound.driverVersion !== dispatch.driverVersion || bound.prompt !== dispatch.prompt ||
+                  bound.worktree.path !== assignment.binding.path || bound.worktree.owner !== runId ||
+                  bound.worktree.baseCommit !== assignment.binding.baseCommit || bound.assignment.branch !== assignment.branch) {
+                throw new Error("The revoked checkout does not match the durable dispatch");
+              }
+              const writer: WriterBinding = { journal: tagged, repository: this.repoDir(), assignment: bound.assignment,
+                fenceSource: this.opts.writerFence?.(bound.assignment), outputSource: bound.outputSource };
+              this.writerDeadlines.restoreRevocation({ runId, opId, driverId: bound.driver, binding: writer,
+                checkout: bound.worktree.path, grant: bound.resolvedGrant }, revoked.cause, state.worktree,
+                () => state.scheduler.restoreHeldSlot());
+              if (!normal) {
+                const position = settlementCounter++;
+                const failure = makeErrorEnvelope({ code: revoked.cause === "timeout" ? "deadline-exceeded" : "run-stopped",
+                  message: "The writer was revoked before its result was released.", remediation: "Await a verified writer fence.", retriable: true });
+                normal = { kind: "settle", opId, usage: {}, failure, sideEffect: "pending", outputSource: writer.outputSource,
+                  settlementOrder: position };
+                journal.appendSync(normal);
+                order.set(opId, position);
+              }
+            }
+          } catch (error) {
+            if (error instanceof InjectedFault) throw error;
+            blocked.add(opId);
+            if (!blockedReasons.has(opId)) {
+              const reason = redact(`The writer journal could not restore its ownership: ${String(error)}`);
+              journal.appendSync({ kind: "reconcile", opId, resolution: "blocked", reason });
+              blockedReasons.set(opId, reason);
+            }
+            continue;
+          }
+        }
+        if (!existsSync(commitPath) && (this.opts.drivers[dispatch.driver]?.requiresFencedCapture ||
+            Object.hasOwn(dispatch.options, WRITER_BRANCH_OPTION))) {
+          blocked.add(opId);
+          continue;
+        }
+        if (normal?.sideEffect === "pending" && !this.writerDeadlines.isRevoked(opId)) {
+          blocked.add(opId);
+          continue;
+        }
         const fenced = await this.reconcileFencedOp(runId, opId, dispatch, normal,
-          replacements.get(opId)?.worktree ?? assigned);
+          assignment);
         if (fenced.kind === "blocked") {
           blocked.add(opId);
           // One recorded reconciliation outcome: a repeat resume observes it, never re-appends it.
@@ -2945,17 +3174,19 @@ export class Supervisor {
               kind: "settle", opId, value: fenced.value as never, usage: {}, sideEffect: "written",
               outputSource: fenced.outputSource, settlementOrder: position,
               branch: fenced.publication.branch, commit: fenced.publication.candidateId,
+              ...(fenced.resultToolReceipt ? { resultToolReceipt: fenced.resultToolReceipt } : {}),
             } as JournalRecord);
             order.set(opId, position);
           }
-          completedEffects.add(opId);
+          completedEffects.set(dispatch.callIdentity, opId);
           if (this.opts.drivers[dispatch.driver]?.version !== dispatch.driverVersion) blocked.add(opId);
-          cache.set(dispatch.callIdentity, { inputsHash, outcome: "value", value: fenced.value });
+          cache.set(dispatch.callIdentity, { dispatch, outcome: "value", value: fenced.value });
           continue;
         }
       }
-      if (normal && !prior && (!sameRun || normal.sideEffect !== "written")) {
-        cache.set(dispatch.callIdentity, { inputsHash, outcome: normal.failure ? "failure" : "value", value: normal.value });
+      if (normal && !prior && normal.sideEffect !== "written") {
+        if (replacements.has(opId)) continue;
+        cache.set(dispatch.callIdentity, { dispatch, outcome: normal.failure ? "failure" : "value", value: normal.value });
         continue;
       }
       if (!sameRun) {
@@ -3001,13 +3232,13 @@ export class Supervisor {
         });
         order.set(opId, position);
       }
-      completedEffects.add(opId);
+      completedEffects.set(dispatch.callIdentity, opId);
       if (this.opts.drivers[dispatch.driver]?.version !== dispatch.driverVersion) blocked.add(opId);
-      cache.set(dispatch.callIdentity, { inputsHash, outcome: "value", value: receipt.value });
+      cache.set(dispatch.callIdentity, { dispatch, outcome: "value", value: receipt.value });
     }
     for (const [opId] of [...order].sort((a, b) => a[1] - b[1])) {
       const dispatch = dispatches.get(opId);
-      if (dispatch && !superseded.has(opId)) recordedSettlementOrder.push(dispatch.callIdentity);
+      if (dispatch && cache.get(dispatch.callIdentity)?.dispatch.opId === opId) recordedSettlementOrder.push(dispatch.callIdentity);
     }
     return { settlementCounter, blockedOps: [...blocked] };
   }
@@ -3029,7 +3260,7 @@ export class Supervisor {
     assignment: CreatedWorktree,
   ): Promise<writerRecovery.WriterReconciliation> {
     const repository = this.repoDir();
-    const view = settled as { sideEffect: string; value?: unknown; failure?: unknown; branch?: string; commit?: string } | undefined;
+    const view = settled as writerRecovery.LegacySettleView | undefined;
     return writerRecovery.reconcileFencedWriter({
       journalPath: this.commitJournalPath(runId, opId),
       repository,
@@ -3045,6 +3276,7 @@ export class Supervisor {
             ...(view.failure !== undefined ? { failure: view.failure } : {}),
             ...(view.branch !== undefined ? { branch: view.branch } : {}),
             ...(view.commit !== undefined ? { commit: view.commit } : {}),
+            ...(view.resultToolReceipt !== undefined ? { resultToolReceipt: view.resultToolReceipt } : {}),
           }
         : undefined,
       verify: (journal, a, candidate) => this.commitServiceFor(journal, repository, undefined).verifyCandidate(a, candidate),
@@ -3067,8 +3299,8 @@ export class Supervisor {
     | { kind: "pending"; opId: string; gateId: string }
     | { kind: "denied"; opId: string }
   > {
-    const supersededCommit =
-      writerRecovery.publishedCommitOf(this.commitJournalPath(state.runId, input.opId), this.repoDir(), state.redactor) ?? null;
+    const supersededCommit = writerRecovery.publishedCommitOf(this.commitJournalPath(state.runId, input.opId), this.repoDir(), state.redactor);
+    if (!supersededCommit) return { kind: "denied", opId: input.opId };
     const intent: writerRecovery.ReplacementIntent = {
       runId: state.runId, callIdentity: input.callIdentity,
       supersedes: { opId: input.opId, commit: supersededCommit },
@@ -3155,9 +3387,15 @@ export class Supervisor {
     state.observed.activeOps.set(r.opId, { driver, driverId: driver.id, model: ctx.model, effort: ctx.effort });
     state.observed.lastResolved = { driverId: driver.id, model: ctx.model, effort: ctx.effort };
     try {
+      if (ctx.scheduler.isAborted(ctx.treeId)) throw new SchedulerAborted(ctx.treeId);
+      if (state.ledger) {
+        this.bindMetering(state, r.opId, driver, req.outputCap ?? null);
+        this.metering.holdForInspection(r.opId);
+      }
       state.journal.appendSync({
         kind: "dispatch", opId: r.opId, callIdentity: ctx.callIdentity, driver: driver.id, driverVersion: driver.version,
-        model: ctx.model, effort: ctx.effort, prompt: ctx.req.prompt, options: ctx.req.options as Record<string, never>,
+        model: ctx.model, effort: ctx.effort, prompt: ctx.req.prompt,
+        options: { ...replayOptions(ctx.req.options), [WRITER_BRANCH_OPTION]: created.branch },
         attachments: [], worktree: { path: created.binding.path, baseCommit: created.binding.baseCommit, owner: created.binding.owner },
         inputDigest: ctx.inputsHash,
       } as JournalRecord);
@@ -3165,29 +3403,19 @@ export class Supervisor {
         runId: state.runId, opId: r.opId, attemptId, driver, stepGrant: ctx.stepGrant,
         prompt: ctx.req.prompt, model: ctx.model, effort: ctx.effort, write: ctx.write,
         worktree: created.binding, branch: created.branch, repository: this.repoDir(),
-        position: ctx.position, redactor: state.redactor, ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+        position: ctx.position, redactor: this.writerRedactor(state), ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
       });
       // The replacement attempt joins the same deadline/stop lifecycle as any live writer.
       this.writerDeadlines.register({ runId: state.runId, opId: r.opId, driverId: driver.id, binding: writer,
         checkout: created.binding.path, grant: ctx.stepGrant });
-      const raced = ctx.timeoutMs === undefined
-        ? { kind: "settled" as const, settlement: await driver.dispatch(req) }
-        : await this.raceDeadline(driver, req, ctx.timeoutMs);
-      if (raced.kind === "error") throw raced.error;
-      if (raced.kind === "timeout") {
-        await this.onDeadline(state, driver, req, ctx.nextPosition, raced.late);
-        return { ok: false };
-      }
-      if (this.writerDeadlines.isRevoked(r.opId)) {
-        return await this.refuseRevokedWriter(state, raced.settlement, ctx.nextPosition, writer);
-      }
-      return await this.settleFencedWriter(state, raced.settlement, ctx.schema, ctx.nextPosition, {
+      return await this.dispatchFencedWriter(state, driver, req, ctx.timeoutMs, ctx.schema, ctx.nextPosition, {
         request: ctx.request, callIdentity: ctx.callIdentity, opId: r.opId, branch: created.branch, writer,
-      });
+      }, () => this.credentials.revokeChildCredential(credential.digest));
     } finally {
       state.observed.activeOps.delete(r.opId);
       this.credentials.revokeChildCredential(credential.digest);
       state.attemptCredentials.delete(credential.digest);
+      if (state.ledger) this.metering.timedOut(state.ledger, r.opId);
       if (!this.writerDeadlines.holdSlot(r.opId, release)) release();
     }
   }
@@ -3325,7 +3553,7 @@ export class Supervisor {
       entrypoint: report.entrypoint,
       tasks,
       stagesRemaining: 0,
-      budget: null,
+      budget: report.budget ?? null,
       worktrees: [report.worktree.path],
       blockedCount: report.blockedOps?.length ?? 0,
     });
@@ -3367,7 +3595,7 @@ export class Supervisor {
       stagesRemaining: 0,
       // #3: show the shared-turn budget balance on the card (non-recording snapshot),
       // so the same balance scripts see is visible to a watcher; null for an unbudgeted run.
-      budget: state.ledger ? (state.ledger.snapshot() as unknown as Record<string, unknown>) : null,
+      budget: state.ledger ? this.budgetReport(state.ledger) : null,
       worktrees: [state.worktree.path],
       blockedCount: o.blockedOps.length,
       ...(pendingItem ? { pendingItem } : {}),
@@ -3397,6 +3625,7 @@ export class Supervisor {
     // children — so a child driver always sees cancellation and a stalled op never
     // blocks the next request.
     const treeRuns = [...this.runs.values()].filter((run) => run.treeId === state.treeId);
+    const hadRunningWork = treeRuns.some((run) => run.observed.phase === "running");
     for (const run of treeRuns) run.scheduler.abort(run.treeId);
 
     // Revoke every live per-attempt child credential across the tree (B6): a stopped
@@ -3429,9 +3658,11 @@ export class Supervisor {
         const closed = this.writerDeadlines.isWriter(opId)
           ? this.writerDeadlines.revoke(opId, "stop", run.worktree).then((outcome) => {
               if (outcome.revoked && run.ledger) this.metering.holdForInspection(opId);
-            }).catch(() => undefined)
-          : Promise.resolve();
-        pending.push({ run, opId, result: closed.then(() => active.driver.cancel(opId)).catch(() => ({ cancelled: "unknown" })) });
+              return outcome.revoked;
+            })
+          : Promise.resolve(true);
+        pending.push({ run, opId, result: closed.then((cancel) => cancel
+          ? active.driver.cancel(opId).catch(() => ({ cancelled: "unknown" })) : { cancelled: "settled" }) });
       }
     }
     const outcomes = await Promise.all(pending.map(async (entry) => ({ ...entry, cancelled: (await entry.result).cancelled })));
@@ -3446,7 +3677,7 @@ export class Supervisor {
     }
     // A stop that settled a suspended wait or delivered a cancellation is a real stop,
     // even if no driver reported a confirmed/best-effort termination synchronously.
-    if (settledWaits > 0 || outcomes.length > 0) stopped = true;
+    if (settledWaits > 0 || outcomes.length > 0 || hadRunningWork) stopped = true;
     return { stopped };
   }
 
@@ -4006,6 +4237,7 @@ export class Supervisor {
       meta: info.meta,
       precedence: info.precedence,
       worktree: state.worktree,
+      ...(state.ledger ? { budget: this.budgetReport(state.ledger) } : {}),
       blockedOps: [...state.observed.blockedOps],
       ...(value !== undefined ? { value } : {}),
       ...(info.error ? { error: info.error } : {}),
@@ -4015,9 +4247,17 @@ export class Supervisor {
 
   private async cleanupWorktree(state: RunState): Promise<void> {
     // Remove the worktree only when it is verified clean (never force-remove dirty).
-    if (existsSync(state.worktree.path)) await this.worktrees.remove(this.repoDir(), state.worktree.path);
+    if (existsSync(state.worktree.path) && !this.writerDeadlines.isPendingCheckout(state.runId, state.worktree.path)) {
+      await this.worktrees.remove(this.repoDir(), state.worktree.path);
+    }
+    await this.writerDeadlines.cleanupSettled(state.runId, state.worktree.path);
     // Likewise any clean fresh checkout cut after a revoked writer tainted the run's.
     await this.writerDeadlines.cleanupFresh(state.runId, (checkout) => this.worktrees.remove(this.repoDir(), checkout));
+  }
+
+  private budgetReport(ledger: BudgetLedger): NonNullable<DurableReport["budget"]> {
+    const budget = ledger.snapshot();
+    return { ...budget, remaining: budget.total === null ? null : Math.max(0, budget.total - budget.spent) };
   }
 
   /** The bound worktree for a run (for tests / the worktree lane). */
@@ -4046,6 +4286,7 @@ interface DurableReport {
   readonly meta: unknown;
   readonly precedence: Record<string, ResolvedModelEffort>;
   readonly worktree: WorktreeBinding;
+  readonly budget?: ReturnType<BudgetLedger["snapshot"]> & { readonly remaining: number | null };
   readonly blockedOps?: string[];
   /** The inspected terminal value (completed runs), so a terminal read survives restart. */
   readonly value?: unknown;

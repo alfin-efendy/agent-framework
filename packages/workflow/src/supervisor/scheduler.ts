@@ -133,6 +133,14 @@ export class Scheduler {
     return this.aborted.has(treeId);
   }
 
+  /** Reclaim capacity still occupied by a durably revoked, unfenced attempt. */
+  restoreHeldSlot(): () => void {
+    this.available--;
+    this.held++;
+    this.peak = Math.max(this.peak, this.held);
+    return this.makeRelease();
+  }
+
   /** The number of slots currently held (in-flight dispatches). */
   inFlight(): number {
     return this.held;

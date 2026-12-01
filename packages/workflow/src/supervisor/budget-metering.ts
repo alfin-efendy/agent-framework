@@ -146,24 +146,15 @@ function validCount(value: unknown): value is number {
  */
 export class BudgetMetering {
   private readonly ops = new Map<string, OpMetering>();
-  private readonly admittedCaps = new Map<string, { readonly route: string | undefined; readonly cap: number }>();
-
-  /** Record a per-call cap the ledger admitted (and against which route) before dispatch. */
-  recordAdmittedCap(opId: string, route: string | undefined, cap: number): void {
-    this.admittedCaps.set(opId, { route, cap });
-  }
-
-  /** The per-call cap admitted for an operation, if any (the dispatch puts it on the wire). */
-  admittedCap(opId: string): { readonly route: string | undefined; readonly cap: number } | undefined {
-    return this.admittedCaps.get(opId);
-  }
 
   /** Bind a live dispatch to its owning route and admitted cap (before the driver is called). */
-  bind(input: { identity: string; runId: string; opId: string; driver: AgentDriver; cap: number | null }): void {
+  bind(input: { identity: string; runId: string; opId: string; driver: AgentDriver; cap: number | null;
+    metered?: boolean; faultId?: string; accounted?: boolean }): void {
     this.ops.set(input.opId, {
       identity: input.identity, runId: input.runId, opId: input.opId, driver: input.driver,
-      metered: routeMetering(input.driver).metered, cap: input.cap,
-      recovered: false, accounted: false, releasePending: false, heldForInspection: false,
+      metered: input.metered ?? routeMetering(input.driver).metered, cap: input.cap,
+      ...(input.faultId ? { faultId: input.faultId } : {}),
+      recovered: false, accounted: input.accounted ?? false, releasePending: false, heldForInspection: false,
     });
   }
 
@@ -187,6 +178,7 @@ export class BudgetMetering {
    */
   account(ledger: BudgetLedger, runId: string, opId: string, usage: Record<string, unknown>, mint: MintUsageReading): MeteringOutcome {
     const op = this.ops.get(opId);
+    if (op?.accounted) return { kind: "unmetered" };
     const counter = usage["outputTokens"];
     if (op?.faultId && !op.recovered) {
       // A terminal settlement for an operation whose usage was already lost (a late
@@ -194,7 +186,7 @@ export class BudgetMetering {
       if (!validCount(counter)) return { kind: "telemetry-loss", faultId: op.faultId };
       return this.recoverOp(ledger, op, counter, mint);
     }
-    if (typeof counter === "number" && Number.isFinite(counter) && counter >= 0) {
+    if (validCount(counter)) {
       ledger.charge(mint({ source: opId, counter, runId, opId }));
       if (op) op.accounted = true;
       return { kind: "charged", amount: counter, released: op ? this.releaseUnused(ledger, op) : false };
@@ -202,6 +194,10 @@ export class BudgetMetering {
     if (op?.metered) {
       op.faultId = ledger.fault(opId);
       return { kind: "telemetry-loss", faultId: op.faultId };
+    }
+    if (op) {
+      op.accounted = true;
+      this.releaseUnused(ledger, op);
     }
     return { kind: "unmetered" };
   }

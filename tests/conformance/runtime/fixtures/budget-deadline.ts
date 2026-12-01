@@ -195,12 +195,13 @@ interface StandaloneCard {
   readonly mode: string;
   readonly total: number | null;
   readonly remaining: number;
+  readonly durable?: { readonly mode: string; readonly total: number | null; readonly remaining: number | null };
 }
 
 /** Drive a REAL standalone run and read the exact mode/total/remaining off its status card. */
 async function runF26Card(): Promise<StandaloneCard> {
   const hold = new HoldDriver("hold");
-  const { supervisor } = makeSupervisor("f26-card", { hold });
+  const { supervisor, workRoot } = makeSupervisor("f26-card", { hold });
   const { runId, capabilityToken, completion } = await supervisor.createDetachedRun(
     { script: "async function run(){ return await agent('p'); }", scriptId: "f26", args: null, driverId: "hold", turnIdentity: "f26-turn", budgetTotal: 100 },
     WRITE,
@@ -209,23 +210,24 @@ async function runF26Card(): Promise<StandaloneCard> {
   await hold.whenDispatched();
   for (let i = 0; i < 5000 && supervisor.activeOpIds(runId).length === 0; i++) await tick();
   const card = supervisor.status(runId, capabilityToken);
-  const snap = card.budget as { mode?: string; total?: number | null; spent?: number } | null;
-  const total = snap?.total ?? null;
-  const result: StandaloneCard = {
-    mode: snap?.mode ?? "none",
-    total,
-    remaining: typeof total === "number" ? total - (snap?.spent ?? 0) : -1,
-  };
+  const snap = card.budget as { mode?: string; total?: number | null; remaining?: number } | null;
   hold.releaseWith("done");
   await completion;
-  return result;
+  const report = JSON.parse(readFileSync(path.join(workRoot, "runs", runId, "report.json"), "utf8")) as { budget: NonNullable<StandaloneCard["durable"]> };
+  return {
+    mode: snap?.mode ?? "none",
+    total: snap?.total ?? null,
+    remaining: snap?.remaining ?? -1,
+    durable: report.budget,
+  };
 }
 
 export const f26: Fixture = defineFixture<StandaloneCard>({
   id: "F26",
   subject: "5.J",
   title: "a standalone run owns its ledger; the run report AND the status card show the EXACT standalone mode/total/remaining, never null",
-  guarantee: (e) => e.mode === "standalone" && e.total === 100 && e.remaining === 100,
+  guarantee: (e) => e.mode === "standalone" && e.total === 100 && e.remaining === 100 &&
+    e.durable?.mode === "standalone" && e.durable.total === 100 && e.durable.remaining === 100,
   // The real supervisor status card exposes the configured standalone ledger exactly.
   good: () => runF26Card(),
   // Bad: a workflow-compatible ledger reports a different mode (not standalone).
@@ -240,15 +242,9 @@ export const f26: Fixture = defineFixture<StandaloneCard>({
     assertStrictEqual(good!.mode, "standalone", "F26 the status card reports standalone mode");
     assertStrictEqual(good!.total, 100, "F26 the status card reports the exact configured total (100)");
     assertStrictEqual(good!.remaining, 100, "F26 the status card reports the exact remaining (100, nothing spent while held)");
-    // The standalone ledger's own non-recording report projection matches, with no fault.
-    const { topology, ledger } = standalone(100);
-    topology.register("root");
-    const report = ledger.report();
-    assertStrictEqual(report.mode, "standalone", "F26 the run report mode is standalone");
-    assertStrictEqual(report.total, 100, "F26 the run report total is exactly 100");
-    assertStrictEqual(report.remaining, 100, "F26 the run report remaining is exactly 100, not null");
-    assert(report.fault === undefined, "F26 no fault on a fresh ledger");
-    assertSchemaValid(ledger);
+    assertStrictEqual(good!.durable?.mode, "standalone", "F26 the durable run report mode is standalone");
+    assertStrictEqual(good!.durable?.total, 100, "F26 the durable run report total is exactly 100");
+    assertStrictEqual(good!.durable?.remaining, 100, "F26 the durable run report remaining is exactly 100");
   },
 });
 
@@ -715,7 +711,7 @@ async function runWriterFlow(label: string, mode: "best-effort" | "witnessed-exi
   const kindsAfterRun = run.commitKinds(result.runId, slowOp);
   const checkoutRetainedWhilePending = stateAfterRun === "pending" && existsSync(slowCheckout);
   const lateQuarantineBeforeExit = Object.keys(run.lateQuarantine()).length;
-  const tip = run.assignedTip(result.runId);
+  const tip = run.assignedTip(result.runId, succOp);
   // The process exits; reconcile the closed attempt (a witnessed-exit writer is already reconciled).
   run.driver.exit(slowOp);
   const reconciled = (await run.supervisor.reconcileFencedWriters(result.runId, token)).find((r) => r.opId === slowOp);
@@ -745,7 +741,7 @@ async function runWriterFlow(label: string, mode: "best-effort" | "witnessed-exi
     quarantined: quarantineCommit
       ? { "answer.txt": run.fileAt(quarantineCommit, "answer.txt"), "partial.txt": run.fileAt(quarantineCommit, "partial.txt") }
       : {},
-    tipUnchanged: run.assignedTip(result.runId) === tip,
+    tipUnchanged: run.assignedTip(result.runId, succOp) === tip,
     merged: merge.merged,
     integrationPaths: merge.merged ? run.pathsAt("integration") : [],
     slowSettle: {

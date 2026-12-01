@@ -32,6 +32,7 @@ import { SpawnGitRunner, WRITER_GRANT, type WriterRun } from "../../../fixtures/
 import {
   committedReplacementViolations,
   runCommittedReplacement,
+  settleSecondPrefixFirst,
   type CommittedReplacementEvidence,
   type ReplacementControl,
 } from "../../../fixtures/git-double/writer-replacement.ts";
@@ -54,8 +55,8 @@ function f12Driver(counterPath: string): FakeDriver {
       // The two identical 'p' prompts get DISTINCT answers by position, and the
       // second-listed (call-1) settles first (shorter delay) — so replay must release
       // them in recorded settlement order, not input order.
-      if (req.opId.endsWith("call-0")) return { kind: "value", value: "ans-0", delayMs: 25 };
-      if (req.opId.endsWith("call-1")) return { kind: "value", value: "ans-1", delayMs: 2 };
+      if (req.opId.endsWith("call-0")) return { kind: "value", value: "ans-0" };
+      if (req.opId.endsWith("call-1")) return { kind: "value", value: "ans-1" };
       if (req.prompt === "writer-v1") return { kind: "value", value: "written-v1" };
       if (req.prompt === "writer-v2") return { kind: "value", value: "written-v2" };
       if (req.prompt.startsWith("read:")) return { kind: "value", value: "read-of-" + req.prompt.slice(5) };
@@ -67,6 +68,7 @@ function f12Driver(counterPath: string): FakeDriver {
 interface ReplayEvidence {
   readonly unchangedDelta: string[];
   readonly changedDelta: string[];
+  readonly revisedAttemptsDistinct: boolean;
   readonly originalValue: unknown;
   readonly unchangedValue: unknown;
   readonly changedValue: unknown;
@@ -83,7 +85,8 @@ async function runF12(): Promise<ReplayEvidence> {
   const workRoot = freshWorkRoot("f12");
   const counterPath = path.join(workRoot, "dispatch-counter.log");
   const driver = f12Driver(counterPath);
-  const supervisor = new Supervisor({ workRoot, drivers: { fake: driver }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  settleSecondPrefixFirst(driver, workRoot);
+  const supervisor = new Supervisor({ workRoot, drivers: { fake: driver }, gitRunner: gitDouble(), hostOS: HOST_OS, maxConcurrency: 2 });
   const original = await supervisor.run(
     { script: F12_SCRIPT("writer-v1"), scriptId: "f12", args: null, driverId: "fake", callerGrant: WRITE },
     WRITE,
@@ -102,11 +105,13 @@ async function runF12(): Promise<ReplayEvidence> {
   // the unchanged prefix stays cached (0 prefix, 1 writer, 1 reader).
   const before2 = log().length;
   const changed = await supervisor.resume(runId, token, WRITE, { revisedScript: F12_SCRIPT("writer-v2") });
-  const changedDelta = log().slice(before2).map((id) => id.replace(`${runId}-`, ""));
+  const newAttempts = log().slice(before2);
+  const changedDelta = newAttempts.map((id) => id.replace(`${runId}-`, "").split("-g-")[0]!);
 
   return {
     unchangedDelta,
     changedDelta,
+    revisedAttemptsDistinct: newAttempts.every((id) => !log().slice(0, before2).includes(id)),
     originalValue: original.value,
     unchangedValue: unchanged.value,
     changedValue: changed.value,
@@ -210,6 +215,7 @@ export const f12: Fixture = defineFixture<F12Evidence>({
     assertEqual(t.unchangedValue, ["ans-0", "ans-1", "written-v1", "read-of-written-v1"], "F12 the unchanged resume returns exactly the cached values (positions preserved)");
     assert(t.unchangedReverseRelease, "F12 the two identical prefix prompts release in recorded settlement order (call-1 before call-0)");
     assertEqual(t.changedDelta, ["call-2", "call-3"], "F12 changing a text writer re-dispatches exactly the writer then the reader (0 prefix, 1 writer, 1 reader)");
+    assert(t.revisedAttemptsDistinct, "F12 each live miss receives a new operation id");
     assertEqual(t.changedValue, ["ans-0", "ans-1", "written-v2", "read-of-written-v2"], "F12 the reader sees the new writer bytes after the change");
 
     const c = good!.committed;

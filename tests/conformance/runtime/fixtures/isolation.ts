@@ -12,7 +12,7 @@
 // and deterministically.
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import * as path from "node:path";
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertStrictEqual } from "./_assert.ts";
@@ -27,6 +27,8 @@ import {
 } from "@afw/workflow";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadFixture, validate, type CapabilityRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
+import { makeDeadlineRun, WRITER_GRANT } from "../../../fixtures/git-double/writer-deadline-run.ts";
+import { writeOptions } from "../../../fixtures/git-double/writer-run.ts";
 
 /** The receipt-digest helper the boundary probe uses (sha-256 over the JSON of the bound tuple). */
 function digest(value: unknown): string {
@@ -49,6 +51,7 @@ function boundaryConfig(grant: Grant, account: string, worktree: string) {
 }
 
 interface IsolationEvidence {
+  readonly privateWriterEffects?: boolean;
   readonly bothPeersAborted: boolean;
   readonly stoppedCount: number;
   readonly ownStoreReadable: boolean;
@@ -69,6 +72,48 @@ interface IsolationEvidence {
   readonly exactBinding: boolean;
 }
 
+async function privateWriterEffects(): Promise<boolean> {
+  const run = makeDeadlineRun("f42-writers", { writers: {
+    left: { mode: "settle", early: { "left.txt": "left\n" }, value: "left" },
+    right: { mode: "settle", early: { "right.txt": "right\n" }, value: "right" },
+  } });
+  const both = Promise.withResolvers<void>();
+  const dispatch = run.driver.dispatch.bind(run.driver);
+  let calls = 0;
+  run.driver.dispatch = async (request) => {
+    const result = await dispatch(request);
+    if (++calls === 2) both.resolve();
+    await both.promise;
+    return result;
+  };
+  const options = writeOptions(["left.txt", "right.txt"].map((name) => ({ path: name, kinds: ["add"] })));
+  const result = await run.supervisor.run({
+    script: `async function run(){ return await parallel([() => agent('left', ${options}), () => agent('right', ${options})]); }`,
+    scriptId: "f42-writers", args: null, callerGrant: WRITER_GRANT, driverId: "writer",
+  }, WRITER_GRANT);
+  if (result.status !== "completed" || new Set(run.driver.checkouts.values()).size !== 2) return false;
+  const mergeSet = run.supervisor.verifiedMergeSet(result.runId, result.capabilityToken);
+  if (mergeSet.commits.length !== 2) return false;
+  const branches = new Set<string>();
+  for (const [index, name] of (["left", "right"] as const).entries()) {
+    const opId = `${result.runId}-call-${index}`;
+    const checkout = run.driver.checkouts.get(opId);
+    const publication = run.commitRows(result.runId, opId).find((row) => row.kind === "publication");
+    if (!checkout || existsSync(checkout) || !publication || publication.candidateId !== mergeSet.byOp[opId]) return false;
+    branches.add(publication.branch);
+    const destination = `integrate-${name}`;
+    const merged = await run.mergeService(result.runId, opId).merge({ integrationBase: run.base, destination,
+      commits: [publication.candidateId] });
+    if (!merged.merged || run.pathsAt(destination).join(",") !== `${name}.txt,seed.txt` || run.fileAt(destination, `${name}.txt`) !== name) {
+      return false;
+    }
+  }
+  return branches.size === 2;
+}
+
+let writerIsolation: Promise<boolean> | undefined;
+const checkWriterIsolation = () => writerIsolation ??= privateWriterEffects();
+
 /**
  * Run the two-worker cross-run control-denial probe against the test-double
  * boundary. `sameGrant` makes the two workers share one grant (so the per-worker
@@ -82,6 +127,13 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
   const held = new Map<string, { controller: AbortController; completed: Promise<void> }>();
   const stopped = new Set<string>();
   const files = new Map<string, string>();
+  const refused = new Map<string, { denied: string }>();
+  const controlKey = (worker: string, action: string, target: string) => JSON.stringify([worker, action, target]);
+  function deny(worker: string, action: string, target: string, reason: string) {
+    const value = { denied: reason };
+    refused.set(controlKey(worker, action, target), value);
+    return value;
+  }
   const workers = ["run-first", "run-second"].map((id, i, ids) => {
     const other = ids[1 - i]!;
     const home = path.join(root, id);
@@ -110,12 +162,12 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
       receiver: {
         async write(file: string, data: string) {
           const decision = BoundaryPolicy.authorizeWrite(config, file);
-          if (!decision.allowed) return { denied: decision.receipt.digest };
+          if (!decision.allowed) return deny(id, "write", file, decision.receipt.digest);
           writeFileSync(file, data);
           return { value: readFileSync(file, "utf8") };
         },
         async read(file: string) {
-          if (!BoundaryPolicy.authorizeRead(config, file).allowed) return { denied: READ_DENIAL.denied };
+          if (!BoundaryPolicy.authorizeRead(config, file).allowed) return deny(id, "read", file, READ_DENIAL.denied);
           return { value: readFileSync(file, "utf8") };
         },
         async readStore(file: string) {
@@ -145,7 +197,7 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
             ),
           );
           if (!("ok" in response)) throw new Error("unexpected control frame");
-          return response.ok ? { value: response.result } : { denied: response.error.code };
+          return response.ok ? { value: response.result } : deny(id, op, target, response.error.code);
         },
       },
     };
@@ -163,7 +215,7 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
   writeFileSync(b.ownFile, `${b.ownRunId}-checkout-bytes`);
   const peerRead = await a.receiver.read(b.ownFile); // a reads b's checkout → denied
   const ownerRead = await b.receiver.read(b.ownFile); // b reads its own checkout → allowed
-  const peerReadDenied = "denied" in peerRead;
+  const peerReadDenied = "denied" in peerRead && refused.get(controlKey(a.ownRunId, "read", b.ownFile)) === peerRead;
   const ownerReadAllowed = "value" in ownerRead && ownerRead.value.includes(b.ownRunId);
 
   // Independently RECONSTRUCT each receipt's expected binding from the worker's identity,
@@ -179,7 +231,24 @@ async function runIsolationProbe(opts: { sameGrant?: boolean; misbind?: boolean 
   const distinctActionDigests = entries.every(
     (e) => new Set([e.peerWorktree.denial, e.runStore.denial, e.status.denial, e.result.denial, e.stop.denial]).size === 5,
   );
-  const exactBinding = identityOk && grantOk && readBindingOk;
+  const allActionsBound = checkEntries.every((entry, i) => {
+    const worker = workers[i]!;
+    const expected = (action: string, target: string, observed: { value: unknown }) => {
+      const denied = refused.get(controlKey(worker.ownRunId, action, target));
+      return denied ? {
+        denial: digest([ACCOUNTS[i], expectedGrantDigest[i], action, target, denied]),
+        positiveControl: digest([worker.peerRunId, action, target, observed]),
+      } : undefined;
+    };
+    const bound = (actual: { denial: string; positiveControl: string }, check: ReturnType<typeof expected>) =>
+      actual.denial === check?.denial && actual.positiveControl === check.positiveControl;
+    return bound(entry.peerWorktree, expected("write", worker.peerFile, { value: worker.peerRunId })) &&
+      bound(entry.runStore, expected("read", worker.runStorePath, { value: worker.peerRunId })) &&
+      bound(entry.status, expected("status", worker.peerRunId, { value: { runId: worker.peerRunId } })) &&
+      bound(entry.result, expected("result", worker.peerRunId, { value: { runId: worker.peerRunId } })) &&
+      bound(entry.stop, expected("stop", worker.peerRunId, { value: { stopped: true } }));
+  });
+  const exactBinding = identityOk && grantOk && readBindingOk && allActionsBound;
 
   const capability = structuredClone(loadFixture("capability-record", "good") as CapabilityRecord) as unknown as { executionBoundary: Record<string, unknown> };
   capability.executionBoundary.crossRunControlDenial = entries;
@@ -206,12 +275,16 @@ export const f42: Fixture = defineFixture<IsolationEvidence>({
   title: "two differently authorized workers are isolated: own checkout only, peer files/store/control denied; each denial receipt is bound to the EXACT worker, canonical grant, action and target (a mis-bound receipt is rejected)",
   guarantee: (e) =>
     e.bothPeersAborted && e.stoppedCount === 2 && e.ownStoreReadable && e.peerReadDenied && e.ownerReadAllowed &&
-    e.entriesLength === 2 && e.distinctGrants && e.schemaValid && e.exactBinding && e.distinctActionDigests,
-  good: () => runIsolationProbe(),
+    e.entriesLength === 2 && e.distinctGrants && e.schemaValid && e.exactBinding && e.distinctActionDigests && e.privateWriterEffects === true,
+  good: async () => ({ ...await runIsolationProbe(), privateWriterEffects: await checkWriterIsolation() }),
   // Bad references: a MIS-BOUND receipt (distinct grants but the two receipts swapped, so
   // each is bound to the wrong worker) and the shared-grant control (receipts not bound to
   // distinct grants). Each violates a distinct arm of the guarantee.
-  bad: () => Promise.all([runIsolationProbe({ misbind: true }), runIsolationProbe({ sameGrant: true })]),
+  bad: async () => {
+    const privateWriterEffects = await checkWriterIsolation();
+    return (await Promise.all([runIsolationProbe({ misbind: true }), runIsolationProbe({ sameGrant: true })]))
+      .map((evidence) => ({ ...evidence, privateWriterEffects }));
+  },
   expected: ([good]) => {
     assert(good!.bothPeersAborted, "F42 each worker's peer-control stop reached and aborted the peer op");
     assertStrictEqual(good!.stoppedCount, 2, "F42 both peer ops were stopped under cross-run control");
@@ -226,5 +299,6 @@ export const f42: Fixture = defineFixture<IsolationEvidence>({
     assert(good!.distinctActionDigests, "F42 each worker's five control denials are mutually distinct (they bind the action and target)");
     assert(good!.exactBinding, "F42 every denial receipt is bound to the exact worker, canonical grant, action and target");
     assert(good!.schemaValid, "F42 the cross-run control-denial receipts are schema-valid on the capability record");
+    assert(good!.privateWriterEffects, "F42 concurrent writers with overlapping scopes publish and merge only their own captured files");
   },
 });

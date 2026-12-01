@@ -167,6 +167,7 @@ export interface DeadlineRun {
   readonly base: string;
   readonly driver: DeadlineWriterDriver;
   readonly checker: StubChecker;
+  freshSupervisor(): Supervisor;
   /** The tagged commit journal rows of a writer op. */
   commitRows(runId: string, opId: string): JournalRecord[];
   /** The kinds recorded in a writer op's commit journal, in order. */
@@ -174,7 +175,7 @@ export interface DeadlineRun {
   /** The legacy run journal rows. */
   runRows(runId: string): JournalRecord[];
   /** The current tip of the run's assigned branch. */
-  assignedTip(runId: string): string;
+  assignedTip(runId: string, opId?: string): string;
   /** The late-diff quarantine refs (name -> commit). */
   lateQuarantine(): Record<string, string>;
   /** A file's bytes at a revision, or undefined when absent. */
@@ -194,6 +195,8 @@ export function makeDeadlineRun(label: string, options: {
   writers: Record<string, DeadlineWriterBehavior>;
   checker?: StubChecker;
   baseFiles?: Record<string, string>;
+  credentialSeeds?: readonly string[];
+  gitRunner?: SpawnGitRunner;
 }): DeadlineRun {
   const dir = mkdtempSync(path.join(gitDoubleRoot(), `wd-${label}-`));
   const repo = path.join(dir, "repo");
@@ -220,13 +223,15 @@ export function makeDeadlineRun(label: string, options: {
   void new FixtureCommitService(new Journal(path.join(dir, "fence-registration.jsonl"), repo), repo,
     new TrustedWriterVerification(repo, checker), fence);
 
-  const supervisor = new Supervisor({
+  const freshSupervisor = () => new Supervisor({
     workRoot,
     drivers: { writer: driver },
-    gitRunner: new SpawnGitRunner(),
+    gitRunner: options.gitRunner ?? new SpawnGitRunner(),
     repoDir: repo,
     hostOS: process.platform === "win32" ? "windows" : "linux",
     maxConcurrency: 4,
+    ...(options.credentialSeeds ? { credentialSeeds: options.credentialSeeds } : {}),
+    checkerRunner: checker,
     commitServiceFactory: ({ journal, repository }) =>
       new FixtureCommitService(journal, repository, new TrustedWriterVerification(repository, checker), fence),
     writerFence: () => fence,
@@ -236,11 +241,15 @@ export function makeDeadlineRun(label: string, options: {
     new Journal(path.join(workRoot, "runs", runId, "commits", opId, "journal.jsonl"), repo);
 
   return {
-    supervisor, workRoot, repo, base, driver, checker,
+    supervisor: freshSupervisor(), workRoot, repo, base, driver, checker, freshSupervisor,
     commitRows: (runId, opId) => commitJournal(runId, opId).readAll(),
     commitKinds: (runId, opId) => commitJournal(runId, opId).readAll().map((r) => r.kind),
     runRows: (runId) => new Journal(path.join(workRoot, "runs", runId, "journal.jsonl")).readAll(),
-    assignedTip: (runId) => rawGit(repo, ["rev-parse", `afw/${runId}/main`]),
+    assignedTip: (runId, opId = `${runId}-call-0`) => {
+      const dispatch = commitJournal(runId, opId).readAll().find((row) => row.kind === "dispatch" && "format" in row);
+      if (dispatch?.kind !== "dispatch" || !("format" in dispatch) || !dispatch.assignment) return base;
+      return rawGit(repo, ["rev-parse", `refs/heads/${dispatch.assignment.branch}`]);
+    },
     lateQuarantine: () => Object.fromEntries(
       (tryGit(repo, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/afw/quarantine/late"]) ?? "")
         .split("\n").filter(Boolean).map((line) => line.split(" ") as [string, string])),

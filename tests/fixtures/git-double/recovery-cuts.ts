@@ -177,7 +177,7 @@ export async function controlTree(): Promise<string> {
     WRITER_GRANT,
   );
   if (result.status !== "completed") throw new Error(`the F41 control run did not complete (${result.status})`);
-  return run.treeOf(`afw/${result.runId}/main`);
+  return run.treeOf(run.assignedTip(result.runId));
 }
 
 /**
@@ -222,7 +222,9 @@ export async function runRecoveryCut(
   const runId = origin.runId;
   const token = origin.capabilityToken;
   const opId = `${runId}-call-0`;
-  const branch = `afw/${runId}/main`;
+  const dispatch = run.commitJournal(runId, opId).readAll().find((row) => row.kind === "dispatch" && "format" in row);
+  if (dispatch?.kind !== "dispatch" || !("format" in dispatch) || !dispatch.assignment) throw new Error("Missing writer assignment");
+  const branch = dispatch.assignment.branch;
   const commitJournalFile = path.join(run.workRoot, "runs", runId, "commits", opId, "journal.jsonl");
   const originPromotions = run.refLog(branch).length - 1;
 

@@ -68,7 +68,7 @@ function applyEdits(repo: string, base: string, edits: Edit[], runId: string): s
 export type CaptureDenial = "scope-denied" | "credential-bearing-input";
 
 /** Walk the fenced filesystem itself, including ignored files. Stage exactly the bytes inspected. */
-export function captureTree(repo: string, checkout: string, a: OperationAssignment, journal: Journal):
+export function captureTree(repo: string, checkout: string, a: OperationAssignment, journal: Journal, quarantine = false):
     { tree: string } | { reason: CaptureDenial } {
   const base = treeEntries(repo, a.expectedBase);
   const pending = new Map(base);
@@ -95,7 +95,7 @@ export function captureTree(repo: string, checkout: string, a: OperationAssignme
         .update("blob " + bytes.length + "\0").update(bytes).digest("hex");
       pending.delete(name);
       if (identical(old, { oid, mode })) continue;
-      if (!permitted.has(name)) return "scope-denied";
+      if (!quarantine && !permitted.has(name)) return "scope-denied";
       const inspected = journal.projectEvidence(new Uint8Array(bytes));
       if (!Buffer.from(inspected).equals(bytes)) return "credential-bearing-input";
       edits.push({ name, entry: { mode, oid }, bytes });
@@ -105,7 +105,7 @@ export function captureTree(repo: string, checkout: string, a: OperationAssignme
   const reason = inspect(checkout, "");
   if (reason) return { reason };
   for (const name of pending.keys()) {
-    if (!permitted.has(name)) return { reason: "scope-denied" };
+    if (!quarantine && !permitted.has(name)) return { reason: "scope-denied" };
     edits.unshift({ name });
   }
   return { tree: applyEdits(repo, a.expectedBase, edits, a.runId) };

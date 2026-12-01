@@ -5,18 +5,65 @@
 // late diff is quarantined and its checkout retired, and a waiting writer gets a fresh
 // checkout whose verified commit publishes, merges and caches normally.
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
+import { SpawnGitRunner, writeOptions, writeScript } from "../../../tests/fixtures/git-double/writer-run.ts";
+import { Journal } from "../src/journal/journal.ts";
+import { tryAcquireRunLock } from "../src/supervisor/run-lock.ts";
 import {
   HAVE_GIT,
   WRITER_GRANT,
+  StubChecker,
+  passResult,
   deadlineScript,
   makeDeadlineRun,
   type DeadlineWriterBehavior,
 } from "../../../tests/fixtures/git-double/writer-deadline-run.ts";
 
 const SCOPE = [{ path: "answer.txt", kinds: ["add"] }, { path: "partial.txt", kinds: ["add"] }];
+
+test.if(HAVE_GIT)("concurrent writers with overlapping scopes capture and merge only their own files", async () => {
+  const run = makeDeadlineRun("parallel-private", { writers: {
+    first: { mode: "settle", early: { "answer.txt": "first\n" }, value: "first" },
+    second: { mode: "settle", early: { "partial.txt": "second\n" }, value: "second" },
+  } });
+  const dispatch = run.driver.dispatch.bind(run.driver);
+  let arrived = 0;
+  const both = Promise.withResolvers<void>();
+  run.driver.dispatch = async (request) => {
+    const result = await dispatch(request);
+    if (++arrived === 2) both.resolve();
+    await both.promise;
+    return result;
+  };
+  const options = writeOptions(SCOPE);
+  const result = await run.supervisor.run({
+    script: `async function run(){ return await parallel([() => agent('first', ${options}), () => agent('second', ${options})]); }`,
+    scriptId: "parallel-private", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
+  }, WRITER_GRANT);
+  const [first, second] = [0, 1].map((index) => `${result.runId}-call-${index}`);
+  expect(run.driver.checkouts.get(first!)).not.toBe(run.driver.checkouts.get(second!));
+  expect(result.value).toEqual(["first", "second"]);
+  const publication = (id: string) => run.commitRows(result.runId, id).find((row) => row.kind === "publication")!;
+  const left = publication(first!);
+  const right = publication(second!);
+  expect(left.branch).not.toBe(right.branch);
+  expect(run.pathsAt(left.candidateId)).toEqual(["answer.txt", "seed.txt"]);
+  expect(run.pathsAt(right.candidateId)).toEqual(["partial.txt", "seed.txt"]);
+  expect(existsSync(run.driver.checkouts.get(first!)!)).toBe(false);
+  expect(existsSync(run.driver.checkouts.get(second!)!)).toBe(false);
+  const verified = run.supervisor.verifiedMergeSet(result.runId, result.capabilityToken);
+  expect(verified.commits.toSorted()).toEqual([left.candidateId, right.candidateId].sort());
+  for (const [opId, row, file] of [[first!, left, "answer.txt"], [second!, right, "partial.txt"]] as const) {
+    const merged = await run.mergeService(result.runId, opId).merge({ integrationBase: run.base,
+      destination: `integration-${opId}`, commits: [row.candidateId] });
+    expect(merged.merged).toBe(true);
+    expect(run.pathsAt(`integration-${opId}`)).toEqual([file, "seed.txt"]);
+  }
+}, 30_000);
 
 function writers(mode: "best-effort" | "witnessed-exit", extra: Partial<DeadlineWriterBehavior> = {}): Record<string, DeadlineWriterBehavior> {
   return {
@@ -40,6 +87,29 @@ async function runDeadline(label: string, mode: "best-effort" | "witnessed-exit"
   return { run, result, token, slowOp: `${result.runId}-call-0`, succOp: `${result.runId}-call-1` };
 }
 
+test.if(HAVE_GIT)("restart preserves a clean pending writer until a witness permits inspection", async () => {
+  const run = makeDeadlineRun("pending-restart", { writers: { slow: { mode: "best-effort" } } });
+  const options = writeOptions(SCOPE);
+  const first = await run.supervisor.run({
+    script: `async function run(){ return await agent('slow', { ...${options}, timeoutMs: 120 }); }`,
+    scriptId: "pending-restart", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
+  }, WRITER_GRANT);
+  const opId = `${first.runId}-call-0`;
+  const checkout = run.driver.checkouts.get(opId)!;
+  expect(existsSync(checkout)).toBe(true);
+  const fresh = run.freshSupervisor();
+  const resumed = await fresh.resume(first.runId, first.capabilityToken, WRITER_GRANT);
+  expect(resumed.status).toBe("completed");
+  expect(resumed.value).toBeNull();
+  expect(fresh.fencedWriterReport(first.runId).attempts).toMatchObject([{ opId, checkout, state: "pending" }]);
+  expect(existsSync(checkout)).toBe(true);
+  await waitFor(() => run.driver.lateSubmitted.includes(opId), "late result");
+  run.driver.exit(opId);
+  const [inspection] = await fresh.reconcileFencedWriters(first.runId, first.capabilityToken);
+  expect(inspection).toMatchObject({ opId, effect: "none", retired: true });
+  expect(existsSync(checkout)).toBe(false);
+}, 30_000);
+
 test.if(HAVE_GIT)("best-effort writer: revoked at the deadline, late result refused, pending until the exit witness, then quarantined and retired; the successor gets a fresh checkout", async () => {
   const { run, result, token, slowOp, succOp } = await runDeadline("be", "best-effort");
   expect(result.status).toBe("completed");
@@ -61,7 +131,7 @@ test.if(HAVE_GIT)("best-effort writer: revoked at the deadline, late result refu
   expect(Object.keys(run.lateQuarantine())).toHaveLength(0);
   // Fresh checkout for the successor; its verified commit published (never the late diff).
   expect(run.driver.checkouts.get(succOp)).not.toBe(slowCheckout);
-  const tip = run.assignedTip(result.runId);
+  const tip = run.assignedTip(result.runId, succOp);
   expect(tip).not.toBe(run.base);
   expect(run.pathsAt(tip)).toEqual(["answer.txt", "seed.txt"]);
   expect(run.fileAt(tip, "answer.txt")).toBe("four");
@@ -79,7 +149,7 @@ test.if(HAVE_GIT)("best-effort writer: revoked at the deadline, late result refu
   expect(run.fileAt(rec!.quarantineCommit!, "answer.txt")).toBe("late");
   expect(run.fileAt(rec!.quarantineCommit!, "partial.txt")).toBe("partial");
   // The assigned ref holds only the successor's verified commit; merge + cache are normal.
-  expect(run.assignedTip(result.runId)).toBe(tip);
+  expect(run.assignedTip(result.runId, succOp)).toBe(tip);
   const merge = await run.mergeService(result.runId, succOp).merge({ integrationBase: run.base, destination: "integration", commits: [tip] });
   expect(merge.merged).toBe(true);
   expect(run.pathsAt("integration")).toEqual(["answer.txt", "seed.txt"]);
@@ -87,6 +157,10 @@ test.if(HAVE_GIT)("best-effort writer: revoked at the deadline, late result refu
   expect(settles.find((s) => s["opId"] === slowOp)).toMatchObject({ sideEffect: "pending", failure: { code: "deadline-exceeded" } });
   expect(settles.find((s) => s["opId"] === slowOp)!["value"]).toBeUndefined();
   expect(settles.find((s) => s["opId"] === succOp)).toMatchObject({ sideEffect: "written", commit: tip, value: "four" });
+  const resumed = await run.freshSupervisor().resume(result.runId, token, WRITER_GRANT);
+  expect(resumed.status).toBe("completed");
+  expect(resumed.value).toEqual({ a: null, b: "four" });
+  expect(run.driver.checkouts.size).toBe(2);
 }, 30_000);
 
 test.if(HAVE_GIT)("witnessed-exit writer: confirmed termination proceeds to inspection immediately at the deadline", async () => {
@@ -102,8 +176,28 @@ test.if(HAVE_GIT)("witnessed-exit writer: confirmed termination proceeds to insp
     ["run-open", "dispatch", "revocation", "cancellation-request", "settle", "writer-fenced", "effect-disposition"]);
   expect(run.fileAt(rec.quarantineCommit!, "partial.txt")).toBe("partial");
   expect(run.driver.checkouts.get(succOp)).not.toBe(run.driver.checkouts.get(slowOp));
-  const tip = run.assignedTip(result.runId);
+  const tip = run.assignedTip(result.runId, succOp);
   expect(run.pathsAt(tip)).toEqual(["answer.txt", "seed.txt"]);
+}, 30_000);
+
+test.if(HAVE_GIT)("late inspection refuses a credential marker before writing a Git object", async () => {
+  const marker = ["fixture", "private", "marker"].join("-");
+  const bytes = marker + "\n";
+  const run = makeDeadlineRun("late-admission", { credentialSeeds: [marker], writers: {
+    slow: { mode: "best-effort", late: { "answer.txt": bytes } },
+  } });
+  const result = await run.supervisor.run({
+    script: deadlineScript("slow", 120, "successor", SCOPE, SCOPE),
+    scriptId: "late-admission", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
+  }, WRITER_GRANT);
+  const opId = `${result.runId}-call-0`;
+  await waitFor(() => run.driver.lateSubmitted.includes(opId), "late result");
+  run.driver.exit(opId);
+  const [disposition] = await run.supervisor.reconcileFencedWriters(result.runId, result.capabilityToken);
+  expect(disposition?.effect).toBe("denied");
+  expect(run.lateQuarantine()).toEqual({});
+  const oid = createHash("sha1").update(`blob ${Buffer.byteLength(bytes)}\0`).update(bytes).digest("hex");
+  expect(spawnSync("git", ["cat-file", "-e", oid], { cwd: run.repo }).status).not.toBe(0);
 }, 30_000);
 
 test.if(HAVE_GIT)("a stop revokes a live writer under the lock; its later result is refused and never published", async () => {
@@ -111,8 +205,7 @@ test.if(HAVE_GIT)("a stop revokes a live writer under the lock; its later result
   let token = "";
   let runId = "";
   const completion = run.supervisor.run({
-    script: "async function run(){ const a = await agent('slow', { write: { permitted: [{ path: 'answer.txt', kinds: ['add'] }, { path: 'partial.txt', kinds: ['add'] }], checker: { id: 'check-answer', revision: 1, digest: '" +
-      "sha-256:" + "0".repeat(64) + "' } } }); return a === null ? 'stopped' : a; }",
+    script: `async function run(){ const a = await agent('slow', ${writeOptions(SCOPE)}); return a === null ? 'stopped' : a; }`,
     scriptId: "stop", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
     onCreated: (h) => { token = h.runCapability; runId = h.runId; },
   }, WRITER_GRANT);
@@ -127,4 +220,108 @@ test.if(HAVE_GIT)("a stop revokes a live writer under the lock; its later result
   const refusals = run.supervisor.fencedWriterReport(runId).lateRefusals;
   expect(refusals.length).toBeGreaterThan(0);
   expect(refusals.every((r) => r.refused)).toBe(true);
+}, 30_000);
+
+test.if(HAVE_GIT)("stop crossing checkout preparation prevents writer dispatch", async () => {
+  const entered = Promise.withResolvers<void>();
+  const resumePrep = Promise.withResolvers<void>();
+  const git = new SpawnGitRunner();
+  const execute = git.run.bind(git);
+  git.run = async (args, cwd) => {
+    if (args[0] === "worktree" && args[1] === "add" && args[3]?.includes("/writer-")) {
+      entered.resolve();
+      await resumePrep.promise;
+    }
+    return execute(args, cwd);
+  };
+  const run = makeDeadlineRun("stop-during-prep", { gitRunner: git, writers: {} });
+  const created = Promise.withResolvers<{ runId: string; runCapability: string }>();
+  const completion = run.supervisor.run({ script: writeScript("prepare", SCOPE), scriptId: "stop-prep", args: null,
+    driverId: "writer", callerGrant: WRITER_GRANT, onCreated: created.resolve }, WRITER_GRANT);
+  const { runId, runCapability } = await created.promise;
+  await Promise.race([entered.promise, completion]);
+  await run.supervisor.stop(runId, runCapability);
+  resumePrep.resolve();
+  await completion;
+  expect(run.driver.checkouts.size).toBe(0);
+  expect(run.runRows(runId).some((row) => row.kind === "dispatch")).toBe(false);
+}, 30_000);
+
+test.if(HAVE_GIT)("stop surfaces failure to acquire the commit journal lock", async () => {
+  const run = makeDeadlineRun("stop-locked", { writers: { hold: { mode: "best-effort" } } });
+  const created = Promise.withResolvers<{ runId: string; runCapability: string }>();
+  const completion = run.supervisor.run({ script: writeScript("hold", SCOPE), scriptId: "stop-locked", args: null,
+    driverId: "writer", callerGrant: WRITER_GRANT, onCreated: created.resolve }, WRITER_GRANT);
+  const { runId, runCapability } = await created.promise;
+  const opId = `${runId}-call-0`;
+  await waitFor(() => run.driver.checkouts.has(opId), "holding writer");
+  const release = tryAcquireRunLock(path.join(run.workRoot, "runs", runId, "commits", opId))!;
+  try {
+    await expect(run.supervisor.stop(runId, runCapability)).rejects.toThrow("live owner");
+    expect(run.driver.cancelled).toEqual([]);
+  } finally {
+    release();
+    await run.supervisor.stop(runId, runCapability);
+    await completion;
+  }
+}, 30_000);
+
+test.if(HAVE_GIT)("stop reconciles an applied CAS before revoking the attempt", async () => {
+  const run = makeDeadlineRun("stop-before-publication", { writers: { write: { mode: "settle", early: { "answer.txt": "four\n" } } } });
+  const applied = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const original = Journal.prototype.publish;
+  let cut = false;
+  const spy = spyOn(Journal.prototype, "publish").mockImplementation(async function (this: Journal, receipt) {
+    if (cut) return original.call(this, receipt);
+    cut = true;
+    const result = spawnSync("git", ["update-ref", `refs/heads/${receipt.branch}`, receipt.candidateId, receipt.expectedBase], { cwd: run.repo });
+    if (result.status !== 0) throw new Error("Could not stage the publication crash cut");
+    applied.resolve();
+    await finish.promise;
+    return { published: false, reason: "publication append interrupted" };
+  });
+  try {
+    const created = Promise.withResolvers<{ runId: string; runCapability: string }>();
+    const completion = run.supervisor.run({ script: writeScript("write", SCOPE), scriptId: "stop-before-publication", args: null,
+      driverId: "writer", callerGrant: WRITER_GRANT, onCreated: created.resolve }, WRITER_GRANT);
+    const { runId, runCapability } = await created.promise;
+    await Promise.race([applied.promise, completion]);
+    try {
+      await run.supervisor.stop(runId, runCapability);
+    } finally {
+      finish.resolve();
+    }
+    expect((await completion).value).toBe("four");
+    const kinds = run.commitKinds(runId, `${runId}-call-0`);
+    expect(kinds.filter((kind) => kind === "publication")).toHaveLength(1);
+    expect(kinds).not.toContain("revocation");
+  } finally {
+    spy.mockRestore();
+  }
+}, 30_000);
+
+test.if(HAVE_GIT)("the writer deadline covers checker work and returns before cancellation completes", async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<ReturnType<typeof passResult>>();
+  const checker = new StubChecker(async () => { entered.resolve(); return finish.promise; });
+  const run = makeDeadlineRun("deadline-checker", { checker, writers: { write: { mode: "settle", early: { "answer.txt": "four\n" } } } });
+  const cancelled = Promise.withResolvers<void>();
+  run.driver.cancel = async (opId) => { await cancelled.promise; return { opId, cancelled: "confirmed" }; };
+  const completion = run.supervisor.run({
+    script: `async function run(){ return await agent('write', {...${writeOptions(SCOPE)}, timeoutMs: 1800}); }`,
+    scriptId: "deadline-checker", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
+  }, WRITER_GRANT);
+  try {
+    expect(await Promise.race([entered.promise.then(() => "checker"), completion.then(() => "completed")])).toBe("checker");
+    const result = await completion;
+    const opId = `${result.runId}-call-0`;
+    expect(result.value).toBeNull();
+    expect(run.supervisor.cancellationOf(result.runId, opId)).toBe("requested");
+    expect(run.commitKinds(result.runId, opId)).not.toContain("publication");
+    expect(run.assignedTip(result.runId)).toBe(run.base);
+  } finally {
+    finish.resolve(passResult({ checked: true }));
+    cancelled.resolve();
+  }
 }, 30_000);

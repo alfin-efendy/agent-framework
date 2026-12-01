@@ -45,6 +45,8 @@ import {
   type Grant,
 } from "../../../packages/workflow/src/index.ts";
 import { createRedactor } from "../../../packages/compaction/src/index.ts";
+import { resolveFamilyPair, stampFamily } from "../../../packages/workflow/src/supervisor/cross-model.ts";
+import { makeHarness } from "../../../packages/workflow/test/helpers.ts";
 import { findForbidden, parseFingerprintsFile } from "../../../packages/checks/src/fingerprint.ts";
 
 const PLUGIN_ROOT = join(import.meta.dir, "..");
@@ -133,14 +135,7 @@ function makeHost(responder: Responder, config: HostConfig = {}): {
       if (!registry) return;
       const prof = profileOf(call);
       if (prof === "") return;
-      const fam = resolveFamily(prof);
-      if (fam === undefined) throw new Error("cross-model:missing-model-family");
-      const peer = typeof call.opts["peer"] === "string" ? (call.opts["peer"] as string) : "";
-      if (peer !== "") {
-        const peerFam = resolveFamily(peer);
-        if (peerFam === undefined) throw new Error("cross-model:missing-model-family");
-        if (peerFam === fam) throw new Error("cross-model:same-model-family");
-      }
+      const fam = resolveFamilyPair(prof, call.opts["peer"], resolveFamily);
       const prior = dispatchedFamilies.get(fam);
       if (prior !== undefined && prior !== prof) throw new Error("cross-model:same-model-family");
     },
@@ -192,7 +187,7 @@ function makeHost(responder: Responder, config: HostConfig = {}): {
         const observed = overridden !== undefined ? overridden : resolved;
         reply = {
           ok: true,
-          value: { ...(reply.value as Record<string, unknown>), __resolvedFamily: resolved, __observedFamily: observed },
+          value: stampFamily(reply.value, resolved, observed),
         };
       }
       return reply;
@@ -622,6 +617,43 @@ const CM_REGISTRY = [
 ];
 
 describe("cross-model-validate", () => {
+  test("Supervisor resolves the pair and overwrites reply claims with transport observations", async () => {
+    for (const [label, producer, reviewer, observation, reason, dispatches] of [
+      ["absent", "family-blue", "family-green", undefined, "producer-identity-mismatch", 1],
+      ["same", "family-blue", "family-blue", "family-blue", "same-model-family", 0],
+      ["unknown", "family-blue", undefined, "family-blue", "missing-model-family", 0],
+      ["substituted", "family-blue", "family-green", "family-green", "producer-identity-mismatch", 1],
+      ["distinct", "family-blue", "family-green", "family-blue", undefined, 2],
+    ] as const) {
+      const { supervisor, driver } = makeHarness(`pattern-family-${label}`, {
+        defaultResponse: (req) => ({ kind: "value", value: req.options["phase"] === "Produce"
+          ? { result: "answer", __resolvedFamily: "family-blue", __observedFamily: "family-blue" }
+          : { verdict: "accept", __resolvedFamily: "other", __observedFamily: "other" } }),
+      }, {
+        modelFamilies: {
+          resolve: (profile) => profile === "producer" ? producer : reviewer,
+          observe: ({ opId }) => opId.endsWith("call-0") ? observation : reviewer,
+        },
+      });
+      const grant = workspaceWriteGrant();
+      const result = await supervisor.run({ script: workflowSource("cross-model-validate"), scriptId: "family-pair",
+        args: { task: "t", producer: { label: "producer" }, reviewer: { label: "reviewer" } },
+        profiles: { producer: { model: "producer-model" }, reviewer: { model: "reviewer-model" } },
+        driverId: "fake", callerGrant: grant }, grant);
+      expect(result.value).toMatchObject({ accepted: reason === undefined });
+      if (reason) expect(result.value).toMatchObject({ reason });
+      expect(driver.dispatchCount()).toBe(dispatches);
+    }
+  });
+
+  test("unstamped replies cannot approve cross-model validation", async () => {
+    const { value, calls } = await runPattern("cross-model-validate",
+      { task: "t", producer: { label: "tier-strong" }, reviewer: { label: "tier-wide" } },
+      (call) => ({ ok: true, value: phaseOf(call) === "Produce" ? { result: "answer" } : { verdict: "accept" } }));
+    expect(value).toMatchObject({ accepted: false, reason: "producer-identity-mismatch" });
+    expect(calls.map(phaseOf)).toEqual(["Produce"]);
+  });
+
   test("validates across DIFFERENT trusted + observed families and produces its contract", async () => {
     const responder: Responder = (call) =>
       phaseOf(call) === "Produce"
@@ -696,7 +728,7 @@ describe("cross-model-validate", () => {
     // decision follows the transport, not the worker's claim.
     const responder: Responder = (call) =>
       phaseOf(call) === "Produce"
-        ? { ok: true, value: { result: "x", family: "family-blue" } }
+        ? { ok: true, value: { result: "x", __resolvedFamily: "family-blue", __observedFamily: "family-blue" } }
         : { ok: true, value: { verdict: "accept" } };
     const { value, calls } = await runPattern(
       "cross-model-validate",
@@ -941,7 +973,7 @@ describe("the saved sources honour the section-11 discipline", () => {
       responder: (c) => (phaseOf(c) === "Revise" ? { ok: true, value: { addressed: ["b"] } } : { ok: true, value: { covered: ["a"] } }),
       allowed: ["cap-critic", "cap-reviser"],
       minCalls: 2,
-      roleByPhase: { Revise: "cap-reviser" }, // both Critique calls use cap-critic; covered below by membership
+      roleByPhase: { Critique: "cap-critic", Revise: "cap-reviser" },
     },
     {
       name: "cross-model-validate",

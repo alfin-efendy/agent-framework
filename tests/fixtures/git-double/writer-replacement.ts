@@ -20,9 +20,27 @@ import * as path from "node:path";
 import type { AgentDriver, CancelResult, DispatchRequest, DriverContext, Settlement, SupervisorOptions } from "@afw/workflow";
 import type { CapabilityRecord } from "@afw/schemas";
 import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
-import { digest, makeWriterRun, writeOptions, WRITER_GRANT, type WriterRun } from "./writer-run.ts";
+import { digest, makeWriterRun, writeOptions, WRITER_GRANT, type WriterRun, type StubChecker } from "./writer-run.ts";
 
 const PERMIT = [{ path: "answer.txt", kinds: ["add"] as const }];
+
+/** Hold the first answer until the supervisor has durably released the second. */
+export function settleSecondPrefixFirst(driver: FakeDriver, workRoot: string): void {
+  const dispatch = driver.dispatch.bind(driver);
+  driver.dispatch = async (request) => {
+    const reply = await dispatch(request);
+    if (request.prompt !== "p" || request.callIdentity !== "call-0") return reply;
+    const journal = path.join(workRoot, "runs", request.runId, "journal.jsonl");
+    const otherOp = `"opId":"${request.runId}-call-1"`;
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      if (readFileSync(journal, "utf8").split("\n").some((line) => line.includes('"kind":"settle"') && line.includes(otherOp))) {
+        return reply;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error("The second prefix call did not reach durable settlement");
+  };
+}
 
 /** The F12 committed-writer script: two identical prefix prompts, a fenced writer, a dependent reader. */
 export function committedScript(writer: string, extra: Record<string, unknown> = {}): string {
@@ -133,6 +151,7 @@ function reverseRelease(runId: string, order: readonly string[]): boolean {
 
 /** Stand up the writer run with the recording prefix/reader driver sharing one dispatch sequence. */
 export function replacementRun(label: string, options: {
+  readonly checker?: StubChecker;
   /** A controllable step-deadline timer (spec 4.3). */
   readonly timer?: NonNullable<SupervisorOptions["timer"]>;
   /** Hold the replacement writer's dispatch until released (its result then arrives late). */
@@ -143,8 +162,8 @@ export function replacementRun(label: string, options: {
     defaultResponse(req) {
       // The two identical 'p' prompts get DISTINCT answers by position; the second-listed
       // (call-1) settles first, so replay must release them in recorded order.
-      if (req.opId.endsWith("call-0")) return { kind: "value", value: "ans-0", delayMs: 25 };
-      if (req.opId.endsWith("call-1")) return { kind: "value", value: "ans-1", delayMs: 2 };
+      if (req.opId.endsWith("call-0")) return { kind: "value", value: "ans-0" };
+      if (req.opId.endsWith("call-1")) return { kind: "value", value: "ans-1" };
       if (req.prompt.startsWith("read:")) return { kind: "value", value: "read-of-" + req.prompt.slice(5) };
       return { kind: "value", value: `fake:${req.prompt}` };
     },
@@ -153,10 +172,14 @@ export function replacementRun(label: string, options: {
     writers: {
       "writer-v1": { files: { "answer.txt": "v1\n" }, value: "v1", sideEffect: "written" },
       "writer-v2": { files: { "answer.txt": "v2\n" }, value: "v2", sideEffect: "written", hold: options.holdReplacement === true },
+      "writer-v3": { files: { "answer.txt": "v3\n" }, value: "v3", sideEffect: "written" },
     },
     extraDrivers: { fake: new SequencedDriver(reader, sequence) },
+    maxConcurrency: 2,
+    ...(options.checker ? { checker: options.checker } : {}),
     ...(options.timer ? { timer: options.timer } : {}),
   });
+  settleSecondPrefixFirst(reader, run.workRoot);
   run.driver.sequence = sequence;
   return { run, sequence };
 }
@@ -182,8 +205,7 @@ export async function runCommittedReplacement(
   const control = controlFor(run, runId, token);
   const originalOpId = `${runId}-call-2`;
   const originalCounts = count(sequence);
-  const originalBranch = `afw/${runId}/main`;
-  const originalTip = run.git(["rev-parse", `refs/heads/${originalBranch}`]);
+  const originalTip = run.assignedTip(runId, originalOpId);
   const revised = committedScript("writer-v2");
   const revisedRevision = sha256Hex(revised);
 
@@ -281,7 +303,7 @@ export async function runCommittedReplacement(
     originalOpId,
     writerOpIds,
     originalReceiptPreserved: originalRows.some((r) => r["kind"] === "receipt") && originalRows.some((r) => r["kind"] === "publication"),
-    originalTipUnchanged: run.git(["rev-parse", `refs/heads/${originalBranch}`]) === originalTip,
+    originalTipUnchanged: run.assignedTip(runId, originalOpId) === originalTip,
     replacementPublished: !!replacementPublication && replacementRows.some((r) => r["kind"] === "receipt"),
     replacementParentIsBase: parents.length === 1 && parents[0] === run.base,
     supersededIsAncestor,

@@ -121,6 +121,10 @@ export class RecordingWriterDriver implements AgentDriver {
   readonly version = "1.0.0";
   readonly launch = "in-process" as const;
   readonly requiresFencedCapture = true;
+  writerOutputSource(req: DispatchRequest): "native" | "result-tool" | "repair" | undefined {
+    const source = this.responses[req.prompt]?.outputSource;
+    return source === "native" || source === "result-tool" || source === "repair" ? source : undefined;
+  }
   readonly dispatched: string[] = [];
   private readonly held: Array<() => void> = [];
   /** Release every held dispatch (each then returns its late settlement). */
@@ -193,7 +197,7 @@ export interface WriterRun {
   /** The tagged commit journal for a run's writer op (for asserting receipt/denial/ref). */
   commitJournal(runId: string, opId: string): Journal;
   /** The current tip of the assigned branch (or the base when unmoved). */
-  assignedTip(runId: string): string;
+  assignedTip(runId: string, opId?: string): string;
   /** The kinds recorded in the writer op's commit journal, in order. */
   commitKinds(runId: string, opId: string): string[];
   /** The quarantine refs retained under a run's repository ("" when none). */
@@ -229,6 +233,7 @@ export function makeWriterRun(label: string, options: {
   baseFiles?: Record<string, string>;
   /** Additional (non-writer) drivers by id, e.g. a recording reader for the prefix/reader calls. */
   extraDrivers?: Record<string, AgentDriver>;
+  maxConcurrency?: number;
   /** A controllable step-deadline timer (spec 4.3), injected for deterministic deadline tests. */
   timer?: NonNullable<SupervisorOptions["timer"]>;
 }): WriterRun {
@@ -261,6 +266,8 @@ export function makeWriterRun(label: string, options: {
     repoDir: repo,
     hostOS: process.platform === "win32" ? "windows" : "linux",
     ...(options.timer ? { timer: options.timer } : {}),
+    ...(options.maxConcurrency !== undefined ? { maxConcurrency: options.maxConcurrency } : {}),
+    checkerRunner: checker,
     commitServiceFactory: ({ journal, repository }) =>
       new FixtureCommitService(journal, repository, new TrustedWriterVerification(repository, checker), fixtureFence()),
   });
@@ -281,7 +288,11 @@ export function makeWriterRun(label: string, options: {
       .split("\n").filter((l) => l.length > 0),
     treeOf: (revision) => rawGit(repo, ["rev-parse", `${revision}^{tree}`]),
     git: (args) => rawGit(repo, args),
-    assignedTip: (runId) => rawGit(repo, ["rev-parse", `afw/${runId}/main`]),
+    assignedTip: (runId, opId = `${runId}-call-0`) => {
+      const dispatch = commitJournal(runId, opId).readAll().find((row) => row.kind === "dispatch" && "format" in row);
+      if (dispatch?.kind !== "dispatch" || !("format" in dispatch) || !dispatch.assignment) return base;
+      return rawGit(repo, ["rev-parse", `refs/heads/${dispatch.assignment.branch}`]);
+    },
     commitKinds: (runId, opId) => commitJournal(runId, opId).readAll().map((r) => r.kind),
     quarantineRefs: () => rawGit(repo, ["for-each-ref", "--format=%(objectname)", "refs/afw/quarantine"]),
     runIds: () => {

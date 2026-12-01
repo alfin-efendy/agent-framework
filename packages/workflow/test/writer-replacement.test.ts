@@ -17,7 +17,7 @@ import {
   replacementRun,
   runCommittedReplacement,
 } from "../../../tests/fixtures/git-double/writer-replacement.ts";
-import { HAVE_GIT, WRITER_GRANT } from "../../../tests/fixtures/git-double/writer-run.ts";
+import { HAVE_GIT, WRITER_GRANT, StubChecker, failResult, passResult } from "../../../tests/fixtures/git-double/writer-run.ts";
 
 function decide(run: ReturnType<typeof replacementRun>["run"], runId: string, token: string, action: "approve" | "deny") {
   return async (opId: string, revision: string) => {
@@ -166,14 +166,15 @@ test.if(HAVE_GIT)("a replacement writer that times out is revoked and its late r
   expect(run.supervisor.decideGate("approve",
     { runId, opId: pending.opId, revision: pending.revision, humanIdentity: "ada", runCapabilityToken: token }).status).toBe("approved");
   const continuation = run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript: revised });
-  // The held replacement passes its deadline; the call resolves null and the reader proceeds.
-  for (let i = 0; i < 2_000 && !sequence.includes("read:null"); i++) await tick();
+  // The held replacement passes its deadline while the dependent reader stays blocked.
+  for (let i = 0; i < 400 && !run.supervisor.fencedWriterReport(runId).attempts.some((attempt) => attempt.revoked); i++) await tick();
   run.driver.releaseHeld(); // the replacement's LATE result (claiming a written effect) arrives now
   const result = await continuation;
   for (let i = 0; i < 400 && run.supervisor.fencedWriterReport(runId).lateRefusals.length === 0; i++) await tick();
 
-  expect(result.status).toBe("completed");
-  expect(result.value).toEqual(["ans-0", "ans-1", null, "read-of-null"]); // the reader never sees unverified bytes
+  expect(result.status).toBe("blocked");
+  expect(result.value).toBeUndefined();
+  expect(sequence).not.toContain("read:null");
   expect(run.driver.dispatched.length).toBe(2); // the original writer + the replacement, once
   const replacementOpId = pending.opId;
   const report = run.supervisor.fencedWriterReport(runId);
@@ -186,4 +187,42 @@ test.if(HAVE_GIT)("a replacement writer that times out is revoked and its late r
   const merge = run.supervisor.verifiedMergeSet(runId, token);
   expect(merge.commits).toEqual([]); // the superseded commit stays excluded; the late replacement never published
   expect(merge.superseded.length).toBe(1);
+}, 60_000);
+
+test.if(HAVE_GIT)("each successive approval supersedes the current verified predecessor", async () => {
+  const { run } = replacementRun("unit-replace-chain");
+  const original = await run.supervisor.run(
+    { script: committedScript("writer-v1"), scriptId: "chain", args: null, driverId: "fake", callerGrant: WRITER_GRANT }, WRITER_GRANT);
+  const { runId, capabilityToken: token } = original;
+  const initial = run.supervisor.verifiedMergeSet(runId, token).commits[0]!;
+  const replace = async (version: string) => {
+    const revisedScript = committedScript(version);
+    expect((await run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript })).status).toBe("blocked");
+    const pending = run.supervisor.pendingItemOf(runId)!;
+    expect((await decide(run, runId, token, "approve")(pending.opId, pending.revision)).outcome).toBe("approved");
+    expect((await run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript })).status).toBe("completed");
+    return run.supervisor.verifiedMergeSet(runId, token);
+  };
+  const middle = await replace("writer-v2");
+  expect(middle.commits).toHaveLength(1);
+  const end = await replace("writer-v3");
+  expect(end.commits).toHaveLength(1);
+  expect(end.superseded.toSorted()).toEqual([initial, middle.commits[0]!].sort());
+  expect(run.git(["show", `${end.commits[0]}:answer.txt`])).toBe("v3");
+}, 60_000);
+
+test.if(HAVE_GIT)("a checker-denied replacement keeps the reader blocked", async () => {
+  const checker = new StubChecker(({ payload }) => payload === "v2" ? failResult(1, { reason: "denied" }) : passResult({ checked: true }));
+  const { run, sequence } = replacementRun("unit-replace-checker-denied", { checker });
+  const original = await run.supervisor.run({ script: committedScript("writer-v1"), scriptId: "denied", args: null,
+    driverId: "fake", callerGrant: WRITER_GRANT }, WRITER_GRANT);
+  const { runId, capabilityToken: token } = original;
+  const revisedScript = committedScript("writer-v2");
+  expect((await run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript })).status).toBe("blocked");
+  const pending = run.supervisor.pendingItemOf(runId)!;
+  expect((await decide(run, runId, token, "approve")(pending.opId, pending.revision)).outcome).toBe("approved");
+  const before = sequence.length;
+  expect((await run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript })).status).toBe("blocked");
+  expect(sequence.slice(before)).toEqual(["writer-v2"]);
+  expect(run.supervisor.verifiedMergeSet(runId, token).commits).toEqual([]);
 }, 60_000);

@@ -6,7 +6,9 @@
 // never trusted. (The conformance fixtures F47/F48/F49 assert the same through the
 // shared harness; this file iterates the integration itself.)
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { InjectedFault, Journal } from "../src/journal/journal.ts";
 import {
   HAVE_GIT,
   StubChecker,
@@ -14,11 +16,73 @@ import {
   makeWriterRun,
   show,
   revList,
+  writeOptions,
   writeScript,
   WRITER_GRANT,
 } from "../../../tests/fixtures/git-double/writer-run.ts";
 
 const PERMIT = [{ path: "answer.txt", kinds: ["add"] as const }];
+
+test.if(HAVE_GIT)("an unresolved checker pin refuses even a clean writer before dispatch", async () => {
+  const run = makeWriterRun("missing-checker", { writers: {} });
+  await expect(run.supervisor.run({ script: writeScript("clean", PERMIT, "sha-256:" + "0".repeat(64)),
+    scriptId: "missing-checker", args: null, driverId: "writer", callerGrant: WRITER_GRANT }, WRITER_GRANT))
+    .rejects.toMatchObject({ envelope: { code: "writer-assignment-invalid" } });
+  expect(run.driver.dispatched).toEqual([]);
+});
+
+test.if(HAVE_GIT)("a structured writer durably binds the repair rung and exact author schema", async () => {
+  const payload = { answer: "four" };
+  const schema = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
+  const run = makeWriterRun("structured-writer", { writers: {
+    repair: { files: { "answer.txt": "four\n" }, outputSource: "repair", value: payload },
+  } });
+  const result = await run.supervisor.run({
+    script: `async function run(){ return await agent('repair', {...${writeOptions(PERMIT)}, schema: ${JSON.stringify(schema)}}); }`,
+    scriptId: "structured-writer", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
+  }, WRITER_GRANT);
+  expect(result.value).toEqual(payload);
+  const opId = `${result.runId}-call-0`;
+  expect(run.commitJournal(result.runId, opId).readAll().find((row) => row.kind === "dispatch"))
+    .toMatchObject({ outputSource: "repair", options: { schema } });
+  expect(run.runRecords(result.runId).find((row) => row.kind === "settle")).toMatchObject({ outputSource: "repair" });
+  const resumed = await run.freshSupervisor().resume(result.runId, result.capabilityToken, WRITER_GRANT);
+  expect(resumed.value).toEqual(payload);
+  expect(run.driver.dispatched).toHaveLength(1);
+});
+
+test.if(HAVE_GIT)("publication recovery preserves the accepted result-tool receipt", async () => {
+  const value = { answer: "four" };
+  const outputDigest = createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const run = makeWriterRun("recover-tool-accepted", { writers: {
+    write: { files: { "answer.txt": "four\n" }, outputSource: "result-tool", value },
+  } });
+  const dispatch = run.driver.dispatch.bind(run.driver);
+  run.driver.dispatch = async (req) => ({ ...await dispatch(req), resultToolReceipt: { attemptId: req.attemptId, outputDigest } });
+  const append = Journal.prototype.appendSync;
+  const cut = spyOn(Journal.prototype, "appendSync").mockImplementation(function (this: Journal, row) {
+    if (row.kind === "settle" && !("format" in row)) throw new InjectedFault("before legacy settlement");
+    append.call(this, row);
+  });
+  let first;
+  try {
+    first = await run.supervisor.run({
+      script: `async function run(){ return await agent('write', {...${writeOptions(PERMIT)}, schema: true}); }`,
+      scriptId: "recover-tool-accepted", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
+    }, WRITER_GRANT);
+  } finally {
+    cut.mockRestore();
+  }
+  expect(first.status).toBe("interrupted");
+  const opId = `${first.runId}-call-0`;
+  const fresh = run.freshSupervisor();
+  expect((await fresh.resume(first.runId, first.capabilityToken, WRITER_GRANT)).value).toEqual(value);
+  expect((await fresh.resume(first.runId, first.capabilityToken, WRITER_GRANT)).value).toEqual(value);
+  expect(run.driver.dispatched).toHaveLength(1);
+  expect(run.runRecords(first.runId).find((row) => row.kind === "settle")).toMatchObject({
+    outputSource: "result-tool", resultToolReceipt: { attemptId: `${opId}-a1`, outputDigest },
+  });
+});
 
 test.if(HAVE_GIT)("trusted capture overrides a false no-effect claim and publishes the verified commit", async () => {
   const run = makeWriterRun("int-pass", { writers: { "write the answer": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "none" } } });
