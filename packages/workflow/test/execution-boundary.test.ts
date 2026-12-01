@@ -17,6 +17,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import {
   WindowsJobObjectBoundary,
+  BoundaryPolicy,
   BoundaryUnavailableError,
   ControlError,
   RealClaudeTransport,
@@ -123,6 +124,25 @@ describe("worker execution boundary (test double)", () => {
       expect(other.receipt.denied).toBe(true);
     }
     expect(boundary.authorizeEgress("localhost:52002").allowed).toBe(false);
+  });
+
+  test("a read outside the worktree is denied with a receipt bound to the worker, job, target and operation", () => {
+    const allowed = BoundaryPolicy.authorizeRead(config(), path.join(WT, "src", "a.ts"), "attempt-1");
+    expect(allowed).toEqual({ allowed: true });
+    const denied = BoundaryPolicy.authorizeRead(config(), OUTSIDE, "attempt-1");
+    expect(denied.allowed).toBe(false);
+    if (denied.allowed) return;
+    expect(denied.receipt).toMatchObject({ probe: "read-denial", denied: true, operation: "attempt-1" });
+    expect(denied.receipt.digest).toMatch(/^[a-f0-9]{64}$/);
+    // The same read by another operation, another worker or of another target is a different receipt.
+    const other = BoundaryPolicy.authorizeRead(config(), OUTSIDE, "attempt-2");
+    const peer = BoundaryPolicy.authorizeRead({ ...config(), workerAccount: "afw-peer" }, OUTSIDE, "attempt-1");
+    const elsewhere = BoundaryPolicy.authorizeRead(config(), OUTSIDE + ".other", "attempt-1");
+    const digests = [denied, other, peer, elsewhere].map((d) => (d.allowed ? "" : d.receipt.digest));
+    expect(new Set(digests).size).toBe(4);
+    // A caller that binds no operation still gets a receipt (operation "").
+    const unbound = BoundaryPolicy.authorizeRead(config(), OUTSIDE);
+    expect(unbound.allowed ? undefined : unbound.receipt.operation).toBe("");
   });
 
   test("brokered callbacks are the agent callback and the scoped result tool", () => {
@@ -699,7 +719,8 @@ describe("the real OS execution-boundary launcher refuses fail-closed when unpro
       expect(outcome.reason).toBe(IDENTITY_POOL_PREREQUISITE);
       // The exact missing prerequisite — the provisioned account pool — is named.
       expect(outcome.prerequisite).toBe(IDENTITY_POOL_PREREQUISITE);
-      expect(outcome.prerequisite).toContain("low-privilege Windows worker accounts");
+      // Named ONLY by provisioning item ids (plan section 2.2), never by free text.
+      expect(outcome.prerequisite.split(", ")).toEqual(["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs"]);
     }
   });
 

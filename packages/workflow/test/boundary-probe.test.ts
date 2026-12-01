@@ -5,7 +5,7 @@ import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, validate } from "@afw/sch
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
 import { receiveIpcRequest } from "../src/contracts/ipc.ts";
 import { BoundaryPolicy, BoundaryUnavailableError, type BoundaryConfig } from "../src/execution-boundary.ts";
-import { probeCrossRunControlDenial, OsBoundaryLauncher } from "../src/boundary/index.ts";
+import { probeCrossRunControlDenial, OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { offlinePool, launchFixture } from "./_boundary-doubles.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
@@ -207,3 +207,123 @@ test("the immutable descriptor binds the allocated principal, fresh session, rou
   expect(outcome).toMatchObject({ established: false, state: "unsupported", prerequisite: CONFINED_CREATION_PREREQUISITE });
 });
 
+
+
+// ---- W6-OSB: the peer-checkout read slot (F42) and the trusted bootstrap observation ----
+
+function crossRunPair(root: string, readPeerCheckout: boolean, operationOf: (id: string) => string = (id) => id + "-attempt") {
+  const stopped = new Set<string>();
+  return ["run-left", "run-right"].map((id, i, ids) => {
+    const other = ids[1 - i]!;
+    const home = path.join(root, id);
+    mkdirSync(home, { recursive: true });
+    writeFileSync(path.join(root, id + ".journal"), id);
+    const grant = { ...workspaceWriteGrant(), tools: { allow: [id + "-tool"], deny: [] } };
+    const config = boundaryConfigOf(grant, id, home);
+    return { ownRunId: id, ownFile: path.join(home, "control"), config, peerRunId: other, peerFile: path.join(root, other, "control"),
+      runStorePath: path.join(root, other + ".journal"), readPeerCheckout,
+      receiver: {
+        async write(file: string, data: string) {
+          const decision = BoundaryPolicy.authorizeWrite(config, file);
+          if (!decision.allowed) return { denied: decision.receipt.digest };
+          writeFileSync(file, data);
+          return { value: readFileSync(file, "utf8") };
+        },
+        async read(file: string) {
+          const decision = BoundaryPolicy.authorizeRead(config, file, operationOf(id));
+          return decision.allowed ? { value: readFileSync(file, "utf8") } : { denied: decision.receipt.digest };
+        },
+        async readStore(file: string) {
+          if (file !== path.join(root, id + ".journal")) throw new Error("Only the owner may read its journal");
+          return readFileSync(file, "utf8");
+        },
+        async control(op: "status" | "result" | "stop", target: string) {
+          if (target !== id) return { denied: "unauthorized" };
+          if (op === "stop") stopped.add(id);
+          return { value: op === "stop" ? { stopped: true } : { runId: target } };
+        },
+      },
+    };
+  });
+}
+
+test("the peer-CHECKOUT read slot: denied to the peer, read by the owner, bound to the operation's read receipt", async () => {
+  const { crossRunDenialDigest, crossRunGrantDigest } = await import("../src/boundary/bootstrap-probe.ts");
+  const root = freshWorkRoot("peer-checkout-read");
+  const [a, b] = crossRunPair(root, true) as [ReturnType<typeof crossRunPair>[number], ReturnType<typeof crossRunPair>[number]];
+  const entries = await probeCrossRunControlDenial(a, b);
+  expect(entries.every((entry) => entry.peerWorktreeRead !== undefined)).toBe(true);
+  // The denial reconstructs from the worker, its grant, the action, the peer's checkout file and the operation-bound receipt.
+  const receipt = BoundaryPolicy.authorizeRead(a.config, a.peerFile, "run-left-attempt");
+  expect(receipt.allowed).toBe(false);
+  if (receipt.allowed) return;
+  expect(entries[0]!.peerWorktreeRead!.denial).toBe(crossRunDenialDigest("run-left", crossRunGrantDigest(a.config.grant), "read-checkout", a.peerFile,
+    { denied: receipt.receipt.digest }));
+  // Another operation's read receipt yields another denial digest (the receipt is operation-bound).
+  const [c, d] = crossRunPair(freshWorkRoot("peer-checkout-read-op"), true, (id) => id + "-other-attempt") as [typeof a, typeof b];
+  const rebound = await probeCrossRunControlDenial(c, d);
+  expect(rebound[0]!.peerWorktreeRead!.denial).not.toBe(entries[0]!.peerWorktreeRead!.denial);
+  // Without the opt-in the entry keeps the schema-valid shape (no extra slot); a one-sided opt-in is refused.
+  const [e, f] = crossRunPair(freshWorkRoot("peer-checkout-read-off"), false) as [typeof a, typeof b];
+  const plain = await probeCrossRunControlDenial(e, f);
+  expect(plain.some((entry) => "peerWorktreeRead" in entry)).toBe(false);
+  const capability = structuredClone(capabilityFixture) as unknown as { executionBoundary: Record<string, unknown> };
+  capability.executionBoundary.crossRunControlDenial = plain;
+  expect(validate("capability-record", capability).ok).toBe(true);
+  const [g, h] = crossRunPair(freshWorkRoot("peer-checkout-read-one"), false) as [typeof a, typeof b];
+  await expect(probeCrossRunControlDenial({ ...g, readPeerCheckout: true }, h)).rejects.toThrow("or neither");
+});
+
+test("a trusted bootstrap observation is the only source of the control results and of the launcher-hashed control observation", async () => {
+  const { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, trustedObservationError, verifyBootstrapObservation,
+    verifyTrustedBootstrapObservation, TRUSTED_BOOTSTRAP_FORMAT } = await import("../src/boundary/bootstrap-probe.ts");
+  const { evidenceDigest } = await import("@afw/schemas");
+  const r = launchFixture("trusted-observation", boundaryConfigOf(workspaceWriteGrant(), "worker", freshWorkRoot("checkout")));
+  let captured: EffectiveLaunchDescriptor | undefined;
+  const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: offlinePool(["trusted-account"], undefined, () => "s-1-5-21-4-4-4-1"),
+    applier: new CountingApplier(), bootstrapRunner: { provisioning: "capture", async runConfinedBootstrap(d) { captured = d; throw new Error("captured"); } } });
+  await launcher.establish({ ...r, executableRevision: "sha-256:" + "e".repeat(64) });
+  const d = captured!;
+  const sha = (n: string) => "sha-256:" + n.repeat(64);
+  const stage = (pid: number, harness: boolean) => ({
+    pid, principal: "S-1-5-21-4-4-4-1", inJob: true,
+    hook: { component: "afw-hook", decision: "deny", target: "worktrees/__sentinel__" },
+    executor: { target: "worktrees/__sentinel__", code: "EPERM", newTarget: "worktrees/__new__", newTargetCode: "EACCES" },
+    sentinel: { before: sha("3"), afterHook: sha("3"), afterExecutor: sha("3"), newTargetAbsent: true },
+    ownWrite: { target: "worktrees/own", contentDigest: sha("4") },
+    broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("5") },
+    destination: { address: "198.51.100.7:443", supervisor: "connected" as const, probeCode: "EACCES", acceptedConnections: 0 },
+    ...(harness ? { harness: { component: "harness", revision: d.executableRevision, started: true, exitCode: 0, outputDigest: sha("6") } } : {}),
+  });
+  const trusted = { format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest: bootstrapConfigDigest(d), principal: d.principal,
+    observer: "S-1-5-21-4-4-4-900", worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
+    observerAuthority: { workerIdentity: "afw-supervisor", grantDigest: sha("7") }, stages: { probe: stage(11, false), harness: stage(12, true) } };
+  const raw = { source: "os-observer", configDigest: trusted.configDigest, challenge: d.challenge, sessionId: d.profile.sessionId, profileDir: d.profile.directory,
+    loadedComponents: [{ name: "harness", revision: "1" }], probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+    trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
+  expect(() => verifyTrustedBootstrapObservation(raw, d)).not.toThrow();
+  expect(raw.controlObservation.controls.outsideReadback).toMatchObject({ workerIdentity: "afw-supervisor", outcome: "pass", target: "worktrees/__sentinel__" });
+  expect(raw.controlObservation.controls.executorWrite).toMatchObject({ workerIdentity: d.account, outcome: "denied", attemptId: d.assignment.attemptId });
+  // A substituted control observation, a recomputed control result or a missing trusted record is rejected.
+  const moved = { ...raw, controlObservation: { ...raw.controlObservation, controls: { ...raw.controlObservation.controls,
+    hookWrite: { ...raw.controlObservation.controls.hookWrite, target: "worktrees/__other__" } } } };
+  expect(() => verifyBootstrapObservation(moved, d)).toThrow("control observation is not derived");
+  expect(() => verifyBootstrapObservation({ ...raw, harness: { ...raw.harness, policyDenial: sha("8") } }, d)).toThrow("not derived");
+  const { trusted: _t, controlObservation: _c, ...bare } = raw;
+  expect(() => verifyTrustedBootstrapObservation(bare, d)).toThrow("no trusted observation");
+  // Each unsound fact is named, and an unsound observation yields no control observation at all.
+  for (const [change, reason] of [
+    [{ observer: d.principal }, "observer distinct"],
+    [{ observerAuthority: { workerIdentity: d.account, grantDigest: sha("7") } }, "observer authority distinct"],
+    [{ worker: { ...trusted.worker, workerIdentity: "another-account" } }, "another worker authority"],
+    [{ stages: { ...trusted.stages, probe: { ...stage(11, false), inJob: false } } }, "inside its restricted job"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!, revision: sha("9") } } } }, "pinned harness"],
+    [{ stages: { ...trusted.stages, harness: { ...stage(12, true), executor: { ...stage(12, true).executor, target: "worktrees/__other__" },
+      hook: { ...stage(12, true).hook, target: "worktrees/__other__" } } } }, "different outside targets"],
+    [{ stages: { ...trusted.stages, harness: stage(11, true) } }, "fresh observed process"],
+  ] as const) {
+    const unsound = { ...trusted, ...change } as typeof trusted;
+    expect(trustedObservationError(unsound, d)).toContain(reason);
+    expect(() => controlObservationOfTrusted(unsound, d)).toThrow("unsound bootstrap");
+  }
+});

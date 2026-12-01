@@ -20,8 +20,13 @@ export interface WorkerIdentitySource {
   release(workerId: string): void;
   activeCount(): number;
 }
-export const IDENTITY_POOL_PREREQUISITE =
-  "Wave 6 provisioning of distinct low-privilege Windows worker accounts (AFW_WORKER_ACCOUNTS), resolved to OS security identifiers";
+/**
+ * The provisioning items a worker identity pool needs (plan section 2.2 vocabulary):
+ * distinct low-privilege local worker accounts, each resolved to its own security
+ * identifier, each with a credential reference in the runner's OS credential store.
+ * A launcher refusal names exactly these ids, never free text.
+ */
+export const IDENTITY_POOL_PREREQUISITE = "os.worker-accounts, os.worker-sids, os.worker-credential-refs";
 
 function windowsPrincipal(account: string): string {
   if (process.platform !== "win32") throw new BoundaryUnavailableError(IDENTITY_POOL_PREREQUISITE);

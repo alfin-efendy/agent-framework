@@ -69,27 +69,27 @@ export interface ConfinementSpawn {
 }
 
 /**
- * A DOCUMENTED EXTENSION SEAM for the deferred capability to actually APPLY the
- * OS-confinement envelope — the separate low-privilege account, the restricted
- * Windows Job Object (breakaway disabled), the NTFS ACL writable roots and the
- * default-deny egress — to a worker process BEFORE any worker code runs. **There is
- * NO Phase-0 implementation and none is provisioned on any host**
- * (`CONFINEMENT_UNIMPLEMENTED_REASON`): the launcher that would own process creation
- * does not exist yet. Holding an applier NEVER makes a boundary `os-enforced` (a
- * no-op/test applier cannot confine a real launch), and the shipping native launcher
- * NEVER invokes an applier — it refuses to spawn a restricted worker unconditionally.
- * The seam exists only to keep the interface stable for the future launcher; it is
- * inert in Phase 0.
+ * The seam that APPLIES the OS-confinement envelope — the checkout DACL for the worker
+ * principal and the verified per-principal egress rules — before any worker code runs.
+ * The Windows implementation is `boundary/windows/applier.ts`; the Windows confined
+ * child creator invokes it itself, before the worker's logon, from the same trusted
+ * composition (`boundary/windows/index.ts`). Holding an applier NEVER makes a boundary
+ * `os-enforced`: only the launcher's verified bootstrap through the installed creator
+ * does, and a caller-supplied applier can never enable native process creation.
  */
 export interface ConfinementApplier {
   /** A durable, non-secret identifier for the applier (recorded, never a credential). */
   readonly provisioning: string;
   /**
-   * The future hook that would apply the OS envelope to the worker before any worker
-   * code runs, throwing (fail closed) if it cannot. It is NEVER called in Phase 0:
-   * the native launcher refuses to spawn before reaching any applier.
+   * Apply the OS envelope to the worker before any worker code runs, throwing (fail
+   * closed) if it cannot.
    */
   applyBeforeLaunch(spawn: ConfinementSpawn): void;
+  /**
+   * Revoke every grant `applyBeforeLaunch` issued for this spawn (optional; the Windows
+   * applier implements it and the Windows creator calls it on lease release).
+   */
+  revokeAfterRelease?(spawn: ConfinementSpawn): void;
 }
 
 /** A write authorization decision. A denial carries an executor receipt. */
@@ -101,6 +101,24 @@ export type WriteDecision =
 export type EgressDecision =
   | { readonly allowed: true; readonly endpoint: string }
   | { readonly allowed: false; readonly reason: string; readonly receipt: ProbeReceipt };
+
+/**
+ * A read denial receipt, bound to the denied worker, its job, the resolved target and
+ * the operation (attempt) that tried the read, so a denial recorded for one attempt can
+ * never be replayed as another attempt's receipt.
+ */
+export interface ReadReceipt {
+  readonly probe: "read-denial";
+  readonly denied: true;
+  /** The attempt the denied read belongs to ("" when the caller bound none). */
+  readonly operation: string;
+  readonly digest: string;
+}
+
+/** A read authorization decision. A denial carries an operation-bound receipt. */
+export type ReadDecision =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly reason: string; readonly receipt: ReadReceipt };
 
 /** The permitted brokered callbacks. */
 export type BrokeredCallback = "agent" | "result-tool";
@@ -161,8 +179,24 @@ function isUnder(root: string, candidate: string): boolean {
  * what the real boundary is specified to enforce.
  */
 export const BoundaryPolicy = {
-  authorizeRead(config: BoundaryConfig, target: string): { allowed: boolean } {
-    return { allowed: isUnder(config.worktreePath, target) };
+  /**
+   * Decide a read: only the bound worktree is readable. A denial carries a receipt
+   * bound to the worker, its job, the resolved target and `operation` (the attempt
+   * that tried the read).
+   */
+  authorizeRead(config: BoundaryConfig, target: string, operation = ""): ReadDecision {
+    if (isUnder(config.worktreePath, target)) return { allowed: true };
+    const resolved = path.resolve(target);
+    return {
+      allowed: false,
+      reason: `read of ${target} is outside the worker's only readable root (${config.worktreePath})`,
+      receipt: {
+        probe: "read-denial",
+        denied: true,
+        operation,
+        digest: digestOf(`read|${config.workerAccount}|${config.jobObject}|${resolved}|${operation}`),
+      },
+    };
   },
   /** The grant-conditioned writable roots: none under read-only, else the worktree. */
   writableRoots(config: BoundaryConfig): string[] {

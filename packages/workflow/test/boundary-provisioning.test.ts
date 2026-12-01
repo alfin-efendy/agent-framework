@@ -1,0 +1,213 @@
+// Runner-level provisioning detection (plan phase-1-wave-6-7 sections 2.2/2.3 and 4,
+// W6-OSB deliverable 7; spec 14). Detection inspects OS state only — accounts, SIDs,
+// logon rights, the credential store (never a secret), privileges, file ACLs and the
+// firewall rule group — and fails closed. `scripts/provision-check.ts` exits 0 when
+// every `os.*` item is present, 3 when items are missing (each with remediation text and
+// no secret or path), 1 when a DECLARED item is missing, 2 when it cannot run.
+
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import * as path from "node:path";
+import { RUNNER_PROVISIONING_ITEMS, type ProvisioningReport } from "@afw/schemas";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
+import { renderProvisionCheck, runProvisionCheck } from "../../../scripts/provision-check.ts";
+import { classifyProvisioning, EMPTY_PROVISIONING_DECLARATION, parseProvisioningDeclaration } from "@afw/schemas";
+import {
+  detectWindowsProvisioning, egressProbeDestination, missingRunnerItems, RUNNER_ITEM_REMEDIATION, workerAccountsOf, workerCredentialRef,
+  WORKER_GROUP_SIDS, type WindowsProvisioningProbe,
+} from "../src/boundary/windows/provisioning.ts";
+import { WindowsWorkerIdentitySource } from "../src/boundary/windows/identity.ts";
+import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts";
+import { FakeWindowsApi } from "./_boundary-doubles.ts";
+
+const WORK_ROOT = "work-root-under-test";
+const RUNTIME = "pinned-runtime";
+
+/** A fully provisioned runner, as the shim reports it; each test breaks exactly one fact. */
+function provisioned() {
+  const api = new FakeWindowsApi();
+  const accounts = ["afw-worker-1", "afw-worker-2"];
+  accounts.forEach((account, i) => {
+    api.accounts.set(account, `S-1-5-21-7-7-7-${3001 + i}`);
+    api.credentials.set(workerCredentialRef(account), account);
+  });
+  api.firewall = accounts.map((account) => ({ name: account, enabled: true, direction: "outbound", action: "block",
+    localUser: `O:LSD:(A;;CC;;;${api.accounts.get(account)})`, remoteAddresses: ["Any"] }));
+  api.aces.set(path.resolve(WORK_ROOT), [{ sid: api.runnerSid, allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }]);
+  api.aces.set(path.resolve(RUNTIME), [{ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 0, inherited: true }]);
+  const probe = (overrides: Partial<WindowsProvisioningProbe> = {}): WindowsProvisioningProbe => ({
+    platform: "win32", release: "10.0.26100", workRoot: WORK_ROOT, probeRuntime: RUNTIME, api: () => api,
+    env: { AFW_WORKER_ACCOUNTS: accounts.join(", "), AFW_EGRESS_PROBE_DESTINATION: "198.51.100.7:443" }, ...overrides,
+  });
+  return { api, accounts, probe };
+}
+const present = (report: ProvisioningReport) => report.checks.filter((c) => c.present).map((c) => c.id);
+const missing = (report: ProvisioningReport) => missingRunnerItems(report);
+
+describe("runner-level os.* detection", () => {
+  test("a fully provisioned runner reports all six items present, in canonical order", () => {
+    const { probe } = provisioned();
+    const report = detectWindowsProvisioning(probe());
+    expect(report.checks.map((c) => c.id)).toEqual([...RUNNER_PROVISIONING_ITEMS]);
+    expect(missing(report)).toEqual([]);
+  });
+
+  test("a non-Windows host reports every item missing and never loads the Windows API", () => {
+    const { probe } = provisioned();
+    let loaded = false;
+    const report = detectWindowsProvisioning(probe({ platform: "linux", release: "6.8.0", api: () => { loaded = true; throw new Error("unreachable"); } }));
+    expect(missing(report)).toEqual([...RUNNER_PROVISIONING_ITEMS]);
+    expect(loaded).toBe(false);
+    expect(missing(detectWindowsProvisioning(probe({ release: "6.1.7601" })))).toContain("os.windows-host"); // no nested jobs before Windows 8
+  });
+
+  test.each([
+    ["one listed account", (p: ReturnType<typeof provisioned>) => p.probe({ env: { AFW_WORKER_ACCOUNTS: p.accounts[0]!, AFW_EGRESS_PROBE_DESTINATION: "198.51.100.7:443" } }),
+      ["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs", "os.egress-rule-group"]],
+    ["an administrator worker", (p: ReturnType<typeof provisioned>) => {
+      const local = p.api.localUser.bind(p.api);
+      p.api.localUser = (account: string) => account === p.accounts[1] ? { enabled: true, privilege: "admin" as const } : local(account);
+      return p.probe();
+    }, ["os.worker-accounts"]],
+    ["a disabled worker", (p: ReturnType<typeof provisioned>) => {
+      p.api.localUser = () => ({ enabled: false, privilege: "user" as const });
+      return p.probe();
+    }, ["os.worker-accounts"]],
+    ["no batch logon right", (p: ReturnType<typeof provisioned>) => { p.api.accountRights = () => []; return p.probe(); }, ["os.worker-accounts"]],
+    ["the work root open to Authenticated Users", (p: ReturnType<typeof provisioned>) => {
+      p.api.aces.set(path.resolve(WORK_ROOT), [{ sid: "S-1-5-11", allow: true, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: true }]);
+      return p.probe();
+    }, ["os.worker-accounts"]],
+    ["two accounts on one SID", (p: ReturnType<typeof provisioned>) => { p.api.accounts.set(p.accounts[1]!, p.api.accounts.get(p.accounts[0]!)!); return p.probe(); },
+      ["os.worker-sids"]],
+    // The runner's own SID holds the work root, so the "no worker access to the work root" fact fails too.
+    ["a worker on the runner's own SID", (p: ReturnType<typeof provisioned>) => { p.api.accounts.set(p.accounts[1]!, p.api.runnerSid); return p.probe(); },
+      ["os.worker-accounts", "os.worker-sids", "os.egress-rule-group"]],
+    ["a missing credential reference", (p: ReturnType<typeof provisioned>) => { p.api.credentials.delete(workerCredentialRef(p.accounts[1]!)); return p.probe(); },
+      ["os.worker-credential-refs"]],
+    ["a credential stored for another user", (p: ReturnType<typeof provisioned>) => { p.api.credentials.set(workerCredentialRef(p.accounts[1]!), "someone-else"); return p.probe(); },
+      ["os.worker-credential-refs"]],
+    ["the creation privileges not held", (p: ReturnType<typeof provisioned>) => { p.api.privileges = ["SeChangeNotifyPrivilege"]; return p.probe(); },
+      ["os.process-creation-right"]],
+    ["a runtime the workers cannot execute", (p: ReturnType<typeof provisioned>) => { p.api.aces.set(path.resolve(RUNTIME), []); return p.probe(); },
+      ["os.process-creation-right"]],
+    ["a runtime denied to the workers", (p: ReturnType<typeof provisioned>) => {
+      p.api.aces.set(path.resolve(RUNTIME), [{ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 0, inherited: true },
+        { sid: "S-1-5-11", allow: false, mask: FILE_ACCESS.ALL, flags: 0, inherited: false }]);
+      return p.probe();
+    }, ["os.process-creation-right"]],
+    ["an egress rule missing for one worker", (p: ReturnType<typeof provisioned>) => { p.api.firewall = p.api.firewall.slice(0, 1); return p.probe(); },
+      ["os.egress-rule-group"]],
+    ["an allow rule instead of a block", (p: ReturnType<typeof provisioned>) => { p.api.firewall = p.api.firewall.map((r) => ({ ...r, action: "allow" })); return p.probe(); },
+      ["os.egress-rule-group"]],
+    ["a block rule scoped to some addresses only", (p: ReturnType<typeof provisioned>) => {
+      p.api.firewall = p.api.firewall.map((r) => ({ ...r, remoteAddresses: ["10.0.0.0/8"] }));
+      return p.probe();
+    }, ["os.egress-rule-group"]],
+    ["no prohibited destination", (p: ReturnType<typeof provisioned>) => p.probe({ env: { AFW_WORKER_ACCOUNTS: p.accounts.join(",") } }), ["os.egress-rule-group"]],
+    ["a loopback prohibited destination", (p: ReturnType<typeof provisioned>) =>
+      p.probe({ env: { AFW_WORKER_ACCOUNTS: p.accounts.join(","), AFW_EGRESS_PROBE_DESTINATION: "127.0.0.1:443" } }), ["os.egress-rule-group"]],
+  ])("%s is detected missing (and nothing else)", (_name, arrange, expected) => {
+    const report = detectWindowsProvisioning(arrange(provisioned()));
+    expect(missing(report)).toEqual(expected as never);
+    expect(present(report)).toContain("os.windows-host");
+  });
+
+  test("a check whose OS query fails reports its item missing (fail closed)", () => {
+    const { api, probe } = provisioned();
+    api.failOn.set("firewallRules", 5);
+    api.failOn.set("heldPrivileges", 5);
+    api.failOn.set("credentialUser", 1168);
+    expect(missing(detectWindowsProvisioning(probe()))).toEqual(["os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group"]);
+    const broken = detectWindowsProvisioning(probe({ api: () => { throw new WindowsApiError("platform", 50); } }));
+    expect(present(broken)).toEqual(["os.windows-host"]);
+  });
+
+  test("remediation names what to provision and never carries a path, a drive or a secret", () => {
+    for (const id of RUNNER_PROVISIONING_ITEMS) {
+      const text = RUNNER_ITEM_REMEDIATION[id];
+      expect(text.length).toBeGreaterThan(20);
+      expect(text).not.toMatch(/[A-Za-z]:[\\/]|\\\\|\/home\/|\/Users\/|password=|secret=/);
+    }
+    const { probe } = provisioned();
+    const report = detectWindowsProvisioning(probe({ env: {} }));
+    expect(JSON.stringify(report)).not.toContain(FakeWindowsApi.secretMarker);
+  });
+
+  test("the worker roster, credential references and prohibited destination parse strictly", () => {
+    expect(workerAccountsOf({ AFW_WORKER_ACCOUNTS: " a, b ,A,,c " })).toEqual(["a", "b", "c"]);
+    expect(workerCredentialRef("afw-w1")).toBe("afw-worker/afw-w1");
+    expect(egressProbeDestination({ AFW_EGRESS_PROBE_DESTINATION: "198.51.100.7:443" })).toEqual({ host: "198.51.100.7", port: 443 });
+    expect(egressProbeDestination({ AFW_EGRESS_PROBE_DESTINATION: "[2001:db8::1]:8443" })).toEqual({ host: "2001:db8::1", port: 8443 });
+    for (const bad of ["127.0.0.1:443", "[::1]:443", "example.test:443", "198.51.100.7", "198.51.100.7:70000", "0.0.0.0:1"]) {
+      expect(egressProbeDestination({ AFW_EGRESS_PROBE_DESTINATION: bad })).toBeUndefined();
+    }
+    expect(WORKER_GROUP_SIDS).toContain("S-1-5-11");
+  });
+});
+
+describe("the Windows worker identity pool names only provisioning item ids", () => {
+  test("its prerequisite is exactly the missing ids; it is provisioned only when every item is present", () => {
+    const { api, accounts, probe } = provisioned();
+    const root = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "win-identity-"));
+    let report = detectWindowsProvisioning(probe({ env: {} }));
+    const source = new (class extends WindowsWorkerIdentitySource { protected override leaseRoot() { return root; } })(accounts,
+      { detect: () => report, api: () => api, ttlMs: 0 });
+    expect(source.provisioned).toBe(false);
+    // The creation right does not depend on the roster; every roster item is missing.
+    expect(source.prerequisite()).toBe("os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.egress-rule-group");
+    report = detectWindowsProvisioning(probe());
+    expect(source.provisioned).toBe(true);
+    const a = source.allocate("worker-a"), b = source.allocate("worker-b");
+    expect(a.principal).not.toBe(b.principal);
+    expect(a.principal).toBe(api.accounts.get(accounts[0]!)!.toLowerCase());
+    source.release("worker-a");
+    source.release("worker-b");
+    // Two account names on ONE principal can never be leased as two workers.
+    api.accounts.set(accounts[1]!, api.accounts.get(accounts[0]!)!);
+    source.allocate("worker-c");
+    try { expect(() => source.allocate("worker-d")).toThrow(/exhausted/); } finally { source.release("worker-c"); }
+  });
+});
+
+describe("scripts/provision-check.ts", () => {
+  const report = (presentIds: readonly string[]): ProvisioningReport => ({
+    checks: RUNNER_PROVISIONING_ITEMS.map((id) => presentIds.includes(id) ? { id, present: true } : { id, present: false, remediation: RUNNER_ITEM_REMEDIATION[id] }),
+  });
+  const run = (r: ProvisioningReport, declaration = EMPTY_PROVISIONING_DECLARATION) =>
+    runProvisionCheck({ workRoot: () => WORK_ROOT, detect: () => r, declaration: () => declaration });
+
+  test("exit 0 when every item is present, 3 when undeclared items are missing, 1 when a declared item is missing, 2 when it cannot run", () => {
+    expect(run(report(RUNNER_PROVISIONING_ITEMS)).exit).toBe(0);
+    const unsupported = run(report(["os.windows-host"]));
+    expect(unsupported.exit).toBe(3);
+    expect(unsupported.lines.filter((line) => line.startsWith("  missing"))).toHaveLength(5);
+    const declared = run(report(["os.windows-host"]), parseProvisioningDeclaration(JSON.stringify({ items: ["os.worker-accounts"] })));
+    expect(declared.exit).toBe(1);
+    expect(declared.lines.join("\n")).toContain("DECLARED-MISSING os.worker-accounts");
+    expect(runProvisionCheck({ workRoot: () => { throw new Error("unset"); }, detect: () => report([]), declaration: () => EMPTY_PROVISIONING_DECLARATION }).exit).toBe(2);
+    expect(runProvisionCheck({ workRoot: () => WORK_ROOT, detect: () => report([]), declaration: () => { throw new Error("malformed"); } }).exit).toBe(2);
+    const rendered = renderProvisionCheck(report([]), classifyProvisioning(report([]), EMPTY_PROVISIONING_DECLARATION)).join("\n");
+    expect(rendered).not.toMatch(/[A-Za-z]:[\\/]|\/home\//);
+  });
+
+  test("on this runner the script exits 3 and lists the missing os.* items without printing the work root", () => {
+    const root = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "provision-check-"));
+    mkdirSync(path.join(root, "runner"));
+    writeFileSync(path.join(root, "runner", "provisioning.json"), JSON.stringify({ items: [] }));
+    const env = { ...process.env, AFW_WORK_ROOT: root };
+    delete (env as Record<string, string | undefined>).AFW_WORKER_ACCOUNTS;
+    const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "..", "..", "..", "scripts", "provision-check.ts")], { env, stdout: "pipe", stderr: "pipe" });
+    const output = result.stdout.toString();
+    expect(result.exitCode).toBe(3);
+    for (const id of ["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group"]) {
+      expect(output).toContain("missing   " + id);
+    }
+    if (process.platform !== "win32") expect(output).toContain("missing   os.windows-host");
+    expect(output).not.toContain(root);
+    expect(output).not.toContain(resolveWorkRoot().workRoot);
+    const json = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "..", "..", "..", "scripts", "provision-check.ts"), "--json"], { env, stdout: "pipe" });
+    expect(json.exitCode).toBe(3);
+    expect(JSON.parse(json.stdout.toString()).classification.exit).toBe(3);
+  }, 60_000);
+});

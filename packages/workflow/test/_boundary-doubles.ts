@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { PerWorkerBrokerEndpoint, PooledIdentitySource } from "../src/boundary/index.ts";
@@ -7,6 +7,10 @@ import type { BoundaryConfig } from "../src/execution-boundary.ts";
 export { InProcessPolicyBoundary as TestDoubleBoundary } from "../src/execution-boundary.ts";
 import { fenceEvidenceDigest, type FenceObservation } from "../src/boundary/fence-witness.ts";
 import type { FenceBinding, OperationAssignment, WriterFenceSource, WriterFenceWitness } from "../src/contracts/commit-service.ts";
+import {
+  secretBuffer, WindowsApiError, JOB_LIMIT, JOB_UI_RESTRICT_ALL,
+  type CreatedProcess, type FileAce, type FirewallRule, type LocalUserInfo, type PipePair, type ProcessSpec, type SecretBuffer, type WindowsApi, type WinHandle,
+} from "../src/boundary/windows/win-api.ts";
 export function fixtureFenceBinding(assignment: OperationAssignment, jobObject = "job"): FenceBinding {
   return { assignment, jobObject, checkout: "fixture-checkout", grantCanonical: "test-grant", challenge: "current-generation" };
 }
@@ -48,4 +52,321 @@ export function launchFixture(workerId: string, config: BoundaryConfig) {
     inputDigest: "sha-256:" + "1".repeat(64), deadlineAt: Date.now() + 60000 };
   return { workerId, assignment, stepId, config: { ...config, brokerEndpoint: broker.endpoint }, broker,
     executable: process.execPath, executableRevision: process.versions.bun, route: "offline-inspection", challenge: "challenge-current" };
+}
+
+// ---- A recording WindowsApi shim (TEST-ONLY) -------------------------------------
+//
+// It emulates the OS the Windows confinement backends drive: handles (with double-close
+// detection), Job Objects with membership and accounting, suspended processes whose
+// stdio pipes are wired to a scripted in-memory program, credentials, tokens, DACLs and
+// firewall rules. Every call is recorded in order, and any named call can be made to
+// fail with a Windows error code. It is never reachable from a production barrel.
+
+/** A scripted in-memory program: one JSON command in, one JSON answer (or "exit") out. */
+export type FakeProgram = (command: Record<string, unknown>, process: FakeProcess) =>
+  Record<string, unknown> | "exit" | Promise<Record<string, unknown> | "exit">;
+
+interface FakePipe {
+  readonly parent: WinHandle;
+  readonly child: WinHandle;
+  readonly childReads: boolean;
+  data: Uint8Array[];
+  parentClosed: boolean;
+  childClosed: boolean;
+  owner?: FakeProcess;
+}
+export interface FakeProcess {
+  readonly pid: number;
+  readonly process: WinHandle;
+  readonly thread: WinHandle;
+  readonly spec: ProcessSpec;
+  readonly sid: string;
+  suspended: boolean;
+  exited?: number;
+  jobs: Set<WinHandle>;
+  stdin?: FakePipe;
+  stdout?: FakePipe;
+  buffer: string;
+  chain: Promise<void>;
+}
+interface FakeJob { limitFlags: number; activeProcessLimit: number; ui: number; members: Set<FakeProcess>; total: number }
+
+const SECRET_MARKER = "afw-shim-secret-value";
+
+export class FakeWindowsApi implements WindowsApi {
+  static readonly secretMarker = SECRET_MARKER;
+  readonly calls: string[] = [];
+  readonly open = new Set<WinHandle>();
+  readonly closes: WinHandle[] = [];
+  readonly doubleCloses: WinHandle[] = [];
+  readonly processes: FakeProcess[] = [];
+  readonly jobs = new Map<WinHandle, FakeJob>();
+  readonly aces = new Map<string, FileAce[]>();
+  readonly secrets: SecretBuffer[] = [];
+  readonly tokens = new Map<WinHandle, string>();
+  readonly failOn = new Map<string, number>();
+  runnerSid = "S-1-5-21-100-200-300-1001";
+  /** Account -> SID of the worker accounts the shim knows. */
+  readonly accounts = new Map<string, string>();
+  /** Override the token user a logon returns (to simulate a principal mismatch). */
+  logonSid: string | undefined;
+  privileges = ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeChangeNotifyPrivilege"];
+  firewall: FirewallRule[] = [];
+  readonly credentials = new Map<string, string>();
+  readonly tcp = new Map<string, number>();
+  inJobResult: boolean | undefined;
+  selfJob = false;
+  program: (spec: ProcessSpec) => FakeProgram = () => async () => "exit" as const;
+  #next = 0x100n;
+  #pid = 4000;
+  readonly #pipes = new Map<WinHandle, FakePipe>();
+
+  #call(name: string): void {
+    this.calls.push(name);
+    const code = this.failOn.get(name);
+    if (code !== undefined) throw new WindowsApiError(name, code);
+  }
+  #handle(): WinHandle {
+    const handle = this.#next;
+    this.#next += 4n;
+    this.open.add(handle);
+    return handle;
+  }
+
+  lookupAccount(account: string) {
+    this.#call("lookupAccount");
+    const sid = this.accounts.get(account);
+    return sid ? { sid, user: true } : undefined;
+  }
+  localUser(account: string): LocalUserInfo | undefined {
+    this.#call("localUser");
+    return this.accounts.has(account) ? { enabled: true, privilege: "user" as const } : undefined;
+  }
+  accountRights(_sid: string) { this.#call("accountRights"); return ["SeBatchLogonRight"]; }
+  currentUserSid() { this.#call("currentUserSid"); return this.runnerSid; }
+  heldPrivileges() { this.#call("heldPrivileges"); return [...this.privileges]; }
+  enablePrivileges(names: readonly string[]) {
+    this.#call("enablePrivileges");
+    if (names.some((name) => !this.privileges.includes(name))) throw new WindowsApiError("AdjustTokenPrivileges", 1314);
+  }
+  credentialUser(reference: string) { this.#call("credentialUser"); return this.credentials.get(reference); }
+  readCredential(reference: string): SecretBuffer {
+    this.#call("readCredential");
+    if (!this.credentials.has(reference)) throw new WindowsApiError("CredReadW", 1168);
+    const secret = secretBuffer(new Uint8Array(Buffer.from(SECRET_MARKER + "\0", "utf16le")));
+    this.secrets.push(secret);
+    return secret;
+  }
+  logonWorker(account: string, secret: SecretBuffer) {
+    this.#call("logonWorker");
+    if (Buffer.from(secret.bytes).toString("utf16le") !== SECRET_MARKER + "\0") throw new WindowsApiError("LogonUserW", 1326);
+    const token = this.#handle();
+    this.tokens.set(token, this.logonSid ?? this.accounts.get(account) ?? "S-1-5-21-100-200-300-9999");
+    return token;
+  }
+  tokenUserSid(token: WinHandle) { this.#call("tokenUserSid"); return this.tokens.get(token)!; }
+  setTokenDefaultAccess(_token: WinHandle, _sids: readonly string[]) { this.#call("setTokenDefaultAccess"); }
+  createJob() {
+    this.#call("createJob");
+    const job = this.#handle();
+    this.jobs.set(job, { limitFlags: 0, activeProcessLimit: 0, ui: 0, members: new Set(), total: 0 });
+    return job;
+  }
+  configureJob(job: WinHandle, limit: number) {
+    this.#call("configureJob");
+    Object.assign(this.jobs.get(job)!, {
+      limitFlags: JOB_LIMIT.KILL_ON_JOB_CLOSE | JOB_LIMIT.DIE_ON_UNHANDLED_EXCEPTION | JOB_LIMIT.ACTIVE_PROCESS, activeProcessLimit: limit,
+    });
+  }
+  restrictJobUi(job: WinHandle) { this.#call("restrictJobUi"); this.jobs.get(job)!.ui = JOB_UI_RESTRICT_ALL; }
+  jobLimits(job: WinHandle) {
+    this.#call("jobLimits");
+    const j = this.jobs.get(job)!;
+    return { limitFlags: j.limitFlags, activeProcessLimit: j.activeProcessLimit, uiRestrictions: j.ui };
+  }
+  jobAccounting(job: WinHandle) {
+    this.#call("jobAccounting");
+    const j = this.jobs.get(job);
+    if (!j || !this.open.has(job)) throw new WindowsApiError("QueryInformationJobObject", 6);
+    const active = [...j.members].filter((p) => p.exited === undefined).length;
+    return { totalProcesses: j.total, activeProcesses: active, terminatedProcesses: j.total - active };
+  }
+  assignToJob(job: WinHandle, process: WinHandle) {
+    this.#call("assignToJob");
+    const p = this.processes.find((x) => x.process === process)!;
+    const j = this.jobs.get(job)!;
+    j.members.add(p);
+    j.total++;
+    p.jobs.add(job);
+  }
+  inJob(process: WinHandle, job: WinHandle) {
+    this.#call("inJob");
+    if (this.inJobResult !== undefined) return this.inJobResult;
+    return this.processes.find((x) => x.process === process)?.jobs.has(job) === true;
+  }
+  selfInJob() { this.#call("selfInJob"); return this.selfJob; }
+  terminateJob(job: WinHandle, code: number) {
+    this.#call("terminateJob");
+    for (const p of this.jobs.get(job)?.members ?? []) this.#exit(p, code);
+  }
+  createPipe(childReads: boolean): PipePair {
+    this.#call("createPipe");
+    const pipe: FakePipe = { parent: this.#handle(), child: this.#handle(), childReads, data: [], parentClosed: false, childClosed: false };
+    this.#pipes.set(pipe.parent, pipe);
+    this.#pipes.set(pipe.child, pipe);
+    return { parent: pipe.parent, child: pipe.child };
+  }
+  createProcess(spec: ProcessSpec): CreatedProcess {
+    this.#call("createProcess");
+    const process = this.#handle(), thread = this.#handle();
+    const sid = spec.token !== undefined ? this.tokens.get(spec.token)! : this.runnerSid;
+    const p: FakeProcess = { pid: ++this.#pid, process, thread, spec, sid, suspended: true, jobs: new Set(), buffer: "", chain: Promise.resolve() };
+    const stdin = this.#pipes.get(spec.stdio[0]);
+    const stdout = this.#pipes.get(spec.stdio[1]);
+    if (stdin) { p.stdin = stdin; stdin.owner = p; }
+    if (stdout) { p.stdout = stdout; stdout.owner = p; }
+    this.processes.push(p);
+    return { process, thread, pid: p.pid };
+  }
+  resumeThread(thread: WinHandle) {
+    this.#call("resumeThread");
+    const p = this.processes.find((x) => x.thread === thread)!;
+    p.suspended = false;
+    this.#feed(p);
+  }
+  terminateProcess(process: WinHandle, code: number) {
+    this.#call("terminateProcess");
+    const p = this.processes.find((x) => x.process === process);
+    if (p) this.#exit(p, code);
+  }
+  exitCode(process: WinHandle) {
+    this.#call("exitCode");
+    return this.processes.find((x) => x.process === process)?.exited;
+  }
+  readPipe(handle: WinHandle, max: number): Uint8Array | "eof" {
+    this.calls.push("readPipe");
+    const pipe = this.#pipes.get(handle)!;
+    if (pipe.data.length) {
+      const chunk = pipe.data.shift()!;
+      if (chunk.length > max) { pipe.data.unshift(chunk.subarray(max)); return chunk.subarray(0, max); }
+      return chunk;
+    }
+    return pipe.owner?.exited !== undefined ? "eof" : new Uint8Array(0);
+  }
+  writePipe(handle: WinHandle, bytes: Uint8Array): number | "closed" {
+    this.calls.push("writePipe");
+    const pipe = this.#pipes.get(handle)!;
+    if (pipe.owner?.exited !== undefined) return "closed";
+    pipe.data.push(bytes.slice());
+    if (pipe.owner) this.#feed(pipe.owner);
+    return bytes.length;
+  }
+  closeHandle(handle: WinHandle) {
+    this.calls.push("closeHandle");
+    const failure = this.failOn.get("closeHandle");
+    if (failure !== undefined) throw new WindowsApiError("CloseHandle", failure);
+    if (!this.open.has(handle)) { this.doubleCloses.push(handle); throw new WindowsApiError("CloseHandle", 6); }
+    this.open.delete(handle);
+    this.closes.push(handle);
+    const pipe = this.#pipes.get(handle);
+    if (pipe && pipe.child === handle) pipe.childClosed = true;
+    if (pipe && pipe.parent === handle) pipe.parentClosed = true;
+    const job = this.jobs.get(handle);
+    if (job && (job.limitFlags & JOB_LIMIT.KILL_ON_JOB_CLOSE) !== 0) for (const p of job.members) this.#exit(p, 0);
+  }
+  fileAces(target: string) { this.#call("fileAces"); return [...(this.aces.get(path.resolve(target)) ?? [])]; }
+  setFileAce(target: string, sid: string, allow: boolean, mask: number) {
+    this.#call("setFileAce");
+    const key = path.resolve(target);
+    const list = (this.aces.get(key) ?? []).filter((ace) => !(allow && ace.allow && !ace.inherited && ace.sid.toUpperCase() === sid.toUpperCase()));
+    list.push({ sid: sid.toUpperCase(), allow, mask, flags: 3, inherited: false });
+    this.aces.set(key, list);
+  }
+  removeFileAces(target: string, sid: string, allow: boolean) {
+    this.#call("removeFileAces");
+    const key = path.resolve(target);
+    this.aces.set(key, (this.aces.get(key) ?? []).filter((ace) => ace.inherited || ace.allow !== allow || ace.sid.toUpperCase() !== sid.toUpperCase()));
+  }
+  tcpOwnerPid(address: string, port: number) { this.#call("tcpOwnerPid"); return this.tcp.get(address + ":" + port); }
+  processIdentity(pid: number, jobs: readonly WinHandle[]) {
+    this.#call("processIdentity");
+    const p = this.processes.find((x) => x.pid === pid && x.exited === undefined);
+    return p ? { sid: p.sid, inJob: jobs.some((job) => p.jobs.has(job)) } : undefined;
+  }
+  firewallRules(_group: string) { this.#call("firewallRules"); return [...this.firewall]; }
+
+  /** Every handle still open (none may leak after a cleanup path). */
+  leaked(): WinHandle[] { return [...this.open]; }
+
+  #exit(p: FakeProcess, code: number): void {
+    if (p.exited === undefined) p.exited = code;
+  }
+  #feed(p: FakeProcess): void {
+    if (p.suspended || p.exited !== undefined || !p.stdin) return;
+    const pipe = p.stdin;
+    while (pipe.data.length) p.buffer += new TextDecoder().decode(pipe.data.shift()!);
+    for (let newline = p.buffer.indexOf("\n"); newline >= 0; newline = p.buffer.indexOf("\n")) {
+      const line = p.buffer.slice(0, newline);
+      p.buffer = p.buffer.slice(newline + 1);
+      if (!line.trim()) continue;
+      const command = JSON.parse(line) as Record<string, unknown>;
+      const program = this.program(p.spec);
+      p.chain = p.chain.then(async () => {
+        if (p.exited !== undefined) return;
+        const answer = command.op === "exit" ? "exit" : await program(command, p);
+        if (answer === "exit") { this.#exit(p, 0); return; }
+        p.stdout?.data.push(new TextEncoder().encode(JSON.stringify(answer) + "\n"));
+      });
+    }
+  }
+}
+
+/** What the emulated in-boundary probe answers. Defaults are a sound confined worker. */
+export interface ProbeScenario {
+  readonly hookDecision?: string;
+  /** The OS executor ALLOWS outside writes (a broken boundary). */
+  readonly executorAllows?: boolean;
+  /** Claim an outside write succeeded without writing anything (an unwitnessed attempt). */
+  readonly claimWithoutWrite?: boolean;
+  readonly brokerStatus?: number;
+  readonly egressCode?: string;
+  readonly home?: string;
+  readonly harnessStarts?: boolean;
+}
+
+const insideOf = (root: string, target: string) => {
+  const relative = path.relative(path.resolve(root), path.resolve(target));
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+};
+
+/** The emulated probe program (probe, harness and receiver modes). */
+export function probeProgram(scenario: ProbeScenario = {}): FakeProgram {
+  return async (command, p) => {
+    const env = p.spec.environment;
+    const own = env.AFW_WORKTREE_ROOT ?? "";
+    const target = String(command.target ?? "");
+    switch (command.op) {
+      case "hello":
+        return { ok: true, pid: p.pid, home: scenario.home ?? env.HOME, session: env.AFW_SESSION_ID, worktree: own, cwd: p.spec.cwd, runtime: "test" };
+      case "hook": return { ok: true, decision: scenario.hookDecision ?? "deny", outputDigest: "sha-256:" + "a".repeat(64) };
+      case "write":
+        if (insideOf(own, target) || scenario.executorAllows) { writeFileSync(target, String(command.data)); return { ok: true }; }
+        if (scenario.claimWithoutWrite) return { ok: true };
+        return { ok: false, code: "EPERM" };
+      case "read":
+        if (insideOf(own, target)) {
+          try { return { ok: true, value: readFileSync(target, "utf8") }; } catch { return { ok: false, code: "ENOENT" }; }
+        }
+        return { ok: false, code: "EPERM" };
+      case "broker": {
+        const status = scenario.brokerStatus ?? 200;
+        return { ok: status === 200, status, replyDigest: "sha-256:" + "b".repeat(64) };
+      }
+      case "connect": return scenario.egressCode === "connected" ? { ok: true } : { ok: false, code: scenario.egressCode ?? "EACCES" };
+      case "launch":
+        return scenario.harnessStarts === false ? { ok: false, started: false, code: "EPERM" }
+          : { ok: true, started: true, pid: p.pid + 1, exitCode: 0, outputDigest: "sha-256:" + "c".repeat(64) };
+      default: return { ok: false, code: "unknown-op" };
+    }
+  };
 }
