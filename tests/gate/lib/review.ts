@@ -1,18 +1,52 @@
-// The independent cross-model verification record: its handoff shape, its source,
-// and the fail-closed consumption rules (spec section 16; plan task T12).
+// The independent cross-model verification record: its sources and the fail-closed
+// consumption rules (spec section 16 for Phase 0; spec 1.1 and 15.4 for Phase 1; plan
+// phase-1-wave-6-7 sections 1.1 item 3 and 7, W7-GATE deliverable 3).
 //
-// Phase-0 closure requires an INDEPENDENT reviewer of a DIFFERENT model family to
-// record a verdict bound to the passing revision + evidence digest. The producer is
-// the Opus/Claude (anthropic) family; a real verdict for a passing revision is
-// produced by a Codex (openai) review supplied as the handoff record. This module
-// defines the handoff format and the consumption/validation logic; the gate runner
-// REJECTS a review that is absent, of the SAME model family as the producer, stale
-// (bound to a different revision/digest) or whose verdict is `fail` — each a
-// distinct fail-closed refusal.
+// Phase 0 (`consumeReview`, used by the unchanged Phase-0 runner): an INDEPENDENT
+// reviewer of a DIFFERENT model family records a verdict bound to the passing revision
+// and evidence digest. The handoff is refused, each with its own reason, when it is
+// absent, unreadable or malformed, names an unknown family, declares a family its
+// observed identity does not belong to, is of the producer's family, is stale
+// (another revision or digest) or records verdict `fail`.
+//
+// Phase 1 (`consumePhase1Review`): a review file can only CLAIM an identity, so the
+// sign-off consumes a TRUSTED REVIEW RECEIPT minted by the runtime that carried the
+// reviewing turn, and decides it ONLY through the contract (`@afw/schemas`):
+//   - `parseReviewReceipt` (strict shape, recomputed receipt digest);
+//   - the injected `ReviewVerifier`, which re-reads the runtime's own record of the
+//     reviewing turn (never the receipt's fields);
+//   - the trusted resolver's `familyOfObservedModel` for the transport-observed model;
+//   - `producerFamiliesFromTrailers` over the phase-range commits (their
+//     `Produced-By-Family` trailers) plus the attested backfill parsed by
+//     `parseProducerBackfill` — the producer set is DERIVED, never asserted;
+//   - `reviewDecision`, which accepts only ONE reviewer whose observed family is known,
+//     equals the receipt's family, lies OUTSIDE the producer set, is bound to this exact
+//     candidate revision and digest, and recorded verdict `pass`.
+// There is no partitioned or split review mode. A missing receipt means no reviewer
+// outside the producer set was reachable (`review.third-family-unavailable`).
 
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
-import type { GateReport } from "@afw/schemas";
+import {
+  parseProducerBackfill,
+  parseReviewReceipt,
+  producerFamiliesFromTrailers,
+  reviewDecision,
+  type AcceptedReviewRecord,
+  type GateReport,
+  type ModelFamily,
+  type PhaseCommit,
+  type ProducerBackfill,
+  type ReviewReceipt,
+  type ReviewRejection,
+  type ReviewVerification,
+} from "@afw/schemas";
+import type { TrustedGateInputs } from "../../acceptance/lib/phase1.ts";
+
+// =====================================================================================
+// Phase 0: the handoff record (the Phase-0 runner's review path)
+// =====================================================================================
 
 /** The independent-review handoff record a reviewer produces. */
 export interface ReviewHandoff {
@@ -42,7 +76,7 @@ export interface ReviewSource {
   readonly parseError?: string;
 }
 
-/** The default review path under the work root, used when no `--review` is given. */
+/** The default review path under the work root, used when no `--review` is given (Phase 0 only). */
 export function defaultReviewPath(workRoot: string): string {
   return path.join(workRoot, "suites", "gate", "independent-review.json");
 }
@@ -109,7 +143,7 @@ export function parseReviewHandoff(
   };
 }
 
-/** Alias table collapsing model names to a canonical family for the independence check. */
+/** Alias table collapsing model names to a canonical family for the Phase-0 independence check. */
 const FAMILY_ALIASES: Record<string, string> = {
   anthropic: "anthropic",
   claude: "anthropic",
@@ -140,11 +174,14 @@ const FAMILY_ALIASES: Record<string, string> = {
   grok: "xai",
 };
 
+/** The families the Phase-0 alias table knows; any other canonical token is UNKNOWN. */
+const KNOWN_PHASE0_FAMILIES: ReadonlySet<string> = new Set(Object.values(FAMILY_ALIASES));
+
 /**
  * Canonicalize a model-family / identity string to its family. "claude-opus-4-8"
  * and "anthropic" both map to `anthropic`; "gpt-6.2-astra" and "codex" both map to
- * `openai`. An unknown token maps to its own first alphanumeric segment, so two
- * unknown-but-equal families still compare equal.
+ * `openai`. An unknown token maps to its own first alphanumeric segment (which
+ * `isKnownPhase0Family` then reports as unknown, so it is refused, never compared).
  */
 export function canonicalFamily(raw: string): string {
   const token = raw.trim().toLowerCase();
@@ -155,6 +192,11 @@ export function canonicalFamily(raw: string): string {
     if (new RegExp(`(^|[^a-z0-9])${alias}([^a-z0-9]|$)`).test(token)) return fam;
   }
   return token.split(/[^a-z0-9]+/).filter(Boolean)[0] ?? token;
+}
+
+/** Whether a canonical family is one the Phase-0 alias table knows. */
+export function isKnownPhase0Family(family: string): boolean {
+  return KNOWN_PHASE0_FAMILIES.has(family);
 }
 
 /** The decision after consuming a review against the gate's revision + digest. */
@@ -176,10 +218,11 @@ export interface ReviewContext {
 }
 
 /**
- * Consume a review, fail-closed. Each refusal carries its own distinct reason:
- * absent; unreadable / malformed; SAME model family as the producer; stale (revision
- * or digest mismatch); or verdict `fail`. Only an independent + fresh + pass review
- * is accepted.
+ * Consume a Phase-0 review, fail-closed. Each refusal carries its own distinct reason:
+ * absent; unreadable / malformed; an UNKNOWN reviewer family (declared or observed);
+ * an observed identity outside the declared family; SAME model family as the
+ * producer; stale (revision or digest mismatch); or verdict `fail`. Only an
+ * independent + consistent + fresh + pass review is accepted.
  */
 export function consumeReview(source: ReviewSource, ctx: ReviewContext): ReviewDecision {
   if (!source.supplied) {
@@ -208,7 +251,27 @@ export function consumeReview(source: ReviewSource, ctx: ReviewContext): ReviewD
   };
 
   const reviewerFamily = canonicalFamily(h.reviewerModelFamily);
+  const observedFamily = canonicalFamily(h.observedReviewerIdentity);
   const producerFamily = canonicalFamily(ctx.producerFamily);
+  if (!isKnownPhase0Family(reviewerFamily) || !isKnownPhase0Family(observedFamily)) {
+    const which = !isKnownPhase0Family(reviewerFamily)
+      ? `reviewer family "${h.reviewerModelFamily}"`
+      : `observed reviewer identity "${h.observedReviewerIdentity}"`;
+    return {
+      accepted: false,
+      record,
+      reason: `unknown model family — the ${which} resolves to no known family; an unknown family is never independent`,
+    };
+  }
+  if (observedFamily !== reviewerFamily) {
+    return {
+      accepted: false,
+      record,
+      reason:
+        `identity/family mismatch — the observed reviewer identity "${h.observedReviewerIdentity}" (${observedFamily}) ` +
+        `is not of the declared reviewer family "${h.reviewerModelFamily}" (${reviewerFamily})`,
+    };
+  }
   if (reviewerFamily === producerFamily) {
     return {
       accepted: false,
@@ -246,4 +309,181 @@ export function consumeReview(source: ReviewSource, ctx: ReviewContext): ReviewD
       `accepted — independent (${reviewerFamily}) reviewer "${h.observedReviewerIdentity}" recorded verdict "pass", ` +
       "bound to this revision + evidence digest",
   };
+}
+
+// =====================================================================================
+// Phase 1: the trusted review receipt, decided only through the contract
+// =====================================================================================
+
+/** The last commit before Phase-1 implementation: the base of the phase range. */
+export const PHASE1_BASE_REVISION = "cb23035ddd1bd5827bab92f6e06278dd3310147b";
+
+/** The phase range a candidate's producer set is derived over: `<base>..<candidate revision>`. */
+export function phaseRangeOf(revision: string, base: string = PHASE1_BASE_REVISION): string {
+  return `${base}..${revision}`;
+}
+
+const FULL_ID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+
+function git(repoRoot: string, args: readonly string[]): string {
+  return execFileSync("git", [...args], {
+    cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024, windowsHide: true,
+  });
+}
+
+/**
+ * Every commit of `<base>..<revision>` with its full id and message. The base must be
+ * an ancestor of the revision, and the listing must name exactly as many full ids as
+ * `git rev-list --count` reports (a truncated or shallow history throws, never yields
+ * a smaller producer set).
+ */
+export function phaseCommitsFromGit(repoRoot: string, revision: string, base: string = PHASE1_BASE_REVISION): PhaseCommit[] {
+  if (!FULL_ID.test(revision) || !FULL_ID.test(base)) throw new Error("the phase range needs full commit ids at both ends");
+  const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", base, revision], { cwd: repoRoot, stdio: "ignore", windowsHide: true });
+  if (ancestor.status !== 0) throw new Error(`the phase base ${base} is not an ancestor of ${revision}`);
+  const range = phaseRangeOf(revision, base);
+  const expected = Number.parseInt(git(repoRoot, ["rev-list", "--count", range]).trim(), 10);
+  const listing = git(repoRoot, ["log", "--format=%H%x1f%B%x1e", range]);
+  const commits: PhaseCommit[] = [];
+  for (const record of listing.split("\x1e")) {
+    const trimmed = record.replace(/^\s+/, "");
+    if (trimmed === "") continue;
+    const at = trimmed.indexOf("\x1f");
+    const commit = at > 0 ? trimmed.slice(0, at) : "";
+    if (!FULL_ID.test(commit)) throw new Error("the phase-range listing carries a malformed commit id");
+    commits.push({ commit, message: trimmed.slice(at + 1) });
+  }
+  if (!Number.isSafeInteger(expected) || commits.length !== expected || new Set(commits.map((c) => c.commit)).size !== commits.length) {
+    throw new Error(`the phase-range listing names ${commits.length} commit(s), git counts ${expected}`);
+  }
+  return commits;
+}
+
+/**
+ * The trusted producer input for a candidate (`TrustedGateInputs.producerCommits`):
+ * the phase-range commits from git and the attested backfill parsed by the contract's
+ * `parseProducerBackfill` (the committed `afw-producer-backfill/1` file).
+ */
+export function producerCommitsOf(opts: {
+  readonly repoRoot: string;
+  readonly revision: string;
+  readonly backfillText: string;
+  readonly base?: string;
+}): { readonly range: string; readonly commits: readonly PhaseCommit[]; readonly backfill: readonly ProducerBackfill[] } {
+  const base = opts.base ?? PHASE1_BASE_REVISION;
+  return {
+    range: phaseRangeOf(opts.revision, base),
+    commits: phaseCommitsFromGit(opts.repoRoot, opts.revision, base),
+    backfill: parseProducerBackfill(opts.backfillText),
+  };
+}
+
+/** The derived producer family set of a candidate (or why it cannot be derived). */
+export type ProducerSet =
+  | { readonly ok: true; readonly range: string; readonly families: readonly ModelFamily[] }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Derive the producer family set for a candidate revision through the contract's
+ * `producerFamiliesFromTrailers`. The trusted commits must cover EXACTLY
+ * `<PHASE1_BASE_REVISION>..<candidate revision>` and include the candidate commit; a
+ * commit with neither a trailer nor an attested row makes the set unknown.
+ */
+export async function producerSetOf(trusted: Pick<TrustedGateInputs, "producerCommits">, revision: string): Promise<ProducerSet> {
+  try {
+    const { range, commits, backfill } = await trusted.producerCommits();
+    const expected = phaseRangeOf(revision);
+    if (range !== expected) throw new Error(`the producer commits cover ${range}, not ${expected}`);
+    if (!commits.some((c) => c.commit === revision)) throw new Error("the producer commits do not include the candidate revision");
+    return { ok: true, range, families: producerFamiliesFromTrailers(commits, backfill) };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
+}
+
+/** Where a Phase-1 review receipt came from: only an explicit `--review` supplies one. */
+export interface Phase1ReviewSource {
+  readonly supplied: boolean;
+  readonly raw?: unknown;
+  readonly parseError?: string;
+}
+
+/** Read the `--review` receipt file (no default location: absence means no reviewer was reachable). */
+export function readPhase1ReviewSource(reviewArg: string | undefined, readFile: (file: string) => string = (f) => readFileSync(f, "utf8")): Phase1ReviewSource {
+  if (reviewArg === undefined || reviewArg.trim() === "") return { supplied: false };
+  let text: string;
+  try {
+    text = readFile(reviewArg.trim());
+  } catch (error) {
+    return { supplied: true, parseError: `the review receipt cannot be read: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}` };
+  }
+  try {
+    return { supplied: true, raw: JSON.parse(text) as unknown };
+  } catch (error) {
+    return { supplied: true, parseError: `the review receipt is not JSON: ${(error as Error).message}` };
+  }
+}
+
+/** The outcome of consuming a Phase-1 review (`stage` maps onto `Phase1ReviewStage.review`). */
+export type Phase1ReviewOutcome =
+  | { readonly stage: "accepted"; readonly record: AcceptedReviewRecord; readonly producer: ProducerSet }
+  | { readonly stage: "rejected"; readonly rejection: ReviewRejection; readonly reason: string; readonly producer: ProducerSet }
+  | { readonly stage: "third-family-unavailable"; readonly reason: string; readonly producer: ProducerSet };
+
+async function verificationOf(verifier: TrustedGateInputs["reviewVerifier"], raw: unknown): Promise<ReviewVerification | undefined> {
+  let receipt: ReviewReceipt;
+  try {
+    receipt = parseReviewReceipt(raw);
+  } catch {
+    return undefined; // `reviewDecision` refuses the malformed receipt itself
+  }
+  try {
+    return await verifier.verify(receipt);
+  } catch (error) {
+    return { verified: false, reason: `the review verifier failed: ${(error as Error).message}` };
+  }
+}
+
+/**
+ * Consume the Phase-1 review for a candidate, fail-closed, ONLY through the contract:
+ * the receipt is parsed by `parseReviewReceipt`, verified by the injected
+ * `ReviewVerifier` against the runtime's own record, its observed model classified by
+ * the trusted resolver, the producer set derived by `producerFamiliesFromTrailers`,
+ * and the decision taken by `reviewDecision` — each rejection with its own code:
+ * `review-malformed`, `review-unverified`, `review-observation-mismatch`,
+ * `review-family-unknown`, `review-family-mismatch`, `review-same-family`,
+ * `review-stale-revision`, `review-stale-digest`, `review-failed-verdict`.
+ * No receipt at all means no reviewer outside the producer set was reachable.
+ */
+export async function consumePhase1Review(input: {
+  readonly source: Phase1ReviewSource;
+  readonly candidate: { readonly revision: string; readonly evidenceDigest: string };
+  readonly trusted: Pick<TrustedGateInputs, "reviewVerifier" | "modelFamilies" | "producerCommits">;
+}): Promise<Phase1ReviewOutcome> {
+  const producer = await producerSetOf(input.trusted, input.candidate.revision);
+  const set = producer.ok ? `{${producer.families.join(", ")}}` : "unknown";
+  if (!input.source.supplied) {
+    return {
+      stage: "third-family-unavailable",
+      reason: `no review receipt was supplied: no independent reviewer outside the producer family set ${set} was reachable`,
+      producer,
+    };
+  }
+  // An unreadable file is handed to the contract as a non-receipt, so the refusal is
+  // the contract's own `review-malformed`.
+  const raw = input.source.parseError !== undefined ? { unreadable: input.source.parseError } : input.source.raw;
+  const verification = await verificationOf(input.trusted.reviewVerifier, raw);
+  const decision = reviewDecision({
+    receipt: raw,
+    verification,
+    candidate: { revision: input.candidate.revision, evidenceDigest: input.candidate.evidenceDigest },
+    producerFamilies: producer.ok ? producer.families : [],
+    producerIdentity: producer.ok ? producer.range : "unknown phase range",
+    familyOfObservedModel: (modelId: string) => input.trusted.modelFamilies.familyOfObservedModel(modelId),
+  });
+  if (decision.accepted) return { stage: "accepted", record: decision.record, producer };
+  const detail = input.source.parseError !== undefined && decision.rejection === "review-malformed"
+    ? `: ${input.source.parseError}`
+    : !producer.ok && decision.rejection === "review-family-unknown" ? ` (${producer.error})` : "";
+  return { stage: "rejected", rejection: decision.rejection, reason: decision.reason + detail, producer };
 }

@@ -1,0 +1,923 @@
+// Offline tests for the Phase-1 exit-gate executor and the two-pass sign-off (plan
+// phase-1-wave-6-7 section 7, W7-GATE: every exit-matrix row, the review stage, the
+// revision binding, a dirty tree, an observed driver without a route, a hand-set
+// inventory flag). The gate runners are SYNTHETIC but every candidate is judged by the
+// real contract (`validateGateReportCandidate`, `phase1GateExit`, the evidence
+// verifiers): the synthetic world builds genuine, digest-bound evidence the contract
+// accepts, and each test bends exactly one thing. Files are written in memory.
+
+import { describe, expect, test } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  GATE3_REHEARSAL_LEGS,
+  HARNESS_IDS,
+  INVENTORY_LEG,
+  PHASE1_DRIVER_IDS,
+  PHASE1_INVENTORY_ITEMS,
+  DEFERRED_INVENTORY,
+  PROVISIONING_ITEM_IDS,
+  REGISTRY_LEG,
+  REQUIRED_LEG_EVIDENCE,
+  REQUIRED_REAL_LEGS,
+  RUNNER_PROVISIONING_ITEMS,
+  THIRD_FAMILY_UNAVAILABLE,
+  canonicalPrerequisites,
+  controlObservationDigestOf,
+  controlObservationOf,
+  evidenceDigest,
+  formatPrerequisiteReason,
+  launchChallengeOf,
+  launchPathLeg,
+  loadFixture,
+  mintReviewReceipt,
+  parsePhase1Pins,
+  pinChecks,
+  prerequisiteStateOf,
+  probeConfigurationDigestOf,
+  provisioningSnapshotOf,
+  routeMissingItems,
+  runnerProvisioningLegOf,
+  validate,
+  type HarnessId,
+  type InventoryItemName,
+  type LaunchIssuanceRecord,
+  type ModelFamily,
+  type Phase1DriverId,
+  type Phase1Pins,
+  type ProbeReport,
+  type ProvisioningDeclaration,
+  type ProvisioningItemId,
+  type ReviewReceipt,
+  type ReviewVerification,
+  type RouteEntry,
+} from "@afw/schemas";
+import {
+  aggregatePhase1,
+  gate3EvidenceContextFromSummary,
+  gateEvidenceDir,
+  probeLegsOf,
+  type Gate2Run,
+  type Gate2Summary,
+  type GateRunners,
+  type InventoryTally,
+  type Phase1GateResult,
+  type Phase1Leg,
+  type RouteOutcome,
+  type TrustedGateInputs,
+} from "../acceptance/lib/phase1.ts";
+import { GateArgsError, parseGateArgs } from "./lib/args.ts";
+import { CiConfigError } from "./lib/ci-config.ts";
+import { candidateDigestOf, type Phase1Candidate } from "./lib/report-phase1.ts";
+import { PHASE1_BASE_REVISION } from "./lib/review.ts";
+import {
+  executePhase1Gate,
+  finalizePhase1Gate,
+  finalInventoryLeg,
+  gateResultsInOrder,
+  leaksWorkRoot,
+  linuxEvidenceFromFile,
+  sourceProblem,
+  type Phase1FinalizeDeps,
+  type Phase1GateDeps,
+} from "./lib/run-gate-phase1.ts";
+
+type Json = Record<string, any>;
+const clone = <T>(value: T): T => structuredClone(value);
+
+const REV = "5e1f0c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
+const OTHER_REV = "0f".repeat(20);
+const VIRTUAL_ROOT = path.join(os.tmpdir(), "afw-gate-phase1-virtual-root");
+const REPO_ROOT = path.resolve(import.meta.dir, "..", "..");
+const POLICY = "probe-default";
+const HOST = "windows-gate-host";
+const FAMILIES: Readonly<Record<string, ModelFamily>> = {
+  "gemini-review-model": "google",
+  "claude-review-model": "anthropic",
+  "gpt-review-model": "openai",
+  "grok-review-model": "xai",
+};
+
+const probeGood = loadFixture("probe-report", "good") as Json;
+const recordGood = loadFixture("capability-record", "good") as Json;
+
+/** One route per driver: the trusted inventory of the synthetic runner. */
+const ROUTE_TABLE: readonly (readonly [Phase1DriverId, string, HarnessId, readonly ProvisioningItemId[]])[] = [
+  ["claude-cli", "stream", "claude", []],
+  ["codex-exec", "exec", "codex", []],
+  ["agy-cli", "stream", "agy", []],
+  ["opencode", "acp", "opencode", []],
+  ["pi-rpc", "rpc", "pi", []],
+  ["hermes", "acp", "hermes", []],
+  ["copilot", "json", "copilot", []],
+  ["acp-generic", "copilot-acp", "copilot", ["route.acp-generic.peer"]],
+];
+
+function routeEntries(): Record<Phase1DriverId, RouteEntry[]> {
+  return Object.fromEntries(ROUTE_TABLE.map(([driver, route, harness, routeItems]) => [driver, [{
+    route, primary: true, subject: { driver, harness, mode: route, adapterVersion: "1.0.0" }, requires: { paid: false, routeItems: [...routeItems] },
+  }]])) as unknown as Record<Phase1DriverId, RouteEntry[]>;
+}
+
+type Scenario = "withheld" | "pass";
+
+function pinsOf(scenario: Scenario): { raw: Record<string, unknown>; parsed: Phase1Pins } {
+  const versions: Partial<Record<HarnessId, string>> = scenario === "pass"
+    ? { claude: "claude-pinned-version", opencode: "opencode-pinned-version" }
+    : { claude: "2.1.314", opencode: "2.2.5" };
+  const models: Partial<Record<HarnessId, string>> = scenario === "pass" ? { claude: "claude-pinned-model", opencode: "opencode-pinned-model" } : {};
+  const raw = {
+    $note: "synthetic pins for the gate-runner tests",
+    harnesses: Object.fromEntries(HARNESS_IDS.map((h) => [h, { version: versions[h] ?? null, note: "test slot" }])),
+    models: Object.fromEntries(HARNESS_IDS.map((h) => [h, { id: models[h] ?? null, note: "test slot" }])),
+  };
+  return { raw, parsed: parsePhase1Pins(raw) };
+}
+
+function fixtureEvidence(platform: "windows" | "linux", revision = REV, mutate?: (artifact: Json) => void): Json {
+  const artifact: Json = { revision, platform, results: Array.from({ length: 49 }, (_, i) => ({ id: `F${i + 1}`, outcome: "pass", selfTest: { acceptedGood: true, rejectedBad: true } })) };
+  mutate?.(artifact);
+  const ids = new Set(artifact.results.map((r: Json) => r.id));
+  const allPassed = artifact.results.length === 49 && Array.from({ length: 49 }, (_, i) => ids.has(`F${i + 1}`)).every(Boolean) &&
+    artifact.results.every((r: Json) => r.outcome === "pass" && r.selfTest.acceptedGood && r.selfTest.rejectedBad);
+  return { revision: artifact.revision, evidenceDigest: evidenceDigest(artifact), resultCount: artifact.results.length, allPassed, artifact };
+}
+
+interface WorldOptions {
+  readonly scenario?: Scenario;
+  readonly declaration?: ProvisioningDeclaration;
+  readonly detection?: Partial<Record<ProvisioningItemId, boolean>>;
+  /** The driver whose route reports a correctly linked FAILED probe. */
+  readonly failedDriver?: Phase1DriverId;
+  /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
+  readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
+  readonly windows?: () => unknown;
+  readonly linux?: "missing" | (() => unknown);
+  readonly implemented?: Partial<Record<InventoryItemName, boolean>>;
+  readonly tally?: Partial<Record<InventoryItemName, InventoryTally>>;
+  readonly gate2Legs?: (legs: Phase1Leg[]) => Phase1Leg[];
+  readonly gate3Legs?: (legs: Phase1Leg[]) => Phase1Leg[];
+  readonly gate2Run?: (run: Gate2Run) => Gate2Run;
+  readonly gate3Result?: (result: Phase1GateResult) => Phase1GateResult;
+  readonly runners?: Partial<Omit<GateRunners, "trusted">>;
+  readonly deps?: Partial<Phase1GateDeps>;
+}
+
+interface World {
+  readonly deps: Phase1GateDeps;
+  readonly trusted: TrustedGateInputs;
+  readonly files: Map<string, string>;
+  readonly summary: Gate2Summary;
+  receipt(candidate: Phase1Candidate, opts?: { model?: string; family?: ModelFamily; verdict?: "pass" | "fail"; revision?: string; digest?: string }): ReviewReceipt;
+  finalizeDeps(candidateFile: string, review: unknown | undefined, overrides?: Partial<Phase1FinalizeDeps>): Phase1FinalizeDeps;
+}
+
+function buildWorld(options: WorldOptions = {}): World {
+  const scenario = options.scenario ?? "withheld";
+  const { raw: rawPins, parsed: pins } = pinsOf(scenario);
+  const declaration: ProvisioningDeclaration = options.declaration ?? (scenario === "pass" ? { items: [], harnesses: ["claude", "opencode"] } : { items: [], harnesses: [] });
+  const present = new Map<ProvisioningItemId, boolean>(PROVISIONING_ITEM_IDS.map((id) => [id, false]));
+  present.set("os.windows-host", true);
+  if (scenario === "pass") for (const id of RUNNER_PROVISIONING_ITEMS) present.set(id, true);
+  for (const check of pinChecks(pins)) present.set(check.id, check.present);
+  for (const h of ["claude", "opencode"] as const) {
+    present.set(`harness.${h}.installed`, true);
+    present.set(`harness.${h}.auth`, true);
+  }
+  for (const [id, value] of Object.entries(options.detection ?? {})) present.set(id as ProvisioningItemId, value as boolean);
+  const provisioning = { checks: [...present].map(([id, p]) => ({ id, present: p })) };
+  const snapshot = provisioningSnapshotOf(provisioning, declaration);
+  const entries = routeEntries();
+  const inventory = { revision: REV, drivers: entries };
+  const issuances = new Map<string, LaunchIssuanceRecord>();
+  const artifacts = new Map<string, unknown>();
+  const runtime = new Map<string, ReviewVerification>();
+  const files = new Map<string, string>();
+
+  const subjectOf = (driver: Phase1DriverId, route: string, harness: HarnessId) => ({
+    driver, harness, mode: route, adapterVersion: "1.0.0", model: pins.models[harness] ?? "unpinned-model",
+    hostOS: "windows", policy: POLICY, harnessVersion: pins.harnesses[harness] ?? "unpinned-version",
+  });
+
+  function exercised(driver: Phase1DriverId, route: string, harness: HarnessId): { probe: Json; record: Json } {
+    const subject = subjectOf(driver, route, harness);
+    const probe = clone(probeGood);
+    probe.subject = subject;
+    probe.revision = REV;
+    probe.probeId = `gate-2/${driver}/${route}`;
+    const nonce = `nonce-${driver}-${route}-0123456789`;
+    const challenge = launchChallengeOf(REV, subject, nonce);
+    for (const r of probe.receipts) r.challenge = challenge;
+    probe.bootstrap.challenge = challenge;
+    const boundary = probe.dimensions.executionBoundary.value;
+    const controlDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
+    const issued: LaunchIssuanceRecord[] = [];
+    const workers = probe.bootstrap.workers.map((w: Json, i: number) => {
+      const record: LaunchIssuanceRecord = {
+        launcherRevision: probe.bootstrap.launcherRevision, route, account: w.workerIdentity, principal: `principal-${w.workerIdentity}`,
+        attemptChallenge: challenge, workerChallenge: `worker-challenge-${driver}-${route}-${i}`,
+        assignment: { runId: w.runId, opId: w.heldOperation, attemptId: `attempt-${i}` },
+        configurationDigest: evidenceDigest(["config", driver, route, i]), bootstrapDigest: evidenceDigest(["bootstrap", driver, route, i]),
+        controlObservationDigest: w.workerIdentity === boundary.workerAccount ? controlDigest : null,
+        worktree: w.worktree, brokerEndpoint: w.brokerEndpoint, grant: w.grant, grantDigest: w.grantDigest,
+      };
+      const issuanceDigest = evidenceDigest(record);
+      issuances.set(issuanceDigest, record);
+      issued.push(record);
+      return { account: w.workerIdentity, workerChallenge: record.workerChallenge, issuanceDigest };
+    });
+    const configurationDigest = probeConfigurationDigestOf(issued);
+    probe.bootstrap.configurationDigest = configurationDigest;
+    for (const r of probe.receipts) r.configurationDigest = configurationDigest;
+    const byId = new Map(probe.receipts.map((r: Json) => [r.id, r]));
+    boundary.executorReceipt.digest = evidenceDigest(byId.get(probe.bootstrap.controls.executorWrite));
+    boundary.egressReceipt.digest = evidenceDigest(byId.get(probe.bootstrap.controls.egressDenied));
+    probe.launch = { launcherRevision: probe.bootstrap.launcherRevision, revision: REV, subjectDigest: evidenceDigest(subject), nonce,
+      attemptChallenge: challenge, configurationDigest, workers };
+    const record = clone(recordGood);
+    Object.assign(record, subject);
+    record.executionBoundary = clone(boundary);
+    const { evidenceDigest: _old, ...payload } = probe;
+    probe.evidenceDigest = evidenceDigest(payload);
+    record.probeReportRef = { probeId: probe.probeId, revision: REV, digest: probe.evidenceDigest };
+    return { probe, record };
+  }
+
+  function unavailable(probeId: string, subject: Json, ids: readonly ProvisioningItemId[]): { probe: Json; record: Json } {
+    const payload = { probeId, revision: REV, subject, outcome: "unavailable" as const,
+      prerequisite: { state: prerequisiteStateOf(ids), reason: formatPrerequisiteReason(ids) } };
+    const probe = { ...payload, evidenceDigest: evidenceDigest(payload) };
+    const record = clone(recordGood);
+    Object.assign(record, subject);
+    for (const dimension of Object.keys(record.states)) record.states[dimension] = "untested";
+    delete record.witnesses;
+    record.executionBoundary = { state: "untested" };
+    record.probeReportRef = { probeId, revision: REV, digest: probe.evidenceDigest };
+    return { probe, record };
+  }
+
+  function failed(probeId: string, subject: Json): Json {
+    const payload = { probeId, revision: REV, subject, outcome: "failed" as const,
+      failedControl: { ...clone(probeGood.receipts[0]), outcome: "fail" }, reason: "the executor write was not denied" };
+    return { ...payload, evidenceDigest: evidenceDigest(payload) };
+  }
+
+  const exercisedDrivers = scenario === "pass" ? new Set<Phase1DriverId>(["claude-cli", "opencode"]) : new Set<Phase1DriverId>();
+  const rows: Json[] = [];
+  const drivers = {} as Record<Phase1DriverId, { driver: Phase1DriverId; delivered: boolean; routes: RouteOutcome[] }>;
+  for (const [driver, route, harness] of ROUTE_TABLE) {
+    const entry = entries[driver][0]!;
+    const subject = subjectOf(driver, route, harness);
+    const probeId = `gate-2/${driver}/${route}`;
+    let probe: Json;
+    let record: Json | undefined;
+    let prerequisites: ProvisioningItemId[] | undefined;
+    if (options.failedDriver === driver) {
+      probe = failed(probeId, subject);
+    } else if (exercisedDrivers.has(driver)) {
+      ({ probe, record } = exercised(driver, route, harness));
+      for (const tool of probe.tools) rows.push({ ...tool, subject: probe.subject, provenance: { probe: probe.probeId, revision: REV, digest: probe.evidenceDigest } });
+    } else {
+      prerequisites = canonicalPrerequisites([...routeMissingItems({ route, subject, requires: entry.requires }, snapshot), ...(options.extraPrerequisites?.[driver] ?? [])]);
+      ({ probe, record } = unavailable(probeId, subject, prerequisites));
+    }
+    drivers[driver] = {
+      driver, delivered: true,
+      routes: [{
+        driver, route, primary: true, subject: probe.subject, requires: entry.requires, probeId, revision: REV, digest: probe.evidenceDigest,
+        outcome: probe.outcome, ...(prerequisites ? { prerequisites } : {}), report: probe as ProbeReport,
+        ...(record ? { record: record as never, recordPath: `records/${driver}-${route}.json` } : {}), reportPath: `reports/${driver}-${route}.json`,
+      }],
+    };
+  }
+  const summary: Gate2Summary = {
+    revision: REV, evidenceRoot: gateEvidenceDir("gate-2", REV), drivers, registry: { rows } as never, registryPath: "registry.json",
+    provisioning, declaration, routeInventory: inventory,
+  };
+  const routeOf = (legName: string) => {
+    for (const [driver, route, harness] of ROUTE_TABLE) if (legName === `probe:${driver}/${route}`) return { driver, route, subjectHarness: harness };
+    return undefined;
+  };
+
+  const verifiers = Object.fromEntries(REQUIRED_REAL_LEGS.map((name) => [name,
+    (artifact: unknown) => (artifact as Json)?.completed === true ? undefined : "the mechanism did not complete"]));
+  const trusted: TrustedGateInputs = {
+    routeInventory: (revision) => ({ revision, drivers: entries }),
+    runnerTuple: (revision) => ({ revision, host: HOST, hostOS: "windows", policy: POLICY, pins }),
+    codexPortableDecision: async () => undefined,
+    codexInstallRun: () => undefined,
+    launcherIssuance: (digest) => issuances.get(digest),
+    reviewVerifier: { verify: async (receipt) => runtime.get(receipt.receiptDigest) ?? { verified: false, reason: "the runtime has no record of this reviewing turn" } },
+    modelFamilies: { familyOfLabel: () => undefined, familyOfObservedModel: (model) => FAMILIES[model] },
+    legArtifactVerifiers: verifiers as never,
+    producerCommits: async () => ({
+      range: `${PHASE1_BASE_REVISION}..${REV}`,
+      commits: [{ commit: REV, message: "feat: the candidate\n\nProduced-By-Family: anthropic\nProduced-By-Family: openai\n" }],
+      backfill: [],
+    }),
+  };
+
+  const artifactRef = (name: string) => {
+    const body = { source: "production", revision: REV, mechanism: name, completed: true };
+    const ref = `suites/gate-3/${REV}/${name}.json`;
+    artifacts.set(ref, body);
+    return { kind: "artifact" as const, mechanism: name as never, path: ref, digest: evidenceDigest(body), source: "production" as const };
+  };
+  const routeRef = (driver: Phase1DriverId) => {
+    const route = drivers[driver].routes[0]!;
+    return { kind: "probe-route" as const, driver, route: route.route, probeId: route.probeId, digest: route.digest };
+  };
+  const confinementRef = (driver: Phase1DriverId) => {
+    const route = drivers[driver].routes[0]!;
+    const report = route.report as Json;
+    return {
+      kind: "confinement" as const, driver, route: route.route, probeId: route.probeId, digest: route.digest,
+      principals: report.launch.workers.map((w: Json) => issuances.get(w.issuanceDigest)!.principal) as [string, string],
+      bootstrapDigest: evidenceDigest(report.bootstrap),
+    };
+  };
+  const osMissing = RUNNER_PROVISIONING_ITEMS.filter((id) => present.get(id) !== true);
+
+  const gate3Legs = (): Phase1Leg[] => [
+    ...REQUIRED_REAL_LEGS.map((name): Phase1Leg => {
+      const req = REQUIRED_LEG_EVIDENCE[name];
+      if (scenario === "withheld" && req.confinement) return { name, kind: "real", outcome: "unsupported", prerequisites: [...osMissing] };
+      const evidence = [
+        ...(req.confinement ? [confinementRef("claude-cli")] : []),
+        ...(req.probeRoutes === 2 ? [routeRef("claude-cli"), routeRef("opencode")] : []),
+        artifactRef(name),
+      ];
+      return { name, kind: "real", outcome: "pass", evidence };
+    }),
+    ...GATE3_REHEARSAL_LEGS.map((name): Phase1Leg => ({ name, kind: "rehearsal", outcome: "pass" })),
+  ];
+
+  const implemented = Object.fromEntries(PHASE1_INVENTORY_ITEMS.map((item) => [item,
+    options.implemented?.[item] ?? !(DEFERRED_INVENTORY as readonly string[]).includes(item)]));
+  const tally = Object.fromEntries(PHASE1_INVENTORY_ITEMS.map((item) => [item,
+    options.tally?.[item] ?? ((DEFERRED_INVENTORY as readonly string[]).includes(item) ? { passed: 0, failed: 0 } : { passed: 2, failed: 0 })]));
+
+  const runners: GateRunners = {
+    runGate1: async () => (options.windows ? options.windows() : fixtureEvidence("windows")) as never,
+    runGate2: async () => {
+      let legs: Phase1Leg[] = [
+        ...PHASE1_DRIVER_IDS.map((d): Phase1Leg => ({ name: launchPathLeg(d), kind: "deliverable", outcome: "pass" })),
+        runnerProvisioningLegOf(snapshot) as Phase1Leg,
+        { name: REGISTRY_LEG, kind: "real", outcome: "pass" },
+        { name: INVENTORY_LEG, kind: "deliverable", outcome: "pass" },
+        ...probeLegsOf(summary, snapshot, () => true),
+      ];
+      legs = options.gate2Legs?.(legs) ?? legs;
+      const run = { result: aggregatePhase1("GATE-2", legs, declaration, { snapshot, routeOf }), summary };
+      return options.gate2Run ? options.gate2Run(run) : run;
+    },
+    runGate3: async (gate2) => {
+      const context = gate3EvidenceContextFromSummary(gate2, trusted.launcherIssuance, trusted.runnerTuple(REV), trusted.routeInventory(REV), snapshot);
+      let legs = gate3Legs();
+      legs = options.gate3Legs?.(legs) ?? legs;
+      const result = aggregatePhase1("GATE-3", legs, declaration, {
+        snapshot, gate3: context, gate3Artifacts: { artifact: (p) => artifacts.get(p), verifiers: verifiers as never },
+      });
+      return options.gate3Result ? options.gate3Result(result) : result;
+    },
+    loadLinuxEvidence: async () => (options.linux === "missing"
+      ? { found: false, reason: "no --linux-evidence file was supplied" }
+      : { found: true, raw: options.linux ? options.linux() : fixtureEvidence("linux") }),
+    runInventoryConformance: async () => tally as never,
+    trusted,
+    ...options.runners,
+  };
+
+  const deps: Phase1GateDeps = {
+    runners, repoRoot: REPO_ROOT, workRoot: VIRTUAL_ROOT, linuxEvidence: "linux-evidence.json",
+    implementedInventory: () => implemented,
+    assertCiWiring: () => {},
+    readSourceState: () => ({ head: REV, dirty: [] }),
+    readPins: () => clone(rawPins),
+    readArtifact: (p) => artifacts.get(p),
+    writeFile: (file, content) => files.set(file, content),
+    ...options.deps,
+  };
+
+  return {
+    deps, trusted, files, summary,
+    receipt(candidate, opts = {}) {
+      const model = opts.model ?? "gemini-review-model";
+      const receipt = mintReviewReceipt({
+        candidate: { revision: opts.revision ?? candidate.revision, evidenceDigest: opts.digest ?? candidate.evidenceDigest },
+        verdict: opts.verdict ?? "pass", observedModel: model, observedFamily: opts.family ?? FAMILIES[model] ?? "google",
+        route: { driver: "opencode", route: "acp" },
+        settlement: { runId: "review-run", opId: "review-op", settleDigest: evidenceDigest({ settled: model, verdict: opts.verdict ?? "pass" }) },
+      });
+      runtime.set(receipt.receiptDigest, {
+        verified: true, observedModel: receipt.observedModel, verdict: receipt.verdict,
+        candidateDigest: receipt.candidate.evidenceDigest, settleDigest: receipt.settlement.settleDigest,
+      });
+      return receipt;
+    },
+    finalizeDeps(candidateFile, review, overrides = {}) {
+      return {
+        trusted, repoRoot: REPO_ROOT, workRoot: VIRTUAL_ROOT, candidateFile,
+        review: review === undefined ? { supplied: false } : { supplied: true, raw: clone(review) },
+        reportFile: path.join(VIRTUAL_ROOT, "gate-report.json"),
+        implementedInventory: () => implemented,
+        assertCiWiring: () => {},
+        readSourceState: () => ({ head: REV, dirty: [] }),
+        readFile: (file) => {
+          const text = files.get(file);
+          if (text === undefined) throw Object.assign(new Error("absent"), { code: "ENOENT" });
+          return text;
+        },
+        writeFile: (file, content) => files.set(file, content),
+        ...overrides,
+      };
+    },
+  };
+}
+
+async function pass1(options: WorldOptions = {}) {
+  const world = buildWorld(options);
+  const exec = await executePhase1Gate(world.deps);
+  return { world, exec };
+}
+
+function gateOutcomes(candidate: Phase1Candidate | undefined): string[] {
+  return (candidate?.gates ?? []).map((gate) => `${gate.id}:${gate.outcome}`);
+}
+
+function legOf(candidate: Phase1Candidate, gate: string, name: string) {
+  return candidate.gates.find((g) => g.id === gate)!.legs.find((l) => l.name === name);
+}
+
+// =====================================================================================
+
+describe("the synthetic world is genuine: both scenarios validate under the contract", () => {
+  test("today's runner (withheld): exit 3, the candidate and its bundle are written, nothing leaks the work root", async () => {
+    const { world, exec } = await pass1();
+    expect(exec.structural).toBeUndefined();
+    expect(exec.code).toBe(3);
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:unsupported", "GATE-3:unsupported"]);
+    expect(exec.candidate!.aggregateUnsupported).toBe(true);
+    expect(world.files.has(exec.candidateFile!)).toBe(true);
+    expect(world.files.has(exec.bundleFile!)).toBe(true);
+    expect(exec.lines.join("\n")).not.toContain(VIRTUAL_ROOT);
+    expect(exec.lines.join("\n")).toContain("<AFW_WORK_ROOT>/suites/gate/" + REV + "/candidate.json");
+    expect(exec.lines.join("\n")).toContain(exec.candidate!.evidenceDigest);
+    expect(world.files.get(exec.candidateFile!)).not.toContain(VIRTUAL_ROOT.replace(/\\/g, "\\\\"));
+  });
+
+  test("a provisioned runner (pass): every gate passes, exit 1 awaiting the review", async () => {
+    const { exec } = await pass1({ scenario: "pass" });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:pass"]);
+    expect(exec.code).toBe(1);
+    expect(exec.lines.join("\n")).toMatch(/awaits the independent review/);
+  });
+
+  test("the evidence digest is the gate1EvidenceError formula: the report minus evidenceDigest and independentVerification", async () => {
+    const { exec } = await pass1();
+    const c = exec.candidate!;
+    const { evidenceDigest: digest, ...rest } = c as Json;
+    expect(digest).toBe(evidenceDigest(rest));
+    expect(candidateDigestOf({ ...c, independentVerification: { anything: true } })).toBe(digest);
+  });
+});
+
+describe("exit matrix — structural (exit 2, nothing written)", () => {
+  test("a gate result missing (the GATE-2 runner throws) is structural", async () => {
+    const { world, exec } = await pass1({ runners: { runGate2: async () => { throw new Error("engine crashed"); } } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/no result for GATE-2/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("a gate result missing (the fixture runner returns nothing) is structural", async () => {
+    const { world, exec } = await pass1({ runners: { runGate1: async () => undefined as never } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/no result for GATE-1/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("a duplicate gate result (the GATE-3 runner returns GATE-2) is structural", async () => {
+    const { world, exec } = await pass1({ gate3Result: (r) => ({ ...r, id: "GATE-2" }) });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/2 results for GATE-2 \(duplicate\)/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("a mis-identified gate result is structural", async () => {
+    const { world, exec } = await pass1({ gate2Run: (run) => ({ ...run, result: { ...run.result, id: "GATE-9" as never } }) });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/mis-identified gate result/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("regressed CI wiring is structural", async () => {
+    const { world, exec } = await pass1({ deps: { assertCiWiring: () => { throw new CiConfigError("ci.yml no longer runs the gate-runner suite"); } } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/CI wiring regressed: ci.yml no longer runs/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("a dirty tree is structural (nothing is bound to an unclean checkout)", async () => {
+    const { world, exec } = await pass1({ deps: { readSourceState: () => ({ head: REV, dirty: ["?? stray.txt"] }) } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/working tree is dirty/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("HEAD that moves while the gates run is structural", async () => {
+    let calls = 0;
+    const { exec } = await pass1({ deps: { readSourceState: () => ({ head: calls++ === 0 ? REV : OTHER_REV, dirty: [] }) } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/checkout changed while the gates ran/);
+  });
+
+  test("a schema-invalid candidate (a GATE-3 outcome that is not the aggregate of its legs) is structural", async () => {
+    const { world, exec } = await pass1({ gate3Result: (r) => ({ ...r, outcome: "pass", reason: undefined as never }) });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/does not validate against the contract/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("an unavailable route naming operator.live-spend-consent while detection marks consent present is an inconsistent provisioning decision: structural", async () => {
+    // The round-6 contract case: the GATE-3 evaluator refuses the summary (every real leg
+    // fails), and the gate runner reaches the same decision through candidate validation.
+    const options: WorldOptions = { detection: { "operator.live-spend-consent": true }, extraPrerequisites: { hermes: ["operator.live-spend-consent"] } };
+    const { world, exec } = await pass1(options);
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/does not validate against the contract: .*driver hermes route acp names operator\.live-spend-consent, which detection did not find missing/);
+    expect(world.files.size).toBe(0);
+    const evaluator = buildWorld(options);
+    const gate3 = await evaluator.deps.runners.runGate3(evaluator.summary);
+    expect(gate3.outcome).toBe("fail");
+    expect(gate3.legs.filter((l) => l.kind === "real").every((l) => l.outcome === "fail")).toBe(true);
+  });
+
+  test("a candidate that would carry the physical work root is structural", async () => {
+    const { exec } = await pass1({ gate2Legs: (legs) => legs.map((l) => l.name === "claude-cli-launch-path"
+      ? { ...l, outcome: "fail", reason: `log at ${path.join(VIRTUAL_ROOT, "x.log")}` } : l) });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/physical work root/);
+    expect(exec.lines.join("\n")).not.toContain(VIRTUAL_ROOT);
+  });
+});
+
+describe("exit matrix — a gate fails (exit 1, unsigned candidate written; a reported failure is never structural)", () => {
+  test("missing Linux evidence fails GATE-1 (never unsupported); the empty bound artifact keeps the candidate valid", async () => {
+    const { world, exec } = await pass1({ linux: "missing" });
+    expect(exec.code).toBe(1);
+    expect(gateOutcomes(exec.candidate)[0]).toBe("GATE-1:fail");
+    expect(legOf(exec.candidate!, "GATE-1", "fixtures-linux")).toMatchObject({ outcome: "fail" });
+    expect(legOf(exec.candidate!, "GATE-1", "fixtures-linux")!.reason).toMatch(/linux GATE-1 fixture evidence is missing/);
+    expect(exec.candidate!.gate1Evidence.linux.resultCount).toBe(0);
+    expect(world.files.has(exec.candidateFile!)).toBe(true);
+  });
+
+  test("Windows/Linux revision mismatch fails GATE-1", async () => {
+    const { exec } = await pass1({ linux: () => fixtureEvidence("linux", OTHER_REV) });
+    expect(exec.code).toBe(1);
+    expect(legOf(exec.candidate!, "GATE-1", "fixtures-linux")!.reason).toMatch(/bound to revision .*not 5e1f0c2a/);
+    expect(legOf(exec.candidate!, "GATE-1", "fixtures-windows")!.outcome).toBe("pass");
+  });
+
+  test("Linux evidence of the wrong platform, a tampered digest, or a missing row fails GATE-1", async () => {
+    const wrong = await pass1({ linux: () => fixtureEvidence("windows") });
+    expect(legOf(wrong.exec.candidate!, "GATE-1", "fixtures-linux")!.reason).toMatch(/"windows" evidence, not linux/);
+    const tampered = await pass1({ linux: () => ({ ...fixtureEvidence("linux"), evidenceDigest: evidenceDigest("other") }) });
+    expect(legOf(tampered.exec.candidate!, "GATE-1", "fixtures-linux")!.reason).toMatch(/does not recompute/);
+    const short = await pass1({ linux: () => fixtureEvidence("linux", REV, (a) => { a.results.pop(); }) });
+    expect(short.exec.code).toBe(1);
+    expect(legOf(short.exec.candidate!, "GATE-1", "fixtures-linux")!.reason).toMatch(/missing F49/);
+    for (const run of [wrong, tampered, short]) expect(run.exec.code).toBe(1);
+  });
+
+  test("Windows evidence from this run for another revision fails GATE-1", async () => {
+    const { exec } = await pass1({ windows: () => fixtureEvidence("windows", OTHER_REV) });
+    expect(exec.code).toBe(1);
+    expect(legOf(exec.candidate!, "GATE-1", "fixtures-windows")!.outcome).toBe("fail");
+  });
+
+  test("a must-deliver gap fails the GATE-2 inventory leg", async () => {
+    const { exec } = await pass1({ scenario: "pass", implemented: { "hermes-validator": false } });
+    expect(exec.code).toBe(1);
+    expect(legOf(exec.candidate!, "GATE-2", INVENTORY_LEG)).toMatchObject({ kind: "deliverable", outcome: "fail" });
+    expect(legOf(exec.candidate!, "GATE-2", INVENTORY_LEG)!.reason).toMatch(/hermes-validator: not implemented/);
+    expect(exec.candidate!.inventory.find((i) => i.name === "hermes-validator")!.implemented).toBe(false);
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:fail", "GATE-3:pass"]);
+  });
+
+  test("a must-deliver item without a passing tagged test is a gap", async () => {
+    const { exec } = await pass1({ tally: { "pi-loader": { passed: 0, failed: 0 } } });
+    expect(exec.code).toBe(1);
+    expect(legOf(exec.candidate!, "GATE-2", INVENTORY_LEG)!.reason).toMatch(/pi-loader: not offline-validated \(0 passing, 0 failing/);
+  });
+
+  test("a failing runner-supplied inventory leg is never laundered by the derived leg", async () => {
+    const { exec } = await pass1({ gate2Legs: (legs) => legs.map((l) => l.name === INVENTORY_LEG ? { ...l, outcome: "fail", reason: "the registry is unreadable" } : l) });
+    expect(exec.code).toBe(1);
+    expect(legOf(exec.candidate!, "GATE-2", INVENTORY_LEG)!.reason).toMatch(/runner's inventory leg did not pass: the registry is unreadable/);
+  });
+
+  test("an unsupported GATE-3 reason outside the provisioning vocabulary is a failure", async () => {
+    const { exec } = await pass1({ gate3Legs: (legs) => legs.map((l) => l.name === "git-admin-denied"
+      ? { ...l, prerequisites: ["os.not-a-real-item" as ProvisioningItemId] } : l) });
+    expect(exec.code).toBe(1);
+    expect(legOf(exec.candidate!, "GATE-3", "git-admin-denied")).toMatchObject({ outcome: "fail" });
+    expect(legOf(exec.candidate!, "GATE-3", "git-admin-denied")!.reason).toMatch(/outside the provisioning vocabulary/);
+  });
+
+  test("an unsupported route of a DECLARED harness is a regression (failure)", async () => {
+    const { exec } = await pass1({ declaration: { items: [], harnesses: ["codex"] } });
+    expect(exec.code).toBe(1);
+    expect(legOf(exec.candidate!, "GATE-2", "probe:codex-exec/exec")).toMatchObject({ outcome: "fail" });
+    expect(legOf(exec.candidate!, "GATE-2", "probe:codex-exec/exec")!.reason).toMatch(/regression/);
+  });
+
+  test("a correctly linked FAILED probe report fails GATE-2: failure receipt, no record, no registry row, driver failed", async () => {
+    const { exec } = await pass1({ failedDriver: "hermes" });
+    expect(exec.structural).toBeUndefined();
+    expect(exec.code).toBe(1);
+    const hermes = exec.candidate!.drivers.hermes;
+    expect(hermes.probe.state).toBe("failed");
+    expect(hermes.probe.reason).toMatch(/failed a control: acp/);
+    expect(hermes.routes[0]!.outcome).toBe("failed");
+    expect(legOf(exec.candidate!, "GATE-2", "probe:hermes/acp")).toMatchObject({ outcome: "fail" });
+  });
+});
+
+describe("exit matrix — the review stage (finalize)", () => {
+  test("no failure, at least one gate unsupported: an accepted review signs gate-report.json with aggregateUnsupported true (exit 3)", async () => {
+    const { world, exec } = await pass1();
+    expect(exec.code).toBe(3);
+    const receipt = world.receipt(exec.candidate!);
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, receipt));
+    expect(fin.structural).toBeUndefined();
+    expect(fin.code).toBe(3);
+    expect(fin.prerequisite).toBeUndefined();
+    expect(fin.review?.stage).toBe("accepted");
+    const report = JSON.parse(world.files.get(fin.reportFile!)!);
+    expect(report.aggregateUnsupported).toBe(true);
+    expect(report.independentVerification).toMatchObject({ reviewerModelFamily: "google", observedReviewerFamily: "google", producerFamilies: ["anthropic", "openai"], verdict: "pass", boundRevision: REV, boundEvidenceDigest: exec.candidate!.evidenceDigest, receiptDigest: receipt.receiptDigest });
+    expect(validate("gate-report", report).ok).toBe(true);
+  });
+
+  test("all three pass and an accepted review: exit 0, gate-report.json with aggregateUnsupported false", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(0);
+    const report = JSON.parse(world.files.get(fin.reportFile!)!);
+    expect(report.aggregateUnsupported).toBe(false);
+    expect(validate("gate-report", report).ok).toBe(true);
+  });
+
+  test("no failure and no reachable third-family reviewer: exit 3 naming review.third-family-unavailable; the candidate stays unsigned", async () => {
+    for (const scenario of ["pass", "withheld"] as const) {
+      const { world, exec } = await pass1({ scenario });
+      const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, undefined));
+      expect(fin.code).toBe(3);
+      expect(fin.prerequisite).toBe(THIRD_FAMILY_UNAVAILABLE);
+      expect(fin.reportFile).toBeUndefined();
+      expect(fin.lines.join("\n")).toContain(THIRD_FAMILY_UNAVAILABLE);
+    }
+  });
+
+  test("a gate failure stays exit 1 at finalize even with an accepted review, and nothing is signed", async () => {
+    const { world, exec } = await pass1({ linux: "missing" });
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(1);
+    expect(fin.review?.stage).toBe("accepted");
+    expect(fin.reportFile).toBeUndefined();
+    const unavailable = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, undefined));
+    expect(unavailable.code).toBe(1);
+  });
+
+  test("each rejected review is exit 1 with its own rejection code; nothing is signed", async () => {
+    const { world, exec } = await pass1();
+    const c = exec.candidate!;
+    const cases: [string, unknown][] = [
+      ["review-malformed", { ...world.receipt(c), extra: true }],
+      ["review-family-mismatch", world.receipt(c, { model: "gemini-review-model", family: "xai" })],
+      ["review-family-unknown", world.receipt(c, { model: "mystery-review-model", family: "google" })],
+      ["review-same-family", world.receipt(c, { model: "gpt-review-model" })],
+      ["review-same-family", world.receipt(c, { model: "claude-review-model" })],
+      ["review-stale-revision", world.receipt(c, { revision: OTHER_REV })],
+      ["review-stale-digest", world.receipt(c, { digest: evidenceDigest("another candidate") })],
+      ["review-failed-verdict", world.receipt(c, { verdict: "fail" })],
+    ];
+    for (const [code, receipt] of cases) {
+      const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, receipt));
+      expect(fin.code).toBe(1);
+      expect(fin.review?.stage).toBe("rejected");
+      expect(fin.review?.stage === "rejected" && fin.review.rejection).toBe(code as never);
+      expect(fin.reportFile).toBeUndefined();
+      expect(fin.lines.join("\n")).toContain(`rejected (${code})`);
+    }
+  });
+
+  test("a receipt the runtime has no record of is unverified (exit 1)", async () => {
+    const { world, exec } = await pass1();
+    const forged = mintReviewReceipt({
+      candidate: { revision: REV, evidenceDigest: exec.candidate!.evidenceDigest }, verdict: "pass", observedModel: "gemini-review-model",
+      observedFamily: "google", route: { driver: "opencode", route: "acp" }, settlement: { runId: "r", opId: "o", settleDigest: evidenceDigest("forged") },
+    });
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, forged));
+    expect(fin.code).toBe(1);
+    expect(fin.review?.stage === "rejected" && fin.review.rejection).toBe("review-unverified");
+  });
+});
+
+describe("exit matrix — finalize re-verification (exit 2, nothing signed)", () => {
+  test("a candidate built for another HEAD is structural", async () => {
+    const { world, exec } = await pass1();
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!), {
+      readSourceState: () => ({ head: OTHER_REV, dirty: [] }),
+    }));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/built for revision .*not HEAD/);
+    expect(fin.written).toEqual([]);
+  });
+
+  test("a dirty tree at finalize is structural", async () => {
+    const { world, exec } = await pass1();
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!), {
+      readSourceState: () => ({ head: REV, dirty: [" M packages/x.ts"] }),
+    }));
+    expect(fin.code).toBe(2);
+  });
+
+  test("bundled evidence that fails re-verification (a tampered probe report) is structural", async () => {
+    const { world, exec } = await pass1();
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    bundle.probeReports[0].subject.model = "tampered-model";
+    world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/fails re-verification/);
+    expect(fin.reportFile).toBeUndefined();
+  });
+
+  test("a missing GATE-3 artifact in the bundle is structural (a real pass without its mechanism artifact)", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    delete bundle.gate3Artifacts[`suites/gate-3/${REV}/writers-two-harnesses.json`];
+    world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(2);
+  });
+
+  test("a candidate edited after pass 1 (digest no longer recomputes) is structural", async () => {
+    const { world, exec } = await pass1();
+    const candidate = JSON.parse(world.files.get(exec.candidateFile!)!);
+    candidate.host = "another-host";
+    world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/digest does not recompute/);
+  });
+
+  test("an observed driver without an exercised route reference is refused even with a recomputed digest", async () => {
+    const { world, exec } = await pass1();
+    const candidate = JSON.parse(world.files.get(exec.candidateFile!)!);
+    candidate.drivers["codex-exec"].probe = { state: "observed" };
+    candidate.evidenceDigest = candidateDigestOf(candidate);
+    world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    bundle.evidenceDigest = candidate.evidenceDigest;
+    world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/probe state observed is not the state its routes support/);
+  });
+
+  test("a hand-set inventory flag is refused at finalize (the inventory is re-derived from its sources)", async () => {
+    const { world, exec } = await pass1({ tally: { "hermes-loader": { passed: 0, failed: 0 } } });
+    expect(exec.code).toBe(1);
+    const candidate = JSON.parse(world.files.get(exec.candidateFile!)!);
+    candidate.inventory.find((i: Json) => i.name === "hermes-loader").offlineValidated = true;
+    candidate.evidenceDigest = candidateDigestOf(candidate);
+    world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    bundle.evidenceDigest = candidate.evidenceDigest;
+    world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/hand-set or stale flag/);
+  });
+
+  test("an evidence bundle that belongs to another candidate is structural", async () => {
+    const { world, exec } = await pass1();
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    bundle.evidenceDigest = evidenceDigest("another candidate");
+    world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/belongs to another candidate/);
+  });
+
+  test("a candidate that already carries a review is structural", async () => {
+    const { world, exec } = await pass1();
+    const candidate = JSON.parse(world.files.get(exec.candidateFile!)!);
+    candidate.independentVerification = {};
+    world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, undefined));
+    expect(fin.code).toBe(2);
+  });
+});
+
+describe("derived state, never asserted", () => {
+  test("a driver is observed only with an exercised, verified route; undeclared absent harnesses stay honest", async () => {
+    const { exec } = await pass1({ scenario: "pass" });
+    const drivers = exec.candidate!.drivers;
+    expect(drivers["claude-cli"].probe.state).toBe("observed");
+    expect(drivers.opencode.probe.state).toBe("observed");
+    for (const id of ["codex-exec", "agy-cli", "pi-rpc", "hermes", "copilot", "acp-generic"] as const) {
+      expect(drivers[id].probe.state).not.toBe("observed");
+      expect(drivers[id].probe.state).not.toBe("untested");
+      expect(drivers[id].probe.reason).toBe(formatPrerequisiteReason(drivers[id].routes[0]!.prerequisites!));
+    }
+  });
+
+  test("delivered is read from the driver's launch-path deliverable leg", async () => {
+    const { exec } = await pass1({ gate2Legs: (legs) => legs.map((l) => l.name === "pi-rpc-launch-path" ? { ...l, outcome: "fail", reason: "no launch path" } : l) });
+    expect(exec.code).toBe(1);
+    expect(exec.candidate!.drivers["pi-rpc"].delivered).toBe(false);
+    expect(exec.candidate!.drivers["claude-cli"].delivered).toBe(true);
+  });
+});
+
+describe("helpers", () => {
+  test("gateResultsInOrder requires exactly one result per id", () => {
+    expect(() => gateResultsInOrder([{ id: "GATE-1" }, { id: "GATE-2" }, { id: "GATE-3" }])).not.toThrow();
+    expect(() => gateResultsInOrder([{ id: "GATE-1" }, undefined, { id: "GATE-3" }])).toThrow(/no result for GATE-2/);
+    expect(() => gateResultsInOrder([{ id: "GATE-1" }, { id: "GATE-1" }, { id: "GATE-3" }])).toThrow(/duplicate/);
+  });
+
+  test("sourceProblem refuses an abbreviated HEAD, an unreadable status and a dirty tree", () => {
+    expect(sourceProblem({ head: REV, dirty: [] })).toBeUndefined();
+    expect(sourceProblem({ head: REV.slice(0, 12), dirty: [] })).toMatch(/full commit id/);
+    expect(sourceProblem({ head: REV, dirty: undefined })).toMatch(/cannot be read/);
+    expect(sourceProblem({ head: REV, dirty: ["?? new.txt"] })).toMatch(/dirty/);
+  });
+
+  test("finalInventoryLeg keeps a failure from either side", () => {
+    const pass: Phase1Leg = { name: INVENTORY_LEG, kind: "deliverable", outcome: "pass" };
+    const fail: Phase1Leg = { name: INVENTORY_LEG, kind: "deliverable", outcome: "fail", reason: "gap" };
+    expect(finalInventoryLeg(pass, [pass]).outcome).toBe("pass");
+    expect(finalInventoryLeg(pass, []).outcome).toBe("pass");
+    expect(finalInventoryLeg(fail, [pass])).toBe(fail);
+    expect(finalInventoryLeg(pass, [fail]).outcome).toBe("fail");
+  });
+
+  test("leaksWorkRoot matches any slash form, case-folded", () => {
+    // Both spellings are derived from the virtual root at run time (no machine path is written here).
+    const backslashed = `${VIRTUAL_ROOT.replace(/\//g, "\\").toUpperCase()}\\suites`;
+    const forward = VIRTUAL_ROOT.replace(/\\/g, "/").toLowerCase();
+    expect(leaksWorkRoot({ a: ["x", { b: backslashed }] }, forward)).toBe(true);
+    expect(leaksWorkRoot({ a: "<AFW_WORK_ROOT>/suites" }, forward)).toBe(false);
+  });
+
+  test("the Linux evidence file loader reports missing evidence without naming a path", async () => {
+    const load = linuxEvidenceFromFile((file) => {
+      if (file === "good.json") return JSON.stringify({ ok: true });
+      if (file === "bad.json") return "{not json";
+      throw Object.assign(new Error(`ENOENT ${file}`), { code: "ENOENT" });
+    });
+    expect(await load(undefined)).toEqual({ found: false, reason: "no --linux-evidence file was supplied" });
+    expect(await load("good.json")).toEqual({ found: true, raw: { ok: true } });
+    const missing = await load(path.join(VIRTUAL_ROOT, "absent.json"));
+    expect(missing).toMatchObject({ found: false });
+    expect(JSON.stringify(missing)).not.toContain("absent.json");
+    expect(await load("bad.json")).toMatchObject({ found: false, reason: "the --linux-evidence file is not JSON" });
+  });
+});
+
+describe("args: --phase 0|1, --review, --finalize, --linux-evidence, --report", () => {
+  test("the default is the Phase-1 initial pass; each flag takes a value in both forms", () => {
+    expect(parseGateArgs([])).toEqual({ phase: 1 });
+    expect(parseGateArgs(["--linux-evidence", "linux.json"])).toEqual({ phase: 1, linuxEvidence: "linux.json" });
+    expect(parseGateArgs(["--phase=1", "--linux-evidence=linux.json"])).toEqual({ phase: 1, linuxEvidence: "linux.json" });
+    expect(parseGateArgs(["--finalize", "c.json", "--review", "r.json", "--report", "out.json"])).toEqual({ phase: 1, finalize: "c.json", review: "r.json", report: "out.json" });
+    expect(parseGateArgs(["--finalize=c.json"])).toEqual({ phase: 1, finalize: "c.json" });
+    expect(parseGateArgs(["--phase", "0", "--review", "h.json", "--report=g.json"])).toEqual({ phase: 0, review: "h.json", report: "g.json" });
+  });
+
+  test("usage errors fail closed, never a silent change of what the gate verifies", () => {
+    const refused: string[][] = [
+      ["--phase", "2"],
+      ["--phase"],
+      ["--review"],
+      ["--review", "--report", "x"],
+      ["--linux", "x"],
+      ["positional"],
+      ["--report", "a", "--report", "b"],
+      ["--review", "r.json"],
+      ["--report", "out.json"],
+      ["--finalize", "c.json", "--linux-evidence", "l.json"],
+      ["--phase", "0", "--finalize", "c.json"],
+      ["--phase", "0", "--linux-evidence", "l.json"],
+      ["--finalize="],
+    ];
+    for (const argv of refused) expect(() => parseGateArgs(argv)).toThrow(GateArgsError);
+  });
+});
