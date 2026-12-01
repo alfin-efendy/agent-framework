@@ -48,7 +48,7 @@ import {
 } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import type { ErrorEnvelope, JournalRecord } from "@afw/schemas";
 import { isDeepStrictEqual } from "node:util";
@@ -91,6 +91,9 @@ import { ownsRunLock, tryAcquireRunLock } from "./run-lock.ts";
 import { AgentCapExceeded, Scheduler, SchedulerAborted } from "./scheduler.ts";
 import { AdmissionOwner } from "./admission-owner.ts";
 import { BudgetLedger } from "../budget/index.ts";
+import { JournalAdmissionStore } from "../contracts/budget-authority.ts";
+import { replayBudget, budgetObservationsInOrder, type BudgetReplayOwner } from "../journal/replay.ts";
+import type { SourceReading } from "../contracts/admission.ts";
 import { PendingDecisions, type Pending } from "./needs-input.ts";
 import { DecisionAuthority, type AnswerRequest, type DecisionResult, type GateAction } from "./approval.ts";
 import { RegistryWriter, lifecycleOf } from "./registry-writer.ts";
@@ -237,6 +240,13 @@ export interface RunRequest {
   /** A fault injected after the Nth settle flush (crash tests). */
   readonly faultAfterSettleFlush?: number;
   /**
+   * TEST-ONLY pre-dispatch cut (fixtures F30/F44): crash BEFORE the call at this
+   * zero-based call index is admitted, so the origin leaves a cached prefix with no
+   * reservation for the interrupted branch and resume admits that op exactly once at the
+   * cached-to-live boundary. Never persisted, so a resume never re-arms it.
+   */
+  readonly faultBeforeAdmit?: number;
+  /**
    * TEST-ONLY crash-staging seam (review acceptance-r3 #1 / G-E). When set, after the
    * Nth settle flush the next journal append HOLDS the process LIVE (blocks, still
    * running) at the durable fault point instead of throwing-and-unwinding, so an
@@ -347,6 +357,10 @@ interface PersistedRequest {
   readonly interaction?: InteractionPolicy;
   readonly parentRunId?: string;
   readonly childCredentialDigest?: string;
+  /** The shared turn identity the run's token budget is accounted under (spec 6.2/6.6). */
+  readonly turnIdentity?: string;
+  /** The turn's total token budget (null = unbounded), fixed when the turn first opened. */
+  readonly budgetTotal?: number | null;
 }
 
 /** The durable, on-disk operation-bound receipt a crash-after-effect reconciles from. */
@@ -487,6 +501,14 @@ export class Supervisor {
   private readonly childCredentialsByRun = new Map<string, ChildCredential>();
   /** The cross-run admission owner keyed by the shared turn identity (spec 6.2/6.6). */
   private readonly admissionOwner = new AdmissionOwner();
+  /**
+   * The worker-usage readings this supervisor has itself issued from an observed
+   * settlement (spec 6.3/6.4). The turn ledger's trusted usage adapter authenticates
+   * ONLY an object from this set, so no worker-authored payload is ever charged as a
+   * cumulative counter — the supervisor reads the token count at settlement, mints the
+   * reading, and charges it. Identity-based (a WeakSet), so the object cannot be forged.
+   */
+  private readonly issuedUsageReadings = new WeakSet<object>();
   /** Per-run-tree schedulers, shared by a tree's parent and child runs. */
   private readonly schedulers = new Map<string, Scheduler>();
   /** Pending needs-input / approval items and the authenticated human decisions (9.3). */
@@ -941,11 +963,7 @@ export class Supervisor {
     // concurrency slot.
     let ledger: BudgetLedger | undefined;
     if (request.turnIdentity) {
-      ledger = this.admissionOwner.has(request.turnIdentity)
-        ? this.admissionOwner.authorityFor(request.turnIdentity)
-        : this.admissionOwner.open({ mode: "standalone", identity: request.turnIdentity, total: request.budgetTotal ?? null });
-      if (request.parentRunId) this.admissionOwner.registerChild(request.turnIdentity, runId, request.parentRunId);
-      else this.admissionOwner.registerRoot(request.turnIdentity, runId, treeId);
+      ledger = this.openTurnLedger(request, runId, dir, treeId, redactor, resolvedGrant, capability);
     }
 
     const state: RunState = {
@@ -1024,6 +1042,32 @@ export class Supervisor {
       settlementCounter = outcome.settlementCounter;
       blockedOps.push(...outcome.blockedOps);
     }
+
+    // Ordered budget-observation replay (spec 6.4, F30/F44): when a budgeted run resumes,
+    // the recorded reads and admissions feed a cursor over the durable tagged budget
+    // journal. The cursor reproduces each recorded reservation and read of a cached op in
+    // RECORDED order (so the guest sees the same spent/remaining and takes the same
+    // admit/throw branch), then hands off to the LIVE ledger at the first op past the
+    // cached prefix — so the live ledger's accounting applies only to NEW work and the
+    // original debits are never double-charged. The dispatch/settle cache that decides
+    // which ops are cached lives in the (legacy) run journal, so the supervisor supplies
+    // those cached op ids to the cursor explicitly.
+    let budgetReplay: ReturnType<typeof replayBudget> | undefined;
+    if (replay && ledger && request.turnIdentity) {
+      const budgetPath = this.budgetJournalPath(dir);
+      if (existsSync(budgetPath)) {
+        const budgetRecords = new Journal(budgetPath, undefined, undefined, redactor).readAll();
+        if (budgetObservationsInOrder(budgetRecords).length > 0) {
+          const cachedOps = new Set([...cache.keys()].map((callIdentity) => `${runId}-${callIdentity}`));
+          const owner: BudgetReplayOwner = {
+            ledger, generation: `${runId}-resume-${randomUUID()}`, current: [], cachedOps,
+            ownsRun: (id) => this.admissionOwner.ownsRun(request.turnIdentity!, id),
+            authorizeRead: () => true,
+          };
+          budgetReplay = replayBudget(budgetRecords, owner);
+        }
+      }
+    }
     if (blockedOps.length > 0) {
       // A pending op whose durable evidence was insufficient is left blocked:
       // the run does not re-dispatch it or pass it.
@@ -1060,6 +1104,14 @@ export class Supervisor {
     const host: SandboxHost = {
       redactor,
       admit(call) {
+        // TEST-ONLY pre-dispatch cut (F44): crash BEFORE the Nth call is admitted, so the
+        // origin leaves a cached prefix with NO reservation for the interrupted branch and
+        // resume admits that op exactly once at the cached-to-live boundary. Setting
+        // `faulted` routes the unwound run through the interrupted (resumable) path.
+        if (!replay && request.faultBeforeAdmit === call.callIndex) {
+          faulted = new InjectedFault(`pre-dispatch cut before admitting call ${call.callIndex}`);
+          throw faulted;
+        }
         // The scheduler enforces the per-tree agent cap across the whole run tree,
         // atomically (spec 6.6, F19/F21); a refusal throws before any dispatch.
         scheduler.admitAgent({ runId, treeId });
@@ -1069,7 +1121,11 @@ export class Supervisor {
         // even when a concurrency slot is free.
         if (ledger) {
           const cap = typeof call.opts["budget"] === "number" ? (call.opts["budget"] as number) : undefined;
-          ledger.requireAdmission({ runId, opId: `${runId}-call-${call.callIndex}`, ...(cap !== undefined ? { outputTokenCap: cap } : {}) });
+          const req = { runId, opId: `${runId}-call-${call.callIndex}`, ...(cap !== undefined ? { outputTokenCap: cap } : {}) };
+          // On replay the budget cursor reproduces the recorded reservation of a cached op
+          // and hands off to the live ledger for the first new op; a live run admits direct.
+          if (budgetReplay) budgetReplay.requireAdmission(req);
+          else ledger.requireAdmission(req);
         }
       },
       // #3: expose the SAME shared-turn balance to scripts (the `budget` global reads
@@ -1077,8 +1133,10 @@ export class Supervisor {
       // meter); an uncapped turn reports an unbounded remaining.
       ...(ledger ? {
         budgetTotal: () => ledger!.total,
-        budgetSpent: () => ledger!.spent(),
-        budgetRemaining: () => ledger!.remaining(),
+        // On replay the budget cursor reproduces the recorded reads in order; a live run
+        // (or any read past the cached-to-live handoff) reads the live ledger directly.
+        budgetSpent: () => budgetReplay ? budgetReplay.spent() : ledger!.spent(),
+        budgetRemaining: () => budgetReplay ? budgetReplay.remaining() : ledger!.remaining(),
       } : {}),
       // Connect the inspected log sink to the run's OWNED log (spec 13.1): each `log()`
       // line (already redacted by the sandbox through this run's redactor) is appended
@@ -1542,6 +1600,10 @@ export class Supervisor {
             ...(request.profile ? { profile: request.profile } : {}),
             ...(request.hostInherited ? { hostInherited: request.hostInherited } : {}),
             ...(request.profiles ? { profiles: request.profiles } : {}),
+            // Join the parent's shared turn (spec 6.6, F21): the child's token admissions
+            // and worker debits count against the SAME tree-wide budget ledger, so a
+            // child's spend exhausts the shared turn and the next tree dispatch is refused.
+            ...(request.turnIdentity ? { turnIdentity: request.turnIdentity, budgetTotal: request.budgetTotal } : {}),
           },
           projectPolicy,
         );
@@ -1639,6 +1701,8 @@ export class Supervisor {
       ...(request.interaction ? { interaction: request.interaction } : {}),
       ...(request.parentRunId ? { parentRunId: request.parentRunId } : {}),
       ...(request.childCredentialDigest ? { childCredentialDigest: request.childCredentialDigest } : {}),
+      ...(request.turnIdentity ? { turnIdentity: request.turnIdentity } : {}),
+      ...(request.budgetTotal !== undefined ? { budgetTotal: request.budgetTotal } : {}),
     };
     writeDurableJson(this.requestPath(runId), persisted);
   }
@@ -1752,6 +1816,98 @@ export class Supervisor {
       blockedOps: [],
       resolvedGrant: state.resolvedGrant,
     };
+  }
+
+  // --- Shared-turn budget: durable observations + usage charging (spec 6.2-6.4) ---
+
+  /**
+   * The tagged budget-observation journal for a run tree's shared turn. It lives in its
+   * OWN subdirectory so it holds an independent run lock: budget reads and appends never
+   * contend with the (same-dir) main run journal, and a non-recording snapshot still
+   * reads after the run released its main lock (the status card after completion).
+   */
+  private budgetJournalPath(dir: string): string {
+    return path.join(dir, "budget", "journal.jsonl");
+  }
+
+  /** The digest `checkSequence` validates a tagged header's args identity against. */
+  private taggedDigest(value: unknown): string {
+    return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  }
+
+  /**
+   * The trusted usage adapter the standalone turn ledger charges through. It
+   * authenticates ONLY a reading this supervisor itself minted from an observed
+   * settlement (identity-checked against `issuedUsageReadings`), so no worker-authored
+   * payload is ever accepted as a cumulative counter (spec 6.3 fail-closed).
+   */
+  private usageAuthenticator(): (evidence: unknown, identity: string) => SourceReading {
+    return (evidence: unknown): SourceReading => {
+      if (!evidence || typeof evidence !== "object" || !this.issuedUsageReadings.has(evidence)) {
+        throw new Error("Unauthenticated worker usage reading");
+      }
+      return evidence as SourceReading;
+    };
+  }
+
+  /**
+   * Open (or reuse) the shared-turn `BudgetLedger` for a run, backing it with a durable
+   * tagged budget-observation journal so the ordered reads, reservations and debits the
+   * script observed survive a crash and replay (spec 6.4, F30/F44). The first run to
+   * join the turn opens it and (if absent) writes the tagged budget header; siblings and
+   * children reuse the same authority over the same journal.
+   */
+  private openTurnLedger(
+    request: RunRequest, runId: string, dir: string, treeId: string,
+    redactor: Redactor, resolvedGrant: Grant, capability: RunCapability,
+  ): BudgetLedger {
+    const identity = request.turnIdentity!;
+    let ledger: BudgetLedger;
+    if (this.admissionOwner.has(identity)) {
+      ledger = this.admissionOwner.authorityFor(identity);
+    } else {
+      const total = request.budgetTotal ?? null;
+      const budgetPath = this.budgetJournalPath(dir);
+      // No lock owner: the budget journal self-locks its own subdirectory per operation,
+      // so it never contends with the main run journal and a snapshot reads after the run.
+      mkdirSync(path.dirname(budgetPath), { recursive: true });
+      const budgetJournal = new Journal(budgetPath, undefined, undefined, redactor);
+      if (!existsSync(budgetPath)) {
+        budgetJournal.appendSync({
+          kind: "run-open", format: "afw-journal/phase-1", runId,
+          budget: { mode: "standalone", total, identity },
+          args: null, argsIdentity: this.taggedDigest(null),
+          script: { id: request.scriptId, hash: "sha-256:" + sha256(request.script) },
+          callerGrant: resolvedGrant, projectPolicy: resolvedGrant, resolvedGrant,
+          runCapabilityDigest: capability.digest,
+        } as unknown as JournalRecord);
+      }
+      ledger = this.admissionOwner.open({
+        mode: "standalone", identity, total,
+        store: new JournalAdmissionStore(budgetJournal),
+        authenticate: this.usageAuthenticator(),
+      });
+    }
+    if (request.parentRunId) this.admissionOwner.registerChild(identity, runId, request.parentRunId);
+    else this.admissionOwner.registerRoot(identity, runId, treeId);
+    return ledger;
+  }
+
+  /**
+   * Charge an observed settlement's cumulative output-token usage to the shared-turn
+   * ledger once (spec 6.3/6.4). The token count is read from the trusted settlement
+   * `usage.outputTokens`; a settlement that reports no numeric count charges nothing (a
+   * driver with no token meter leaves spend at zero). Only a LIVE dispatch reaches here,
+   * so a replayed cached settle never re-charges — the live debit is new work alone.
+   */
+  private chargeUsage(ledger: BudgetLedger, runId: string, opId: string, usage: Record<string, unknown>): void {
+    const counter = usage["outputTokens"];
+    if (typeof counter !== "number" || !Number.isFinite(counter) || counter < 0) return;
+    const reading: SourceReading = Object.freeze({
+      source: opId, counter, evidenceRef: `${opId}:${counter}`, runId, opId,
+    });
+    this.issuedUsageReadings.add(reading);
+    ledger.charge(reading);
   }
 
   /** Get or create the scheduler governing a run tree (shared by its parent and children). */
@@ -1993,6 +2149,12 @@ export class Supervisor {
         ...(settlement.resultToolReceipt ? { resultToolReceipt: settlement.resultToolReceipt } : {}),
       } as JournalRecord;
       state.journal.appendSync(record);
+      // Charge the worker's observed cumulative output-token usage to the shared-turn
+      // ledger once (spec 6.3/6.4), AFTER the settle is durable. Only a LIVE dispatch
+      // reaches settle, so a replayed cached settle never re-charges; a driver with no
+      // numeric token meter charges nothing. Recorded as an ordered debit in the budget
+      // journal so replay reproduces the exact spend without double-charging.
+      if (state.ledger) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
       return { ok: true, value };
     }
 
@@ -2253,6 +2415,11 @@ export class Supervisor {
         ...(persisted.interaction ? { interaction: persisted.interaction } : {}),
         ...(persisted.parentRunId ? { parentRunId: persisted.parentRunId } : {}),
         ...(persisted.childCredentialDigest ? { childCredentialDigest: persisted.childCredentialDigest } : {}),
+        // Restore the shared-turn binding so a budgeted run resumes its ordered budget
+        // observations: replay reproduces the recorded reads/admissions in order and the
+        // live ledger applies only to new work past the cached-to-live boundary (F30/F44).
+        ...(persisted.turnIdentity ? { turnIdentity: persisted.turnIdentity } : {}),
+        ...(persisted.budgetTotal !== undefined ? { budgetTotal: persisted.budgetTotal } : {}),
         runId,
       };
       const completion = this.execute(runId, dir, request, projectPolicy, { records }, true, release);

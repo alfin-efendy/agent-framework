@@ -49,6 +49,12 @@ export interface FakeResponse {
   readonly artifactPath?: string;
   /** Which structured-output rung to report as the accepted source (default `repair`). */
   readonly outputSource?: OutputSource;
+  /**
+   * The cumulative output-token count to report in `usage.outputTokens`, so the
+   * supervisor can charge the shared-turn budget ledger a real debit at settlement
+   * (spec 6.3/6.4, fixtures F30/F44). Omitted for a worker that reports no token meter.
+   */
+  readonly outputTokens?: number;
 }
 
 /** Configuration for a fake driver. */
@@ -161,7 +167,7 @@ export class FakeDriver implements AgentDriver {
       opId: req.opId,
       outcome: "value",
       value: response.value ?? null,
-      usage: { driver: "fake" },
+      usage: { driver: "fake", ...(response.outputTokens !== undefined ? { outputTokens: response.outputTokens } : {}) },
       sideEffect,
       outputSource,
       ...(response.branch ? { branch: response.branch } : {}),

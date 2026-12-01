@@ -35,6 +35,13 @@ export interface StandaloneTurn {
    * usage it cannot authenticate (fail-closed).
    */
   readonly authenticate?: (evidence: unknown, identity: string) => SourceReading;
+  /**
+   * The ordered observation store the standalone tree is accounted in. In production
+   * the supervisor injects a durable `JournalAdmissionStore` over the run tree's budget
+   * journal, so the ordered reads, reservations and debits survive a crash and replay
+   * (fixtures F30/F44). Absent, a fresh in-memory store is used (the offline default).
+   */
+  readonly store?: AdmissionStore;
 }
 
 /** The Workflow-compatible contract: one authority spans the shared turn (spec 6.2). */
@@ -102,6 +109,7 @@ export class AdmissionOwner {
             total: config.total,
             topology,
             ...(config.authenticate ? { authenticate: config.authenticate } : {}),
+            ...(config.store ? { store: config.store } : {}),
           });
     this.turns.set(config.identity, { authority, topology, mode: config.mode });
     return authority;
@@ -115,6 +123,17 @@ export class AdmissionOwner {
   /** Whether a turn is open. */
   has(identity: string): boolean {
     return this.turns.has(identity);
+  }
+
+  /** Whether a run belongs to the given open turn's run tree (for ordered budget replay). */
+  ownsRun(identity: string, runId: string): boolean {
+    const turn = this.turns.get(identity);
+    if (!turn) return false;
+    try {
+      return turn.topology.resolveRun(runId).identity === identity;
+    } catch {
+      return false;
+    }
   }
 
   /**

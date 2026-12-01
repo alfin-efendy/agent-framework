@@ -18,20 +18,10 @@ import { type Grant } from "@afw/workflow";
 import type { JournalRecord } from "@afw/schemas";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
 import {
-  JournalAdmissionStore,
-  RunTopology,
   Supervisor,
-  replayBudget,
-  runSandbox,
-  workflowCompatibleLedger,
   SupervisorIpcServer,
   createInProcessServer,
-  Journal,
-  type SandboxHost,
-  type SourceReading,
 } from "@afw/workflow";
-import { evidenceDigest } from "@afw/schemas";
-import { routeContext } from "../../../../packages/workflow/test/support/route-evidence.ts";
 import { freshWorkRoot } from "../_harness.ts";
 
 // --- F12 (revised-script CLI resume; strict-prefix replay) -----------------------
@@ -200,25 +190,25 @@ export const f31: Fixture = defineFixture<LogEvidence>({
 });
 
 // --- F30 / F44 (ordered budget observations in replay) --------------------------
+//
+// Driven end-to-end through the SHIPPED supervisor: `supervisor.run` records the
+// ordered budget observations in the run tree's durable tagged budget journal, and
+// `supervisor.resume` (on a FRESH supervisor over the same work root — a true
+// cross-process resume) replays them. The branch script reads spent (after a worker
+// debit of 5), then remaining (after a second worker debit of 4), then branches. On
+// the not-exhausted origin a pre-dispatch cut crashes the run BEFORE the new-work call
+// is admitted; resume reproduces reads 5 and 11 in order, takes the same branch, admits
+// once at the cached-to-live boundary, and the live worker's debit of 3 is the only new
+// charge (debits [5,4,3], no double charge). The exhausted origin records an exhaustion
+// refusal that resume reproduces with zero dispatch. Every number below is read from the
+// ACTUAL run: the fake-driver dispatch counter, the durable budget journal, the run card.
 
-function testFeed(identity: string) {
-  const issued = new WeakSet<object>();
-  return {
-    observeTurn: () => ({ identity, observationRef: "fixture-observation" }),
-    reading(source: string, counter: number, options: Partial<SourceReading> = {}) {
-      const item = Object.freeze({ source, counter, evidenceRef: `fixture/${source}/${counter}`, ...options, turnIdentity: identity });
-      issued.add(item);
-      return item;
-    },
-    authenticate(value: unknown) {
-      if (!value || typeof value !== "object" || !issued.has(value)) throw new Error("Unverified feed");
-      return value as SourceReading & { turnIdentity: string };
-    },
-  };
-}
+const F44_TURN = "turn-f44";
 
 const BRANCH_SCRIPT = `async function run() {
+  await agent("prime");
   const spent = budget.spent();
+  await agent("sibling");
   const remaining = budget.remaining();
   if (spent !== 5) return "wrong initial spend";
   if (remaining === 11) return await agent("new work");
@@ -226,13 +216,39 @@ const BRANCH_SCRIPT = `async function run() {
   return "wrong balance";
 }`;
 
+/** A recording worker: each prompt reports a cumulative output-token count the supervisor charges. */
+function f44Driver(counterPath: string, siblingTokens: number): FakeDriver {
+  return new FakeDriver({
+    counterPath,
+    responses: {
+      prime: { kind: "value", value: "primed", outputTokens: 5 },
+      sibling: { kind: "value", value: "sibled", outputTokens: siblingTokens },
+      "new work": { kind: "value", value: "new work", outputTokens: 3 },
+    },
+  });
+}
+
+type Observation = { kind: string; amount?: number; value?: number; metric?: string };
+
+/** The ordered budget observations the supervisor durably recorded for a run. */
+function budgetObservations(workRoot: string, runId: string): Observation[] {
+  const file = path.join(workRoot, "runs", runId, "budget", "journal.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l) as { kind: string; observation?: Observation })
+    .filter((r) => r.kind === "budget-observation" && r.observation)
+    .map((r) => r.observation!);
+}
+
 interface BudgetReplayEvidence {
   readonly reads: number[];
   readonly dispatched: number;
+  readonly originStatus: string;
+  readonly originDispatched: number;
   readonly originValue: unknown;
-  readonly originFailed: boolean;
   readonly replayValue: unknown;
-  readonly attempts: string[];
   readonly finalSpent: number;
   readonly finalRemaining: number;
   readonly debits: number[];
@@ -240,103 +256,72 @@ interface BudgetReplayEvidence {
   readonly cachedToLive: number;
 }
 
-/**
- * Run the F44/F30 branch SCRIPT through the real sandbox engine, both at origin (the
- * host crashes before dispatch, leaving a pre-dispatch cut, after a sibling debit) and
- * on resume (through `replayBudget`'s cursor): real dispatch counting, and the replayed
- * exhaustion ADMISSION THROWS, caught by the script as "recorded refusal".
- */
 async function runBudgetReplay(exhausted: boolean): Promise<BudgetReplayEvidence> {
-  const identity = `turn-44-${exhausted ? "x" : "n"}`;
+  const workRoot = freshWorkRoot("f44");
   const total = 20;
-  const topology = new RunTopology(identity).register("ownRun").register("sibling");
-  const journal = new Journal(path.join(freshWorkRoot("f44"), "journal.jsonl"));
-  journal.append({
-    kind: "run-open", format: "afw-journal/phase-1", runId: "ownRun",
-    budget: { mode: "workflow-compatible", total, identity }, args: {}, argsIdentity: evidenceDigest({}),
-    script: { id: "branch", hash: evidenceDigest(BRANCH_SCRIPT) }, callerGrant: READ, projectPolicy: READ,
-    resolvedGrant: READ, runCapabilityDigest: evidenceDigest("owner authority"),
-  });
-  const feed = testFeed(identity);
-  const open = () => workflowCompatibleLedger({ total, topology, store: new JournalAdmissionStore(journal), feed });
-  const redactor = routeContext("fake", "test", "tool", "m", "low").redactor!;
+  const siblingTokens = exhausted ? 15 : 4; // exhausted: 5 + 15 spends the whole turn
 
-  const first = open();
-  first.charge(feed.reading("own", 5));
-  const op = { runId: "ownRun", opId: "next" };
-  const attempts: string[] = [];
-  // Origin: the script reads spent (5) — the sibling debit of 4/15 is interleaved
-  // INSIDE that read — then reads remaining (11/0), then its branch's admit crashes
-  // before dispatch (not-exhausted) or is refused budget-exhausted (exhausted).
-  const recording: SandboxHost = {
-    redactor,
-    budgetTotal: () => first.total,
-    budgetSpent: () => {
-      const original = first.spent();
-      const sib = { runId: "sibling", opId: "concurrent" };
-      first.requireAdmission(sib);
-      first.charge(feed.reading("sibling-worker", exhausted ? 15 : 4, sib));
-      first.release(sib);
-      return original;
+  // Origin: a budgeted run that records the ordered observations. The not-exhausted
+  // branch crashes BEFORE the new-work admit (pre-dispatch cut); the exhausted branch's
+  // admission is refused budget-exhausted and the script catches the thrown refusal.
+  const originDriver = f44Driver(path.join(workRoot, "origin-dispatch.log"), siblingTokens);
+  const supervisor = new Supervisor({ workRoot, drivers: { fake: originDriver }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  const origin = await supervisor.run(
+    {
+      script: BRANCH_SCRIPT, scriptId: "f44", args: null, driverId: "fake", callerGrant: WRITE,
+      turnIdentity: F44_TURN, budgetTotal: total,
+      ...(exhausted ? {} : { faultBeforeAdmit: 2 }),
     },
-    budgetRemaining: () => first.remaining(),
-    admit: (call) => {
-      attempts.push(call.prompt);
-      if (!exhausted) throw new Error("interrupted before dispatch");
-      first.requireAdmission(op);
-    },
-    dispatch: async () => {
-      throw new Error("unexpected origin dispatch");
-    },
-  };
-  const origin = await runSandbox(BRANCH_SCRIPT, {}, recording);
+    WRITE,
+  );
+  const runId = origin.runId;
+  const token = origin.capabilityToken;
+  const originDispatched = originDriver.dispatchCount();
 
-  // Resume: the cursor replays the recorded prefix; the live ledger applies only to new work.
-  const resumed = open();
-  const cursor = replayBudget(journal.readAll(), {
-    ledger: resumed, generation: "resume-1", current: [], ownsRun: (id) => id === "ownRun", authorizeRead: () => false,
-  });
-  let dispatched = 0;
-  const reads: number[] = [];
-  const replay = await runSandbox(BRANCH_SCRIPT, {}, {
-    ...recording,
-    budgetSpent: () => { const value = cursor.spent(); reads.push(value); return value; },
-    budgetRemaining: () => { const value = cursor.remaining(); reads.push(value); return value; },
-    admit: () => { cursor.requireAdmission(op); }, // the replayed exhaustion THROWS here
-    dispatch: async (call) => { dispatched++; resumed.charge(feed.reading("next-worker", 3, op)); return { ok: true, value: call.prompt }; },
-  });
+  // Resume on a FRESH supervisor over the same work root: a true cross-process resume
+  // that rebuilds the ledger from the durable budget journal and replays the prefix.
+  const resumeDriver = f44Driver(path.join(workRoot, "resume-dispatch.log"), siblingTokens);
+  const supervisor2 = new Supervisor({ workRoot, drivers: { fake: resumeDriver }, gitRunner: gitDouble(), hostOS: HOST_OS });
+  const resumed = await supervisor2.resume(runId, token, WRITE);
+  const dispatched = resumeDriver.dispatchCount();
 
-  const debits = resumed.observations().filter((o): o is Extract<(typeof o), { kind: "debit" }> => o.kind === "debit").map((d) => d.amount);
+  const obs = budgetObservations(workRoot, runId);
+  const card = supervisor2.status(runId, token).budget as { spent?: number; total?: number } | null;
+  const finalSpent = card?.spent ?? -1;
+  const finalRemaining = card && typeof card.total === "number" ? card.total - (card.spent ?? 0) : -1;
+
   return {
-    reads,
+    reads: obs.filter((o) => o.kind === "read").map((o) => o.value ?? Infinity),
     dispatched,
+    originStatus: origin.status,
+    originDispatched,
     originValue: origin.value,
-    originFailed: origin.failed,
-    replayValue: replay.value,
-    attempts,
-    finalSpent: cursor.spent(),
-    finalRemaining: cursor.remaining(),
-    debits,
-    refusals: resumed.observations().filter((o) => o.kind === "admission-refused").length,
-    cachedToLive: resumed.observations().filter((o) => o.kind === "cached-to-live").length,
+    replayValue: resumed.value,
+    finalSpent,
+    finalRemaining,
+    debits: obs.filter((o) => o.kind === "debit").map((o) => o.amount!),
+    refusals: obs.filter((o) => o.kind === "admission-refused").length,
+    cachedToLive: obs.filter((o) => o.kind === "cached-to-live").length,
   };
 }
 
 export const f44: Fixture = defineFixture<BudgetReplayEvidence>({
   id: "F44",
   subject: "5.K",
-  title: "the branch script runs at origin (pre-dispatch cut after a sibling debit) and on resume: replay reads 5 and 11 in order, admits once at the cached-to-live boundary; the replayed exhaustion throws",
+  title:
+    "the branch runs through supervisor.run (pre-dispatch cut after a sibling debit) and supervisor.resume: replay reads 5 and 11 in order, admits once at the cached-to-live boundary; the replayed exhaustion throws with zero dispatch",
   guarantee: (e) =>
-    JSON.stringify(e.reads) === JSON.stringify([5, 11]) && e.dispatched === 1 && e.replayValue === "new work" && e.finalSpent === 12 && e.finalRemaining === 8,
+    JSON.stringify(e.reads) === JSON.stringify([5, 11]) && e.dispatched === 1 && e.replayValue === "new work" &&
+    e.finalSpent === 12 && e.finalRemaining === 8,
   good: () => runBudgetReplay(false),
   // Bad: the exhausted branch reads [5, 0], dispatches zero and reproduces the thrown refusal.
   bad: () => runBudgetReplay(true),
   expected: async () => {
     const live = await runBudgetReplay(false);
-    assertEqual(live.attempts, ["new work"], "F44 the origin reached the new-work branch then crashed before dispatch");
-    assert(live.originFailed, "F44 the not-exhausted origin crashed before dispatch (pre-dispatch cut)");
-    assertEqual(live.reads, [5, 11], "F44 replay reads 5 and 11 in order");
-    assertStrictEqual(live.dispatched, 1, "F44 the live branch admits and dispatches exactly once (real dispatch)");
+    assertStrictEqual(live.originStatus, "interrupted", "F44 the not-exhausted origin crashed before dispatch (pre-dispatch cut)");
+    assertStrictEqual(live.originDispatched, 2, "F44 the origin dispatched only prime and sibling (new work never dispatched)");
+    assertEqual(live.reads, [5, 11], "F44 replay reads 5 and 11 in order (recorded observations feed the cached prefix)");
+    assertStrictEqual(live.dispatched, 1, "F44 the resumed run dispatches exactly the new live work once");
     assertStrictEqual(live.replayValue, "new work", "F44 the resumed script takes the new-work branch");
     assertStrictEqual(live.finalSpent, 12, "F44 final spent is 12");
     assertStrictEqual(live.finalRemaining, 8, "F44 final remaining is 8");
@@ -354,7 +339,7 @@ export const f44: Fixture = defineFixture<BudgetReplayEvidence>({
 export const f30: Fixture = defineFixture<BudgetReplayEvidence>({
   id: "F30",
   subject: "5.K",
-  title: "recorded budget observations feed the cached prefix; the live ledger applies only to new work; the same decisions reproduce",
+  title: "recorded budget observations feed the cached prefix through supervisor.resume; the live ledger applies only to new work; the same decisions reproduce",
   guarantee: (e) => JSON.stringify(e.reads) === JSON.stringify([5, 11]) && e.cachedToLive === 1 && e.dispatched === 1,
   // F30 proves the general contract through the same ordered-observation replay engine
   // F44 exercises: the recorded prefix reproduces the branch and admissions, and the

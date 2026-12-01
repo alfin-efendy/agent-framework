@@ -171,6 +171,17 @@ export interface BudgetReplayOwner {
   readonly ledger: BudgetLedger;
   readonly generation: string;
   readonly current: readonly CurrentCall[];
+  /**
+   * The ops whose worker results the cached prefix reproduces. When the dispatch and
+   * settle records live in the SAME journal as the budget observations (the unified
+   * tagged journal of the offline tests), this is derived from the strict-prefix plan.
+   * The supervisor instead keeps its dispatch/settle records in the (legacy) run
+   * journal and the ordered budget observations in a separate tagged budget journal,
+   * so it supplies the cached op ids it resolved from its own replay cache; the budget
+   * cursor then reproduces each recorded reservation and read of a cached op in order
+   * and hands off to the live ledger at the first op past that cached prefix.
+   */
+  readonly cachedOps?: ReadonlySet<string>;
   ownsRun(runId: string): boolean;
   authorizeRead(call: Readonly<Omit<ReusedCall, "value">>): boolean;
 }
@@ -196,7 +207,7 @@ export function replayBudget(records: readonly JournalRecord[], owner: BudgetRep
   const unreleasedPublications = new Set(records.flatMap(row =>
     isTagged(row) && row.kind === "publication" ? [row.attemptId] : []));
   const hits = new Map(plan.reusable.map(call => [call.attemptId, call]));
-  const cachedOps = new Set(plan.reusable.map(call => call.opId));
+  const cachedOps = owner.cachedOps ?? new Set(plan.reusable.map(call => call.opId));
   const events: ReplayEvent[] = [];
   for (const row of records) {
     if (!isTagged(row)) continue;

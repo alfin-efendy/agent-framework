@@ -6,6 +6,7 @@
 // pre-dispatch schema error. F11 and F46 exercise validation, refusal and pending
 // input. F40 binds a playbook and the step grant.
 
+import { createHash } from "node:crypto";
 import { defineFixture, type Fixture } from "./_fixture.ts";
 import { assert, assertEqual, assertStrictEqual, envelopeCode } from "./_assert.ts";
 import { dispatches, makeFakeHarness, runFake, settles, type Ref } from "../_harness.ts";
@@ -44,24 +45,41 @@ interface SettleShape {
   readonly failed: boolean;
 }
 
+/** A schema-less terminal-text settlement on the NATIVE (claude) recording route. */
+async function f2NativeText(): Promise<SettleShape> {
+  const run = await runClaudeRoute("f2-text", "async function run(){ return await agent('hello'); }");
+  const settle = routeSettles(run.records)[0]!;
+  const call = run.transport.calls.find((c) => c.prompt === "hello");
+  return {
+    outputSource: settle.outputSource,
+    value: settle.value,
+    hasReceipt: settle.resultToolReceipt !== undefined,
+    schemaFlagOnWire: Boolean(call?.args.includes("--json-schema")),
+    failed: settle.failure !== undefined,
+  };
+}
+
+/** A schema-less terminal-text settlement on the TOOL-MODE (acp) recording route. */
+async function f2AcpText(): Promise<SettleShape> {
+  const run = await runAcpRoute("f2-acp-text", "async function run(){ return await agent('hello'); }");
+  const settle = routeSettles(run.records)[0]!;
+  return {
+    outputSource: settle.outputSource,
+    value: settle.value,
+    hasReceipt: settle.resultToolReceipt !== undefined,
+    schemaFlagOnWire: false,
+    failed: settle.failure !== undefined,
+  };
+}
+
 export const f2: Fixture = defineFixture<SettleShape>({
   id: "F2",
   subject: "5.B",
-  title: "schema-less call returns terminal text (source text, no schema flag, no receipt) on a recording route",
+  title: "a schema-less call returns terminal text (source text, no schema flag, no mount, no receipt) on EVERY recording route (native and tool-mode); an explicit boolean schema with no tool submission fails",
   guarantee: (e) =>
     e.outputSource === "text" && typeof e.value === "string" && !e.hasReceipt && !e.schemaFlagOnWire && !e.failed,
-  good: async () => {
-    const run = await runClaudeRoute("f2-text", "async function run(){ return await agent('hello'); }");
-    const settle = routeSettles(run.records)[0]!;
-    const call = run.transport.calls.find((c) => c.prompt === "hello");
-    return {
-      outputSource: settle.outputSource,
-      value: settle.value,
-      hasReceipt: settle.resultToolReceipt !== undefined,
-      schemaFlagOnWire: Boolean(call?.args.includes("--json-schema")),
-      failed: settle.failure !== undefined,
-    };
-  },
+  // The schema-less terminal-text settlement holds on BOTH recording routes (native and tool-mode).
+  good: async () => Promise.all([f2NativeText(), f2AcpText()]),
   // Bad: a result-tool SUCCESS is NOT the text path — its source is result-tool and
   // it carries a receipt, so the "text, no receipt" guarantee rejects it.
   bad: async () => {
@@ -79,9 +97,16 @@ export const f2: Fixture = defineFixture<SettleShape>({
       failed: settle.failure !== undefined,
     };
   },
-  expected: async ([text]) => {
-    assertEqual(text!.value, "fake-claude:hello", "F2 schema-less call returns the terminal text");
-    assertStrictEqual(text!.outputSource, "text", "F2 schema-less settlement source is text");
+  expected: async ([text, acpText]) => {
+    // The REAL guest value on the native route is the terminal assistant text.
+    assertEqual(text!.value, "fake-claude:hello", "F2 the native route's schema-less call returns the terminal text");
+    assertStrictEqual(text!.outputSource, "text", "F2 the native schema-less settlement source is text");
+    assert(!text!.hasReceipt && !text!.schemaFlagOnWire, "F2 the native text settlement carries no receipt and no schema flag");
+    // The tool-mode route also settles plain terminal text (a string, source text, no receipt),
+    // proving a schema-less call never mounts a result tool or demands a submission.
+    assertStrictEqual(acpText!.outputSource, "text", "F2 the tool-mode route's schema-less settlement source is text");
+    assert(typeof acpText!.value === "string", "F2 the tool-mode schema-less call returns a terminal-text string");
+    assert(!acpText!.hasReceipt, "F2 the tool-mode text settlement carries no result-tool receipt");
     // A result-tool SUCCESS must carry its receipt (reject a journal that labels a
     // result-tool success without one).
     const tool = await runAcpRoute(
@@ -113,6 +138,16 @@ export const f2: Fixture = defineFixture<SettleShape>({
     );
     assertStrictEqual(routeSettles(noSub.records)[0]!.failure?.code, "result-tool-missing-submission", "F2 a tool-mode call with no submission fails (never accepts text)");
     assertStrictEqual(noSub.result.value, "null", "F2 the no-submission call caches no value");
+    // An EXPLICIT boolean `true` schema selects the structured path, so a tool-mode turn that
+    // returns only assistant text (no submission) fails exactly as an object schema does — a
+    // boolean true is never treated as a schema-less text call on a tool route.
+    const boolTrueNoSub = await runAcpRoute(
+      "f2-bool-true-no-sub",
+      "async function run(){ const x = await agent('give', { schema: true }); return x === null ? 'null' : x; }",
+      { mode: "text-no-tool", result: { lines: ["x"] } },
+    );
+    assertStrictEqual(routeSettles(boolTrueNoSub.records)[0]!.failure?.code, "result-tool-missing-submission", "F2 an explicit boolean true schema with no tool submission fails (never accepts text)");
+    assertStrictEqual(boolTrueNoSub.result.value, "null", "F2 the boolean-true no-submission call caches no value");
   },
 });
 
@@ -165,6 +200,9 @@ export const f3: Fixture = defineFixture<ProvenanceShape>({
     assertStrictEqual(native!.outputSource, "native", "F3 native provenance");
     assertStrictEqual(tool!.outputSource, "result-tool", "F3 result-tool provenance");
     assertStrictEqual(repair!.outputSource, "repair", "F3 repair provenance");
+    // The REAL decoded guest values on each rung (not merely the provenance label).
+    assertEqual(native!.value, { text: "fake-claude:hi" }, "F3 the native rung decodes the terminal structured value");
+    assertEqual(tool!.value, { lines: ["ok"] }, "F3 the result-tool rung returns the accepted submitted payload");
     assertEqual(repair!.value, { lines: 2 }, "F3 repair validates the second (same-session) reply");
     // The repair re-prompted exactly once in the SAME session, with a distinct attempt id.
     const observed = await runRepair();
@@ -185,7 +223,14 @@ export const f3: Fixture = defineFixture<ProvenanceShape>({
       { mode: "good", result: { lines: ["ok"] } },
     );
     const boundSettle = routeSettles(bound.records)[0]!;
-    assertStrictEqual(boundSettle.resultToolReceipt?.attemptId, `${bound.result.runId}-call-0-a1`, "F3 the result-tool receipt binds the exact attempt id");
+    // The accepted receipt binds the FULL operation identity: the exact run/step/attempt
+    // scope AND the digest of the exact submitted payload.
+    assertStrictEqual(boundSettle.resultToolReceipt?.attemptId, `${bound.result.runId}-call-0-a1`, "F3 the result-tool receipt binds the exact attempt id (run/step/attempt scope)");
+    assertStrictEqual(
+      boundSettle.resultToolReceipt?.outputDigest,
+      createHash("sha256").update(JSON.stringify({ lines: ["ok"] })).digest("hex"),
+      "F3 the result-tool receipt's output digest binds the exact submitted payload",
+    );
     // A repair whose reply lands on a SWITCHED session fails the step with no cached value.
     const switched = await runSwitchedRepair();
     assert(switched.failed, "F3 a switched-session repair fails the step");
@@ -273,7 +318,13 @@ export const f6: Fixture = defineFixture<Ref>({
   guarantee: (r) => r.result.status === "failed" && r.harness.driver.dispatchCount() === 0,
   good: () => runFake("f6-good", "async function run(){ return await agent('x', { schema: { type: 'not-a-type' } }); }"),
   bad: () => runFake("f6-bad", "async function run(){ return await agent('x', { schema: { type: 'object' } }); }"),
-  expected: ([good]) => assertEqual(dispatches(good!).length, 0, "F6 writes no dispatch for an invalid schema"),
+  expected: ([good]) => {
+    assertEqual(dispatches(good!).length, 0, "F6 writes no dispatch for an invalid schema");
+    // The specific invalid-schema diagnostic: the schema is rejected BEFORE dispatch.
+    const error = good!.result.error ?? "";
+    assert(error.includes("invalid output schema"), `F6 surfaces the invalid-schema diagnostic, got ${JSON.stringify(error)}`);
+    assert(error.includes("rejected before dispatch"), "F6 the invalid schema is rejected before dispatch");
+  },
 });
 
 // Per spec F11: {} to a REQUIRED-answer schema, {} to an OPTIONAL-answer schema, an
@@ -315,6 +366,9 @@ export const f11: Fixture = defineFixture<Ref>({
     assertEqual(f11SettleOf(good!, 1).value, {}, "F11 an absent OPTIONAL property is a cached {}");
     assertStrictEqual(f11SettleOf(good!, 2).value, null, "F11 explicit null is a successful cached null");
     assertStrictEqual(f11SettleOf(good!, 3).value, 7, "F11 the scalar string \"7\" is coerced to the integer 7");
+    // None of the validation outcomes (refuse-to-guess, optional {}, nullable null, coercion)
+    // is a question: no pending decision is created on the run.
+    assertStrictEqual(good!.harness.supervisor.pendingItemOf(good!.result.runId), undefined, "F11 no validation case creates a pending question");
   },
 });
 
@@ -429,71 +483,109 @@ export const f40: Fixture = defineFixture<AcpPermissionEvidence>({
     // A step narrowing cannot widen the run grant: requesting a tool outside it is dropped.
     const widen = await runNarrowing(JSON.stringify({ tools: { allow: ["execute"], deny: [] } }));
     assert(widen.ok && !(widen.grant!.tools.allow as string[]).includes("execute"), "F40 a step narrowing cannot add a tool the run grant did not hold");
-    // The playbook descriptor-backed call is refused fail-closed (the registry is W5-PAT).
-    const playbook = makeFakeHarness("f40-playbook");
-    let code: string | undefined;
-    try {
-      await playbook.supervisor.run(
-        { script: "async function run(){ return await agent('p', { playbook: 'outline', requiredChecker: 'line-count' }); }", scriptId: "f40-playbook", args: null, driverId: "fake", callerGrant: WRITE },
-        WRITE,
-      );
-    } catch (error) {
-      code = envelopeCode(error);
+    // A step narrowing cannot RAISE the level above the run grant: requesting `full` under a
+    // workspace-write run grant is clamped back to workspace-write (it cannot grant-raise).
+    const levelRaise = await runNarrowing(JSON.stringify({ level: "full", tools: { allow: ["write-file"], deny: [] } }));
+    assert(levelRaise.ok && levelRaise.grant !== undefined, "F40 a level-raise narrowing still dispatches (clamped, not widened)");
+    assertStrictEqual(levelRaise.grant!.level, "workspace-write", "F40 a step narrowing cannot raise the level above the run grant (clamped to workspace-write)");
+    // The playbook descriptor-backed path: the INSTALLED descriptor registry (and the pinned
+    // checker it resolves) is the Wave-5 (W5-PAT) deliverable and is NOT provisioned in Phase
+    // 1, so EVERY descriptor-backed call is refused fail-closed with
+    // `playbook-descriptor-unavailable` and ZERO dispatch — a playbook id, an unknown id and a
+    // required-checker call alike. The installed-descriptor POSITIVE and the descriptor-specific
+    // negatives the spec names (unknown-id→unknown-playbook, missing-checker→unverified) cannot
+    // be distinguished until that registry exists; they are DEFERRED to it rather than faked.
+    for (const [label, callOpts] of [
+      ["installed id", "{ playbook: 'outline', requiredChecker: 'line-count' }"],
+      ["unknown id", "{ playbook: 'no-such-playbook' }"],
+      ["required checker", "{ requiredChecker: 'line-count' }"],
+    ] as const) {
+      const playbook = makeFakeHarness(`f40-playbook-${label.replace(/\s+/g, "-")}`);
+      let code: string | undefined;
+      try {
+        await playbook.supervisor.run(
+          { script: `async function run(){ return await agent('p', ${callOpts}); }`, scriptId: "f40-playbook", args: null, driverId: "fake", callerGrant: WRITE },
+          WRITE,
+        );
+      } catch (error) {
+        code = envelopeCode(error);
+      }
+      assertStrictEqual(code, "playbook-descriptor-unavailable", `F40 a descriptor/pinned-checker call (${label}) is refused fail-closed (W5-PAT prerequisite)`);
+      assertEqual(playbook.driver.dispatchCount(), 0, `F40 a refused playbook call (${label}) writes zero dispatch`);
     }
-    assertStrictEqual(code, "playbook-descriptor-unavailable", "F40 a descriptor/pinned-checker call is refused fail-closed (W5-PAT prerequisite)");
-    assertEqual(playbook.driver.dispatchCount(), 0, "F40 a refused playbook call writes zero dispatch");
   },
 });
 
 // F46 — invalid structured result, a provider refusal without a question, and a
 // question followed by a valid answer.
+
+/** A WRAPPED failure observation: the genuine guest value, whether it is a literal null
+ * (distinct from the string "null"), the settle code, and whether a pending decision exists. */
+interface F46Failure {
+  readonly got: unknown;
+  readonly isNull: boolean;
+  readonly type: string;
+  readonly code: string | undefined;
+  readonly pending: boolean;
+}
+
 interface NeedsInputResult {
   readonly pendingBeforeAnswer: boolean;
   readonly value: unknown;
   readonly settledOnce: boolean;
+  readonly dispatchCount: number;
+  readonly settleCount: number;
 }
 
-export const f46: Fixture = defineFixture<{ value: unknown; code: string | undefined }>({
+// The script returns a WRAPPED value so a literal `null` is distinguished from the
+// string "null": `isNull` is true only for a genuine null, and `type` records typeof.
+function f46Script(schema?: string): string {
+  const call = schema ? `agent('x', { schema: ${schema} })` : "agent('x')";
+  return `async function run(){ const x = await ${call}; return { got: x, isNull: x === null, type: typeof x }; }`;
+}
+
+async function f46Failure(label: string, schema: string | undefined, config: Parameters<typeof runFake>[2]): Promise<F46Failure> {
+  const ref = await runFake(label, f46Script(schema), config);
+  const value = ref.result.value as { got: unknown; isNull: boolean; type: string };
+  return {
+    got: value.got,
+    isNull: value.isNull,
+    type: value.type,
+    code: settles(ref)[0]!.failure?.code,
+    pending: ref.harness.supervisor.pendingItemOf(ref.result.runId) !== undefined,
+  };
+}
+
+export const f46: Fixture = defineFixture<F46Failure>({
   id: "F46",
   subject: "5.B",
-  title: "invalid result → result-invalid null; provider refusal → provider-refused null; question → pending then validated",
-  // The verdict is DERIVED from the observed guest value and the settle's failure code.
-  guarantee: (e) => e.value === "null" && (e.code === "result-invalid" || e.code === "provider-refused"),
-  good: async () => {
-    const invalid = await runFake(
-      "f46-invalid",
-      `async function run(){ const x = await agent('x', { schema: ${JSON.stringify(TEXT_SCHEMA)} }); return x === null ? 'null' : x; }`,
-      { responses: { x: { kind: "value", value: "not-an-object" } } },
-    );
-    const refused = await runFake(
-      "f46-refused",
-      "async function run(){ const x = await agent('x'); return x === null ? 'null' : x; }",
-      { responses: { x: { kind: "failure", failure: { code: "provider-refused", message: "refused", remediation: "retry", retriable: true } } } },
-    );
-    return [
-      { value: invalid.result.value, code: settles(invalid)[0]!.failure?.code },
-      { value: refused.result.value, code: settles(refused)[0]!.failure?.code },
-    ];
-  },
-  // Bad: a conforming value is NOT a null-with-failure result.
-  bad: async () => {
-    const ok = await runFake(
-      "f46-ok",
-      `async function run(){ return await agent('x', { schema: ${JSON.stringify(TEXT_SCHEMA)} }); }`,
-      { responses: { x: { kind: "value", value: { text: "ok" } } } },
-    );
-    return { value: ok.result.value === null ? "null" : ok.result.value, code: settles(ok)[0]!.failure?.code };
-  },
+  title: "invalid result → result-invalid genuine null; provider refusal → provider-refused genuine null; neither creates a pending state; a question → pending then validated with exactly one dispatch and settlement",
+  // The verdict requires a GENUINE null (not the string "null"), the right failure code and NO pending state.
+  guarantee: (e) => e.isNull === true && e.got === null && (e.code === "result-invalid" || e.code === "provider-refused") && !e.pending,
+  good: async () =>
+    Promise.all([
+      f46Failure("f46-invalid", JSON.stringify(TEXT_SCHEMA), { responses: { x: { kind: "value", value: "not-an-object" } } }),
+      f46Failure("f46-refused", undefined, { responses: { x: { kind: "failure", failure: { code: "provider-refused", message: "refused", remediation: "retry", retriable: true } } } }),
+    ]),
+  // Bad: a conforming value is NOT a null-with-failure result (isNull is false).
+  bad: async () => f46Failure("f46-ok", JSON.stringify(TEXT_SCHEMA), { responses: { x: { kind: "value", value: { text: "ok" } } } }),
   expected: async ([invalid, refused]) => {
-    assertStrictEqual(invalid!.value, "null", "F46 an invalid structured result resolves to null");
+    // Genuine null (type "object", isNull true) — never the string "null".
+    assertStrictEqual(invalid!.got, null, "F46 an invalid structured result resolves to a genuine null");
+    assertStrictEqual(invalid!.isNull, true, "F46 the invalid-result null is a literal null, not the string \"null\"");
     assertStrictEqual(invalid!.code, "result-invalid", "F46 an invalid result settles result-invalid");
-    assertStrictEqual(refused!.value, "null", "F46 a provider refusal resolves to null");
+    assertStrictEqual(invalid!.pending, false, "F46 an invalid result creates NO pending state");
+    assertStrictEqual(refused!.got, null, "F46 a provider refusal resolves to a genuine null");
+    assertStrictEqual(refused!.isNull, true, "F46 the provider-refused null is a literal null, not the string \"null\"");
     assertStrictEqual(refused!.code, "provider-refused", "F46 a provider refusal settles provider-refused");
-    // A question suspends the call until a valid answer continues it exactly once.
+    assertStrictEqual(refused!.pending, false, "F46 a provider refusal creates NO pending state");
+    // A question suspends the call until a valid answer continues it exactly once, with no redispatch.
     const outcome = await runQuestionAnswered();
     assert(outcome.pendingBeforeAnswer, "F46 a question creates a pending decision");
     assertEqual(outcome.value, { choice: "left" }, "F46 the answered question returns the validated value");
-    assert(outcome.settledOnce, "F46 the answered call settles exactly once");
+    assertStrictEqual(outcome.dispatchCount, 1, "F46 the question dispatched exactly once (no redispatch on answer)");
+    assertStrictEqual(outcome.settleCount, 1, "F46 the answered call settles exactly once");
+    assert(outcome.settledOnce, "F46 the question settled exactly once after a valid answer");
   },
 });
 
@@ -528,5 +620,6 @@ async function runQuestionAnswered(): Promise<NeedsInputResult> {
   const result = await completion;
   const records = journalOf(workRoot, runId);
   const settleCount = records.filter((r) => r.kind === "settle").length;
-  return { pendingBeforeAnswer, value: result.value, settledOnce: answered.status === "answered" && settleCount === 1 };
+  const dispatchCount = records.filter((r) => r.kind === "dispatch").length;
+  return { pendingBeforeAnswer, value: result.value, settledOnce: answered.status === "answered" && settleCount === 1, dispatchCount, settleCount };
 }

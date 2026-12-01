@@ -127,7 +127,7 @@ async function runPhases(label: string, script: string): Promise<PhaseRun> {
 export const f32: Fixture = defineFixture<PhaseRun>({
   id: "F32",
   subject: "5.A",
-  title: "agent({phase:'Scan'}) with Scan in meta.phases dispatches exactly once; the effective phase Scan is on both the journal task line and the wire",
+  title: "agent({phase:'Scan'}) with Scan in meta.phases dispatches exactly once; the effective phase Scan is on the journal dispatch task record and the wire, and the run renders a real progress task line bound to that dispatched call",
   guarantee: (r) =>
     r.ref.result.status === "completed" && dispatches(r.ref).length === 1 && settles(r.ref).length === 1 &&
     phaseOf(r.ref, 0) === "Scan" && r.wire.get("p") === "Scan",
@@ -135,10 +135,25 @@ export const f32: Fixture = defineFixture<PhaseRun>({
   // Bad: the SAME call with an undeclared phase never dispatches (so "dispatched with phase Scan" fails).
   bad: () => runPhases("f32-bad", `${META_SCAN} async function run(){ return await agent('p', { phase: 'Nope' }); }`),
   expected: ([good]) => {
-    assertStrictEqual(dispatches(good!.ref).length, 1, "F32 dispatches exactly once");
-    assertStrictEqual(settles(good!.ref).length, 1, "F32 has exactly one settle");
-    assertStrictEqual(phaseOf(good!.ref, 0), "Scan", "F32 the journal task line records the effective phase Scan");
+    const ref = good!.ref;
+    assertStrictEqual(dispatches(ref).length, 1, "F32 dispatches exactly once");
+    assertStrictEqual(settles(ref).length, 1, "F32 has exactly one settle");
+    // The effective phase Scan is recorded on the journal dispatch task record and reaches the wire.
+    const dispatch = dispatches(ref)[0]!;
+    assertStrictEqual((dispatch.options as Record<string, unknown>)["phase"], "Scan", "F32 the journal dispatch task record carries the effective phase Scan");
     assertStrictEqual(good!.wire.get("p"), "Scan", "F32 the effective phase Scan reaches the driver on the wire");
+    // Render the ACTUAL progress card through the supervisor's own status path (authenticated
+    // by the run capability) and read the displayed task line it produced for this run. The
+    // line is bound to the dispatched Scan call: its harness and resolved model/effort equal
+    // the call's journaled driver/model/effort (the agent-call phase is not a progress-card
+    // field per spec 9.8, so phase fidelity stays on the journal task record and the wire).
+    const card = ref.harness.supervisor.status(ref.result.runId, ref.result.capabilityToken);
+    assertStrictEqual(card.tasks.length, 1, "F32 the run renders exactly one task line");
+    const task = card.tasks[0]!;
+    assertStrictEqual(task.harness, dispatch.driver, "F32 the rendered task line names the dispatched call's harness");
+    assertStrictEqual(task.model, dispatch.model, "F32 the rendered task line's model equals the dispatched call's resolved model");
+    assertStrictEqual(task.effort, dispatch.effort, "F32 the rendered task line's effort equals the dispatched call's resolved effort");
+    assertStrictEqual(card.runId, ref.result.runId, "F32 the rendered card is this run's");
   },
 });
 
