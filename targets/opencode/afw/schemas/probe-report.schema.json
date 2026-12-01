@@ -31,6 +31,10 @@
         },
         "receipts": { "type": "array", "items": { "$ref": "#/$defs/receipt" } },
         "bootstrap": { "$ref": "#/$defs/bootstrap" },
+        "launch": {
+          "$ref": "#/$defs/launchBinding",
+          "description": "The launcher-owned launch binding: the derived attempt challenge every receipt carries, bound to the concrete subject and revision, and the two workers' launcher-issued challenges and issuance digests. Required for an exercised GATE-2 route."
+        },
         "callCapTrial": {
           "type": "object",
           "required": ["requested", "attempted", "providerOutputTokens"],
@@ -189,6 +193,35 @@
     }
   ],
   "$defs": {
+    "launchBinding": {
+      "type": "object",
+      "required": ["launcherRevision", "revision", "subjectDigest", "nonce", "attemptChallenge", "configurationDigest", "workers"],
+      "properties": {
+        "launcherRevision": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 },
+        "subjectDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+        "nonce": { "type": "string", "minLength": 16 },
+        "attemptChallenge": { "type": "string", "minLength": 1, "description": "launchChallengeOf(revision, subject, nonce)." },
+        "configurationDigest": { "type": "string", "minLength": 1 },
+        "workers": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["account", "workerChallenge", "issuanceDigest"],
+            "properties": {
+              "account": { "type": "string", "minLength": 1 },
+              "workerChallenge": { "type": "string", "minLength": 1 },
+              "issuanceDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+            },
+            "unevaluatedProperties": false
+          }
+        }
+      },
+      "unevaluatedProperties": false,
+      "description": "The launch binding of an exercised probe report."
+    },
     "subject": {
       "type": "object",
       "required": ["driver", "harness", "mode", "adapterVersion", "model", "hostOS", "policy", "harnessVersion"],

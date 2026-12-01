@@ -19,6 +19,7 @@ recoveryMapping: RecoveryMapping
 tools: [Tool, ...(Tool)[]]
 receipts: Receipt[]
 bootstrap?: Bootstrap
+launch?: LaunchBinding
 callCapTrial?: {
 requested: number
 attempted: number
@@ -590,6 +591,33 @@ noConnection: string
 supervisorIdentity: string
 supervisorGrantDigest: string
 runStore: string
+}
+/**
+ * The launcher-owned launch binding: the derived attempt challenge every receipt carries, bound to the concrete subject and revision, and the two workers' launcher-issued challenges and issuance digests. Required for an exercised GATE-2 route.
+ */
+export interface LaunchBinding {
+launcherRevision: string
+revision: string
+subjectDigest: string
+nonce: string
+/**
+ * launchChallengeOf(revision, subject, nonce).
+ */
+attemptChallenge: string
+configurationDigest: string
+/**
+ * @minItems 2
+ * @maxItems 2
+ */
+workers: [{
+account: string
+workerChallenge: string
+issuanceDigest: string
+}, {
+account: string
+workerChallenge: string
+issuanceDigest: string
+}]
 }
 export interface Prerequisite {
 state: ("unsupported" | "auth-required")

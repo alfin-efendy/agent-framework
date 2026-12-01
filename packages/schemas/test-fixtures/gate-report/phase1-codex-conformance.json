@@ -1,0 +1,13 @@
+{
+  "format": "afw-codex-portable-conformance/1",
+  "revision": "r1",
+  "codexVersion": "pinned-codex-version",
+  "installRoute": "codex-portable-install",
+  "suite": "codex-portable-install-conformance",
+  "outcome": "accepted",
+  "tests": {
+    "passed": 6,
+    "failed": 0
+  },
+  "resultDigest": "sha-256:8dcf81c8b41a67e437e91353accea45d0da7899e5adcf674ddc77d7789e8f465"
+}

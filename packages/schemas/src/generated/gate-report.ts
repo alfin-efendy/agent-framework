@@ -308,6 +308,19 @@ source: "production"
 export type Sha256Digest = string
 export type DriverRoute = ({
 /**
+ * The trusted requirements from the shipped route table; with the runner items and the pin-key harness items they define the route's required items, from which its missing items are derived.
+ */
+requires: {
+/**
+ * The route spends the operator's paid quota (it needs operator.live-spend-consent).
+ */
+paid: boolean
+/**
+ * The route-level items the route needs.
+ */
+routeItems: ("route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable")[]
+}
+/**
  * The route name from the driver's shipped route table.
  */
 route: string
@@ -332,6 +345,19 @@ outcome: ("exercised" | "unavailable" | "failed")
  */
 prerequisites?: [ProvisioningItem, ...(ProvisioningItem)[]]
 } & {
+/**
+ * The trusted requirements from the shipped route table; with the runner items and the pin-key harness items they define the route's required items, from which its missing items are derived.
+ */
+requires: {
+/**
+ * The route spends the operator's paid quota (it needs operator.live-spend-consent).
+ */
+paid: boolean
+/**
+ * The route-level items the route needs.
+ */
+routeItems: ("route.pi-acp.peer" | "route.acp-generic.peer" | "route.opencode-free-model.reachable")[]
+}
 /**
  * The route name from the driver's shipped route table.
  */
@@ -478,6 +504,10 @@ export interface CodexDecisionRef {
  * The decision artifact's decisionDigest.
  */
 digest: string
+/**
+ * The resultDigest of the conformance result the decision rests on (bundled and verified at finalize).
+ */
+conformanceDigest: string
 revision: string
 /**
  * The pinned Codex version the decision was established against.

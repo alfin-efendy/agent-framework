@@ -543,6 +543,12 @@ describe("budget: modes and ordered observations", () => {
     const both = budget({ observations: [{ kind: "read", order: 0, metric: "spent", value: 1, fault: "telemetry-unknown" }] });
     expect(validate("budget", both).ok).toBe(false);
   });
+  test("a read may name its run (optional, non-empty); a read without one stays valid", () => {
+    // The read value is the ledger's own (spent 0 here); only the optional run binding varies.
+    expect(validate("budget", budget({ observations: [{ kind: "read", order: 0, metric: "spent", value: 0, runId: "run-1" }] })).ok).toBe(true);
+    expect(validate("budget", budget({ observations: [{ kind: "read", order: 0, metric: "spent", value: 0 }] })).ok).toBe(true);
+    expect(validate("budget", budget({ observations: [{ kind: "read", order: 0, metric: "spent", value: 0, runId: "" }] })).ok).toBe(false);
+  });
   test("a refusal observation needs no dispatch but names its reason", () => {
     const refused = budget({ observations: [{ kind: "admission-refused", order: 0, treeId: "tree", runId: "r", opId: "op", outputTokenCap: 0, reason: "call-budget-refused" }] });
     expect(validate("budget", refused).ok).toBe(true);

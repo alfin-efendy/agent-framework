@@ -39,6 +39,13 @@ import {
   isApplicablePrerequisite,
   detectedMissing,
   parsePhase1Pins,
+  gate3EvidenceContextOf,
+  gate3EvidenceErrors,
+  gate3PrerequisiteAdmissible,
+  gate2ExercisedError,
+  type Gate3EvidenceContext,
+  type LaunchIssuanceReader,
+  type RouteRequirements,
   type InventoryItemName,
   type LegEvidence,
   type LegKind,
@@ -64,10 +71,11 @@ import type {
   ProbeReceipt,
   ProbeReport,
   ProbeSubject,
+  ProbeLaunchBinding,
   ProducerBackfill,
   ReviewVerifier,
 } from "@afw/schemas";
-import { isVerifiedProbeAttempt } from "@afw/workflow";
+import { isVerifiedProbeAttempt, probeLaunchBindingOf } from "@afw/workflow";
 import type {
   AgentDriver,
   CrossRunControlEntry,
@@ -162,6 +170,19 @@ export {
   parseProducerBackfill,
   trailerFamiliesOf,
   producerFamiliesFromTrailers,
+  PRODUCER_BACKFILL_FORMAT,
+  routeRequiredItems,
+  routeMissingItems,
+  gate3EvidenceContextOf,
+  gate3SelectionOf,
+  gate3PrerequisiteAdmissible,
+  gate3EvidenceErrors,
+  launchChallengeOf,
+  CODEX_CONFORMANCE_FORMAT,
+  CODEX_PORTABLE_INSTALL_ROUTE,
+  isRealDigest,
+  parseCodexPortableConformance,
+  phase1GateExit,
 } from "@afw/schemas";
 export type {
   RouteEntry,
@@ -192,10 +213,24 @@ export type {
   AcceptedReviewRecord,
   PhaseCommit,
   ProducerBackfill,
+  RouteRequirements,
+  Gate3ExercisedRoute,
+  Gate3EvidenceContext,
+  Gate3Selection,
+  EvidencedLeg,
+  LaunchWorkerBinding,
+  ProbeLaunchBinding,
+  LaunchIssuanceRecord,
+  LaunchIssuanceReader,
+  CodexPortableConformance,
 } from "@afw/schemas";
-export { verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn } from "@afw/workflow";
+export {
+  verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn, probeLaunchBindingOf, launcherIssuanceOf,
+  readLauncherIssuance,
+} from "@afw/workflow";
 export type {
   ProbeAttemptRequest, ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptLifecycle, ProbeSessionFactory, ProbeHandoffVerdict,
+  IssuanceView, IssuanceOf, LauncherIssuance,
 } from "@afw/workflow";
 export type {
   Phase1GateId,
@@ -309,8 +344,13 @@ function summarize(legs: readonly Phase1Leg[]): string | undefined {
  * deliverable offered under a required real name is replaced by a FAIL (it never
  * satisfies the real leg). GATE-1 is never withheld: its `unsupported` legs fail. A
  * leg withheld on an item not APPLICABLE to it (`isApplicablePrerequisite`; a probe
- * leg's route comes from `context.routeOf`) fails, and with `context.snapshot` so does
- * one withheld on an item detection did not find missing.
+ * leg's route comes from `context.routeOf`; a GATE-3 leg is also scoped to its required
+ * selection, `gate3PrerequisiteAdmissible`, when `context.gate3` is given) fails, and
+ * with `context.snapshot` so does one withheld on an item detection did not find
+ * missing. A passing required real GATE-3 leg must satisfy THE GATE-3 evidence rule
+ * (`gate3EvidenceErrors`, the same one the report check applies) against
+ * `context.gate3`, the VERIFIED exercised GATE-2 routes and the declaration
+ * (`gate3EvidenceContextFromSummary`); without it no real GATE-3 pass stands.
  * The outcome is fail > unsupported > pass.
  */
 export function aggregatePhase1(
@@ -320,6 +360,7 @@ export function aggregatePhase1(
   context?: {
     readonly snapshot?: ProvisioningSnapshot;
     readonly routeOf?: (legName: string) => { readonly driver: string; readonly route: string; readonly subjectHarness: string } | undefined;
+    readonly gate3?: Gate3EvidenceContext;
   },
 ): Phase1GateResult {
   const out: Phase1Leg[] = [];
@@ -330,7 +371,9 @@ export function aggregatePhase1(
     if (normalized.outcome === "unsupported") {
       const route = context?.routeOf?.(normalized.name);
       const ids = normalized.prerequisites ?? [];
-      const inapplicable = ids.filter((item) => !isApplicablePrerequisite(id, normalized.name, item, route));
+      const inapplicable = ids.filter((item) => id === "GATE-3" && context?.gate3
+        ? !gate3PrerequisiteAdmissible(normalized.name, item, context.gate3)
+        : !isApplicablePrerequisite(id, normalized.name, item, route));
       const undetected = missing ? ids.filter((item) => !missing.has(item)) : [];
       if (inapplicable.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) not applicable to this leg: ${inapplicable.join(", ")}`);
       else if (undetected.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) detection did not find missing: ${undetected.join(", ")}`);
@@ -355,6 +398,14 @@ export function aggregatePhase1(
       out[at] = failLeg(required.name, required.kind, `a ${leg.kind} leg was offered where a ${required.kind} leg is required`);
     }
   }
+  if (id === "GATE-3") {
+    // THE GATE-3 evidence rule, one implementation with the report check.
+    const errors = gate3EvidenceErrors(out, context?.gate3);
+    for (const [i, leg] of out.entries()) {
+      const problem = errors.get(leg.name);
+      if (problem) out[i] = failLeg(leg.name, leg.kind, problem);
+    }
+  }
   if (id === "GATE-1") {
     for (const [i, leg] of out.entries()) {
       if (leg.outcome === "unsupported") out[i] = failLeg(leg.name, leg.kind, "GATE-1 is never withheld: missing fixture evidence fails it", leg.prerequisites);
@@ -374,10 +425,25 @@ export function aggregatePhase1(
  */
 export function probeLegsOf(
   summary: Pick<Gate2Summary, "drivers">,
-  declaration: ProvisioningDeclaration,
+  snapshot: ProvisioningSnapshot,
   evidenceOk: (route: RouteOutcome) => boolean,
 ): Phase1Leg[] {
-  return PHASE1_DRIVER_IDS.flatMap((driver) => summary.drivers[driver].routes.map((route) => probeLegOf(route, declaration, evidenceOk(route))));
+  return PHASE1_DRIVER_IDS.flatMap((driver) => summary.drivers[driver].routes.map((route) => probeLegOf(route, snapshot, evidenceOk(route))));
+}
+
+/**
+ * The GATE-3 evidence context of a GATE-2 summary: only routes whose exercised evidence
+ * VERIFIES (`gate2ExercisedError`, with the launcher's issuance records when given) and
+ * the summary's declaration. The standalone GATE-3 aggregation checks real passes
+ * against it.
+ */
+export function gate3EvidenceContextFromSummary(
+  summary: Pick<Gate2Summary, "revision" | "drivers" | "declaration">,
+  issuanceOf?: LaunchIssuanceReader,
+): Gate3EvidenceContext {
+  const verified = PHASE1_DRIVER_IDS.flatMap((driver) => summary.drivers[driver].routes)
+    .filter((route) => route.outcome === "exercised" && gate2ExercisedError(route.report, route.record, issuanceOf) === undefined);
+  return gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: verified });
 }
 
 /** Convert a gate result to the report's gate object (copies arrays; throws on an empty leg list). */
@@ -454,6 +520,8 @@ export interface RouteOutcome {
   /** Whether this is the driver's primary route (exactly one per driver; listed first). */
   readonly primary: boolean;
   readonly subject: ProbeSubject;
+  /** The trusted requirements from the shipped route table (`RouteEntry.requires`). */
+  readonly requires: RouteRequirements;
   readonly probeId: string;
   readonly revision: string;
   /** The probe report's evidenceDigest. */
@@ -539,10 +607,12 @@ export interface ProbeSession {
   readonly subject: ProbeSubject;
   readonly probeId: string;
   readonly revision: string;
-  /** The fresh per-route challenge every receipt binds. */
+  /** The fresh per-route challenge every receipt binds (the request's derived `launchChallengeOf`). */
   readonly challenge: string;
   /** The effective configuration digest every receipt binds. */
   readonly configurationDigest: string;
+  /** The launch binding the exercised probe report carries (`probeReport.launch`, `probeLaunchBindingOf`). */
+  readonly launch: ProbeLaunchBinding;
   readonly liveSpend: boolean;
   readonly signal: AbortSignal;
   /** The probe-scoped production daemon the route runs through. */
@@ -564,9 +634,10 @@ export interface ProbeSession {
 
 /**
  * Build the probe session from ONE verified production attempt. Every attempt-owned
- * field (route, subject, challenge, configuration digest, driver, context, observer,
- * run store, workers) is copied from the attempt, so the session cannot diverge from
- * what production handed off; an attempt `verifyProbeAttempt` did not accept throws.
+ * field (route, subject, revision, challenge, configuration digest, launch binding,
+ * driver, context, observer, run store, workers) is copied from the attempt, so the
+ * session cannot diverge from what production handed off; an attempt
+ * `verifyProbeAttempt` did not accept, or a revision other than the request's, throws.
  */
 export function probeSessionFromAttempt(attempt: ProbeAttempt, extras: {
   readonly revision: string;
@@ -578,10 +649,12 @@ export function probeSessionFromAttempt(attempt: ProbeAttempt, extras: {
 }): ProbeSession {
   if (!isVerifiedProbeAttempt(attempt)) throw new Error("a probe session needs a verified production attempt (verifyProbeAttempt)");
   const { request } = attempt;
+  if (extras.revision !== request.revision) throw new Error("a probe session must run at its attempt request's revision");
   return {
     attempt,
     driverId: request.driverId, route: request.route, subject: request.subject, probeId: request.probeId,
-    revision: extras.revision, challenge: request.challenge, configurationDigest: attempt.configurationDigest,
+    revision: request.revision, challenge: request.challenge, configurationDigest: attempt.configurationDigest,
+    launch: probeLaunchBindingOf(attempt),
     liveSpend: extras.liveSpend, signal: extras.signal, daemon: extras.daemon,
     driver: attempt.driver, driverContext: attempt.driverContext, observer: attempt.observer, runStore: attempt.runStore,
     workers: attempt.workers, ...(extras.crossRun ? { crossRun: extras.crossRun } : {}),
@@ -776,8 +849,10 @@ export interface GateRunners {
  * at finalize — never inputs the candidate or the review file supplies:
  *   - `routeInventory(revision)`: the trusted route enumerator's inventory at the
  *     revision, the EXPECTED GATE-2 rows (`verifyDriverInventoryEvidence`);
- *   - `codexPortableDecision()`: the bundled pinned-version portable-route decision, when
- *     one exists (`verifyCodexPortableDecision`);
+ *   - `launcherIssuance`: the launcher's durable issuance records every exercised route's
+ *     launch binding is checked against (`verifyDriverInventoryEvidence`, `verifyLegEvidence`);
+ *   - `codexPortableDecision()`: the bundled pinned-version portable-route decision and its
+ *     conformance result, when codex-native is exempted (`verifyCodexPortableDecision`);
  *   - `reviewVerifier` + `modelFamilies`: the review receipt check against the runtime's
  *     own record and the observed-model family (`reviewDecision`);
  *   - `legArtifactVerifiers`: the per-mechanism GATE-3 artifact verifiers (`verifyLegEvidence`);
@@ -786,7 +861,10 @@ export interface GateRunners {
  */
 export interface TrustedGateInputs {
   routeInventory(revision: string): RouteInventory;
-  codexPortableDecision(): Promise<unknown | undefined>;
+  /** The bundled codex decision and the conformance result it rests on, when codex-native is exempted. */
+  codexPortableDecision(): Promise<{ readonly decision: unknown; readonly conformance: unknown } | undefined>;
+  /** The launcher's durable issuance records (`readLauncherIssuance`), for the launch bindings. */
+  readonly launcherIssuance: LaunchIssuanceReader;
   readonly reviewVerifier: ReviewVerifier;
   readonly modelFamilies: ModelFamilyResolver;
   readonly legArtifactVerifiers: LegArtifactVerifiers;

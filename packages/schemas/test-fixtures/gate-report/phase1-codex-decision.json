@@ -5,7 +5,7 @@
   "decision": "portable-accepted",
   "evidence": {
     "suite": "codex-portable-install-conformance",
-    "digest": "sha-256:34674493b382d03426753904ec205ea45d1d695fa01cd18ad6774c16443d0ea7"
+    "digest": "sha-256:8dcf81c8b41a67e437e91353accea45d0da7899e5adcf674ddc77d7789e8f465"
   },
-  "decisionDigest": "sha-256:e8fe390aa620fa12f1976d81b7661365caee8bb949825edb922933f4bbcafc46"
+  "decisionDigest": "sha-256:615a65f0d6ff09b327b2a1c7f2b59f76792e36f187ac05a4e6d4c1d98449a795"
 }

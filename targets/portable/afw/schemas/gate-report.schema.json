@@ -618,8 +618,23 @@
     },
     "driverRoute": {
       "type": "object",
-      "required": ["route", "subject", "probeId", "revision", "digest", "outcome"],
+      "required": ["route", "subject", "probeId", "revision", "digest", "outcome", "requires"],
       "properties": {
+        "requires": {
+          "type": "object",
+          "required": ["paid", "routeItems"],
+          "properties": {
+            "paid": { "type": "boolean", "description": "The route spends the operator's paid quota (it needs operator.live-spend-consent)." },
+            "routeItems": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["route.pi-acp.peer", "route.acp-generic.peer", "route.opencode-free-model.reachable"] },
+              "description": "The route-level items the route needs."
+            }
+          },
+          "unevaluatedProperties": false,
+          "description": "The trusted requirements from the shipped route table; with the runner items and the pin-key harness items they define the route's required items, from which its missing items are derived."
+        },
         "route": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9._-]*$",
@@ -829,9 +844,10 @@
     },
     "codexDecisionRef": {
       "type": "object",
-      "required": ["digest", "revision", "codexVersion", "decision"],
+      "required": ["digest", "revision", "codexVersion", "decision", "conformanceDigest"],
       "properties": {
         "digest": { "$ref": "#/$defs/sha256Digest", "description": "The decision artifact's decisionDigest." },
+        "conformanceDigest": { "$ref": "#/$defs/sha256Digest", "description": "The resultDigest of the conformance result the decision rests on (bundled and verified at finalize)." },
         "revision": { "type": "string", "minLength": 1 },
         "codexVersion": { "type": "string", "minLength": 1, "description": "The pinned Codex version the decision was established against." },
         "decision": { "type": "string", "enum": ["portable-accepted", "portable-rejected"] }

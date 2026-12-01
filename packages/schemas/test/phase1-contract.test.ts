@@ -15,8 +15,8 @@ import {
   PHASE1_INVENTORY_ITEMS, prerequisiteStateOf, PROVISIONING_ITEM_IDS, readProvisioningDeclaration, REQUIRED_LEGS,
   REQUIRED_REAL_LEGS, validate, validateGateReportCandidate, verifyDriverInventoryEvidence,
   probeLegOf, probeLegAdmissible, checkRouteList, routeSubject, routeHarness, declaredRegressions, ROUTE_NAME_PATTERN,
-  EMPTY_PROVISIONING_DECLARATION,
-  type ProbeReport, type ProvisioningItemId, type ProbeLegRoute, type ProvisioningDeclaration, type RouteEntry, type LegRecord,
+  routeRequiredItems, routeMissingItems,
+  type ProvisioningItemId, type ProbeLegRoute, type ProvisioningSnapshot, type RouteEntry, type LegRecord, type HarnessId,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import unsupportedFixture from "../test-fixtures/gate-report/phase1-unsupported.json";
@@ -188,7 +188,7 @@ describe("the driver inventory is linked to probe evidence", () => {
   test("each route links this revision, this driver, a unique route and a unique probe report", () => {
     rejects(PASS, (r) => { r.drivers["claude-cli"].routes[0].subject.driver = "codex-exec"; }, "links a probe report of driver codex-exec");
     rejects(PASS, (r) => { r.drivers["claude-cli"].routes[0].revision = "stale"; }, "links a probe report of another revision");
-    rejects(PASS, (r) => { r.drivers["codex-exec"].routes[1].route = "exec"; }, "repeats route exec");
+    rejects(PASS, (r) => { r.drivers["codex-exec"].routes[1].route = "exec"; }, "lists route exec twice");
     rejects(PASS, (r) => { r.drivers["codex-exec"].routes[1].probeId = r.drivers["codex-exec"].routes[0].probeId; }, "is linked twice");
   });
   test("every route has exactly one real probe leg, and no probe leg is orphaned", () => {
@@ -213,7 +213,7 @@ describe("the driver inventory is linked to probe evidence", () => {
       Object.assign(leg(r, "GATE-2", "probe:claude-cli/stream"), { outcome: "unsupported", prerequisites: ["os.worker-sids"], reason: "missing prerequisites: os.worker-sids" });
       Object.assign(gate(r, "GATE-2"), { outcome: "unsupported", reason: "x" });
       r.aggregateUnsupported = true;
-    }, "claude-cli route stream probe leg unsupported " + RULE + " (pass) for a exercised route");
+    }, "claude-cli route stream probe leg unsupported " + RULE + " (fail) for a exercised route");
     // …and on one detection never found missing.
     rejects(PASS, (r) => {
       Object.assign(leg(r, "GATE-2", "probe:claude-cli/stream"), { outcome: "unsupported", prerequisites: ["os.worker-sids"], reason: "missing prerequisites: os.worker-sids" });
@@ -221,18 +221,21 @@ describe("the driver inventory is linked to probe evidence", () => {
       r.aggregateUnsupported = true;
     }, "which detection did not find missing");
   });
-  test("an uncovered ACP peer with only its peer missing passes; a declared-harness peer is withheld", () => {
+  test("an absent peer of an undeclared harness passes; covered peers of declared harnesses are withheld", () => {
     // The pi ACP route of the all-pass fixture: pi undeclared, its peer absent → pass.
     expect(leg(PASS, "GATE-2", "probe:pi-rpc/acp")).toEqual({ name: "probe:pi-rpc/acp", kind: "real", outcome: "pass" });
-    // codex-acp is a covered peer of the DECLARED codex harness: missing its peer withholds it.
+    // Both acp-generic peers cover DECLARED harnesses (claude, codex): a missing peer withholds both.
     const peerMissing = (r: Report) => {
-      r.drivers["acp-generic"].routes[1] = { ...r.drivers["acp-generic"].routes[1], outcome: "unavailable", prerequisites: ["route.acp-generic.peer"] };
+      for (const route of r.drivers["acp-generic"].routes) Object.assign(route, { outcome: "unavailable", prerequisites: ["route.acp-generic.peer"] });
+      r.drivers["acp-generic"].probe = { state: "unsupported", reason: "missing prerequisites: route.acp-generic.peer" };
       r.provisioning.detection.find((d: Report) => d.id === "route.acp-generic.peer").present = false;
     };
     rejects(PASS, peerMissing, "probe-leg rule yields (unsupported)");
     accepts(PASS, (r) => {
       peerMissing(r);
-      Object.assign(leg(r, "GATE-2", "probe:acp-generic/codex-acp"), { outcome: "unsupported", prerequisites: ["route.acp-generic.peer"], reason: "missing prerequisites: route.acp-generic.peer" });
+      for (const name of ["probe:acp-generic/claude-agent-acp", "probe:acp-generic/codex-acp"]) {
+        Object.assign(leg(r, "GATE-2", name), { outcome: "unsupported", prerequisites: ["route.acp-generic.peer"], reason: "missing prerequisites: route.acp-generic.peer" });
+      }
       Object.assign(gate(r, "GATE-2"), { outcome: "unsupported", reason: "x" });
       r.aggregateUnsupported = true;
     });
@@ -263,7 +266,9 @@ describe("the inventory classes and the inventory leg", () => {
   });
   test("a must-deliver gap can never pass the inventory leg (a failing leg represents it)", () => {
     for (const name of MUST_DELIVER_INVENTORY) {
-      rejects(PASS, (r) => { r.inventory.find((i: Report) => i.name === name).offlineValidated = false; }, "the inventory leg passes with a must-deliver gap");
+      // The codex portable install is also what the codex-native exemption rests on.
+      rejects(PASS, (r) => { r.inventory.find((i: Report) => i.name === name).offlineValidated = false; },
+        name === "codex-portable-install" ? "rests on an unvalidated portable install" : "the inventory leg passes with a must-deliver gap");
     }
     rejects(PASS, (r) => { Object.assign(r.inventory.find((i: Report) => i.name === "codex-native"), { liveProvisioning: "unprovisioned" }); },
       "must-deliver gap: codex-native");
@@ -367,13 +372,13 @@ describe("the vocabulary constants and the schema enums are one source", () => {
     expect(d.phase1Leg.required).toEqual(["name", "kind", "outcome"]);
     expect(d.driverOutcome.required).toEqual(["delivered", "probe", "routes"]);
     expect(d.driverOutcome.properties.routes.minItems).toBe(1);
-    expect(d.driverRoute.required).toEqual(["route", "subject", "probeId", "revision", "digest", "outcome"]);
+    expect(d.driverRoute.required).toEqual(["route", "subject", "probeId", "revision", "digest", "outcome", "requires"]);
     expect(d.phase1Verification.required).toEqual([
       "reviewerModelFamily", "observedReviewerIdentity", "observedReviewerFamily", "producerIdentity",
       "producerFamilies", "verdict", "boundRevision", "boundEvidenceDigest", "receiptDigest",
     ]);
     expect(d.provisioningSnapshot.required).toEqual(["declaration", "detection"]);
-    expect(d.codexDecisionRef.required).toEqual(["digest", "revision", "codexVersion", "decision"]);
+    expect(d.codexDecisionRef.required).toEqual(["digest", "revision", "codexVersion", "decision", "conformanceDigest"]);
     for (const def of ["phase1Gate", "phase1Leg", "driverOutcome", "driverRoute", "phase1Verification", "inventoryItem", "fixtureEvidence",
       "provisioningSnapshot", "codexDecisionRef"]) {
       expect(d[def].unevaluatedProperties).toBe(false);
@@ -439,94 +444,118 @@ describe("the provisioning vocabulary rules", () => {
   });
 });
 
-describe("THE probe-leg rule (probeLegOf) — every branch", () => {
-  const route = (driver: string, harness: string, outcome: ProbeLegRoute["outcome"], prerequisites?: ProvisioningItemId[]): ProbeLegRoute =>
-    ({ route: "stream", outcome, ...(prerequisites ? { prerequisites } : {}), subject: { driver, harness } });
-  const none: ProvisioningDeclaration = EMPTY_PROVISIONING_DECLARATION;
-  const claudeDeclared: ProvisioningDeclaration = { items: [], harnesses: ["claude"] };
+describe("THE probe-leg rule (probeLegOf) — every branch, with DERIVED missing items", () => {
+  const ALL_OS: ProvisioningItemId[] = ["os.windows-host", ...OS_ITEMS];
+  const snap = (missing: ProvisioningItemId[], harnesses: HarnessId[] = [], items: ProvisioningItemId[] = []): ProvisioningSnapshot =>
+    ({ declaration: { items, harnesses }, detection: PROVISIONING_ITEM_IDS.map((id) => ({ id, present: !missing.includes(id) })) });
+  const PAID = { paid: true, routeItems: [] as ProvisioningItemId[] };
+  const route = (driver: string, harness: string, outcome: ProbeLegRoute["outcome"], prerequisites?: ProvisioningItemId[],
+    requires: ProbeLegRoute["requires"] = PAID, name = "stream"): ProbeLegRoute =>
+    ({ route: name, outcome, ...(prerequisites ? { prerequisites } : {}), subject: { driver, harness }, requires });
   const unsupported = (name: string, ids: ProvisioningItemId[]): LegRecord =>
-    ({ name, kind: "real", outcome: "unsupported", reason: formatPrerequisiteReason(ids), prerequisites: ids });
+    ({ name, kind: "real", outcome: "unsupported", reason: formatPrerequisiteReason(ids), prerequisites: canonicalPrerequisites(ids) });
+  const none = snap([]);
 
+  test("the required items: every runner item, the pin-key harness, route items and consent when paid", () => {
+    expect(routeRequiredItems(route("claude-cli", "claude", "exercised"))).toEqual(
+      canonicalPrerequisites([...ALL_OS, "harness.claude.installed", "harness.claude.version-pinned", "harness.claude.model-pinned", "harness.claude.auth", "operator.live-spend-consent"]));
+    expect(routeRequiredItems(route("opencode", "opencode", "exercised", undefined, { paid: false, routeItems: ["route.opencode-free-model.reachable"] }, "free-model")))
+      .not.toContain("operator.live-spend-consent");
+    expect(routeMissingItems(route("claude-cli", "claude", "exercised"), snap(["harness.agy.installed", "operator.live-spend-consent"])))
+      .toEqual(["operator.live-spend-consent"]);
+  });
   test("evidence that did not verify fails, whatever the outcome", () => {
     for (const outcome of ["exercised", "unavailable", "failed"] as const) {
-      const leg = probeLegOf(route("claude-cli", "claude", outcome, outcome === "unavailable" ? ["harness.claude.model-pinned"] : undefined), none, false);
-      expect(leg).toMatchObject({ name: "probe:claude-cli/stream", kind: "real", outcome: "fail" });
+      expect(probeLegOf(route("claude-cli", "claude", outcome, outcome === "unavailable" ? ["harness.claude.model-pinned"] : undefined), none, false))
+        .toMatchObject({ name: "probe:claude-cli/stream", kind: "real", outcome: "fail" });
     }
   });
-  test("exercised → pass; failed → fail (keeping a declared-missing item)", () => {
+  test("exercised → pass only when no required item is missing: a paid route without consent or an unpinned harness FAILS", () => {
     expect(probeLegOf(route("claude-cli", "claude", "exercised"), none, true)).toEqual({ name: "probe:claude-cli/stream", kind: "real", outcome: "pass" });
-    expect(probeLegOf(route("claude-cli", "claude", "failed"), claudeDeclared, true)).toMatchObject({ outcome: "fail" });
-    expect(probeLegOf(route("claude-cli", "claude", "failed", ["harness.claude.installed"]), claudeDeclared, true))
+    expect(probeLegOf(route("claude-cli", "claude", "exercised"), snap(["operator.live-spend-consent"]), true))
+      .toMatchObject({ outcome: "fail", prerequisites: ["operator.live-spend-consent"] });
+    expect(probeLegOf(route("claude-cli", "claude", "exercised"), snap(["harness.claude.model-pinned"], ["claude"]), true))
+      .toMatchObject({ outcome: "fail", prerequisites: ["harness.claude.model-pinned"] });
+    // A missing item the route does not require never touches it.
+    expect(probeLegOf(route("claude-cli", "claude", "exercised"), snap(["harness.copilot.auth"]), true).outcome).toBe("pass");
+  });
+  test("failed → fail (keeping a declared-missing item)", () => {
+    expect(probeLegOf(route("claude-cli", "claude", "failed"), snap([], ["claude"]), true)).toMatchObject({ outcome: "fail" });
+    expect(probeLegOf(route("claude-cli", "claude", "failed"), snap(["harness.claude.installed"], ["claude"]), true))
       .toMatchObject({ outcome: "fail", prerequisites: ["harness.claude.installed"] });
   });
-  test("unavailable on an UNDECLARED harness with no os.* item → pass (honest, non-blocking)", () => {
-    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["harness.agy.installed", "harness.agy.model-pinned"]), claudeDeclared, true))
-      .toEqual({ name: "probe:agy-cli/stream", kind: "real", outcome: "pass" });
-    expect(probeLegOf(route("pi-rpc", "pi", "unavailable", ["route.pi-acp.peer"]), none, true).outcome).toBe("pass");
+  test("an unavailable route must name EXACTLY its derived missing items", () => {
+    const s = snap(["harness.agy.installed", "harness.agy.model-pinned"]);
+    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["harness.agy.installed"]), s, true).reason).toContain("exactly its derived missing items");
+    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["harness.agy.installed", "harness.agy.model-pinned", "harness.agy.auth"]), s, true).outcome).toBe("fail");
+    expect(probeLegOf(route("agy-cli", "agy", "unavailable"), s, true).outcome).toBe("fail");
   });
-  test("unavailable for an UNDECLARED item on a DECLARED harness → unsupported with exactly its prerequisites", () => {
-    expect(probeLegOf(route("claude-cli", "claude", "unavailable", ["operator.live-spend-consent"]), claudeDeclared, true))
+  test("unavailable on an UNDECLARED, ABSENT harness with no os.* item → pass (honest, non-blocking)", () => {
+    const s = snap(["harness.agy.installed", "harness.agy.model-pinned"], ["claude"]);
+    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["harness.agy.installed", "harness.agy.model-pinned"]), s, true))
+      .toEqual({ name: "probe:agy-cli/stream", kind: "real", outcome: "pass" });
+    expect(probeLegOf(route("pi-rpc", "pi", "unavailable", ["route.pi-acp.peer"], { paid: true, routeItems: ["route.pi-acp.peer"] }, "acp"), snap(["route.pi-acp.peer"]), true).outcome)
+      .toBe("pass");
+  });
+  test("an otherwise-ready UNDECLARED paid route missing only consent (or a pin) is withheld, never a pass", () => {
+    expect(probeLegOf(route("copilot", "copilot", "unavailable", ["operator.live-spend-consent"], PAID, "json"), snap(["operator.live-spend-consent"]), true))
+      .toEqual(unsupported("probe:copilot/json", ["operator.live-spend-consent"]));
+    expect(probeLegOf(route("copilot", "copilot", "unavailable", ["harness.copilot.model-pinned"], PAID, "json"), snap(["harness.copilot.model-pinned"]), true).outcome)
+      .toBe("unsupported");
+  });
+  test("unavailable for an UNDECLARED item on a DECLARED harness → unsupported with exactly its derived items", () => {
+    expect(probeLegOf(route("claude-cli", "claude", "unavailable", ["operator.live-spend-consent"]), snap(["operator.live-spend-consent"], ["claude"]), true))
       .toEqual(unsupported("probe:claude-cli/stream", ["operator.live-spend-consent"]));
   });
   test("an os.* item on an otherwise-UNDECLARED harness → unsupported (a runner item always withholds)", () => {
-    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["harness.agy.installed", "os.worker-sids"]), none, true))
+    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["os.worker-sids", "harness.agy.installed"]), snap(["os.worker-sids", "harness.agy.installed"]), true))
       .toEqual(unsupported("probe:agy-cli/stream", ["os.worker-sids", "harness.agy.installed"]));
   });
   test("a DECLARED item missing is a regression → fail (explicit item, or one implied by a declared harness)", () => {
-    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["os.worker-sids"]), { items: ["os.worker-sids"], harnesses: [] }, true))
+    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["os.worker-sids"]), snap(["os.worker-sids"], [], ["os.worker-sids"]), true))
       .toMatchObject({ outcome: "fail", prerequisites: ["os.worker-sids"] });
-    const implied = probeLegOf(route("claude-cli", "claude", "unavailable", ["harness.claude.model-pinned"]), claudeDeclared, true);
+    const implied = probeLegOf(route("claude-cli", "claude", "unavailable", ["harness.claude.model-pinned"]), snap(["harness.claude.model-pinned"], ["claude"]), true);
     expect(implied).toMatchObject({ outcome: "fail", prerequisites: ["harness.claude.model-pinned"] });
     expect(implied.reason).toContain("regression");
-    expect(declaredRegressions(["harness.claude.auth", "os.worker-sids"], claudeDeclared)).toEqual(["harness.claude.auth"]);
+    expect(declaredRegressions(["harness.claude.auth", "os.worker-sids"], { items: [], harnesses: ["claude"] })).toEqual(["harness.claude.auth"]);
   });
-  test("an acp-generic peer is governed by its subject harness only when that is a harness id", () => {
+  test("an acp-generic peer is governed by its pin-key harness", () => {
     expect(routeHarness("acp-generic", "claude")).toBe("claude");
     expect(routeHarness("acp-generic", "some-acp-agent")).toBeUndefined();
     expect(routeHarness("codex-exec", "anything")).toBe("codex");
-    expect(probeLegOf(route("acp-generic", "claude", "unavailable", ["route.acp-generic.peer"]), claudeDeclared, true).outcome).toBe("unsupported");
-    expect(probeLegOf(route("acp-generic", "some-acp-agent", "unavailable", ["route.acp-generic.peer"]), claudeDeclared, true).outcome).toBe("pass");
+    expect(routeHarness("constructor", "constructor")).toBeUndefined();
+    const peer = { paid: true, routeItems: ["route.acp-generic.peer"] as ProvisioningItemId[] };
+    expect(probeLegOf(route("acp-generic", "claude", "unavailable", ["route.acp-generic.peer"], peer, "claude-agent-acp"), snap(["route.acp-generic.peer"], ["claude"]), true).outcome)
+      .toBe("unsupported");
   });
-  test("an unavailable route without vocabulary prerequisites fails; a malformed driver or route throws", () => {
-    expect(probeLegOf(route("agy-cli", "agy", "unavailable"), none, true).outcome).toBe("fail");
-    expect(probeLegOf(route("agy-cli", "agy", "unavailable", ["harness.agy.missing" as ProvisioningItemId]), none, true).outcome).toBe("fail");
+  test("a malformed route requirement or driver fails or throws", () => {
+    expect(probeLegOf(route("claude-cli", "claude", "exercised", undefined, { paid: true, routeItems: ["route.pi-acp.peer"] }), none, true).reason).toContain("not its driver's");
     expect(() => probeLegOf(route("fake", "x", "exercised"), none, true)).toThrow();
     expect(() => probeLegOf({ ...route("agy-cli", "agy", "exercised"), route: "Bad Route" }, none, true)).toThrow();
   });
-  test("probeLegAdmissible admits exactly what the rule can yield under some declaration", () => {
-    const cases: ProbeLegRoute[] = [
-      route("claude-cli", "claude", "exercised"),
-      route("claude-cli", "claude", "failed"),
-      route("claude-cli", "claude", "unavailable", ["operator.live-spend-consent"]),
-      route("agy-cli", "agy", "unavailable", ["os.worker-sids"]),
-      route("acp-generic", "some-acp-agent", "unavailable", ["route.acp-generic.peer"]),
-    ];
-    for (const r of cases) {
-      for (const declaration of [none, claudeDeclared, { items: r.prerequisites ?? [], harnesses: [] }]) {
-        for (const ok of [true, false]) expect(probeLegAdmissible(r, probeLegOf(r, declaration, ok))).toBe(true);
-      }
-    }
-    const name = "probe:claude-cli/stream";
-    expect(probeLegAdmissible(cases[1]!, { name, kind: "real", outcome: "pass" })).toBe(false);
-    expect(probeLegAdmissible(cases[0]!, unsupported(name, ["os.worker-sids"]))).toBe(false);
-    expect(probeLegAdmissible(cases[2]!, { ...unsupported(name, ["operator.live-spend-consent"]), reason: "generic" })).toBe(false);
-    expect(probeLegAdmissible(cases[3]!, { name: "probe:agy-cli/stream", kind: "real", outcome: "pass" })).toBe(false);
-    expect(probeLegAdmissible(cases[4]!, unsupported("probe:acp-generic/stream", ["route.acp-generic.peer"]))).toBe(false);
-    expect(probeLegAdmissible(cases[0]!, { name, kind: "rehearsal", outcome: "pass" })).toBe(false);
-    expect(probeLegAdmissible(cases[0]!, { name: "probe:claude-cli/other", kind: "real", outcome: "pass" })).toBe(false);
+  test("probeLegAdmissible admits exactly what the rule yields under the bound snapshot", () => {
+    const s = snap(["operator.live-spend-consent"], ["claude"]);
+    const r = route("claude-cli", "claude", "unavailable", ["operator.live-spend-consent"]);
+    expect(probeLegAdmissible(r, probeLegOf(r, s, true), s)).toBe(true);
+    expect(probeLegAdmissible(r, { name: "probe:claude-cli/stream", kind: "real", outcome: "fail", reason: "evidence" }, s)).toBe(true);
+    expect(probeLegAdmissible(r, { name: "probe:claude-cli/stream", kind: "real", outcome: "pass" }, s)).toBe(false);
+    expect(probeLegAdmissible(r, { ...unsupported("probe:claude-cli/stream", ["operator.live-spend-consent"]), reason: "generic" }, s)).toBe(false);
+    const exercised = route("claude-cli", "claude", "exercised");
+    expect(probeLegAdmissible(exercised, { name: "probe:claude-cli/stream", kind: "real", outcome: "pass" }, s)).toBe(false);
   });
 });
 
 describe("route enumeration (RouteEnumerator / checkRouteList)", () => {
-  const entry = (route: string, primary: boolean, driver = "opencode"): RouteEntry =>
-    ({ route, primary, subject: { driver, harness: "opencode", mode: route, adapterVersion: "1.0.0" } });
-  test("a valid list is primary-first, uniquely named, of the requested driver", () => {
-    const list = [entry("opencode-acp", true), entry("opencode-standalone", false)];
+  const ACP = { paid: true, routeItems: [] as ProvisioningItemId[] };
+  const entry = (route: string, primary: boolean, driver = "opencode", requires = ACP): RouteEntry =>
+    ({ route, primary, subject: { driver: driver as never, harness: "opencode", mode: route, adapterVersion: "1.0.0" }, requires });
+  test("a valid list is primary-first, uniquely named, of the requested driver, with valid requirements", () => {
+    const list = [entry("opencode-acp", true), entry("opencode-free-model", false, "opencode", { paid: false, routeItems: ["route.opencode-free-model.reachable"] })];
     expect(checkRouteList("opencode", list)).toBe(list);
     expect(routeSubject(list[0]!, { model: "m", harnessVersion: "v", hostOS: "windows", policy: "probe-default" }))
       .toEqual({ driver: "opencode", harness: "opencode", mode: "opencode-acp", adapterVersion: "1.0.0", model: "m", harnessVersion: "v", hostOS: "windows", policy: "probe-default" });
   });
-  test("an empty, misordered, duplicated, misnamed or foreign list is refused", () => {
+  test("an empty, misordered, duplicated, misnamed, foreign or ill-required list is refused", () => {
     expect(() => checkRouteList("opencode", [])).toThrow("lists no route");
     expect(() => checkRouteList("opencode", [entry("opencode-standalone", false), entry("opencode-acp", true)])).toThrow("primary");
     expect(() => checkRouteList("opencode", [entry("opencode-acp", true), entry("opencode-http", true)])).toThrow("primary");
@@ -534,6 +563,8 @@ describe("route enumeration (RouteEnumerator / checkRouteList)", () => {
     expect(() => checkRouteList("opencode", [entry("Opencode ACP", true)])).toThrow("route-table name");
     expect(() => checkRouteList("opencode", [entry("opencode-acp", true, "hermes")])).toThrow("subject of driver hermes");
     expect(() => checkRouteList("opencode", [{ ...entry("opencode-acp", true), subject: { driver: "opencode", harness: "", mode: "x", adapterVersion: "1" } }])).toThrow("harness");
+    expect(() => checkRouteList("opencode", [{ ...entry("opencode-acp", true), requires: undefined as never }])).toThrow("carries no route requirements");
+    expect(() => checkRouteList("opencode", [entry("opencode-acp", true, "opencode", { paid: true, routeItems: ["route.pi-acp.peer"] })])).toThrow("not its driver's");
   });
   test("the route-name pattern is the report schema's", () => {
     const schema = loadSchema("gate-report") as { $defs: { driverRoute: { properties: { route: { pattern: string } } } } };

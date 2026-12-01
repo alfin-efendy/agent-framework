@@ -106,6 +106,7 @@
           "enum": ["spent", "remaining"],
           "description": "The script-visible read: spent() or remaining()."
         },
+        "runId": { "type": "string", "minLength": 1, "description": "The run whose budget the script read (a durable read is run-bound so replay matches it to the same run)." },
         "value": {"type": "integer", "minimum": 0, "description": "The exact value read."},
         "unbounded": {"const": true, "description": "For remaining() with no target: the balance is unbounded (Infinity)."},
         "fault": {

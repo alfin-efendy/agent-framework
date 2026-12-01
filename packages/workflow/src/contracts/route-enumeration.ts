@@ -22,8 +22,11 @@ export type { RouteEntry, RouteEnumerator, RouteSubjectBase } from "@afw/schemas
  * Build a driver's route entries from its shipped `AcpRoute` table. The route name is
  * the table's `name`, the subject mode is the route name (as the ACP capability
  * template records it), the single `primary` route is listed first and the named
- * fallbacks keep their table order. Throws when the table has no single primary or a
- * name is not a route-table name.
+ * fallbacks keep their table order. The requirements come from the table: a
+ * `loginFree` route is not paid (the OpenCode free-model route then needs
+ * `route.opencode-free-model.reachable`); an acp-generic peer needs
+ * `route.acp-generic.peer`. Throws when the table has no single primary or a row is
+ * not a valid shipped route-table row.
  */
 export function routeEntriesFromAcpRoutes(
   identity: { readonly driver: Phase1DriverId; readonly adapterVersion: string; readonly harness: string },
@@ -36,6 +39,12 @@ export function routeEntriesFromAcpRoutes(
     route: route.name,
     primary: route.primary === true,
     subject: { driver: identity.driver, harness: identity.harness, mode: route.name, adapterVersion: identity.adapterVersion },
+    // The table's own spend policy: a documented login-free route spends no paid quota.
+    requires: {
+      paid: route.loginFree !== true,
+      routeItems: identity.driver === "acp-generic" ? ["route.acp-generic.peer"]
+        : identity.driver === "opencode" && route.loginFree === true ? ["route.opencode-free-model.reachable"] : [],
+    },
   }));
   return checkRouteList(identity.driver, entries);
 }

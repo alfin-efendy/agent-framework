@@ -241,6 +241,67 @@ this section and a later section follows this section and raises the conflict.
    cast; stamp keys scrubbed on every call; a non-numeric `budget` refusal records an
    observation; `restoreMetering` re-checks the route's metered capability; published writers'
    checkouts removed only when clean, per §7.1).
+8. **Round-B inputs the reworked contract can only reference** (binding; from the Round-A
+   rework hand-back, commit d9dff14):
+   - **W7-GATE finalize order:** `validateGateReportCandidate` → `verifyDriverInventoryEvidence(
+     report, bundle, trusted.routeInventory(HEAD))` → `verifyLegEvidence(report, bundle,
+     trusted.legArtifactVerifiers)` → `verifyCodexPortableDecision` (when codex-native is
+     `not-applicable`) → `producerFamiliesFromTrailers(trusted.producerCommits())` →
+     `reviewDecision` using `trusted.reviewVerifier.verify(receipt)` and
+     `trusted.modelFamilies.familyOfObservedModel`. Use `Phase0ReviewedGateReport` when touching
+     the Phase-0 review.
+   - **Attested producer backfill:** authored by the orchestrator at
+     `<AFW_WORK_ROOT>/reviews/producer-backfill.json` (format `afw-producer-backfill/1`, parsed by
+     `parseProducerBackfill`); W7-GATE or W67-INT decides its in-repo location and commits it.
+     The aggregate Phase-1 producer set is `{anthropic, openai}`.
+   - **W6-WIRE / W6-XMV:** mint the `ReviewReceipt` for a reviewing turn and implement
+     `ReviewVerifier` over the journal; implement `ProbeSessionFactory` (attempt-bound,
+     operator-only; verified by `verifyProbeAttempt` with `launcherIssuedSpawn`); build the
+     `RouteEnumerator` with pin-key harness ids (`routeEntriesFromAcpRoutes` plus direct entries
+     checked by `checkRouteList`).
+   - **W6-PROBE:** route prerequisites are the applicable, detected-missing items, reason from
+     `formatPrerequisiteReason`; `evidenceOk` means the pair verifies AND `gate2ExercisedError`
+     is undefined; sessions only through `verifyProbeAttempt` + `probeSessionFromAttempt`; fill
+     `Gate2Summary.declaration` and `.routeInventory`.
+   - **W6-X and W6-DETACH:** each owns the `LegArtifactVerifier` for its mechanisms and writes
+     artifacts under `suites/gate-3/<revision>/`; a passing required real leg carries typed
+     evidence per `REQUIRED_LEG_EVIDENCE` or it is not a pass.
+   - **W6-EMIT:** emits the `CodexPortableDecision` artifact when exempting codex-native.
+   - **Pending contract addendum (not blocking Round B):** optional `readObservation.runId` in
+     `budget.schema.json` + `spent(runId)`/`remaining(runId)` recording it + the supervisor read
+     call sites passing the run, so durable budget reads stop being "legacy"; schema half by the
+     contract owner, ledger half by W6-WIRE.
+9. **Runtime gaps the GATE-1 fidelity pass could not close (binding routing; each owner adds
+   them to its acceptance criteria, authority gaps FIRST):**
+   - **W6-WIRE (P0 authority):** (a) a narrowed same-run resume must REVOKE the previous
+     execution's child credentials — today a broader child credential minted before the resume
+     still creates a child that requests the removed tool (`supervisor.ts` /
+     `supervisor/credentials.ts`); (b) MCP `workflow_result` / `workflow_status`
+     (`supervisor/mcp-handlers.ts`) must pass the connection's LIVE reader grant to
+     `supervisor.result` — today a narrowed MCP reader is served the broad value; (c) children
+     created through credentials (`createChildRun` / `createDetachedChild`, used by IPC
+     `create-child` and the MCP child route) must inherit the parent's `treeId`, scheduler,
+     tree cap and abort — today they get their own pool, their own 1,000 cap and their own abort.
+   - **W6-WIRE (functional):** wire the sandbox host's `groupOutcome` to a durable journal record
+     (pure-member failure, stage outcomes, skips; the fixtures currently read the engine's own
+     stream); render the active call's phase on task lines and set `plan` in `renderObserved()` /
+     `status()` (F32 Scan); a `SupervisorOptions` CPU-count seam so `cap()` no longer reads
+     `os.cpus()` directly (F10 at synthetic counts); on an unexpected in-checkout file, CAPTURE the
+     full candidate and journal `verification-denied` with `scope-denied`, the candidate id and
+     the violating paths (today `captureTree`/`commit-service` refuse before any candidate exists
+     and journal only a bare settle); set `observed.pending` when an approval gate is RAISED, not
+     only after `await suspend()` (the card must show the item before the decision); wire the
+     shipped `WorkerBroker` into dispatch with a per-tool grant check and define the "fallback
+     requiring the tool" refusal; `packages/cli/src/runner.ts` (added to W6-WIRE's ownership):
+     `cmdWatch` must observe the waiting `result` promise when a control throws (unhandled
+     rejection on wrong-run today).
+   - **W6-OSB:** `boundary/bootstrap-probe.ts` `CrossRunControlEntry` gains a peer-checkout read
+     slot and `BoundaryPolicy.authorizeRead` issues an operation-bound receipt (F42 offline; the
+     live OS witness stays GATE-2/3).
+   - **W6-XMV:** the offline `claude-cli` recording route confirms any model/effort pair; it must
+     refuse an unsupported effort like the ACP routes (F24 wrong-route control on every route).
+   - **W6-PROBE / W6-DIM (M6 host integration):** a probed, turn-attested host-usage feed so F21's
+     shared-turn budget leg stops standing in a host-turn run for the host's consumption.
 
 ---
 
@@ -757,7 +818,7 @@ mismatched receipt on a provisioned runner fails the gate.
   | Condition | Exit | Output |
   |---|---|---|
   | Structural: a gate result missing, duplicate or mis-identified; CI wiring regressed; candidate schema-invalid; finalize revision ≠ HEAD or bundled evidence fails re-verification | 2 | none |
-  | Any gate fails. This includes missing Linux evidence, a must-deliver gap, and an `unsupported` reason outside the vocabulary or on a declared item | 1 | unsigned candidate |
+  | Any gate fails. This includes missing Linux evidence, a must-deliver gap, an `unsupported` reason outside the vocabulary or on a declared item, and a correctly linked `failed` probe report (its failure receipt, no capability record, excluded from the registry input; `phase1GateExit`) — a reported failure is never structural | 1 | unsigned candidate |
   | A supplied review is rejected | 1 | unsigned candidate |
   | No failure, at least one gate `unsupported` | 3 | unsigned candidate; with an accepted review, `--finalize` writes `gate-report.json` with `aggregateUnsupported: true` |
   | All three pass, no accepted review | 1 | unsigned candidate |

@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:0b25b0657846c878dcb8e8ba95770fc51173f41bb993fafcfa682d59c793b075",
+  "evidenceDigest": "sha-256:a1d93de54a3f9790fadde1ba54a85c64ebfd28d2244ac24c2b263dea48ec229b",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,8 +76,8 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:0b25b0657846c878dcb8e8ba95770fc51173f41bb993fafcfa682d59c793b075",
-    "receiptDigest": "sha-256:10db8001b93bd357af84f9f099e1eed350e61d0947ff3d068aa4c4925ae545c7"
+    "boundEvidenceDigest": "sha-256:a1d93de54a3f9790fadde1ba54a85c64ebfd28d2244ac24c2b263dea48ec229b",
+    "receiptDigest": "sha-256:cae5776c86ffc59863606e266f52d7d1865f1f60cdbd040c72d0d1826d3fb83d"
   },
   "phase": "phase-1",
   "gates": [
@@ -651,6 +651,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/claude-cli/stream",
           "revision": "r1",
           "digest": "sha-256:903c6c7832668593a0cd58a9b0347d8fce7c881afcfadfaef2627e4dcd53c621",
@@ -676,6 +680,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/codex-exec/exec",
           "revision": "r1",
           "digest": "sha-256:4d856d4dd70de1c4c85f2422d617922cb8b724a25fbf066e43ac9c1c514d7799",
@@ -692,6 +700,10 @@
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
+          },
+          "requires": {
+            "paid": true,
+            "routeItems": []
           },
           "probeId": "gate-2/codex-exec/app-server",
           "revision": "r1",
@@ -718,6 +730,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/agy-cli/stream",
           "revision": "r1",
           "digest": "sha-256:5561cb04929b1809acf243fbe20cc1b3a403fffaf6b01f3a2c5c5657f472ee69",
@@ -743,6 +759,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/opencode/acp",
           "revision": "r1",
           "digest": "sha-256:00744e5dc7f11acd7e7fb37440c5ab75b87cd6cbec240fe4b95b44f71b1ab631",
@@ -759,6 +779,10 @@
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
+          },
+          "requires": {
+            "paid": true,
+            "routeItems": []
           },
           "probeId": "gate-2/opencode/standalone",
           "revision": "r1",
@@ -777,6 +801,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/opencode/http",
           "revision": "r1",
           "digest": "sha-256:9f55314f9c46a6fec6e3481c19bee43286d70030e0a635416b60ee912822cd07",
@@ -793,6 +821,12 @@
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
+          },
+          "requires": {
+            "paid": false,
+            "routeItems": [
+              "route.opencode-free-model.reachable"
+            ]
           },
           "probeId": "gate-2/opencode/free-model",
           "revision": "r1",
@@ -819,6 +853,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/pi-rpc/rpc",
           "revision": "r1",
           "digest": "sha-256:b01b08e7c897d15a4c692d7ee5370f0d38000dfaddd0bad6f26fdc7272a2ddb3",
@@ -836,6 +874,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/pi-rpc/json",
           "revision": "r1",
           "digest": "sha-256:684f4c99bc57282abe878d010539f0ff4dc0ed43e00782c5d97820e99f9db7b9",
@@ -852,6 +894,12 @@
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
+          },
+          "requires": {
+            "paid": true,
+            "routeItems": [
+              "route.pi-acp.peer"
+            ]
           },
           "probeId": "gate-2/pi-rpc/acp",
           "revision": "r1",
@@ -881,6 +929,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/hermes/acp",
           "revision": "r1",
           "digest": "sha-256:20a0b54abba5063bff020f7808a6415f555bf51af5034194373ba87ffc89a73f",
@@ -897,6 +949,10 @@
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
+          },
+          "requires": {
+            "paid": true,
+            "routeItems": []
           },
           "probeId": "gate-2/hermes/oneshot",
           "revision": "r1",
@@ -923,6 +979,10 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": []
+          },
           "probeId": "gate-2/copilot/json",
           "revision": "r1",
           "digest": "sha-256:7a21c16d06d68533b6ff60fa9f7b33559f44764dd22fae528688f9f68a3468f2",
@@ -948,6 +1008,12 @@
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
           },
+          "requires": {
+            "paid": true,
+            "routeItems": [
+              "route.acp-generic.peer"
+            ]
+          },
           "probeId": "gate-2/acp-generic/claude-agent-acp",
           "revision": "r1",
           "digest": "sha-256:e5e575c44d30d4ccb68e62c2d929f31d1d5eb926abbaf0203ba245c60c0c42b7",
@@ -964,6 +1030,12 @@
             "hostOS": "windows",
             "policy": "probe-default",
             "harnessVersion": "pinned-harness-version"
+          },
+          "requires": {
+            "paid": true,
+            "routeItems": [
+              "route.acp-generic.peer"
+            ]
           },
           "probeId": "gate-2/acp-generic/codex-acp",
           "revision": "r1",
@@ -1058,10 +1130,11 @@
       "offlineValidated": false,
       "liveProvisioning": "not-applicable",
       "decision": {
-        "digest": "sha-256:e8fe390aa620fa12f1976d81b7661365caee8bb949825edb922933f4bbcafc46",
+        "digest": "sha-256:615a65f0d6ff09b327b2a1c7f2b59f76792e36f187ac05a4e6d4c1d98449a795",
         "revision": "r1",
         "codexVersion": "pinned-codex-version",
-        "decision": "portable-accepted"
+        "decision": "portable-accepted",
+        "conformanceDigest": "sha-256:8dcf81c8b41a67e437e91353accea45d0da7899e5adcf674ddc77d7789e8f465"
       }
     },
     {
@@ -2086,5 +2159,5 @@
       }
     ]
   },
-  "routeInventoryDigest": "sha-256:bd6794f7616a864b967897243760dce06ef83d0404b109c3d0acc893bafc1a78"
+  "routeInventoryDigest": "sha-256:163428070c5b17a3bfe7192d95c47fddafea8a03eca72ba12cc5fed7a6fbf2d8"
 }

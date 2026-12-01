@@ -52,6 +52,10 @@ order: Order
  */
 metric: ("spent" | "remaining")
 /**
+ * The run whose budget the script read (a durable read is run-bound so replay matches it to the same run).
+ */
+runId?: string
+/**
  * The exact value read.
  */
 value?: number

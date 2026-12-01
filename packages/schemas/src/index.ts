@@ -41,6 +41,7 @@ export {
   REVIEW_REJECTIONS,
   reviewDecision,
   PRODUCED_BY_FAMILY_TRAILER,
+  PRODUCER_BACKFILL_FORMAT,
   parseProducerBackfill,
   trailerFamiliesOf,
   producerFamiliesFromTrailers,
@@ -56,7 +57,7 @@ export type {
   ProducerBackfill,
 } from "./review.ts";
 export { compileAuthorValidator } from "./author-validator.ts";
-export { validate, validateGateReportCandidate, formatErrors, type ValidationResult } from "./validate.ts";
+export { validate, validateGateReportCandidate, phase1GateExit, formatErrors, type ValidationResult } from "./validate.ts";
 
 // The Phase-1 exit-gate vocabulary (spec 11, 12, 14, 15, 16.3): the closed sets the
 // gate report, the legs, the provisioning declaration and the review rely on.
@@ -132,6 +133,17 @@ export {
   CODEX_DECISION_FORMAT,
   parseCodexPortableDecision,
   codexDecisionRefOf,
+  routeRequiredItems,
+  routeMissingItems,
+  gate3EvidenceContextOf,
+  gate3SelectionOf,
+  gate3PrerequisiteAdmissible,
+  gate3EvidenceErrors,
+  launchChallengeOf,
+  CODEX_CONFORMANCE_FORMAT,
+  CODEX_PORTABLE_INSTALL_ROUTE,
+  isRealDigest,
+  parseCodexPortableConformance,
 } from "./phase1-gate.ts";
 export type {
   Phase1GateId,
@@ -170,6 +182,16 @@ export type {
   LegArtifactVerifiers,
   CodexPortableDecision,
   CodexDecisionRef,
+  RouteRequirements,
+  Gate3ExercisedRoute,
+  Gate3EvidenceContext,
+  Gate3Selection,
+  EvidencedLeg,
+  LaunchWorkerBinding,
+  ProbeLaunchBinding,
+  LaunchIssuanceRecord,
+  LaunchIssuanceReader,
+  CodexPortableConformance,
 } from "./phase1-gate.ts";
 
 export { loadYaml, parseYaml } from "./load-yaml.ts";

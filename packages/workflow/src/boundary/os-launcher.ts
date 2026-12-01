@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { evidenceDigest } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
@@ -62,7 +63,7 @@ export interface ConfinedProcess {
 /** Implemented by the designated runner's privileged process creator in Wave 6.
  * It creates the exact executable in the bound job, checkout and sanitized home.
  * It must keep the executable revision pinned and observe the whole job independently. */
-interface ConfinedChildCreator {
+export interface ConfinedChildCreator {
   open(descriptor: EffectiveLaunchDescriptor, args: readonly string[]): Promise<ConfinedProcess>;
   bootstrap(descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness"): Promise<ConfinedProcess>;
   /** Observe exit or revoke all rights on any probe descendants before lease reuse. */
@@ -117,6 +118,64 @@ export function establishedWorkerFor(req: DispatchRequest, mode: string): boolea
   return !!req.confinement && admissions.get(req.confinement)?.(req, mode) === true;
 }
 
+/**
+ * The launcher-OWNED issuance record of one established worker: what this launcher
+ * issued, bound to the outer attempt challenge the establishing caller supplied
+ * (`LaunchRequest.challenge`) and to the fresh per-worker challenge the launcher minted.
+ * It is kept in-process for the live establishment (`launcherIssuanceOf`) and written
+ * durably under the work root (`readLauncherIssuance`) for verification by another
+ * process. It holds no secret.
+ */
+export interface LauncherIssuance {
+  readonly launcherRevision: string;
+  readonly assignment: OperationAssignment;
+  readonly stepId: string;
+  /** The launch route (the probed subject's mode). */
+  readonly route: string;
+  readonly account: string;
+  readonly principal: string;
+  /** The outer attempt challenge the caller bound this worker to; null when none was supplied. */
+  readonly attemptChallenge: string | null;
+  /** The fresh challenge the launcher issued for this worker (the descriptor's and the bootstrap's). */
+  readonly workerChallenge: string;
+  readonly configurationDigest: string;
+  /** The digest of the verified bootstrap observation. */
+  readonly bootstrapDigest: string;
+  readonly executableRevision: string;
+}
+const issuances = new WeakMap<EstablishedConfinement, { readonly issuance: LauncherIssuance; readonly issuanceDigest: string; readonly state: { live: boolean } }>();
+const issuanceDirectory = (workRoot: string) => path.join(workRoot, "worker-leases", "issuances");
+
+/**
+ * The issuance of a LIVE establishment this process's real launcher returned: only the
+ * exact `EstablishedConfinement` object `establish()` issued, until its lease is
+ * released. Anything else — a copy, a fabricated confinement, a released worker — has none.
+ */
+export function launcherIssuanceOf(confinement: EstablishedConfinement): { readonly issuance: LauncherIssuance; readonly issuanceDigest: string } | undefined {
+  const entry = issuances.get(confinement);
+  return entry && entry.state.live ? { issuance: entry.issuance, issuanceDigest: entry.issuanceDigest } : undefined;
+}
+
+/** Read the launcher's durable issuance record by its digest (verified against the digest; undefined when absent or altered). */
+export function readLauncherIssuance(issuanceDigest: string, workRoot: string = resolveWorkRoot().workRoot): LauncherIssuance | undefined {
+  if (!/^sha-256:[a-f0-9]{64}$/.test(issuanceDigest)) return undefined;
+  let record: unknown;
+  try {
+    record = JSON.parse(readFileSync(path.join(issuanceDirectory(workRoot), issuanceDigest.slice("sha-256:".length) + ".json"), "utf8"));
+  } catch { return undefined; }
+  return evidenceDigest(record) === issuanceDigest ? record as LauncherIssuance : undefined;
+}
+
+let installCreator: (launcher: OsBoundaryLauncher, creator: ConfinedChildCreator) => void;
+/**
+ * The sanctioned seam that gives a launcher its confined child creator: the Windows
+ * backend module (W6-OSB) calls it at composition; it is not exported from any barrel
+ * and never reachable from a client route. One creator per launcher, installed once.
+ */
+export function installConfinedChildCreator(launcher: OsBoundaryLauncher, creator: ConfinedChildCreator): void {
+  installCreator(launcher, creator);
+}
+
 /** Only this module can register a source. Capture looks up the independently
  * issued subject and generation before consulting its original observation method. */
 export async function observeIssuedFence(source: WriterFenceSource | undefined, assignment: OperationAssignment,
@@ -137,7 +196,13 @@ export class OsBoundaryLauncher {
   readonly #handles = new WeakMap<ConfinementSpawn, Handle>();
   // Only the runner integration may install the child creator. A caller-supplied
   // policy applier or bootstrap result can never enable native process creation.
-  readonly #creator?: ConfinedChildCreator;
+  #creator?: ConfinedChildCreator;
+  static {
+    installCreator = (launcher, creator) => {
+      if (launcher.#creator) throw new Error("This launcher already holds its confined child creator");
+      launcher.#creator = creator;
+    };
+  }
 
   constructor(private readonly backends: OsBoundaryLauncherBackends = {}) {
     this.identities = backends.identitySource ?? defaultIdentitySource();
@@ -229,7 +294,9 @@ export class OsBoundaryLauncher {
       const generationFile = path.join(generationDir, contentDigest(JSON.stringify(ids)));
       // Never relaunch an already established attempt. Retries receive a fresh attempt id.
       writeFileSync(generationFile, fenceBindingDigest(binding), { flag: "wx", mode: 0o600 });
+      const issuanceState = { live: true };
       const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, () => {
+        issuanceState.live = false;
         this.#handles.delete(descriptor);
         admissions.delete(descriptor);
         release();
@@ -250,8 +317,21 @@ export class OsBoundaryLauncher {
           executorReceipt: { probe: "execution-boundary" as const, denied: true as const, digest: receipts.harness.executorDenied },
           egressReceipt: { probe: "network-denial" as const, denied: true as const, digest: receipts.harness.policyDenial } }),
       });
+      // The launcher-owned issuance: bound to the caller's outer attempt challenge and the
+      // fresh worker challenge, kept for the live establishment and written durably.
+      const issuance: LauncherIssuance = immutable({
+        launcherRevision: LAUNCHER_REVISION, assignment: descriptor.assignment, stepId, route, account: identity.account,
+        principal: identity.principal, attemptChallenge: request.challenge ?? null, workerChallenge: challenge,
+        configurationDigest: bootstrapConfigDigest(descriptor), bootstrapDigest: evidenceDigest(receipts), executableRevision,
+      });
+      const issuanceDigest = evidenceDigest(issuance);
+      mkdirSync(issuanceDirectory(resolveWorkRoot().workRoot), { recursive: true });
+      writeFileSync(path.join(issuanceDirectory(resolveWorkRoot().workRoot), issuanceDigest.slice("sha-256:".length) + ".json"),
+        JSON.stringify(issuance), { flag: "wx", mode: 0o600 });
+      const outcome: EstablishedConfinement = { established: true, boundary, identity, profile, receipts, fenceSource, spawn: descriptor };
+      issuances.set(outcome, { issuance, issuanceDigest, state: issuanceState });
       established = true;
-      return { established: true, boundary, identity, profile, receipts, fenceSource, spawn: descriptor };
+      return outcome;
     } catch (err) {
       if (!this.#creator && err instanceof TransportBoundaryError && err.envelope.code === "launcher-boundary-unprovisioned") {
         return refused("unsupported", CONFINED_CREATION_PREREQUISITE);

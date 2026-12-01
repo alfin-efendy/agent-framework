@@ -188,6 +188,22 @@ export function validateGateReportCandidate(candidate: unknown): ValidationResul
   return validate("gate-report", { ...record, independentVerification: placeholder });
 }
 
+/**
+ * The gate runner's exit for an unsigned Phase-1 candidate (plan section 7 exit matrix):
+ * 2 when the candidate is structurally invalid (`validateGateReportCandidate`); 1 when
+ * any gate fails — a correctly reported failure (a failed probe, a regression, a
+ * must-deliver gap) is an unsigned FAILURE candidate, never a structural exit; 3 when
+ * nothing fails and a gate is withheld; when all three pass, 0 only with an accepted
+ * review, else 1.
+ */
+export function phase1GateExit(candidate: unknown, reviewAccepted: boolean): 0 | 1 | 2 | 3 {
+  if (!validateGateReportCandidate(candidate).ok) return 2;
+  const outcomes = (candidate as { gates: readonly { outcome: string }[] }).gates.map((gate) => gate.outcome);
+  if (outcomes.includes("fail")) return 1;
+  if (outcomes.includes("unsupported")) return 3;
+  return reviewAccepted ? 0 : 1;
+}
+
 /** Human-readable one-line summary of validation errors, for diagnostics. */
 export function formatErrors(errors: ErrorObject[]): string {
   if (errors.length === 0) return "no errors";

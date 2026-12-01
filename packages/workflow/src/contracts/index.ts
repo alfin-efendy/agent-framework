@@ -73,10 +73,13 @@ export {
   observeCrossModelReply,
 } from "./model-family.ts";
 // The attempt-bound probe handoff (production side → exercising side).
-export { probeHandoffDigest, launcherIssuedSpawn, isVerifiedProbeAttempt, verifyProbeAttempt } from "./probe-handoff.ts";
+export { probeHandoffDigest, launcherIssuedSpawn, isVerifiedProbeAttempt, verifyProbeAttempt, probeLaunchBindingOf } from "./probe-handoff.ts";
+// The launcher-owned issuance check (the real launcher's records; finalize reads the durable ones).
+export { launcherIssuanceOf, readLauncherIssuance } from "../boundary/os-launcher.ts";
+export type { LauncherIssuance } from "../boundary/os-launcher.ts";
 export type {
   ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
-  ProbeHandoffVerdict,
+  ProbeHandoffVerdict, IssuanceView, IssuanceOf,
 } from "./probe-handoff.ts";
 
 // GATE-2 route enumeration: the builder from the shipped `AcpRoute` table shape.
