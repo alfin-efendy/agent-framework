@@ -239,7 +239,31 @@ this section and a later section follows this section and raises the conflict.
    W7-GATE** (direct consumers of the standalone-aggregation, candidate, handoff-binding and
    finalize verifiers still `loose`) start only after the round-5 contract fix (by the reviewing
    family itself) and re-review #5 are sound. The budgeted-replay fix below is committed
-   (cf10c30), so W6-WIRE's prerequisite is met.
+   (cf10c30), so W6-WIRE's prerequisite is met. Cross-family review is applied PER COMMITTED
+   UNIT, in parallel with the remaining Round-B work, rather than only at Round C: each landed
+   unit (W6-XMV df87ef5, W6-WIRE 229f5f9, then W6-EMIT, W6-OSB and the rest) gets a read-only
+   review by the other family whose findings are routed to the unit's current owner (the W6-WIRE
+   residuals pass W6-WIRE-B owns the supervisor paths after 229f5f9); Round C still runs the
+   integrated review over the assembled whole.
+   Re-review #5 (d8ca896) left ONE blocker, confined to one cluster — standalone GATE-3 aggregation
+   in `tests/acceptance/lib/phase1.ts` admitting an `unavailable` fallback that contradicts the bound
+   provisioning snapshot (or a snapshot marking consent missing) — plus a minor on two plan passages;
+   seam names were stable (17 `ok`, 3 `loose` in that cluster). The round-6 fix (reviewing family)
+   runs in parallel with the remaining Round-B tasks: W6-DIM consumes no loose seam and starts at
+   once; W6-PROBE, W6-X, W6-DETACH and W7-GATE start with the consuming deliverable (summary /
+   evaluator / provisioning context / two-pass sign-off) ordered LAST, are told the blocker verbatim,
+   and are re-verified against the round-6 verifier before their commits.
+   The first per-unit cross-family review (W6-XMV df87ef5 + W6-WIRE 229f5f9) returned
+   needs-rework: four blockers in the supervisor paths (replay and fenced writers bypassing the
+   observed-family decision; installed MCP status/progress skipping live reader authorization;
+   native driver preflight without its production context; probe sealing able to attest a route the
+   configured adapter did not resolve), seven majors and four minors. They are routed to the current
+   owners — W6-WIRE-B (supervisor, daemon, commit service, CLI transport) blockers first, and a
+   W6-XMV-B pass for the sandbox `peer` preflight forms and the resolver's own-field validation —
+   each fix landing with the laundering test the review names. Landed after that review: W6-EMIT
+   (926a928 source, 96dac81 roots regenerated from a clean checkout) and W6-OSB (774fcb7); their
+   cross-family review runs in parallel, including a confirmation of the launcher-side gaps W6-OSB
+   reported for the contract owner (a round-7 contract pass follows round 6).
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
