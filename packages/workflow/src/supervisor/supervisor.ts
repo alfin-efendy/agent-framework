@@ -99,6 +99,20 @@ import { DecisionAuthority, type AnswerRequest, type DecisionResult, type GateAc
 import { RegistryWriter, lifecycleOf } from "./registry-writer.ts";
 import { verifyEffectReceipt, type VerifiedEffectReceipt } from "../effect-verifier.ts";
 import { WorktreeManager, type CreatedWorktree, type CreateWorktreeOptions, type GitRunner } from "../worktree.ts";
+import { SupervisorCommitService } from "../commit-service.ts";
+import { TrustedWriterVerification } from "../writer-verification.ts";
+import { ProcessCheckerRunner, type CheckerRunner } from "../checker-runner.ts";
+import { logicalCallIdentity, effectIdentity, type LogicalPosition } from "../journal/identities.ts";
+import type {
+  CommitService,
+  OperationAssignment,
+  PermittedChange,
+  ChangeKind,
+  CheckerIdentity,
+  ValidatedPayload,
+  WriterCompletion,
+  WriterFenceSource,
+} from "../contracts/commit-service.ts";
 import { renderProgressCard, type ProgressCard, type ProgressAction } from "../progress.ts";
 import {
   InProcessPolicyBoundary,
@@ -203,10 +217,41 @@ export interface SupervisorOptions {
    * cancel function (spec 6.6, 4.3, fixture F39).
    */
   readonly timer?: DeadlineTimer;
+  /**
+   * Build the trusted-side commit service for a fenced-capture writer settlement
+   * (spec 7.3/7.4). Defaults to the real `SupervisorCommitService`; an offline suite
+   * injects a deterministic fence/checker variant. See `CommitServiceFactory`.
+   */
+  readonly commitServiceFactory?: CommitServiceFactory;
+  /**
+   * The pinned-checker runner the default commit service verifies the immutable
+   * candidate through (spec 7.4). Defaults to a `ProcessCheckerRunner` that resolves
+   * no checker — so an unconfigured supervisor treats every writer as `unverified`
+   * and fails closed, never passing an unchecked effect.
+   */
+  readonly checkerRunner?: CheckerRunner;
 }
 
 /** Schedule a deadline callback after `ms`; returns a cancel function. */
 export type DeadlineTimer = (ms: number, callback: () => void) => () => void;
+
+/**
+ * Build the trusted-side commit service for one fenced-capture writer settlement
+ * (spec 7.3/7.4). The supervisor opens a tagged commit journal bound to the trusted
+ * repository and hands it, with the run's writer fence source and the configured
+ * pinned-checker runner, to this factory. Production returns the real
+ * `SupervisorCommitService`; an offline suite injects one whose deterministic fence
+ * witness and checker are accepted through the test-support fence spy (the real
+ * OS-enforced witness is proven only on the Windows runner, GATE-2/GATE-3). The seam
+ * mirrors the existing `gitRunner` injection — a test double in unit tests, the real
+ * service in production — and never lets a test double leak into the production barrel.
+ */
+export type CommitServiceFactory = (input: {
+  readonly journal: Journal;
+  readonly repository: string;
+  readonly fenceSource: WriterFenceSource | undefined;
+  readonly checkerRunner: CheckerRunner;
+}) => CommitService;
 
 /** The real deadline timer (unref'd so a pending deadline never keeps the process alive). */
 function realDeadlineTimer(ms: number, callback: () => void): () => void {
@@ -373,6 +418,37 @@ interface EffectDispatch {
   readonly callIdentity: string;
   readonly opId: string;
   readonly branch: string;
+  /**
+   * The fenced-capture writer binding (spec 7.3/7.4), present only when this op is a
+   * checkout-only writer whose assignment was bound before dispatch. When set, the
+   * side-effect is settled through the trusted commit service (capture -> trusted
+   * verify -> publish), never the Phase-0 worker-commits path.
+   */
+  readonly writer?: WriterBinding;
+}
+
+/** The resolved, pre-dispatch write request for a fenced-capture writer (spec 7.3 step 1). */
+interface WriteRequest {
+  /** The permitted repository-relative paths and change kinds, resolved by the trusted supervisor. */
+  readonly permitted: readonly PermittedChange[];
+  /** The pinned checker identity/revision/digest bound before dispatch. */
+  readonly checker: CheckerIdentity;
+  /** Whether the author's call carried a structured schema (determines the capture output source). */
+  readonly structured: boolean;
+}
+
+/** The durable binding of a fenced-capture writer op to its commit service (spec 7.3). */
+interface WriterBinding {
+  /** The tagged commit journal, bound to the trusted repository. */
+  readonly journal: Journal;
+  /** The trusted repository (the git common dir) the candidate is captured and published into. */
+  readonly repository: string;
+  /** The operation assignment bound before dispatch and protected from the worker. */
+  readonly assignment: OperationAssignment;
+  /** The run's writer fence source, if established (undefined offline; the test factory supplies its own). */
+  readonly fenceSource: WriterFenceSource | undefined;
+  /** The capture/settle output source (text for a schema-less writer, native otherwise). */
+  readonly outputSource: "text" | "native";
 }
 
 interface CachedSettle {
@@ -442,6 +518,16 @@ interface RunState {
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/**
+ * The canonical `sha-256:`-prefixed digest the commit service and the tagged journal
+ * sequence use (it must match `commit-service.ts`/`journal` byte for byte, so a
+ * supervisor-built assignment, payload and input identity validate against the same
+ * digests the trusted service recomputes). Distinct from `sha256` (raw hex, no prefix).
+ */
+function commitDigest(value: unknown): string {
+  return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
 /**
@@ -1350,10 +1436,20 @@ export class Supervisor {
           options: call.opts,
           workerEnv: workerEnvAttempt,
         };
+        // A fenced-capture writer (spec 7.3/7.4): resolve and TRUSTED-side clamp the
+        // write request (permitted paths/kinds + pinned checker) BEFORE dispatch. A
+        // writer whose call declares neither an enforceable scope nor a runnable checker
+        // is refused fail-closed here (admission requires both). Pure validation — the
+        // assignment is journaled only on a LIVE dispatch (after the replay-cache check),
+        // so a cached-replay prefix never opens a commit journal.
+        let writeRequest: WriteRequest | undefined;
         if (driver.requiresFencedCapture && stepGrant.level !== "read-only") {
-          runRefusal = controlError("execution-boundary-unavailable", "A writer requires fenced capture and trusted checkout inspection before settlement.",
-            "Wave 4 must wire the commit service to the established worker and exact assignment.");
-          throw runRefusal;
+          try {
+            writeRequest = this.resolveWriteRequest(call, stepGrant, callIdentity, redact);
+          } catch (err) {
+            if (err instanceof ControlError) { runRefusal = new ControlError(redactEnvelope(err.envelope, redact)); throw runRefusal; }
+            throw err;
+          }
         }
         const refusal = driver.preflight?.(req);
         if (refusal) {
@@ -1476,6 +1572,19 @@ export class Supervisor {
           // Written BEFORE dispatch; a fault here stops the op reaching the driver.
           journal.appendSync(dispatchRecord);
 
+          // A fenced-capture writer: bind its assignment durably BEFORE dispatch (spec
+          // 7.3 step 1) in a tagged commit journal over the trusted repository, so the
+          // supervisor — never the worker — owns the permitted scope and pinned checker.
+          let writerBinding: WriterBinding | undefined;
+          if (writeRequest) {
+            writerBinding = this.bindWriterAssignment({
+              runId, opId, attemptId: req.attemptId, driver, stepGrant,
+              prompt: call.prompt, model: resolved.model.value, effort: resolved.effort.value,
+              write: writeRequest, worktree, branch: assigned.branch, repository: this.repoDir(),
+              position: call.position, redactor: state.redactor,
+            });
+          }
+
           const nextPosition = () => {
             settlementOrder.push(opId);
             return settlementCounter++;
@@ -1507,12 +1616,17 @@ export class Supervisor {
             return await this.suspendForQuestion(state, req, settlement, schema, nextPosition);
           }
 
-          return await this.settle(state, settlement, schema, nextPosition, {
+          const effectCtx: EffectDispatch = {
             request,
             callIdentity,
             opId,
             branch: assigned.branch,
-          });
+            ...(writerBinding ? { writer: writerBinding } : {}),
+          };
+          if (writerBinding) {
+            return await this.settleFencedWriter(state, settlement, schema, nextPosition, effectCtx);
+          }
+          return await this.settle(state, settlement, schema, nextPosition, effectCtx);
         } catch (err) {
           if (err instanceof InjectedFault) {
             faulted = err;
@@ -2169,6 +2283,243 @@ export class Supervisor {
       });
     this.writeSettleFailure(state, settlement, failure, nextPosition());
     return { ok: false };
+  }
+
+  // --- Fenced-capture writer settlement (spec 7.3/7.4) -----------------------------
+
+  /** The tagged commit journal for one fenced-capture writer op (separate from the legacy run journal). */
+  private commitJournalPath(runId: string, opId: string): string {
+    return path.join(runDir(this.opts.workRoot, runId), "commits", opId, "journal.jsonl");
+  }
+
+  /**
+   * Build the trusted commit service for a writer settlement. The default is the real
+   * `SupervisorCommitService` verifying through the configured pinned-checker runner;
+   * an offline suite injects a deterministic fence/checker variant. A test double never
+   * reaches this through the production barrel — it is supplied only via the injected
+   * `commitServiceFactory`.
+   */
+  private commitServiceFor(journal: Journal, repository: string, fenceSource: WriterFenceSource | undefined): CommitService {
+    const checkerRunner = this.opts.checkerRunner ?? new ProcessCheckerRunner({ resolve: () => ({ command: undefined }) });
+    if (this.opts.commitServiceFactory) return this.opts.commitServiceFactory({ journal, repository, fenceSource, checkerRunner });
+    return new SupervisorCommitService(journal, repository, new TrustedWriterVerification(repository, checkerRunner), fenceSource);
+  }
+
+  /**
+   * Resolve (and TRUSTED-side clamp) the writer's pre-dispatch write request from the
+   * author's `agent(prompt, { write: {...} })` call (spec 7.3 step 1, 7.4). A
+   * checkout-only writer requires an enforceable operation-specific scope and a
+   * runnable pinned checker: a fenced-capture writer whose call declares neither is
+   * refused fail-closed BEFORE dispatch. The worker never sets its own scope — the
+   * trusted supervisor is the sole author of the permitted paths/kinds and the pinned
+   * checker identity, derived from the approved task assignment and bound here. Purely
+   * validating (no I/O), so a cached-replay prefix never writes a commit journal.
+   */
+  private resolveWriteRequest(call: AgentCall, stepGrant: Grant, callIdentity: string, redact: (text: string) => string): WriteRequest {
+    const refuse = (message: string): never => {
+      throw controlError("writer-assignment-invalid", redact(message),
+        "declare the writer's permitted paths/kinds and a pinned checker on the agent() call's `write` option " +
+        "within a workspace-write (or broader) grant");
+    };
+    if (stepGrant.level === "read-only") refuse(`the call ${callIdentity} is a read-only step and cannot bind a write scope`);
+    const write = call.opts["write"];
+    if (!write || typeof write !== "object" || Array.isArray(write)) {
+      refuse(`the fenced-capture writer ${callIdentity} requires a bound write assignment (permitted paths/kinds + pinned checker)`);
+    }
+    const w = write as Record<string, unknown>;
+    const rawPermitted = w["permitted"];
+    if (!Array.isArray(rawPermitted) || rawPermitted.length === 0) {
+      refuse(`the writer ${callIdentity} must declare at least one permitted change`);
+    }
+    const KINDS: readonly ChangeKind[] = ["add", "modify", "delete", "rename", "mode", "symlink"];
+    const seen = new Set<string>();
+    const permitted: PermittedChange[] = [];
+    for (const entry of rawPermitted as unknown[]) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) refuse(`the writer ${callIdentity} has a malformed permitted change`);
+      const e = entry as Record<string, unknown>;
+      const p = e["path"];
+      // The trusted supervisor clamps to repository-relative paths only: no absolute,
+      // parent-escaping, trailing-slash, or separator/NUL-bearing path may enter scope
+      // (the journal schema enforces the same shape; this refuses earlier, fail-closed).
+      if (typeof p !== "string" || p.length === 0 || p.startsWith("/") || p.includes("\\") || p.includes(":") ||
+          p.includes("\0") || p.endsWith("/") || p.includes("//") ||
+          p.split("/").some((c) => c === "" || c === "." || c === "..")) {
+        refuse(`the writer ${callIdentity} declared an out-of-tree or unsafe path`);
+      }
+      if (seen.has(p as string)) refuse(`the writer ${callIdentity} declared a duplicate permitted path`);
+      seen.add(p as string);
+      const kindsRaw = Array.isArray(e["kinds"]) ? (e["kinds"] as unknown[]) : [];
+      if (kindsRaw.length === 0) refuse(`the writer ${callIdentity} declared no change kinds for a path`);
+      const kinds = [...new Set(kindsRaw)].filter((k): k is ChangeKind => typeof k === "string" && KINDS.includes(k as ChangeKind));
+      if (kinds.length !== new Set(kindsRaw).size || kinds.length === 0) refuse(`the writer ${callIdentity} declared an invalid change kind`);
+      permitted.push({ path: p as string, kinds } as PermittedChange);
+    }
+    const rawChecker = w["checker"];
+    if (!rawChecker || typeof rawChecker !== "object" || Array.isArray(rawChecker)) {
+      refuse(`the writer ${callIdentity} requires a pinned checker (id, revision, digest)`);
+    }
+    const c = rawChecker as Record<string, unknown>;
+    if (typeof c["id"] !== "string" || (c["id"] as string).length === 0 ||
+        typeof c["revision"] !== "number" || !Number.isInteger(c["revision"]) || (c["revision"] as number) < 1 ||
+        typeof c["digest"] !== "string" || !/^sha-256:[0-9a-f]{64}$/.test(c["digest"] as string)) {
+      refuse(`the writer ${callIdentity} has an invalid pinned checker identity`);
+    }
+    const checker: CheckerIdentity = { id: c["id"] as string, revision: c["revision"] as number, digest: c["digest"] as string };
+    const structured = "schema" in call.opts && call.opts["schema"] !== undefined;
+    return { permitted, checker, structured };
+  }
+
+  /**
+   * Bind the writer's assignment durably before dispatch (spec 7.3 step 1): open a
+   * tagged commit journal (separate from the legacy run journal) over the trusted
+   * repository, write its run-open header and the dispatch that carries the
+   * assignment, and return the binding the settlement path drives capture -> verify ->
+   * publish through. Each writer op has its own assignment and journal. The worker
+   * cannot reach or alter this — only the supervisor writes it.
+   */
+  private bindWriterAssignment(input: {
+    runId: string; opId: string; attemptId: string; driver: AgentDriver; stepGrant: Grant;
+    prompt: string; model: string; effort: string; write: WriteRequest;
+    worktree: WorktreeBinding; branch: string; repository: string; position: LogicalPosition; redactor: Redactor;
+  }): WriterBinding {
+    const { runId, opId, attemptId, driver, stepGrant, write, worktree, branch, repository, position } = input;
+    const base = worktree.baseCommit;
+    const deadlineAt = Date.now() + 6 * 60 * 60 * 1000;
+    const outputSource: "text" | "native" = write.structured ? "native" : "text";
+    const commitJournalPath = this.commitJournalPath(runId, opId);
+    // The commit journal self-locks its own subdirectory (the SQLite run lock), so the
+    // directory must exist before the first append acquires that lock.
+    mkdirSync(path.dirname(commitJournalPath), { recursive: true });
+    const journal = new Journal(commitJournalPath, repository, undefined, input.redactor);
+    const argsIdentity = commitDigest({});
+    journal.appendSync({
+      format: "afw-journal/phase-1", kind: "run-open", runId,
+      script: { id: this.runs.get(runId)?.entrypoint ?? "writer", hash: "sha-256:" + sha256(input.prompt) },
+      args: {}, argsIdentity, callerGrant: stepGrant, projectPolicy: stepGrant, resolvedGrant: stepGrant,
+      runCapabilityDigest: this.runs.get(runId)?.capability.digest ?? commitDigest(runId),
+    } as unknown as JournalRecord);
+    const permitted = write.permitted;
+    const checker = write.checker;
+    const draft = {
+      format: "afw-journal/phase-1", kind: "dispatch", runId, opId, attemptId,
+      callIdentity: logicalCallIdentity(position), effectIdentity: effectIdentity(runId, position, 0),
+      driver: driver.id, driverVersion: driver.version, route: "local", model: input.model, effort: input.effort, prompt: input.prompt,
+      options: write.structured ? { schema: true } : {}, attachments: [],
+      worktree: { path: worktree.path, owner: runId, baseCommit: base }, resolvedGrant: stepGrant,
+      outputSource, deadlineAt, admissionOrder: 0, inputDigest: "",
+      assignment: { runId, opId, attemptId, branch, expectedBase: base, permitted, checker, inputDigest: "", deadlineAt },
+    };
+    const inputDigest = Journal.inputDigest(argsIdentity, draft as never);
+    const assignment = { runId, opId, attemptId, branch, expectedBase: base, permitted, checker, inputDigest, deadlineAt } as OperationAssignment;
+    const dispatch = { ...draft, inputDigest, assignment } as unknown as JournalRecord;
+    journal.appendSync(dispatch);
+    // The run's established OS-confinement fence source wires here on the real Windows
+    // runner (GATE-2/GATE-3); offline the injected commit-service factory supplies its
+    // own deterministic witness, so an unestablished run passes `undefined` and a real
+    // (unfenced) service would stay `pending` rather than ever fabricate a fence.
+    return { journal, repository, assignment, fenceSource: undefined, outputSource };
+  }
+
+  /**
+   * Settle a fenced-capture writer through the trusted commit service (spec 7.3/7.4),
+   * NEVER trusting the worker's pass / no-effect / scope claim. The supervisor: (1)
+   * captures the entire fenced-checkout delta into one immutable single-parent
+   * candidate under quarantine (an out-of-scope file denies the whole candidate before
+   * the checker runs), (2) applies trusted verification (whole-diff scope check + the
+   * pinned checker from trusted material over the immutable candidate; a missing
+   * checker is `unverified`, a failing checker leaves the ref at base and no receipt),
+   * (3) fsyncs the receipt on pass and CAS-advances the assigned ref from base to the
+   * receipt's exact commit id. Any non-pass outcome fails the op CLOSED with no cached
+   * success, no ref move and no merge eligibility — a worker claim can never forge a
+   * published effect.
+   */
+  private async settleFencedWriter(
+    state: RunState,
+    settlement: Settlement,
+    schema: Record<string, unknown> | boolean | undefined,
+    nextPosition: () => number,
+    ctx: EffectDispatch,
+  ): Promise<AgentReply> {
+    const writer = ctx.writer!;
+    if (settlement.opId !== ctx.opId) {
+      throw controlError("effect-unverified", "the worker did not return a settlement for the dispatched writer operation",
+        "inspect the operation and its checker evidence before continuing");
+    }
+    // A worker failure never publishes an effect; settle it as a failure (ref at base).
+    if (settlement.outcome !== "value") {
+      const failure = settlement.failure ?? makeErrorEnvelope({ code: "driver-failure", message: "the writer reported a failure",
+        remediation: "inspect the driver output and retry", retriable: true });
+      this.writeSettleFailure(state, settlement, failure, nextPosition());
+      return { ok: false };
+    }
+
+    // Project + validate the worker's claimed value. The value is advisory evidence for
+    // the payload; the authoritative effect is derived from the captured checkout.
+    const evidence = state.project(settlement.value ?? null, "journal");
+    if (evidence.kind !== "admitted") throw controlError("projection-failed", "Unsafe worker evidence", "inspect the step");
+    let value: unknown = evidence.value;
+    if (schema !== undefined) {
+      const validation = validateAgainstAuthorSchema(schema, value);
+      if (!validation.ok) {
+        throw controlError("effect-unverified", "a written effect returned a value outside the requested schema",
+          "inspect the captured candidate and provide validated evidence");
+      }
+      value = validation.value;
+    }
+    const payload: ValidatedPayload = { value: value as never, digest: commitDigest(value) };
+    const service = this.commitServiceFor(writer.journal, writer.repository, writer.fenceSource);
+    const completion: WriterCompletion = {
+      reportedEffect: settlement.sideEffect === "written" ? "written" : "none",
+      usage: settlement.usage,
+      ...(settlement.nativeSessionId ? { nativeSessionId: settlement.nativeSessionId } : {}),
+      ...(settlement.resultToolReceipt ? { resultToolReceipt: settlement.resultToolReceipt } : {}),
+    };
+
+    // Step 2: capture the fenced checkout delta into an immutable quarantined candidate.
+    const captured = await service.captureCandidate(writer.assignment, payload, completion);
+    if ("state" in captured) {
+      if (captured.state === "unchanged") {
+        // The trusted inspection found no change: settle success with no effect, never
+        // a ref move — even if the worker claimed it wrote (F49 clean control).
+        const record: JournalRecord = {
+          kind: "settle", opId: settlement.opId, value: value as never, usage: settlement.usage,
+          sideEffect: "none", outputSource: writer.outputSource, settlementOrder: nextPosition(),
+        } as JournalRecord;
+        state.journal.appendSync(record);
+        if (state.ledger) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
+        return { ok: true, value };
+      }
+      // A still-fenced (pending) or scope-denied candidate fails the op CLOSED; the ref
+      // never left base and nothing is cached.
+      const reason = captured.state === "pending" ? "the writer is still fenced; no effect could be captured" :
+        `the captured candidate was ${"reason" in captured ? captured.reason : captured.state}`;
+      throw controlError("effect-unverified", reason, "inspect the quarantined candidate and the assigned scope");
+    }
+
+    // Step 3: trusted verification (whole-diff scope + pinned checker). A non-pass
+    // verdict leaves a failed/denied candidate, the ref at base and no receipt.
+    const verdict = await service.verifyCandidate(writer.assignment, captured);
+    if (verdict.verdict !== "pass") {
+      throw controlError("effect-unverified", `the writer effect was ${verdict.verdict} by trusted verification`,
+        "inspect the candidate's scope and checker evidence; the assigned ref stays at base");
+    }
+
+    // Step 4: CAS-advance the assigned ref from base to the receipt's exact commit id.
+    const published = await service.publish(verdict.receipt);
+    if (!published.published) {
+      throw controlError("effect-unverified", `the verified candidate could not be published: ${published.reason}`,
+        "the assigned ref stays at base; only a verified publication is eligible for a merge");
+    }
+
+    const record: JournalRecord = {
+      kind: "settle", opId: settlement.opId, value: value as never, usage: settlement.usage,
+      sideEffect: "written", outputSource: writer.outputSource, settlementOrder: nextPosition(),
+      branch: writer.assignment.branch, commit: captured.candidateId,
+      ...(settlement.nativeSessionId ? { nativeSessionId: settlement.nativeSessionId } : {}),
+    } as JournalRecord;
+    state.journal.appendSync(record);
+    if (state.ledger) this.chargeUsage(state.ledger, state.runId, settlement.opId, settlement.usage);
+    return { ok: true, value };
   }
 
   private async persistEffectReceipt(

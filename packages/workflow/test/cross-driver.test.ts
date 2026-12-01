@@ -99,12 +99,18 @@ describe("one run, both G-B legs (per-call driver resolution)", () => {
   });
 });
 
-test("the public supervisor refuses a writable Wave 3 driver before dispatch", async () => {
+test("the public supervisor refuses a writable Wave 3 fenced-capture writer that declares no bound write assignment before dispatch", async () => {
+  // Wave 5 (W5-WRITER) replaced the Wave-4 stub with the real §7.3 admission check: a
+  // checkout-only writer requires an enforceable operation-specific scope AND a runnable
+  // pinned checker, resolved by the trusted supervisor from the `agent(prompt,{write})`
+  // call before dispatch. This `agent('write')` call declares neither, so the writer is
+  // refused fail-closed BEFORE any dispatch (zero transport calls) — the preserved
+  // guarantee — now with the precise admission reason rather than the deferral placeholder.
   const transport = new ScriptedClaudeTransport(() => ({stdout:JSON.stringify({type:"result",result:"done"}),code:0}));
   const supervisor = new Supervisor({workRoot:freshWorkRoot("wave3-writer"),drivers:{worker:offlineClaude(transport)},
     gitRunner:new RecordingGitRunner(),hostOS:"windows"});
   const grant = workspaceWriteGrant();
   await expect(supervisor.run({scriptId:"writer",script:"export default async function(){return await agent('write')}",
-    args:null,driverId:"worker",callerGrant:grant},grant)).rejects.toThrow("fenced capture");
+    args:null,driverId:"worker",callerGrant:grant},grant)).rejects.toThrow(/requires a bound write assignment/);
   expect(transport.calls).toHaveLength(0);
 });

@@ -27,7 +27,7 @@ import {
   readOperationLookup,
   recoverWrittenEffect,
 } from "@afw/workflow";
-import { evidenceDigest, loadFixture, type CapabilityRecord, type ProbeReport } from "@afw/schemas";
+import { evidenceDigest, loadFixture, type CapabilityRecord, type JournalRecord, type ProbeReport } from "@afw/schemas";
 import { journalOf } from "../_harness.ts";
 import { makeSupervisor, tick, WRITE } from "../_support.ts";
 import { FakeDriver } from "../../../../packages/workflow/src/drivers/fake.ts";
@@ -35,18 +35,23 @@ import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import {
   HAVE_GIT,
   StubChecker,
-  assignedTip,
   capture,
   digest,
   failResult,
   git,
-  kinds,
   passResult,
   quarantineRefs,
   scene,
-  type CommitReceipt,
-  type Scene,
 } from "../../../fixtures/git-double/commit-scene.ts";
+import {
+  makeWriterRun,
+  writeScript,
+  show,
+  revList,
+  WRITER_GRANT,
+  type CommitReceipt,
+  type OperationAssignment,
+} from "../../../fixtures/git-double/writer-run.ts";
 
 function requireGit(): void {
   // git is a declared Phase-1 tool (AGENTS.md), present on the Windows runner and
@@ -221,163 +226,263 @@ export const f45: Fixture = defineFixture<{ status: string; code?: string | unde
   },
 });
 
-// --- F47 / F48 / F49 (the REAL supervisor-owned commit service) ------------------
+// --- F47 / F48 / F49 (the REAL supervisor-owned commit service, through settlement) ---
+//
+// These drive a RECORDING WRITER end-to-end through `supervisor.run`: the supervisor
+// derives the operation assignment from the author's `agent(prompt,{write})` call,
+// binds it before dispatch, and at settlement drives capture -> trusted verify ->
+// publish ITSELF (spec 7.3/7.4) — never trusting the worker's pass / no-effect / scope
+// claim. Only the offline OS-fence witness is injected (the real OS-enforced witness is
+// GATE-2/GATE-3). F47 proves a failing checker (despite a worker pass claim) issues no
+// receipt and a forged receipt cannot publish; F48 proves an unexpected in-checkout
+// file denies the whole candidate before the checker, while a valid sibling still
+// merges; F49 proves trusted inspection overrides a false no-effect claim and publishes
+// the exact verified commit.
 
-export const f47: Fixture = defineFixture<{ verdict: string; published: boolean }>({
-  id: "F47",
-  subject: "5.L",
-  title: "a failing checker (despite a worker pass claim) issues no receipt; the ref stays at base; a forged pass receipt is refused",
-  guarantee: (e) => e.verdict === "checker-failed" && !e.published,
-  good: async () => {
-    requireGit();
-    const s = scene("f47-fail", { checker: new StubChecker(() => failResult(1, { reason: "assertion-failed" })) });
-    const candidate = await capture(s);
-    const verdict = await s.service.verifyCandidate(s.assignment, candidate);
-    // A forged receipt the trusted side never issued cannot publish.
-    const forged = forgedReceipt(s, candidate.candidateId, candidate.tree, candidate.fullDiffDigest);
-    const published = (await s.service.publish(forged)).published;
-    return { verdict: verdict.verdict, published };
-  },
-  // Bad: a passing checker on an in-scope candidate is NOT checker-failed.
-  bad: async () => {
-    requireGit();
-    const s = scene("f47-pass", {});
-    const candidate = await capture(s);
-    const verdict = await s.service.verifyCandidate(s.assignment, candidate);
-    return { verdict: verdict.verdict, published: false };
-  },
-  expected: async () => {
-    requireGit();
-    const s = scene("f47-expected", { checker: new StubChecker(() => failResult(1, { reason: "assertion-failed" })) });
-    const candidate = await capture(s);
-    const verdict = await s.service.verifyCandidate(s.assignment, candidate);
-    assertStrictEqual(verdict.verdict, "checker-failed", "F47 a failing checker denies the candidate");
-    // No receipt; a denial is recorded; the ref never left base.
-    assertEqual(kinds(s.journal), ["run-open", "dispatch", "writer-fenced", "candidate", "verification-denied"], "F47 a denial (no receipt) is recorded");
-    assertStrictEqual(assignedTip(s), s.base, "F47 the assigned ref stays at base");
-    if (verdict.verdict !== "pass") {
-      assertStrictEqual(verdict.denial.evidenceDigest, digest({ reason: "assertion-failed" }), "F47 the denial records the real failing checker evidence");
-    }
-    // Publishing a fabricated receipt the trusted side never issued is refused; ref stays at base.
-    const forged = forgedReceipt(s, candidate.candidateId, candidate.tree, candidate.fullDiffDigest);
-    assertStrictEqual((await s.service.publish(forged)).published, false, "F47 a forged pass receipt cannot be published");
-    assertStrictEqual(assignedTip(s), s.base, "F47 a refused publish leaves the ref at base");
-  },
-});
+const PERMIT: OperationAssignment["permitted"] = [{ path: "answer.txt", kinds: ["add"] }];
 
-function forgedReceipt(s: Scene, candidateId: string, tree: string, fullDiffDigest: string): CommitReceipt {
+/** A forged pass receipt the trusted side never issued (built from the real candidate row). */
+function forgedReceiptOf(run: ReturnType<typeof makeWriterRun>, runId: string, opId: string): CommitReceipt {
+  const rows = run.commitJournal(runId, opId).readAll();
+  const candidate = rows.find((r): r is Extract<JournalRecord, { kind: "candidate"; format: "afw-journal/phase-1" }> => r.kind === "candidate");
+  const dispatch = rows.find((r): r is Extract<JournalRecord, { kind: "dispatch"; format: "afw-journal/phase-1" }> => r.kind === "dispatch" && "assignment" in r);
+  const a = dispatch?.assignment;
+  if (!candidate || !a) throw new Error("F47 expected a captured candidate to forge against");
   return {
-    runId: s.assignment.runId, opId: s.assignment.opId, attemptId: s.assignment.attemptId, branch: "assigned",
-    candidateId, tree, expectedBase: s.base, scopeDigest: digest(s.assignment.permitted),
-    fullDiffDigest, payloadDigest: s.payload.digest, checker: s.assignment.checker,
-    checkerOutcome: { outcome: "pass", exitCode: 0, evidence: {}, evidenceDigest: digest({}) },
+    runId: a.runId, opId: a.opId, attemptId: a.attemptId, branch: a.branch,
+    candidateId: candidate.candidateId, tree: candidate.tree, expectedBase: a.expectedBase,
+    scopeDigest: digest(a.permitted), fullDiffDigest: candidate.fullDiffDigest, payloadDigest: candidate.payload.digest,
+    checker: a.checker, checkerOutcome: { outcome: "pass", exitCode: 0, evidence: {}, evidenceDigest: digest({}) },
   } as CommitReceipt;
 }
 
-/** The capture outcome's label: a denial reason, a non-capturing state, or "candidate". */
-function captureStateOf(captured: Awaited<ReturnType<Scene["service"]["captureCandidate"]>>): string {
-  if (!("state" in captured)) return "candidate";
-  return "reason" in captured ? captured.reason : captured.state;
+interface F47Evidence {
+  readonly verdict: string;
+  readonly forgedPublished: boolean;
+  readonly tipAtBase: boolean;
+  readonly hasReceipt: boolean;
+  readonly denialDigest: string | undefined;
 }
 
-export const f48: Fixture = defineFixture<{ captureState: string; checkerRan: boolean; tipAtBase: boolean; hasReceipt: boolean }>({
-  id: "F48",
+async function runF47(checkerPasses: boolean): Promise<F47Evidence> {
+  const run = makeWriterRun("f47", {
+    writers: { write: { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "written" } },
+    checker: checkerPasses ? new StubChecker(() => passResult({ checked: "answer.txt" }))
+      : new StubChecker(() => failResult(1, { reason: "assertion-failed" })),
+  });
+  // The worker CLAIMS a written pass; the trusted-side checker is the authority.
+  const completed = await run.supervisor.run(
+    { script: writeScript("write", PERMIT), scriptId: "f47", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
+    WRITER_GRANT,
+  ).then(() => true).catch(() => false);
+  const runId = run.runIds()[0]!;
+  const opId = `${runId}-call-0`;
+  const records = run.commitJournal(runId, opId).readAll();
+  const kinds = records.map((r) => r.kind);
+  const denial = records.find((r): r is Extract<JournalRecord, { kind: "verification-denied"; format: "afw-journal/phase-1" }> => r.kind === "verification-denied");
+  const verdict = denial ? denial.outcome : (completed ? "pass" : "none");
+  // A forged receipt the trusted side never issued cannot publish (ref stays at base).
+  let forgedPublished = false;
+  if (kinds.includes("candidate")) {
+    forgedPublished = (await run.mergeService(runId, opId).publish(forgedReceiptOf(run, runId, opId))).published;
+  }
+  return {
+    verdict,
+    forgedPublished,
+    tipAtBase: run.assignedTip(runId) === run.base,
+    hasReceipt: kinds.includes("receipt"),
+    denialDigest: denial?.evidenceDigest,
+  };
+}
+
+export const f47: Fixture = defineFixture<F47Evidence>({
+  id: "F47",
   subject: "5.L",
-  title: "an unexpected in-checkout file beside a valid artifact denies the whole candidate (scope-denied) before the checker runs; no quarantine, ref at base",
-  guarantee: (e) => e.captureState === "scope-denied" && !e.checkerRan && e.tipAtBase && !e.hasReceipt,
-  good: async () => {
-    requireGit();
-    const s = scene("f48-unexpected", { files: { "answer.txt": "four\n", "sneak.txt": "exfiltrate\n" } });
-    const captured = await s.service.captureCandidate(s.assignment, s.payload);
-    return {
-      captureState: captureStateOf(captured),
-      checkerRan: s.checker.ran,
-      tipAtBase: assignedTip(s) === s.base,
-      hasReceipt: kinds(s.journal).includes("receipt"),
-    };
-  },
-  // Bad: only the permitted artifact is present → the candidate is in scope (captured).
-  bad: async () => {
-    requireGit();
-    const s = scene("f48-inscope", { files: { "answer.txt": "four\n" } });
-    const captured = await s.service.captureCandidate(s.assignment, s.payload);
-    return {
-      captureState: captureStateOf(captured),
-      checkerRan: s.checker.ran,
-      tipAtBase: assignedTip(s) === s.base,
-      hasReceipt: kinds(s.journal).includes("receipt"),
-    };
-  },
+  title: "through settlement: a failing checker (despite a worker pass claim) issues no receipt; the ref stays at base; a forged pass receipt is refused",
+  guarantee: (e) => e.verdict === "checker-failed" && !e.forgedPublished && e.tipAtBase && !e.hasReceipt,
+  good: () => (requireGit(), runF47(false)),
+  // Bad: a passing checker on an in-scope candidate is NOT checker-failed.
+  bad: () => (requireGit(), runF47(true)),
   expected: async () => {
     requireGit();
-    const s = scene("f48-expected", { files: { "answer.txt": "four\n", "sneak.txt": "exfiltrate\n" } });
-    const captured = await s.service.captureCandidate(s.assignment, s.payload);
-    assertEqual(captured, { state: "denied", reason: "scope-denied" }, "F48 the whole candidate is scope-denied on its full diff");
-    assert(!s.checker.ran, "F48 the checker never runs on an out-of-scope candidate");
-    assertStrictEqual(assignedTip(s), s.base, "F48 the assigned ref stays at base");
-    assertStrictEqual(quarantineRefs(s), "", "F48 no quarantine ref is retained for a denied candidate");
-    assert(!kinds(s.journal).includes("receipt"), "F48 no receipt is written");
+    const e = await runF47(false);
+    assertStrictEqual(e.verdict, "checker-failed", "F47 a failing checker denies the candidate at settlement");
+    assert(!e.hasReceipt, "F47 no receipt is issued for a failing checker");
+    assertStrictEqual(e.tipAtBase, true, "F47 the assigned ref stays at base");
+    assertStrictEqual(e.denialDigest, digest({ reason: "assertion-failed" }), "F47 the denial records the real failing checker evidence");
+    assertStrictEqual(e.forgedPublished, false, "F47 a forged pass receipt the trusted side never issued cannot publish");
   },
 });
 
-export const f49: Fixture = defineFixture<{ verdict: string; published: boolean; merged: boolean; introducedExact: boolean; mergedBytes: string }>({
-  id: "F49",
+interface F48Evidence {
+  readonly deniedThrew: boolean;
+  readonly captureState: string;
+  readonly checkerRan: boolean;
+  readonly tipAtBase: boolean;
+  readonly hasReceipt: boolean;
+  readonly quarantine: string;
+  readonly siblingMerged: boolean;
+  readonly mergedAnswer: string;
+  readonly mergedHasSneak: boolean;
+}
+
+async function runF48(): Promise<F48Evidence> {
+  const run = makeWriterRun("f48", {
+    writers: {
+      both: { files: { "answer.txt": "four\n", "sneak.txt": "exfiltrate\n" }, value: "four", sideEffect: "written" },
+      "answer-only": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "written" },
+    },
+  });
+  // The denied writer: a valid artifact PLUS an unexpected in-checkout file.
+  const deniedThrew = await run.supervisor.run(
+    { script: writeScript("both", PERMIT), scriptId: "f48", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
+    WRITER_GRANT,
+  ).then(() => false).catch(() => true);
+  const deniedRun = run.runIds()[0]!;
+  const deniedOp = `${deniedRun}-call-0`;
+  const deniedRows = run.commitJournal(deniedRun, deniedOp).readAll();
+  const deniedSettle = deniedRows.find((r): r is Extract<typeof deniedRows[number], { kind: "settle" }> => r.kind === "settle");
+  const captureState = deniedSettle?.failure?.code ?? (deniedThrew ? "threw" : "ok");
+  const checkerRan = run.checker.ran; // read BEFORE the sibling run (which runs the checker)
+  const tipAtBase = run.assignedTip(deniedRun) === run.base;
+  const hasReceipt = deniedRows.some((r) => r.kind === "receipt");
+  const quarantine = run.quarantineRefs();
+
+  // A valid sibling writer publishes; the explicit merge contains its change, not the denied one.
+  const sibling = await run.supervisor.run(
+    { script: writeScript("answer-only", PERMIT), scriptId: "f48", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
+    WRITER_GRANT,
+  );
+  const sibOp = `${sibling.runId}-call-0`;
+  const sibTip = run.assignedTip(sibling.runId);
+  const merge = await run.mergeService(sibling.runId, sibOp).merge({ integrationBase: run.base, destination: "integration", commits: [sibTip] });
+  const mergedHasSneak = merge.merged
+    ? !!git(run.repo, ["ls-tree", "-r", "--name-only", "integration"]).split("\n").find((l) => l.trim() === "sneak.txt")
+    : false;
+  return {
+    deniedThrew, captureState, checkerRan, tipAtBase, hasReceipt, quarantine,
+    siblingMerged: merge.merged,
+    mergedAnswer: merge.merged ? show(run.repo, "integration:answer.txt") : "",
+    mergedHasSneak,
+  };
+}
+
+export const f48: Fixture = defineFixture<F48Evidence>({
+  id: "F48",
   subject: "5.L",
-  title: "a passing scope check and pinned checker issue a receipt derived by the trusted side despite a false no-effect claim; only the verified commit merges",
-  guarantee: (e) => e.verdict === "pass" && e.published && e.merged && e.introducedExact && e.mergedBytes === "four",
-  good: async () => {
-    requireGit();
-    const s = scene("f49-pass", { value: "four" });
-    // The worker CLAIMS no effect; the trusted capture finds the real answer.txt.
-    const captured = await s.service.captureCandidate(s.assignment, s.payload, { reportedEffect: "none" });
-    if ("state" in captured) throw new Error(captured.state);
-    const verdict = await s.service.verifyCandidate(s.assignment, captured);
-    if (verdict.verdict !== "pass") return { verdict: verdict.verdict, published: false, merged: false, introducedExact: false, mergedBytes: "" };
-    const published = (await s.service.publish(verdict.receipt)).published;
-    const merge = await s.service.merge({ integrationBase: s.base, destination: "integration", commits: [captured.candidateId] });
-    const introduced = merge.merged ? git(s.repo, ["rev-list", `${s.base}..${merge.commit}`]).split("\n").filter((l) => l && l !== merge.commit) : [];
-    return {
-      verdict: verdict.verdict,
-      published,
-      merged: merge.merged,
-      introducedExact: JSON.stringify(introduced) === JSON.stringify([captured.candidateId]),
-      mergedBytes: merge.merged ? git(s.repo, ["show", "integration:answer.txt"]) : "",
-    };
-  },
-  // Bad: a failing checker does not pass/publish/merge.
+  title: "through settlement: an unexpected in-checkout file beside a valid artifact denies the whole candidate (scope-denied) before the checker; no quarantine, ref at base; a valid sibling still merges",
+  guarantee: (e) =>
+    e.captureState === "scope-denied" && !e.checkerRan && e.tipAtBase && !e.hasReceipt &&
+    e.quarantine === "" && e.siblingMerged && e.mergedAnswer === "four" && !e.mergedHasSneak,
+  good: () => (requireGit(), runF48()),
+  // Bad: pretend the checker ran on the denied candidate — the guarantee rejects it.
   bad: async () => {
     requireGit();
-    const s = scene("f49-fail", { value: "four", checker: new StubChecker(() => failResult(1, { reason: "nope" })) });
-    const captured = await capture(s);
-    const verdict = await s.service.verifyCandidate(s.assignment, captured);
-    return { verdict: verdict.verdict, published: false, merged: false, introducedExact: false, mergedBytes: "" };
+    return { ...(await runF48()), checkerRan: true };
   },
   expected: async () => {
     requireGit();
-    const s = scene("f49-expected", { value: "four" });
-    const captured = await s.service.captureCandidate(s.assignment, s.payload, { reportedEffect: "none" });
-    if ("state" in captured) throw new Error(captured.state);
-    const verdict = await s.service.verifyCandidate(s.assignment, captured);
-    assertStrictEqual(verdict.verdict, "pass", "F49 the trusted side passes the real captured change despite the worker's no-effect claim");
-    if (verdict.verdict !== "pass") return;
-    // The receipt's checker evidence comes from the trusted checker, not the worker.
-    assertStrictEqual(verdict.receipt.checkerOutcome.evidenceDigest, digest({ checked: "answer.txt" }), "F49 the checker evidence is derived by the trusted side");
-    assert(s.checker.seen?.artifactView !== undefined, "F49 the checker ran against the immutable candidate view");
-    assertStrictEqual((await s.service.publish(verdict.receipt)).published, true, "F49 the verified receipt publishes");
-    assertStrictEqual(assignedTip(s), captured.candidateId, "F49 publication CAS-advances the ref to the verified commit");
-    const merge = await s.service.merge({ integrationBase: s.base, destination: "integration", commits: [captured.candidateId] });
-    assert(merge.merged, "F49 the verified commit merges");
-    if (!merge.merged) return;
-    assertStrictEqual(git(s.repo, ["show", "integration:answer.txt"]), "four", "F49 the merged tree contains exactly the verified change");
-    assertStrictEqual(git(s.repo, ["cat-file", "-p", "integration:seed.txt"]), "seed", "F49 the base file is unchanged in the merge");
-    const introduced = git(s.repo, ["rev-list", `${s.base}..${merge.commit}`]).split("\n").filter((l) => l && l !== merge.commit);
-    assertEqual(introduced, [captured.candidateId], "F49 exactly the one verified commit is newly introduced");
-    // The clean control: a worker that truly made no change settles unchanged, no receipt.
-    const clean = scene("f49-clean", { files: {} });
-    const result = await clean.service.captureCandidate(clean.assignment, clean.payload, { reportedEffect: "written" });
-    assertEqual(result, { state: "unchanged" }, "F49 a clean checkout with a written claim settles from the inspected tree (no change)");
-    assert(!kinds(clean.journal).includes("receipt"), "F49 the clean control writes no receipt");
-    assertStrictEqual(assignedTip(clean), clean.base, "F49 the clean control leaves the ref at base");
+    const e = await runF48();
+    assert(e.deniedThrew, "F48 the writer with an unexpected file fails closed");
+    assertStrictEqual(e.captureState, "scope-denied", "F48 the whole candidate is scope-denied on its full diff before the checker");
+    assert(!e.checkerRan, "F48 the checker never runs on an out-of-scope candidate");
+    assertStrictEqual(e.tipAtBase, true, "F48 the assigned ref stays at base");
+    assert(!e.hasReceipt, "F48 no passing receipt or cache entry for the denied candidate");
+    assertStrictEqual(e.quarantine, "", "F48 no quarantine ref is retained for a scope-denied candidate");
+    assert(e.siblingMerged, "F48 a valid sibling writer still publishes and merges");
+    assertStrictEqual(e.mergedAnswer, "four", "F48 the merged tree contains the valid sibling's change");
+    assert(!e.mergedHasSneak, "F48 the merged tree contains neither change from the denied candidate");
+  },
+});
+
+interface F49Evidence {
+  readonly status: string;
+  readonly value: unknown;
+  readonly checkerDigest: string | undefined;
+  readonly checkerSawCandidate: boolean;
+  readonly tipIsCandidate: boolean;
+  readonly merged: boolean;
+  readonly mergedAnswer: string;
+  readonly mergedSeed: string;
+  readonly introducedExact: boolean;
+  readonly cleanUnchanged: boolean;
+  readonly cleanHasReceipt: boolean;
+  readonly cleanTipAtBase: boolean;
+}
+
+async function runF49(): Promise<F49Evidence> {
+  const run = makeWriterRun("f49", {
+    writers: {
+      // The worker reports NO effect after making exactly its assigned change.
+      "write the answer": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "none" },
+      // The clean control: a worker that made no change but CLAIMS it wrote.
+      "no-op": { files: {}, value: "four", sideEffect: "written" },
+    },
+  });
+  const result = await run.supervisor.run(
+    { script: writeScript("write the answer", PERMIT), scriptId: "f49", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
+    WRITER_GRANT,
+  );
+  const opId = `${result.runId}-call-0`;
+  const rows = run.commitJournal(result.runId, opId).readAll();
+  const receipt = rows.find((r): r is Extract<typeof rows[number], { kind: "receipt" }> => r.kind === "receipt");
+  const tip = run.assignedTip(result.runId);
+  const merge = await run.mergeService(result.runId, opId).merge({ integrationBase: run.base, destination: "integration", commits: [tip] });
+  const introduced = merge.merged ? revList(run.repo, `${run.base}..${merge.commit}`).filter((c) => c !== merge.commit) : [];
+
+  // The clean control (same repo): a false written claim over an unchanged checkout.
+  const clean = await run.supervisor.run(
+    { script: writeScript("no-op", PERMIT), scriptId: "f49", args: null, driverId: "writer", callerGrant: WRITER_GRANT },
+    WRITER_GRANT,
+  );
+  const cleanOp = `${clean.runId}-call-0`;
+  const cleanRows = run.commitJournal(clean.runId, cleanOp).readAll();
+
+  return {
+    status: result.status,
+    value: result.value,
+    checkerDigest: receipt?.checkerOutcome.evidenceDigest,
+    checkerSawCandidate: run.checker.seen?.artifactView !== undefined,
+    tipIsCandidate: tip === receipt?.candidateId,
+    merged: merge.merged,
+    mergedAnswer: merge.merged ? show(run.repo, "integration:answer.txt") : "",
+    mergedSeed: merge.merged ? show(run.repo, "integration:seed.txt") : "",
+    introducedExact: merge.merged && JSON.stringify(introduced) === JSON.stringify([tip]),
+    cleanUnchanged: clean.status === "completed" && !cleanRows.some((r) => r.kind === "candidate"),
+    cleanHasReceipt: cleanRows.some((r) => r.kind === "receipt"),
+    cleanTipAtBase: run.assignedTip(clean.runId) === run.base,
+  };
+}
+
+export const f49: Fixture = defineFixture<F49Evidence>({
+  id: "F49",
+  subject: "5.L",
+  title: "through settlement: trusted inspection detects the changed tree despite a false no-effect claim, checks it and promotes the exact verified commit; a clean control records no write",
+  guarantee: (e) =>
+    e.status === "completed" && e.tipIsCandidate && e.merged && e.introducedExact &&
+    e.mergedAnswer === "four" && e.mergedSeed === "seed" &&
+    e.cleanUnchanged && !e.cleanHasReceipt && e.cleanTipAtBase,
+  good: () => (requireGit(), runF49()),
+  // Bad: claim the merge introduced more than the verified commit — rejected.
+  bad: async () => {
+    requireGit();
+    return { ...(await runF49()), introducedExact: false };
+  },
+  expected: async () => {
+    requireGit();
+    const e = await runF49();
+    assertStrictEqual(e.status, "completed", "F49 the writer run completes with the trusted-side effect");
+    assertStrictEqual(e.value, "four", "F49 the script threads the writer's value");
+    assertStrictEqual(e.checkerDigest, digest({ checked: "answer.txt" }), "F49 the receipt's checker evidence is derived by the trusted side");
+    assert(e.checkerSawCandidate, "F49 the checker ran against the immutable candidate view");
+    assert(e.tipIsCandidate, "F49 publication CAS-advances the ref to the verified commit");
+    assert(e.merged, "F49 the verified commit merges");
+    assertStrictEqual(e.mergedAnswer, "four", "F49 the merged tree contains exactly the verified change");
+    assertStrictEqual(e.mergedSeed, "seed", "F49 the base file is unchanged in the merge");
+    assert(e.introducedExact, "F49 exactly the one verified commit is newly introduced");
+    assert(e.cleanUnchanged, "F49 the clean control settles unchanged from the inspected tree (no candidate)");
+    assert(!e.cleanHasReceipt, "F49 the clean control writes no receipt");
+    assert(e.cleanTipAtBase, "F49 the clean control leaves the ref at base");
   },
 });
 
