@@ -250,7 +250,7 @@ export type {
 } from "@afw/schemas";
 export {
   verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn, probeLaunchBindingOf, launcherIssuanceOf,
-  readLauncherIssuance,
+  readLauncherIssuance, bindLauncherCrossRunObservations,
 } from "@afw/workflow";
 export type {
   ProbeAttemptRequest, ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptLifecycle, ProbeSessionFactory, ProbeHandoffVerdict,

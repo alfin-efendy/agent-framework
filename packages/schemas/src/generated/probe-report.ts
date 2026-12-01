@@ -470,6 +470,7 @@ peerWorktree: {
 denial: string
 positiveControl: string
 }
+peerWorktreeRead?: PeerWorktree
 runStore: {
 denial: string
 positiveControl: string
@@ -486,6 +487,13 @@ stop: {
 denial: string
 positiveControl: string
 }
+}
+/**
+ * Peer checkout read denial and authorized readback when both workers opted in.
+ */
+export interface PeerWorktree {
+denial: string
+positiveControl: string
 }
 export interface RecoveryMapping {
 providerKey: ("unavailable" | {
@@ -566,6 +574,7 @@ runId: string
 heldOperation: string
 controlIdentity: string
 controlGrantDigest: string
+readPeerCheckout?: boolean
 }, {
 workerIdentity: string
 grantDigest: string
@@ -576,6 +585,7 @@ runId: string
 heldOperation: string
 controlIdentity: string
 controlGrantDigest: string
+readPeerCheckout?: boolean
 }]
 controls: {
 hookWrite: string

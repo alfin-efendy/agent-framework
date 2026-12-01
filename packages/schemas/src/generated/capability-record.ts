@@ -119,6 +119,7 @@ peerWorktree: {
 denial: string
 positiveControl: string
 }
+peerWorktreeRead?: PeerWorktree
 runStore: {
 denial: string
 positiveControl: string
@@ -135,6 +136,13 @@ stop: {
 denial: string
 positiveControl: string
 }
+}
+/**
+ * Peer checkout read denial and authorized readback when both workers opted in.
+ */
+export interface PeerWorktree {
+denial: string
+positiveControl: string
 }
 export interface UnknownBoundary {
 /**

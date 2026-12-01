@@ -1,8 +1,8 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
 import {
-  controlObservationDigestOf, controlObservationOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
+  controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
   prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest,
-  type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
+  type CrossRunIssuance, type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import codexDecision from "../test-fixtures/gate-report/phase1-codex-decision.json";
@@ -89,8 +89,13 @@ export function genuinePair(
   const record = clone(recordGood);
   Object.assign(record, subject);
   record.executionBoundary = clone(boundary);
+  const resultsDigest = crossRunResultsDigestOf(boundary.crossRunControlDenial);
   mutate?.(probe, record);
   if (!issuanceChange?.rebindConfiguration) changeIssuances();
+  const workerRef = (i: number) => ({ issuanceDigest: workers[i].issuanceDigest, observationDigest: evidenceDigest([challenge, "receiver", i]) });
+  const crossRun: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
+    workers: [workerRef(0), workerRef(1)], readPeerCheckout: false, resultsDigest };
+  for (const [digest, issued] of issuances) issuances.set(digest, { ...issued, crossRun });
   const { evidenceDigest: _old, ...payload } = probe;
   probe.evidenceDigest = evidenceDigest(payload);
   record.probeReportRef = { probeId: probe.probeId, revision, digest: probe.evidenceDigest };

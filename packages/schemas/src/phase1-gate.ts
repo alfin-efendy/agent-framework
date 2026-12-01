@@ -14,6 +14,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { evidenceDigest, isEvidenceDigest } from "./digest.ts";
 import type { Bootstrap, ProbeReport, Receipt } from "./generated/probe-report.ts";
+import type { WorkerControls } from "./generated/capability-record.ts";
 
 type Subject = ProbeReport["subject"];
 
@@ -54,11 +55,11 @@ export const PHASE1_DRIVER_IDS = [
 export type Phase1DriverId = typeof PHASE1_DRIVER_IDS[number];
 
 /**
- * The seven harness ids that carry pins and per-harness provisioning items (the keys
+ * Harness ids that carry pins and per-harness provisioning items (the keys
  * of `scripts/pins.json` `harnesses` and `models`). `acp-generic` serves named peers of
  * these harnesses (or other ACP agents) and has no harness of its own.
  */
-export const HARNESS_IDS = ["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot"] as const;
+export const HARNESS_IDS = ["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot", "cursor"] as const;
 export type HarnessId = typeof HARNESS_IDS[number];
 
 /** The harness a dedicated driver serves; `acp-generic` serves named peers instead. */
@@ -774,10 +775,10 @@ export interface ProvisioningSnapshot {
 }
 
 /**
- * The items a snapshot must cover: the WHOLE closed vocabulary, so every route's
- * missing items can be derived (`routeMissingItems`) without assuming a detection.
+ * The original required detection items. Cursor checks are additionally required
+ * when declared, selected for probing, or present in the revision's pin set.
  */
-export const SNAPSHOT_REQUIRED_ITEMS: readonly ProvisioningItemId[] = PROVISIONING_ITEM_IDS;
+export const SNAPSHOT_REQUIRED_ITEMS: readonly ProvisioningItemId[] = PROVISIONING_ITEM_IDS.filter(id => !id.startsWith("harness.cursor."));
 
 /** Bind a detection report and a declaration into a snapshot (canonical order, no remediation). */
 export function provisioningSnapshotOf(report: ProvisioningReport, declaration: ProvisioningDeclaration): ProvisioningSnapshot {
@@ -829,8 +830,8 @@ export function runnerProvisioningLegOf(snapshot: ProvisioningSnapshot): LegReco
 
 /** The harness and model pin slots; `null` = an unfilled operator input (a missing item). */
 export interface Phase1Pins {
-  readonly harnesses: Readonly<Record<HarnessId, string | null>>;
-  readonly models: Readonly<Record<HarnessId, string | null>>;
+  readonly harnesses: Readonly<Record<Exclude<HarnessId, "cursor">, string | null> & { cursor?: string | null }>;
+  readonly models: Readonly<Record<Exclude<HarnessId, "cursor">, string | null> & { cursor?: string | null }>;
 }
 
 /** The runner and parsed central pin values independently resolved at the candidate revision. */
@@ -855,7 +856,7 @@ export function exercisedSubjectError(
   return undefined;
 }
 
-/** Parse the pin slots strictly: every harness must have both slots (a string or `null`). */
+/** Parse both slots per harness. Historical reports may predate the Cursor pair. */
 export function parsePhase1Pins(raw: unknown): Phase1Pins {
   const root = raw as { harnesses?: Record<string, { version?: unknown }>; models?: Record<string, { id?: unknown }> } | null;
   const harnesses = {} as Record<HarnessId, string | null>;
@@ -863,6 +864,7 @@ export function parsePhase1Pins(raw: unknown): Phase1Pins {
   for (const harness of HARNESS_IDS) {
     const version = root?.harnesses?.[harness]?.version;
     const model = root?.models?.[harness]?.id;
+    if (harness === "cursor" && !own(root?.harnesses ?? {}, harness) && !own(root?.models ?? {}, harness)) continue;
     if (!(version === null || (typeof version === "string" && version.trim() !== ""))) throw new Error(`pins harnesses.${harness}.version must be a string or null`);
     if (!(model === null || (typeof model === "string" && model.trim() !== ""))) throw new Error(`pins models.${harness}.id must be a string or null`);
     harnesses[harness] = version;
@@ -873,14 +875,20 @@ export function parsePhase1Pins(raw: unknown): Phase1Pins {
 
 /** The pin checks: `harness.<h>.version-pinned` / `model-pinned` are present iff the slot is filled. */
 export function pinChecks(pins: Phase1Pins): ProvisioningCheck[] {
-  return HARNESS_IDS.flatMap((harness) => [
-    { id: `harness.${harness}.version-pinned` as ProvisioningItemId, present: pins.harnesses[harness] !== null,
-      ...(pins.harnesses[harness] === null ? { remediation: `fill harnesses.${harness}.version in scripts/pins.json` } : {}) },
-    { id: `harness.${harness}.model-pinned` as ProvisioningItemId, present: pins.models[harness] !== null,
-      ...(pins.models[harness] === null ? { remediation: `fill models.${harness}.id in scripts/pins.json` } : {}) },
-  ]);
+  return HARNESS_IDS.filter(harness => harness in pins.harnesses || harness in pins.models)
+    .flatMap(harness => checksForHarnessPins(pins, harness));
 }
 
+function checksForHarnessPins(pins: Phase1Pins, harness: HarnessId): ProvisioningCheck[] {
+  const version = pins.harnesses[harness] != null;
+  const model = pins.models[harness] != null;
+  return [
+    { id: `harness.${harness}.version-pinned`, present: version,
+      ...(!version && { remediation: `fill harnesses.${harness}.version in scripts/pins.json` }) },
+    { id: `harness.${harness}.model-pinned`, present: model,
+      ...(!model && { remediation: `fill models.${harness}.id in scripts/pins.json` }) },
+  ];
+}
 /**
  * The ACP peers GATE-2 probes through `acp-generic` that are covered by a pinned
  * harness — the T1 ACP fallbacks of spec section 3.2 — and the harness whose pins they
@@ -893,6 +901,7 @@ export const ACP_PEER_HARNESS: Readonly<Record<string, HarnessId>> = Object.free
   "codex-acp": "codex",
   "agy-acp": "agy",
   "copilot-acp": "copilot",
+  "cursor-agent-acp": "cursor",
 });
 
 /** The pin key (harness id) of a route: the dedicated driver's harness, or a covered ACP peer's. */
@@ -907,7 +916,7 @@ export function routePinChecks(pins: Phase1Pins, driver: Phase1DriverId, route: 
     return [{ id: "route.acp-generic.peer", present: false,
       remediation: `the ACP peer ${route} is outside the covered peers (ACP_PEER_HARNESS) and has no pin slot` }];
   }
-  return pinChecks(pins).filter((check) => check.id.startsWith(`harness.${key}.`));
+  return checksForHarnessPins(pins, key);
 }
 
 // ---- The trusted route inventory (finalize compares against it) --------------------
@@ -1217,7 +1226,11 @@ export interface ProbeLaunchBinding {
   readonly workers: readonly [LaunchWorkerBinding, LaunchWorkerBinding];
 }
 
-/** The launcher-owned issuance facts a launch binding is checked against (the launcher's durable record). */
+/**
+ * The launcher-owned issuance facts a launch binding is checked against.
+ * The confined creator owns applying the OS envelope before launching and revoking
+ * it after native cleanup. The launcher verifies the applied state before admission.
+ */
 export interface LaunchIssuanceRecord {
   readonly launcherRevision: string;
   readonly route: string;
@@ -1226,7 +1239,7 @@ export interface LaunchIssuanceRecord {
   /** The outer attempt challenge the establishing caller bound the worker to (null when unbound). */
   readonly attemptChallenge: string | null;
   readonly workerChallenge: string;
-  readonly assignment: { readonly runId: string; readonly opId: string; readonly attemptId: string };
+  readonly assignment: { readonly runId: string; readonly opId: string; readonly attemptId: string; readonly runIncarnation?: string };
   readonly configurationDigest: string;
   readonly bootstrapDigest: string;
   /** Digest of the privileged bootstrap observation, or null for a launch without serialized controls. */
@@ -1235,6 +1248,25 @@ export interface LaunchIssuanceRecord {
   readonly brokerEndpoint: string;
   readonly grant: "read-only" | "workspace-write" | "full";
   readonly grantDigest: string;
+  /** Launcher-owned extension sealed after both receivers ran. It does not change the original issuance digest. */
+  readonly crossRun?: CrossRunIssuance;
+}
+
+export interface CrossRunIssuance {
+  readonly format: "afw-cross-run-issuance/1";
+  readonly attemptChallenge: string;
+  readonly workers: readonly [
+    { readonly issuanceDigest: string; readonly observationDigest: string },
+    { readonly issuanceDigest: string; readonly observationDigest: string },
+  ];
+  readonly readPeerCheckout: boolean;
+  readonly resultsDigest: string;
+}
+
+/** Digest the exact report rows, independent of the order of the two workers. */
+export function crossRunResultsDigestOf(rows: readonly WorkerControls[]): string {
+  return evidenceDigest({ format: "afw-cross-run-results/1",
+    rows: [...rows].sort((a, b) => a.workerIdentity < b.workerIdentity ? -1 : a.workerIdentity > b.workerIdentity ? 1 : 0) });
 }
 
 /** The bootstrap results produced by the privileged collector before the attempt configuration is derived. */
@@ -1266,7 +1298,7 @@ export function controlObservationDigestOf(observation: ControlObservation): str
 export function probeConfigurationDigestOf(records: readonly LaunchIssuanceRecord[]): string {
   return evidenceDigest({
     format: "afw-probe-configuration/1",
-    workers: records.map(record => evidenceDigest(record)).sort(),
+    workers: records.map(({ crossRun: _postLaunch, ...record }) => evidenceDigest(record)).sort(),
   });
 }
 

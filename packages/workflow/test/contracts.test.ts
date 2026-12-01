@@ -3,11 +3,11 @@
 // observed model on a settlement, the cross-model family contract, the IPC merge
 // operation at the channel, and the Phase-1 acceptance library's anti-laundering rules.
 // Protocol agreement tests exercise the concrete adapters.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, expectTypeOf, test } from "bun:test";
 import * as path from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
   loadFixture, phase1GateExit, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf, validateGateReportCandidate,
-  verifyLegEvidence, verifyRouteEvidence } from "@afw/schemas";
+  verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, type SupervisorHandlerRequest } from "@afw/schemas";
 import type { Grant, HarnessToolsRegistry, IpcRequestEnvelope } from "@afw/schemas";
 import {
   MAX_NESTING_DEPTH,
@@ -30,6 +30,9 @@ import {
   admitCrossModelPair,
   observeCrossModelReply,
   routeEntriesFromAcpRoutes,
+  SharedAdmissionAuthority,
+  driverRouteName,
+  probeWorkerPair,
   OPENCODE_ROUTES,
   HERMES_ROUTES,
   claudeCliTemplate,
@@ -48,7 +51,8 @@ import {
 import { bootstrapConfigDigest } from "../src/boundary/bootstrap-probe.ts";
 import type {
   RunLifecycle, AgentDriver, MeteredRoute, RouteUsageReading, Settlement, IpcRequestChannel, IpcRequestHandler,
-  ModelFamily, ModelFamilyResolver, IpcMergeParams,
+  ModelFamily, ModelFamilyResolver, IpcMergeParams, DispatchRequest, OperationAssignment, MergeJournal,
+  LaunchRequest, RouteLookupRequest,
 } from "../src/index.ts";
 import {
   ACCEPTANCE_SELFTEST_FILES, acceptanceSelftestArgs, aggregatePhase1, collectLegs, CONDITIONAL, DEFERRED, MUST_DELIVER,
@@ -62,6 +66,105 @@ import {
 import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
 import { FIXTURE_RUNNER, fullBundle, substituteSentinel, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
+import { workspaceWriteGrant } from "../src/permissions/grant.ts";
+
+describe("Round-B contract addendum", () => {
+  test("ADD-1 a writer rung excludes text and arbitrary sources", () => {
+    type Rung = ReturnType<NonNullable<AgentDriver["writerOutputSource"]>>;
+    expectTypeOf<Rung>().toEqualTypeOf<"native" | "result-tool" | "repair" | undefined>();
+    // @ts-expect-error Plain text is not a structured writer rung.
+    const bad: Rung = "text";
+    expect(String(bad)).toBe("text");
+  });
+
+  test("ADD-2 ACP rows resolve their own pins and refuse unnamed peers", () => {
+    const base = HERMES_ROUTES[0]!;
+    const identity = { driver: "acp-generic", adapterVersion: "v1" } as const;
+    const [a, b] = routeEntriesFromAcpRoutes(identity, [
+      { ...base, name: "claude-agent-acp", primary: true },
+      { ...base, name: "codex-acp", primary: false },
+    ]);
+    expect([a?.subject.harness, b?.subject.harness]).toEqual(["claude", "codex"]);
+    expect(() => routeEntriesFromAcpRoutes(identity, [{ ...base, name: "unknown-peer", primary: true }])).toThrow("no pin slot");
+  });
+
+  test("ADD-3 connection reader authority is live and is never tool argument data", () => {
+    let grant: ReturnType<typeof workspaceWriteGrant> | undefined = workspaceWriteGrant();
+    const request: SupervisorHandlerRequest = { name: "workflow_result", args: { readerGrant: "untrusted" }, readerGrant: () => grant };
+    expect(request.readerGrant?.()?.level).toBe("workspace-write");
+    grant = undefined;
+    expect(request.readerGrant?.()).toBeUndefined();
+    // @ts-expect-error A client-declared level is not an authenticated live reader grant.
+    const invalid: SupervisorHandlerRequest["readerGrant"] = "full";
+    expect(String(invalid)).toBe("full");
+  });
+
+  test("ADD-4 tagged settlements accept an observed model and reject malformed or legacy claims", () => {
+    const row = { kind: "settle", format: "afw-journal/phase-1", runId: "run", opId: "op", attemptId: "attempt",
+      value: "text", outputSource: "text", settlementOrder: 0, usage: {}, sideEffect: "none", observedModel: "transport-id" };
+    expect(validate("journal", row).ok).toBe(true);
+    expect(validate("journal", { ...row, observedModel: " " }).ok).toBe(false);
+    const { format: _format, runId: _run, attemptId: _attempt, ...legacy } = row;
+    expect(validate("journal", legacy).ok).toBe(false);
+  });
+
+  test("ADD-5 group outcomes and task phases reject malformed progress", () => {
+    const row = { kind: "group-outcome", format: "afw-journal/phase-1", runId: "run", execution: "execution-1", order: 0, outcome: "skipped",
+      position: { parentPath: "root", callSite: "stage", occurrence: 0, group: { kind: "pipeline", index: 0, stage: 1 } } };
+    expect(validate("journal", row).ok).toBe(true);
+    expect(validate("journal", { ...row, outcome: "settled" }).ok).toBe(false);
+    expect(validate("journal", { ...row, position: { ...row.position, group: { kind: "pipeline", index: 0 } } }).ok).toBe(false);
+    const progress = loadFixture("progress", "good") as Record<string, unknown>;
+    const task = { harness: "driver", model: "model", effort: "default", elapsedMs: 0, state: "running", currentAction: "read file" };
+    expect(validate("progress", { ...progress, tasks: [{ ...task, phase: "verify" }] }).ok).toBe(true);
+    expect(validate("progress", { ...progress, tasks: [{ ...task, phase: 42 }] }).ok).toBe(false);
+  });
+
+  test("ADD-6 a budget read binds its run and refuses another authority", () => {
+    const reads: unknown[] = [];
+    const budget = new SharedAdmissionAuthority({ identity: "turn", mode: "standalone", total: 10,
+      store: { read: () => [], append: (_id, _order, row) => { reads.push(row); } },
+      resolveRun: run => ({ identity: run === "owner" ? "turn" : "other", treeId: "tree", aborted: false }),
+      authenticate: () => { throw new Error("This test reads the budget"); },
+    });
+    expect(budget.spent("owner")).toBe(0);
+    expect(budget.remaining("owner")).toBe(10);
+    expect(() => budget.spent("other")).toThrow("outside admission authority");
+    expect(reads).toEqual([
+      { kind: "read", metric: "spent", value: 0, runId: "owner", order: 0 },
+      { kind: "read", metric: "remaining", value: 10, runId: "owner", order: 1 },
+    ]);
+  });
+
+  test("ADD-7 launch requirements use the provisioning vocabulary", () => {
+    type Requires = NonNullable<LaunchRequest["requires"]>;
+    const requires: Requires = { paid: false, routeItems: ["os.windows-host"] };
+    // @ts-expect-error Provisioning prerequisites are a closed vocabulary.
+    const invalid: NonNullable<Requires["routeItems"]>[number] = "any-string";
+    expect(requires.routeItems).not.toContain(invalid);
+  });
+
+  test("ADD-8 Cursor has real missing pins and remains an ACP peer", () => {
+    const pins = readPhase1Pins(path.resolve(import.meta.dir, "../../.."));
+    expect(pinKeyOf("acp-generic", "cursor-agent-acp")).toBe("cursor");
+    expect(routePinChecks(pins, "acp-generic", "cursor-agent-acp").map(({ id, present }) => [id, present])).toEqual([
+      ["harness.cursor.version-pinned", false], ["harness.cursor.model-pinned", false],
+    ]);
+    expect(PHASE1_DRIVER_IDS).toHaveLength(8);
+    expect(pinKeyOf("acp-generic", "cursor-generic-acp")).toBeUndefined();
+  });
+
+  test("ADD-9 typed runtime views refuse incomplete pairs and non-route metadata", () => {
+    expect(probeWorkerPair(["one", "two"])).toEqual(["one", "two"]);
+    expect(() => probeWorkerPair(["one"])).toThrow("exactly two");
+    expect(driverRouteName({ route: 42 })).toBeUndefined();
+    expect(driverRouteName({ route: "acp" })).toBe("acp");
+    expectTypeOf<RouteLookupRequest>().toMatchTypeOf<Pick<DispatchRequest, "runId" | "opId" | "stepId" | "attemptId">>();
+    expectTypeOf<OperationAssignment["runIncarnation"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<MergeJournal>().toHaveProperty("withOwner");
+    expectTypeOf<MergeJournal>().not.toHaveProperty("append");
+  });
+});
 
 function standaloneFixture(options: Parameters<typeof fullBundle>[0] = {}) {
   const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ ...options, allRoutes: true });
@@ -301,10 +404,10 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     const schema = loadSchema("probe-report") as { $defs: { dimensions: { required: string[] } } };
     expect([...PROBE_DIMENSIONS] as string[]).toEqual(schema.$defs.dimensions.required);
   });
-  test("pins: all seven harness and model slots exist; model ids stay operator inputs (null)", () => {
+  test("pins: all eight harness and model slots exist; model ids stay operator inputs (null)", () => {
     const pins = readPhase1Pins(path.resolve(import.meta.dir, "..", "..", ".."));
-    expect(Object.keys(pins.harnesses)).toEqual(["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot"]);
-    for (const harness of ["agy", "pi", "hermes", "copilot", "codex"] as const) expect(pins.harnesses[harness]).toBeNull();
+    expect(Object.keys(pins.harnesses)).toEqual(["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot", "cursor"]);
+    for (const harness of ["agy", "pi", "hermes", "copilot", "codex", "cursor"] as const) expect(pins.harnesses[harness]).toBeNull();
     expect(Object.values(pins.models).every((id) => id === null)).toBe(true);
     const missing = pinChecks(pins).filter((c) => !c.present).map((c) => c.id);
     expect(missing).toContain("harness.copilot.model-pinned");
@@ -537,6 +640,29 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     const { report, context } = standaloneFixture({ mutate: { "claude-cli": substituteSentinel } });
     expect(context.gate3.exercised.size).toBe(0);
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("fail");
+  });
+  test("CONTRACT-M4 all gate verification paths reject rehashed cross-run results", () => {
+    const mutate = (probe: Fixture, record: Fixture) => {
+      const dimension = probe.dimensions.executionBoundary;
+      const slot = dimension.value.crossRunControlDenial[0].peerWorktree;
+      const old = slot.denial;
+      const changed = evidenceDigest("different cross-run result");
+      probe.receipts.find((row: Fixture) => row.id === old).id = changed;
+      dimension.controls[dimension.controls.indexOf(old)] = changed;
+      slot.denial = changed;
+      record.executionBoundary.crossRunControlDenial[0].peerWorktree.denial = changed;
+    };
+    const { report, context, candidateEvidence, bundle, inventory, issuanceOf, runner } =
+      standaloneFixture({ mutate: { "claude-cli": mutate } });
+    expect(context.gate3.exercised.size).toBe(0);
+    expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("fail");
+    const { independentVerification, evidenceDigest: _previous, ...payload } = report;
+    const candidate = { ...payload, evidenceDigest: evidenceDigest(payload) };
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("cross-run results differ");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+    const signed = { ...candidate, independentVerification: { ...independentVerification, boundEvidenceDigest: candidate.evidenceDigest } };
+    expect(() => verifyLegEvidence(signed as never, bundle, candidateEvidence.gate3Artifacts.verifiers, issuanceOf, inventory, runner))
+      .toThrow("cross-run results differ");
   });
   test("fifteen exercised labels with unavailable or unrelated probe bodies cannot back standalone GATE-3", () => {
     for (const defect of ["unavailable", "unrelated"] as const) {

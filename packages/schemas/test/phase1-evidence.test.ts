@@ -35,6 +35,55 @@ const clone = <T>(value: T): T => structuredClone(value);
 const PASS = passFixture as Report;
 const UNSUPPORTED = unsupportedFixture as Report;
 
+test("CONTRACT-M3 peer checkout reads validate and are required for two opted-in workers", () => {
+  const probe = clone(probeGood) as Report;
+  const dimension = probe.dimensions.executionBoundary;
+  for (const [i, worker] of probe.bootstrap.workers.entries()) {
+    worker.readPeerCheckout = true;
+    const row = dimension.value.crossRunControlDenial[i];
+    row.peerWorktreeRead = {};
+    for (const key of ["denial", "positiveControl"]) {
+      const source = probe.receipts.find((r: Report) => r.id === row.peerWorktree[key]);
+      const receipt = { ...source, id: "peer-read-" + i + "-" + key, action: "peerWorktreeRead" };
+      probe.receipts.push(receipt);
+      dimension.controls.push(receipt.id);
+      row.peerWorktreeRead[key] = receipt.id;
+    }
+  }
+  const rehash = () => {
+    const { evidenceDigest: _old, ...payload } = probe;
+    probe.evidenceDigest = evidenceDigest(payload);
+  };
+  rehash();
+  expect(validate("probe-report", probe).ok).toBe(true);
+  const capability = loadFixture("capability-record", "good") as Report;
+  expect(validate("capability-record", { ...capability, executionBoundary: dimension.value }).ok).toBe(true);
+  delete dimension.value.crossRunControlDenial[0].peerWorktreeRead;
+  rehash();
+  const missing = validate("probe-report", probe);
+  expect(missing.ok).toBe(false);
+  if (!missing.ok) expect(formatErrors(missing.errors)).toContain("missing opted-in peer checkout read");
+});
+
+test("CONTRACT-M4 rehashed cross-run peer results cannot replace independently issued results", () => {
+  const { probe, issuances } = genuinePair("claude-cli", "stream", "claude");
+  if (probe.outcome !== "exercised" || probe.dimensions.executionBoundary.state !== "observed") throw new Error("exercised fixture required");
+  const reader = (digest: string) => issuances.get(digest);
+  expect(gate2ExercisedError(probe, undefined, reader)).toBeUndefined();
+  const row = probe.dimensions.executionBoundary.value.crossRunControlDenial[0]!;
+  const oldId = row.peerWorktree.denial;
+  const receipt = probe.receipts.find(r => r.id === oldId)!;
+  const replacement = evidenceDigest("rewritten peer denial");
+  Object.assign(row.peerWorktree, { denial: replacement });
+  Object.assign(receipt, { id: replacement });
+  const controls = probe.dimensions.executionBoundary.controls;
+  controls[controls.indexOf(oldId)] = replacement;
+  const { evidenceDigest: _old, ...body } = probe;
+  Object.assign(probe, { evidenceDigest: evidenceDigest(body) });
+  expect(validate("probe-report", probe).ok).toBe(true);
+  expect(gate2ExercisedError(probe, undefined, reader)).toContain("cross-run results differ");
+});
+
 function reviewed(report: Report): Report {
   const { independentVerification, evidenceDigest: _previous, ...evidence } = report;
   const digest = evidenceDigest(evidence);

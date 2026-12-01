@@ -85,6 +85,8 @@ export type {
 } from "./drivers/index.ts";
 // The route metering capability a driver declares by contract (spec 4.3, 6.3).
 export type { MeteredRoute, RouteUsageReading } from "./drivers/types.ts";
+export { driverRouteName } from "./drivers/types.ts";
+export type { RouteLookupRequest, WriterOutputSource } from "./drivers/types.ts";
 
 // Capability records (every production template is aggregated in capability.ts —
 // the single place the barrel sources templates — plus the in-process `fake`).
@@ -278,6 +280,9 @@ export {
   isVerifiedProbeAttempt,
   verifyProbeAttempt,
   probeLaunchBindingOf,
+  probeWorkerPair,
+  bindLauncherCrossRunObservations,
+  readOnlyLaunchAssignment,
   launcherIssuanceOf,
   readLauncherIssuance,
   RunRegistry,
@@ -309,7 +314,8 @@ export type {
   JournalWriter,
   JournalReader,
   JournalEntry,
-  AdmissionAuthority,
+  GroupOutcome,
+  AdmissionAuthority, BudgetAuthority,
   AdmissionRequest,
   AdmissionDecision,
   AdmissionRefusal,
@@ -318,6 +324,7 @@ export type {
   CommitService,
   WriterVerification,
   OperationAssignment,
+  ReadOnlyLaunchAssignmentInput, MergeJournal,
   PermittedChange,
   ChangeKind,
   CheckerIdentity,
@@ -338,6 +345,8 @@ export type {
   RouteEntry,
   RouteEnumerator,
   RouteSubjectBase,
+  ConfinedRouteRequirements,
+  CrossRunTrustedObservation,
   ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
   ProbeHandoffVerdict, IssuanceView, IssuanceOf, LauncherIssuance,
   IpcMergeParams, IpcMergeReply, IpcMergeRefusalCode,
@@ -354,6 +363,7 @@ export type {
   IpcEndpointInfo,
   RunHandoff,
   PrivateControlChannel,
+  SupervisorHandlerRequest, SupervisorReaderGrant,
   RunLifecycle,
   RunRegistryEntry,
   RunRegistryReader,

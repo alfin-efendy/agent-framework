@@ -25,7 +25,8 @@
         "writer-fenced",
         "effect-disposition",
         "budget-observation",
-        "human-decision"
+        "human-decision",
+        "group-outcome"
       ]
     }
   },
@@ -51,7 +52,8 @@
     { "$ref": "#/$defs/writerFenced" },
     { "$ref": "#/$defs/effectDisposition" },
     { "$ref": "#/$defs/budgetObservation" },
-    { "$ref": "#/$defs/humanDecision" }
+    { "$ref": "#/$defs/humanDecision" },
+    { "$ref": "#/$defs/groupOutcome" }
   ],
   "unevaluatedProperties": false,
   "$defs": {
@@ -528,6 +530,52 @@
       },
       "additionalProperties": false
     },
+    "groupOutcome": {
+      "type": "object",
+      "required": ["kind", "format", "runId", "execution", "position", "order", "outcome"],
+      "properties": {
+        "kind": { "const": "group-outcome" },
+        "format": { "$ref": "#/$defs/format" },
+        "runId": { "type": "string", "minLength": 1 },
+        "execution": { "type": "string", "minLength": 1, "description": "The run execution that observed this outcome." },
+        "position": {
+          "type": "object",
+          "required": ["parentPath", "callSite", "occurrence", "group"],
+          "properties": {
+            "parentPath": { "type": "string", "minLength": 1 },
+            "callSite": { "type": "string", "minLength": 1 },
+            "occurrence": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "group": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["kind", "index"],
+                  "properties": {
+                    "kind": { "const": "parallel" },
+                    "index": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": ["kind", "index", "stage"],
+                  "properties": {
+                    "kind": { "const": "pipeline" },
+                    "index": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                    "stage": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "order": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "outcome": { "type": "string", "enum": ["value", "null", "failed", "skipped"] }
+      },
+      "additionalProperties": false
+    },
     "budgetBinding": {
       "type": "object",
       "required": ["mode", "total", "identity"],
@@ -745,6 +793,7 @@
         "attemptId": { "type": "string", "minLength": 1 },
         "branch": { "type": "string", "minLength": 1 },
         "expectedBase": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "runIncarnation": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$", "description": "The trusted supervisor's durable run-incarnation namespace." },
         "permitted": { "type": "array", "items": { "$ref": "#/$defs/permittedChange" } },
         "checker": { "$ref": "#/$defs/checker" },
         "inputDigest": { "type": "string", "pattern": "^sha-256:[0-9a-f]{64}$" },
@@ -942,6 +991,7 @@
         "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
         "value": { "type": "string" },
         "nativeSessionId": { "type": "string", "minLength": 1 },
+        "observedModel": { "type": "string", "pattern": "\\S", "description": "The model identity observed on the transport at settlement." },
         "branch": { "type": "string", "minLength": 1 },
         "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
       },
@@ -985,6 +1035,7 @@
         "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
         "value": { "$ref": "#/$defs/jsonValue" },
         "nativeSessionId": { "type": "string", "minLength": 1 },
+        "observedModel": { "type": "string", "pattern": "\\S", "description": "The model identity observed on the transport at settlement." },
         "branch": { "type": "string", "minLength": 1 },
         "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
       },
@@ -1037,6 +1088,7 @@
           "additionalProperties": false
         },
         "nativeSessionId": { "type": "string", "minLength": 1 },
+        "observedModel": { "type": "string", "pattern": "\\S", "description": "The model identity observed on the transport at settlement." },
         "branch": { "type": "string", "minLength": 1 },
         "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
       },
@@ -1080,6 +1132,7 @@
         "sideEffect": { "type": "string", "enum": ["none", "written", "denied", "pending"] },
         "failure": { "$ref": "error-envelope.schema.json" },
         "nativeSessionId": { "type": "string", "minLength": 1 },
+        "observedModel": { "type": "string", "pattern": "\\S", "description": "The model identity observed on the transport at settlement." },
         "branch": { "type": "string", "minLength": 1 },
         "commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" }
       },

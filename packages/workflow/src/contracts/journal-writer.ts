@@ -1,4 +1,5 @@
 import type { JournalRecord } from "@afw/schemas";
+export type { GroupOutcome } from "@afw/schemas";
 
 /** Every delivered row has passed the same public wire contract used on append. */
 export type JournalEntry = JournalRecord;

@@ -10,7 +10,7 @@ export type { PlaybookManifest } from "./generated/playbook.ts";
 export type { StarterManifest } from "./generated/starter.ts";
 export type { EvalCase } from "./generated/eval.ts";
 export type { Transcript } from "./generated/transcript.ts";
-export type { JournalRecord } from "./generated/journal.ts";
+export type { GroupOutcome, JournalRecord } from "./generated/journal.ts";
 export type { CapabilityRecord } from "./generated/capability-record.ts";
 export type { Catalog } from "./generated/catalog.ts";
 export type { HooksManifest } from "./generated/hooks.ts";

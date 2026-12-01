@@ -790,6 +790,10 @@
         "harness.copilot.version-pinned",
         "harness.copilot.model-pinned",
         "harness.copilot.auth",
+        "harness.cursor.installed",
+        "harness.cursor.version-pinned",
+        "harness.cursor.model-pinned",
+        "harness.cursor.auth",
         "route.pi-acp.peer",
         "route.acp-generic.peer",
         "route.opencode-free-model.reachable",
@@ -856,7 +860,7 @@
     },
     "harnessId": {
       "type": "string",
-      "enum": ["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot"]
+      "enum": ["claude", "codex", "agy", "opencode", "pi", "hermes", "copilot", "cursor"]
     },
     "provisioningSnapshot": {
       "type": "object",

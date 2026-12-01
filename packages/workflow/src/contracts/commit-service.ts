@@ -6,6 +6,23 @@ type Fields<K extends JournalRecord["kind"]> = Omit<Tagged<K>, "kind" | "format"
 
 /** The durable journal defines the exact inputs and outputs of each service stage. */
 export type OperationAssignment = Readonly<NonNullable<Tagged<"dispatch">["assignment"]>>;
+export type ReadOnlyLaunchAssignmentInput = Omit<OperationAssignment, "checker" | "permitted">;
+
+/** A dispatch-only assignment with no writable scope and no publishable checker. */
+export function readOnlyLaunchAssignment(input: ReadOnlyLaunchAssignmentInput): OperationAssignment {
+  return Object.freeze({
+    ...input,
+    permitted: [],
+    checker: { id: "read-only-operation", revision: 1, digest: "sha-256:" + "0".repeat(64) },
+  });
+}
+
+/** The locked, read-only view an explicit merge needs from the selected writer journals. */
+export interface MergeJournal {
+  readonly path: string;
+  readAll(): readonly JournalRecord[];
+  withOwner<T>(work: (owned: MergeJournal) => Promise<T>): Promise<T>;
+}
 export type PermittedChange = OperationAssignment["permitted"][number];
 export type ChangeKind = PermittedChange["kinds"][number];
 export type CheckerIdentity = OperationAssignment["checker"];

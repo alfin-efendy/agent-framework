@@ -420,7 +420,8 @@ describe("the provisioning vocabulary rules", () => {
     expect(declaration.harnesses).toEqual(["claude", "opencode"]);
     expect(declaredItems(declaration)).toContain("harness.opencode.model-pinned");
     expect(() => parseProvisioningDeclaration(JSON.stringify({ items: ["os.secret"] }))).toThrow("unknown provisioning item");
-    expect(() => parseProvisioningDeclaration(JSON.stringify({ harnesses: ["cursor"] }))).toThrow("unknown harness");
+    expect(declaredItems(parseProvisioningDeclaration(JSON.stringify({ harnesses: ["cursor"] })))).toContain("harness.cursor.model-pinned");
+    expect(() => parseProvisioningDeclaration(JSON.stringify({ harnesses: ["unknown-harness"] }))).toThrow("unknown harness");
     expect(() => parseProvisioningDeclaration(JSON.stringify({ items: [], token: "x" }))).toThrow("unknown provisioning declaration key");
     expect(() => parseProvisioningDeclaration(JSON.stringify({ items: ["os.worker-sids", "os.worker-sids"] }))).toThrow("repeats");
     const root = mkdtempSync(path.join(tmpdir(), "afw-provisioning-"));

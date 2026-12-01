@@ -6,8 +6,8 @@
  * One durable workflow record. The run-open selects the legacy or tagged format for the complete journal.
  */
 export type JournalRecord = ({
-kind: ("run-open" | "dispatch" | "settle" | "reconcile" | "scaffold-base" | "scaffold-text" | "replay-invocation" | "handle-checkpoint" | "candidate" | "receipt" | "verification-denied" | "publication" | "revocation" | "cancellation-request" | "writer-fenced" | "effect-disposition" | "budget-observation" | "human-decision")
-} & (RunOpen | Dispatch | Settle | Reconcile | ScaffoldBase | ScaffoldText | RunOpen1 | Dispatch1 | ReplayInvocation | ReconcileDone | ReconcileBlocked | HandleCheckpoint | Candidate | Receipt | Denial | Publication | Revocation | CancellationRequest | WriterFenced | EffectDisposition | BudgetObservation | HumanDecision))
+kind: ("run-open" | "dispatch" | "settle" | "reconcile" | "scaffold-base" | "scaffold-text" | "replay-invocation" | "handle-checkpoint" | "candidate" | "receipt" | "verification-denied" | "publication" | "revocation" | "cancellation-request" | "writer-fenced" | "effect-disposition" | "budget-observation" | "human-decision" | "group-outcome")
+} & (RunOpen | Dispatch | Settle | Reconcile | ScaffoldBase | ScaffoldText | RunOpen1 | Dispatch1 | ReplayInvocation | ReconcileDone | ReconcileBlocked | HandleCheckpoint | Candidate | Receipt | Denial | Publication | Revocation | CancellationRequest | WriterFenced | EffectDisposition | BudgetObservation | HumanDecision | GroupOutcome))
 /**
  * Any JSON value (object, array, string, number, boolean or null).
  */
@@ -69,6 +69,10 @@ usage: {
 sideEffect: ("none" | "written" | "denied" | "pending")
 value: string
 nativeSessionId?: string
+/**
+ * The model identity observed on the transport at settlement.
+ */
+observedModel?: string
 branch?: string
 commit?: string
 }
@@ -95,6 +99,10 @@ usage: {
 sideEffect: ("none" | "written" | "denied" | "pending")
 value: JsonValue
 nativeSessionId?: string
+/**
+ * The model identity observed on the transport at settlement.
+ */
+observedModel?: string
 branch?: string
 commit?: string
 }
@@ -120,6 +128,10 @@ attemptId: string
 outputDigest: string
 }
 nativeSessionId?: string
+/**
+ * The model identity observed on the transport at settlement.
+ */
+observedModel?: string
 branch?: string
 commit?: string
 }
@@ -142,6 +154,10 @@ usage: {
 sideEffect: ("none" | "written" | "denied" | "pending")
 failure: ErrorEnvelope1
 nativeSessionId?: string
+/**
+ * The model identity observed on the transport at settlement.
+ */
+observedModel?: string
 branch?: string
 commit?: string
 }
@@ -585,6 +601,10 @@ opId: string
 attemptId: string
 branch: string
 expectedBase: string
+/**
+ * The trusted supervisor's durable run-incarnation namespace.
+ */
+runIncarnation?: string
 permitted: PermittedChange[]
 checker: Checker
 inputDigest: string
@@ -957,4 +977,28 @@ humanIdentity: string
  */
 runCapabilityDigest: string
 target: Gate
+}
+export interface GroupOutcome {
+kind: "group-outcome"
+format: Format
+runId: string
+/**
+ * The run execution that observed this outcome.
+ */
+execution: string
+position: {
+parentPath: string
+callSite: string
+occurrence: number
+group: ({
+kind: "parallel"
+index: number
+} | {
+kind: "pipeline"
+index: number
+stage: number
+})
+}
+order: number
+outcome: ("value" | "null" | "failed" | "skipped")
 }

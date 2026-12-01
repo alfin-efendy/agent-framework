@@ -420,7 +420,8 @@
               "runId": { "type": "string", "minLength": 1 },
               "heldOperation": { "type": "string", "minLength": 1 },
               "controlIdentity": { "type": "string", "minLength": 1 },
-              "controlGrantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+              "controlGrantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+              "readPeerCheckout": { "type": "boolean" }
             },
             "unevaluatedProperties": false
           },

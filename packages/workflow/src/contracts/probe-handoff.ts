@@ -61,6 +61,14 @@ export interface ProbeAttemptWorker {
   readonly controlGrantDigest: string;
   /** The attempt of the worker's issued assignment. */
   readonly attemptId: string;
+  /** Both workers opt in when the cross-run control includes a peer-checkout read. */
+  readonly readPeerCheckout?: boolean;
+}
+
+/** Convert a collected worker list to the fixed two-worker contract, refusing partial setup. */
+export function probeWorkerPair<T>(items: readonly T[]): readonly [T, T] {
+  if (items.length !== 2) throw new Error("A probe needs exactly two workers");
+  return [items[0]!, items[1]!];
 }
 
 /** The attempt's lifecycle: live until closed; closing releases both leases and fences the workers. */
@@ -139,6 +147,7 @@ export function probeHandoffDigest(
       workerIdentity: w.workerIdentity, grantDigest: w.grantDigest, grant: w.grant, worktree: w.worktree,
       brokerEndpoint: w.brokerEndpoint, runId: w.runId, heldOperation: w.heldOperation, controlIdentity: w.controlIdentity,
       controlGrantDigest: w.controlGrantDigest, attemptId: w.attemptId,
+      ...(w.readPeerCheckout !== undefined && { readPeerCheckout: w.readPeerCheckout }),
       account: w.confinement.spawn.account, challenge: w.confinement.spawn.challenge, bootstrap: evidenceDigest(w.confinement.receipts),
       issuance: issuanceOf(w.confinement)?.issuanceDigest ?? null,
     })),

@@ -23,6 +23,7 @@ import type {
  * capability.
  */
 export type OutputSource = "text" | "native" | "result-tool" | "repair";
+export type WriterOutputSource = Exclude<OutputSource, "text">;
 
 /** The interaction policy for a dispatch: whether the step may ask for input. */
 export type InteractionPolicy = "autonomous" | "may-ask";
@@ -130,6 +131,15 @@ export interface DispatchRequest {
    * the cap is refused before dispatch instead.
    */
   readonly outputCap?: number;
+}
+
+/** Route discovery can inspect the binding without manufacturing a dispatch. */
+export type RouteLookupRequest = Pick<DispatchRequest, "runId" | "opId" | "stepId" | "attemptId"> &
+  Partial<DispatchRequest>;
+
+/** Read a named route from an adapter that publishes one, such as OpenCode or Hermes. */
+export function driverRouteName(driver: object): string | undefined {
+  return "route" in driver && typeof driver.route === "string" && driver.route.length > 0 ? driver.route : undefined;
 }
 
 /** The side-effect status a settlement reports. */
@@ -275,6 +285,7 @@ export interface MeteredRoute {
  */
 export interface AgentDriver extends MeteredRoute {
   readonly requiresFencedCapture?: boolean;
+  writerOutputSource?(request: DispatchRequest, ctx?: DriverContext): WriterOutputSource | undefined;
   preflight?(req: DispatchRequest, ctx?: DriverContext): ErrorEnvelope | undefined;
   readonly routeIdentity?: RouteIdentity | undefined;
   /** `claude-cli` | `acp-generic` | `fake`. */

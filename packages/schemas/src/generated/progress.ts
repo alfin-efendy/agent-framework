@@ -70,6 +70,10 @@ effort: string
 elapsedMs: number
 state: string
 /**
+ * The named phase of the active call, when supplied.
+ */
+phase?: string
+/**
  * The task's current action, in the closed action vocabulary of docs/house-style.md (no tool or product names).
  */
 currentAction: ("read file" | "edit file" | "search content" | "run command" | "delegate" | "ask the user")

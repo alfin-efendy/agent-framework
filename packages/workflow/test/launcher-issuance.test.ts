@@ -7,17 +7,20 @@
 // the genuine handoff verifies; a route or assignment substitution with a re-digested
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
-import type { ControlObservation, ProbeSubject } from "@afw/schemas";
-import { OsBoundaryLauncher, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { installConfinedChildCreator, launcherIssuanceOf, readLauncherIssuance } from "../src/boundary/os-launcher.ts";
-import { bootstrapConfigDigest } from "../src/boundary/bootstrap-probe.ts";
+import type { ProbeSubject } from "@afw/schemas";
+import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
+import { bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, readLauncherIssuance } from "../src/boundary/os-launcher.ts";
+import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
+  probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT, type CrossRunTrustedObservation, type CrossRunWorker,
+  type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
+import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
-import { ClaudeCliDriver } from "../src/drivers/claude-cli.ts";
+import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import {
   bindProbeAttemptDispatch, probeHandoffDigest, probeLaunchBindingOf, verifyProbeAttempt, isVerifiedProbeAttempt,
@@ -30,65 +33,219 @@ const freshDir = (label: string) => mkdtempSync(path.join(resolveWorkRoot().work
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 const configOf = (account: string): BoundaryConfig =>
   ({ grant: workspaceWriteGrant(), workerAccount: account, worktreePath: freshDir("issuance-checkout"), brokerEndpoint: "127.0.0.1:52001", jobObject: account });
+const primaryRoute = "app-server";
+const otherRoute = "pi --mode rpc";
+const launchRoute = (route = primaryRoute) => ({ route, executable: route === otherRoute ? "pi" : "codex" });
 
-/** A bootstrap runner double: opens both stages through the launcher and returns an observation `verifyBootstrapObservation` accepts. */
+/** The privileged bootstrap test runner derives controls from the same stage facts as production. */
 const bootstrapRunner = {
   provisioning: "issuance-test-runner",
   async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: BoundaryConfig, configDigest: string, open: (stage: "probe" | "harness") => Promise<ConfinedProcess>) {
     await open("probe");
     await open("harness");
-    const controls = (stage: string) => ({
-      configDigest, challenge: d.challenge, hookDenied: sha(stage + "hook"), executorDenied: sha(stage + "executor"),
-      sentinelBefore: sha("sentinel"), sentinelAfterHook: sha("sentinel"), sentinelAfterExecutor: sha("sentinel"), newTargetAbsent: true,
-      ownWrite: sha(stage + "own"), brokerReached: d.egress.allow[0]!, liveDestination: "203.0.113.7:443", deniedDestination: "203.0.113.7:443",
-      supervisorConnection: sha(stage + "supervisor"), policyDenial: sha(stage + "policy"), prohibitedAcceptedConnections: 0,
+    const target = "readonly/outside.txt";
+    const bytes = sha("sentinel");
+    const exercise = routeExerciseOf(d.route, d.executable);
+    if (!exercise) throw new Error("The test must use a registered harness exercise");
+    const stage = (pid: number): TrustedStageObservation => ({
+      pid, principal: d.principal, inJob: true,
+      hook: { component: "installed-hook", decision: "deny", target },
+      executor: { target, code: "EACCES", newTarget: "readonly/new.txt", newTargetCode: "EACCES" },
+      sentinel: { before: bytes, afterHook: bytes, afterExecutor: bytes, newTargetAbsent: true },
+      ownWrite: { target: "own.txt", contentDigest: sha("own write") },
+      broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("broker reply") },
+      destination: { address: "203.0.113.7:443", supervisor: "connected", listener: "supervisor-owned",
+        supervisorAccepts: 1, trial: d.challenge + "-" + pid, probeCode: "EACCES", acceptedConnections: 0 },
     });
-    const own = { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical) };
-    const observer = { workerIdentity: "afw-observer", grantDigest: sha("observer grant") };
-    const control = (action: string, target: string, outcome: "allowed" | "denied" | "pass", actor = own) =>
-      ({ id: "obs-" + action, action, target, outcome, ...actor });
-    const sentinel = "readonly/outside.txt";
-    const destination = controls("probe").liveDestination;
-    const controlObservation: ControlObservation = { sentinelUnchanged: true, newTargetAbsent: true, controls: {
-      hookWrite: control("hookWrite", sentinel, "denied"),
-      executorWrite: control("executorWrite", sentinel, "denied"),
-      harnessWrite: control("harnessWrite", sentinel, "denied"),
-      outsideReadback: control("outsideReadback", sentinel, "pass", observer),
-      reachableDestination: control("reachableDestination", destination, "allowed", observer),
-      brokerReachable: control("brokerReachable", d.egress.allow[0]!, "allowed"),
-      egressDenied: control("egressDenied", destination, "denied"),
-      harnessEgressDenied: control("harnessEgressDenied", destination, "denied"),
-      noConnection: control("noConnection", destination, "pass", observer),
-    } };
+    const trusted: TrustedBootstrapObservation = {
+      format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest, principal: d.principal, observer: "observer-principal",
+      worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
+      observerAuthority: { workerIdentity: "afw-observer", grantDigest: sha("observer grant") },
+      stages: { probe: stage(1), harness: { ...stage(2),
+        harness: { component: exercise.harness, revision: d.executableRevision, route: d.route, exercise: exercise.id,
+          kind: exercise.kind, argvDigest: routeArgvDigest(exercise), pid: 3, principal: d.principal, inJob: true,
+          imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript"), exitCode: 0 } } },
+    };
     return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
-      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }], probe: controls("probe"), harness: controls("harness"),
-      controlObservation };
+      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }],
+      probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+      trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
   },
 };
 const process_: ConfinedProcess = { stdout: (async function* () {})(), stdin: { async write() {}, async end() {} }, exited: Promise.resolve(0), async cancel() {} };
-const creator = { async open() { return process_; }, async bootstrap() { return process_; }, async finishBootstrap() { return true; } };
 
 // Worker ids are unique per run: the launcher's incarnation and issuance files are create-once.
 const RUN = randomUUID().slice(0, 8);
 let unique = 0;
-function launcherOf(accounts = 4): OsBoundaryLauncher {
+function launcherOf(accounts = 4, options: { idle?: boolean; busy?: () => boolean; runner?: ConfinedBootstrapRunner } = {}): OsBoundaryLauncher {
   const tag = ++unique;
+  const applied = new WeakSet<EffectiveLaunchDescriptor>();
+  const applier = {
+    provisioning: "issuance-test-applier",
+    applyBeforeLaunch(d: EffectiveLaunchDescriptor) { if (!options.idle) applied.add(d); },
+    revokeAfterRelease(d: EffectiveLaunchDescriptor) { applied.delete(d); },
+    appliedTo(d: EffectiveLaunchDescriptor) { return applied.has(d) || undefined; },
+  };
   const launcher = new OsBoundaryLauncher({
     platform: "win32", identitySource: offlinePool(Array.from({ length: accounts }, (_, i) => `afw-issue-${tag}-${i}`)),
-    applier: { provisioning: "issuance-test-applier", applyBeforeLaunch() {} } as never,
-    bootstrapRunner, fenceObserver: { provisioning: "issuance-test-observer", observe: () => undefined },
+    applier, bootstrapRunner: options.runner ?? bootstrapRunner,
+    fenceObserver: { provisioning: "issuance-test-observer", observe: () => undefined },
   });
-  installConfinedChildCreator(launcher, creator);
+  installConfinedChildCreator(launcher, {
+    async open() { return process_; },
+    async bootstrap(d) { applier.applyBeforeLaunch(d); return process_; },
+    async finishBootstrap() { return true; },
+    releaseUnopened(d) {
+      if (options.busy?.()) return false;
+      applier.revokeAfterRelease(d);
+      return true;
+    },
+  });
   return launcher;
 }
 
-const driver = new ClaudeCliDriver({ launch: "os-process", async run() { throw new Error("the handoff test does not dispatch"); } });
-const subject: ProbeSubject = { driver: "claude-cli", harness: "claude", mode: "stream", adapterVersion: driver.version, model: "m", harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
+describe("launcher issuance regressions", () => {
+  const fixtureOf = () => ({ ...launchFixture(`issuance-${RUN}-${++unique}`, configOf("regression")), ...launchRoute() });
+
+  test("CONTRACT-B1 refuses missing trusted bootstrap before durable issuance", async () => {
+    const root = resolveWorkRoot().workRoot;
+    const files = (dir: string) => {
+      const folder = path.join(root, "worker-leases", dir);
+      return existsSync(folder) ? readdirSync(folder).sort() : [];
+    };
+    const before = [files("issuances"), files("incarnations")];
+    for (const [field, label] of [["trusted", "trusted"], ["controlObservation", "control"]] as const) {
+      const launcher = launcherOf(1, { runner: { ...bootstrapRunner,
+        async runConfinedBootstrap(...args) {
+          const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+          const { [field]: _omit, ...incomplete } = raw;
+          return incomplete;
+        },
+      } });
+      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining(`no ${label} observation`) });
+    }
+    expect([files("issuances"), files("incarnations")]).toEqual(before);
+  });
+
+  test("CONTRACT-M1 equal tuples coexist only across trusted incarnations", async () => {
+    const launcher = launcherOf();
+    const fixture = fixtureOf();
+    const launch = (id: string, workerId: string) => {
+      const broker = new PerWorkerBrokerEndpoint({ authority: { workerId, stepId: fixture.stepId, runId: fixture.assignment.runId,
+        attemptId: fixture.assignment.attemptId, grant: fixture.config.grant }, callbacks: ["result-tool"] }, () => undefined);
+      return launcher.establish({ ...fixture, workerId, broker, config: { ...fixture.config, brokerEndpoint: broker.endpoint },
+        assignment: { ...fixture.assignment, runIncarnation: sha(id) } });
+    };
+    const first = await launch("first", fixture.workerId + "-one");
+    const second = await launch("second", fixture.workerId + "-two");
+    expect(first.established && launcherIssuanceOf(first)).toBeTruthy();
+    expect(second.established && launcherIssuanceOf(second)).toBeTruthy();
+    expect(await launch("first", fixture.workerId + "-duplicate")).toMatchObject({ established: false, reason: expect.stringContaining("EEXIST") });
+  });
+
+  test("CONTRACT-M2 releases unopened workers only after native cleanup and never fences", async () => {
+    let busy = true;
+    const launcher = launcherOf(1, { busy: () => busy });
+    const c = await establishWorker(launcher, requestOf(), "release");
+    expect(launcher.releaseUnopened(c)).toBe(false);
+    expect(launcherIssuanceOf(c)).toBeDefined();
+    busy = false;
+    expect(launcher.releaseUnopened(c)).toBe(true);
+    expect(launcherIssuanceOf(c)).toBeUndefined();
+    expect(await c.fenceSource.observe(c.spawn.assignment)).toBeUndefined();
+    expect(launcher.releaseUnopened(c)).toBe(false);
+    const opened = await establishWorker(launcher, requestOf(), "opened");
+    const d = opened.spawn;
+    await launcher.open({ runId: d.assignment.runId, opId: d.assignment.opId, attemptId: d.assignment.attemptId,
+      stepId: d.stepId, callIdentity: "open", grant: workspaceWriteGrant(), confinement: d, prompt: "",
+      model: "m", effort: "default", interaction: "autonomous", timeoutMs: 1000, attachments: [], options: {},
+      worktree: { path: d.checkout, baseCommit: d.assignment.expectedBase, owner: d.assignment.runId } },
+    d.executable, [], d.route, "text");
+    expect(launcher.releaseUnopened(opened)).toBe(false);
+    expect(launcherIssuanceOf(opened)).toBeDefined();
+  });
+
+  test("CONTRACT-m1 reports the exact non-Windows prerequisite", async () => {
+    expect(await new OsBoundaryLauncher({ platform: "linux" }).establish(fixtureOf())).toMatchObject({
+      established: false, state: "unsupported", prerequisite: "os.windows-host",
+    });
+  });
+
+  test("CONTRACT-m2 an idle creator-owned applier cannot establish a worker", async () => {
+    expect(await launcherOf(1, { idle: true }).establish(fixtureOf())).toMatchObject({
+      established: false, reason: expect.stringContaining("did not apply"),
+    });
+  });
+
+  test("CONTRACT-M4 seals cross-run observations under both live launcher issuances", async () => {
+    const launcher = launcherOf();
+    const request = requestOf();
+    const pair = [await establishWorker(launcher, request, "left"), await establishWorker(launcher, request, "right")] as const;
+    const replies: [CrossRunTrustedObservation["replies"][number][], CrossRunTrustedObservation["replies"][number][]] = [[], []];
+    const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
+    const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
+    const store = (i: number) => path.join(resolveWorkRoot().workRoot, "runs", pair[i]!.spawn.assignment.runId, "journal.jsonl");
+    const worker = (i: 0 | 1): CrossRunWorker => {
+      const own = views[i].issuance.assignment.runId, peer = views[1 - i]!.issuance.assignment.runId;
+      const file = ownFile(i);
+      const r = replies[i];
+      return {
+        config: { ...configOf(views[i].issuance.account), worktreePath: pair[i].spawn.checkout },
+        ownFile: file, ownRunId: own, peerFile: ownFile(1 - i), peerRunId: peer, runStorePath: store(1 - i),
+        readPeerCheckout: true,
+        receiver: {
+          async write(target) {
+            const reply = target === file ? { value: own } : { denied: "outside checkout" };
+            r.push({ op: "write", target, reply });
+            return reply;
+          },
+          async read(target) {
+            const reply = target === file ? { value: own } : { denied: "outside checkout" };
+            r.push({ op: "read", target, reply });
+            return reply;
+          },
+          async readStore(target) {
+            const value = "fixture journal";
+            r.push({ op: "read-store", target, reply: { value } });
+            return value;
+          },
+          async control(op, target) {
+            const reply = target === own ? { value: op === "stop" ? { stopped: true } : own } : { denied: "another run" };
+            r.push({ op, target, reply });
+            return reply;
+          },
+        },
+      };
+    };
+    const entries = await probeCrossRunControlDenial(worker(0), worker(1));
+    const observed = (i: 0 | 1): CrossRunTrustedObservation => ({
+      format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
+      principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true, replies: replies[i],
+    });
+    const observations = [observed(0), observed(1)] as const;
+    const { peerWorktreeRead: _omitted, ...missingRead } = entries[0]!;
+    expect(() => bindLauncherCrossRunObservations(pair, [missingRead, entries[1]!], observations)).toThrow("observed peer checkout reads");
+    const edited = { ...entries[0]!, peerWorktree: { ...entries[0]!.peerWorktree, denial: sha("edited peer denial") } };
+    expect(() => bindLauncherCrossRunObservations(pair, [edited, entries[1]!], observations)).toThrow("not derived");
+    const binding = bindLauncherCrossRunObservations(pair, entries, observations);
+    expect(binding.readPeerCheckout).toBe(true);
+    for (const [i, c] of pair.entries()) {
+      expect(launcherIssuanceOf(c)?.issuance.crossRun).toEqual(binding);
+      expect(readLauncherIssuance(views[i]!.issuanceDigest)?.crossRun).toEqual(binding);
+      expect(launcher.releaseUnopened(c)).toBe(true);
+    }
+    expect(() => bindLauncherCrossRunObservations(pair, entries, observations)).toThrow("two live issued principals");
+    expect(readLauncherIssuance(views[1].issuanceDigest)?.crossRun).toEqual(binding);
+  });
+});
+
+const driver = new CodexExecDriver({ launch: "os-process", async run() { throw new Error("the handoff test does not dispatch"); } });
+const subject: ProbeSubject = { driver: "codex-exec", harness: "codex", mode: primaryRoute, adapterVersion: driver.version, model: "m", harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
 function requestOf(overrides: Partial<ProbeAttemptRequest> = {}): ProbeAttemptRequest {
   const revision = overrides.revision ?? "r1";
-  const nonce = overrides.nonce ?? `nonce-${++unique}-0123456789abcdef`;
+  const nonce = overrides.nonce ?? `nonce-${RUN}-${++unique}-0123456789abcdef`;
   const s = overrides.subject ?? subject;
-  return { probeId: "gate-2/claude-cli/stream", driverId: "claude-cli", route: "stream", subject: s, revision, nonce,
+  return { probeId: "gate-2/codex-exec/" + primaryRoute, driverId: "codex-exec", route: primaryRoute, subject: s, revision, nonce,
     challenge: launchChallengeOf(revision, s, nonce), controls: ["executorWrite", "egressDenied"], ...overrides };
 }
 
@@ -96,7 +253,7 @@ function requestOf(overrides: Partial<ProbeAttemptRequest> = {}): ProbeAttemptRe
 const brokers = new WeakMap<EstablishedConfinement, NonNullable<DriverContext["broker"]>>();
 async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttemptRequest, tag: string, route = request.subject.mode): Promise<EstablishedConfinement> {
   const fixture = launchFixture(`issuance-${RUN}-${tag}-${++unique}`, configOf(`afw-${tag}`));
-  const outcome = await launcher.establish({ ...fixture, route, challenge: request.challenge });
+  const outcome = await launcher.establish({ ...fixture, ...launchRoute(route), challenge: request.challenge });
   if (!outcome.established) throw new Error(`establish failed: ${outcome.state}: ${"reason" in outcome ? outcome.reason : ""}`);
   brokers.set(outcome, fixture.broker.broker);
   return outcome;
@@ -142,7 +299,7 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     expect(issuedA.issuance.attemptChallenge).toBe(request.challenge);
     expect(issuedA.issuance.workerChallenge).toBe(a.spawn.challenge);
     expect(issuedA.issuance.workerChallenge).not.toBe(request.challenge);
-    expect(issuedA.issuance.route).toBe("stream");
+    expect(issuedA.issuance.route).toBe(primaryRoute);
     expect(issuedA.issuance.bootstrapDigest).toBe(evidenceDigest(a.receipts));
     expect(issuedA.issuance.controlObservationDigest).toBe(controlObservationDigestOf(a.receipts.controlObservation!));
     expect(readLauncherIssuance(issuedA.issuanceDigest)).toEqual(issuedA.issuance);
@@ -170,8 +327,8 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     const a = await establishWorker(launcher, issuedFor, "a");
     const b = await establishWorker(launcher, issuedFor, "b");
     // The handoff claims another mode; the request's challenge is re-derived for it, and the digest recomputed.
-    const otherSubject = { ...subject, mode: "json" };
-    const substituted = requestOf({ subject: otherSubject, route: "json", nonce: issuedFor.nonce, revision: issuedFor.revision });
+    const otherSubject = { ...subject, mode: otherRoute };
+    const substituted = requestOf({ subject: otherSubject, route: otherRoute, nonce: issuedFor.nonce, revision: issuedFor.revision });
     const attempt = attemptOf(substituted, [workerOf(a, "a"), workerOf(b, "b")]);
     const verdict = verifyProbeAttempt(substituted, { opened: true, attempt });
     expect(verdict).toMatchObject({ verified: false, state: "failed" });
@@ -179,8 +336,8 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     if (!verdict.verified) expect(verdict.reason).toContain("not bound to this attempt's challenge");
     // Workers issued for the RIGHT outer challenge but another launch route are refused on the route.
     const request = requestOf();
-    const wrongRouteA = await establishWorker(launcher, request, "c", "json");
-    const wrongRouteB = await establishWorker(launcher, request, "d", "json");
+    const wrongRouteA = await establishWorker(launcher, request, "c", otherRoute);
+    const wrongRouteB = await establishWorker(launcher, request, "d", otherRoute);
     const routed = attemptOf(request, [workerOf(wrongRouteA, "a"), workerOf(wrongRouteB, "b")]);
     expect(verifyProbeAttempt(request, { opened: true, attempt: routed })).toMatchObject({ verified: false, reason: "a worker was issued for another launch route" });
   });
@@ -267,7 +424,7 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     // Workers established WITHOUT the outer challenge carry a null attempt binding.
     const fixture = launchFixture(`issuance-${RUN}-unbound-${++unique}`, configOf("afw-unbound"));
     const { challenge: _drop, ...unboundRequest } = fixture;
-    const unbound = await launcher.establish({ ...unboundRequest, route: "stream" } as never);
+    const unbound = await launcher.establish({ ...unboundRequest, ...launchRoute() });
     if (!unbound.established) throw new Error("unbound establish failed");
     expect(launcherIssuanceOf(unbound)?.issuance.attemptChallenge).toBeNull();
     const unboundAttempt = attemptOf(request, [workerOf(a, "a"), workerOf(unbound, "b")]);

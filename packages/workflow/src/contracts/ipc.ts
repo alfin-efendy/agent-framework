@@ -15,6 +15,7 @@ export type IpcNotification = IpcProgressNotification;
 export type RunHandoff = IpcCreationHandoff;
 export type { IpcMergeParams, IpcMergeReply };
 export type { IpcMergeRefusalCode } from "@afw/schemas";
+export type { SupervisorHandlerRequest, SupervisorReaderGrant } from "@afw/schemas";
 
 /**
  * Map validated IPC `merge` params onto the commit service's merge request (spec 7.3

@@ -756,6 +756,10 @@
           },
           "unevaluatedProperties": false
         },
+        "peerWorktreeRead": {
+          "$ref": "#/$defs/workerControls/properties/peerWorktree",
+          "description": "Peer checkout read denial and authorized readback when both workers opted in."
+        },
         "runStore": {
           "type": "object",
           "required": ["denial", "positiveControl"],

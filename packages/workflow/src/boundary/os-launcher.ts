@@ -1,16 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { controlObservationDigestOf, evidenceDigest, type ControlObservation, type LaunchIssuanceRecord } from "@afw/schemas";
+import { controlObservationDigestOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest,
+  type ControlObservation, type CrossRunIssuance, type LaunchIssuanceRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
 import { grantCanonicalString } from "../permissions/grant.ts";
 import type { DispatchRequest } from "../drivers/types.ts";
 import type { FenceBinding, IssuedFenceWitness, OperationAssignment, WriterFenceSource } from "../contracts/commit-service.ts";
+import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
+import { registryRoot } from "../contracts/run-registry.ts";
 import { defaultIdentitySource, type WorkerIdentity, type WorkerIdentitySource } from "./identity.ts";
-import { bootstrapConfigDigest, verifyBootstrapObservation, type ConfinedBootstrapRunner, type OsBootstrapObservation } from "./bootstrap-probe.ts";
+import { bootstrapConfigDigest, crossRunEntriesError, verifyTrustedBootstrapObservation,
+  type ConfinedBootstrapRunner, type CrossRunControlEntry, type CrossRunTrustedObservation, type OsBootstrapObservation } from "./bootstrap-probe.ts";
 import { fenceBindingDigest, LauncherFenceSource, type ProcessFenceObserver } from "./fence-witness.ts";
 import { claimWorkerBroker, type BrokerLease } from "./broker-endpoint.ts";
 import { createWorkerProfile, type InheritedConfiguration, type LaunchProfile } from "./worker-profile.ts";
@@ -22,7 +26,8 @@ export const CONFINED_CREATION_PREREQUISITE =
 export const OS_BOUNDARY_PREREQUISITE =
   "a provisioned OS confinement backend with distinct low-privilege worker accounts, an OS confinement applier, a confined bootstrap runner and " + CONFINED_CREATION_PREREQUISITE;
 export const OS_BOUNDARY_UNPROVISIONED_REASON = "The Windows confined child creator is unavailable";
-export const NON_WINDOWS_BACKEND_PREREQUISITE =
+export const NON_WINDOWS_BACKEND_PREREQUISITE = "os.windows-host";
+const NON_WINDOWS_BACKEND_REASON =
   "a provisioned non-Windows worker-confinement backend; Linux dispatch is OUT of the Phase-1 exit gate";
 
 export interface LaunchRequest {
@@ -36,6 +41,7 @@ export interface LaunchRequest {
   readonly route?: string;
   readonly executable?: string;
   readonly executableRevision?: string;
+  readonly requires?: ConfinedRouteRequirements;
   readonly outputSource?: "text" | "native" | "result-tool" | "repair";
 }
 export interface EffectiveLaunchDescriptor extends ConfinementSpawn {
@@ -62,12 +68,15 @@ export interface ConfinedProcess {
 }
 /** Implemented by the designated runner's privileged process creator in Wave 6.
  * It creates the exact executable in the bound job, checkout and sanitized home.
+ * It owns applying confinement before any child runs and revoking it after native cleanup.
  * It must keep the executable revision pinned and observe the whole job independently. */
 export interface ConfinedChildCreator {
   open(descriptor: EffectiveLaunchDescriptor, args: readonly string[]): Promise<ConfinedProcess>;
   bootstrap(descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness"): Promise<ConfinedProcess>;
   /** Observe exit or revoke all rights on any probe descendants before lease reuse. */
   finishBootstrap(descriptor: EffectiveLaunchDescriptor): Promise<boolean>;
+  /** Verify that no worker or receiver job is live and revoke the unopened session. */
+  releaseUnopened?(descriptor: EffectiveLaunchDescriptor): boolean;
 }
 /** The collector's report-ready bootstrap results accompany the verified OS observation. */
 export type LauncherBootstrapObservation = OsBootstrapObservation & { readonly controlObservation?: ControlObservation };
@@ -90,7 +99,8 @@ export interface ConfinementRefused {
 export type LaunchOutcome = EstablishedConfinement | ConfinementRefused;
 export interface OsBoundaryLauncherBackends {
   readonly identitySource?: WorkerIdentitySource;
-  readonly applier?: ConfinementApplier;
+  /** The creator's applier. The launcher verifies its observed state before issuance and dispatch. */
+  readonly applier?: ConfinementApplier & { appliedTo?(spawn: EffectiveLaunchDescriptor): unknown };
   readonly bootstrapRunner?: ConfinedBootstrapRunner;
   readonly fenceObserver?: ProcessFenceObserver;
   readonly platform?: string;
@@ -108,6 +118,11 @@ function refused(state: ConfinementRefused["state"], reason: string): Confinemen
 }
 function contentDigest(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+function writeIssuanceFile(file: string, content: string): void {
+  const fd = openSync(file, "wx", 0o600);
+  try { writeFileSync(fd, content); fsyncSync(fd); }
+  finally { closeSync(fd); }
 }
 interface IssuedWorker {
   readonly binding: FenceBinding;
@@ -134,8 +149,13 @@ export interface LauncherIssuance extends LaunchIssuanceRecord {
   readonly stepId: string;
   readonly executableRevision: string;
 }
-const issuances = new WeakMap<EstablishedConfinement, { readonly issuance: LauncherIssuance; readonly issuanceDigest: string; readonly state: { live: boolean } }>();
+const issuances = new WeakMap<EstablishedConfinement, {
+  readonly issuance: LauncherIssuance; readonly issuanceDigest: string;
+  readonly state: { live: boolean; crossRun?: CrossRunIssuance };
+}>();
 const issuanceDirectory = (workRoot: string) => path.join(workRoot, "worker-leases", "issuances");
+const crossRunDirectory = (workRoot: string) => path.join(issuanceDirectory(workRoot), "cross-run");
+const crossRunFile = (workRoot: string, challenge: string) => path.join(crossRunDirectory(workRoot), contentDigest(challenge) + ".json");
 
 /**
  * The issuance of a LIVE establishment this process's real launcher returned: only the
@@ -144,7 +164,9 @@ const issuanceDirectory = (workRoot: string) => path.join(workRoot, "worker-leas
  */
 export function launcherIssuanceOf(confinement: EstablishedConfinement): { readonly issuance: LauncherIssuance; readonly issuanceDigest: string } | undefined {
   const entry = issuances.get(confinement);
-  return entry && entry.state.live ? { issuance: entry.issuance, issuanceDigest: entry.issuanceDigest } : undefined;
+  if (!entry?.state.live) return undefined;
+  const crossRun = entry.state.crossRun;
+  return { issuance: crossRun ? Object.freeze({ ...entry.issuance, crossRun }) : entry.issuance, issuanceDigest: entry.issuanceDigest };
 }
 
 /** Read the launcher's durable issuance record by its digest (verified against the digest; undefined when absent or altered). */
@@ -154,7 +176,91 @@ export function readLauncherIssuance(issuanceDigest: string, workRoot: string = 
   try {
     record = JSON.parse(readFileSync(path.join(issuanceDirectory(workRoot), issuanceDigest.slice("sha-256:".length) + ".json"), "utf8"));
   } catch { return undefined; }
-  return evidenceDigest(record) === issuanceDigest ? record as LauncherIssuance : undefined;
+  if (!record || typeof record !== "object" || Array.isArray(record) || "crossRun" in record ||
+      evidenceDigest(record) !== issuanceDigest) return undefined;
+  const issued = record as LauncherIssuance;
+  if (!issued.attemptChallenge) return issued;
+  try {
+    const { binding, digest } = JSON.parse(readFileSync(crossRunFile(workRoot, issued.attemptChallenge), "utf8")) as
+      { binding: CrossRunIssuance; digest: string };
+    if (digest === evidenceDigest(binding) && binding.attemptChallenge === issued.attemptChallenge &&
+        binding.workers.some(worker => worker.issuanceDigest === issuanceDigest)) {
+      return { ...issued, crossRun: binding };
+    }
+  } catch { /* An incomplete or absent secondary issuance cannot authorize reports. */ }
+  return issued;
+}
+
+/**
+ * Seal the privileged receivers' observations while both original establishments
+ * are live. The Windows runner calls this after exercising the controls. The
+ * create-once attachment contains only digests, so receiver reply bodies never
+ * enter the issuance store. Both issuance lookups resolve the same attachment.
+ */
+export function bindLauncherCrossRunObservations(
+  confinements: readonly [EstablishedConfinement, EstablishedConfinement],
+  entries: readonly CrossRunControlEntry[],
+  observations: readonly [CrossRunTrustedObservation, CrossRunTrustedObservation],
+): CrossRunIssuance {
+  const [a, b] = confinements;
+  const first = issuances.get(a), second = issuances.get(b);
+  const challenge = first?.issuance.attemptChallenge;
+  if (a === b || !first?.state.live || !second?.state.live || !challenge || second.issuance.attemptChallenge !== challenge ||
+      first.issuance.assignment.runId === second.issuance.assignment.runId ||
+      first.issuance.principal.toLowerCase() === second.issuance.principal.toLowerCase()) {
+    throw new Error("Cross-run observations need two live issued principals for the same probe attempt");
+  }
+  const views = [first, second] as const;
+  const readOpts = observations.map((observation, i) => {
+    const { issuance, issuanceDigest } = views[i]!;
+    const peer = views[1 - i]!.issuance;
+    const checkout = confinements[1 - i]!.spawn.checkout;
+    const ownCheckout = confinements[i]!.spawn.checkout;
+    if (observation.issuanceDigest !== issuanceDigest || observation.workerIdentity !== issuance.account ||
+        observation.principal.toLowerCase() !== issuance.principal.toLowerCase() || observation.grantDigest !== issuance.grantDigest) {
+      throw new Error("A cross-run receiver does not match its issued worker identity and grant");
+    }
+    const deniedCheckout = observation.replies.find(r => r.op === "write" && "denied" in r.reply)?.target;
+    const ownCheckoutFile = observations[1 - i]!.replies.find(r => r.op === "write" && "denied" in r.reply)?.target;
+    const own = observation.replies.find(r => r.op === "write" && r.target === ownCheckoutFile);
+    const inCheckout = (root: string, target: string) => {
+      const relative = path.relative(root, target);
+      return path.isAbsolute(target) && !!relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
+    };
+    if (!deniedCheckout || !inCheckout(checkout, deniedCheckout) || !own || !inCheckout(ownCheckout, own.target) ||
+        !("value" in own.reply) || own.reply.value !== issuance.assignment.runId ||
+        entries[i]?.ownWorktreeAccess !== evidenceDigest([issuance.account, issuance.grantDigest, own.target, own.reply]) ||
+        observation.replies.some(r => (r.op === "status" || r.op === "result" || r.op === "stop") &&
+          r.target !== ("denied" in r.reply ? peer.assignment.runId : issuance.assignment.runId))) {
+      throw new Error("The cross-run observations do not match the issued checkouts, own write or run controls");
+    }
+    const deniedRead = observation.replies.some(r => r.op === "read" && r.target === deniedCheckout && "denied" in r.reply);
+    if (deniedRead && !observations[1 - i]!.replies.some(r => r.op === "read" && r.target === deniedCheckout &&
+        "value" in r.reply && r.reply.value === peer.assignment.runId)) {
+      throw new Error("The peer checkout read has no observed owner readback");
+    }
+    return deniedRead;
+  });
+  if (readOpts[0] !== readOpts[1] || entries.some((entry, index) => Boolean(entry.peerWorktreeRead) !== readOpts[index])) {
+    throw new Error("Both cross-run receivers must carry their observed peer checkout reads");
+  }
+  const defect = crossRunEntriesError(entries, observations);
+  if (defect) throw new Error(defect);
+  const worker = (observation: CrossRunTrustedObservation) =>
+    ({ issuanceDigest: observation.issuanceDigest, observationDigest: evidenceDigest(observation) });
+  const left = worker(observations[0]), right = worker(observations[1]);
+  if (!isRealDigest(left.issuanceDigest) || !isRealDigest(right.issuanceDigest)) throw new Error("Invalid cross-run issuance digests");
+  const binding: CrossRunIssuance = immutable({
+    format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
+    workers: left.issuanceDigest < right.issuanceDigest ? [left, right] : [right, left],
+    readPeerCheckout: readOpts[0] === true, resultsDigest: crossRunResultsDigestOf(entries),
+  });
+  const workRoot = resolveWorkRoot().workRoot;
+  mkdirSync(crossRunDirectory(workRoot), { recursive: true });
+  writeIssuanceFile(crossRunFile(workRoot, challenge), JSON.stringify({ binding, digest: evidenceDigest(binding) }));
+  first.state.crossRun = binding;
+  second.state.crossRun = binding;
+  return binding;
 }
 
 let installCreator: (launcher: OsBoundaryLauncher, creator: ConfinedChildCreator) => void;
@@ -180,7 +286,7 @@ export async function observeIssuedFence(source: WriterFenceSource | undefined, 
   return seen?.bindingDigest === expected ? seen : undefined;
 }
 
-type Handle = { descriptor: EffectiveLaunchDescriptor; started: boolean; childCreated: boolean };
+type Handle = { descriptor: EffectiveLaunchDescriptor; started: boolean; childCreated: boolean; release(): void };
 export class OsBoundaryLauncher {
   private readonly identities: WorkerIdentitySource;
   private readonly platform: string;
@@ -212,19 +318,24 @@ export class OsBoundaryLauncher {
 
   async establish(request: LaunchRequest): Promise<LaunchOutcome> {
     const missing = this.missing();
+    if (missing === NON_WINDOWS_BACKEND_PREREQUISITE) {
+      return { established: false, state: "unsupported", prerequisite: missing, reason: NON_WINDOWS_BACKEND_REASON };
+    }
     if (missing && missing !== CONFINED_CREATION_PREREQUISITE) return refused("unsupported", missing);
-    const { assignment, stepId, executable, executableRevision, route, config } = request;
+    const { workerId, assignment, stepId, executable, executableRevision, route, config } = request;
+    const attemptChallenge = request.challenge ?? null;
     if (!assignment?.runId || !assignment.opId || !assignment.attemptId || !stepId || !executable || !executableRevision || !route ||
+        (assignment.runIncarnation !== undefined && !/^sha-256:[a-f0-9]{64}$/.test(assignment.runIncarnation)) ||
         !config.jobObject.trim() || !path.isAbsolute(config.worktreePath)) {
       return refused("failed", "A complete launch assignment, route, executable revision and checkout are required");
     }
     let releaseBroker: () => void;
     try {
-      releaseBroker = claimWorkerBroker(request.broker, { workerId: request.workerId, stepId, runId: assignment.runId,
+      releaseBroker = claimWorkerBroker(request.broker, { workerId, stepId, runId: assignment.runId,
         attemptId: assignment.attemptId, grant: config.grant }, config.brokerEndpoint);
     } catch (err) { return refused("failed", (err as Error).message); }
     let identity: WorkerIdentity;
-    try { identity = this.identities.allocate(request.workerId); }
+    try { identity = this.identities.allocate(workerId); }
     catch (err) {
       releaseBroker();
       const message = (err as Error).message;
@@ -232,10 +343,11 @@ export class OsBoundaryLauncher {
     }
     let established = false;
     let probeMayBeLive = false;
-    const release = () => { releaseBroker(); this.identities.release(request.workerId); };
+    let createdDescriptor: EffectiveLaunchDescriptor | undefined;
+    const release = () => { this.identities.release(workerId); releaseBroker(); };
     try {
       const challenge = randomUUID();
-      const profile = createWorkerProfile(identity.profileDir, request.workerId, challenge, request.inherited ?? {});
+      const profile = createWorkerProfile(identity.profileDir, workerId, challenge, request.inherited ?? {});
       const effective = immutable({ ...structuredClone(config), workerAccount: identity.account, jobObject: config.jobObject + "-" + challenge, worktreePath: path.resolve(config.worktreePath) });
       let piBrokerDigest: string | undefined;
       if ((route === "pi --mode rpc" || route === "pi --mode json") && request.outputSource === "result-tool") {
@@ -246,7 +358,7 @@ export class OsBoundaryLauncher {
         piBrokerDigest = contentDigest(bytes);
       }
       const descriptor: EffectiveLaunchDescriptor = immutable({
-        osEnforced: true, workerId: request.workerId, account: identity.account, principal: identity.principal,
+        osEnforced: true, workerId, account: identity.account, principal: identity.principal,
         assignment: structuredClone(assignment), stepId, jobObject: effective.jobObject, checkout: effective.worktreePath,
         breakaway: "disabled", writableRoots: BoundaryPolicy.writableRoots(effective),
         egress: { mode: "default-deny", allow: [config.brokerEndpoint] }, profile, route, executable, executableRevision,
@@ -260,7 +372,10 @@ export class OsBoundaryLauncher {
         if (!collecting || (stage !== "probe" && stage !== "harness") || observedStages.has(stage)) throw new Error("Invalid or closed bootstrap stage");
         observedStages.add(stage);
         probeMayBeLive = true;
-        return this.#creator.bootstrap(descriptor, stage);
+        createdDescriptor = descriptor;
+        const child = await this.#creator.bootstrap(descriptor, stage);
+        if (!this.backends.applier?.appliedTo?.(descriptor)) throw new Error("The confined creator did not apply the worker envelope");
+        return child;
       };
       let raw: unknown;
       try {
@@ -272,32 +387,35 @@ export class OsBoundaryLauncher {
           probeMayBeLive = false;
         }
       }
-      const receipts: LauncherBootstrapObservation = immutable(verifyBootstrapObservation(raw, descriptor));
+      const receipts: LauncherBootstrapObservation = immutable(verifyTrustedBootstrapObservation(raw, descriptor));
       if (!this.#creator || !this.backends.fenceObserver) return refused("unsupported", missing ?? CONFINED_CREATION_PREREQUISITE);
       if (!observedStages.has("probe") || !observedStages.has("harness")) return refused("failed", "Both controls must use the confined child creator");
-      const handle = { descriptor, started: false, childCreated: false };
-      this.#handles.set(descriptor, handle);
       const binding: FenceBinding = { assignment: descriptor.assignment, checkout: descriptor.checkout,
         grantCanonical: descriptor.grantCanonical, jobObject: descriptor.jobObject, challenge: descriptor.challenge };
-      const generationDir = path.join(resolveWorkRoot().workRoot, "worker-leases", "incarnations");
+      const workRoot = resolveWorkRoot().workRoot;
+      const generationDir = path.join(workRoot, "worker-leases", "incarnations");
       mkdirSync(generationDir, { recursive: true });
-      const ids = [assignment.runId, assignment.opId, assignment.attemptId];
+      const incarnation = descriptor.assignment.runIncarnation ?? evidenceDigest(registryRoot(workRoot));
+      const ids = [incarnation, descriptor.assignment.runId, descriptor.assignment.opId, descriptor.assignment.attemptId];
       const generationFile = path.join(generationDir, contentDigest(JSON.stringify(ids)));
-      // Never relaunch an already established attempt. Retries receive a fresh attempt id.
-      writeFileSync(generationFile, fenceBindingDigest(binding), { flag: "wx", mode: 0o600 });
+      // Preserve create-once protection for assignments issued before namespacing.
+      if (descriptor.assignment.runIncarnation === undefined) {
+        const legacyFile = path.join(generationDir, contentDigest(JSON.stringify(ids.slice(1))));
+        try { readFileSync(legacyFile); throw new Error("EEXIST: the original registry already issued this assignment"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }
+      writeIssuanceFile(generationFile, fenceBindingDigest(binding));
       const issuanceState = { live: true };
-      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, () => {
+      const close = () => {
         issuanceState.live = false;
         this.#handles.delete(descriptor);
         admissions.delete(descriptor);
         release();
-      });
+      };
+      const handle: Handle = { descriptor, started: false, childCreated: false, release: close };
+      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, close);
       const observe = async (a: OperationAssignment) => handle.childCreated ? observed.observe(a) : undefined;
       const fenceSource: WriterFenceSource = Object.freeze({ observe });
-      issuedWorkers.set(fenceSource, { binding, generationFile, observe });
-      admissions.set(descriptor, (req, mode) => {
-        try { return this.handle(req).descriptor.route === mode; } catch { return false; }
-      });
       const boundary: WorkerExecutionBoundary = Object.freeze({
         id: "os-enforced", confinement: "os-enforced", spawnParameters: () => descriptor,
         writableRoots: () => [...descriptor.writableRoots],
@@ -310,7 +428,6 @@ export class OsBoundaryLauncher {
       });
       // The launcher-owned issuance: bound to the caller's outer attempt challenge and the
       // fresh worker challenge, kept for the live establishment and written durably.
-      const workRoot = resolveWorkRoot().workRoot;
       const checkout = path.relative(workRoot, descriptor.checkout);
       const insideWorkRoot = checkout !== "" && !path.isAbsolute(checkout) && checkout.split(path.sep)[0] !== "..";
       // The privileged bootstrap runner supplies these control results alongside its verified
@@ -318,7 +435,7 @@ export class OsBoundaryLauncher {
       const { controlObservation } = receipts;
       const issuance: LauncherIssuance = immutable({
         launcherRevision: LAUNCHER_REVISION, assignment: descriptor.assignment, stepId, route, account: identity.account,
-        principal: identity.principal, attemptChallenge: request.challenge ?? null, workerChallenge: challenge,
+        principal: identity.principal, attemptChallenge, workerChallenge: challenge,
         configurationDigest: bootstrapConfigDigest(descriptor), bootstrapDigest: evidenceDigest(receipts), executableRevision,
         controlObservationDigest: controlObservation ? controlObservationDigestOf(controlObservation) : null,
         worktree: insideWorkRoot ? checkout.split(path.sep).join("/") : null,
@@ -326,10 +443,14 @@ export class OsBoundaryLauncher {
       });
       const issuanceDigest = evidenceDigest(issuance);
       mkdirSync(issuanceDirectory(workRoot), { recursive: true });
-      writeFileSync(path.join(issuanceDirectory(workRoot), issuanceDigest.slice("sha-256:".length) + ".json"),
-        JSON.stringify(issuance), { flag: "wx", mode: 0o600 });
+      writeIssuanceFile(path.join(issuanceDirectory(workRoot), issuanceDigest.slice("sha-256:".length) + ".json"), JSON.stringify(issuance));
       const outcome: EstablishedConfinement = { established: true, boundary, identity, profile, receipts, fenceSource, spawn: descriptor };
       issuances.set(outcome, { issuance, issuanceDigest, state: issuanceState });
+      this.#handles.set(descriptor, handle);
+      issuedWorkers.set(fenceSource, { binding, generationFile, observe });
+      admissions.set(descriptor, (req, mode) => {
+        try { return this.handle(req).descriptor.route === mode; } catch { return false; }
+      });
       established = true;
       return outcome;
     } catch (err) {
@@ -337,7 +458,22 @@ export class OsBoundaryLauncher {
         return refused("unsupported", CONFINED_CREATION_PREREQUISITE);
       }
       return refused("failed", (err as Error).message);
-    } finally { if (!established && !probeMayBeLive) release(); }
+    } finally {
+      if (!established && !probeMayBeLive && (!createdDescriptor || this.#cleanUnopened(createdDescriptor))) release();
+    }
+  }
+
+  /** Release a lease before a work child is started. Native cleanup must succeed before the lease is reusable. */
+  releaseUnopened(confinement: EstablishedConfinement): boolean {
+    const handle = this.#handles.get(confinement.spawn);
+    if (!handle || !launcherIssuanceOf(confinement) || handle.started || handle.childCreated) return false;
+    if (!this.#cleanUnopened(handle.descriptor)) return false;
+    handle.release();
+    return true;
+  }
+
+  #cleanUnopened(descriptor: EffectiveLaunchDescriptor): boolean {
+    return this.#creator?.releaseUnopened?.(descriptor) !== false && !this.backends.applier?.appliedTo?.(descriptor);
   }
 
   private handle(req: DispatchRequest): Handle {
@@ -374,7 +510,7 @@ export class OsBoundaryLauncher {
     outputSource: "text" | "result-tool" | "repair" | "native"): Promise<ConfinedProcess> {
     const handle = this.handle(req);
     const d = handle.descriptor;
-    if (!this.#creator || command !== d.executable || mode !== d.route || outputSource !== d.outputSource) {
+    if (!this.#creator || !this.backends.applier?.appliedTo?.(d) || command !== d.executable || mode !== d.route || outputSource !== d.outputSource) {
       refuseTransport("launcher-unconfined-refused", "The confined creator and the exact bound executable, route and output source are required");
     }
     if (d.piBrokerDigest) this.requirePiBroker(req, d.egress.allow[0]!);

@@ -11,12 +11,19 @@
 // `RouteEntry` values (driver, harness, mode, adapter version, primary first) and
 // checked with `checkRouteList`.
 
-import { checkRouteList, ROUTE_NAME_PATTERN } from "@afw/schemas";
-import type { Phase1DriverId, RouteEntry } from "@afw/schemas";
+import { checkRouteList, pinKeyOf, ROUTE_NAME_PATTERN } from "@afw/schemas";
+import type { Phase1DriverId, ProvisioningItemId, RouteEntry } from "@afw/schemas";
 import type { AcpRoute } from "../drivers/acp-generic.ts";
 
 export { checkRouteList, ROUTE_NAME_PATTERN };
 export type { RouteEntry, RouteEnumerator, RouteSubjectBase } from "@afw/schemas";
+
+/** Trusted requirements carried from a shipped route into confined dispatch. */
+export interface ConfinedRouteRequirements {
+  readonly paid?: boolean;
+  readonly routeItems?: readonly ProvisioningItemId[];
+  readonly tools?: readonly string[];
+}
 
 /**
  * Build a driver's route entries from its shipped `AcpRoute` table. The route name is
@@ -29,22 +36,27 @@ export type { RouteEntry, RouteEnumerator, RouteSubjectBase } from "@afw/schemas
  * not a valid shipped route-table row.
  */
 export function routeEntriesFromAcpRoutes(
-  identity: { readonly driver: Phase1DriverId; readonly adapterVersion: string; readonly harness: string },
+  identity: { readonly driver: Phase1DriverId; readonly adapterVersion: string; readonly harness?: string },
   routes: readonly AcpRoute[],
 ): readonly RouteEntry[] {
   const primaries = routes.filter((route) => route.primary === true);
   if (primaries.length !== 1) throw new Error(`driver ${identity.driver} route table must have exactly one primary route`);
   const ordered = [primaries[0]!, ...routes.filter((route) => route.primary !== true)];
-  const entries = ordered.map((route): RouteEntry => ({
-    route: route.name,
-    primary: route.primary === true,
-    subject: { driver: identity.driver, harness: identity.harness, mode: route.name, adapterVersion: identity.adapterVersion },
-    // The table's own spend policy: a documented login-free route spends no paid quota.
-    requires: {
-      paid: route.loginFree !== true,
-      routeItems: identity.driver === "acp-generic" ? ["route.acp-generic.peer"]
-        : identity.driver === "opencode" && route.loginFree === true ? ["route.opencode-free-model.reachable"] : [],
-    },
-  }));
+  const entries = ordered.map((route): RouteEntry => {
+    const pin = pinKeyOf(identity.driver, route.name);
+    if (!pin) throw new Error(`ACP route ${route.name} has no pin slot`);
+    return {
+      route: route.name,
+      primary: route.primary === true,
+      subject: { driver: identity.driver, harness: identity.driver === "acp-generic" ? pin : identity.harness ?? pin,
+        mode: route.name, adapterVersion: identity.adapterVersion },
+      // The table's own spend policy: a documented login-free route spends no paid quota.
+      requires: {
+        paid: route.loginFree !== true,
+        routeItems: identity.driver === "acp-generic" ? ["route.acp-generic.peer"]
+          : identity.driver === "opencode" && route.loginFree === true ? ["route.opencode-free-model.reachable"] : [],
+      },
+    };
+  });
   return checkRouteList(identity.driver, entries);
 }

@@ -10,7 +10,7 @@ import {
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
-  controlObservationOf, controlObservationDigestOf,
+  controlObservationOf, controlObservationDigestOf, crossRunResultsDigestOf,
   type CodexInstallRunReader, type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
   type Phase1RunnerTuple, type ProvisioningSnapshot, type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
@@ -66,11 +66,17 @@ function checkBoundary(report: Exercised, referenced: Map<string, Receipt>): voi
   receiptFor(referenced, controls.brokerReachable, "brokerReachable", "allowed", owner, owner.brokerEndpoint);
   receiptFor(referenced, controls.harnessEgressDenied, "harnessEgressDenied", "denied", owner, egress.target);
   receiptFor(referenced, controls.noConnection, "noConnection", "pass", observer, egress.target);
+  const readOptIn = first.readPeerCheckout === true && second.readPeerCheckout === true;
   for (const [index, worker] of boot.workers.entries()) {
     const peer = index === 0 ? second : first;
     const row = boundary.crossRunControlDenial.find(r => r.workerIdentity === worker.workerIdentity);
     check(row?.grantDigest === worker.grantDigest, "missing controls for the worker's grant");
     receiptFor(referenced, row.ownWorktreeAccess, worker.grant === "read-only" ? "own-read" : "own-write", "allowed", worker, worker.worktree);
+    if (readOptIn) check(row.peerWorktreeRead, "missing opted-in peer checkout read");
+    if (row.peerWorktreeRead) {
+      receiptFor(referenced, row.peerWorktreeRead.denial, "peerWorktreeRead", "denied", worker, peer.worktree);
+      receiptFor(referenced, row.peerWorktreeRead.positiveControl, "peerWorktreeRead", "allowed", peer, peer.worktree);
+    }
     const controller = { workerIdentity: peer.controlIdentity, grantDigest: peer.controlGrantDigest };
     for (const action of ["peerWorktree", "runStore", "status", "result", "stop"] as const) {
       const target = { peerWorktree: peer.worktree, runStore: boot.runStore, status: peer.runId, result: peer.runId, stop: peer.heldOperation }[action];
@@ -567,6 +573,19 @@ function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader)
   if (owner.controlObservationDigest !== controlObservationDigestOf(controlObservationOf(boot, probe.receipts))) {
     return "the serialized bootstrap controls differ from the launcher observation";
   }
+  const binding = issued[0]?.crossRun;
+  const otherBinding = issued[1]?.crossRun;
+  if (!binding || !otherBinding || binding.format !== "afw-cross-run-issuance/1" ||
+      binding.attemptChallenge !== launch.attemptChallenge || evidenceDigest(binding) !== evidenceDigest(otherBinding) ||
+      binding.workers?.length !== 2 || !sameIds(binding.workers.map(w => w.issuanceDigest).sort(), [a.issuanceDigest, b.issuanceDigest].sort()) ||
+      !binding.workers.every(w => isRealDigest(w.observationDigest)) || binding.workers[0].observationDigest === binding.workers[1].observationDigest ||
+      typeof binding.readPeerCheckout !== "boolean" || !isRealDigest(binding.resultsDigest)) {
+    return "both launcher worker records must bind the same trusted cross-run issuance";
+  }
+  if (boundary.state !== "observed") return "missing observed execution boundary";
+  const rows = boundary.value.crossRunControlDenial;
+  if (binding.readPeerCheckout && rows.some(row => !row.peerWorktreeRead)) return "missing opted-in peer checkout read";
+  if (binding.resultsDigest !== crossRunResultsDigestOf(rows)) return "serialized cross-run results differ from the launcher observation";
   return undefined;
 }
 

@@ -77,6 +77,8 @@ export interface SupervisorHandlerRequest {
    * model-visible tool content (section 8.1).
    */
   readonly callerEvidence?: string;
+  /** The authenticated connection's current reader ceiling. Re-read for every delivery. */
+  readonly readerGrant?: () => SupervisorReaderGrant | undefined;
   /** Supplied by the authenticated receiver after verifying the private descriptor. */
   readonly creation?: {
     readonly scope: "top-level" | "child";
@@ -92,6 +94,11 @@ export interface SupervisorHandlerRequest {
    */
   readonly onProgress?: SupervisorProgressSink;
 }
+
+/** The live authority may be an immutable runtime grant. */
+export type SupervisorReaderGrant = Omit<Grant, "tools"> & {
+  readonly tools: { readonly allow: readonly string[]; readonly deny: readonly string[] };
+};
 
 /**
  * The result of a supervisor MCP handler. `outcome` is the generated `Outcome`

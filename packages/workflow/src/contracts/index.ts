@@ -29,11 +29,11 @@ export type {
 } from "./broker.ts";
 
 // The journal-writer/reader seam.
-export type { JournalWriter, JournalReader, JournalEntry } from "./journal-writer.ts";
+export type { GroupOutcome, JournalWriter, JournalReader, JournalEntry } from "./journal-writer.ts";
 
 // The cross-run admission authority.
 export type {
-  AdmissionAuthority,
+  AdmissionAuthority, BudgetAuthority,
   AdmissionRequest,
   AdmissionDecision,
   AdmissionRefusal,
@@ -42,10 +42,12 @@ export type {
 } from "./admission.ts";
 
 // The supervisor-owned commit service and writer verification.
+export { readOnlyLaunchAssignment } from "./commit-service.ts";
 export type {
   CommitService,
   WriterVerification,
   OperationAssignment,
+  ReadOnlyLaunchAssignmentInput, MergeJournal,
   PermittedChange,
   ChangeKind,
   CheckerIdentity,
@@ -73,10 +75,11 @@ export {
   observeCrossModelReply,
 } from "./model-family.ts";
 // The attempt-bound probe handoff (production side → exercising side).
-export { bindProbeAttemptDispatch, probeHandoffDigest, launcherIssuedSpawn, isVerifiedProbeAttempt, verifyProbeAttempt, probeLaunchBindingOf } from "./probe-handoff.ts";
+export { bindProbeAttemptDispatch, probeHandoffDigest, launcherIssuedSpawn, isVerifiedProbeAttempt, verifyProbeAttempt, probeLaunchBindingOf, probeWorkerPair } from "./probe-handoff.ts";
 // The launcher-owned issuance check (the real launcher's records; finalize reads the durable ones).
-export { launcherIssuanceOf, readLauncherIssuance } from "../boundary/os-launcher.ts";
+export { bindLauncherCrossRunObservations, launcherIssuanceOf, readLauncherIssuance } from "../boundary/os-launcher.ts";
 export type { LauncherIssuance } from "../boundary/os-launcher.ts";
+export type { CrossRunTrustedObservation } from "../boundary/bootstrap-probe.ts";
 export type {
   ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
   ProbeHandoffVerdict, IssuanceView, IssuanceOf,
@@ -84,7 +87,7 @@ export type {
 
 // GATE-2 route enumeration: the builder from the shipped `AcpRoute` table shape.
 export { routeEntriesFromAcpRoutes, checkRouteList, ROUTE_NAME_PATTERN } from "./route-enumeration.ts";
-export type { RouteEntry, RouteEnumerator, RouteSubjectBase } from "./route-enumeration.ts";
+export type { ConfinedRouteRequirements, RouteEntry, RouteEnumerator, RouteSubjectBase } from "./route-enumeration.ts";
 
 export type {
   ModelFamily,
@@ -115,6 +118,7 @@ export type {
   IpcEndpointInfo,
   RunHandoff,
   PrivateControlChannel,
+  SupervisorHandlerRequest, SupervisorReaderGrant,
 } from "./ipc.ts";
 
 // The on-disk run registry.

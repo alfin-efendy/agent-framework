@@ -114,20 +114,24 @@ export class SharedAdmissionAuthority implements AdmissionAuthority {
     if (!op.released) this.record({ kind: "release", runId: binding.runId, opId: binding.opId, treeId: op.treeId, amount: op.held });
   }
 
-  private read(metric: "spent" | "remaining") {
+  private read(metric: "spent" | "remaining", runId?: string) {
+    if (runId !== undefined && this.options.resolveRun(runId).identity !== this.options.identity) {
+      throw new Error("Run outside admission authority");
+    }
+    const reading = { kind: "read" as const, metric, ...(runId !== undefined && { runId }) };
     const fault = this.state.fault;
     if (fault) {
-      this.record({ kind: "read", metric, fault });
+      this.record({ ...reading, fault });
       throw new Error(fault);
     }
     const value = metric === "spent" ? this.state.used : this.state.balance;
-    if (metric === "remaining" && this.options.total === null) this.record({ kind: "read", metric, unbounded: true });
-    else this.record({ kind: "read", metric, value });
+    if (metric === "remaining" && this.options.total === null) this.record({ ...reading, metric, unbounded: true });
+    else this.record({ ...reading, value });
     return value;
   }
 
-  spent() { return this.read("spent"); }
-  remaining() { return this.read("remaining"); }
+  spent(runId?: string) { return this.read("spent", runId); }
+  remaining(runId?: string) { return this.read("remaining", runId); }
   cachedToLive(generation: string) {
     if (!generation?.trim()) throw new Error("Missing replay generation");
     if (!this.state.liveGenerations.has(generation)) this.record({ kind: "cached-to-live", generation });

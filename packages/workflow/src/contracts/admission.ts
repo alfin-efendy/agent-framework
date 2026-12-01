@@ -42,7 +42,14 @@ export interface CapOverrun extends BudgetOperation {
 type WithoutOrder<T> = T extends BudgetObservation ? Omit<T, "order"> : never;
 export type BudgetEvent = WithoutOrder<BudgetObservation>;
 
-export interface AdmissionAuthority {
+/** Run-bound script reads journal the run that observed the shared budget. */
+export interface BudgetAuthority {
+  spent(runId?: string): number;
+  /** Script-visible balance, excluding spent only. Holds are deducted at admission. */
+  remaining(runId?: string): number;
+}
+
+export interface AdmissionAuthority extends BudgetAuthority {
   readonly mode: BudgetMode;
   /** Commits both the per-tree agent slot and the turn token hold in one record. */
   admit(req: AdmissionRequest): AdmissionDecision;
@@ -53,9 +60,6 @@ export interface AdmissionAuthority {
   reconcile(evidence: unknown): CapOverrun | void;
   /** Called after the worker's terminal usage is accounted, or after confirmed fencing. */
   release(op: BudgetOperation): void;
-  spent(): number;
-  /** Script-visible balance, excluding spent only. Holds are deducted at admission. */
-  remaining(): number;
 }
 
 /** Durable operations on a single named turn or standalone tree, owned by one receiver. */
