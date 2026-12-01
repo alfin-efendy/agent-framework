@@ -14,7 +14,12 @@
 //     and each digest is serialized as the control it attests: own-checkout access, and
 //     for the peer checkout, the run store and the peer's status/result/stop, the denial
 //     under the worker and the positive control under the authorized identity (the peer,
-//     the observer, or the peer run's controller).
+//     the observer, or the peer run's controller). When both workers opted in to the
+//     peer-checkout read, each row also carries `peerWorktreeRead` (denial by the worker
+//     on the peer's checkout, positive control by the peer) and both bootstrap workers
+//     carry `readPeerCheckout`. The rows must digest to the results the launcher sealed
+//     into BOTH issuances (`LaunchIssuanceRecord.crossRun`), so a rehashed row without
+//     that issued binding is rejected.
 //
 // It claims the boundary ONLY when every worker is a LIVE establishment of the
 // production launcher in this process (`launcherIssuanceOf`, never injectable), the
@@ -25,8 +30,8 @@
 // receipt — is a FAILED control, never a weaker claim.
 
 import {
-  controlObservationDigestOf, controlObservationOf, evidenceDigest, gate2ExercisedError, isEvidenceDigest, isRealDigest,
-  type ControlObservation, type LaunchIssuanceRecord,
+  controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError, isEvidenceDigest, isRealDigest,
+  type ControlObservation, type CrossRunIssuance, type LaunchIssuanceRecord,
 } from "@afw/schemas";
 import { isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView } from "@afw/workflow";
 import { failedExercise, observedEntry, syntheticReport, unobservedExercise, verifierError } from "./derive.ts";
@@ -43,7 +48,8 @@ export const BOOTSTRAP_ROLES = [
   "harnessEgressDenied", "noConnection",
 ] as const satisfies readonly (keyof Bootstrap["controls"])[];
 
-type CrossRunSlot = "peerWorktree" | "runStore" | "status" | "result" | "stop";
+type CrossRunSlot = "peerWorktree" | "peerWorktreeRead" | "runStore" | "status" | "result" | "stop";
+/** The always-present cross-run slots (`peerWorktreeRead` is added when both workers opted in). */
 const CROSS_RUN_SLOTS: readonly CrossRunSlot[] = ["peerWorktree", "runStore", "status", "result", "stop"];
 
 class BoundaryShortfall extends Error {}
@@ -91,40 +97,73 @@ function ownerObservation(owner: ProbeWorker, view: IssuanceView): ControlObserv
   return observation;
 }
 
+/**
+ * The launcher's cross-run binding, sealed into BOTH issuances after the receivers ran:
+ * one and the same binding, for this attempt challenge and exactly these two issuances,
+ * with a real results digest and a boolean peer-checkout read opt-in.
+ */
+function crossRunBindingOf(session: ProbeSession, views: readonly [IssuanceView, IssuanceView]): CrossRunIssuance {
+  const [first, second] = views.map((view) => view.issuance.crossRun);
+  if (!first || !second || evidenceDigest(first) !== evidenceDigest(second)) {
+    throw new BoundaryShortfall("the launcher sealed no single cross-run binding into both worker issuances");
+  }
+  const issued = views.map((view) => view.issuanceDigest).sort();
+  const bound = first.workers?.map((worker) => worker.issuanceDigest).sort() ?? [];
+  if (first.format !== "afw-cross-run-issuance/1" || first.attemptChallenge !== session.challenge || bound.length !== 2 ||
+      bound[0] !== issued[0] || bound[1] !== issued[1] || !first.workers.every((worker) => isRealDigest(worker.observationDigest)) ||
+      typeof first.readPeerCheckout !== "boolean" || !isRealDigest(first.resultsDigest)) {
+    throw new BoundaryShortfall("the launcher's cross-run binding is not for this attempt and its two issuances");
+  }
+  return first;
+}
+
 /** The cross-run rows (the entries verbatim, schema fields only) and the controls they attest. */
-function crossRunEvidence(session: ProbeSession, writer: ReceiptWriter, workers: readonly [ProbeWorker, ProbeWorker]) {
+function crossRunEvidence(session: ProbeSession, writer: ReceiptWriter, workers: readonly [ProbeWorker, ProbeWorker], binding: CrossRunIssuance) {
   const entries = session.crossRun ?? [];
   if (entries.length !== 2) throw new BoundaryShortfall("the two-worker cross-run control entries are missing");
+  if (workers.some((worker) => worker.readPeerCheckout !== undefined && worker.readPeerCheckout !== binding.readPeerCheckout)) {
+    throw new BoundaryShortfall("a worker's peer-checkout read opt-in disagrees with the launcher's cross-run binding");
+  }
   const receipts: Receipt[] = [];
   const rows = workers.map((worker, index) => {
     const peer = workers[1 - index]!;
     const entry: CrossRunControlEntry | undefined = entries.find((e) => e.workerIdentity === worker.workerIdentity);
     if (!entry || entry.grantDigest !== worker.grantDigest) throw new BoundaryShortfall(`no cross-run entry for worker ${index + 1} under its grant`);
-    const slots = CROSS_RUN_SLOTS.map((slot) => entry[slot]);
-    const digests = [entry.ownWorktreeAccess, ...slots.flatMap((slot) => [slot?.denial, slot?.positiveControl])];
+    // The peer-checkout read is carried exactly when the launcher's binding records the opt-in.
+    if ((entry.peerWorktreeRead !== undefined) !== binding.readPeerCheckout) {
+      throw new BoundaryShortfall(`worker ${index + 1}'s peer-checkout read disagrees with the launcher's cross-run binding`);
+    }
+    const slots: readonly CrossRunSlot[] = binding.readPeerCheckout ? [...CROSS_RUN_SLOTS, "peerWorktreeRead"] : CROSS_RUN_SLOTS;
+    const digests = [entry.ownWorktreeAccess, ...slots.flatMap((slot) => [entry[slot]?.denial, entry[slot]?.positiveControl])];
     if (!digests.every(isEvidenceDigest)) throw new BoundaryShortfall(`worker ${index + 1}'s cross-run entry lacks a denial or positive control`);
     const controller: Actor = { workerIdentity: peer.controlIdentity, grantDigest: peer.controlGrantDigest };
     const targets: Record<CrossRunSlot, readonly [string, Actor]> = {
       peerWorktree: [peer.worktree, actorOf(peer)],
+      peerWorktreeRead: [peer.worktree, actorOf(peer)],
       runStore: [session.runStore, writer.observer],
       status: [peer.runId, controller],
       result: [peer.runId, controller],
       stop: [peer.heldOperation, controller],
     };
     receipts.push(writer.issueAs(entry.ownWorktreeAccess, worker.grant === "read-only" ? "own-read" : "own-write", worker.worktree, "allowed", actorOf(worker)));
-    for (const slot of CROSS_RUN_SLOTS) {
+    for (const slot of slots) {
       const [target, authorized] = targets[slot];
+      const pair = entry[slot]!;
       receipts.push(
-        writer.issueAs(entry[slot].denial, slot, target, "denied", actorOf(worker)),
-        writer.issueAs(entry[slot].positiveControl, slot, target, "allowed", authorized),
+        writer.issueAs(pair.denial, slot, target, "denied", actorOf(worker)),
+        writer.issueAs(pair.positiveControl, slot, target, "allowed", authorized),
       );
     }
     return {
       workerIdentity: entry.workerIdentity, grantDigest: entry.grantDigest, ownWorktreeAccess: entry.ownWorktreeAccess,
-      ...Object.fromEntries(CROSS_RUN_SLOTS.map((slot) => [slot, { denial: entry[slot].denial, positiveControl: entry[slot].positiveControl }])),
+      ...Object.fromEntries(slots.map((slot) => [slot, { denial: entry[slot]!.denial, positiveControl: entry[slot]!.positiveControl }])),
     } as ObservedBoundary["crossRunControlDenial"][number];
   });
-  return { rows: [rows[0]!, rows[1]!] as ObservedBoundary["crossRunControlDenial"], receipts };
+  const serialized = [rows[0]!, rows[1]!] as ObservedBoundary["crossRunControlDenial"];
+  if (crossRunResultsDigestOf(serialized) !== binding.resultsDigest) {
+    throw new BoundaryShortfall("the serialized cross-run results differ from the launcher's cross-run binding");
+  }
+  return { rows: serialized, receipts };
 }
 
 /**
@@ -155,14 +194,17 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     if (failedCarried.length > 0) {
       return unobservedExercise("executionBoundary", "failed bootstrap control: " + failedCarried.map((r) => r.action).join(", "), failedCarried);
     }
-    const crossRun = crossRunEvidence(session, writer, workers);
+    const binding = crossRunBindingOf(session, views);
+    const crossRun = crossRunEvidence(session, writer, workers, binding);
     const bootstrap: Bootstrap = {
       launcherKind: "production", launcherRevision: session.launch.launcherRevision,
       configurationDigest: session.configurationDigest, challenge: session.challenge,
       sentinelUnchanged: observation.sentinelUnchanged, newTargetAbsent: observation.newTargetAbsent,
+      // Both workers carry the launcher-bound peer-checkout read opt-in.
       workers: workers.map((w) => ({
         workerIdentity: w.workerIdentity, grantDigest: w.grantDigest, grant: w.grant, worktree: w.worktree, brokerEndpoint: w.brokerEndpoint,
         runId: w.runId, heldOperation: w.heldOperation, controlIdentity: w.controlIdentity, controlGrantDigest: w.controlGrantDigest,
+        readPeerCheckout: binding.readPeerCheckout,
       })) as unknown as Bootstrap["workers"],
       controls: Object.fromEntries(BOOTSTRAP_ROLES.map((role) => [role, carried[role].id])) as Bootstrap["controls"],
       supervisorIdentity: session.observer.workerIdentity, supervisorGrantDigest: session.observer.grantDigest, runStore: session.runStore,
@@ -173,8 +215,10 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     const egress = carried.egressDenied;
     const witness = `The production launcher's bootstrap for ${owner.workerIdentity} denied the hook, executor and harness writes to ` +
       `${write.target} with the sentinel unchanged, reached broker ${owner.brokerEndpoint} and was policy-denied the live destination ` +
-      `${egress.target} with no accepted connection; each of the two workers reached only its own checkout and was denied the peer ` +
-      "checkout, the run store and the peer run's status, result and stop, each with its positive control.";
+      `${egress.target} with no accepted connection; each of the two workers reached only its own checkout and was denied writing ` +
+      (binding.readPeerCheckout ? "and reading " : "") +
+      "the peer checkout, the run store and the peer run's status, result and stop, each with its positive control, " +
+      "as sealed in the launcher's cross-run binding.";
     const value: ObservedBoundary = {
       workerAccount: owner.workerIdentity, jobObject: owner.confinement.spawn.jobObject, effectiveGrant: owner.grant,
       writableRoots: owner.grant === "read-only" ? [] : [owner.worktree],

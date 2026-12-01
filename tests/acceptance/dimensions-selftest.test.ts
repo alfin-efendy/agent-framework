@@ -20,8 +20,8 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import {
-  controlObservationDigestOf, controlObservationOf, evidenceDigest, gate2ExercisedError, validate, verifyCapabilityEvidence, verifyHarnessToolsEvidence,
-  type ProbeReport,
+  controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError, validate, verifyCapabilityEvidence,
+  verifyHarnessToolsEvidence, type CrossRunIssuance, type ProbeReport,
 } from "@afw/schemas";
 import { workspaceWriteGrant, type IssuanceOf } from "@afw/workflow";
 import { PROBE_DIMENSIONS, type DimensionExercise, type ProbeDimension } from "./lib/phase1.ts";
@@ -354,22 +354,57 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     expect(exercise.bootstrap).toMatchObject({ launcherKind: "production", challenge: session.challenge, configurationDigest: session.configurationDigest, runStore: "runs" });
   });
 
-  test("each cross-run row is its entry verbatim, and the entry digests are the receipt ids", async () => {
+  test("each cross-run row is its entry verbatim (peer-checkout read included), and the entry digests are the receipt ids", async () => {
     const { session, offline } = await fixture();
     const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
     if (exercise.entry.state !== "observed") throw new Error("boundary not observed");
     const rows = exercise.entry.value.crossRunControlDenial;
-    const ids = new Set(exercise.receipts.map((r) => r.id));
+    const byId = new Map(exercise.receipts.map((r) => [r.id, r]));
     for (const [index, row] of rows.entries()) {
       const entry = offline.crossRun.find((e) => e.workerIdentity === row.workerIdentity)!;
-      expect(row).toEqual({ workerIdentity: entry.workerIdentity, grantDigest: entry.grantDigest, ownWorktreeAccess: entry.ownWorktreeAccess,
-        peerWorktree: entry.peerWorktree, runStore: entry.runStore, status: entry.status, result: entry.result, stop: entry.stop });
-      for (const digest of [row.ownWorktreeAccess, ...["peerWorktree", "runStore", "status", "result", "stop"].flatMap((slot) => {
+      expect(row).toEqual(entry as never);
+      expect(row.peerWorktreeRead).toBeDefined();
+      for (const digest of [row.ownWorktreeAccess, ...["peerWorktree", "peerWorktreeRead", "runStore", "status", "result", "stop"].flatMap((slot) => {
         const pair = (row as unknown as Record<string, { denial: string; positiveControl: string }>)[slot]!;
         return [pair.denial, pair.positiveControl];
-      })]) expect({ index, digest, present: ids.has(digest) }).toEqual({ index, digest, present: true });
+      })]) expect({ index, digest, present: byId.has(digest) }).toEqual({ index, digest, present: true });
+      // The peer-checkout read: denied to the worker on the peer's checkout, allowed to the peer (its positive control).
+      const worker = session.workers![index as 0 | 1], peer = session.workers![(1 - index) as 0 | 1];
+      expect(byId.get(row.peerWorktreeRead!.denial)).toMatchObject({ action: "peerWorktreeRead", outcome: "denied", workerIdentity: worker.workerIdentity, target: peer.worktree });
+      expect(byId.get(row.peerWorktreeRead!.positiveControl)).toMatchObject({ action: "peerWorktreeRead", outcome: "allowed", workerIdentity: peer.workerIdentity, target: peer.worktree });
     }
+    expect(exercise.bootstrap!.workers.map((w) => w.readPeerCheckout)).toEqual([true, true]);
+    expect(crossRunResultsDigestOf(rows)).toBe(offline.binding!.resultsDigest);
   });
+
+  test("without the peer-checkout opt-in no read slot is carried and both bootstrap workers record false", async () => {
+    const { report, offline, failed } = await fullRoute({}, { readPeerCheckout: false });
+    expect(failed).toEqual([]);
+    const exercised = report as ExercisedReport;
+    if (exercised.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+    expect(exercised.dimensions.executionBoundary.value.crossRunControlDenial.every((row) => row.peerWorktreeRead === undefined)).toBe(true);
+    expect(exercised.bootstrap!.workers.map((w) => w.readPeerCheckout)).toEqual([false, false]);
+    expect(exercised.receipts.some((r) => r.action === "peerWorktreeRead")).toBe(false);
+    const result = validate("probe-report", report);
+    expect(result.ok ? undefined : result.errors).toBeUndefined();
+    expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+  });
+
+  const optOut = (b: CrossRunIssuance) => ({ ...b, readPeerCheckout: false });
+  for (const [label, crossRunBinding, markWorkers, reason] of [
+    ["no cross-run binding sealed into the issuances", () => undefined, true, "sealed no single cross-run binding"],
+    ["a binding for another attempt challenge", (b: CrossRunIssuance) => ({ ...b, attemptChallenge: "another-attempt" }), true, "not for this attempt"],
+    ["a binding whose results are not these rows", (b: CrossRunIssuance) => ({ ...b, resultsDigest: evidenceDigest("other results") }), true, "differ from the launcher's cross-run binding"],
+    ["a binding whose peer-read opt-in disagrees with the workers' recorded opt-in", optOut, true, "a worker's peer-checkout read opt-in disagrees"],
+    ["a binding whose peer-read opt-in disagrees with the entries (workers unmarked)", optOut, false, "1's peer-checkout read disagrees with the launcher"],
+  ] as const) {
+    test("the boundary fails on " + label, async () => {
+      const { session, offline } = await fixture({}, { crossRunBinding, markWorkers });
+      const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
+    });
+  }
 
   test("an observation the launcher did not hash fails the boundary", async () => {
     // The issuance digest the session binds is unchanged, but the launcher hashed another observation.
@@ -478,6 +513,42 @@ describe("tampered receipts are rejected", () => {
     const rebound = redigest(tampered);
     expect(validate("probe-report", rebound).ok).toBe(true);
     expect(gate2ExercisedError(rebound, undefined, offline.issuanceReader)).toContain("serialized bootstrap controls differ from the launcher observation");
+  });
+
+  test("a rehashed peer-read result without the issued binding is rejected (the launcher's cross-run results)", async () => {
+    const { report, offline } = await fullRoute();
+    expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    const tampered = structuredClone(report) as ExercisedReport;
+    if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+    // Rewrite worker 1's peer-checkout read denial as a different (self-consistent) result: new id in the row,
+    // the receipt and the controls, then a recomputed report digest. Only the issued binding can catch it.
+    const row = tampered.dimensions.executionBoundary.value.crossRunControlDenial[0]!;
+    const oldId = row.peerWorktreeRead!.denial;
+    const replacement = evidenceDigest("a rewritten peer-checkout read denial");
+    row.peerWorktreeRead = { ...row.peerWorktreeRead!, denial: replacement };
+    tampered.receipts.find((r) => r.id === oldId)!.id = replacement;
+    const controls = tampered.dimensions.executionBoundary.controls;
+    controls[controls.indexOf(oldId)] = replacement;
+    const rebound = redigest(tampered);
+    expect(validate("probe-report", rebound).ok).toBe(true);
+    expect(gate2ExercisedError(rebound, undefined, offline.issuanceReader)).toContain("serialized cross-run results differ from the launcher observation");
+  });
+
+  test("an opted-in row without its peer-checkout read is rejected", async () => {
+    const { report, offline } = await fullRoute();
+    const tampered = structuredClone(report) as ExercisedReport;
+    if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+    const row = tampered.dimensions.executionBoundary.value.crossRunControlDenial[0]!;
+    const dropped = [row.peerWorktreeRead!.denial, row.peerWorktreeRead!.positiveControl];
+    delete row.peerWorktreeRead;
+    tampered.dimensions.executionBoundary.controls = tampered.dimensions.executionBoundary.controls.filter((id) => !dropped.includes(id)) as [string, ...string[]];
+    tampered.receipts = tampered.receipts.filter((r) => !dropped.includes(r.id));
+    const rebound = redigest(tampered);
+    const result = validate("probe-report", rebound);
+    expect(result.ok).toBe(false);
+    // Even with the bootstrap opt-in removed, the launcher's binding still requires the read.
+    for (const worker of tampered.bootstrap!.workers) delete worker.readPeerCheckout;
+    expect(gate2ExercisedError(redigest(tampered), undefined, offline.issuanceReader)).toContain("missing opted-in peer checkout read");
   });
 
   test("an evidence change without a recomputed digest is rejected by the digest check", async () => {

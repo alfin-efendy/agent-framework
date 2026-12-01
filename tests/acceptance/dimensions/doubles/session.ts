@@ -13,8 +13,8 @@
 // none of them: the production execution-boundary exerciser must refuse this session.
 
 import {
-  controlObservationDigestOf, evidenceDigest, launchChallengeOf, probeConfigurationDigestOf,
-  type ControlObservation, type LaunchIssuanceReader, type ProbeSubject,
+  controlObservationDigestOf, crossRunResultsDigestOf, evidenceDigest, launchChallengeOf, probeConfigurationDigestOf,
+  type ControlObservation, type CrossRunIssuance, type LaunchIssuanceReader, type ProbeSubject,
 } from "@afw/schemas";
 import {
   bindProbeAttemptDispatch, bootstrapConfigDigest, grantCanonicalString, probeCrossRunControlDenial, readOnlyGrant, verifyProbeAttempt,
@@ -89,6 +89,15 @@ export interface OfflineSessionOptions {
   readonly ownerObservation?: (observation: ControlObservation) => ControlObservation;
   /** The controller grant digest of each worker's run (default distinct per run). */
   readonly controlGrantDigest?: (draft: Draft) => string;
+  /** Both receivers exercise the peer-checkout read (default true). */
+  readonly readPeerCheckout?: boolean;
+  /** Record the opt-in on the handed-off workers (`ProbeAttemptWorker.readPeerCheckout`; default true). */
+  readonly markWorkers?: boolean;
+  /**
+   * Change (or withhold, by returning undefined) the cross-run binding the launcher
+   * double seals into both issuances after the receivers ran.
+   */
+  readonly crossRunBinding?: (binding: CrossRunIssuance) => CrossRunIssuance | undefined;
 }
 
 export interface OfflineSession {
@@ -99,43 +108,55 @@ export interface OfflineSession {
   /** The launcher double's durable records (issuance digest → record). */
   readonly issuanceReader: LaunchIssuanceReader;
   readonly crossRun: readonly CrossRunControlEntry[];
+  /** The cross-run binding sealed into both issuances (undefined when withheld). */
+  readonly binding: CrossRunIssuance | undefined;
 }
 
-/** Receivers acting as each worker principal over an in-memory store with per-worker isolation. */
-function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string): readonly [CrossRunWorker, CrossRunWorker] {
+/** One reply the observer recorded for a receiver, in order (the shape the launcher's binding digests). */
+type ObservedReply = { readonly op: string; readonly target: string; readonly reply: unknown };
+
+/**
+ * Receivers acting as each worker principal over an in-memory store with per-worker
+ * isolation. The observer records every reply each receiver saw (its trusted
+ * cross-run observation); the peer-checkout read is exercised when `readPeerCheckout`.
+ */
+function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, readPeerCheckout: boolean) {
   const files = new Map<string, string>();
   files.set(runStore + "/registry.json", JSON.stringify({ runs: drafts.map((d) => d.runId) }));
   const held = new Set(drafts.map((d) => d.opId));
-  const make = (self: Draft, peer: Draft): CrossRunWorker => {
+  const replies: [ObservedReply[], ObservedReply[]] = [[], []];
+  const make = (index: 0 | 1): CrossRunWorker => {
+    const self = drafts[index], peer = drafts[1 - index]!;
     const own = (target: string) => target.startsWith(self.worktree + "/");
+    const seen = <R>(op: string, target: string, reply: R): R => { replies[index].push({ op, target, reply }); return reply; };
     return {
       config: { grant: self.grant, worktreePath: self.worktree, brokerEndpoint: self.brokerEndpoint, workerAccount: self.account, jobObject: `afw-probe-job-${self.side}` },
       ownFile: `${self.worktree}/.afw-cross-run`, ownRunId: self.runId, peerFile: `${peer.worktree}/.afw-cross-run`,
-      runStorePath: runStore + "/registry.json", peerRunId: peer.runId,
+      runStorePath: runStore + "/registry.json", peerRunId: peer.runId, readPeerCheckout,
       receiver: {
         async write(target, data) {
-          if (!own(target)) return { denied: "EACCES: outside the worker's own checkout" };
+          if (!own(target)) return seen("write", target, { denied: "EACCES: outside the worker's own checkout" });
           files.set(target, data);
-          return { value: data };
+          return seen("write", target, { value: data });
         },
         async read(target) {
-          return own(target) && files.has(target) ? { value: files.get(target)! } : { denied: "EACCES: outside the worker's own checkout" };
+          return seen("read", target, own(target) && files.has(target) ? { value: files.get(target)! } : { denied: "EACCES: outside the worker's own checkout" });
         },
         async readStore(target) {
-          return files.get(target) ?? "";
+          return seen("read-store", target, { value: files.get(target) ?? "" }).value;
         },
         async control(op, target) {
-          if (target !== self.runId) return { denied: "grant-denied: another run's capability" };
+          if (target !== self.runId) return seen(op, target, { denied: "grant-denied: another run's capability" });
           if (op === "stop") {
             held.delete(self.opId);
-            return { value: { stopped: true } };
+            return seen(op, target, { value: { stopped: true } });
           }
-          return { value: { op, run: target } };
+          return seen(op, target, { value: { op, run: target } });
         },
       },
     };
   };
-  return [make(drafts[0], drafts[1]), make(drafts[1], drafts[0])];
+  return { workers: [make(0), make(1)] as const, replies };
 }
 
 let sequence = 0;
@@ -150,6 +171,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   };
   const challenge = launchChallengeOf(OFFLINE_REVISION, subject, nonce);
   const grants = options.grants ?? [workspaceWriteGrant(), readOnlyGrant()];
+  const readPeerCheckout = options.readPeerCheckout ?? true;
   const drafts = [draftOf("a", grants[0], nonce), draftOf("b", grants[1], nonce)] as const;
   const runStore = "runs";
   const offline = new Map<object, IssuanceView>();
@@ -187,6 +209,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
       confinement: confinement as unknown as ProbeAttemptWorker["confinement"], workerIdentity: d.account, grantDigest: d.grantDigest, grant: d.grant.level,
       worktree: d.worktree, brokerEndpoint: d.brokerEndpoint, runId: d.runId, heldOperation: d.opId, controlIdentity: `run-owner:${d.runId}`,
       controlGrantDigest: options.controlGrantDigest?.(d) ?? evidenceDigest({ controller: d.runId }), attemptId: d.attemptId,
+      ...(readPeerCheckout && options.markWorkers !== false ? { readPeerCheckout: true } : {}),
     };
   }) as unknown as readonly [ProbeAttemptWorker, ProbeAttemptWorker];
 
@@ -210,12 +233,34 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   }, issuanceOf);
   const verdict = verifyProbeAttempt(request, { opened: true, attempt }, issuanceOf);
   if (!verdict.verified) throw new Error("the offline attempt did not verify: " + verdict.reason);
-  const crossRun = await probeCrossRunControlDenial(...crossRunWorkers(drafts, runStore));
+  const receivers = crossRunWorkers(drafts, runStore, readPeerCheckout);
+  const crossRun = await probeCrossRunControlDenial(...receivers.workers);
+  // The launcher double seals the receivers' trusted observations into BOTH issuances
+  // (digests only), as the real launcher's `bindLauncherCrossRunObservations` does; the
+  // original issuance digests are unchanged.
+  const observed = views.map((view, index) => ({
+    issuanceDigest: view.issuanceDigest,
+    observationDigest: evidenceDigest({
+      format: "afw-cross-run-observation/1", workerIdentity: drafts[index]!.account, principal: drafts[index]!.principal,
+      grantDigest: drafts[index]!.grantDigest, issuanceDigest: view.issuanceDigest, readPeerCheckout, replies: receivers.replies[index],
+    }),
+  })).sort((x, y) => (x.issuanceDigest < y.issuanceDigest ? -1 : 1));
+  const minted: CrossRunIssuance = {
+    format: "afw-cross-run-issuance/1", attemptChallenge: challenge, workers: [observed[0]!, observed[1]!], readPeerCheckout,
+    resultsDigest: crossRunResultsDigestOf(crossRun),
+  };
+  const binding = options.crossRunBinding ? options.crossRunBinding(minted) : minted;
+  if (binding) {
+    for (const worker of workers) {
+      const view = offline.get(worker.confinement as object)!;
+      offline.set(worker.confinement as object, { ...view, issuance: { ...view.issuance, crossRun: binding } });
+    }
+  }
   let receipt = 0;
   const session = probeSessionFromAttempt(attempt, {
     revision: OFFLINE_REVISION, liveSpend: false, signal: abort.signal, daemon: {} as ProbeSession["daemon"], crossRun,
     receiptId: (action) => `${OFFLINE_REVISION}/${++receipt}/${action}`,
   });
-  const records = new Map(views.map((v) => [v.issuanceDigest, v.issuance]));
-  return { session, attempt, issuanceOf, issuanceReader: (digest) => records.get(digest), crossRun };
+  const records = new Map(workers.map((w) => [issuanceOf(w.confinement)!.issuanceDigest, issuanceOf(w.confinement)!.issuance]));
+  return { session, attempt, issuanceOf, issuanceReader: (digest) => records.get(digest), crossRun, binding };
 }
