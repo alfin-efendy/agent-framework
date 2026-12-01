@@ -1,0 +1,195 @@
+// The GATE-3 leg providers of W6-X (plan phase-1-wave-6-7 section 6): one provider per
+// required real leg W6-X owns, plus the two rehearsal legs. Round C assembles them with
+// W6-DETACH's detached-client providers in `gates/gate-3-cross-harness.ts`.
+//
+//   narrowed-grant-receiver   real; runs today through the production receiver
+//   writers-two-harnesses,    real; withheld (`unsupported`) on the exact prerequisites
+//   negative-writers,               of plan.ts, else the writer sequence runs through the
+//   interrupt-race-resumers,        production daemon on the selected writer pair
+//   exact-two-commit-merge
+//   cross-model-live,         real; withheld on the exact prerequisites, else the pattern
+//   same-family-rejected-live       runs on the selected different-family pair
+//   narrowed-grant-os-denial, real; withheld on the exact prerequisites, else the live
+//   git-admin-denied,               confinement controls run through the seam Round C
+//   cross-run-denials               composes over the provisioned launcher
+//   commit-service-rehearsal  rehearsal; never counts toward a real leg
+//   cross-model-rehearsal     rehearsal; never counts toward a real leg
+//
+// A real leg passes only with typed evidence (`REQUIRED_LEG_EVIDENCE`): its own
+// production artifact under `suites/gate-3/<revision>/`, the selected routes and a
+// production-bootstrap confinement reference. A rehearsal carries no leg evidence and
+// is written under `.../rehearsal/` labelled `source: "rehearsal"`.
+
+import * as path from "node:path";
+import type { LegEvidence } from "@afw/schemas";
+import {
+  formatPrerequisiteReason, gateEvidenceDir,
+  type LegProvider, type Phase1Context, type Phase1Leg, type RouteOutcome,
+} from "../lib/phase1.ts";
+import { HermeticGitRunner } from "../lib/git.ts";
+import { rehearsalCrossModelHost, runCrossModel } from "./cross-model.ts";
+import {
+  CONFINED_LEGS, confinementEvidence, CROSS_MODEL_LEGS, gate3LegPrerequisites, gate3Plan, probeRouteEvidence, WRITER_LEGS,
+  type ConfinedLeg, type CrossModelLeg, type Gate3Plan, type WriterLeg,
+} from "./plan.ts";
+import { realCrossModelHost, realSequenceHost } from "./real-hosts.ts";
+import { ReceiverRecorder, receiverDaemonOptions, runReceiverChecks } from "./receiver.ts";
+import {
+  writeProductionArtifact, writeRehearsalArtifact, type CrossModelRecord, type WriterSequenceRecord,
+} from "./records.ts";
+import { rehearsalSequenceHost } from "./rehearsal/host.ts";
+import { createScene } from "./rehearsal/scene.ts";
+import { runWriterSequence, type SequenceHost } from "./sequence.ts";
+import {
+  crossModelLiveViolations, mergeViolations, negativeWriterViolations, raceViolations, receiverViolations, sameFamilyViolations,
+  substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, W6X_LEG_VERIFIERS,
+} from "./verifiers.ts";
+
+/** Seams Round C composes on the provisioned runner (absent: those legs FAIL when they must run). */
+export interface Gate3Seams {
+  /** The cross-process race of the PRODUCTION daemon: the origin and the two resumers as daemon processes. */
+  readonly race?: SequenceHost["race"];
+  /** The live confinement controls of a confined leg over the provisioned launcher, on the selected route. */
+  readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome) => Promise<ConfinementRecord>;
+}
+
+const fail = (name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg => ({ name, kind, outcome: "fail", reason });
+const evidenceRoot = (ctx: Phase1Context) => path.join(ctx.workRoot, ...gateEvidenceDir("gate-3", ctx.revision).split("/"));
+
+/** Per-context shared state: one plan, one writer sequence, one cross-model run for all their legs. */
+interface Shared {
+  readonly plan: Gate3Plan;
+  writers?: Promise<WriterSequenceRecord>;
+  crossModel?: Promise<CrossModelRecord>;
+}
+const shared = new WeakMap<Phase1Context, Shared>();
+function sharedOf(ctx: Phase1Context): Shared {
+  let state = shared.get(ctx);
+  if (!state) shared.set(ctx, state = { plan: gate3Plan(ctx) });
+  return state;
+}
+
+/** A real leg: withheld on its exact prerequisites, otherwise its mechanism runs. */
+function realLeg(name: WriterLeg | CrossModelLeg | ConfinedLeg, run: (ctx: Phase1Context, plan: Gate3Plan) => Promise<Phase1Leg>): LegProvider {
+  return {
+    gate: "GATE-3", kind: "real", name,
+    async provide(ctx) {
+      const { plan } = sharedOf(ctx);
+      const ids = gate3LegPrerequisites(name, plan);
+      if (ids.length > 0) return [{ name, kind: "real", outcome: "unsupported", reason: formatPrerequisiteReason(ids), prerequisites: ids }];
+      return [await run(ctx, plan)];
+    },
+  };
+}
+
+/** Bind a production record to its leg: the leg's own artifact plus its route and confinement references. */
+function evidenced(ctx: Phase1Context, name: WriterLeg | CrossModelLeg | ConfinedLeg, record: { source: "production" | "rehearsal"; revision: string },
+  routes: readonly RouteOutcome[], confined: RouteOutcome | undefined, problems: readonly string[]): Phase1Leg {
+  const artifact = writeProductionArtifact(ctx.workRoot, name, { ...record, mechanism: name });
+  if (problems.length > 0) return fail(name, "real", problems.join("; "));
+  const confinement = confined ? confinementEvidence(confined, ctx.workRoot) : undefined;
+  if (!confinement) return fail(name, "real", "the selected route carries no production-bootstrap confinement with two distinct issued principals");
+  const evidence: LegEvidence[] = [confinement, ...routes.map(probeRouteEvidence), artifact];
+  return { name, kind: "real", outcome: "pass", evidence };
+}
+
+const WRITER_PART: Readonly<Record<WriterLeg, (r: WriterSequenceRecord) => string[]>> = {
+  "writers-two-harnesses": writerPairViolations,
+  "negative-writers": negativeWriterViolations,
+  "interrupt-race-resumers": (r) => raceViolations(r, { crossProcess: true }),
+  "exact-two-commit-merge": mergeViolations,
+};
+
+function writerLeg(name: WriterLeg, seams: Gate3Seams): LegProvider {
+  return realLeg(name, async (ctx, plan) => {
+    const pair = plan.writerPair;
+    if (!pair) return fail(name, "real", "no two declared harnesses were exercised in GATE-2 although no prerequisite is missing");
+    const state = sharedOf(ctx);
+    state.writers ??= runWriterSequence(realSequenceHost(ctx, pair, seams.race), "writer-sequence");
+    const record = await state.writers;
+    return evidenced(ctx, name, record, pair, pair[0], WRITER_PART[name](record));
+  });
+}
+
+function crossModelLeg(name: CrossModelLeg): LegProvider {
+  return realLeg(name, async (ctx, plan) => {
+    const pair = plan.crossModelPair;
+    if (!pair) return fail(name, "real", "no two declared exercised routes of different model families although no prerequisite is missing");
+    const state = sharedOf(ctx);
+    state.crossModel ??= runCrossModel(realCrossModelHost(ctx, pair), "cross-model");
+    const record = await state.crossModel;
+    const problems = name === "cross-model-live" ? crossModelLiveViolations(record) : sameFamilyViolations(record);
+    return evidenced(ctx, name, record, [pair.producer, pair.reviewer], pair.producer, problems);
+  });
+}
+
+function confinedLeg(name: ConfinedLeg, seams: Gate3Seams): LegProvider {
+  return realLeg(name, async (ctx, plan) => {
+    const route = plan.confinedRoute;
+    if (!route) return fail(name, "real", "no declared harness was exercised in GATE-2 although no prerequisite is missing");
+    if (!seams.confinement) return fail(name, "real", `the live ${name} controls are not composed over the provisioned launcher`);
+    const record = await seams.confinement(ctx, name, route);
+    const problem = W6X_LEG_VERIFIERS[name](record, { revision: ctx.revision, leg: name, routes: [] });
+    return evidenced(ctx, name, record, [], route, problem ? [problem] : []);
+  });
+}
+
+/** The receiver leg: always runs (no provisioning prerequisite), through the production receiver. */
+const receiverLeg: LegProvider = {
+  gate: "GATE-3", kind: "real", name: "narrowed-grant-receiver",
+  async provide(ctx) {
+    const name = "narrowed-grant-receiver";
+    const scene = createScene(path.join(evidenceRoot(ctx), "scenes"), "receiver");
+    const recorder = new ReceiverRecorder();
+    const { daemon } = await ctx.daemonFactory({
+      gate: "GATE-3", scope: name,
+      options: { workRoot: scene.workRoot, repoDir: scene.repo, gitRunner: new HermeticGitRunner(path.join(scene.dir, "runner-git")),
+        ...receiverDaemonOptions(recorder) },
+    });
+    let record;
+    try {
+      record = await runReceiverChecks(daemon, recorder, "production", ctx.revision);
+    } finally {
+      await daemon.close();
+    }
+    const artifact = writeProductionArtifact(ctx.workRoot, name, record);
+    const problems = receiverViolations(record);
+    return [problems.length > 0 ? fail(name, "real", problems.join("; ")) : { name, kind: "real", outcome: "pass", evidence: [artifact] }];
+  },
+};
+
+/** The commit-service rehearsal: the same sequence with recording writers; never counts. */
+const commitServiceRehearsal: LegProvider = {
+  gate: "GATE-3", kind: "rehearsal", name: "commit-service-rehearsal",
+  async provide(ctx) {
+    const name = "commit-service-rehearsal";
+    const record = await runWriterSequence(rehearsalSequenceHost(path.join(evidenceRoot(ctx), "rehearsal", "scenes"), ctx.revision), name);
+    writeRehearsalArtifact(ctx.workRoot, name, record as WriterSequenceRecord & { source: "rehearsal" });
+    const problems = writerSequenceViolations(record, { crossProcess: true });
+    return [problems.length > 0 ? fail(name, "rehearsal", problems.join("; ")) : { name, kind: "rehearsal", outcome: "pass" }];
+  },
+};
+
+/** The cross-model rehearsal: the pattern through the real supervisor with recording identities; never counts. */
+const crossModelRehearsal: LegProvider = {
+  gate: "GATE-3", kind: "rehearsal", name: "cross-model-rehearsal",
+  async provide(ctx) {
+    const name = "cross-model-rehearsal";
+    const record = await runCrossModel(rehearsalCrossModelHost(path.join(evidenceRoot(ctx), "rehearsal", "scenes"), ctx.revision, ctx.repoRoot), name);
+    writeRehearsalArtifact(ctx.workRoot, name, record as CrossModelRecord & { source: "rehearsal" });
+    const problems = [...crossModelLiveViolations(record), ...sameFamilyViolations(record), ...substitutionViolations(record)];
+    return [problems.length > 0 ? fail(name, "rehearsal", problems.join("; ")) : { name, kind: "rehearsal", outcome: "pass" }];
+  },
+};
+
+/** Every W6-X GATE-3 leg provider (the detached-client legs belong to W6-DETACH). */
+export function gate3LegProviders(seams: Gate3Seams = {}): LegProvider[] {
+  return [
+    receiverLeg,
+    ...CONFINED_LEGS.map((name) => confinedLeg(name, seams)),
+    ...WRITER_LEGS.map((name) => writerLeg(name, seams)),
+    ...CROSS_MODEL_LEGS.map((name) => crossModelLeg(name)),
+    commitServiceRehearsal,
+    crossModelRehearsal,
+  ];
+}
