@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { compileAuthorValidator, type JournalRecord } from "@afw/schemas";
+import { BudgetState, compileAuthorValidator, type JournalRecord } from "@afw/schemas";
 import { permitsCheckpoint } from "../contracts/backend-handle.ts";
-import { replayBudgetObservations } from "../contracts/budget-authority.ts";
 import { dispatchInputDigest } from "./input-digest.ts";
 import { enforcementMeetsAll, raisesAbove, type Grant } from "../permissions/grant.ts";
 import { inspectCandidate, noChangeEvidenceDigest } from "./verified-object.ts";
@@ -145,69 +144,92 @@ class Attempt {
   }
 }
 
-/** Check the complete prefix before a validated append or replay releases any durable row. */
-export function checkSequence(records: readonly JournalRecord[], repository?: string, appended?: JournalRecord, beforeRefUpdate = false): void {
-  if (records.length === 0) return;
-  const header = records[0];
-  requireBinding(header?.kind === "run-open", "first record must open the run");
-  const tagged = "format" in header;
-  for (const row of records.slice(1)) {
-    requireBinding(row.kind !== "run-open" && ("format" in row) === tagged, "record format or run-open differs");
+type Header = Extract<JournalRecord, { kind: "run-open" }>;
+type Observation = Row<"budget-observation">["observation"];
+
+/** Every later row keeps the opening row's record format and never reopens the run. */
+export function checkShape(header: JournalRecord, row: JournalRecord): void {
+  requireBinding(row.kind !== "run-open" && ("format" in row) === ("format" in header), "record format or run-open differs");
+}
+
+/**
+ * The checked state of one run's durable prefix, folded one row at a time. A complete
+ * check and an append over an already verified prefix fold the same rows through the
+ * same rules. Only repository evidence is read again on every check, because Git
+ * state is not part of the journal bytes.
+ */
+export class SequenceState {
+  private readonly tagged: Row<"run-open"> | undefined;
+  private readonly attempts = new Map<string, Attempt>();
+  private readonly operations = new Map<string, Attempt>();
+  private readonly pending = new Map<string, Extract<Row<"human-decision">["approval"], { kind: "pending" }>>();
+  private readonly resolved = new Set<string>();
+  private readonly deniedGates = new Set<string>();
+  private readonly assignedBranches = new Set<string>();
+  /** Assigned attempts in dispatch order: the only ones that can hold writer evidence. */
+  private readonly writers: Attempt[] = [];
+  /** No-change inspections whose evidence is bound to the repository, in journal order. */
+  private readonly inspections: { attempt: Attempt; row: Row<"effect-disposition"> }[] = [];
+  /** Budget observations folded since the ledger was last replayed. */
+  private readonly observations: Observation[] = [];
+  private ledger: BudgetState | undefined;
+  private script = "";
+  private settlementOrder = 0;
+
+  /** Bind the opening row's own authority and arguments. Call after every row's shape passes. */
+  constructor(readonly header: Header, private readonly repository?: string) {
+    if (!isTagged(header)) return;
+    requireBinding(within(header.resolvedGrant, header.callerGrant) && within(header.resolvedGrant, header.projectPolicy), "run grant exceeds authority");
+    requireBinding(header.argsIdentity === digest(header.args), "admitted args digest differs");
+    this.tagged = header;
+    this.script = header.script.hash;
   }
-  if (!isTagged(header)) return;
-  requireBinding(within(header.resolvedGrant, header.callerGrant) && within(header.resolvedGrant, header.projectPolicy), "run grant exceeds authority");
-  requireBinding(header.argsIdentity === digest(header.args), "admitted args digest differs");
-  const attempts = new Map<string, Attempt>();
-  const operations = new Map<string, Attempt>();
-  const pending = new Map<string, Extract<Row<"human-decision">["approval"], { kind: "pending" }>>();
-  const resolved = new Set<string>();
-  const deniedGates = new Set<string>();
-  const assignedBranches = new Set<string>();
-  let script = header.script.hash;
-  const observations: Row<"budget-observation">["observation"][] = [];
-  let settlementOrder = 0;
-  for (const row of records.slice(1)) {
+
+  /** Fold one later row. `appending` marks the one new row a writer is about to persist. */
+  fold(row: JournalRecord, appending: boolean): void {
+    const header = this.tagged;
+    if (!header) return;
     if (!("format" in row)) throw new Error("Unexpected untagged record");
     if ("runId" in row) requireBinding(row.runId === header.runId, "record belongs to a different run");
     switch (row.kind) {
       case "run-open":
         throw new Error("Run already open");
       case "replay-invocation":
-        requireBinding(row.previousScriptDigest === script && row.argsIdentity === header.argsIdentity, "revised invocation differs from its predecessor");
-        script = row.scriptDigest;
+        requireBinding(row.previousScriptDigest === this.script && row.argsIdentity === header.argsIdentity, "revised invocation differs from its predecessor");
+        this.script = row.scriptDigest;
         break;
       case "budget-observation": {
         const event = row.observation;
         requireBinding(header.budget, "budget activity lacks its original ledger binding");
         if (event.kind === "release" && event.runId === header.runId) {
-          const attempt = operations.get(event.opId);
+          const attempt = this.operations.get(event.opId);
           requireBinding(!attempt?.dispatch.assignment || !attempt.revoked || attempt.inspected, "a revoked writer still holds its reservation");
         }
-        observations.push(event);
+        this.observations.push(event);
         break;
       }
       case "human-decision": {
         const a = row.approval;
         requireBinding(a.runId === header.runId, "human action belongs to a different run");
         const key = JSON.stringify([a.opId, a.revision, a.target.kind, a.target.kind === "needs-input" ? a.target.question : a.target.gateId]);
-        requireBinding(!resolved.has(key), "duplicate human decision");
+        requireBinding(!this.resolved.has(key), "duplicate human decision");
         if (a.kind === "pending") {
-          requireBinding(!pending.has(a.opId), "operation already has a pending human action");
-          pending.set(a.opId, a);
+          requireBinding(!this.pending.has(a.opId), "operation already has a pending human action");
+          this.pending.set(a.opId, a);
         } else {
-          const item = pending.get(a.opId);
+          const item = this.pending.get(a.opId);
           requireBinding(item && item.revision === a.revision && isDeepStrictEqual(item.target, a.target) &&
             a.runCapabilityDigest === header.runCapabilityDigest, "human decision differs from the pending item");
-          pending.delete(a.opId);
-          resolved.add(key);
-          if (a.decision === "deny") deniedGates.add(a.opId);
+          this.pending.delete(a.opId);
+          this.resolved.add(key);
+          if (a.decision === "deny") this.deniedGates.add(a.opId);
         }
         break;
       }
       case "dispatch": {
-        const prior = operations.get(row.opId);
-        requireBinding(!pending.has(row.opId) && !deniedGates.has(row.opId), "operation is awaiting or lacks approval");
-        requireBinding(row.admissionOrder === attempts.size && !attempts.has(row.attemptId) &&
+        const prior = this.operations.get(row.opId);
+        requireBinding(!this.pending.has(row.opId) && !this.deniedGates.has(row.opId), "operation is awaiting or lacks approval");
+        requireBinding(row.admissionOrder === this.attempts.size && !this.attempts.has(row.attemptId) &&
           (!prior || (prior.revoked && (!prior.dispatch.assignment || prior.inspected))), "duplicate, unordered or still-live dispatch");
         requireBinding(within(row.resolvedGrant, header.resolvedGrant), "dispatch exceeds the run grant");
         requireBinding(row.inputDigest === dispatchInputDigest(header.argsIdentity, row), "resolved dispatch inputs differ from their digest");
@@ -218,35 +240,75 @@ export function checkSequence(records: readonly JournalRecord[], repository?: st
           requireBinding(new Set(a.permitted.map(change => change.path)).size === a.permitted.length, "duplicate path in permitted change set");
           requireBinding(row.resolvedGrant.level !== "read-only" && row.runId === a.runId && row.opId === a.opId &&
             row.attemptId === a.attemptId && a.expectedBase === row.worktree.baseCommit &&
-            a.inputDigest === row.inputDigest && a.deadlineAt === row.deadlineAt && !assignedBranches.has(a.branch), "writer assignment differs from dispatch");
-          assignedBranches.add(a.branch);
+            a.inputDigest === row.inputDigest && a.deadlineAt === row.deadlineAt && !this.assignedBranches.has(a.branch), "writer assignment differs from dispatch");
+          this.assignedBranches.add(a.branch);
         }
         const attempt = new Attempt(row);
-        attempts.set(row.attemptId, attempt);
-        operations.set(row.opId, attempt);
+        this.attempts.set(row.attemptId, attempt);
+        this.operations.set(row.opId, attempt);
+        if (row.assignment) this.writers.push(attempt);
         break;
       }
       default: {
-        const attempt = attempts.get(row.attemptId);
+        const attempt = this.attempts.get(row.attemptId);
         requireBinding(attempt && attempt.dispatch.opId === row.opId, "record lacks its dispatched attempt");
         if (row.kind === "effect-disposition" && !attempt.revoked) {
-          requireBinding(repository && attempt.dispatch.assignment &&
-            row.evidenceDigest === noChangeEvidenceDigest(repository, attempt.dispatch.assignment), "no-change evidence differs from the assigned tree");
+          this.inspect(attempt, row);
+          this.inspections.push({ attempt, row });
         }
         if (row.kind === "settle") {
-          requireBinding(!pending.has(row.opId) && (!deniedGates.has(row.opId) || row.failure?.code === "approval-denied"), "operation lacks its human decision");
-          requireBinding(row.settlementOrder === settlementOrder++, "settlements out of order");
+          requireBinding(!this.pending.has(row.opId) && (!this.deniedGates.has(row.opId) || row.failure?.code === "approval-denied"), "operation lacks its human decision");
+          requireBinding(row.settlementOrder === this.settlementOrder++, "settlements out of order");
         }
-        attempt.record(row, row === appended);
+        attempt.record(row, appending);
       }
     }
   }
-  if (header.budget) replayBudgetObservations(header.budget.mode, header.budget.total, observations);
-  for (const attempt of attempts.values()) {
-    if (attempt.candidate && attempt.dispatch.assignment) {
-      requireBinding(repository, "trusted repository is required for writer evidence");
-      const alreadyPublished = attempt.publication && !(beforeRefUpdate && attempt.publication === appended);
-      inspectCandidate(repository, attempt.dispatch.assignment, attempt.candidate, !!attempt.receipt, !!alreadyPublished);
+
+  /** Re-read the repository evidence every folded no-change inspection relies on, in journal order. */
+  recheck(): void {
+    for (const { attempt, row } of this.inspections) this.inspect(attempt, row);
+  }
+
+  /** Replay the budget ledger and re-inspect every captured writer candidate in the repository. */
+  close(appended?: JournalRecord, beforeRefUpdate = false): void {
+    const header = this.tagged;
+    if (!header) return;
+    if (header.budget) {
+      // The same ordered fold the load-time budget replay performs, continued from the last close.
+      this.ledger ??= new BudgetState(header.budget.mode, header.budget.total);
+      for (const event of this.observations.splice(0)) this.ledger.apply(event);
+    }
+    for (const attempt of this.writers) {
+      if (attempt.candidate && attempt.dispatch.assignment) {
+        requireBinding(this.repository, "trusted repository is required for writer evidence");
+        const alreadyPublished = attempt.publication && !(beforeRefUpdate && attempt.publication === appended);
+        inspectCandidate(this.repository, attempt.dispatch.assignment, attempt.candidate, !!attempt.receipt, !!alreadyPublished);
+      }
     }
   }
+
+  private inspect(attempt: Attempt, row: Row<"effect-disposition">): void {
+    const repository = this.repository;
+    requireBinding(repository && attempt.dispatch.assignment &&
+      row.evidenceDigest === noChangeEvidenceDigest(repository, attempt.dispatch.assignment), "no-change evidence differs from the assigned tree");
+  }
+}
+
+/** Check a complete prefix and return its folded state (undefined for an empty journal). */
+export function openSequence(records: readonly JournalRecord[], repository?: string, appended?: JournalRecord, beforeRefUpdate = false): SequenceState | undefined {
+  if (records.length === 0) return undefined;
+  const header = records[0];
+  requireBinding(header?.kind === "run-open", "first record must open the run");
+  const rows = records.slice(1);
+  for (const row of rows) checkShape(header, row);
+  const state = new SequenceState(header, repository);
+  for (const row of rows) state.fold(row, row === appended);
+  state.close(appended, beforeRefUpdate);
+  return state;
+}
+
+/** Check the complete prefix before a validated append or replay releases any durable row. */
+export function checkSequence(records: readonly JournalRecord[], repository?: string, appended?: JournalRecord, beforeRefUpdate = false): void {
+  openSequence(records, repository, appended, beforeRefUpdate);
 }

@@ -1,6 +1,8 @@
 // Each run starts with one format-selecting header. The owner checks later rows
 // against the same run, flushes each accepted line and rechecks the whole prefix
 // before exposing it to replay. Settlement becomes durable at the settle fsync.
+// An append reuses the state folded from the exact bytes the instance last verified
+// on disk; a prefix that differs in any byte is checked again from its first byte.
 
 import {
   closeSync,
@@ -21,13 +23,23 @@ import type { CommitReceipt, CommitService, PublishOutcome } from "../contracts/
 import { assignedRefTip, promoteCandidate } from "./verified-object.ts";
 import { recoverWrittenEffect, type AttemptBinding, type EffectRecovery } from "./replay.ts";
 import { ownsRunLock, tryAcquireRunLock } from "../supervisor/run-lock.ts";
-import { checkSequence } from "./sequence.ts";
+import { checkSequence, checkShape, openSequence, type SequenceState } from "./sequence.ts";
 import { dispatchInputDigest } from "./input-digest.ts";
 
 function validated(row: unknown): JournalRecord {
   const result = validate("journal", row);
   if (!result.ok) throw new Error("Invalid journal record: " + formatErrors(result.errors));
   return row as JournalRecord;
+}
+
+/** Parse the framed rows that begin at `offset`: 0, or just past a row's newline. */
+function parseRows(bytes: Uint8Array, offset = 0): JournalRecord[] {
+  if (bytes.length === offset) return [];
+  // A byte-order mark is skipped only at the start of the file; later it is row content.
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: offset > 0 }).decode(bytes.subarray(offset));
+  if (text === "") return [];
+  if (!text.endsWith("\n")) throw new Error("The final journal record was not durably framed");
+  return text.slice(0, -1).split("\n").map(line => validated(JSON.parse(line)));
 }
 
 /** A fault injected into the journal for the crash tests. */
@@ -47,6 +59,10 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
   private faultAfterSettleFlush: number | undefined;
   private holdAtSettleFlush: number | undefined;
   private onHold: (() => void) | undefined;
+  /** The length of the bytes this instance last verified on disk and the state they fold to. */
+  private verified: { readonly length: number; readonly state: SequenceState } | undefined;
+  /** Its first `verified.length` bytes are that verified prefix. */
+  private store = Buffer.alloc(0);
 
   constructor(path: string, private readonly repository?: string, private readonly lockOwner?: () => void,
     private readonly redactor: Redactor = createRedactor()) {
@@ -156,14 +172,57 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
       }
     }
     const line = JSON.stringify(record);
-    if (!isDeepStrictEqual(record, JSON.parse(line))) throw new Error("Journal input is not losslessly representable as JSON");
+    // The checked row is this exact copy of the line, so no caller-held object enters the kept state.
+    const row = JSON.parse(line) as JournalRecord;
+    if (!isDeepStrictEqual(record, row)) throw new Error("Journal input is not losslessly representable as JSON");
     this.admitInput(line);
     this.underLock(() => {
-      const records = this.readRows();
-      records.push(record);
-      checkSequence(records, this.repository, record);
+      const durable = this.readDurable();
+      const { state, kept } = this.checkAppend(durable, row);
       this.flush(record, line + "\n");
+      this.remember(durable, kept, Buffer.from(line + "\n"), state);
     });
+  }
+
+  /**
+   * Check `row` against the bytes now on disk, exactly as a complete check of those bytes
+   * plus the row would. Bytes that still begin with the prefix this instance last verified
+   * reuse its folded state: only rows another writer added since then and the new row are
+   * parsed and folded, and the repository evidence is read again. Any other content (a
+   * rewritten, reordered, truncated or torn prefix) is checked from its first byte.
+   */
+  private checkAppend(durable: Buffer, row: JournalRecord): { state: SequenceState; kept: number } {
+    const verified = this.verified;
+    // A refused row can leave the state partly folded, so only a completed append keeps one.
+    this.verified = undefined;
+    if (verified && durable.length >= verified.length &&
+        durable.subarray(0, verified.length).equals(this.store.subarray(0, verified.length))) {
+      const { state, length } = verified;
+      const added = parseRows(durable, length);
+      // The same order as a complete check: every row's shape, then the folds in journal order.
+      for (const later of [...added, row]) checkShape(state.header, later);
+      state.recheck();
+      for (const later of added) state.fold(later, false);
+      state.fold(row, true);
+      state.close(row);
+      return { state, kept: length };
+    }
+    const rows = parseRows(durable);
+    rows.push(row);
+    return { state: openSequence(rows, this.repository, row)!, kept: 0 };
+  }
+
+  /** Keep the bytes now on disk, the checked prefix and the flushed row, as the verified prefix. */
+  private remember(durable: Buffer, kept: number, framed: Buffer, state: SequenceState): void {
+    const length = durable.length + framed.length;
+    if (length > this.store.length) {
+      const grown = Buffer.alloc(Math.max(length, 2 * this.store.length));
+      this.store.copy(grown, 0, 0, kept);
+      this.store = grown;
+    }
+    durable.copy(this.store, kept, kept);
+    framed.copy(this.store, durable.length);
+    this.verified = { length, state };
   }
 
   /** Promote only the exact durable receipt under the same run lock as revocation and publication. */
@@ -290,12 +349,12 @@ export class Journal implements JournalWriter, JournalReader, Pick<CommitService
     }
   }
 
+  private readDurable(): Buffer {
+    return existsSync(this.path) ? readFileSync(this.path) : Buffer.alloc(0);
+  }
+
   private readRows(): JournalRecord[] {
-    if (!existsSync(this.path)) return [];
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(this.path));
-    if (text === "") return [];
-    if (!text.endsWith("\n")) throw new Error("The final journal record was not durably framed");
-    return text.slice(0, -1).split("\n").map(line => validated(JSON.parse(line)));
+    return parseRows(this.readDurable());
   }
 
   /** Validate each row, its run format and any durable effect bindings before delivery. */
