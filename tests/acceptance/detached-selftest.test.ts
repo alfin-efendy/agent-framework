@@ -1,0 +1,437 @@
+// The detached-client proof self-test (spec 8.4, 15 GATE-3; plan phase-1-wave-6-7
+// W6-DETACH): offline, on Windows and Linux, with real processes.
+//
+//   1. Each creator's GATE-3 leg (`detached-client-cli`, `-mcp`, `-library`) RUNS FOR
+//      REAL through its leg provider — the isolated production service, the creator
+//      process, its kill, the negative controls and the fresh second client — and must
+//      pass with the MECHANISM evidence the contract requires, accepted by the injected
+//      verifier AND by the contract's own finalize check (`gate3LegArtifactError`). The
+//      provider is handed a context that records every field it reads: it reads no
+//      provisioning snapshot or declaration (it needs none).
+//   2. THE verifier rejects every known-bad variation of each real artifact.
+//   3. Each runtime guard behind a negative control is removed in a deliberately
+//      regressed entry (`detached/mutants/`), and the control catches it; the same step
+//      against the shipped entry is denied.
+//   4. A broken leg FAILS (never `unsupported`), its reason carries no physical path, and
+//      every process and scratch directory is cleaned up.
+//
+// Run with: bun test '--path-ignore-patterns=**/node_modules/**' ./tests/acceptance/detached-selftest.test.ts
+
+import { afterAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import * as path from "node:path";
+import { evidenceDigest, gate3LegArtifactError, isGate3ArtifactPath } from "@afw/schemas";
+import { repoRoot, resolveWorkRoot } from "../../scripts/env-bootstrap.ts";
+import {
+  EMPTY_PROVISIONING_DECLARATION,
+  gate3EvidenceContextOf,
+  gate3EvidenceErrors,
+  normalizeLeg,
+  REQUIRED_LEG_EVIDENCE,
+  REQUIRED_REAL_LEGS,
+  type Phase1Context,
+  type Phase1Leg,
+} from "./lib/phase1.ts";
+import {
+  CHILD_CREATION_TOOL,
+  committedFromGit,
+  DETACHED_MILESTONES,
+  detachedArtifactPath,
+  MOUNTED_WORKFLOW_FAMILY,
+  requiredNegatives,
+  verifyDetachedArtifact,
+  type CommittedReader,
+  type DetachedCreator,
+  type DetachedNegative,
+  type DetachedProofArtifact,
+} from "./detached/artifact.ts";
+import {
+  DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS,
+  DETACHED_CLIENT_LEG_PROVIDERS,
+  DETACHED_CREATORS,
+  detachedClientLeg,
+  mechanismOf,
+} from "./detached/index.ts";
+import {
+  cliCreator,
+  cliNegatives,
+  cliTestDriverRefusals,
+  defaultEntries,
+  ProofSession,
+  removeTree,
+} from "./detached/proof.ts";
+import { probeNegatives } from "./detached/ipc-probe.ts";
+import { poll } from "./detached/process.ts";
+
+const REPO = repoRoot();
+const REVISION = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO, encoding: "utf8" }).trim();
+const WORK = resolveWorkRoot().workRoot;
+mkdirSync(path.join(WORK, "tmp"), { recursive: true });
+/** The self-test's own evidence root (never the real `<AFW_WORK_ROOT>/suites` tree), removed at the end. */
+const EVIDENCE = mkdtempSync(path.join(WORK, "tmp", "ds-"));
+const MUTANTS = path.join(REPO, "tests", "acceptance", "detached", "mutants");
+const LEG_MS = 150_000;
+
+afterAll(() => {
+  expect(removeTree(EVIDENCE)).toBe(true);
+});
+
+/** The real artifacts, by creator, captured from the real legs below. */
+const real = new Map<DetachedCreator, DetachedProofArtifact>();
+
+/** A Phase-1 context that records every field read; only the four leg fields exist. */
+function recordingContext(): { readonly ctx: Phase1Context; readonly read: Set<string> } {
+  const read = new Set<string>();
+  const fields: Record<string, unknown> = { workRoot: EVIDENCE, repoRoot: REPO, revision: REVISION };
+  const ctx = new Proxy(fields, {
+    get(target, key) {
+      if (typeof key === "string") read.add(key);
+      return target[key as string];
+    },
+  }) as unknown as Phase1Context;
+  return { ctx, read };
+}
+
+function readArtifact(relative: string): unknown {
+  return JSON.parse(readFileSync(path.join(EVIDENCE, ...relative.split("/")), "utf8"));
+}
+
+function scratchLeftovers(): string[] {
+  const tmp = path.join(EVIDENCE, "tmp");
+  return existsSync(tmp) ? readdirSync(tmp) : [];
+}
+
+describe("each creator's detached-client leg runs for real and passes (spec 8.4)", () => {
+  for (const creator of DETACHED_CREATORS) {
+    const name = mechanismOf(creator);
+    test(`${name}: a real pending dispatch survives its killed creator and a fresh second client drives it`, async () => {
+      expect(REQUIRED_REAL_LEGS as readonly string[]).toContain(name);
+      const provider = DETACHED_CLIENT_LEG_PROVIDERS.find((p) => p.name === name)!;
+      expect({ gate: provider.gate, kind: provider.kind }).toEqual({ gate: "GATE-3", kind: "real" });
+
+      const { ctx, read } = recordingContext();
+      const legs = await provider.provide(ctx);
+      expect(legs).toHaveLength(1);
+      const leg = legs[0]!;
+      expect(leg.reason).toBeUndefined();
+      expect({ name: leg.name, kind: leg.kind, outcome: leg.outcome }).toEqual({ name, kind: "real", outcome: "pass" });
+      // The provider reads only the four leg fields: no provisioning snapshot or declaration.
+      expect([...read].sort().every((key) => ["repoRoot", "revision", "signal", "workRoot"].includes(key))).toBe(true);
+      expect(read.has("provisioning") || read.has("declaration")).toBe(false);
+
+      // Exactly the MECHANISM evidence REQUIRED_LEG_EVIDENCE asks for.
+      expect(REQUIRED_LEG_EVIDENCE[name]).toEqual({ artifact: true, confinement: false, probeRoutes: 0, pairing: "none" });
+      expect(leg.evidence).toHaveLength(1);
+      const evidence = leg.evidence![0]!;
+      expect(evidence.kind).toBe("artifact");
+      if (evidence.kind !== "artifact") throw new Error("unreachable");
+      expect(evidence).toMatchObject({ mechanism: name, source: "production", path: detachedArtifactPath(REVISION, creator) });
+      expect(isGate3ArtifactPath(evidence.path, REVISION)).toBe(true);
+
+      const artifact = readArtifact(evidence.path) as DetachedProofArtifact;
+      expect(evidenceDigest(artifact)).toBe(evidence.digest);
+      expect(artifact).toMatchObject({ revision: REVISION, creator, mechanism: name, source: "production", transport: "os-local" });
+      expect(artifact.timeline).toEqual([...DETACHED_MILESTONES]);
+      expect(artifact.service.mountedFamily).toEqual([...MOUNTED_WORKFLOW_FAMILY]);
+      expect(artifact.held).toEqual({ proofDispatches: 1, pendingAfterCreatorTermination: true, pendingAfterNegatives: true, cancelledByStop: true });
+      expect(artifact.secondClient.status.runId).toBe(artifact.runs.proof);
+      expect(artifact.secondClient.progress.notifications).toBeGreaterThan(0);
+      expect(artifact.secondClient.stop.stopped).toBe(true);
+      expect(artifact.secondClient.terminal.viaRead).toBe(artifact.secondClient.terminal.viaWait);
+      expect(artifact.negatives.every((n) => n.denied)).toBe(true);
+      expect(artifact.negatives).toHaveLength(requiredNegatives(creator).length);
+      expect(artifact.testDrivers.every((t) => t.denied && t.runsCreated === 0 && t.dispatches === 0)).toBe(true);
+      expect(artifact.bearers.findings).toBe(0);
+      if (creator === "mcp") {
+        expect(artifact.mcpTools!.filter((t) => t.startsWith("workflow_")).sort()).toEqual([...MOUNTED_WORKFLOW_FAMILY, CHILD_CREATION_TOOL].sort());
+      } else {
+        expect(artifact.creatorProcess.terminated === "killed" || creator === "cli").toBe(true);
+      }
+      if (creator !== "cli") {
+        expect(artifact.creatorProcess).toEqual({ terminated: "killed", aliveAtTermination: true, exit: { code: null, signal: "SIGKILL" } });
+      }
+
+      // The injected verifier and the contract's own finalize check both accept the leg.
+      expect(DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS[name](artifact, { revision: REVISION, leg: name, routes: [] })).toBeUndefined();
+      expect(gate3LegArtifactError(leg, REVISION, new Map(), {
+        artifact: (p) => (p === evidence.path ? readArtifact(p) : undefined),
+        verifiers: DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS,
+      })).toBeUndefined();
+      expect(normalizeLeg(leg).outcome).toBe("pass");
+      // No bearer value and no physical path in the persisted artifact.
+      const text = readFileSync(path.join(EVIDENCE, ...evidence.path.split("/")), "utf8");
+      expect(text.includes(WORK) || text.includes(WORK.replace(/\\/g, "/")) || text.includes(REPO)).toBe(false);
+      // Every child process was reaped and the scratch state removed.
+      expect(scratchLeftovers()).toEqual([]);
+      real.set(creator, artifact);
+    }, LEG_MS);
+  }
+});
+
+type Mutation = readonly [label: string, mutate: (a: Record<string, any>) => void];
+
+function negativeMutations(creator: DetachedCreator): Mutation[] {
+  const out: Mutation[] = [];
+  const find = (a: Record<string, any>, n: Pick<DetachedNegative, "control" | "route" | "op">) =>
+    (a.negatives as DetachedNegative[]).findIndex((x) => x.control === n.control && x.route === n.route && x.op === n.op);
+  for (const required of requiredNegatives(creator)) {
+    const tag = `${required.control} on ${required.route} ${required.op}`;
+    out.push([`${tag} not denied`, (a) => { a.negatives[find(a, required)] = { ...a.negatives[find(a, required)], denied: false, code: "" }; }]);
+    out.push([`${tag} not denied (code kept)`, (a) => { a.negatives[find(a, required)].denied = false; }]);
+    out.push([`${tag} missing`, (a) => { a.negatives.splice(find(a, required), 1); }]);
+    out.push([`${tag} refused with another code`, (a) => { a.negatives[find(a, required)].code = required.code === "unauthorized" ? "no-run-capability" : "unauthorized"; }]);
+  }
+  out.push(["a negative control repeated", (a) => { a.negatives.push({ ...a.negatives[0] }); }]);
+  return out;
+}
+
+const COMMON_MUTATIONS: Mutation[] = [
+  ["another format", (a) => { a.format = "afw-detached-client-proof/0"; }],
+  ["a rehearsal source", (a) => { a.source = "rehearsal"; }],
+  ["another revision", (a) => { a.revision = "0".repeat(40); }],
+  ["an in-process transport", (a) => { a.transport = "in-process"; }],
+  ["a service without the control-init host authority", (a) => { a.service.hostAuthority = "self-asserted"; }],
+  ["a service with a client-selected driver", (a) => { a.service.serviceDriver = "fake"; }],
+  ["six mounted workflow tools", (a) => { a.service.mountedFamily = [...a.service.mountedFamily, "workflow_extra"]; }],
+  ["four mounted workflow tools", (a) => { a.service.mountedFamily = a.service.mountedFamily.filter((t: string) => t !== "workflow_guide"); }],
+  ["a child route mounted as top-level", (a) => { a.service.childRouteScope = "top-level"; }],
+  ["one run", (a) => { a.runs.other = a.runs.proof; }],
+  ["the second client before the creator was terminated", (a) => {
+    const t = a.timeline as string[];
+    const i = t.indexOf("creator-terminated");
+    const j = t.indexOf("second-client-status");
+    [t[i], t[j]] = [t[j]!, t[i]!];
+  }],
+  ["no held dispatch", (a) => { a.held.proofDispatches = 0; }],
+  ["two dispatches", (a) => { a.held.proofDispatches = 2; }],
+  ["the dispatch released with the creator", (a) => { a.held.pendingAfterCreatorTermination = false; }],
+  ["the dispatch released by a negative control", (a) => { a.held.pendingAfterNegatives = false; }],
+  ["the stop never reaching the held dispatch", (a) => { a.held.cancelledByStop = false; }],
+  ["a creator that was not terminated", (a) => { a.creatorProcess.terminated = "running"; }],
+  ["a killed creator that was not alive", (a) => { a.creatorProcess = { terminated: "killed", aliveAtTermination: false, exit: { code: null, signal: "SIGKILL" } }; }],
+  ["a killed creator that ended cleanly", (a) => { a.creatorProcess = { terminated: "killed", aliveAtTermination: true, exit: { code: 0, signal: null } }; }],
+  ["a creator without its exit status", (a) => { delete a.creatorProcess.exit; }],
+  ["an exited creator whose verb failed", (a) => { a.creatorProcess = { terminated: "exited", aliveAtTermination: false, exit: { code: 1, signal: null } }; }],
+  ["no second client", (a) => { a.secondClient.processes = 0; }],
+  ["a card of another run", (a) => { a.secondClient.status.runId = a.runs.other; }],
+  ["a card without the running operation", (a) => { a.secondClient.status.runningTasks = 0; }],
+  ["no progress on the waiting result", (a) => { a.secondClient.progress.notifications = 0; }],
+  ["progress without the running operation", (a) => { a.secondClient.progress.runningObserved = false; }],
+  ["a stop that did not stop", (a) => { a.secondClient.stop.stopped = false; }],
+  ["a running terminal outcome", (a) => { a.secondClient.terminal = { viaWait: "running", viaRead: "running" }; }],
+  ["two different terminal outcomes", (a) => { a.secondClient.terminal.viaRead = a.secondClient.terminal.viaWait === "completed" ? "failed" : "completed"; }],
+  ["a client-selected test driver accepted", (a) => { a.testDrivers[0] = { ...a.testDrivers[0], denied: false, code: "" }; }],
+  ["a client-selected test driver accepted (code kept)", (a) => { a.testDrivers[1].denied = false; }],
+  ["a refused test driver that still created a run", (a) => { a.testDrivers[1].runsCreated = 1; }],
+  ["a refused test driver that still dispatched", (a) => { a.testDrivers[0].dispatches = 1; }],
+  ["a test-driver refusal with another code", (a) => { a.testDrivers[0].code = "driver-ineligible"; }],
+  ["a test-driver selection never tried", (a) => { a.testDrivers.pop(); }],
+  ["a bearer leak", (a) => { a.bearers.findings = 1; }],
+  ["an empty bearer scan", (a) => { a.bearers.streamsScanned = 0; }],
+];
+
+const MCP_MUTATIONS: Mutation[] = [
+  ["another committed tree", (a) => { a.install.treeId = "0".repeat(40); }],
+  ["another server than the committed one", (a) => { a.install.serverDigest = "sha-256:" + "0".repeat(64); }],
+  ["no install record", (a) => { delete a.install; }],
+  ["an extra workflow tool on the installed server", (a) => { a.mcpTools = [...a.mcpTools, "workflow_extra"]; }],
+  ["a missing workflow tool on the installed server", (a) => { a.mcpTools = a.mcpTools.filter((t: string) => t !== "workflow_stop"); }],
+  ["a long-lived creator that exited instead of being killed", (a) => { a.creatorProcess = { terminated: "exited", aliveAtTermination: false, exit: { code: 0, signal: null } }; }],
+];
+
+describe("THE detached-client verifier rejects every known-bad variation of each real artifact", () => {
+  for (const creator of DETACHED_CREATORS) {
+    const name = mechanismOf(creator);
+    test(`${name}: each bad variation is rejected with a reason`, () => {
+      const base = real.get(creator);
+      if (!base) throw new Error(`the real ${name} leg did not produce an artifact`);
+      const context = { revision: REVISION, leg: name, routes: [] };
+      expect(verifyDetachedArtifact(base, context)).toBeUndefined();
+      const mutations: Mutation[] = [...COMMON_MUTATIONS, ...negativeMutations(creator)];
+      if (creator === "mcp") mutations.push(...MCP_MUTATIONS);
+      else {
+        mutations.push(["an install record on a non-MCP creator", (a) => { a.install = real.get("mcp")?.install ?? {}; }]);
+        if (creator === "library") {
+          mutations.push(["a long-lived creator that exited", (a) => { a.creatorProcess = { terminated: "exited", aliveAtTermination: false, exit: { code: 0, signal: null } }; }]);
+        }
+      }
+      const accepted: string[] = [];
+      for (const [label, mutate] of mutations) {
+        const bad = structuredClone(base) as unknown as Record<string, any>;
+        mutate(bad);
+        if (verifyDetachedArtifact(bad, context) === undefined) accepted.push(label);
+      }
+      expect(accepted).toEqual([]);
+      expect(mutations.length).toBeGreaterThan(40);
+      // Bound to its own leg and to no probe route.
+      const other = DETACHED_CREATORS.find((c) => c !== creator)!;
+      expect(verifyDetachedArtifact(base, { ...context, leg: mechanismOf(other) })).toBeDefined();
+      expect(verifyDetachedArtifact(base, { ...context, routes: [{}] })).toBeDefined();
+      expect(verifyDetachedArtifact(null, context)).toBeDefined();
+    });
+  }
+
+  test("an unreadable committed install fails the MCP artifact closed", () => {
+    const base = real.get("mcp");
+    if (!base) throw new Error("the real MCP leg did not produce an artifact");
+    const unreadable: CommittedReader = { fileDigest: () => undefined, treeId: () => undefined };
+    expect(verifyDetachedArtifact(base, { revision: REVISION, leg: "detached-client-mcp" }, unreadable)).toBeDefined();
+    expect(verifyDetachedArtifact(base, { revision: REVISION, leg: "detached-client-mcp" }, committedFromGit)).toBeUndefined();
+  });
+
+  test("the contract's finalize check refuses a tampered or misplaced artifact", () => {
+    const base = real.get("cli");
+    if (!base) throw new Error("the real CLI leg did not produce an artifact");
+    const pathOk = detachedArtifactPath(REVISION, "cli");
+    const leg = (evidencePath: string, digest: string): Phase1Leg => ({
+      name: "detached-client-cli", kind: "real", outcome: "pass",
+      evidence: [{ kind: "artifact", mechanism: "detached-client-cli", path: evidencePath, digest, source: "production" }],
+    });
+    const tampered = { ...structuredClone(base), negatives: base.negatives.map((n, i) => (i === 0 ? { ...n, denied: false } : n)) };
+    const reader = (artifact: unknown) => ({ artifact: (p: string) => (p === pathOk ? artifact : undefined), verifiers: DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS });
+    expect(gate3LegArtifactError(leg(pathOk, evidenceDigest(base)), REVISION, new Map(), reader(base))).toBeUndefined();
+    // The digest no longer binds the bytes.
+    expect(gate3LegArtifactError(leg(pathOk, evidenceDigest(base)), REVISION, new Map(), reader(tampered))).toBeDefined();
+    // Re-digested, the verifier still refuses the broken control.
+    expect(gate3LegArtifactError(leg(pathOk, evidenceDigest(tampered)), REVISION, new Map(), reader(tampered))).toContain("not denied");
+    // Outside the revision's GATE-3 evidence directory.
+    expect(gate3LegArtifactError(leg(`suites/gate-3/${"0".repeat(40)}/detached/client-cli.json`, evidenceDigest(base)), REVISION, new Map(), reader(base))).toBeDefined();
+    // Without the injected verifier the leg fails closed.
+    expect(gate3LegArtifactError(leg(pathOk, evidenceDigest(base)), REVISION, new Map(), { artifact: () => base, verifiers: {} })).toBeDefined();
+  });
+});
+
+/** A session over an isolated service started from `daemonEntry`, with the host proof provisioned. */
+async function serviceSession(creator: DetachedCreator, daemonEntry?: string): Promise<ProofSession> {
+  const entries = { ...defaultEntries(REPO), ...(daemonEntry ? { daemon: daemonEntry } : {}) };
+  const session = new ProofSession(creator, { workRoot: EVIDENCE, repoRoot: REPO, revision: REVISION }, entries);
+  await session.controlInit();
+  await session.startService();
+  return session;
+}
+
+describe("each negative control catches its guard being removed (revert -> the control fails)", () => {
+  test("the CLI never recovers an owner capability by run id: a legacy owner-token reader is caught", async () => {
+    const s = await serviceSession("cli");
+    try {
+      const outcome = await cliCreator(s);
+      await poll(() => s.heldDispatch(outcome.proof.runId), 30_000, "the held dispatch");
+      // The shipped entry: denied.
+      await cliNegatives(s, outcome.proof, outcome.other);
+      const shipped = s.negatives.filter((n) => n.control === "legacy-owner-token");
+      expect(shipped.length).toBe(3);
+      expect(shipped.every((n) => n.denied && n.code === "no-run-capability")).toBe(true);
+      // The regressed entry: the same control is NOT denied.
+      s.negatives.length = 0;
+      await cliNegatives(s, outcome.proof, outcome.other, path.join(MUTANTS, "owner-token-cli.ts"));
+      const regressed = s.negatives.filter((n) => n.control === "legacy-owner-token");
+      expect(regressed.length).toBe(3);
+      expect(regressed.filter((n) => !n.denied).length).toBeGreaterThan(0);
+      // ...and THE verifier fails the leg on it.
+      const base = real.get("cli");
+      if (base) {
+        const broken = { ...structuredClone(base), negatives: base.negatives.map((n) =>
+          n.control === "legacy-owner-token" ? regressed.find((r) => r.op === n.op)! : n) };
+        expect(verifyDetachedArtifact(broken, { revision: REVISION, leg: "detached-client-cli" })).toContain("legacy-owner-token");
+      }
+    } finally {
+      expect(await s.dispose()).toBe(true);
+    }
+  }, LEG_MS);
+
+  test("the receiver never recovers owner authority from a run id: a recovering transport is caught", async () => {
+    const shipped = await serviceSession("cli");
+    try {
+      const outcome = await cliCreator(shipped);
+      await poll(() => shipped.heldDispatch(outcome.proof.runId), 30_000, "the held dispatch");
+      const denied = [
+        ...await probeNegatives(shipped.dialService, "ipc", outcome.proof.runId, ["status", "result"], outcome.other.runCapability),
+        ...await probeNegatives(shipped.dialAttested, "trusted-control", outcome.proof.runId, ["status", "result"], outcome.other.runCapability),
+      ];
+      expect(denied).toHaveLength(8);
+      expect(denied.every((n) => n.denied && n.code === "unauthorized")).toBe(true);
+    } finally {
+      expect(await shipped.dispose()).toBe(true);
+    }
+    const s = await serviceSession("cli", path.join(MUTANTS, "recovering-daemon.ts"));
+    try {
+      const outcome = await cliCreator(s);
+      await poll(() => s.heldDispatch(outcome.proof.runId), 30_000, "the held dispatch");
+      const regressed = [
+        ...await probeNegatives(s.dialService, "ipc", outcome.proof.runId, ["status", "result"], outcome.other.runCapability),
+        ...await probeNegatives(s.dialAttested, "trusted-control", outcome.proof.runId, ["status", "result"], outcome.other.runCapability),
+      ];
+      expect(regressed).toHaveLength(8);
+      expect(regressed.every((n) => !n.denied)).toBe(true);
+      const base = real.get("library");
+      if (base) {
+        const broken = { ...structuredClone(base), negatives: base.negatives.map((n) =>
+          regressed.find((r) => r.route === n.route && r.control === n.control && r.op === n.op) ?? n) };
+        expect(verifyDetachedArtifact(broken, { revision: REVISION, leg: "detached-client-library" })).toContain("not denied");
+      }
+    } finally {
+      expect(await s.dispose()).toBe(true);
+    }
+  }, LEG_MS);
+
+  test("a client-selected test driver is refused only while the public allow-list stands: an open service is caught", async () => {
+    const s = await serviceSession("cli", path.join(MUTANTS, "open-driver-daemon.ts"));
+    try {
+      await cliTestDriverRefusals(s);
+      const fake = s.testDrivers.find((t) => t.selection === "fake")!;
+      expect(fake.denied).toBe(false);
+      expect(fake.runsCreated).toBe(1);
+      const base = real.get("cli");
+      if (base) {
+        const broken = { ...structuredClone(base), testDrivers: [...s.testDrivers] };
+        expect(verifyDetachedArtifact(broken, { revision: REVISION, leg: "detached-client-cli" })).toBeDefined();
+      }
+    } finally {
+      expect(await s.dispose()).toBe(true);
+    }
+  }, LEG_MS);
+});
+
+describe("a broken detached-client leg fails, never withholds, and cleans up", () => {
+  test("an unreadable committed install fails the MCP leg with a redacted reason", async () => {
+    const leg = await detachedClientLeg("mcp", { workRoot: EVIDENCE, repoRoot: REPO, revision: "f".repeat(40) });
+    expect(leg.kind).toBe("real");
+    expect(leg.outcome).toBe("fail");
+    expect(leg.reason).toContain("the detached-client proof failed");
+    expect(leg.reason!.includes(WORK) || leg.reason!.includes(WORK.replace(/\\/g, "/"))).toBe(false);
+    expect(leg.reason!.includes(REPO) || leg.reason!.includes(REPO.replace(/\\/g, "/"))).toBe(false);
+    expect(leg.prerequisites).toBeUndefined();
+    expect(normalizeLeg(leg).outcome).toBe("fail");
+    expect(scratchLeftovers()).toEqual([]);
+  }, LEG_MS);
+
+  test("an unsupported detached-client leg is reclassified as a failure by the contract", () => {
+    // These legs need no provisioning: no vocabulary item can withhold them.
+    const withheld = normalizeLeg({ name: "detached-client-cli", kind: "real", outcome: "unsupported", reason: "no daemon" });
+    expect(withheld.outcome).toBe("fail");
+  });
+});
+
+// LAST, and the only place this suite touches a GATE-3 evidence context: THE GATE-3
+// evidence rule (`gate3EvidenceErrors`, re-exported by `lib/phase1.ts`) over a context
+// built by the contract's own `gate3EvidenceContextOf` from the contract's
+// `EMPTY_PROVISIONING_DECLARATION` and no exercised route — nothing declared, nothing
+// probed. No provisioning snapshot is built or consulted, and the standalone aggregation
+// path (`gate3EvidenceContextFromSummary` / `aggregatePhase1` for GATE-3) is not used.
+describe("the detached legs satisfy THE GATE-3 evidence rule with nothing declared or probed", () => {
+  test("each real detached leg's evidence is backed; a stripped or foreign evidence list is not", () => {
+    const context = gate3EvidenceContextOf({ revision: REVISION, declaration: EMPTY_PROVISIONING_DECLARATION, routes: [] });
+    for (const creator of DETACHED_CREATORS) {
+      const artifact = real.get(creator);
+      if (!artifact) throw new Error(`the real ${mechanismOf(creator)} leg did not produce an artifact`);
+      const evidence = { kind: "artifact" as const, mechanism: mechanismOf(creator), path: detachedArtifactPath(REVISION, creator),
+        digest: evidenceDigest(artifact), source: "production" as const };
+      const leg = { name: mechanismOf(creator), kind: "real" as const, outcome: "pass" as const, evidence: [evidence] };
+      expect(gate3EvidenceErrors([leg], context).size).toBe(0);
+      expect(gate3EvidenceErrors([{ ...leg, evidence: [] }], context).size).toBe(1);
+      const other = mechanismOf(DETACHED_CREATORS.find((c) => c !== creator)!);
+      expect(gate3EvidenceErrors([{ ...leg, evidence: [{ ...evidence, mechanism: other }] }], context).size).toBe(1);
+    }
+  });
+});
