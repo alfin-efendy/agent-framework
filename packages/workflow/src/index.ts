@@ -355,6 +355,7 @@ export {
   localUser,
   serveFramedRequest,
   createInProcessServer,
+  createOsLocalTransport,
 } from "./ipc/index.ts";
 export type {
   IpcFrame,
@@ -363,6 +364,10 @@ export type {
   InProcessServer,
   InProcessServerConfig,
   InProcessClientOptions,
+  OsLocalTransport,
+  OsLocalTransportConfig,
+  OsLocalConnectOptions,
+  SessionResolver,
 } from "./ipc/index.ts";
 
 // Supervisor-owned commit service + trusted-side writer verification.

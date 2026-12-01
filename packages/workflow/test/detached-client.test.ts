@@ -124,7 +124,7 @@ describe("the detached-client proof through the daemon (spec 8.1/8.4)", () => {
 
     // --- Run A: created through the library, its dispatch held --------------------
     const handleA = await libraryRun("async function run(){ return await agent('p'); }", {
-      open: (opts) => daemon.openControlClient(opts),
+      open: (opts) => daemon.openControlClient({ ...opts, hostEvidence: HOST_EVIDENCE }),
       params: { scriptId: "detached-a", driverId: "claude-cli" },
       presentation: { hostEvidence: HOST_EVIDENCE },
     });
@@ -146,7 +146,7 @@ describe("the detached-client proof through the daemon (spec 8.1/8.4)", () => {
 
     // --- Run B: a distinct run, for the wrong-capability denial -------------------
     const handleB = await libraryRun("async function run(){ return await agent('q'); }", {
-      open: (opts) => daemon.openControlClient(opts),
+      open: (opts) => daemon.openControlClient({ ...opts, hostEvidence: HOST_EVIDENCE }),
       params: { scriptId: "detached-b", driverId: "codex-exec" },
       presentation: { hostEvidence: HOST_EVIDENCE },
     });
@@ -156,7 +156,7 @@ describe("the detached-client proof through the daemon (spec 8.1/8.4)", () => {
     await handleB.close();
 
     // --- A FRESH second client drives run A with ONLY the transferred authority ---
-    const second: IpcClientTransport = daemon.openControlClient();
+    const second: IpcClientTransport = daemon.openControlClient({ hostEvidence: HOST_EVIDENCE });
     await second.connect();
 
     // It observes the still-running op and reads its card.
@@ -252,7 +252,7 @@ describe("the detached-client proof through the daemon (spec 8.1/8.4)", () => {
     let code: string | undefined;
     try {
       await libraryRun("async function run(){ return await agent('p'); }", {
-        open: (opts) => daemon.openControlClient(opts),
+        open: (opts) => daemon.openControlClient({ ...opts, hostEvidence: HOST_EVIDENCE }),
         params: { scriptId: "forbidden", driverId: "fake" },
         presentation: { hostEvidence: HOST_EVIDENCE },
       });

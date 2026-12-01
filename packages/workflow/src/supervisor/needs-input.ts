@@ -40,7 +40,10 @@ export type DecisionRefusal =
   | "capability-mismatch"
   | "target-mismatch"
   | "invalid-answer"
-  | "already-decided";
+  | "already-decided"
+  // The validated answer could not be admitted credential-free; it is refused so a
+  // credential never crosses back on the IPC reply (spec 13.1).
+  | "credential-bearing-answer";
 
 /** The outcome of resolving a decision against the pending store. */
 export type ResolveResult =

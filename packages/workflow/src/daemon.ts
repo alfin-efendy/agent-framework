@@ -70,7 +70,7 @@ import { SupervisorIpcServer } from "./supervisor/ipc-server.ts";
 import { createSupervisorMcpFamily } from "./supervisor/mcp-handlers.ts";
 import { createInProcessServer } from "./ipc/index.ts";
 import type {
-  IpcClientTransport, IpcEndpointInfo, IpcServerTransport, RunHandoff,
+  IpcClientTransport, IpcEndpointInfo, IpcPeerSession, IpcServerTransport, RunHandoff,
 } from "./contracts/ipc.ts";
 import type { SupervisorMcpMountPoint, SupervisorMcpRegistration } from "@afw/schemas";
 
@@ -207,11 +207,41 @@ export interface WorkflowDaemon {
    * client uses this as its `OpenControlClient`). Throws when a custom server
    * transport was injected — production clients dial the OS-local address instead.
    */
-  openControlClient(options?: { readonly privateDescriptor?: (pair: RunHandoff) => Promise<void> }): IpcClientTransport;
+  openControlClient(options?: {
+    readonly privateDescriptor?: (pair: RunHandoff) => Promise<void>;
+    /**
+     * A connection-level host attestation (spec 7.6): the server resolves it into a
+     * connection-bound session (the attested host ceiling + a trusted interactive human
+     * verifier). The ceiling and the owner reader grant are derived ONLY from this
+     * session — a self-presented host-evidence string on the wire is not trusted.
+     */
+    readonly hostEvidence?: string;
+    /** A pre-built connection session (overrides `hostEvidence`), for tests/composition. */
+    readonly session?: IpcPeerSession;
+  }): IpcClientTransport;
   /** Register a further trusted host integration's attested ceiling (spec 7.6). */
   registerHostIntegration(hostEvidence: string, ceiling: Grant): void;
   /** Shut the control server (and all its clients) down. */
   close(): Promise<void>;
+}
+
+/**
+ * Build the connection-bound session for a host attestation (spec 7.6): the attested
+ * ceiling with its expiry, plus a trusted interactive human verifier bound to this
+ * (composition-designated) host connection. Returns undefined when no host integration
+ * is attested for the evidence, so an unattested connection carries no session and is
+ * refused a top-level ceiling / producing reader grant.
+ */
+function sessionForHost(supervisor: Supervisor, hostEvidence: string | undefined): IpcPeerSession | undefined {
+  const binding = supervisor.hostCeilingBinding(hostEvidence);
+  if (!binding) return undefined;
+  return {
+    currentGrant: () => supervisor.hostCeilingBinding(hostEvidence) ?? undefined,
+    verifyHuman: (_decision, evidence) => ({
+      identity: typeof evidence === "string" && evidence.trim() ? evidence : "operator",
+      expiresAt: binding.expiresAt,
+    }),
+  };
 }
 
 /**
@@ -270,6 +300,13 @@ export async function createWorkflowDaemon(options: WorkflowDaemonOptions): Prom
         ...(options.observeFrame ? { observeFrame: options.observeFrame } : {}),
       });
   const transport = options.serverTransport ?? inProcessServer!;
+  // An OS-local transport is constructed before the supervisor it serves, so bind its
+  // session resolver now: a connection's host attestation resolves to the SAME
+  // connection-bound session the in-process path installs (spec 7.6), never a wire string.
+  const bindable = transport as Partial<{ bindSessionResolver(resolve: (hostEvidence: string | undefined) => IpcPeerSession | undefined): void }>;
+  if (typeof bindable.bindSessionResolver === "function") {
+    bindable.bindSessionResolver((hostEvidence) => sessionForHost(supervisor, hostEvidence));
+  }
   const endpoint = await ipcServer.listen(transport);
 
   return {
@@ -283,7 +320,14 @@ export async function createWorkflowDaemon(options: WorkflowDaemonOptions): Prom
       if (!inProcessServer) {
         throw new Error("openControlClient is available only on the default in-process server; dial the OS-local control address instead");
       }
-      return inProcessServer.openClient(clientOptions);
+      // Resolve a connection-bound session from a host attestation (the attested ceiling
+      // with its expiry + a trusted interactive human verifier for this connection), so
+      // the receiver derives the ceiling/reader grant ONLY from the session.
+      const session = clientOptions.session ?? sessionForHost(supervisor, clientOptions.hostEvidence);
+      return inProcessServer.openClient({
+        ...(clientOptions.privateDescriptor ? { privateDescriptor: clientOptions.privateDescriptor } : {}),
+        ...(session ? { session } : {}),
+      });
     },
     registerHostIntegration: (hostEvidence, ceiling) => supervisor.registerHostIntegration(hostEvidence, ceiling),
     async close() {

@@ -258,6 +258,36 @@ describe("needs-input through the supervisor (F46/F45)", () => {
     expect(decisions).not.toContain(secret);
   });
 
+  test("a seeded secret in a human ANSWER is scrubbed from the continuation, decisions.jsonl AND the answer reply (spec 13.1)", async () => {
+    const secret = `SEEDED-ANSWER-${randomUUID()}`;
+    const workRoot = freshWorkRoot("answer-redact");
+    const fake = new FakeDriver({ responses: { q: { kind: "failure" as const, failure: {
+      code: "needs-input", message: "which?", remediation: "x", retriable: true } } } });
+    const sup = new Supervisor({
+      workRoot, drivers: { fake }, gitRunner: new RecordingGitRunner("c".repeat(40)),
+      hostOS: process.platform === "win32" ? "windows" : "linux", credentialSeeds: [secret],
+    });
+    const { runId, capabilityToken, completion } = await sup.createDetachedRun(
+      { script: "async function run(){ return await agent('q'); }", scriptId: "ans", args: null, driverId: "fake", interaction: "may-ask" },
+      WRITE, { ceiling: WRITE, deliver: async () => {} });
+    for (let i = 0; i < 2000 && !sup.pendingItemOf(runId); i++) await tick();
+    const pending = sup.pendingItemOf(runId)!;
+
+    // The human answer embeds a seeded secret.
+    const reply = sup.answerQuestion({ runId, opId: pending.opId, revision: pending.revision,
+      humanIdentity: "ada", runCapabilityToken: capabilityToken, answer: { note: `token=${secret}` } });
+    expect(reply.status).toBe("answered"); // a clean (scrubbable) answer continues
+    expect(JSON.stringify(reply)).not.toContain(secret); // the IPC reply is scrubbed
+
+    const result = await completion;
+    expect(result.status).toBe("completed");
+    expect(JSON.stringify(result.value ?? null)).not.toContain(secret); // the continuation value is scrubbed
+
+    const decisions = readFileSync(path.join(runDir(workRoot, runId), "decisions.jsonl"), "utf8");
+    expect(decisions).toContain("human-decision"); // positive: a REAL decision was written for the clean answer
+    expect(decisions).not.toContain(secret); // and it carries no seeded secret
+  });
+
   test("an approval gate pauses gated work; a denial resolves it and an approval releases it once", async () => {
     const fake = new FakeDriver();
     const sup = makeSupervisor("gate", { fake });
@@ -286,14 +316,16 @@ describe("detached-client proof over authenticated IPC (8.1/8.4) and the host ce
     const ipc = createInProcessServer({ authenticate: server.authenticator() });
     await server.listen(ipc);
 
-    // The creating client designates a private descriptor; the capability arrives there.
+    // The creating client's connection is bound to the attested host ceiling via a
+    // session (spec 7.6); the capability arrives on the private descriptor.
+    const hostSession = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
     let handoff: RunHandoff | undefined;
-    const creator = ipc.openClient({ privateDescriptor: async (pair) => { handoff = pair; } });
+    const creator = ipc.openClient({ privateDescriptor: async (pair) => { handoff = pair; }, session: hostSession });
     await creator.connect();
     const createReply = await creator.request(
       { protocol: "afw-ipc/1", id: "c1", op: "run",
         params: { script: "async function run(){ return await agent('p'); }", scriptId: "ipc", driverId: "hold" } },
-      { hostEvidence: "host-session-1" });
+      {});
     expect(createReply.ok).toBe(true);
     const runId = (createReply.result as { runId: string }).runId;
     expect(handoff?.runId).toBe(runId);
@@ -394,6 +426,62 @@ describe("receiver-bound authority over the REAL IPC server (blockers)", () => {
     expect(created.ok).toBe(true);
     expect(typeof handoff?.runCapability).toBe("string");
     gated.releaseWith("done");
+    await ipc.close();
+  });
+
+  test("#2: an unbound peer is refused a ceiling; a sessionless reader is denied producing authority; a narrowed resumer is bounded", async () => {
+    const fake = new FakeDriver();
+    const sup = makeSupervisor("live-authority", { fake });
+    sup.registerHostIntegration("host-x", WRITE);
+    const server = new SupervisorIpcServer(sup, WRITE);
+    const ipc = createInProcessServer({ authenticate: server.authenticator() });
+    await server.listen(ipc);
+    const run = (id: string, params: Record<string, unknown>): IpcRequest => ({ protocol: "afw-ipc/1", id, op: "run", params });
+
+    // (a) An UNBOUND peer presenting a self-asserted hostEvidence STRING on the wire is
+    // still refused: the ceiling comes ONLY from a connection session, never a string.
+    const anon = ipc.openClient({ privateDescriptor: async () => {} });
+    await anon.connect();
+    const missing = await anon.request(
+      run("a1", { script: "async function run(){ return 1; }", scriptId: "x", driverId: "fake" }),
+      { hostEvidence: "host-x" });
+    expect(missing.ok).toBe(false);
+    expect(missing.error?.code).toBe("grant-evidence-missing");
+
+    // Create a WRITE run via a host-bound session.
+    const wSession = { currentGrant: () => ({ grant: WRITE, expiresAt: Date.now() + 1_000_000 }) };
+    let handoff: RunHandoff | undefined;
+    const creator = ipc.openClient({ privateDescriptor: async (p) => { handoff = p; }, session: wSession });
+    await creator.connect();
+    const created = await creator.request(
+      run("c1", { script: "async function run(){ return await agent('p'); }", scriptId: "x", driverId: "fake" }), {});
+    const runId = (created.result as { runId: string }).runId;
+    const cap = handoff!.runCapability;
+    await sup.result(runId, cap, { wait: true }); // settle: value produced under WRITE
+
+    // (b) A reader with NO session is NOT granted the producing authority — the result
+    // read fails closed `reader-grant-insufficient`, not served the WRITE-produced value.
+    const sessionless = ipc.openClient();
+    await sessionless.connect();
+    const refused = await sessionless.request(
+      { protocol: "afw-ipc/1", id: "r1", op: "result", params: { runId, wait: false } }, { runCapability: cap });
+    expect(refused.ok).toBe(false);
+    expect(refused.error?.code).toBe("reader-grant-insufficient");
+    // A reader WITH a WRITE session reads it.
+    const reader = ipc.openClient({ session: wSession });
+    await reader.connect();
+    const read = await reader.request(
+      { protocol: "afw-ipc/1", id: "r2", op: "result", params: { runId, wait: false } }, { runCapability: cap });
+    expect(read.ok).toBe(true);
+
+    // (c) A narrowed resumer (read-only session) resumes the WRITE run BOUNDED to
+    // read-only — it cannot act beyond its current authority.
+    const roResumer = ipc.openClient({ session: { currentGrant: () => ({ grant: RO, expiresAt: Date.now() + 1_000_000 }) } });
+    await roResumer.connect();
+    const resumed = await roResumer.request(
+      { protocol: "afw-ipc/1", id: "re1", op: "resume", params: { runId } }, { runCapability: cap });
+    expect(resumed.ok).toBe(true);
+    expect(sup.runGrant(runId)?.level).toBe("read-only"); // the resumed run is narrowed to the resumer's grant
     await ipc.close();
   });
 

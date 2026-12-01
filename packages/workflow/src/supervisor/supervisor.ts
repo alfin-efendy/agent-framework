@@ -558,11 +558,19 @@ export class Supervisor {
         !ownsRunLock(state.lockOwner, runDir(this.opts.workRoot, runId))) {
       throw new Error("refusing to journal a human-decision for a live run without its run lock");
     }
+    // Project the decision record through the run's redactor and REFUSE on a
+    // non-admitted projection — never fall through and write the unredacted record (spec
+    // 13.1). A credential-bearing decision/answer leaves ZERO write; a clean one is
+    // written scrubbed. A decision write requires the run's redactor.
     const project = state?.project;
-    if (project) {
-      const projected = project(record, "journal");
-      if (projected.kind === "admitted") record = projected.value;
+    if (!project) {
+      throw new Error("refusing to journal a human-decision without the run's redactor");
     }
+    const projected = project(record, "journal");
+    if (projected.kind !== "admitted") {
+      throw new Error("refusing to journal a human-decision whose projection could not be admitted");
+    }
+    record = projected.value;
     const checked = validate("journal", record);
     if (!checked.ok) throw new Error("refusing to journal an invalid human-decision record");
     const file = path.join(runDir(this.opts.workRoot, runId), "decisions.jsonl");
@@ -1854,12 +1862,25 @@ export class Supervisor {
     const outcome = await outcomePromise;
     this.refreshPending(state);
     if (outcome.kind === "answered") {
+      // Project the human answer before it is journaled as the settle value AND returned
+      // as the continuation (spec 13.1): a credential in the answer never reaches the
+      // journal or the script. A non-admitted answer refuses the continuation (the call
+      // settles as failure) rather than leaking the raw value.
+      const projected = state.project(outcome.value, "journal");
+      if (projected.kind !== "admitted") {
+        const failure = makeErrorEnvelope({ code: "credential-bearing-answer",
+          message: "the human answer could not be admitted credential-free; it is refused",
+          remediation: "answer without an embedded credential", retriable: false });
+        this.writeSettleFailure(state, settlement, failure, nextPosition());
+        return { ok: false };
+      }
+      const value = projected.value;
       const record: JournalRecord = {
-        kind: "settle", opId: req.opId, value: outcome.value as never, usage: {},
+        kind: "settle", opId: req.opId, value: value as never, usage: {},
         sideEffect: "none", outputSource: settlement.outputSource, settlementOrder: nextPosition(),
       } as JournalRecord;
       state.journal.appendSync(record);
-      return { ok: true, value: outcome.value };
+      return { ok: true, value };
     }
     // A denied gate (not a question) resolves to null; a question only answers.
     const denied = makeErrorEnvelope({
@@ -2163,7 +2184,7 @@ export class Supervisor {
     runId: string,
     capabilityToken: string,
     projectPolicy: Grant | string,
-    opts: { readonly revisedScript?: string } = {},
+    opts: { readonly revisedScript?: string; readonly readerGrant?: Grant } = {},
   ): Promise<RunResult> {
     if (!this.verifyRunCapability(runId, capabilityToken)) {
       throw controlError(
@@ -2200,7 +2221,13 @@ export class Supervisor {
         driverId: persisted.driverId,
         callerGrant: persisted.callerGrant,
         capability: { runId, token: capabilityToken, digest: digestToken(capabilityToken) },
-        ...(persisted.requestedGrant ? { requestedGrant: persisted.requestedGrant } : {}),
+        // Carry the resumer's LIVE reader grant as an additional ceiling (#2): the
+        // resumed run is intersected down to the resumer's current authority, so a
+        // narrowed resumer cannot act beyond what it now holds. Absent a reader grant
+        // (no session), the run resumes at its persisted requested grant.
+        ...(opts.readerGrant
+          ? { requestedGrant: intersectGrants([persisted.requestedGrant ?? persisted.callerGrant, opts.readerGrant]) }
+          : persisted.requestedGrant ? { requestedGrant: persisted.requestedGrant } : {}),
         ...(persisted.profile ? { profile: persisted.profile } : {}),
         ...(persisted.hostInherited ? { hostInherited: persisted.hostInherited } : {}),
         ...(persisted.profiles ? { profiles: persisted.profiles } : {}),
@@ -2669,6 +2696,17 @@ export class Supervisor {
   answerQuestion(req: AnswerRequest): DecisionResult {
     const result = this.decisionAuthority.answer(req);
     this.afterDecision(req.runId);
+    // Project the answer before it reaches the IPC reply (spec 13.1): the validated
+    // answer value must be scrubbed of any credential before it crosses the control
+    // channel back to the client; a non-admitted answer is refused (zero leak).
+    if (result.status === "answered") {
+      const project = this.runs.get(req.runId)?.project;
+      const projected = project ? project(result.value, "full-result") : undefined;
+      if (!projected || projected.kind !== "admitted") {
+        return { status: "refused", code: "credential-bearing-answer" };
+      }
+      return { status: "answered", value: projected.value };
+    }
     return result;
   }
 

@@ -71,7 +71,9 @@ export class SupervisorIpcServer {
 
   /** Register this server's handler on a transport whose authenticator is `authenticator()`. */
   async listen(transport: IpcServerTransport): Promise<IpcEndpointInfo> {
-    return transport.listen((message, context) => this.handle(message, context));
+    // Pass the authenticator so an OS-backed transport (which, unlike the in-process
+    // pair, is not constructed with it) derives the receiver authority identically.
+    return transport.listen((message, context) => this.handle(message, context), this.authenticator());
   }
 
   /** The receiver-side authenticator the transport consults for every request. */
@@ -96,20 +98,16 @@ export class SupervisorIpcServer {
     if (!peer.sameUser) return undefined;
 
     if (request.op === "run") {
-      // The top-level ceiling is derived from a receiver-authenticated host/session
-      // binding with an expiry (spec 7.6). A connection the transport authenticated as
-      // a host carries it in its session; the in-process offline path resolves it from
-      // the attested host integration. A credential-less connection is never a fresh
-      // top-level caller.
+      // The top-level ceiling is derived ONLY from the CONNECTION-authenticated session
+      // binding the transport installed (spec 7.6). A self-presented `hostEvidence`
+      // string on the public wire is NOT trusted: an unbound peer (no session, or an
+      // expired one) is refused `grant-evidence-missing` — a credential-less connection
+      // is never a fresh top-level caller. The in-process/OS transports install the
+      // session when the connection genuinely attests the host (the composition binds it).
       const bound = peer.session?.currentGrant?.();
-      let ceiling: Grant | undefined;
-      if (bound) {
-        if (bound.expiresAt <= Date.now()) return { kind: "refused", code: "grant-evidence-expired" };
-        ceiling = bound.grant as unknown as Grant;
-      } else {
-        ceiling = this.supervisor.resolveHostCeiling(presentation.hostEvidence);
-      }
-      if (!ceiling) return { kind: "refused", code: "grant-evidence-missing" };
+      if (!bound) return { kind: "refused", code: "grant-evidence-missing" };
+      if (bound.expiresAt <= Date.now()) return { kind: "refused", code: "grant-evidence-expired" };
+      const ceiling = bound.grant as unknown as Grant;
       // Reject an explicit raise BEFORE admission (not clamp): a request that would
       // raise authority above the attested ceiling is refused fail-closed.
       const requested = (request.params as RunParams | null)?.requestedGrant;
@@ -134,15 +132,16 @@ export class SupervisorIpcServer {
     if (typeof runId !== "string" || !this.supervisor.verifyRunCapability(runId, presentation.runCapability)) {
       return undefined;
     }
-    // The owner authority carries the READER's LIVE grant (from the connection-bound
-    // session) when the transport supplies one, so a read is authorized against the
-    // producing provenance AND the reader's current authority (B7/F43). Absent a
-    // session the producing run's grant is used, so the reader check is a no-op until a
-    // live reader grant is bound.
+    // The owner authority carries the READER's LIVE grant from the connection-bound
+    // session, so a read is authorized against the producing provenance AND the reader's
+    // current authority (B7/F43). A MISSING or EXPIRED reader session NEVER grants the
+    // producing run's authority — it fails closed to the read-only default, so the
+    // reader check actually runs (a sessionless reader cannot read a value produced
+    // under broader authority than read-only).
     const bound = peer.session?.currentGrant?.();
     const grant = bound && bound.expiresAt > Date.now()
       ? (bound.grant as unknown as Grant)
-      : (this.supervisor.runGrant(runId) ?? this.supervisor.resolvedGrantFallback());
+      : this.supervisor.resolvedGrantFallback();
 
     let humanIdentity: string | undefined;
     if (request.op === "answer" || request.op === "approve") {
@@ -211,7 +210,12 @@ export class SupervisorIpcServer {
           const revised = params["revisedScript"];
           const result = await this.supervisor.resume(
             authority.runId, authority.runCapability!, this.projectPolicy,
-            typeof revised === "string" ? { revisedScript: revised } : {},
+            {
+              ...(typeof revised === "string" ? { revisedScript: revised } : {}),
+              // Carry the resumer's LIVE reader grant so a narrowed resumer cannot act
+              // beyond its current authority (#2); the resumed run is bounded by it.
+              readerGrant: authority.grant as unknown as Grant,
+            },
           );
           return reply(message.id, {
             runId: result.runId, status: result.status,

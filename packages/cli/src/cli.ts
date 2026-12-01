@@ -192,8 +192,16 @@ async function main(): Promise<void> {
     // Read-only inventory (`afw doctor`) and run-ownership-protocol collection
     // (`afw gc`): neither needs the detached daemon. The detached-supervisor IPC
     // dialer that reroutes run/status/result/stop/resume/answer/approve/watch over
-    // authenticated IPC is injected by the wave-4 integration composition root
-    // (the daemon + its OS-local control transport); until it is wired here the
+    // authenticated IPC is the shipped `OsControlDialer` (`./os-dialer.ts`), dialing a
+    // daemon composed via `createWorkflowDaemon` on `createOsLocalTransport` (both proven
+    // cross-process in `packages/cli/test/os-dialer.test.ts` and
+    // `packages/workflow/test/os-local-detached.test.ts`). Wiring it in here is the
+    // detached-service assembly: (1) an `afw daemon` service command that composes the
+    // daemon on the OS transport and publishes its control address; (2) injecting
+    // `{ dialer: new OsControlDialer({ transport, creationAddress, registry, hostEvidence }) }`
+    // here so the control verbs reroute to that daemon; both need the operator's BYOK
+    // host-integration ceiling (a resolved grant for the attested host evidence) and are
+    // exercised only on the Windows acceptance runner. Until that assembly lands the
     // control verbs use the retained in-process path.
     gcRegistry: new RunRegistry(env.workRoot),
     retentionMs: Number(process.env.AFW_GC_RETENTION_MS ?? 14 * 24 * 60 * 60 * 1000),

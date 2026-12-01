@@ -21,6 +21,11 @@ export type { RequestLink } from "./session.ts";
 export { createInProcessServer } from "./in-process.ts";
 export type { InProcessServer, InProcessServerConfig, InProcessClientOptions } from "./in-process.ts";
 
+export { createOsLocalTransport } from "./os-local.ts";
+export type {
+  OsLocalTransport, OsLocalTransportConfig, OsLocalConnectOptions, SessionResolver,
+} from "./os-local.ts";
+
 import type { AddressableIpcTransport, IpcClientTransport } from "../contracts/ipc.ts";
 import type { RunRegistryReader } from "../contracts/run-registry.ts";
 

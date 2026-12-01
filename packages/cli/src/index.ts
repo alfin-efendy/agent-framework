@@ -21,6 +21,10 @@ export type {
   ApproveOutcome,
 } from "./supervisor-client.ts";
 
+// The production dialer of the detached supervisor over the OS-local transport.
+export { OsControlDialer } from "./os-dialer.ts";
+export type { OsControlDialerConfig } from "./os-dialer.ts";
+
 // The progress-card display (deterministic; no model composes status text).
 export { formatProgressCard } from "./progress-view.ts";
 

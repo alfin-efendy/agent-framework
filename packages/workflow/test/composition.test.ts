@@ -209,9 +209,11 @@ test("public creation refuses a registered recording driver selector", async () 
   const rec = new RecordingDriver();
   const { daemon } = await offlineDaemon("public-driver-policy", rec);
   daemon.registerHostIntegration("composition-host", WRITE);
-  const open = (opts: Parameters<typeof daemon.openControlClient>[0]) => daemon.openControlClient(opts);
+  // The host is attested at the CONNECTION (a session), not a self-presented wire string.
+  const open = (opts: Parameters<typeof daemon.openControlClient>[0]) =>
+    daemon.openControlClient({ ...opts, hostEvidence: "composition-host" });
   await expect(libraryRun("async function run(){ return 1; }", {
-    open, presentation: { hostEvidence: "composition-host" },
+    open,
     params: { driverId: rec.id, scriptId: "explicit-driver" },
   })).rejects.toThrow("driver-ineligible");
   expect(rec.dispatched).toHaveLength(0);

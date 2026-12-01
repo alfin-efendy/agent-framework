@@ -90,8 +90,17 @@ export interface IpcServerTransport {
 export interface AddressableIpcTransport {
   readonly kind: "os-local";
   listen(handler: IpcRequestHandler, authenticate?: ServerAuthenticator): Promise<IpcEndpointInfo>;
-  /** Return an already connected client. Peer authentication belongs to this adapter. */
-  connect(endpoint: IpcEndpointInfo): Promise<IpcClientTransport>;
+  /**
+   * Return an already connected client. Peer authentication belongs to this adapter.
+   * A creating client supplies its connection-level host attestation (`hostEvidence`,
+   * resolved into the connection-bound session) and its private handoff descriptor; a
+   * second client dialing by run id supplies neither and drives with a presented
+   * capability.
+   */
+  connect(endpoint: IpcEndpointInfo, options?: {
+    readonly hostEvidence?: string;
+    readonly privateDescriptor?: (pair: RunHandoff) => Promise<void>;
+  }): Promise<IpcClientTransport>;
   close(): Promise<void>;
 }
 
