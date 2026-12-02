@@ -282,7 +282,7 @@ export type {
 } from "@afw/schemas";
 export {
   verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn, probeLaunchBindingOf, launcherIssuanceOf,
-  readLauncherIssuance, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn,
+  readLauncherControlObservation, readLauncherIssuance, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn,
 } from "@afw/workflow";
 export type {
   GitAdminTrustedObservation,

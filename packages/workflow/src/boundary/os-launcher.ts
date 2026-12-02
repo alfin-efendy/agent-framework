@@ -351,6 +351,9 @@ const issuances = new WeakMap<EstablishedConfinement, {
 }>();
 const issuanceDirectory = (workRoot: string) => path.join(workRoot, "worker-leases", "issuances");
 const issuanceFile = (workRoot: string, digest: string) => path.join(issuanceDirectory(workRoot), digest.slice("sha-256:".length) + ".json");
+const controlObservationDirectory = (workRoot: string) => path.resolve(workRoot, "worker-leases", "observations");
+const controlObservationFile = (workRoot: string, digest: string) =>
+  path.join(controlObservationDirectory(workRoot), digest.slice("sha-256:".length) + ".json");
 const runIssuanceFile = (workRoot: string, directory: string, identity: string) =>
   path.join(issuanceDirectory(workRoot), "run-directories", contentDigest(JSON.stringify([directory, identity])));
 const crossRunDirectory = (workRoot: string) => path.join(issuanceDirectory(workRoot), "cross-run");
@@ -974,6 +977,31 @@ export function readLauncherIssuance(issuanceDigest: string, workRoot: string = 
   return { ...issued, ...(crossRun && { crossRun }), ...(gitAdmin && { gitAdmin }) };
 }
 
+function readControlObservationFile(file: string, digest: string): ControlObservation | undefined {
+  try {
+    const observation = JSON.parse(inspectPath(file, true).bytes!.toString("utf8")) as ControlObservation | null;
+    if (observation && controlObservationDigestOf(observation) === digest) return observation;
+  } catch { /* Missing or invalid observation bodies carry no evidence. */ }
+  return undefined;
+}
+
+function writeControlObservation(workRoot: string, digest: string, observation: ControlObservation): void {
+  const file = controlObservationFile(workRoot, digest);
+  try { writeIssuanceFile(file, JSON.stringify(observation)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !readControlObservationFile(file, digest)) throw error;
+  }
+}
+
+/** Read the verified control body bound to a durable issuance. Historical issuances may have no body. */
+export function readLauncherControlObservation(issuanceDigest: string, workRoot: string = resolveWorkRoot().workRoot): ControlObservation | undefined {
+  try {
+    const digest = readLauncherIssuance(issuanceDigest, workRoot)?.controlObservationDigest;
+    if (isRealDigest(digest)) return readControlObservationFile(controlObservationFile(workRoot, digest), digest);
+  } catch { /* An invalid issuance cannot authorize an observation body. */ }
+  return undefined;
+}
+
 /** Seal the observer's two git-admin trials while both workspace-write establishments are live. */
 export function bindLauncherGitAdminObservations(
   confinements: readonly [EstablishedConfinement, EstablishedConfinement],
@@ -1486,6 +1514,13 @@ export class OsBoundaryLauncher {
         grantCanonical: grantCanonicalString(config.grant), launcherRevision, attemptChallenge,
         outputSource: request.outputSource ?? "text", challenge, ...(piBrokerDigest && { piBrokerDigest }),
       });
+      // Prepare the store before bootstrap. The Windows applier verifies worker denial
+      // on worker-leases, including descendants that do not plainly inherit its deny.
+      if (this.#creator) {
+        const directory = controlObservationDirectory(workRoot);
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        readLocalDirectory(directory, () => undefined);
+      }
       const observedStages = new Set<"probe" | "harness">();
       let collecting = true;
       const openBootstrap = async (stage: "probe" | "harness") => {
@@ -1558,12 +1593,13 @@ export class OsBoundaryLauncher {
       // The privileged bootstrap runner supplies these control results alongside its verified
       // OS observation. The later report writer receives the same results in the live receipts.
       const { controlObservation } = receipts;
+      const controlObservationDigest = controlObservation ? controlObservationDigestOf(controlObservation) : null;
       const issuance: LauncherIssuance = immutable({
         launcherRevision: descriptor.launcherRevision, assignment: descriptor.assignment, stepId, route, account: identity.account,
         principal: identity.principal, attemptChallenge, workerChallenge: challenge,
         ...(osControlWorker && { osControlWorker }),
         configurationDigest: bootstrapConfigDigest(descriptor), bootstrapDigest: evidenceDigest(receipts), executableRevision,
-        controlObservationDigest: controlObservation ? controlObservationDigestOf(controlObservation) : null,
+        controlObservationDigest,
         worktree: relativeChild(workRoot, descriptor.checkout)!,
         checkoutIdentity: descriptor.checkoutIdentity, crossRunControlFile, runDirectory: descriptor.runDirectory, runStoreRights, runStoreAccess,
         ...(runDirectoryIdentity && { runDirectoryIdentity }),
@@ -1573,7 +1609,8 @@ export class OsBoundaryLauncher {
       });
       const issuanceDigest = evidenceDigest(issuance);
       mkdirSync(issuanceDirectory(workRoot), { recursive: true });
-      // A reference alone cannot authorize a peer. Publish the digest record last.
+      // A control body or peer reference alone carries no authority. Publish the digest record last.
+      if (controlObservation && controlObservationDigest) writeControlObservation(workRoot, controlObservationDigest, controlObservation);
       if (runDirectoryIdentity) writeRunIssuanceReference(workRoot, descriptor.runDirectory, runDirectoryIdentity, issuanceDigest);
       writeIssuanceFile(issuanceFile(workRoot, issuanceDigest), JSON.stringify(issuance));
       const outcome: EstablishedConfinement = { established: true, boundary, identity, profile, receipts, fenceSource, spawn: descriptor };

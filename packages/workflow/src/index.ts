@@ -289,6 +289,7 @@ export {
   probeRunController,
   readOnlyLaunchAssignment,
   launcherIssuanceOf,
+  readLauncherControlObservation,
   readLauncherIssuance,
   RunRegistry,
   MAX_NESTING_DEPTH,

@@ -77,7 +77,7 @@ export {
 // The attempt-bound probe handoff (production side → exercising side).
 export { bindProbeAttemptDispatch, probeHandoffDigest, launcherIssuedSpawn, isVerifiedProbeAttempt, verifyProbeAttempt, probeLaunchBindingOf, probeWorkerPair } from "./probe-handoff.ts";
 // The launcher-owned issuance check (the real launcher's records; finalize reads the durable ones).
-export { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn, launcherIssuanceOf, probeRunController, readLauncherIssuance } from "../boundary/os-launcher.ts";
+export { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn, launcherIssuanceOf, probeRunController, readLauncherControlObservation, readLauncherIssuance } from "../boundary/os-launcher.ts";
 export type { LauncherCrossRunControlEntry as CrossRunControlEntry } from "../boundary/os-launcher.ts";
 export type { LauncherIssuance, GitAdminTrustedObservation, GitAdminTrialObservation, TrustedHarnessTurnExercise, VerifiedHarnessTurnBootstrap } from "../boundary/os-launcher.ts";
 export type { CrossRunTrustedObservation } from "../boundary/bootstrap-probe.ts";

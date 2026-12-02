@@ -8,12 +8,13 @@
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
 import { dlopen } from "bun:ffi";
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
   evidenceDigest, gitAdminPositiveName, gitAdminPositiveValue, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
+import { readLauncherControlObservation } from "@afw/workflow";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
 import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance, verifiesWindowsRegistrySecurity,
   type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
@@ -599,6 +600,97 @@ describe("launcher issuance regressions", () => {
     });
     expect(issued).toBe(false);
   }
+
+  test("round 19 publishes the bound control observation and reads it after releasing the worker", async () => {
+    const launcher = launcherOf(1);
+    const worker = await launcher.establish(fixtureOf());
+    if (!worker.established) throw new Error(worker.reason);
+    const { issuance, issuanceDigest } = launcherIssuanceOf(worker)!;
+    const observation = worker.receipts.controlObservation!;
+    const digest = controlObservationDigestOf(observation);
+    const file = path.join(leaseDirectory(), "observations", digest.slice("sha-256:".length) + ".json");
+    expect(issuance.controlObservationDigest).toBe(digest);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(observation);
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(launcher.releaseUnopened(worker)).toBe(true);
+    expect(readLauncherControlObservation(issuanceDigest)).toEqual(observation);
+  });
+
+  test("round 19 allows identical control bytes and refuses to overwrite a conflicting file", async () => {
+    for (const matching of [true, false]) {
+      let file!: string;
+      let bytes!: string;
+      const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+        const { route, exercise, argvDigest, transcriptDigest, pid } = raw.trusted.stages.harness.harness!;
+        const observation = { ...raw.controlObservation, harnessStage: { route, exercise, kind: "protocol-handshake",
+          denialPerformer: "probe-program", argvDigest, transcriptDigest, pid, completed: true, imageMatches: true, inJob: true } };
+        file = path.join(leaseDirectory(), "observations", controlObservationDigestOf(observation).slice("sha-256:".length) + ".json");
+        bytes = matching ? JSON.stringify(observation) + "\n" : "{}";
+        writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });
+        return raw;
+      } } });
+      try {
+        const worker = await launcher.establish(fixtureOf());
+        expect(readFileSync(file, "utf8")).toBe(bytes);
+        if (matching) {
+          if (!worker.established) throw new Error(worker.reason);
+          expect(readLauncherControlObservation(launcherIssuanceOf(worker)!.issuanceDigest)).toEqual(worker.receipts.controlObservation!);
+          expect(launcher.releaseUnopened(worker)).toBe(true);
+        } else {
+          expect(worker).toMatchObject({ established: false, reason: expect.stringContaining("EEXIST") });
+        }
+      } finally { if (!matching && file) unlinkSync(file); }
+    }
+  });
+
+  test("round 19 refuses an unavailable, copied or issuance-disagreeing control observation", async () => {
+    const launcher = launcherOf(2);
+    const worker = await launcher.establish(fixtureOf());
+    const peer = await launcher.establish(fixtureOf());
+    if (!worker.established) throw new Error(worker.reason);
+    if (!peer.established) throw new Error(peer.reason);
+    const { issuance, issuanceDigest } = launcherIssuanceOf(worker)!;
+    expect(launcher.releaseUnopened(worker)).toBe(true);
+    expect(launcher.releaseUnopened(peer)).toBe(true);
+    const workRoot = resolveWorkRoot().workRoot;
+    const read = (digest = issuanceDigest) => readLauncherControlObservation(digest, workRoot);
+    const recordFile = path.join(leaseDirectory(), "issuances", issuanceDigest.slice("sha-256:".length) + ".json");
+    const file = path.join(leaseDirectory(), "observations", issuance.controlObservationDigest!.slice("sha-256:".length) + ".json");
+    const recordBytes = readFileSync(recordFile);
+    const observationBytes = readFileSync(file);
+    expect(read()).toEqual(worker.receipts.controlObservation!);
+
+    try {
+      for (const bytes of [JSON.stringify(peer.receipts.controlObservation), "{", "null"]) {
+        writeFileSync(file, bytes);
+        expect(read()).toBeUndefined();
+      }
+      unlinkSync(file);
+      expect(read()).toBeUndefined();
+      expect(readLauncherIssuance(issuanceDigest, workRoot)).toEqual(issuance);
+    } finally { writeFileSync(file, observationBytes, { mode: 0o600 }); }
+
+    try {
+      writeFileSync(recordFile, JSON.stringify({ ...issuance, route: "other-route" }));
+      expect(read()).toBeUndefined();
+      unlinkSync(recordFile);
+      expect(read()).toBeUndefined();
+    } finally { writeFileSync(recordFile, recordBytes, { mode: 0o600 }); }
+    expect(read(evidenceDigest({ absent: issuanceDigest }))).toBeUndefined();
+
+    const { controlObservationDigest: _digest, ...historical } = issuance;
+    for (const record of [historical, { ...historical, controlObservationDigest: null }]) {
+      const digest = evidenceDigest(record);
+      const legacyFile = path.join(leaseDirectory(), "issuances", digest.slice("sha-256:".length) + ".json");
+      writeFileSync(legacyFile, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+      try {
+        expect<unknown>(readLauncherIssuance(digest, workRoot)).toEqual(record);
+        expect(read(digest)).toBeUndefined();
+      } finally { unlinkSync(legacyFile); }
+    }
+    expect(read()).toEqual(worker.receipts.controlObservation!);
+  });
 
   test("FIX8-9 the launcher binds staged denials to the transcript and rejects a worker label on a handshake", async () => {
     const launcher = launcherOf(1);
