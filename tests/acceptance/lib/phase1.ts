@@ -36,6 +36,7 @@ import {
   isProvisioningItemId,
   isCanonicalPrerequisiteList,
   isOsOnlyConfinementLeg,
+  osControlChallengeOf,
   canonicalPrerequisites,
   LEG_KINDS,
   REQUIRED_LEGS,
@@ -271,7 +272,7 @@ export type {
 } from "@afw/schemas";
 export {
   verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn, probeLaunchBindingOf, launcherIssuanceOf,
-  readLauncherIssuance, bindLauncherCrossRunObservations,
+  readLauncherIssuance, bindLauncherCrossRunObservations, controlObservationOfHarnessTurn,
 } from "@afw/workflow";
 export type {
   ProbeAttemptRequest, ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptLifecycle, ProbeSessionFactory, ProbeHandoffVerdict,
@@ -1028,7 +1029,9 @@ export interface GateRunners {
  *     conformance result, when codex-native is exempted (`verifyCodexPortableDecision`);
  *   - `reviewVerifier` + `modelFamilies`: the review receipt check against the runtime's
  *     own record and the observed-model family (`reviewDecision`);
- *   - `legArtifactVerifiers`: the per-mechanism GATE-3 artifact verifiers (`verifyLegEvidence`);
+ *   - `legArtifactVerifiers`: the per-mechanism GATE-3 artifact verifiers (`verifyLegEvidence`).
+ *     OS-only verifiers receive the launcher-issued pair in artifact order, after the
+ *     shared check binds their revision and the challenge derived from the artifact's attempt nonce;
  *   - `producerCommits()`: the phase-range commits and the attested backfill the
  *     producer family set is derived from (`producerFamiliesFromTrailers`).
  */

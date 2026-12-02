@@ -1,7 +1,7 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
-  isOsOnlyConfinementLeg, prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  isOsOnlyConfinementLeg, osControlChallengeOf, prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CrossRunIssuance, type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -199,12 +199,21 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
       if (ref.kind === "artifact") {
         const body: Report = { source: "production", revision: report.revision, mechanism: ref.mechanism, completed: true };
         if (isOsOnlyConfinementLeg(ref.mechanism)) {
-          const route = probeReports.find(p => p.outcome === "exercised");
-          const standalone = route ? undefined : genuinePair("codex-exec", "app-server", "codex");
-          if (standalone) for (const [digest, issuance] of standalone.issuances) issuances.set(digest, issuance);
-          const probe = route ?? standalone?.probe;
-          if (probe?.outcome !== "exercised") throw new Error("the OS fixture has no launcher issuances");
-          body.issuances = probe.launch!.workers.map(worker => worker.issuanceDigest);
+          const pair = genuinePair("codex-exec", "app-server", "codex");
+          body.attemptNonce = "os-control-fixture-" + ref.mechanism;
+          const attemptChallenge = osControlChallengeOf(report.revision, body.attemptNonce);
+          const records = [...pair.issuances.values()];
+          const issued = records.map(({ crossRun: _binding, ...record }, i) => ({
+            ...record, launcherRevision: report.revision, attemptChallenge,
+            controlObservationDigest: evidenceDigest([attemptChallenge, "bootstrap controls", i]),
+          }));
+          body.issuances = issued.map(evidenceDigest);
+          const [left, right] = body.issuances as [string, string];
+          const binding: CrossRunIssuance = { ...records[0]!.crossRun!, attemptChallenge, workers: [
+            { issuanceDigest: left, observationDigest: evidenceDigest([attemptChallenge, left]) },
+            { issuanceDigest: right, observationDigest: evidenceDigest([attemptChallenge, right]) },
+          ] };
+          for (const [i, record] of issued.entries()) issuances.set(body.issuances[i], { ...record, crossRun: binding });
         }
         artifacts.set(ref.path, body);
         ref.digest = evidenceDigest(body);

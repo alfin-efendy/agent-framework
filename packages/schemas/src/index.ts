@@ -154,6 +154,7 @@ export {
   gate3PrerequisiteAdmissible,
   gate3EvidenceErrors,
   launchChallengeOf,
+  osControlChallengeOf,
   probeConfigurationDigestOf,
   controlObservationOf,
   controlObservationDigestOf,

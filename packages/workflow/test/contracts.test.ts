@@ -607,11 +607,12 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     expect(acceptanceSelftestArgs(["tests/acceptance/offline-selftest.test.ts"]))
       .toEqual(["test", "--path-ignore-patterns=**/node_modules/**", "./tests/acceptance/offline-selftest.test.ts"]);
   });
-  test("4d the plan names the ACP peers, derived family selection and all eight pin slots", () => {
+  test("4d the plan names the ACP peers, both derived prerequisites and all eight pin slots", () => {
     const plan = readFileSync(new URL("../../../docs/plans/phase-1-wave-6-7.md", import.meta.url), "utf8");
     const binding = plan.slice(plan.indexOf("## 2."), plan.indexOf("## 4."));
     for (const id of PROVISIONING_ITEM_IDS.filter(item => item.startsWith("route.acp-generic."))) expect(binding).toContain(id);
     expect(binding).toContain("`selection.distinct-model-families` is derived for GATE-3 only");
+    expect(binding).toMatch(/`probe\.harness-turn` is derived for GATE-3 only[\s\S]*?harnessWorkerDenials[\s\S]*?live-spend consent/);
     expect(binding).toContain("slots for all eight harnesses, including Cursor");
   });
   test("aggregatePhase1 refuses a withholding on an item that is not applicable or not detected missing (M3)", () => {
@@ -754,6 +755,63 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(gate3EvidenceContextFromSummary(replacement, issuanceOf, runner, inventory, ownSnapshot).exercised.size).toBe(15);
     const gate3 = gate3EvidenceContextFromSummary(replacement, issuanceOf, runner, inventory, candidateEvidence.provisioning);
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, { ...context, gate3 }).outcome).toBe("fail");
+  });
+
+  test.each([
+    ["git-admin-denied", "revision", "report revision"],
+    ["git-admin-denied", "attempt", "attempt challenge"],
+    ["git-admin-denied", "controls", "launcher control observations"],
+    ["cross-run-denials", "missing seal", "same sealed cross-run issuance"],
+    ["cross-run-denials", "different seal", "same sealed cross-run issuance"],
+    ["cross-run-denials", "missing receipt bodies", "same sealed cross-run issuance"],
+    ["cross-run-denials", "foreign seal workers", "same sealed cross-run issuance"],
+  ] as const)("XC-B1 %s refuses an OS issuance substitution (%s) at every gate stage", (name, substitution, reason) => {
+    const { report, summary, bundle, runner, inventory, issuanceOf, candidateEvidence } = standaloneFixture();
+    const legs = gate3Of(report);
+    const ref = legs.find(leg => leg.name === name)!.evidence!.find(ref => ref.kind === "artifact")!;
+    const body = bundle.artifact(ref.path)!;
+    const [first, second] = body.issuances as [string, string];
+    const hashRecord = (digest: string, index: number) => {
+      const { crossRun, ...original } = issuanceOf(digest)!;
+      const record = {
+        ...original,
+        ...(substitution === "revision" ? { launcherRevision: "other-revision" } : {}),
+        ...(substitution === "attempt" ? { attemptChallenge: evidenceDigest("other attempt") } : {}),
+        ...(substitution === "controls" && index === 1 ? { controlObservationDigest: null } : {}),
+      };
+      return { record, digest: evidenceDigest(record), crossRun };
+    };
+    const records = [hashRecord(first, 0), hashRecord(second, 1)];
+    const substituted = records.map(({ record, crossRun }, index) => {
+      if (!crossRun || (substitution === "missing seal" && index === 1)) return record;
+      const rebindWorker = (worker: typeof crossRun.workers[number]) => ({
+        ...worker, issuanceDigest: records[worker.issuanceDigest === first ? 0 : 1]!.digest,
+      });
+      const binding = { ...crossRun, workers: substitution === "foreign seal workers"
+        ? crossRun.workers.map(worker => ({ ...worker, issuanceDigest: evidenceDigest(worker.issuanceDigest) })) as unknown as typeof crossRun.workers
+        : [rebindWorker(crossRun.workers[0]), rebindWorker(crossRun.workers[1])] as const,
+        ...(substitution === "different seal" && index === 1 ? { resultsDigest: evidenceDigest("other observations") } : {}),
+        ...(substitution === "missing receipt bodies" ? { receiptBodies: undefined } : {}) };
+      return { ...record, crossRun: binding };
+    });
+    const issued = (digest: string) => {
+      const i = records.findIndex(record => record.digest === digest);
+      return i < 0 ? issuanceOf(digest) : substituted[i];
+    };
+    const replacement = { ...body, issuances: records.map(record => record.digest) };
+    Object.assign(ref, { digest: evidenceDigest(replacement) });
+    Object.assign(report.gates.find((gate: Fixture) => gate.id === "GATE-3"), { legs });
+    const { independentVerification, evidenceDigest: _previous, ...payload } = report;
+    const candidate = { ...payload, evidenceDigest: evidenceDigest(payload) };
+    const artifacts = { ...candidateEvidence.gate3Artifacts, artifact: (file: string) => file === ref.path ? replacement : bundle.artifact(file) };
+    const evidence = { ...candidateEvidence, launcherIssuance: issued, gate3Artifacts: artifacts };
+    const gate3 = gate3EvidenceContextFromSummary(summary, issued, runner, inventory, evidence.provisioning);
+    expect(aggregatePhase1("GATE-3", legs, undefined, { gate3, gate3Artifacts: artifacts }).legs.find(leg => leg.name === name)?.reason).toContain(reason);
+    expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain(reason);
+    expect(() => verifyLegEvidence({ ...candidate, independentVerification: { ...independentVerification,
+      boundEvidenceDigest: candidate.evidenceDigest } } as never, { ...bundle, artifact: artifacts.artifact },
+    artifacts.verifiers, issued, inventory, runner, evidence.provisioning)).toThrow(reason);
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
   });
 
   test.each(["run-store", "controller", "read opt-in"] as const)("4a standalone GATE-3 refuses a substituted %s", field => {

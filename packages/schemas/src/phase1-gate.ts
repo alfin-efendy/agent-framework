@@ -1071,6 +1071,7 @@ export const REQUIRED_LEG_EVIDENCE: Readonly<Record<RequiredRealLeg, LegEvidence
   "narrowed-grant-receiver": MECHANISM,
   "narrowed-grant-os-denial": CONFINED,
   "writers-two-harnesses": WRITER,
+  // These legs bind their launcher pair through the artifact without a harness route.
   "git-admin-denied": MECHANISM,
   "cross-run-denials": MECHANISM,
   "negative-writers": WRITER,
@@ -1103,6 +1104,8 @@ export type LegArtifactVerifier = (artifact: unknown, context: {
   readonly leg: RequiredRealLeg;
   /** The verified exercised probe reports the leg references (probe-route and confinement). */
   readonly routes: readonly ProbeReport[];
+  /** For an OS-only leg, the independently resolved records in artifact issuance order. */
+  readonly issuances?: readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
 }) => string | undefined;
 export type LegArtifactVerifiers = Readonly<Record<RequiredRealLeg, LegArtifactVerifier>>;
 
@@ -1321,6 +1324,11 @@ export function launchChallengeOf(revision: string, subject: Subject, nonce: str
   return evidenceDigest({ launch: "afw-probe-attempt/1", revision, subject, nonce });
 }
 
+/** The outer challenge for an OS control attempt without a GATE-2 route. */
+export function osControlChallengeOf(revision: string, nonce: string): string {
+  return evidenceDigest({ launch: "afw-os-control-attempt/1", revision, nonce });
+}
+
 /** One worker's launcher-issued binding inside a launch binding. */
 export interface LaunchWorkerBinding {
   readonly account: string;
@@ -1348,6 +1356,7 @@ export interface ProbeLaunchBinding {
  * it after native cleanup. The launcher verifies the applied state before admission.
  */
 export interface LaunchIssuanceRecord {
+  /** Launcher version for route launches, or the report revision for an OS-only gate attempt. */
   readonly launcherRevision: string;
   readonly route: string;
   readonly account: string;

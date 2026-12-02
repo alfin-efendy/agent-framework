@@ -458,7 +458,10 @@ this section and a later section follows this section and raises the conflict.
    - operator items `operator.live-spend-consent` and `operator.harness-provisioning`.
 
    `selection.distinct-model-families` is derived for GATE-3 only from the verified
-   route selection. It is excluded from operator declarations and host detection.
+   route selection. `probe.harness-turn` is derived for GATE-3 only from the verified
+   routes' `harnessWorkerDenials` for the required route or pair. A pass on a leg
+   that depends on those denials requires the stronger value and operator live-spend consent.
+   Both derived items are excluded from operator declarations and host detection.
 
    An `unsupported` reason outside this set is reclassified as a **failure**. That is how
    "honest unsupported" can never hide a code gap.

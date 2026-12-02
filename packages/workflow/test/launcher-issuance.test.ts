@@ -11,16 +11,17 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf,
-  evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
+  evidenceDigest, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
+import { bindLauncherCrossRunObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
   type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
-  crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT,
+  crossRunControlDigest, crossRunDenialDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT,
   type CrossRunTrustedObservation, type CrossRunWorker,
   type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
 import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
+import { registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
 import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
@@ -176,7 +177,11 @@ describe("launcher issuance regressions", () => {
           const harness = { ...process, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const,
             exercise: "codex-app-server/harness-turn", denialProcessId: sameProcess ? stage.harness!.pid : stage.pid,
             argvDigest: sha("turn arguments"), transcriptDigest: sha("witnessed turn transcript") };
-          independentlyObserved = { ...baseline, trusted: { ...trusted, stages: { ...trusted.stages, harness: { ...stage, harness } } } };
+          const withTurnTarget = (s: TrustedStageObservation) => ({ ...s,
+            hook: { ...s.hook, target: "turn-sentinel.txt" }, executor: { ...s.executor, target: "turn-sentinel.txt" } });
+          const turn = { ...trusted, stages: { probe: withTurnTarget(trusted.stages.probe), harness: { ...withTurnTarget(stage), harness } } };
+          independentlyObserved = { ...baseline, trusted: turn, probe: controlsFromTrusted(turn, "probe"), harness: controlsFromTrusted(turn, "harness"),
+            controlObservation: sameProcess ? controlObservationOfHarnessTurn(turn, args[0]) : baseline.controlObservation };
           return structuredClone(independentlyObserved);
         } },
         verifyHarnessTurnBootstrap(raw) {
@@ -193,9 +198,43 @@ describe("launcher issuance regressions", () => {
       expect(outcome.receipts.harnessStage).toMatchObject({
         kind: "harness-turn", denialPerformer: "harness-worker", transcriptDigest: sha("witnessed turn transcript"),
       });
+      expect(outcome.receipts.controlObservation?.controls.harnessWrite.target).toBe("turn-sentinel.txt");
       expect(launcherIssuanceOf(outcome)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
       expect(launcher.releaseUnopened(outcome)).toBe(true);
     }
+  });
+
+  test.each([
+    ["changed sentinel", "required OS controls"],
+    ["accepted connection", "required OS controls"],
+    ["probe outside the job", "inside its restricted job"],
+    ["worker as observer", "observer distinct from the worker principal"],
+    ["unrelated control observation", "control observation is not derived"],
+    ["unknown loaded component", "required OS controls"],
+  ] as const)("XC-M1 a witnessed harness turn refuses %s before issuance", async (substitution, reason) => {
+    const fixture = fixtureOf();
+    const launcher = launcherOf(1, {
+      runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
+        const { trusted } = baseline;
+        const { probe, harness } = trusted.stages;
+        Object.assign(harness.harness!, {
+          kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: harness.harness!.pid,
+          exercise: "codex-app-server/harness-turn", argvDigest: sha("turn arguments"),
+        });
+        if (substitution === "changed sentinel") Object.assign(probe.sentinel, { afterExecutor: sha("other bytes") });
+        if (substitution === "accepted connection") Object.assign(harness.destination, { acceptedConnections: 1 });
+        if (substitution === "probe outside the job") Object.assign(probe, { inJob: false });
+        if (substitution === "worker as observer") Object.assign(trusted, { observer: trusted.principal });
+        if (substitution === "unrelated control observation") Object.assign(baseline.controlObservation.controls.harnessWrite, { target: "other target" });
+        if (substitution === "unknown loaded component") baseline.loadedComponents[0]!.revision = "unknown";
+        return { ...baseline, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness") };
+      } },
+      verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
+    });
+    const previous = new Set(issuanceFiles());
+    expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining(reason) });
+    expectNoDurableIssuance(fixture, previous);
   });
 
   test("CONTRACT-B1 refuses missing trusted bootstrap before durable issuance", async () => {
@@ -272,15 +311,31 @@ describe("launcher issuance regressions", () => {
     expectNoDurableIssuance(fixture, previous);
   });
 
+  test("XC-B1 the launcher binds a durable OS-only issuance to the gate revision and attempt nonce", async () => {
+    const launcher = launcherOf(1);
+    const osControlAttempt = { revision: "runner-revision", nonce: randomUUID() };
+    const { challenge: _routeChallenge, ...fixture } = fixtureOf();
+    const outcome = await launcher.establish({ ...fixture, osControlAttempt });
+    if (!outcome.established) throw new Error(outcome.reason);
+    const view = launcherIssuanceOf(outcome)!;
+    expect(readLauncherIssuance(view.issuanceDigest)).toMatchObject({
+      launcherRevision: osControlAttempt.revision, attemptChallenge: osControlChallengeOf(osControlAttempt.revision, osControlAttempt.nonce),
+      controlObservationDigest: controlObservationDigestOf(outcome.receipts.controlObservation!),
+    });
+    expect(launcher.releaseUnopened(outcome)).toBe(true);
+  });
+
   test.each(["workspace-write", "read-only"] as const)("CONTRACT-M4 seals a writer and a %s worker under both live launcher issuances", async (peerGrant) => {
     const launcher = launcherOf();
     const request = requestOf();
-    const pair = [await establishWorker(launcher, request, "left"),
-      await establishWorker(launcher, request, "right", request.subject.mode, peerGrant)] as const;
+    const workRoot = resolveWorkRoot().workRoot;
+    const registryScope = peerGrant === "read-only" ? path.join(workRoot, "suites", "issuance-" + RUN) : workRoot;
+    const pair = [await establishWorker(launcher, request, "left", request.subject.mode, "workspace-write", registryScope),
+      await establishWorker(launcher, request, "right", request.subject.mode, peerGrant, registryScope)] as const;
     const replies: [CrossRunTrustedObservation["replies"][number][], CrossRunTrustedObservation["replies"][number][]] = [[], []];
     const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
     const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
-    const store = (i: number) => path.join(resolveWorkRoot().workRoot, "runs", pair[i]!.spawn.assignment.runId, "journal.jsonl");
+    const store = (i: number) => runRegistryEntryPath(registryScope, pair[i]!.spawn.assignment.runId);
     const worker = (i: 0 | 1): CrossRunWorker => {
       const own = views[i].issuance.assignment.runId, peer = views[1 - i]!.issuance.assignment.runId;
       const file = ownFile(i);
@@ -331,6 +386,27 @@ describe("launcher issuance regressions", () => {
     expect(() => bindLauncherCrossRunObservations(pair, [missingRead, entries[1]!], observations)).toThrow("observed peer checkout reads");
     const edited = { ...entries[0]!, peerWorktree: { ...entries[0]!.peerWorktree, denial: sha("edited peer denial") } };
     expect(() => bindLauncherCrossRunObservations(pair, [edited, entries[1]!], observations)).toThrow("not derived");
+    // Keep both receiver views and receipt digests consistent while replacing the store files.
+    for (const alternative of [
+      (i: number) => path.join(resolveWorkRoot().workRoot, "suites", "unrelated", pair[i]!.spawn.assignment.runId, "journal.jsonl"),
+      (i: number) => path.join(path.dirname(store(i)), "unrelated.txt"),
+      (i: number) => store(1 - i),
+    ]) {
+      const substitute = (i: 0 | 1): CrossRunTrustedObservation => ({ ...observations[i], replies: observations[i].replies.map(reply =>
+        reply.op === "read" && reply.target === store(1 - i) ? { ...reply, target: alternative(1 - i) }
+          : reply.op === "read-store" && reply.target === store(i) ? { ...reply, target: alternative(i) } : reply) });
+      const changed = [substitute(0), substitute(1)] as const;
+      const changedEntries = entries.map((entry, i) => {
+        const target = alternative(1 - i);
+        const denial = changed[i]!.replies.find(reply => reply.op === "read" && reply.target === target)!;
+        const allowed = changed[1 - i]!.replies.find(reply => reply.op === "read-store" && reply.target === target)!;
+        return { ...entry, runStore: {
+          denial: crossRunDenialDigest(entry.workerIdentity, entry.grantDigest, "read", target, denial.reply),
+          positiveControl: crossRunControlDigest(entries[1 - i]!.workerIdentity, "read", target, allowed.reply),
+        } };
+      });
+      expect(() => bindLauncherCrossRunObservations(pair, changedEntries, changed)).toThrow("assigned peer run-store entry");
+    }
     if (peerGrant === "read-only") {
       const [writer, reader] = observations;
       const target = ownFile(1), row = entries[1]!, read = { value: views[1].issuance.assignment.runId };
@@ -357,6 +433,7 @@ describe("launcher issuance regressions", () => {
     });
     const workers = [receiptWorker(views[0]), receiptWorker(views[1])] as const;
     const storeRoot = binding.receiptBodies!.runStore;
+    expect(storeRoot).toBe(path.relative(workRoot, registryRoot(registryScope)).split(path.sep).join("/"));
     const bodies = crossRunReceiptBodiesOf(entries, workers, pair[0].receipts.trusted!.observerAuthority, storeRoot);
     const own = bodies.find(body => body.id === entries[1]!.ownWorktreeAccess)!;
     expect(own).toMatchObject({ action: peerGrant === "read-only" ? "own-read" : "own-write", target: workers[1].worktree });
@@ -388,12 +465,13 @@ function requestOf(overrides: Partial<ProbeAttemptRequest> = {}): ProbeAttemptRe
 /** Establish one worker through the REAL launcher for this request (outer challenge and route bound). */
 const brokers = new WeakMap<EstablishedConfinement, NonNullable<DriverContext["broker"]>>();
 async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttemptRequest, tag: string, route = request.subject.mode,
-  grant: BoundaryConfig["grant"]["level"] = "workspace-write"): Promise<EstablishedConfinement> {
+  grant: BoundaryConfig["grant"]["level"] = "workspace-write", runRegistryWorkRoot?: string): Promise<EstablishedConfinement> {
   const config = configOf(`afw-${tag}`);
   const fixture = launchFixture(`issuance-${RUN}-${tag}-${++unique}`, {
     ...config, grant: grant === "read-only" ? readOnlyGrant() : config.grant,
   });
-  const outcome = await launcher.establish({ ...fixture, ...launchRoute(route), challenge: request.challenge });
+  const outcome = await launcher.establish({ ...fixture, ...launchRoute(route), challenge: request.challenge,
+    ...(runRegistryWorkRoot && { runRegistryWorkRoot }) });
   if (!outcome.established) throw new Error(`establish failed: ${outcome.state}: ${"reason" in outcome ? outcome.reason : ""}`);
   brokers.set(outcome, fixture.broker.broker);
   return outcome;

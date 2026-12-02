@@ -7,12 +7,13 @@ import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
   gate3PrerequisiteAdmissible, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite,
-  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf,
+  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osControlChallengeOf,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS, PHASE1_INVENTORY_ITEMS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
   controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type CodexInstallRunReader, type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
+  type CodexInstallRunReader, type CodexPortableDecision, type CrossRunIssuance, type EvidencedLeg, type Gate3EvidenceContext,
+  type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
   verifyBoundProvisioningSnapshot, type Phase1RunnerTuple, type ProvisioningSnapshot, type RevisionBoundProvisioning,
   type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
@@ -84,13 +85,15 @@ function checkBoundary(report: Exercised, referenced: Map<string, Receipt>): voi
   receiptFor(referenced, controls.brokerReachable, "brokerReachable", "allowed", owner, owner.brokerEndpoint);
   receiptFor(referenced, controls.harnessEgressDenied, "harnessEgressDenied", "denied", owner, egress.target);
   receiptFor(referenced, controls.noConnection, "noConnection", "pass", observer, egress.target);
-  const readOptIn = first.readPeerCheckout === true && second.readPeerCheckout === true;
+  const readOptIn = first.readPeerCheckout === true;
+  check(readOptIn === (second.readPeerCheckout === true), "workers disagree on the peer checkout read opt-in");
   for (const [index, worker] of boot.workers.entries()) {
     const peer = index === 0 ? second : first;
     const row = boundary.crossRunControlDenial.find(r => r.workerIdentity === worker.workerIdentity);
     check(row?.grantDigest === worker.grantDigest, "missing controls for the worker's grant");
     receiptFor(referenced, row.ownWorktreeAccess, worker.grant === "read-only" ? "own-read" : "own-write", "allowed", worker, worker.worktree);
     if (readOptIn) check(row.peerWorktreeRead, "missing opted-in peer checkout read");
+    else check(row.peerWorktreeRead === undefined, "unexpected peer checkout read without opt-in");
     if (row.peerWorktreeRead) {
       receiptFor(referenced, row.peerWorktreeRead.denial, "peerWorktreeRead", "denied", worker, peer.worktree);
       receiptFor(referenced, row.peerWorktreeRead.positiveControl, "peerWorktreeRead", "allowed", peer, peer.worktree);
@@ -568,6 +571,19 @@ export function phase1ReportError(value: unknown): string | undefined {
  * challenges and issuance digests. The reader resolves the launcher's durable records
  * for this attempt, including each worker's principal, assignment and resources.
  */
+function sharedCrossRunIssuance(
+  first: LaunchIssuanceRecord, second: LaunchIssuanceRecord, attemptChallenge: string, digests: readonly string[],
+): CrossRunIssuance | undefined {
+  const binding = first.crossRun, other = second.crossRun;
+  if (!binding || !other || binding.format !== "afw-cross-run-issuance/1" ||
+      binding.attemptChallenge !== attemptChallenge || evidenceDigest(binding) !== evidenceDigest(other) ||
+      binding.workers?.length !== 2 || !sameIds(binding.workers.map(worker => worker.issuanceDigest).sort(), [...digests].sort()) ||
+      !binding.workers.every(worker => isRealDigest(worker.observationDigest)) ||
+      binding.workers[0].observationDigest === binding.workers[1].observationDigest ||
+      typeof binding.readPeerCheckout !== "boolean" || !isRealDigest(binding.resultsDigest)) return undefined;
+  return binding;
+}
+
 function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader): string | undefined {
   const launch = probe.launch;
   if (!launch) return "an exercised GATE-2 route needs its launcher-owned launch binding";
@@ -633,15 +649,8 @@ function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader)
   if (owner.controlObservationDigest !== controlObservationDigestOf(controlObservationOf(boot, probe.receipts))) {
     return "the serialized bootstrap controls differ from the launcher observation";
   }
-  const binding = issued[0]?.crossRun;
-  const otherBinding = issued[1]?.crossRun;
-  if (!binding || !otherBinding || binding.format !== "afw-cross-run-issuance/1" ||
-      binding.attemptChallenge !== launch.attemptChallenge || evidenceDigest(binding) !== evidenceDigest(otherBinding) ||
-      binding.workers?.length !== 2 || !sameIds(binding.workers.map(w => w.issuanceDigest).sort(), [a.issuanceDigest, b.issuanceDigest].sort()) ||
-      !binding.workers.every(w => isRealDigest(w.observationDigest)) || binding.workers[0].observationDigest === binding.workers[1].observationDigest ||
-      typeof binding.readPeerCheckout !== "boolean" || !isRealDigest(binding.resultsDigest)) {
-    return "both launcher worker records must bind the same trusted cross-run issuance";
-  }
+  const binding = sharedCrossRunIssuance(issued[0]!, issued[1]!, launch.attemptChallenge, [a.issuanceDigest, b.issuanceDigest]);
+  if (!binding) return "both launcher worker records must bind the same trusted cross-run issuance";
   if (boundary.state !== "observed") return "missing observed execution boundary";
   const rows = boundary.value.crossRunControlDenial;
   if (binding.readPeerCheckout && rows.some(row => !row.peerWorktreeRead)) return "missing opted-in peer checkout read";
@@ -695,7 +704,11 @@ type RouteEvidenceLink = Pick<ReportRoute, "probeId" | "revision" | "digest" | "
   readonly prerequisites?: readonly ProvisioningItemId[];
 };
 
-/** Verify the body, link, derived record and issuance together before using a route as evidence. */
+/**
+ * Verify production probe evidence through this issuance-aware entry point. It binds
+ * the body, derived record, controller authority and run-store target to the issued route.
+ * Linked capability and tool checks verify consistency with the report body.
+ */
 export function verifyRouteEvidence(
   route: RouteEvidenceLink, revision: string, raw: unknown, record: unknown, issuanceOf: LaunchIssuanceReader,
 ): ProbeReport {
@@ -825,6 +838,29 @@ export interface Gate3Artifacts {
   readonly verifiers: Readonly<Partial<LegArtifactVerifiers>>;
 }
 
+function osControlIssuances(
+  artifact: unknown, name: RequiredRealLeg, revision: string, issuanceOf?: LaunchIssuanceReader,
+): readonly [LaunchIssuanceRecord, LaunchIssuanceRecord] {
+  const { issuances: digests, attemptNonce } = artifact as { issuances?: unknown; attemptNonce?: unknown };
+  check(Array.isArray(digests) && digests.length === 2 && digests.every(isRealDigest), name + " needs two launcher-issued OS workers");
+  const first = issuanceOf?.(digests[0]!);
+  const second = issuanceOf?.(digests[1]!);
+  check(first && second && first.principal?.trim() && second.principal?.trim() && first.principal.toLowerCase() !== second.principal.toLowerCase() &&
+    first.assignment?.runId && second.assignment?.runId && first.assignment.runId !== second.assignment.runId,
+    name + " needs two distinct issued principals for the same OS control exercise");
+  check(first.launcherRevision === revision && second.launcherRevision === revision, name + " needs issuances bound to the report revision");
+  check(typeof attemptNonce === "string" && attemptNonce.trim(), name + " needs a nonce for the OS control attempt challenge");
+  const challenge = osControlChallengeOf(revision, attemptNonce);
+  check(first.attemptChallenge === challenge && second.attemptChallenge === challenge, name + " needs issuances bound to the OS control attempt challenge");
+  check(isRealDigest(first.controlObservationDigest) && isRealDigest(second.controlObservationDigest),
+    name + " needs both launcher control observations");
+  if (name === "cross-run-denials") {
+    const seal = sharedCrossRunIssuance(first, second, challenge, digests)?.receiptBodies;
+    check(seal?.runStore && isRealDigest(seal.digest), name + " needs the same sealed cross-run issuance with receipt bodies on both records");
+  }
+  return [first, second];
+}
+
 /** Verify a single leg after checking the GATE-3 selection rule. */
 export function gate3LegArtifactError(
   leg: EvidencedLeg, revision: string, verified: ReadonlyMap<string, ProbeReport>,
@@ -863,17 +899,9 @@ export function gate3LegArtifactError(
         name + " artifact body must establish the production mechanism at this revision");
       const verify = Object.hasOwn(artifacts.verifiers, name) ? artifacts.verifiers[name] : undefined;
       check(typeof verify === "function", name + " has no injected verifier for mechanism " + ref.mechanism);
-      const problem = verify(artifact, { revision, leg: name, routes: referenced });
+      const issuances = isOsOnlyConfinementLeg(name) ? osControlIssuances(artifact, name, revision, issuanceOf) : undefined;
+      const problem = verify(artifact, { revision, leg: name, routes: referenced, ...(issuances && { issuances }) });
       check(problem === undefined, name + " artifact does not establish the leg: " + problem);
-      if (isOsOnlyConfinementLeg(name)) {
-        const digests = (artifact as { issuances?: unknown }).issuances;
-        check(Array.isArray(digests) && digests.length === 2 && digests.every(isRealDigest), name + " needs two launcher-issued OS workers");
-        const first = issuanceOf?.(digests[0]!);
-        const second = issuanceOf?.(digests[1]!);
-        check(first?.principal && second?.principal && first.principal.toLowerCase() !== second.principal.toLowerCase() &&
-          first.attemptChallenge && first.attemptChallenge === second.attemptChallenge && first.assignment.runId !== second.assignment.runId,
-        name + " needs two distinct issued principals for the same OS control exercise");
-      }
     }
   } catch (error) {
     return (error as Error).message;

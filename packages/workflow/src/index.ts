@@ -282,6 +282,7 @@ export {
   probeLaunchBindingOf,
   probeWorkerPair,
   bindLauncherCrossRunObservations,
+  controlObservationOfHarnessTurn,
   probeRunController,
   readOnlyLaunchAssignment,
   launcherIssuanceOf,

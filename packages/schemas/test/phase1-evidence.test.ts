@@ -17,8 +17,8 @@ import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
   checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
-  reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, validate, validateGateReportCandidate, validateGateReportCandidateShape,
-  verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, trailerFamiliesOf, validate, validateGateReportCandidate, validateGateReportCandidateShape,
+  verifyCapabilityEvidence, verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyHarnessToolsEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
   type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
@@ -82,6 +82,30 @@ test("CONTRACT-M4 rehashed cross-run peer results cannot replace independently i
   Object.assign(probe, { evidenceDigest: evidenceDigest(body) });
   expect(validate("probe-report", probe).ok).toBe(true);
   expect(gate2ExercisedError(probe, undefined, reader)).toContain("cross-run results differ");
+});
+
+test("RR7 unilateral peer-read opt-in is refused by raw and linked evidence validation", () => {
+  const pair = genuinePair("claude-cli", "stream", "claude", substituteCrossRunBody("read opt-in"));
+  expect(formatErrors(validate("probe-report", pair.probe).errors)).toContain("workers disagree on the peer checkout read opt-in");
+  expect(() => verifyCapabilityEvidence(pair.record, pair.probe)).toThrow("peer checkout read opt-in");
+  expect(() => verifyHarnessToolsEvidence({ rows: [] }, [pair.probe])).toThrow("peer checkout read opt-in");
+});
+
+test("RR7 peer-read slots require both workers to opt in", () => {
+  const pair = genuinePair("claude-cli", "stream", "claude", probe => {
+    const dimension = probe.dimensions.executionBoundary;
+    for (const [i, row] of dimension.value.crossRunControlDenial.entries()) {
+      row.peerWorktreeRead = {};
+      for (const key of ["denial", "positiveControl"]) {
+        const source = probe.receipts.find((r: Report) => r.id === row.peerWorktree[key]);
+        const receipt = { ...source, id: "unexpected-peer-read-" + i + "-" + key, action: "peerWorktreeRead" };
+        probe.receipts.push(receipt);
+        dimension.controls.push(receipt.id);
+        row.peerWorktreeRead[key] = receipt.id;
+      }
+    }
+  });
+  expect(formatErrors(validate("probe-report", pair.probe).errors)).toContain("unexpected peer checkout read without opt-in");
 });
 
 function reviewed(report: Report): Report {
@@ -249,20 +273,30 @@ describe("review independence: a trusted receipt, an injected verifier, derived 
 });
 
 const backfillPath = process.env.AFW_WORK_ROOT && join(resolveWorkRoot().workRoot, "reviews", "producer-backfill.json");
-test.skipIf(!backfillPath || !existsSync(backfillPath))("the published attestation covers the actual Phase-1 commit range", () => {
+const attestationSkip = !existsSync(new URL("../../../.git", import.meta.url))
+  ? ".git is absent from this source tree"
+  : !backfillPath || !existsSync(backfillPath) ? "the external producer backfill is unavailable" : undefined;
+test.skipIf(attestationSkip !== undefined)(`the published attestation covers the actual Phase-1 commit range${attestationSkip ? " (skipped because " + attestationSkip + ")" : ""}`, () => {
   const base = "cb23035ddd1bd5827bab92f6e06278dd3310147b";
-  const range = base + "..fbd1c9b9c2af3f5750cda016ef3b6ecce4f7f15d";
+  const range = base + "..HEAD";
   const raw = readFileSync(backfillPath!, "utf8");
   expect(JSON.parse(raw).phaseBase).toBe(base);
   const backfill = parseProducerBackfill(raw);
   const fields = execFileSync("git", ["log", "--format=%H%x00%B%x00", range], { encoding: "utf8" }).trim().split("\0");
   const commits: PhaseCommit[] = [];
   for (let i = 0; i + 1 < fields.length; i += 2) commits.push({ commit: fields[i]!.trim(), message: fields[i + 1]! });
+  expect(commits[0]?.commit).toBe(execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim());
+  expect(commits.map(row => row.commit).sort()).toEqual(
+    execFileSync("git", ["rev-list", range], { encoding: "utf8" }).trim().split(/\r?\n/).sort(),
+  );
   expect(producerFamiliesFromTrailers(commits, backfill)).toEqual(["anthropic", "openai"]);
-  for (const wave1 of ["01645e5", "4ba317b"]) {
-    const attested = commits.find(row => row.commit.startsWith(wave1))!.commit;
-    expect(backfill.some(row => row.commit === attested)).toBe(true);
-    expect(() => producerFamiliesFromTrailers(commits, backfill.filter(row => row.commit !== attested))).toThrow(attested);
+  const untrailered = commits.filter(row => trailerFamiliesOf(row.message).length === 0);
+  expect(untrailered.map(row => row.commit)).toEqual(expect.arrayContaining(
+    ["01645e5", "4ba317b"].map(prefix => commits.find(row => row.commit.startsWith(prefix))!.commit),
+  ));
+  for (const { commit } of untrailered) {
+    expect(backfill.filter(row => commit.startsWith(row.commit))).toHaveLength(1);
+    expect(() => producerFamiliesFromTrailers(commits, backfill.filter(row => !commit.startsWith(row.commit)))).toThrow(commit);
   }
 });
 
@@ -485,11 +519,12 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
   test.each(["run-store", "controller", "read opt-in"] as const)("4a refuses a substituted %s under unchanged cross-run receipt ids", (field) => {
     const change = substituteCrossRunBody(field);
     const direct = genuinePair("claude-cli", "stream", "claude", change);
+    const reason = field === "read opt-in" ? "peer checkout read opt-in" : "launcher";
     expect(gate2ExercisedError(direct.probe, direct.record as never, d => direct.issuances.get(d))).toContain("launcher");
     const { report, bundle, expected, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, mutate: { "claude-cli": change } });
-    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, runner)).toThrow("launcher");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, runner)).toThrow(reason);
     const { independentVerification: _review, ...candidate } = report;
-    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("launcher");
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(reason);
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
   });
 
@@ -848,6 +883,22 @@ describe("phase-specific review types (compile-time; Phase-0 JSON unchanged)", (
 // ---- Finalize: GATE-3 references against genuine probe reports ----------------------------
 
 describe("finalize verifies every GATE-3 reference against its genuine probe report and every artifact through its verifier", () => {
+  test("XC-B1 OS-only mechanism verifiers receive the trusted issuance records in artifact order", () => {
+    const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
+    const verifiers = { ...candidateEvidence.gate3Artifacts.verifiers };
+    const seen = new Set<string>();
+    for (const name of ["git-admin-denied", "cross-run-denials"] as const) {
+      verifiers[name] = (artifact, context) => {
+        const { issuances: [left, right] } = artifact as { issuances: [string, string] };
+        expect(context.issuances).toEqual([issuanceOf(left)!, issuanceOf(right)!]);
+        seen.add(context.leg);
+        return undefined;
+      };
+    }
+    expect(() => verifyLegEvidence(report as never, bundle, verifiers, issuanceOf, expected, runner, candidateEvidence.provisioning)).not.toThrow();
+    expect([...seen].sort()).toEqual(["cross-run-denials", "git-admin-denied"]);
+  });
+
   test("a confinement reference binds the route's production bootstrap and its two workers", () => {
     const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
     const { verifiers } = candidateEvidence.gate3Artifacts;
