@@ -16,7 +16,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest } from "@afw/schemas";
+import { evidenceDigest, ownerRunStoreGrantDigest } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { installConfinedChildCreator } from "../src/boundary/os-launcher.ts";
 import {
@@ -156,7 +156,16 @@ export function confinedLauncher(options: {
     provisioning: "confined-dispatch-test-applier",
     applyBeforeLaunch(d: EffectiveLaunchDescriptor) { appliedSet.add(d); },
     revokeAfterRelease(d: EffectiveLaunchDescriptor) { appliedSet.delete(d); },
-    appliedTo(d: EffectiveLaunchDescriptor) { return appliedSet.has(d) || undefined; },
+    // The active envelope with the run-store rights this applier verified (contract round 14),
+    // derived from the issued facts — never echoed from the descriptor's own claim: a deny on
+    // the registry subtree, no root or peer access, read-only on exactly the owner directory.
+    appliedTo(d: EffectiveLaunchDescriptor) {
+      if (!appliedSet.has(d)) return undefined;
+      const workRoot = resolveWorkRoot().workRoot;
+      const registryRoot = path.relative(workRoot, d.registryDirectory).split(path.sep).join("/");
+      return { runStoreRights: { registryRoot, principal: d.principal, registryDeny: "subtree", rootAccess: "none", peerAccess: "none",
+        ownerRead: { directory: d.runDirectory, access: "read-only", grantDigest: ownerRunStoreGrantDigest(d.principal, d.runDirectory) } } };
+    },
   };
   let bootstraps = 0;
   const launcher = new OsBoundaryLauncher({

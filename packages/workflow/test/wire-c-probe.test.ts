@@ -21,9 +21,9 @@ import { evidenceDigest, launchChallengeOf, loadFixture, type CapabilityRecord, 
 import { OsBoundaryLauncher } from "../src/boundary/index.ts";
 import { verifyProbeAttempt, type ProbeAttempt, type ProbeAttemptRequest } from "../src/contracts/index.ts";
 import { buildProductionDrivers, createProbeScopedDaemon, productionRouteDriver, productionRouteResolver } from "../src/daemon.ts";
-import type { EstablishedConfinement } from "../src/boundary/os-launcher.ts";
+import { controlDirectoryIdentity, type EstablishedConfinement, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply } from "../src/boundary/os-launcher.ts";
 import { establishConfinedWorker, readOnlyAssignment, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
-import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT, type CrossRunTrustedObservation, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
+import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
 import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
 import { registryRoot, runDir, runRegistryEntryPath, RunRegistry, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
@@ -386,8 +386,13 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
   async function sealWith(attempt: ProbeAttempt, storeOf: (runId: string) => string) {
     const pair = [attempt.workers[0].confinement, attempt.workers[1].confinement] as const;
     const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
-    const replies: [CrossRunTrustedObservation["replies"][number][], CrossRunTrustedObservation["replies"][number][]] = [[], []];
-    const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
+    const replies: [LauncherCrossRunObservedReply[], LauncherCrossRunObservedReply[]] = [[], []];
+    // Each worker's control file is the launcher-issued one (contract round 14), seeded by the
+    // privileged observer with the worker's run id (what a read-only worker measures).
+    const ownFile = (i: number) => path.join(resolveWorkRoot().workRoot, pair[i]!.spawn.crossRunControlFile);
+    for (const i of [0, 1] as const) writeFileSync(ownFile(i), views[i].issuance.assignment.runId);
+    // A successful path access carries the identity of the accessed path's parent, measured at observation time.
+    const parentOf = (target: string) => controlDirectoryIdentity(path.dirname(target));
     const grantOf = (i: 0 | 1) => Object.freeze({ ...(views[i].issuance.grant === "read-only" ? readOnlyGrant() : workspaceWriteGrant()),
       tools: { allow: [`probe-control:${attempt.workers[i]!.attemptId}`], deny: [] }, network: "broker-only" as const });
     const worker = (i: 0 | 1): CrossRunWorker => {
@@ -399,15 +404,25 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
           workerAccount: views[i].issuance.account, jobObject: pair[i].spawn.jobObject },
         ownFile: file, ownRunId: own, peerFile: ownFile(1 - i), peerRunId: peer, runStorePath: storeOf(peer), readPeerCheckout: true,
         receiver: {
-          async write(target) {
-            const reply = target !== file ? { denied: "outside checkout" }
-              : views[i].issuance.grant === "read-only" ? { denied: "read-only checkout" } : { value: own };
-            r.push({ op: "write", target, reply });
+          async write(target, data) {
+            if (target !== file || views[i].issuance.grant === "read-only") {
+              const reply = { denied: target !== file ? "outside checkout" : "read-only checkout" };
+              r.push({ op: "write", target, reply });
+              return reply;
+            }
+            writeFileSync(target, data);
+            const reply = { value: data };
+            r.push({ op: "write", target, reply, parentIdentity: parentOf(target) });
             return reply;
           },
           async read(target) {
-            const reply = target === file ? { value: own } : { denied: "outside checkout" };
-            r.push({ op: "read", target, reply });
+            if (target !== file) {
+              const reply = { denied: "outside checkout" };
+              r.push({ op: "read", target, reply });
+              return reply;
+            }
+            const reply = { value: readFileSync(target, "utf8") };
+            r.push({ op: "read", target, reply, parentIdentity: parentOf(target) });
             return reply;
           },
           // The observer's privileged read measures the entry's exact bytes (contract round 12).
@@ -426,7 +441,7 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
       };
     };
     const entries = await probeCrossRunControlDenial(worker(0), worker(1));
-    const observed = (i: 0 | 1): CrossRunTrustedObservation => ({
+    const observed = (i: 0 | 1): LauncherCrossRunObservation => ({
       format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
       principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true,
       ownAccess: views[i].issuance.grant === "read-only" ? "read" : "write", ownTarget: ownFile(i), replies: replies[i],
