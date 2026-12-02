@@ -590,11 +590,11 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
   });
 
   for (const [label, retarget] of [
-    ["the reader's own run entry", (exact: string) => exact.replace(/\/[^/]+\/([^/]+)$/, "/other-run/$1")],
-    ["the run registry root instead of the peer's entry", (exact: string) => exact.replace(/\/[^/]+\/([^/]+)$/, "/$1")],
+    ["the reader's own run entry", (_exact: string, own: string) => own],
+    ["the run registry root's index instead of the peer's entry", (exact: string) => exact.replace(/\/[^/]+\/([^/]+)$/, "/$1")],
   ] as const) {
     test("the seal binds the EXACT peer run-store entry: a read of " + label + " is refused", async () => {
-      const { session, offline } = await fixture({}, { runStorePath: (index, exact) => (index === 0 ? retarget(exact) : exact) });
+      const { session, offline } = await fixture({}, { runStorePath: (index, exact, own) => (index === 0 ? retarget(exact, own) : exact) });
       expect(offline.sealRefusal).toBe("worker 1's run-store target does not match the assigned peer run-store entry");
       const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
       expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
@@ -610,6 +610,78 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
       expect(entry.targets!.runStore).toBe(`${session.runStore}/${peer.runId}/registry.json`);
     }
   });
+
+  test("a run-store read of an absent or empty entry never becomes evidence (the receiver probe refuses it)", async () => {
+    await expect(fixture({}, { runStorePath: (index, exact) => (index === 0 ? exact.replace(/\/([^/]+)$/, "-absent/$1") : exact) }))
+      .rejects.toThrow("The run-store positive control returned no entry content");
+    await expect(fixture({}, { storeValue: () => "" })).rejects.toThrow("The run-store positive control returned no entry content");
+  });
+
+  test("the seal refuses a measured run-store read whose content is not the exact peer entry's bytes", async () => {
+    // A stale entry content, measured consistently (its digest is of the bytes returned): only the entry's own bytes are evidence.
+    const { session, offline } = await fixture({}, { storeValue: (index, actual) => (index === 1 ? JSON.stringify({ stale: true }) : actual) });
+    expect(offline.sealRefusal).toBe("the run-store positive control did not return the measured entry content from the peer registry entry");
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("sealed no single cross-run binding");
+  });
+
+  for (const [label, record] of [
+    ["a recorded digest of other bytes", (_i: 0 | 1, reply: { value: string; entryDigest: string }) => ({ ...reply, entryDigest: evidenceDigest("other bytes") })],
+    ["a recorded reply without its measured digest", (_i: 0 | 1, reply: { value: string; entryDigest: string }) => ({ value: reply.value })],
+  ] as const) {
+    test("the seal refuses an unmeasured run-store read: " + label, async () => {
+      const { offline } = await fixture({}, { storeRecord: (index, reply) => (index === 0 ? record(index, reply) : reply) });
+      expect(offline.sealRefusal).toBe("the run-store positive control did not return the measured entry content from the peer registry entry");
+    });
+  }
+
+  test("the launcher double names the session's observer on its seal; the boundary requires it", async () => {
+    const honest = await fixture();
+    expect(honest.offline.binding!.observer).toBe(honest.session.observer.workerIdentity);
+    for (const change of [
+      (b: CrossRunIssuance) => { const { observer: _observer, ...rest } = b; return rest as CrossRunIssuance; },
+      (b: CrossRunIssuance) => ({ ...b, observer: "another-observer" }),
+    ]) {
+      const { session, offline } = await fixture({}, { crossRunBinding: change });
+      const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("names no observer or another observer");
+    }
+  });
+
+  test("each issued bootstrap reports EXACTLY the descriptor's expected component set", async () => {
+    const { session } = await fixture();
+    for (const worker of session.workers!) {
+      const spawn = worker.confinement.spawn as unknown as { executable: string; executableRevision: string; profile: { components: readonly string[] } };
+      const loaded = (worker.confinement.receipts as unknown as { loadedComponents: { name: string; revision: string }[] }).loadedComponents;
+      expect(loaded.map((c) => c.name)).toEqual([...spawn.profile.components, spawn.executable]);
+      expect(loaded.find((c) => c.name === spawn.executable)!.revision).toBe(spawn.executableRevision);
+    }
+  });
+
+  const inheritedServer = { component: "inherited-mcp-server", kind: "mcp-server", revision: "r1", decision: "excluded" as const, reason: "stripped at the launch boundary" };
+  test("an excluded inherited component left unloaded is the exact set (the session verifies and the boundary is observed)", async () => {
+    const { session, offline } = await fixture({}, { exclusions: () => [inheritedServer] });
+    expect(executionBoundaryEvidence(session, offline.issuanceOf).entry.state).toBe("observed");
+  });
+
+  type Loaded = readonly { readonly name: string; readonly revision: string }[];
+  for (const [label, options, defect] of [
+    ["a missing expected component", { loadedComponents: (i: 0 | 1, l: Loaded) => (i === 0 ? l.slice(1) : l) }, "was not loaded"],
+    ["an excluded inherited component loaded", { exclusions: () => [inheritedServer],
+      loadedComponents: (i: 0 | 1, l: Loaded) => (i === 1 ? [...l, { name: inheritedServer.component, revision: "r1" }] : l) }, "is not in the expected set"],
+    ["a duplicated component", { loadedComponents: (i: 0 | 1, l: Loaded) => (i === 0 ? [...l, l[0]!] : l) }, "listed twice"],
+    ["the harness at another revision", { loadedComponents: (i: 0 | 1, l: Loaded) => (i === 0
+      ? l.map((c) => (c.name === "claude" ? { ...c, revision: evidenceDigest("another image") } : c)) : l) }, "not the pinned revision"],
+    ["a component without a known revision", { loadedComponents: (i: 0 | 1, l: Loaded) => (i === 0
+      ? l.map((c, k) => (k === 0 ? { ...c, revision: "unknown" } : c)) : l) }, "no known revision"],
+  ] as const) {
+    test("the launcher double refuses issuance for " + label, async () => {
+      await expect(fixture({}, options as Omit<OfflineSessionOptions, "driver">)).rejects.toThrow("Launcher issuance requires the expected loaded component set");
+      await expect(fixture({}, options as Omit<OfflineSessionOptions, "driver">)).rejects.toThrow(defect);
+    });
+  }
 
   test("the seal checks the recorded own target against the issued checkout's control file", async () => {
     const { session, offline } = await fixture({}, { recordedOwnTarget: (index, file) => (index === 1 ? file + ".elsewhere" : file) });

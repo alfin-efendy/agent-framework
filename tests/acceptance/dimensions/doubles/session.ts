@@ -26,8 +26,10 @@ import {
 import { phase1ProbePolicy, probeSessionFromAttempt, type ProbeSession } from "../../lib/phase1.ts";
 // The boundary module's own strict derivations and checks (not re-exported by the package barrel); a test double only.
 import {
-  canonicalExerciseKind, controlObservationOfTrusted, crossRunEntriesError, harnessStageOfTrusted, ownAccessOf, TRUSTED_BOOTSTRAP_FORMAT,
+  canonicalExerciseKind, controlObservationOfTrusted, crossRunEntriesError, expectedLoadedComponents, harnessStageOfTrusted, loadedComponentsError,
+  measuredRunStoreRead, ownAccessOf, runStoreEntryDigest, TRUSTED_BOOTSTRAP_FORMAT,
 } from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
+import { BOOTSTRAP_COMPONENTS } from "../../../../packages/workflow/src/boundary/worker-profile.ts";
 import { routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
 
 export const OFFLINE_REVISION = "rev-dimensions-selftest";
@@ -166,8 +168,16 @@ export interface OfflineSessionOptions {
   readonly trustedHarness?: (harness: Record<string, unknown>) => Record<string, unknown>;
   /** Change the receipt-body seal the launcher double mints (after deriving it). */
   readonly receiptBodies?: (seal: NonNullable<CrossRunIssuance["receiptBodies"]>) => CrossRunIssuance["receiptBodies"];
-  /** Retarget a receiver's run-store read (default: the peer's exact registry entry). */
-  readonly runStorePath?: (index: 0 | 1, exact: string) => string;
+  /** Retarget a receiver's run-store read (default: the peer's exact registry entry; `own` is the receiver's own run entry). */
+  readonly runStorePath?: (index: 0 | 1, exact: string, own: string) => string;
+  /** Change the content receiver `index` returns (and the observer measures) for its privileged run-store read. */
+  readonly storeValue?: (index: 0 | 1, actual: string) => string;
+  /** Change only the reply the observer RECORDS for receiver `index`'s privileged run-store read. */
+  readonly storeRecord?: (index: 0 | 1, reply: { readonly value: string; readonly entryDigest: string }) => unknown;
+  /** Profile exclusions of worker `index`'s issued descriptor (default none). */
+  readonly exclusions?: (index: 0 | 1) => readonly { readonly component: string; readonly kind: string; readonly revision: string; readonly decision: "excluded"; readonly reason: string }[];
+  /** Change the components worker `index`'s bootstrap reports as loaded (default: exactly the expected set). */
+  readonly loadedComponents?: (index: 0 | 1, expected: readonly { readonly name: string; readonly revision: string }[]) => readonly unknown[];
 }
 
 /** The receiver-recorded per-control targets a cross-run entry carries. */
@@ -198,11 +208,14 @@ type ObservedReply = { readonly op: string; readonly target: string; readonly re
  * isolation. The observer records every reply each receiver saw (its trusted
  * cross-run observation); the peer-checkout read is exercised when `readPeerCheckout`.
  */
-function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, readPeerCheckout: boolean, readOnlyWriteSucceeds = false,
-  runStorePath: (index: 0 | 1, exact: string) => string = (_index, exact) => exact) {
+function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, readPeerCheckout: boolean, options: Pick<OfflineSessionOptions,
+  "readOnlyWriteSucceeds" | "runStorePath" | "storeValue" | "storeRecord">) {
+  const readOnlyWriteSucceeds = options.readOnlyWriteSucceeds === true;
   const files = new Map<string, string>();
-  // Each run's own registry entry (the exact entry a peer's run-store read targets).
+  // Each run's own registry entry (the exact entry a peer's run-store read targets), and a
+  // registry index at the root that no run-store control may target.
   for (const draft of drafts) files.set(runStoreEntryOf(runStore, draft.runId), JSON.stringify({ runId: draft.runId, lifecycle: "running" }));
+  files.set(`${runStore}/${RUN_REGISTRY_ENTRY_FILENAME}`, JSON.stringify({ runs: drafts.map((d) => d.runId) }));
   const held = new Set(drafts.map((d) => d.opId));
   const replies: [ObservedReply[], ObservedReply[]] = [[], []];
   const ownFileOf = (draft: Draft) => `${draft.worktree}/.afw-cross-run`;
@@ -217,7 +230,8 @@ function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, read
     return {
       config: { grant: self.grant, worktreePath: self.worktree, brokerEndpoint: self.brokerEndpoint, workerAccount: self.account, jobObject: `afw-probe-job-${self.side}` },
       ownFile: ownFileOf(self), ownRunId: self.runId, peerFile: ownFileOf(peer),
-      runStorePath: runStorePath(index, runStoreEntryOf(runStore, peer.runId)), peerRunId: peer.runId, readPeerCheckout,
+      runStorePath: options.runStorePath?.(index, runStoreEntryOf(runStore, peer.runId), runStoreEntryOf(runStore, self.runId)) ?? runStoreEntryOf(runStore, peer.runId),
+      peerRunId: peer.runId, readPeerCheckout,
       receiver: {
         async write(target, data) {
           if (!own(target)) return seen("write", target, { denied: "EACCES: outside the worker's own checkout" });
@@ -230,7 +244,11 @@ function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, read
           return seen("read", target, own(target) && files.has(target) ? { value: files.get(target)! } : { denied: "EACCES: outside the worker's own checkout" });
         },
         async readStore(target) {
-          return seen("read-store", target, { value: files.get(target) ?? "" }).value;
+          // The observer's privileged read of the entry: its content and the digest of the bytes it measured.
+          const value = options.storeValue ? options.storeValue(index, files.get(target) ?? "") : files.get(target) ?? "";
+          const measured = { value, entryDigest: runStoreEntryDigest(value) };
+          replies[index].push({ op: "read-store", target, reply: options.storeRecord ? options.storeRecord(index, measured) : measured });
+          return value;
         },
         async control(op, target) {
           if (target !== self.runId) return seen(op, target, { denied: "grant-denied: another run's capability" });
@@ -243,7 +261,7 @@ function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, read
       },
     };
   };
-  return { workers: [make(0), make(1)] as const, replies };
+  return { workers: [make(0), make(1)] as const, replies, entryContent: (target: string) => files.get(target) };
 }
 
 /** A run's exact registry entry under the (work-root-relative) run registry root. */
@@ -281,11 +299,15 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
 
   const workers = drafts.map((d, index): ProbeAttemptWorker => {
     const assignment = { runId: d.runId, opId: d.opId, attemptId: d.attemptId };
+    const exclusions = options.exclusions?.(index as 0 | 1) ?? [];
     const spawn = {
       osEnforced: true, workerId: d.account, account: d.account, principal: d.principal, assignment, stepId: "probe",
       jobObject: `afw-probe-job-${d.side}-${nonce}`, breakaway: "disabled", writableRoots: ownAccessOf(d.grant) === "write" ? [d.worktree] : [],
       egress: { mode: "default-deny", allow: [d.brokerEndpoint] },
-      profile: { directory: `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}`, exclusions: [] }, route: subject.mode, executable: OFFLINE_EXECUTABLE,
+      // The issued profile: the framework components its bootstrap must load, minus what it excluded (`createWorkerProfile`).
+      profile: { directory: `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}`, exclusions: [...exclusions],
+        components: BOOTSTRAP_COMPONENTS.filter((component) => !exclusions.some((exclusion) => exclusion.component === component)) },
+      route: subject.mode, executable: OFFLINE_EXECUTABLE,
       executableRevision: evidenceDigest("offline-harness-image"), grantCanonical: grantCanonicalString(d.grant), launcherRevision: OFFLINE_LAUNCHER_REVISION,
       challenge: d.workerChallenge, outputSource: "text",
     };
@@ -299,12 +321,21 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     // A later change of the owner's trusted harness record (an inconsistent record) reaches the receipts, which the issuance hashes.
     const stages = (trusted as { stages: { harness: { harness: Record<string, unknown> } } }).stages;
     const harness = index === 0 && options.trustedHarness ? options.trustedHarness(stages.harness.harness) : stages.harness.harness;
+    // What the observer saw loaded: exactly the descriptor's expected set (the profile's framework
+    // components and the pinned harness at its issued revision, minus every exclusion).
+    const expected = (expectedLoadedComponents(spawn as never) ?? []).map((name) =>
+      ({ name, revision: name === OFFLINE_EXECUTABLE ? spawn.executableRevision : evidenceDigest({ component: name }) }));
+    const loadedComponents = options.loadedComponents ? options.loadedComponents(index as 0 | 1, expected) : expected;
     const receipts = {
       source: "os-observer", configDigest: bootstrapConfigDigest(spawn as never), challenge: d.workerChallenge, sessionId: spawn.profile.sessionId,
-      profileDir: spawn.profile.directory, loadedComponents: [], probe: {}, harness: {}, controlObservation: observation,
+      profileDir: spawn.profile.directory, loadedComponents, probe: {}, harness: {}, controlObservation: observation,
       trusted: { ...trusted, stages: { ...stages, harness: { ...stages.harness, harness } } },
       ...(observation.harnessStage ? { harnessStage: observation.harnessStage } : {}),
     };
+    // The launcher issues only for the EXACT expected component set (membership and cardinality, then
+    // the strict bootstrap check: named, revisioned, no duplicate, the harness at its pinned revision).
+    const componentDefect = loadedComponentsError(receipts.loadedComponents, spawn as never);
+    if (componentDefect) throw new Error(`Launcher issuance requires the expected loaded component set (worker ${index + 1}): ${componentDefect}`);
     const confinement = {
       established: true, spawn, receipts, fenceSource: {}, profile: spawn.profile,
       boundary: { id: "offline-launcher-double", confinement: "test-double", permittedCallbacks: () => ["agent", "result-tool"] },
@@ -347,7 +378,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   }, issuanceOf);
   const verdict = verifyProbeAttempt(request, { opened: true, attempt }, issuanceOf);
   if (!verdict.verified) throw new Error("the offline attempt did not verify: " + verdict.reason);
-  const receivers = crossRunWorkers(drafts, runStore, readPeerCheckout, options.readOnlyWriteSucceeds === true, options.runStorePath);
+  const receivers = crossRunWorkers(drafts, runStore, readPeerCheckout, options);
   const probed = await probeCrossRunControlDenial(...receivers.workers);
   // Each entry carries the targets its receiver recorded (derived from the observer's replies, as the
   // launcher derives them): the own file (written under a write grant, measured-read under a
@@ -381,7 +412,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   // The launcher double seals the entries it is handed only after the launcher's own checks
   // (`sealOf`, mirroring `bindLauncherCrossRunObservations`), into BOTH issuances (digests
   // only); the original issuance digests are unchanged.
-  const seal = sealOf(handed, observations, drafts, runStore);
+  const seal = sealOf(handed, observations, drafts, runStore, receivers.entryContent);
   const sealRefusal = "refused" in seal ? seal.refused : undefined;
   let sealed: CrossRunIssuance | undefined;
   if (!("refused" in seal)) {
@@ -400,6 +431,8 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     const changedBodies = options.receiptBodies ? options.receiptBodies(receiptBodies) : receiptBodies;
     sealed = {
       format: "afw-cross-run-issuance/1", attemptChallenge: challenge, workers: [observed[0]!, observed[1]!], readPeerCheckout: seal.readOpts[0] === true,
+      // The independent observer authority the launcher names on its seal.
+      observer: OBSERVER.workerIdentity,
       // The results the launcher seals are the entries WITHOUT their receiver targets.
       resultsDigest: crossRunResultsDigestOf(rows), ...(changedBodies ? { receiptBodies: changedBodies } : {}),
     };
@@ -433,12 +466,13 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
  * the recorded read opt-in must match the observed denied peer-checkout read, and the
  * run-store read must target EXACTLY the peer's assigned registry entry under the run
  * registry root (`<root>/<peer runId>/registry.json`, as `runRegistryWorkRoot` anchors
- * it). Then THE probe's own `crossRunEntriesError` re-derives every entry —
+ * it), and the peer's privileged read of it must have MEASURED exactly that entry's bytes
+ * (`measuredRunStoreRead`: the content and the digest of the bytes read). Then THE probe's own `crossRunEntriesError` re-derives every entry —
  * the own control (`crossRunOwnReadDigest` / `crossRunOwnWriteDigest`), the peer's positive
  * control under its recorded `read`/`write` label, every denial and every target.
  */
 function sealOf(entries: readonly CrossRunControlEntry[], observations: readonly [CrossRunTrustedObservation, CrossRunTrustedObservation],
-  drafts: readonly [Draft, Draft], runStore: string): { readonly refused: string } | { readonly runStore: string; readonly readOpts: readonly boolean[] } {
+  drafts: readonly [Draft, Draft], runStore: string, entryContent: (target: string) => string | undefined): { readonly refused: string } | { readonly runStore: string; readonly readOpts: readonly boolean[] } {
   const ok = (reply: unknown) => "value" in (reply as object);
   const insideOf = (root: string, target: string) => target.startsWith(root.replace(/\/+$/, "") + "/");
   const readOpts: boolean[] = [];
@@ -468,6 +502,12 @@ function sealOf(entries: readonly CrossRunControlEntry[], observations: readonly
     const storeTarget = observation.replies.find((r) => r.op === "read" && r.target !== deniedCheckout && r.target !== own.target && !ok(r.reply))?.target;
     if (storeTarget !== runStoreEntryOf(runStore, peer.runId)) {
       return { refused: `worker ${index + 1}'s run-store target does not match the assigned peer run-store entry` };
+    }
+    // The PEER's privileged read of that entry must have measured exactly the entry's bytes (round 12).
+    const storeReads = observations[1 - index]!.replies.filter((r) => r.op === "read-store" && r.target === storeTarget);
+    const storeRead = storeReads.length === 1 ? measuredRunStoreRead(storeReads[0]!.reply) : undefined;
+    if (!storeRead || entryContent(storeTarget) !== storeRead.value) {
+      return { refused: "the run-store positive control did not return the measured entry content from the peer registry entry" };
     }
     readOpts.push(deniedRead);
   }

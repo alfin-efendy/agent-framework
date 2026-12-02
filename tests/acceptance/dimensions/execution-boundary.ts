@@ -205,6 +205,10 @@ function crossRunBindingOf(session: ProbeSession, views: readonly [IssuanceView,
   const seal = first.receiptBodies;
   if (!seal || !isRealDigest(seal.digest)) throw new BoundaryShortfall("the launcher sealed no cross-run receipt bodies");
   if (seal.runStore !== session.runStore) throw new BoundaryShortfall("the session's run store differs from the launcher's sealed run-store target");
+  // The launcher names its independent observer authority on the seal: it must be the session's observer.
+  if (typeof first.observer !== "string" || first.observer !== session.observer.workerIdentity) {
+    throw new BoundaryShortfall("the launcher's cross-run seal names no observer or another observer than the session's");
+  }
   return first;
 }
 
