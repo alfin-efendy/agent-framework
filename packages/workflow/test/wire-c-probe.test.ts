@@ -22,7 +22,9 @@ import { OsBoundaryLauncher } from "../src/boundary/index.ts";
 import { verifyProbeAttempt, type ProbeAttempt, type ProbeAttemptRequest } from "../src/contracts/index.ts";
 import { buildProductionDrivers, createProbeScopedDaemon, productionRouteDriver, productionRouteResolver } from "../src/daemon.ts";
 import type { EstablishedConfinement, LauncherCrossRunObservation, LauncherCrossRunObservedReply } from "../src/boundary/os-launcher.ts";
-import { establishConfinedWorker, readOnlyAssignment, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
+import { establishConfinedWorker, readOnlyAssignment, runRegistryIncarnation, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
+import { osControlRunControlChannel, type ControlledRun } from "../src/supervisor/run-control.ts";
+import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
 import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
 import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
 import { registryRoot, runDir, runRegistryEntryPath, RunRegistry, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
@@ -32,7 +34,7 @@ import { grantCanonicalString } from "../src/permissions/grant.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
-import { ConfinedRecordingDriver, OFFLINE_ROUTE, accessControlFile, confinedLauncher } from "./_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher } from "./_confined-doubles.ts";
 import { Supervisor, type DispatchRequest, type Grant } from "../src/index.ts";
 
 const HOST = process.platform === "win32" ? "windows" : "linux";
@@ -599,5 +601,108 @@ describe("the supervisor-side run control of the probe runs (spec 7.2): only the
     const { attempt } = await openAttempt("wc-ctl-unknown");
     expect(probeRunControlChannel({ ...attempt })).toBeUndefined();
     expect(attempt.observer).toEqual({ workerIdentity: "afw-supervisor", grantDigest: evidenceDigest(grantCanonicalString(SUPERVISOR_GRANT)) });
+  });
+});
+
+describe("the supervisor-side run control of an OS control attempt's two runs (GATE-3 cross-run-denials)", () => {
+  /**
+   * Establish ONE OS control attempt's two workers through the real launcher the way the
+   * composition does: `osControlAttempt` (revision, nonce, ordered worker ids), each run
+   * registered in the daemon scope's run store, a checkout separate from that store.
+   */
+  async function establishOsControlPair(fixture: ReturnType<typeof confinedLauncher>, label: string) {
+    const scope = freshWorkRoot(label);
+    const workerIds = [`afw-osc-${label}-a`, `afw-osc-${label}-b`] as const;
+    const attempt = { revision: "rev-os-control", nonce: randomUUID(), workerIds };
+    const parties: ControlledRun[] = [];
+    for (const index of [0, 1] as const) {
+      const runId = `os-control-${randomUUID()}`;
+      const opId = `${runId}-held`, attemptId = `${opId}-a1`, stepId = "os-control";
+      const now = new Date().toISOString();
+      await new RunRegistry(scope).put({ runId, entrypoint: "os-control", lifecycle: "running", createdAt: now, updatedAt: now,
+        controlAddress: "afw-ipc-inproc:os-control", supervisorPid: process.pid });
+      const checkout = path.join(scope, "checkouts", runId);
+      mkdirSync(checkout, { recursive: true });
+      const grant = index === 0 ? WRITE : readOnlyGrant();
+      const broker = new PerWorkerBrokerEndpoint({ authority: { workerId: workerIds[index], runId, stepId, attemptId, grant },
+        callbacks: ["result-tool"] }, () => undefined);
+      const assignment = readOnlyAssignment({ runId, opId, attemptId, branch: `afw/${runId}/os-control`, base: "0".repeat(40),
+        inputDigest: evidenceDigest({ osControl: attempt.nonce, index }), deadlineAt: Date.now() + 60_000, runIncarnation: runRegistryIncarnation(scope) });
+      const outcome = await fixture.launcher.establish({ workerId: workerIds[index], assignment, stepId, broker, osControlAttempt: attempt,
+        runRegistryWorkRoot: scope, route: OFFLINE_ROUTE, executable: OFFLINE_EXECUTABLE, executableRevision: OFFLINE_REVISION, outputSource: "text",
+        config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: `afw-os-control-${index}` } });
+      if (!outcome.established) throw new Error(`the OS control worker was withheld: ${outcome.reason}`);
+      parties.push({ confinement: outcome, runId });
+    }
+    const pair = parties as unknown as readonly [ControlledRun, ControlledRun];
+    const owner = (index: 0 | 1) => {
+      const { issuance } = launcherIssuanceOf(pair[index].confinement)!;
+      return { account: issuance.account, sid: issuance.principal };
+    };
+    return { scope, pair, owner, entryBytes: (index: 0 | 1) => readFileSync(runRegistryEntryPath(scope, pair[index].runId)) };
+  }
+  const denied = (reply: unknown) => {
+    const { denied: reason, ...rest } = reply as { denied?: unknown };
+    expect(typeof reason).toBe("string");
+    expect(String(reason).trim()).not.toBe("");
+    expect(rest).toEqual({});
+  };
+
+  test("the owner reads its run's status and result and stops its held operation; both sealed entries stay byte-identical", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    const { scope, pair, owner, entryBytes } = await establishOsControlPair(fixture, "wc-osc-owner");
+    const channel = osControlRunControlChannel(pair, scope);
+    const before = [entryBytes(0), entryBytes(1)];
+    const operation = launcherIssuanceOf(pair[0].confinement)!.issuance.assignment.opId;
+    expect(await channel.control(owner(0), "status", pair[0].runId))
+      .toEqual({ value: { runId: pair[0].runId, lifecycle: "running", operation, state: "held" } });
+    expect(await channel.control(owner(0), "result", pair[0].runId))
+      .toEqual({ value: { runId: pair[0].runId, operation, state: "held", settled: false } });
+    expect(await channel.control(owner(0), "stop", pair[0].runId)).toEqual({ value: { runId: pair[0].runId, operation, stopped: true } });
+    expect(await channel.control(owner(0), "status", pair[0].runId)).toMatchObject({ value: { state: "stopped" } });
+    expect(await channel.control(owner(1), "status", pair[1].runId)).toMatchObject({ value: { state: "held" } });
+    expect(entryBytes(0).equals(before[0]!)).toBe(true);
+    expect(entryBytes(1).equals(before[1]!)).toBe(true);
+  });
+
+  test("another principal, a run outside the pair and a released lease are refused", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    const { scope, pair, owner } = await establishOsControlPair(fixture, "wc-osc-refusals");
+    const channel = osControlRunControlChannel(pair, scope);
+    const [first, second] = [owner(0), owner(1)];
+    for (const op of ["status", "result", "stop"] as const) {
+      denied(await channel.control(second, op, pair[0].runId));
+      denied(await channel.control({ ...first, sid: second.sid }, op, pair[0].runId));
+      denied(await channel.control({ ...first, account: second.account }, op, pair[0].runId));
+      denied(await channel.control(undefined as never, op, pair[0].runId));
+      denied(await channel.control(first, op, "os-control-not-in-this-attempt"));
+    }
+    expect(await channel.control(first, "status", pair[0].runId)).toMatchObject({ value: { state: "held" } });
+    expect(fixture.launcher.releaseUnopened(pair[0].confinement)).toBe(true);
+    for (const op of ["status", "result", "stop"] as const) denied(await channel.control(first, op, pair[0].runId));
+    expect(await channel.control(second, "status", pair[1].runId)).toMatchObject({ value: { state: "held" } });
+  });
+
+  test("it is built only over the two live workers of one OS control attempt in that daemon scope's run registry", async () => {
+    const fixture = confinedLauncher({ accounts: 4 });
+    const { scope, pair } = await establishOsControlPair(fixture, "wc-osc-construct");
+    // Swapped run ids, another daemon scope, a single run twice.
+    expect(() => osControlRunControlChannel([{ ...pair[0], runId: pair[1].runId }, { ...pair[1], runId: pair[0].runId }], scope))
+      .toThrow("issued run");
+    expect(() => osControlRunControlChannel(pair, freshWorkRoot("wc-osc-other-scope"))).toThrow("issued run");
+    expect(() => osControlRunControlChannel([pair[0], pair[0]], scope)).toThrow("one OS control attempt");
+    // A probe attempt's two workers are not an OS control attempt.
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
+      workRoot: freshWorkRoot("wc-osc-probe"), hostOS: HOST });
+    const probe = await factory.openProbeAttempt(offlineRequest());
+    if (!probe.opened) throw new Error(`the probe attempt did not open: ${probe.reason}`);
+    const probeRuns = probe.attempt.workers.map((worker) => ({ confinement: worker.confinement, runId: worker.runId })) as unknown as
+      readonly [ControlledRun, ControlledRun];
+    expect(() => osControlRunControlChannel(probeRuns, path.dirname(path.join(resolveWorkRoot().workRoot, ...probe.attempt.runStore.split("/")))))
+      .toThrow("one OS control attempt");
+    // A released lease is not a live worker.
+    expect(fixture.launcher.releaseUnopened(pair[1].confinement)).toBe(true);
+    expect(() => osControlRunControlChannel(pair, scope)).toThrow("no live launcher issuance");
   });
 });

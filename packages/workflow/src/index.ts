@@ -574,6 +574,7 @@ export {
 } from "./daemon.ts";
 export type { ProductionAcpPeers, ProductionRouteLaunch } from "./daemon.ts";
 export { createProbeSessionFactory, probeRunControlChannel, SUPERVISOR_GRANT } from "./supervisor/probe-session.ts";
+export { osControlRunControlChannel, type ControlledRun } from "./supervisor/run-control.ts";
 export type { ProbeSessionFactoryOptions } from "./supervisor/probe-session.ts";
 export { productionDriverContext, releaseConfinedWorker, runRegistryIncarnation } from "./supervisor/confined-dispatch.ts";
 export type {

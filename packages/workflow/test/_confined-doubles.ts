@@ -14,7 +14,7 @@
 // end to end offline.
 
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dlopen } from "bun:ffi";
 import * as path from "node:path";
 import { evidenceDigest, ownerRunStoreGrantDigest } from "@afw/schemas";
@@ -136,6 +136,8 @@ export function confinedLauncher(options: {
    * principal twice.
    */
   readonly principal?: (account: string) => string;
+  /** Every account resolves to the native principal of the fixture's first account (one shared principal). */
+  readonly sharedPrincipal?: boolean;
   /** The bytes a confined child writes to stdout (a scripted harness wire; default none). */
   readonly childStdout?: (descriptor: EffectiveLaunchDescriptor, args: readonly string[]) => string;
   /** Native cleanup of an unopened worker fails (its lease must then stay held, accountably). */
@@ -144,23 +146,33 @@ export function confinedLauncher(options: {
   readonly failBootstrapAt?: number;
 } = {}): ConfinedLauncherFixture {
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
-  const leaseRoot = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "confined-lease-"));
-  // Each offline account resolves to a NATIVE principal the launcher can read in real access
-  // entries (contract round 16): a well-formed SID on Windows (a fixture-unique domain, so it never
-  // names a real account), a numeric uid other than this process's on Linux.
+  // The lease roots live under the work root's suites directory (created on an empty work root).
+  const suites = path.join(resolveWorkRoot().workRoot, "suites");
+  mkdirSync(suites, { recursive: true });
+  const leaseRoot = mkdtempSync(path.join(suites, "confined-lease-"));
+  // Each fixture account resolves to a NATIVE principal the launcher reads in real access entries
+  // and resolves itself (contract rounds 16 and 20). On Windows the accounts are disabled built-in
+  // local users — never logged on, never changed — and each principal is the SID the OS resolves
+  // for that account; on Linux, a numeric uid other than this process's.
   const fixtureNumber = parseInt(sha(tag).slice("sha-256:".length, "sha-256:".length + 7), 16);
   const nativePrincipal = (account: string) => {
+    if (process.platform === "win32") {
+      const resolved = windowsApi().lookupAccount(account);
+      if (!resolved?.user) throw new Error(`the fixture account ${account} does not resolve to a local user`);
+      return resolved.sid;
+    }
     const index = Number(account.slice(account.lastIndexOf("-") + 1));
-    if (process.platform === "win32") return `S-1-5-21-${1_000_000_000 + fixtureNumber}-${2_000_000_000 + index}-1000-${1000 + index}`;
     const uid = 400_000 + (fixtureNumber % 100_000) * 8 + index;
     return String(uid === process.getuid?.() ? uid + 1 : uid);
   };
-  const resolvePrincipal = (account: string) => (options.principal ?? nativePrincipal)(account).trim().toLowerCase();
+  const accounts = process.platform === "win32" ? disabledWindowsUsers(options.accounts ?? 4)
+    : Array.from({ length: options.accounts ?? 4 }, (_, i) => `afw-cd-${tag}-${i}`);
+  const mapping = options.sharedPrincipal ? () => nativePrincipal(accounts[0]!) : options.principal ?? nativePrincipal;
+  const resolvePrincipal = (account: string) => mapping(account).trim().toLowerCase();
   class FixturePool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
     protected override resolvePrincipal(account: string) { return resolvePrincipal(account); }
   }
-  const accounts = Array.from({ length: options.accounts ?? 4 }, (_, i) => `afw-cd-${tag}-${i}`);
   const created = new Map<string, EffectiveLaunchDescriptor>();
   const opened: ConfinedLauncherFixture["opened"] = [];
   const releasedUnopened: string[] = [];
@@ -204,6 +216,16 @@ export function confinedLauncher(options: {
       },
     },
   });
+  // The rig stands in for the operator, who protects a daemon scope's registry root before any
+  // establishment (contract round 20: the launcher verifies it before taking its establishment
+  // lock). Only a fixture's own scoped registry is ever protected, never the shared one.
+  const establishThroughLauncher = launcher.establish.bind(launcher);
+  launcher.establish = async (request) => {
+    const shared = registryRoot(resolveWorkRoot().workRoot);
+    const scoped = request.runRegistryWorkRoot === undefined ? undefined : registryRoot(request.runRegistryWorkRoot);
+    if (process.platform === "win32" && scoped !== undefined && scoped !== shared && existsSync(scoped)) protectRegistryRoot(scoped);
+    return establishThroughLauncher(request);
+  };
   installConfinedChildCreator(launcher, {
     async open(descriptor, args) {
       opened.push({ descriptor, args: [...args] });
@@ -628,4 +650,26 @@ function nativeOwnerGrant(directory: string): { readonly principal: string; read
   const users = readAcl(directory, "access")?.filter((entry) => entry.tag === ACL_USER) ?? [];
   if (users.length !== 1) return undefined;
   return { principal: String(users[0]!.id), access: users[0]!.permissions === 5 ? "read-only" : "write" };
+}
+
+/**
+ * Disabled, non-administrator built-in local users (Windows): they only supply native SID
+ * lookups for fixture principals; no fixture ever logs one on or changes it. Listed ONCE when
+ * this module loads (outside every test's time budget); empty elsewhere.
+ */
+const DISABLED_WINDOWS_USERS: readonly string[] = (() => {
+  if (process.platform !== "win32") return [];
+  const listed = Bun.spawnSync(["powershell.exe", "-NoProfile", "-Command",
+    "Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } | ForEach-Object Name"]);
+  if (listed.exitCode !== 0) throw new Error("the disabled local fixture accounts could not be listed");
+  const users = listed.stdout.toString().trim().split(/\r?\n/).filter(Boolean);
+  if (users.length < 2) throw new Error("two disabled non-administrator local accounts are required for the fixture principals");
+  return Object.freeze(users);
+})();
+let disabledUserOffset = 0;
+/** Up to `count` disabled local users, rotated so consecutive fixtures start on different accounts. */
+function disabledWindowsUsers(count: number): string[] {
+  const users = DISABLED_WINDOWS_USERS;
+  const offset = disabledUserOffset++ % users.length;
+  return [...users.slice(offset), ...users.slice(0, offset)].slice(0, Math.min(count, users.length));
 }
