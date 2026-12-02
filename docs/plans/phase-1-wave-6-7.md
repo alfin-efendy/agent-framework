@@ -473,7 +473,40 @@ this section and a later section follows this section and raises the conflict.
    does not have; and the measured peer count is not compared with the launcher's own registry listing.
    Round 16 also narrows the hook-trust residual the cross-check recorded — the launcher reads the
    security descriptors itself where no worker token is needed and cross-checks the hook's claims — and
-   repairs the archived round-11 replay matrix whose conversion predates the complete trial set.
+   repairs the archived round-11 replay matrix whose conversion predates the complete trial set. That
+   revision and its consumers were pushed and passed the hosted gate on both platforms. Contract round 16
+   then closed the three minors: the issuance binds the repository pointer's exact text and the common
+   directory's no-follow identity and sealing re-inspects both through verified local paths, so the
+   launcher never invokes git after issuance; the contract tests create their scratch directory on an
+   empty work root; the launcher counts and identifies the peer directories itself (an empty registry gets
+   one inheriting sibling, and the launcher-selected sample is carried on the measurement targets) and
+   refuses a count or identity that changes across the measurement; the supervisor reads the native
+   permissions of the registry root, the owner directory and the selected peer itself and checks the
+   subtree deny, the peer denial and the single matching read-only owner grant at issuance, at both seals
+   and at dispatch, so admission requires the hook to agree with the launcher's own reading; and the
+   archived round-11 matrix converts its controls with the current helper. The offline launcher fixtures
+   of W6-OSB-B, W6-PROBE and W6-WIRE-C must therefore carry real access-control state and measure the
+   launcher's peer census; they adapt next, and the fifth independent check runs on round 16 (the
+   Anthropic cross-check; the OpenAI re-review was stopped by the provider's classifier once more). One
+   consequence is recorded as a decision: because the launcher reads native permissions by host — access
+   control lists on Windows, POSIX lists with numeric principals elsewhere — while the Windows boundary's
+   test rig emulates the Windows backend with Windows principals, the rig's launcher-backed tests run on
+   Windows hosts only (a Linux-only test asserts the refusal), and Linux coverage of the full flow comes
+   from the runtime and probe rigs, which write host-native entries; no backend-selection seam is added
+   to the launcher for the sake of a test rig. The same adaptation found and fixed a defect in the Windows
+   applier, which had followed a repository pointer's text and probed a pipe path before setting an entry;
+   it now accepts only local references and fails closed before touching anything. The Anthropic
+   cross-check of round 16 returned **sound**: zero connections and refusal for every pointer rewrite,
+   link, junction and directory replacement, a shim recording no launcher git process, the suites green
+   on a fresh, reused and wiped work root, the peer-count matrix and the identity-change cases refused,
+   twenty-two permission layouts refused, flips after issuance refused at seal and dispatch, the archive
+   clean. Two minors: the launcher's own permission reading models too few broad groups, ignores
+   conditional entries, counts only explicit grants on the owner directory and accepts a non-canonical
+   deny order, so eight layouts to which the operating system's own access check grants the worker real
+   access were still issued when the hook reported ideal values — contract round 17 moves it to an
+   allow-list over the worker's possible groups, refuses unknown entry types, requires canonical order and
+   the inherited root deny, and checks the descriptor owner; and the production observer still ran git
+   after issuance at the round-16 revision, which W6-OSB-B's own round-16 delivery had already removed.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
