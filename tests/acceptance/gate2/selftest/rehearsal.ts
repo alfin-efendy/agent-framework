@@ -21,7 +21,7 @@
 // launcher's own `open`, and reports structured output, model and the execution boundary
 // (with its cross-run controls) — and every other dimension untested.
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { evidenceDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type ProbeReceipt } from "@afw/schemas";
@@ -57,6 +57,7 @@ import {
   controlObservationOfTrusted,
   controlsFromTrusted,
   probeCrossRunControlDenial,
+  runStoreEntryDigest,
   TRUSTED_BOOTSTRAP_FORMAT,
   TRUSTED_CROSS_RUN_FORMAT,
   type CrossRunControlEntry,
@@ -68,12 +69,12 @@ import {
   type TrustedStageObservation,
 } from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
 // The boundary's no-model route-exercise registry (lookup only; it is a closed table).
-import { routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
+import { harnessName, routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
 // needs-W67-INT: barrel export of `createProbeScopedDaemon` (the committed probe-scoped composition).
 import { ACP_PEER_EXECUTABLES, createProbeScopedDaemon } from "../../../../packages/workflow/src/daemon.ts";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 // The run registry's location (not a barrel export).
-import { registryRoot, runRegistryEntryPath } from "../../../../packages/workflow/src/contracts/run-registry.ts";
+import { registryRoot, runRegistryEntryPath, RunRegistry } from "../../../../packages/workflow/src/contracts/run-registry.ts";
 import type {
   DimensionExercise,
   ExerciserSet,
@@ -136,7 +137,26 @@ export const COMMITTED_OBSERVER: ObserverOf = () => ({ workerIdentity: "afw-supe
 export const REHEARSAL_OBSERVER_OF: ObserverOf = () => REHEARSAL_OBSERVER;
 
 /** The real launcher over the test backends. */
-export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6): OsBoundaryLauncher {
+/** A known-bad loaded-component report: the pinned harness left out, or one component too many. */
+export type ComponentDefect = "missing-harness" | "extra-component";
+
+/**
+ * What the rehearsal bootstrap reports as loaded, the way the Windows runner reports it:
+ * the framework components the issued profile staged (its `components`, already without its
+ * exclusions), each with a known revision, plus the pinned harness at exactly the issued
+ * revision. A `defect` produces a known-bad report the launcher must refuse.
+ */
+function rehearsalLoadedComponents(d: EffectiveLaunchDescriptor, defect?: ComponentDefect): { name: string; revision: string }[] {
+  const framework = d.profile.components.map((name) => ({ name, revision: name === "bun" ? (process.versions.bun ?? "rehearsal-runtime")
+    : evidenceDigest({ rehearsalComponent: name }) }));
+  const loaded = [...framework, { name: harnessName(d.executable), revision: d.executableRevision }];
+  if (defect === "missing-harness") return framework;
+  if (defect === "extra-component") return [...loaded, { name: "afw-rehearsal-extra", revision: "rehearsal" }];
+  return loaded;
+}
+
+export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6,
+  options: { readonly componentDefect?: ComponentDefect } = {}): OsBoundaryLauncher {
   const tag = randomUUID().slice(0, 8);
   const leaseRoot = rehearsalDir("lease");
   class RehearsalPool extends PooledIdentitySource {
@@ -199,7 +219,7 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
         stages: { probe: stage("probe"), harness: stage("harness") },
       };
       return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
-        profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }],
+        profileDir: d.profile.directory, loadedComponents: rehearsalLoadedComponents(d, options.componentDefect),
         probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
         trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
     },
@@ -271,12 +291,11 @@ export function rehearsalProbeFactory(options: {
   /** Launch every route through this executable instead of the route's own (an unregistered launch). */
   readonly executable?: string;
   /**
-   * Which run registry the launch requests assign: `daemon` (default) hands each launch the
-   * daemon scope as `runRegistryWorkRoot`, the store the handoff names; `launcher-default`
-   * omits it, so the launcher assigns the external work root's registry while the handoff
-   * still names the daemon store (a known-bad composition).
+   * The handoff names THIS run store (relative to the external work root) instead of the
+   * daemon scope's registry, while every launch still assigns the daemon scope and the runs
+   * are registered there (a known-bad composition).
    */
-  readonly registry?: "daemon" | "launcher-default";
+  readonly handoffRunStore?: string;
 }): ProbeSessionFactory {
   return {
     async openProbeAttempt(request: ProbeAttemptRequest): Promise<ProbeAttemptOutcome> {
@@ -292,6 +311,11 @@ export function rehearsalProbeFactory(options: {
         const stepId = "probe";
         const checkout = path.join(options.workRoot, "worktrees", runId);
         mkdirSync(checkout, { recursive: true });
+        // The daemon double registers each probe run in its scope's run registry (the real
+        // registry writer), so the peer registry entry the cross-run controls measure exists.
+        const now = new Date().toISOString();
+        await new RunRegistry(options.workRoot).put({ runId, entrypoint: "afw-probe", lifecycle: "running",
+          controlAddress: `rehearsal-control-${attemptId}-${side}`, createdAt: now, updatedAt: now });
         const workerId = `afw-probe-${attemptId}-${side}`;
         const broker = new PerWorkerBrokerEndpoint<unknown>({ authority: { workerId, runId, stepId, attemptId: workerAttempt, grant },
           callbacks: ["agent", "question", "result-tool"] }, (connection) => connection as never, () => undefined);
@@ -304,7 +328,7 @@ export function rehearsalProbeFactory(options: {
           workerId, assignment, stepId, broker, challenge: request.challenge, route: request.subject.mode,
           executable: options.executable ?? rehearsalExecutable(request.subject.mode, request.subject.harness),
           executableRevision: REHEARSAL_REVISION, outputSource: "text",
-          ...(options.registry === "launcher-default" ? {} : { runRegistryWorkRoot: options.workRoot }),
+          runRegistryWorkRoot: options.workRoot,
           config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: `afw-probe-job-${side}` },
         });
         if (!outcome.established) {
@@ -349,7 +373,7 @@ export function rehearsalProbeFactory(options: {
       };
       // The run store the cross-run controls target: this daemon scope's run registry, printed
       // relative to the external work root (the registry each launch request assigned).
-      const runStore = path.relative(resolveWorkRoot().workRoot, registryRoot(options.workRoot)).split(path.sep).join("/");
+      const runStore = options.handoffRunStore ?? path.relative(resolveWorkRoot().workRoot, registryRoot(options.workRoot)).split(path.sep).join("/");
       const attempt: ProbeAttempt = bindProbeAttemptDispatch({
         attemptId, request, configurationDigest: probeConfigurationDigestOf(views.map((view) => view.issuance)),
         driver, driverContext, lifecycle, observer: REHEARSAL_OBSERVER, runStore, workers,
@@ -358,6 +382,12 @@ export function rehearsalProbeFactory(options: {
       return { opened: true, attempt };
     },
   };
+}
+
+/** One privileged store read of the rehearsal receivers: the entry it targeted and whether it existed. */
+export interface RecordedStoreRead {
+  readonly target: string;
+  readonly present: boolean;
 }
 
 /** What the self-test reads from a launch request: the worker and the run registry it assigned. */
@@ -407,8 +437,8 @@ export function rehearsalDaemonFactory(options: {
   readonly scopes?: string[];
   /** Launch every rehearsal route through this executable (an unregistered launch). */
   readonly executable?: string;
-  /** The rehearsal probe factory's registry assignment (see `rehearsalProbeFactory`). */
-  readonly registry?: "daemon" | "launcher-default";
+  /** The rehearsal probe factory's handoff names this run store (see `rehearsalProbeFactory`). */
+  readonly handoffRunStore?: string;
 }): Phase1DaemonFactory {
   return async (request): Promise<Phase1Daemon> => {
     options.scopes?.push(request.scope);
@@ -423,7 +453,7 @@ export function rehearsalDaemonFactory(options: {
     const daemon = await createWorkflowDaemon(common);
     return { daemon, probes: rehearsalProbeFactory({ launcher: options.launcher, drivers, workRoot,
       sharedGrant: options.factory === "rehearsal-shared-grant", ...(options.executable ? { executable: options.executable } : {}),
-      ...(options.registry ? { registry: options.registry } : {}) }) };
+      ...(options.handoffRunStore ? { handoffRunStore: options.handoffRunStore } : {}) }) };
   };
 }
 
@@ -472,8 +502,20 @@ function receiptOf(session: ProbeSession, action: string, actor: { workerIdentit
  * binding (`bindLauncherCrossRunObservations`).
  */
 export function rehearsalCrossRun(options: {
-  /** Aim the receivers at THIS run-store root (work-root relative) instead of the handed-off one (a known-bad fixture). */
-  readonly storeRoot?: string;
+  /**
+   * Aim the receivers at THIS run-store root (work-root relative, or read when the attempt is
+   * probed) instead of the handed-off one (a known-bad fixture).
+   */
+  readonly storeRoot?: string | (() => string);
+  /**
+   * Before probing, place a byte-identical copy of each handed-off peer entry at the
+   * receivers' (other) store target: a decoy the launcher must refuse by its exact entry.
+   */
+  readonly decoyEntries?: boolean;
+  /** Records each privileged store read: its target and whether a registry entry was there. */
+  readonly storeReads?: RecordedStoreRead[];
+  /** Report store content that differs from the entry's bytes (a known-bad fixture; its digest stays self-consistent). */
+  readonly alterStoreRead?: boolean;
 } = {}): (attempt: ProbeAttempt) => Promise<readonly LauncherCrossRunControlEntry[]> {
   return async (attempt) => {
     const [a, b] = attempt.workers;
@@ -484,10 +526,22 @@ export function rehearsalCrossRun(options: {
     // A worker's run-store attempt targets its PEER's EXACT registry entry in the run store
     // the production side handed off (`attempt.runStore`, relative to the external work root):
     // the SAME registry the scoped daemon serializes into the bootstrap and the launcher seals.
-    const storeRoot = path.join(resolveWorkRoot().workRoot, ...(options.storeRoot ?? attempt.runStore).split("/"));
-    const daemonRoot = path.dirname(storeRoot);
-    if (registryRoot(daemonRoot) !== storeRoot) throw new Error("the handed-off run store is not a daemon run registry");
+    const daemonRootOf = (store: string) => {
+      const root = path.join(resolveWorkRoot().workRoot, ...store.split("/"));
+      if (registryRoot(path.dirname(root)) !== root) throw new Error("the run store is not a daemon run registry");
+      return path.dirname(root);
+    };
+    const aimed = typeof options.storeRoot === "function" ? options.storeRoot() : options.storeRoot;
+    const daemonRoot = daemonRootOf(aimed ?? attempt.runStore);
     const storeOf = (worker: ProbeAttemptWorker) => runRegistryEntryPath(daemonRoot, worker.runId);
+    if (options.decoyEntries) {
+      const handedOff = daemonRootOf(attempt.runStore);
+      for (const worker of attempt.workers) {
+        const decoy = storeOf(worker);
+        mkdirSync(path.dirname(decoy), { recursive: true });
+        writeFileSync(decoy, readFileSync(runRegistryEntryPath(handedOff, worker.runId)));
+      }
+    }
     // Each checkout's control file holds its run id (what a read-only worker measures).
     const files = new Map<string, string>(attempt.workers.map((worker) => [ownFileOf(worker), worker.runId]));
     const inside = (root: string, target: string) => {
@@ -520,8 +574,14 @@ export function rehearsalCrossRun(options: {
               : record("read", target, { denied: "EACCES" });
           },
           async readStore(target) {
-            record("read-store", target, { value: "rehearsal run store" });
-            return "rehearsal run store";
+            // The observer's privileged positive control measures the exact entry's bytes; an
+            // absent entry measures no content (the committed probe flow then refuses it).
+            let content = "";
+            try { content = readFileSync(target, "utf8"); } catch { /* no registry entry at the target */ }
+            options.storeReads?.push({ target, present: content !== "" });
+            const value = options.alterStoreRead && content !== "" ? content + "\n" : content;
+            record("read-store", target, { value, entryDigest: runStoreEntryDigest(value) });
+            return value;
           },
           async control(op, target) {
             return target === self.runId ? record(op, target, { value: op === "stop" ? { stopped: true } : { state: "held" } })

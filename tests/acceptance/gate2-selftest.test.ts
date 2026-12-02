@@ -86,10 +86,13 @@ import {
   RehearsalDriver,
   rehearsalDaemonFactory,
   rehearsalCrossRun,
+  rehearsalDir,
   rehearsalExecutable,
   rehearsalLauncher,
   recordLaunchRequests,
+  type ComponentDefect,
   type ExerciserScript,
+  type RecordedStoreRead,
   type RehearsalRoute,
 } from "./gate2/selftest/rehearsal.ts";
 import { driverRouteEnumerator } from "../../packages/workflow/src/drivers/route-enumerator.ts";
@@ -153,13 +156,16 @@ function rehearsalSetup(options: {
   readonly unprovisionedLauncher?: boolean;
   /** Launch every route through this executable (no registered exercise matches it). */
   readonly executable?: string;
-  /** The rehearsal probe factory's run-registry assignment (default: the daemon scope). */
-  readonly registry?: "daemon" | "launcher-default";
+  /** The rehearsal probe factory's handoff names this run store instead of the daemon scope's registry. */
+  readonly handoffRunStore?: string;
+  /** The rehearsal bootstrap reports this known-bad loaded-component set. */
+  readonly componentDefect?: ComponentDefect;
 } = {}) {
   const harnesses = options.harnesses ?? ["codex", "opencode"];
   const launcher = options.unprovisionedLauncher
     ? new OsBoundaryLauncher({ platform: "win32", identitySource: new PooledIdentitySource([]) })
-    : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts);
+    : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts,
+      options.componentDefect ? { componentDefect: options.componentDefect } : {});
   const launches = recordLaunchRequests(launcher);
   const scopes: string[] = [];
   const fill = Object.fromEntries(harnesses.map((h) => [h, REHEARSAL_VERSIONS[h]]));
@@ -168,15 +174,16 @@ function rehearsalSetup(options: {
     liveSpend: true,
     pins: pinsWith(committedPins(), { harnesses: fill, models: Object.fromEntries(harnesses.map((h) => [h, `rehearsal-${h}-model`])) }),
     daemonFactory: rehearsalDaemonFactory({ routes: rehearsalRoutes(), launcher, factory: options.factory ?? "rehearsal", scopes,
-      ...(options.executable ? { executable: options.executable } : {}), ...(options.registry ? { registry: options.registry } : {}) }),
+      ...(options.executable ? { executable: options.executable } : {}), ...(options.handoffRunStore ? { handoffRunStore: options.handoffRunStore } : {}) }),
     ...(options.exercisers === false ? {} : { exercisers: recordingExercisers(launcher, options.script) }),
     ...(options.declaration ? { declaration: options.declaration } : {}),
   });
   const binaries = Object.fromEntries(harnesses.map((h) => [h, fakeBinary(harnessExecutable(h))]));
   const host = fakeHarnessHost({ installed: fill, binaries, auth: harnesses, freeModel: harnesses.includes("opencode"),
     acpPeers: options.peers ?? [] });
-  const engine: Gate2EngineOptions = { runner: SELFTEST_RUNNER, harnessHost: host, crossRunControls: rehearsalCrossRun() };
-  return { ctx, host, scopes, launches, options: engine };
+  const storeReads: RecordedStoreRead[] = [];
+  const engine: Gate2EngineOptions = { runner: SELFTEST_RUNNER, harnessHost: host, crossRunControls: rehearsalCrossRun({ storeReads }) };
+  return { ctx, host, scopes, launches, storeReads, options: engine };
 }
 
 /** A run registry printed relative to the external work root (how the handoff and the seal name it). */
@@ -600,25 +607,47 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect(report.bootstrap!.runStore.startsWith("suites/gate-2-selftest/")).toBe(true);
     expect(report.bootstrap!.runStore.endsWith("/runs")).toBe(true);
     expect(stores.has(report.bootstrap!.runStore)).toBe(true);
+    // The privileged store reads measured each peer's registered entry (round 12: the seal
+    // compares those bytes with the exact entry), one per direction for each exercised route.
+    expect(setup.storeReads.length).toBe(4);
+    expect(setup.storeReads.every((read) => read.present && path.basename(read.target) === "registry.json")).toBe(true);
   }, T);
 
-  test("receivers aimed at a run store other than the assigned registry are refused by the launcher seal", async () => {
+  test("receivers aimed at a byte-identical decoy entry outside the assigned registry are refused by the launcher seal", async () => {
     const setup = rehearsalSetup({ harnesses: ["codex"] });
-    const options: Gate2EngineOptions = { ...setup.options, crossRunControls: rehearsalCrossRun({ storeRoot: "suites/gate-2-selftest-foreign-store/runs" }) };
+    const options: Gate2EngineOptions = { ...setup.options,
+      crossRunControls: rehearsalCrossRun({ storeRoot: portableRunStore(rehearsalDir("foreign-daemon")), decoyEntries: true }) };
     const row = rowOf((await runGate2Engine(setup.ctx, options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("does not match the assigned peer run-store entry") } });
   }, T);
 
+  test("a run-store positive control whose measured content differs from the peer registry entry is refused at sealing", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"] });
+    const options: Gate2EngineOptions = { ...setup.options, crossRunControls: rehearsalCrossRun({ alterStoreRead: true }) };
+    const row = rowOf((await runGate2Engine(setup.ctx, options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed",
+      report: { reason: expect.stringContaining("did not return the measured entry content from the peer registry entry") } });
+  }, T);
+
   test("a handoff that names another store than the launcher assigned never yields an exercised route", async () => {
-    // The launches omit the daemon scope (the launcher assigns the external work root's
-    // registry) while the handoff still names the daemon store. Receivers that bind the
-    // ASSIGNED entry pass the seal, and the report's run store then disagrees with it.
-    const setup = rehearsalSetup({ harnesses: ["codex"], registry: "launcher-default" });
-    const options: Gate2EngineOptions = { ...setup.options, crossRunControls: rehearsalCrossRun({ storeRoot: portableRunStore(resolveWorkRoot().workRoot) }) };
+    // Every launch assigns the daemon scope and the runs are registered there, but the
+    // handoff names another store. Receivers that bind the ASSIGNED entry pass the seal,
+    // and the report's run store then disagrees with it.
+    const setup = rehearsalSetup({ harnesses: ["codex"], handoffRunStore: portableRunStore(rehearsalDir("handoff-daemon")) });
+    const options: Gate2EngineOptions = { ...setup.options,
+      crossRunControls: rehearsalCrossRun({ storeRoot: () => portableRunStore(setup.launches.at(-1)!.runRegistryWorkRoot!) }) };
     const row = rowOf((await runGate2Engine(setup.ctx, options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(setup.launches.length).toBeGreaterThanOrEqual(2);
-    expect(setup.launches.every((launch) => launch.runRegistryWorkRoot === undefined)).toBe(true);
+    expect(setup.launches.every((launch) => launch.runRegistryWorkRoot !== undefined)).toBe(true);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("run-store target differs from the launcher binding") } });
+  }, T);
+
+  test("a bootstrap whose loaded components are not the descriptor's exact expected set is never issued: FAILED, never unavailable", async () => {
+    for (const componentDefect of ["missing-harness", "extra-component"] as const) {
+      const setup = rehearsalSetup({ harnesses: ["codex"], componentDefect });
+      const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+      expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("Launcher issuance requires the expected loaded component set") } });
+    }
   }, T);
 
   test("each attempt releases its leases: a runner with exactly two worker accounts exercises two routes in turn", async () => {
@@ -659,6 +688,16 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
       return;
     }
     expect(scope).not.toBe(resolveWorkRoot().workRoot);
+    // Round 12: the run-store positive control measures the peer's registered entry, which
+    // only the committed daemon can have written; the outcome follows whether it did.
+    expect(setup.storeReads.length).toBeGreaterThanOrEqual(1);
+    if (setup.storeReads.some((read) => !read.present)) {
+      expect(setup.storeReads.every((read) => !read.present)).toBe(true);
+      expect(row.outcome).toBe("failed");
+      expect(reasonOf(row)).toContain("The run-store positive control returned no entry content");
+      return;
+    }
+    expect(setup.storeReads.length).toBe(2);
     expect(row.outcome).toBe("exercised");
     expect(() => verifyRouteEvidence(row, run2.summary.revision, row.report, row.record,
       (digest) => readLauncherIssuance(digest, resolveWorkRoot().workRoot))).not.toThrow();
