@@ -49,11 +49,12 @@ import { windowsApi } from "../../packages/workflow/src/boundary/windows/ffi.ts"
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { HermeticGitRunner } from "./lib/git.ts";
 import {
-  collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, HARNESS_TURN_PREREQUISITE, PHASE1_DRIVER_IDS, PROVISIONING_ITEM_IDS, readLauncherIssuance,
+  canonicalPrerequisites, collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE,
+  PHASE1_DRIVER_IDS, PROVISIONING_ITEM_IDS, readLauncherIssuance,
   type Gate2Summary, type LegProvider, type Phase1Context, type Phase1DaemonFactory, type Phase1Leg, type ProvisioningSnapshot,
 } from "./lib/phase1.ts";
 import { collectGate3Legs, evaluateGate3, gate3InputsConsistent, runGate3, verifiedGate3Context, type Gate3TrustedInputs } from "./gate3/evaluator.ts";
-import { bindVerifiedGate3, gate3Plan } from "./gate3/plan.ts";
+import { bindVerifiedGate3, gate3LegPrerequisites, gate3Plan } from "./gate3/plan.ts";
 import { gate3LegProviders } from "./gate3/providers.ts";
 import { NEEDS_CONTROL_OBSERVATION, runOsDenialControl, type OsDenialHost } from "./gate3/os-denial.ts";
 import {
@@ -636,6 +637,40 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     expect(counting.scopes).toEqual([]);
     const result = evaluateGate3(legs, limited.summary, limited.trusted).result;
     for (const name of HARNESS_DEPENDENT) expect(result.legs.find((l) => l.name === name)!.outcome).toBe("unsupported");
+  });
+
+  test("W67C-005: a withheld harness-dependent row names probe.harness-turn exactly when the contract derives it, beside every concurrent blocker", async () => {
+    // (a) No exercised route at all (today's runner), several concurrent blockers (os.*, consent):
+    // the row names every blocker in canonical order and the harness turn exactly as the contract
+    // derives it from the verified routes, so the report validator accepts the row.
+    const result = await runGate3(todayCtx(), providersNamed(HARNESS_DEPENDENT), today.summary, today.trusted);
+    const todayContext = verifiedGate3Context(today.summary, today.trusted);
+    expect(todayContext.exercised.size).toBe(0);
+    for (const name of HARNESS_DEPENDENT) {
+      const leg = result.legs.find((l) => l.name === name)!;
+      expect({ name, outcome: leg.outcome }).toEqual({ name, outcome: "unsupported" });
+      expect({ name, canonical: canonicalPrerequisites([...leg.prerequisites!]) }).toEqual({ name, canonical: [...leg.prerequisites!] });
+      expect(leg.prerequisites).toEqual(expect.arrayContaining(["os.worker-sids", "operator.live-spend-consent"]));
+      expect({ name, harnessTurn: leg.prerequisites!.includes(HARNESS_TURN_PREREQUISITE) })
+        .toEqual({ name, harnessTurn: gate3SelectionPrerequisites(name, todayContext).includes(HARNESS_TURN_PREREQUISITE) });
+      expect(leg.reason).toBe(formatPrerequisiteReason(leg.prerequisites!));
+    }
+    // (b) Several concurrent blockers WITH a derived harness turn. A route the contract verifies
+    // keeps every probe item present, so on the full path a derived harness turn and a missing
+    // runner item never meet (any missing item leaves the staged bundle with no verified route).
+    // The planner is held to the contract's rule directly: the staged bundle's verified context
+    // derives the harness turn while this runner's snapshot also withholds the leg on its os.*
+    // items and consent, and NO route passed this runner's probe rule. The row must name the
+    // harness turn beside every one of those blockers (the contract's validator requires it).
+    const staged = evaluatorFixture(undefined, { staged: true });
+    const stagedContext = verifiedGate3Context(staged.summary, staged.trusted);
+    const plan = { snapshot: today.snapshot, context: stagedContext, verified: true, exercised: [] } as unknown as ReturnType<typeof gate3Plan>;
+    for (const name of HARNESS_DEPENDENT) {
+      expect(gate3SelectionPrerequisites(name, stagedContext)).toContain(HARNESS_TURN_PREREQUISITE);
+      const ids = gate3LegPrerequisites(name as Parameters<typeof gate3LegPrerequisites>[0], plan);
+      expect({ name, ids }).toEqual({ name, ids: expect.arrayContaining(["os.worker-sids", "operator.live-spend-consent", HARNESS_TURN_PREREQUISITE]) });
+      expect(canonicalPrerequisites([...ids])).toEqual(ids);
+    }
   });
 
   test("round 10: with mixed routes, only routes with witnessed harness-worker denials are ever selected", () => {

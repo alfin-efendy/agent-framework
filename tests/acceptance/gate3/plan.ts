@@ -23,7 +23,10 @@
 //     `selection.distinct-model-families` when declared routes were exercised (two models
 //     of one family are not a pair), or when nothing else withholds the leg;
 //   - for a harness-dependent leg (round 10) whose verified routes carry only probe-program
-//     denials (no witnessed harness-worker denials): the derived `probe.harness-turn`.
+//     denials (no witnessed harness-worker denials): the derived `probe.harness-turn`. The
+//     contract REQUIRES it on every withheld harness-dependent leg it derives it for, so it is
+//     named whenever the contract derives it — beside every concurrent blocker, whether or not
+//     any route passed this runner's probe rule (W67C-005).
 // Only routes with witnessed harness-worker denials (`harnessWorkerDenials`) are selected.
 // Each id is kept only when the contract admits it for the leg
 // (`gate3PrerequisiteAdmissible`). An empty list means the leg must RUN.
@@ -31,7 +34,7 @@
 import { evidenceDigest, type ConfinementEvidence, type ProbeRouteEvidence } from "@afw/schemas";
 import {
   canonicalPrerequisites, detectedMissing, gate3EvidenceContextOf, gate3PrerequisiteAdmissible, gate3SelectionOf, gate3SelectionPrerequisites,
-  harnessItems, PHASE1_DRIVER_IDS, pinKeyOf, probeLegOf, provisioningSnapshotOf, readLauncherIssuance, RUNNER_PROVISIONING_ITEMS,
+  HARNESS_TURN_PREREQUISITE, harnessItems, PHASE1_DRIVER_IDS, pinKeyOf, probeLegOf, provisioningSnapshotOf, readLauncherIssuance, RUNNER_PROVISIONING_ITEMS,
   type Gate3EvidenceContext, type Phase1Context, type ProvisioningItemId, type ProvisioningSnapshot, type RouteOutcome,
 } from "../lib/phase1.ts";
 
@@ -143,8 +146,14 @@ export function gate3LegPrerequisites(leg: PlannedLeg, plan: Gate3Plan): Provisi
     if (missing.has("operator.harness-provisioning")) ids.push("operator.harness-provisioning");
     if ((CROSS_MODEL_LEGS as readonly string[]).includes(leg) && plan.snapshot.declaration.harnesses.includes("opencode") &&
         missing.has("route.opencode-free-model.reachable")) ids.push("route.opencode-free-model.reachable");
-    // Derived from the verified selection only (never declared, never detected).
-    if (plan.verified && (plan.exercised.length > 0 || ids.length === 0)) ids.push(...gate3SelectionPrerequisites(leg, plan.context));
+    // Derived from the verified selection only (never declared, never detected). The model-family
+    // item is named when declared routes were exercised or nothing else withholds the leg; the
+    // harness turn whenever the contract derives it (its validator requires it on the row).
+    if (plan.verified) {
+      const derived = gate3SelectionPrerequisites(leg, plan.context);
+      if (plan.exercised.length > 0 || ids.length === 0) ids.push(...derived);
+      else if (derived.includes(HARNESS_TURN_PREREQUISITE)) ids.push(HARNESS_TURN_PREREQUISITE);
+    }
   }
   return canonicalPrerequisites(ids).filter((id) => gate3PrerequisiteAdmissible(leg, id, plan.context));
 }
