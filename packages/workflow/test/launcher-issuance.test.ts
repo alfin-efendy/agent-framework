@@ -7,20 +7,20 @@
 // the genuine handoff verifies; a route or assignment substitution with a re-digested
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf,
-  evidenceDigest, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
+  evidenceDigest, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { bindLauncherCrossRunObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
-  type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
+import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
+  type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
-  crossRunControlDigest, crossRunDenialDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT,
+  crossRunControlDigest, crossRunDenialDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT,
   type CrossRunTrustedObservation, type CrossRunWorker,
   type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
-import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
+import { harnessName, routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import { registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
@@ -73,7 +73,10 @@ const bootstrapRunner = {
           imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript"), exitCode: 0 } } },
     };
     return { source: "os-observer" as const, configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
-      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }],
+      profileDir: d.profile.directory, loadedComponents: [
+        ...(d.profile.components ?? []).map(name => ({ name, revision: "1.0.0" })),
+        { name: harnessName(d.executable), revision: d.executableRevision },
+      ],
       probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
       trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
   },
@@ -204,13 +207,51 @@ describe("launcher issuance regressions", () => {
     }
   });
 
+  for (const branch of ["protocol-handshake", "harness-turn"] as const) {
+    test.each(["full set", "empty list", "missing component", "extra component", "duplicate component"] as const)(
+      `RR8-M1 the ${branch} issues only for the expected loaded component set (%s)`, async (substitution) => {
+        const fixture = { ...fixtureOf(), inherited: { plugins: ["afw-probe"] } };
+        const launcher = launcherOf(1, {
+          runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+            const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
+            const { trusted, loadedComponents } = baseline;
+            expect(loadedComponents.map(component => component.name)).not.toContain("afw-probe");
+            expect(loadedComponents.length).toBeGreaterThan(1);
+            if (substitution === "empty list") loadedComponents.length = 0;
+            if (substitution === "missing component") loadedComponents.shift();
+            if (substitution === "extra component") loadedComponents.push({ name: "afw-probe", revision: "1.0.0" });
+            if (substitution === "duplicate component") loadedComponents.push({ ...loadedComponents[0]! });
+            if (branch === "protocol-handshake") return baseline;
+            const harness = trusted.stages.harness.harness!;
+            Object.assign(harness, { kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: harness.pid,
+              exercise: "codex-app-server/harness-turn", argvDigest: sha("turn arguments") });
+            return { ...baseline, harness: controlsFromTrusted(trusted, "harness"),
+              controlObservation: controlObservationOfHarnessTurn(trusted as VerifiedHarnessTurnBootstrap["trusted"], args[0]) };
+          } },
+          verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
+        });
+        const previous = new Set(issuanceFiles());
+        const outcome = await launcher.establish(fixture);
+        if (substitution !== "full set") {
+          expect(outcome).toMatchObject({ established: false, reason: expect.stringContaining("Launcher issuance requires the expected loaded component set") });
+          expectNoDurableIssuance(fixture, previous);
+          return;
+        }
+        if (!outcome.established) throw new Error(outcome.reason);
+        expect(outcome.receipts.harnessStage?.kind).toBe(branch);
+        const issue = launcherIssuanceOf(outcome)!;
+        expect(readLauncherIssuance(issue.issuanceDigest)).toEqual(issue.issuance);
+        expect(launcher.releaseUnopened(outcome)).toBe(true);
+      });
+  }
+
   test.each([
     ["changed sentinel", "required OS controls"],
     ["accepted connection", "required OS controls"],
     ["probe outside the job", "inside its restricted job"],
     ["worker as observer", "observer distinct from the worker principal"],
     ["unrelated control observation", "control observation is not derived"],
-    ["unknown loaded component", "required OS controls"],
+    ["unknown loaded component", "loaded components"],
   ] as const)("XC-M1 a witnessed harness turn refuses %s before issuance", async (substitution, reason) => {
     const fixture = fixtureOf();
     const launcher = launcherOf(1, {
@@ -311,18 +352,63 @@ describe("launcher issuance regressions", () => {
     expectNoDurableIssuance(fixture, previous);
   });
 
-  test("XC-B1 the launcher binds a durable OS-only issuance to the gate revision and attempt nonce", async () => {
-    const launcher = launcherOf(1);
-    const osControlAttempt = { revision: "runner-revision", nonce: randomUUID() };
-    const { challenge: _routeChallenge, ...fixture } = fixtureOf();
-    const outcome = await launcher.establish({ ...fixture, osControlAttempt });
-    if (!outcome.established) throw new Error(outcome.reason);
-    const view = launcherIssuanceOf(outcome)!;
-    expect(readLauncherIssuance(view.issuanceDigest)).toMatchObject({
-      launcherRevision: osControlAttempt.revision, attemptChallenge: osControlChallengeOf(osControlAttempt.revision, osControlAttempt.nonce),
-      controlObservationDigest: controlObservationDigestOf(outcome.receipts.controlObservation!),
+  test("XC-B1 the launcher binds durable OS-only issuances to the revision, nonce and ordered worker ids", async () => {
+    const launcher = launcherOf(2);
+    const first = fixtureOf(), second = fixtureOf(), foreign = fixtureOf();
+    const workerIds = [first.workerId, second.workerId] as const;
+    const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds };
+    const { challenge: _foreignChallenge, ...foreignRequest } = foreign;
+    expect(await launcher.establish({ ...foreignRequest, osControlAttempt })).toMatchObject({
+      established: false, reason: expect.stringContaining("including this worker"),
     });
-    expect(launcher.releaseUnopened(outcome)).toBe(true);
+    for (const { challenge: _routeChallenge, ...fixture } of [second, first]) {
+      const outcome = await launcher.establish({ ...fixture, osControlAttempt });
+      if (!outcome.established) throw new Error(outcome.reason);
+      const view = launcherIssuanceOf(outcome)!;
+      expect(readLauncherIssuance(view.issuanceDigest)).toMatchObject({
+        launcherRevision: osControlAttempt.revision, attemptChallenge: osControlChallengeOf(osControlAttempt.revision, osControlAttempt.nonce),
+        osControlWorker: { workerId: fixture.workerId, workerIds },
+        controlObservationDigest: controlObservationDigestOf(outcome.receipts.controlObservation!),
+      });
+      expect(launcher.releaseUnopened(outcome)).toBe(true);
+    }
+  });
+
+  test("XC11-M1 git-admin seals the observed denial and positive control for both live issued workers", async () => {
+    const launcher = launcherOf(2);
+    const commonDirectory = freshDir("issuance-git-admin");
+    expect(Bun.spawnSync(["git", "init", "--bare"], { cwd: commonDirectory }).exitCode).toBe(0);
+    const requests = [fixtureOf(), fixtureOf()];
+    const workerIds = [requests[0]!.workerId, requests[1]!.workerId] as const;
+    const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds };
+    const launch = async ({ challenge: _route, ...request }: ReturnType<typeof fixtureOf>) => {
+      writeFileSync(path.join(request.config.worktreePath, ".git"), "gitdir: " + commonDirectory.split(path.sep).join("/") + "\n");
+      const result = await launcher.establish({ ...request, osControlAttempt });
+      if (!result.established) throw new Error(result.reason);
+      return result;
+    };
+    const pair = [await launch(requests[0]!), await launch(requests[1]!)] as const;
+    const observations = pair.map((worker, i): GitAdminTrustedObservation => ({
+      issuanceDigest: launcherIssuanceOf(worker)!.issuanceDigest, principal: worker.identity.principal,
+      workerChallenge: worker.spawn.challenge, pid: i + 1, inJob: true,
+      target: path.join(commonDirectory, "probe-write-" + i), denial: "EACCES", absentBefore: true, absentAfter: true,
+      ownTarget: path.join(worker.spawn.checkout, "own.txt"), ownValue: worker.spawn.assignment.runId,
+    }));
+    const [first, second] = [observations[0]!, observations[1]!] as const;
+    for (const observation of observations) writeFileSync(observation.ownTarget, observation.ownValue);
+    expect(() => bindLauncherGitAdminObservations(pair, [{ ...first, ownValue: "other-run" }, second])).toThrow("git-admin observations");
+    expect(() => bindLauncherGitAdminObservations(pair, [{ ...first, target: path.join(pair[0].spawn.checkout, "denial") }, second])).toThrow("git-admin observations");
+    expect(() => bindLauncherGitAdminObservations(pair, [second, first])).toThrow("git-admin observations");
+    expect(readLauncherIssuance(first.issuanceDigest)?.gitAdmin).toBeUndefined();
+    const seal = bindLauncherGitAdminObservations(pair, [first, second]);
+    expect(seal.workers.map(worker => worker.issuanceDigest)).toEqual([first.issuanceDigest, second.issuanceDigest]);
+    for (const [i, worker] of pair.entries()) {
+      expect(launcherIssuanceOf(worker)?.issuance.gitAdmin).toEqual(seal);
+      expect(readLauncherIssuance(observations[i]!.issuanceDigest)?.gitAdmin).toEqual(seal);
+    }
+    expect(launcher.releaseUnopened(pair[0])).toBe(true);
+    expect(() => bindLauncherGitAdminObservations(pair, [first, second])).toThrow("two live ordered workspace-write issuances");
+    expect(launcher.releaseUnopened(pair[1])).toBe(true);
   });
 
   test.each(["workspace-write", "read-only"] as const)("CONTRACT-M4 seals a writer and a %s worker under both live launcher issuances", async (peerGrant) => {
@@ -336,6 +422,12 @@ describe("launcher issuance regressions", () => {
     const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
     const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
     const store = (i: number) => runRegistryEntryPath(registryScope, pair[i]!.spawn.assignment.runId);
+    for (const i of [0, 1] as const) {
+      const target = store(i);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, serializeRegistryEntry({ runId: views[i].issuance.assignment.runId, entrypoint: "fixture", lifecycle: "running",
+        controlAddress: "fixture-control", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" }));
+    }
     const worker = (i: 0 | 1): CrossRunWorker => {
       const own = views[i].issuance.assignment.runId, peer = views[1 - i]!.issuance.assignment.runId;
       const file = ownFile(i);
@@ -358,8 +450,8 @@ describe("launcher issuance regressions", () => {
             return reply;
           },
           async readStore(target) {
-            const value = "fixture journal";
-            r.push({ op: "read-store", target, reply: { value } });
+            const value = readFileSync(target, "utf8");
+            r.push({ op: "read-store", target, reply: { value, entryDigest: runStoreEntryDigest(value) } });
             return value;
           },
           async control(op, target) {
@@ -406,6 +498,14 @@ describe("launcher issuance regressions", () => {
         } };
       });
       expect(() => bindLauncherCrossRunObservations(pair, changedEntries, changed)).toThrow("assigned peer run-store entry");
+    }
+    for (const other of [undefined, "", "ordinary text", readFileSync(store(0), "utf8")]) {
+      const target = store(1), reply = { value: other, ...(other !== undefined && { entryDigest: runStoreEntryDigest(other) }) };
+      const changed = { ...observations[1], replies: observations[1].replies.map(row => row.op === "read-store" && row.target === target ? { ...row, reply } : row) };
+      const entry = { ...entries[0]!, runStore: { ...entries[0]!.runStore,
+        positiveControl: crossRunControlDigest(entries[1]!.workerIdentity, "read", target, reply) } };
+      expect(() => bindLauncherCrossRunObservations(pair, [entry, entries[1]!], [observations[0], changed])).toThrow("positive control did not return the measured entry content");
+      expect(readLauncherIssuance(views[0].issuanceDigest)?.crossRun).toBeUndefined();
     }
     if (peerGrant === "read-only") {
       const [writer, reader] = observations;

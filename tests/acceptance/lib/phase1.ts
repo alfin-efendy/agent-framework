@@ -184,6 +184,7 @@ export {
   REQUIRED_LEG_EVIDENCE,
   OS_ONLY_CONFINEMENT_LEGS,
   isOsOnlyConfinementLeg,
+  osConfinementControlsOf,
   gate3ArtifactPrefix,
   isGate3ArtifactPath,
   CODEX_DECISION_FORMAT,
@@ -231,6 +232,8 @@ export type {
   ProvisioningSnapshot,
   RevisionBoundProvisioning,
   ConfinementRecord,
+  OsControlConfinementRecord,
+  GitAdminIssuance,
   OsOnlyConfinementLeg,
   Phase1Pins,
   RouteInventory,
@@ -260,6 +263,7 @@ export type {
   LaunchWorkerBinding,
   ProbeLaunchBinding,
   LaunchIssuanceRecord,
+  OsControlWorkerBinding,
   LaunchIssuanceReader,
   CodexPortableConformance,
   CodexInstallRunReader,
@@ -272,9 +276,10 @@ export type {
 } from "@afw/schemas";
 export {
   verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn, probeLaunchBindingOf, launcherIssuanceOf,
-  readLauncherIssuance, bindLauncherCrossRunObservations, controlObservationOfHarnessTurn,
+  readLauncherIssuance, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn,
 } from "@afw/workflow";
 export type {
+  GitAdminTrustedObservation,
   ProbeAttemptRequest, ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptLifecycle, ProbeSessionFactory, ProbeHandoffVerdict,
   IssuanceView, IssuanceOf, LauncherIssuance,
 } from "@afw/workflow";

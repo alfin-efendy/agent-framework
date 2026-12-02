@@ -1032,6 +1032,8 @@ export interface ConfinementRecord {
   readonly source: "production";
   readonly revision: string;
   readonly mechanism: "narrowed-grant-os-denial" | OsOnlyConfinementLeg;
+  /** Required for an OS-only mechanism. */
+  readonly attemptNonce?: string;
   readonly issuances: readonly string[];
   readonly controls: ReadonlyArray<{
     readonly action: string;
@@ -1039,6 +1041,44 @@ export interface ConfinementRecord {
     readonly positiveControl: boolean;
     readonly observer: string;
   }>;
+}
+
+/** The two confined writes and their positive controls, sealed in launcher-issued worker order. */
+export interface GitAdminIssuance {
+  readonly format: "afw-git-admin-issuance/1";
+  readonly attemptChallenge: string;
+  /** Portable paths relative to the external work root. */
+  readonly commonDirectory: string;
+  readonly observer: string;
+  readonly workers: readonly [GitAdminWorkerIssuance, GitAdminWorkerIssuance];
+}
+
+export interface GitAdminWorkerIssuance {
+  readonly issuanceDigest: string;
+  readonly observationDigest: string;
+  readonly target: string;
+  readonly denial: "EACCES" | "EPERM";
+  readonly ownTarget: string;
+  readonly ownWriteDigest: string;
+}
+
+interface OsControlConfinementBase extends ConfinementRecord {
+  readonly attemptNonce: string;
+  readonly issuances: readonly [string, string];
+  readonly principals: readonly [string, string];
+  readonly controlObservations: readonly [ControlObservation, ControlObservation];
+}
+
+export type OsControlConfinementRecord = OsControlConfinementBase & (
+  | { readonly mechanism: "git-admin-denied"; readonly gitAdmin: GitAdminIssuance }
+  | { readonly mechanism: "cross-run-denials"; readonly seal: NonNullable<CrossRunIssuance["receiptBodies"]> }
+);
+
+/** Summarize the controls required by, and proved by, each mechanism's launcher seal. */
+export function osConfinementControlsOf(mechanism: OsOnlyConfinementLeg, observer: string): ConfinementRecord["controls"] {
+  const actions = mechanism === "git-admin-denied" ? ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"]
+    : ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"];
+  return actions.map(action => ({ action, denied: true, positiveControl: true, observer }));
 }
 
 /** What a passing required real GATE-3 leg must carry. */
@@ -1104,7 +1144,7 @@ export type LegArtifactVerifier = (artifact: unknown, context: {
   readonly leg: RequiredRealLeg;
   /** The verified exercised probe reports the leg references (probe-route and confinement). */
   readonly routes: readonly ProbeReport[];
-  /** For an OS-only leg, the independently resolved records in artifact issuance order. */
+  /** For an OS-only leg, the independently resolved records in launcher-issued worker order. */
   readonly issuances?: readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
 }) => string | undefined;
 export type LegArtifactVerifiers = Readonly<Record<RequiredRealLeg, LegArtifactVerifier>>;
@@ -1350,6 +1390,13 @@ export interface ProbeLaunchBinding {
   readonly workers: readonly [LaunchWorkerBinding, LaunchWorkerBinding];
 }
 
+export interface OsControlWorkerBinding {
+  /** The worker id of this launcher establishment. */
+  readonly workerId: string;
+  /** The ordered pair assigned by the OS-control attempt provider before either launch. */
+  readonly workerIds: readonly [string, string];
+}
+
 /**
  * The launcher-owned issuance facts a launch binding is checked against.
  * The confined creator owns applying the OS envelope before launching and revoking
@@ -1363,6 +1410,8 @@ export interface LaunchIssuanceRecord {
   readonly principal: string;
   /** The outer attempt challenge the establishing caller bound the worker to (null when unbound). */
   readonly attemptChallenge: string | null;
+  /** Required for OS-only gate evidence. Route-probe issuances omit this binding. */
+  readonly osControlWorker?: OsControlWorkerBinding;
   readonly workerChallenge: string;
   readonly assignment: { readonly runId: string; readonly opId: string; readonly attemptId: string; readonly runIncarnation?: string };
   readonly configurationDigest: string;
@@ -1375,6 +1424,8 @@ export interface LaunchIssuanceRecord {
   readonly grantDigest: string;
   /** Launcher-owned extension sealed after both receivers ran. It does not change the original issuance digest. */
   readonly crossRun?: CrossRunIssuance;
+  /** Launcher-owned attachment sealed after observing both workers' git-admin controls. */
+  readonly gitAdmin?: GitAdminIssuance;
 }
 
 export interface CrossRunIssuance {
@@ -1385,6 +1436,8 @@ export interface CrossRunIssuance {
     { readonly issuanceDigest: string; readonly observationDigest: string },
   ];
   readonly readPeerCheckout: boolean;
+  /** The independent observer authority. Required by the OS-only leg. */
+  readonly observer?: string;
   readonly resultsDigest: string;
   /** Required for real evidence. Older durable attachments lack the receipt-body seal. */
   readonly receiptBodies?: { readonly runStore: string; readonly digest: string };

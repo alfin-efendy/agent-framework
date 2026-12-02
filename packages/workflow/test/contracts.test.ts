@@ -8,8 +8,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
   loadFixture, phase1GateExit, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf, validateGateReportCandidate,
-  verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, gate3SelectionOf, routeMissingItems,
-  type SupervisorHandlerRequest } from "@afw/schemas";
+  verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, gate3SelectionOf, routeMissingItems, requiresHarnessTurn,
+  type ConfinementRecord, type OsControlConfinementRecord, type SupervisorHandlerRequest } from "@afw/schemas";
 import type { Grant, HarnessToolsRegistry, IpcRequestEnvelope } from "@afw/schemas";
 import {
   MAX_NESTING_DEPTH,
@@ -615,6 +615,37 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     expect(binding).toMatch(/`probe\.harness-turn` is derived for GATE-3 only[\s\S]*?harnessWorkerDenials[\s\S]*?live-spend consent/);
     expect(binding).toContain("slots for all eight harnesses, including Cursor");
   });
+  test("RR8-m1 the plan tables distinguish staged denials, harness-turn passes and OS-only legs", () => {
+    const plan = readFileSync(new URL("../../../docs/plans/phase-1-wave-6-7.md", import.meta.url), "utf8");
+    const section = (number: number) => plan.slice(plan.indexOf(`\n## ${number}.`), plan.indexOf(`\n## ${number + 1}.`));
+    const row = (number: number, label: string) => section(number).split("\n").find(line => line.startsWith(`| ${label}`))!;
+    const [, , exercise, weaker] = row(5, "executionBoundary plus cross-run").split("|");
+    expect(exercise).toMatch(/denials repeated by the harness worker in a witnessed harness turn/);
+    expect(weaker).toMatch(/denials performed by the staged probe program.*weaker value with the exact limitation recorded, never the stronger one/);
+
+    const gate3 = section(6).replace(/\s+/g, " ");
+    const harnessRule = gate3.match(/The seven legs that depend on harness-worker confinement — (.*?) — additionally derive/);
+    expect([...harnessRule![1]!.matchAll(/`([^`]+)`/g)].map(match => match[1]).sort())
+      .toEqual(REQUIRED_REAL_LEGS.filter(requiresHarnessTurn).sort());
+    const passRequirement = /stronger executionBoundary value \(`probe\.harness-turn`\), `operator\.live-spend-consent`/;
+    for (const name of ["narrowed-grant-os-denial", "writers-two-harnesses", "cross-model-live"]) {
+      expect(row(6, `\`${name}\``).split("|").at(-2)).toMatch(passRequirement);
+    }
+    for (const name of ["negative-writers", "interrupt-race-resumers", "exact-two-commit-merge"]) {
+      expect(row(6, `\`${name}\``).split("|").at(-2)?.trim()).toBe("as for the writers");
+    }
+    expect(row(6, "`cross-model-live`")).toContain("and `same-family-rejected-live`");
+    expect(gate3).toMatch(/derive the exact prerequisite `probe\.harness-turn` from the verified routes: they pass only when every selected route carries the stronger executionBoundary value \(harness-worker denials in a witnessed harness turn\) and `operator\.live-spend-consent` is present/);
+    expect(gate3).toMatch(/candidate whose probes carry only probe-program denials therefore finalizes with exit 3, never 0/);
+    for (const name of ["git-admin-denied", "cross-run-denials"]) {
+      expect(row(6, `\`${name}\``).split("|").at(-2)?.trim()).toBe("`os.*`");
+    }
+    expect(gate3).toContain("The two OS-only legs, `git-admin-denied` and `cross-run-denials`, are harness-independent and need no route.");
+  });
+  test("XC11-m1 confinement contracts expose the OS-control attempt nonce", () => {
+    expectTypeOf<ConfinementRecord["attemptNonce"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<OsControlConfinementRecord["attemptNonce"]>().toEqualTypeOf<string>();
+  });
   test("aggregatePhase1 refuses a withholding on an item that is not applicable or not detected missing (M3)", () => {
     const withheld = (name: string, prerequisites: ProvisioningItemId[]): Phase1Leg => ({ name, kind: "real", outcome: "unsupported", prerequisites });
     const legs = (leg: Phase1Leg) => [...allRealPass().filter((l) => l.name !== leg.name), leg];
@@ -812,6 +843,94 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
       boundEvidenceDigest: candidate.evidenceDigest } } as never, { ...bundle, artifact: artifacts.artifact },
     artifacts.verifiers, issued, inventory, runner, evidence.provisioning)).toThrow(reason);
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
+  });
+
+  test.each(["git-admin-denied", "cross-run-denials"] as const)("RR8-B1 %s refuses a reversed issuance pair before invoking the mechanism at every gate stage", (name) => {
+    const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, context } = standaloneFixture();
+    const legs = gate3Of(report);
+    const ref = legs.find(leg => leg.name === name)!.evidence!.find(ref => ref.kind === "artifact")!;
+    const body = bundle.artifact(ref.path)!;
+    const [first, second] = body.issuances as [string, string];
+    const { independentVerification, evidenceDigest: _previous, ...original } = report;
+    for (const reversed of [false, true]) {
+      const replacement = { ...body, issuances: reversed ? [second, first] : [first, second] };
+      Object.assign(ref, { digest: evidenceDigest(replacement) });
+      const payload = { ...original, gates: original.gates.map((gate: Fixture) => gate.id === "GATE-3" ? { ...gate, legs } : gate) };
+      const candidate = { ...payload, evidenceDigest: evidenceDigest(payload) };
+      let calls = 0;
+      const verifiers = { ...candidateEvidence.gate3Artifacts.verifiers, [name]: () => { calls++; return undefined; } };
+      const artifact = (file: string) => file === ref.path ? replacement : bundle.artifact(file);
+      const gate3Artifacts = { artifact, verifiers };
+      const evidence = { ...candidateEvidence, gate3Artifacts };
+      const result = aggregatePhase1("GATE-3", legs, undefined, { ...context, gate3Artifacts });
+      const row = result.legs.find(leg => leg.name === name);
+      const validation = validateGateReportCandidate(candidate, evidence);
+      const verify = () => verifyLegEvidence({ ...candidate, independentVerification: { ...independentVerification,
+        boundEvidenceDigest: candidate.evidenceDigest } } as never, { ...bundle, artifact }, verifiers, issuanceOf, inventory, runner, evidence.provisioning);
+      const finalized = phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence);
+      if (reversed) {
+        const refusal = "launcher-issued OS worker order";
+        expect(row).toMatchObject({ outcome: "fail", reason: expect.stringContaining(refusal) });
+        expect(formatErrors(validation.errors)).toContain(refusal);
+        expect(verify).toThrow(refusal);
+        expect(finalized).toEqual({ exit: 2 });
+        expect(calls).toBe(0);
+      } else {
+        expect(row?.outcome).toBe("pass");
+        expect(validation.ok).toBe(true);
+        expect(verify).not.toThrow();
+        expect(finalized).toEqual({ exit: 0 });
+        expect(calls).toBeGreaterThanOrEqual(4);
+      }
+    }
+  });
+
+  test.each([
+    ["cross-run-denials", "no peer read", "observed peer checkout reads"],
+    ["cross-run-denials", "other seal", "sealed cross-run receipt bodies"],
+    ["cross-run-denials", "allowed writes", "controls differ from the launcher seal"],
+    ["git-admin-denied", "allowed writes", "controls differ from the launcher seal"],
+    ["git-admin-denied", "no live pair seal", "same sealed git-admin issuance"],
+    ["git-admin-denied", "other seal", "sealed git-admin observations"],
+    ["git-admin-denied", "read-only worker", "workspace-write issuances"],
+    ["git-admin-denied", "copied bootstrap", "launcher bootstrap observations"],
+  ] as const)("XC11-M1 %s refuses %s at every gate stage", (name, substitution, reason) => {
+    const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, summary } = standaloneFixture();
+    const legs = gate3Of(report);
+    const ref = legs.find(leg => leg.name === name)!.evidence!.find(ref => ref.kind === "artifact")!;
+    const replacement = structuredClone(bundle.artifact(ref.path)!) as Fixture;
+    const [left, right] = replacement.issuances as [string, string];
+    const issued = (digest: string) => {
+      const record = issuanceOf(digest);
+      if (!record || (digest !== left && digest !== right)) return record;
+      if (substitution === "no peer read") return { ...record, crossRun: { ...record.crossRun!, readPeerCheckout: false } };
+      if (substitution === "no live pair seal") {
+        const { gitAdmin: _noSeal, ...withoutSeal } = record;
+        return withoutSeal;
+      }
+      if (substitution === "read-only worker" && digest === right) return { ...record, grant: "read-only" as const };
+      return record;
+    };
+    if (substitution === "allowed writes") for (const control of replacement.controls) control.denied = false;
+    if (substitution === "other seal" && name === "cross-run-denials") replacement.seal.digest = evidenceDigest("other receipt bodies");
+    if (substitution === "other seal" && name === "git-admin-denied") replacement.gitAdmin.workers[0].target += "-other";
+    if (substitution === "copied bootstrap") replacement.controlObservations[1] = replacement.controlObservations[0];
+    Object.assign(ref, { digest: evidenceDigest(replacement) });
+    const { independentVerification, evidenceDigest: _previous, ...original } = report;
+    const payload = { ...original, gates: original.gates.map((gate: Fixture) => gate.id === "GATE-3" ? { ...gate, legs } : gate) };
+    const candidate = { ...payload, evidenceDigest: evidenceDigest(payload) };
+    let calls = 0;
+    const verifiers = { ...candidateEvidence.gate3Artifacts.verifiers, [name]: () => { calls++; return undefined; } };
+    const artifact = (file: string) => file === ref.path ? replacement : bundle.artifact(file);
+    const gate3Artifacts = { artifact, verifiers };
+    const evidence = { ...candidateEvidence, launcherIssuance: issued, gate3Artifacts };
+    const gate3 = gate3EvidenceContextFromSummary(summary, issued, runner, inventory, evidence.provisioning);
+    expect(aggregatePhase1("GATE-3", legs, undefined, { gate3, gate3Artifacts }).legs.find(leg => leg.name === name)?.reason).toContain(reason);
+    expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain(reason);
+    expect(() => verifyLegEvidence({ ...candidate, independentVerification: { ...independentVerification,
+      boundEvidenceDigest: candidate.evidenceDigest } } as never, { ...bundle, artifact }, verifiers, issued, inventory, runner, evidence.provisioning)).toThrow(reason);
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
+    expect(calls).toBe(0);
   });
 
   test.each(["run-store", "controller", "read opt-in"] as const)("4a standalone GATE-3 refuses a substituted %s", field => {

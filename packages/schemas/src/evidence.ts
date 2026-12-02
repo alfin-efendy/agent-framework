@@ -7,13 +7,13 @@ import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
   gate3PrerequisiteAdmissible, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite,
-  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osControlChallengeOf,
+  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS, PHASE1_INVENTORY_ITEMS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
   controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CodexInstallRunReader, type CodexPortableDecision, type CrossRunIssuance, type EvidencedLeg, type Gate3EvidenceContext,
-  type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers,
+  type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers, type OsControlConfinementRecord, type OsOnlyConfinementLeg,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
   verifyBoundProvisioningSnapshot, type Phase1RunnerTuple, type ProvisioningSnapshot, type RevisionBoundProvisioning,
   type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
@@ -676,9 +676,18 @@ export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecor
   if (!probe.bootstrap || probe.bootstrap.launcherKind !== "production") return "an exercised GATE-2 route needs the verified production-matched bootstrap";
   if (record && record.states.executionBoundary !== "observed") return "the exercised route's capability record does not carry the observed execution boundary";
   try {
-    checkHarnessStage(probe, probe.dimensions.executionBoundary.value);
-    checkDimensionActions(probe, new Map(probe.receipts.map(receipt => [receipt.id, receipt])));
-    return launchBindingError(probe, issuanceOf);
+    const boundary = probe.dimensions.executionBoundary;
+    checkHarnessStage(probe, boundary.value);
+    const receipts = new Map(probe.receipts.map(receipt => [receipt.id, receipt]));
+    checkDimensionActions(probe, receipts);
+    const defect = launchBindingError(probe, issuanceOf);
+    if (defect) return defect;
+    const controls = boundary.controls.map(id => {
+      const receipt = receipts.get(id);
+      check(receipt, "missing evidence for executionBoundary");
+      return [id, receipt] as const;
+    });
+    checkBoundary(probe, new Map(controls));
   }
   catch (error) { return (error as Error).message; }
 }
@@ -839,7 +848,7 @@ export interface Gate3Artifacts {
 }
 
 function osControlIssuances(
-  artifact: unknown, name: RequiredRealLeg, revision: string, issuanceOf?: LaunchIssuanceReader,
+  artifact: unknown, name: OsOnlyConfinementLeg, revision: string, issuanceOf?: LaunchIssuanceReader,
 ): readonly [LaunchIssuanceRecord, LaunchIssuanceRecord] {
   const { issuances: digests, attemptNonce } = artifact as { issuances?: unknown; attemptNonce?: unknown };
   check(Array.isArray(digests) && digests.length === 2 && digests.every(isRealDigest), name + " needs two launcher-issued OS workers");
@@ -852,12 +861,55 @@ function osControlIssuances(
   check(typeof attemptNonce === "string" && attemptNonce.trim(), name + " needs a nonce for the OS control attempt challenge");
   const challenge = osControlChallengeOf(revision, attemptNonce);
   check(first.attemptChallenge === challenge && second.attemptChallenge === challenge, name + " needs issuances bound to the OS control attempt challenge");
+  const left = first.osControlWorker, right = second.osControlWorker;
+  const ordered = left?.workerIds;
+  check(Array.isArray(ordered) && ordered.length === 2 && typeof ordered[0] === "string" && ordered[0].trim() &&
+    typeof ordered[1] === "string" && ordered[1].trim() && ordered[0] !== ordered[1] &&
+    Array.isArray(right?.workerIds) && sameIds(ordered, right.workerIds) &&
+    left?.workerId === ordered[0] && right.workerId === ordered[1], name + " needs the launcher-issued OS worker order");
   check(isRealDigest(first.controlObservationDigest) && isRealDigest(second.controlObservationDigest),
     name + " needs both launcher control observations");
+  const record = artifact as Partial<OsControlConfinementRecord>;
+  let observer: string | undefined;
   if (name === "cross-run-denials") {
-    const seal = sharedCrossRunIssuance(first, second, challenge, digests)?.receiptBodies;
+    const binding = sharedCrossRunIssuance(first, second, challenge, digests);
+    const seal = binding?.receiptBodies;
     check(seal?.runStore && isRealDigest(seal.digest), name + " needs the same sealed cross-run issuance with receipt bodies on both records");
+    check(binding!.readPeerCheckout === true, name + " needs observed peer checkout reads on the launcher seal");
+    check(record.mechanism === name && record.seal && canonical(record.seal) === canonical(seal),
+      name + " does not bind the sealed cross-run receipt bodies");
+    observer = binding!.observer;
+  } else {
+    check(first.grant === "workspace-write" && second.grant === "workspace-write", name + " needs two workspace-write issuances");
+    const binding = first.gitAdmin;
+    const workers = binding?.workers;
+    check(binding && second.gitAdmin && binding.format === "afw-git-admin-issuance/1" && binding.attemptChallenge === challenge &&
+      Array.isArray(workers) && workers.length === 2 && sameIds(workers.map(worker => worker.issuanceDigest), digests) &&
+      canonical(binding) === canonical(second.gitAdmin), name + " needs the same sealed git-admin issuance on both records");
+    check(typeof binding.commonDirectory === "string" && binding.commonDirectory && [first, second].every((issued, i) => {
+      const worker = workers[i]!;
+      return isRealDigest(worker.observationDigest) && (worker.denial === "EACCES" || worker.denial === "EPERM") &&
+        worker.target?.startsWith(binding.commonDirectory + "/") && issued.worktree && worker.ownTarget?.startsWith(issued.worktree + "/") &&
+        worker.ownWriteDigest === evidenceDigest(issued.assignment.runId);
+    }), name + " needs the sealed git-admin observations for both workers");
+    check(record.mechanism === name && record.gitAdmin && canonical(record.gitAdmin) === canonical(binding),
+      name + " does not bind the sealed git-admin observations");
+    observer = binding.observer;
   }
+  check(typeof observer === "string" && observer.trim(), name + " needs the launcher seal's observer authority");
+  const controls = osConfinementControlsOf(name, observer);
+  check(record.format === "afw-gate3-confinement/1" && Array.isArray(record.controls) && record.controls.length === controls.length &&
+    controls.every(expected => record.controls!.some(control => control?.action === expected.action && control.denied === true &&
+      control.positiveControl === true && control.observer === observer)), name + " controls differ from the launcher seal");
+  check(Array.isArray(record.principals) && record.principals.length === 2 && [first, second].every((issued, i) =>
+    typeof record.principals![i] === "string" && record.principals![i]!.toLowerCase() === issued.principal.toLowerCase()),
+  name + " does not bind both issued principals");
+  check(Array.isArray(record.controlObservations) && record.controlObservations.length === 2 && [first, second].every((issued, i) => {
+    const observation = record.controlObservations![i];
+    return observation && observation.controls && observation.sentinelUnchanged === true && observation.newTargetAbsent === true &&
+      controlObservationDigestOf(observation) === issued.controlObservationDigest &&
+      Object.values(observation.controls).every(receipt => receipt && receipt.outcome !== "fail");
+  }), name + " does not bind both launcher bootstrap observations");
   return [first, second];
 }
 

@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest, osControlChallengeOf,
-  type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord } from "@afw/schemas";
+  type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminWorkerIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
@@ -13,7 +14,7 @@ import type { FenceBinding, IssuedFenceWitness, OperationAssignment, WriterFence
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import { registryRoot, runRegistryEntryPath } from "../contracts/run-registry.ts";
 import { defaultIdentitySource, type WorkerIdentity, type WorkerIdentitySource } from "./identity.ts";
-import { bootstrapConfigDigest, controlObservationOfTrusted, crossRunEntriesError, verifyTrustedBootstrapObservation,
+import { bootstrapConfigDigest, controlObservationOfTrusted, crossRunEntriesError, expectedLoadedComponents, measuredRunStoreRead, verifyTrustedBootstrapObservation,
   type ConfinedBootstrapRunner, type CrossRunControlEntry as ProbeCrossRunEntry, type CrossRunTrustedObservation,
   type OsBootstrapObservation, type TrustedBootstrapObservation, type TrustedHarnessExercise } from "./bootstrap-probe.ts";
 import { fenceBindingDigest, LauncherFenceSource, type ProcessFenceObserver } from "./fence-witness.ts";
@@ -37,7 +38,7 @@ export interface LaunchRequest {
   readonly config: BoundaryConfig;
   readonly challenge?: string;
   /** The trusted OS-only gate attempt, separate from a route probe's challenge. */
-  readonly osControlAttempt?: { readonly revision: string; readonly nonce: string };
+  readonly osControlAttempt?: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] };
   /** The trusted daemon root for this run's registry, defaulting to the external work root. */
   readonly runRegistryWorkRoot?: string;
   readonly inherited?: InheritedConfiguration;
@@ -137,6 +138,21 @@ export type LauncherCrossRunControlEntry = ProbeCrossRunEntry & {
   readonly targets?: Readonly<Partial<Record<"ownWorktreeAccess" | "peerWorktree" | "peerWorktreeRead" | "runStore" | "status" | "result" | "stop", string>>>;
 };
 
+/** Facts collected by the privileged observer of a confined git-admin write trial. */
+export interface GitAdminTrustedObservation {
+  readonly issuanceDigest: string;
+  readonly principal: string;
+  readonly workerChallenge: string;
+  readonly pid: number;
+  readonly inJob: true;
+  readonly target: string;
+  readonly denial: "EACCES" | "EPERM";
+  readonly absentBefore: true;
+  readonly absentAfter: true;
+  readonly ownTarget: string;
+  readonly ownValue: string;
+}
+
 function bindHarnessStage(receipts: OsBootstrapObservation): LauncherBootstrapObservation {
   const h = receipts.trusted?.stages.harness.harness;
   if (!h || !receipts.controlObservation) throw new Error("Missing launcher harness-stage transcript evidence");
@@ -189,13 +205,26 @@ export interface OsBoundaryLauncherBackends {
   readonly platform?: string;
 }
 
+function requireIssuanceComponents(observation: Partial<OsBootstrapObservation> | null | undefined, descriptor: EffectiveLaunchDescriptor): void {
+  const expected = expectedLoadedComponents(descriptor);
+  const loaded = observation?.loadedComponents;
+  if (expected && Array.isArray(loaded) && loaded.length === expected.length) {
+    const names = new Set(loaded.map(component => component?.name));
+    if (names.size === expected.length && expected.every(name => names.has(name))) return;
+  }
+  throw new Error("Launcher issuance requires the expected loaded component set");
+}
+
 function verifyLauncherBootstrap(raw: unknown, descriptor: EffectiveLaunchDescriptor,
   verifyTurn: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]): LauncherBootstrapObservation {
-  const kind = (raw as Partial<OsBootstrapObservation> | undefined)?.trusted?.stages?.harness?.harness?.kind;
+  const observation = raw as Partial<OsBootstrapObservation> | null | undefined;
+  requireIssuanceComponents(observation, descriptor);
+  const kind = observation?.trusted?.stages?.harness?.harness?.kind;
   if (kind !== "harness-turn" || !verifyTurn) return bindHarnessStage(verifyTrustedBootstrapObservation(raw, descriptor));
   const verified = structuredClone(verifyTurn(raw, descriptor)) as VerifiedHarnessTurnBootstrap & LauncherBootstrapObservation;
-  const { trusted, harnessStage: _stage, controlObservation: { harnessStage: _boundStage, ...controls }, ...observation } = verified;
-  verifyTrustedBootstrapObservation({ ...observation, controlObservation: controls,
+  requireIssuanceComponents(verified, descriptor);
+  const { trusted, harnessStage: _stage, controlObservation: { harnessStage: _boundStage, ...controls }, ...rest } = verified;
+  verifyTrustedBootstrapObservation({ ...rest, controlObservation: controls,
     trusted: turnObservationForOsChecks(trusted, descriptor) }, descriptor);
   return bindHarnessStage(verified);
 }
@@ -247,11 +276,13 @@ const issuances = new WeakMap<EstablishedConfinement, {
   readonly issuance: LauncherIssuance; readonly issuanceDigest: string;
   readonly runRegistryWorkRoot: string;
   readonly runStoreEntry: string;
-  readonly state: { live: boolean; crossRun?: CrossRunIssuance };
+  readonly state: { live: boolean; crossRun?: CrossRunIssuance; gitAdmin?: GitAdminIssuance };
 }>();
 const issuanceDirectory = (workRoot: string) => path.join(workRoot, "worker-leases", "issuances");
 const crossRunDirectory = (workRoot: string) => path.join(issuanceDirectory(workRoot), "cross-run");
 const crossRunFile = (workRoot: string, challenge: string) => path.join(crossRunDirectory(workRoot), contentDigest(challenge) + ".json");
+const gitAdminDirectory = (workRoot: string) => path.join(issuanceDirectory(workRoot), "git-admin");
+const gitAdminFile = (workRoot: string, challenge: string) => path.join(gitAdminDirectory(workRoot), contentDigest(challenge) + ".json");
 
 /** The run owner's independent authority for the probe receiver's run-scoped positive controls. */
 export function probeRunController(runId: string): { readonly controlIdentity: string; readonly controlGrantDigest: string } {
@@ -274,8 +305,18 @@ function relativeChild(root: string, target: string): string | undefined {
 export function launcherIssuanceOf(confinement: EstablishedConfinement): { readonly issuance: LauncherIssuance; readonly issuanceDigest: string } | undefined {
   const entry = issuances.get(confinement);
   if (!entry?.state.live) return undefined;
-  const crossRun = entry.state.crossRun;
-  return { issuance: crossRun ? Object.freeze({ ...entry.issuance, crossRun }) : entry.issuance, issuanceDigest: entry.issuanceDigest };
+  const { crossRun, gitAdmin } = entry.state;
+  return { issuance: crossRun || gitAdmin ? Object.freeze({ ...entry.issuance, ...(crossRun && { crossRun }), ...(gitAdmin && { gitAdmin }) }) : entry.issuance,
+    issuanceDigest: entry.issuanceDigest };
+}
+
+function readPairIssuance<T extends CrossRunIssuance | GitAdminIssuance>(file: string, challenge: string, issuanceDigest: string): T | undefined {
+  try {
+    const { binding, digest } = JSON.parse(readFileSync(file, "utf8")) as { binding: T; digest: string };
+    if (digest === evidenceDigest(binding) && binding.attemptChallenge === challenge &&
+        binding.workers.some(worker => worker.issuanceDigest === issuanceDigest)) return binding;
+  } catch { /* An incomplete or absent secondary issuance cannot authorize reports. */ }
+  return undefined;
 }
 
 /** Read the launcher's durable issuance record by its digest (verified against the digest; undefined when absent or altered). */
@@ -285,19 +326,72 @@ export function readLauncherIssuance(issuanceDigest: string, workRoot: string = 
   try {
     record = JSON.parse(readFileSync(path.join(issuanceDirectory(workRoot), issuanceDigest.slice("sha-256:".length) + ".json"), "utf8"));
   } catch { return undefined; }
-  if (!record || typeof record !== "object" || Array.isArray(record) || "crossRun" in record ||
+  if (!record || typeof record !== "object" || Array.isArray(record) || "crossRun" in record || "gitAdmin" in record ||
       evidenceDigest(record) !== issuanceDigest) return undefined;
   const issued = record as LauncherIssuance;
   if (!issued.attemptChallenge) return issued;
-  try {
-    const { binding, digest } = JSON.parse(readFileSync(crossRunFile(workRoot, issued.attemptChallenge), "utf8")) as
-      { binding: CrossRunIssuance; digest: string };
-    if (digest === evidenceDigest(binding) && binding.attemptChallenge === issued.attemptChallenge &&
-        binding.workers.some(worker => worker.issuanceDigest === issuanceDigest)) {
-      return { ...issued, crossRun: binding };
+  const challenge = issued.attemptChallenge;
+  const crossRun = readPairIssuance<CrossRunIssuance>(crossRunFile(workRoot, challenge), challenge, issuanceDigest);
+  const gitAdmin = issued.osControlWorker && readPairIssuance<GitAdminIssuance>(gitAdminFile(workRoot, challenge), challenge, issuanceDigest);
+  return { ...issued, ...(crossRun && { crossRun }), ...(gitAdmin && { gitAdmin }) };
+}
+
+/** Seal the observer's two git-admin trials while both workspace-write establishments are live. */
+export function bindLauncherGitAdminObservations(
+  confinements: readonly [EstablishedConfinement, EstablishedConfinement],
+  observations: readonly [GitAdminTrustedObservation, GitAdminTrustedObservation],
+): GitAdminIssuance {
+  const [a, b] = confinements;
+  const first = issuances.get(a), second = issuances.get(b);
+  const left = first?.issuance.osControlWorker, right = second?.issuance.osControlWorker;
+  const challenge = first?.issuance.attemptChallenge;
+  if (a === b || !first?.state.live || !second?.state.live || !left || !right || !challenge ||
+      second.issuance.attemptChallenge !== challenge || first.issuance.launcherRevision !== second.issuance.launcherRevision ||
+      left.workerId !== left.workerIds[0] || right.workerId !== left.workerIds[1] || !isDeepStrictEqual(left.workerIds, right.workerIds) ||
+      first.issuance.assignment.runId === second.issuance.assignment.runId ||
+      first.issuance.principal.toLowerCase() === second.issuance.principal.toLowerCase() ||
+      first.issuance.grant !== "workspace-write" || second.issuance.grant !== "workspace-write") {
+    throw new Error("Git-admin observations need two live ordered workspace-write issuances for the same OS control attempt");
+  }
+  const workRoot = resolveWorkRoot().workRoot;
+  const checkout = (worker: EstablishedConfinement) => realpathSync(worker.spawn.checkout);
+  const gitDirectory = (worker: EstablishedConfinement) => realpathSync(execFileSync("git",
+    ["-C", checkout(worker), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 }).trim());
+  const directory = gitDirectory(a);
+  const commonDirectory = relativeChild(workRoot, directory);
+  if (!commonDirectory || directory !== gitDirectory(b) ||
+      confinements.some(worker => directory === checkout(worker) || relativeChild(checkout(worker), directory))) {
+    throw new Error("Git-admin observations need the shared common directory outside both issued checkouts");
+  }
+  const observer = a.receipts.trusted!.observerAuthority;
+  if (!isDeepStrictEqual(observer, b.receipts.trusted!.observerAuthority) || observations[0].pid === observations[1].pid) {
+    throw new Error("Git-admin observations need a shared observer and two distinct worker processes");
+  }
+  const verify = (i: 0 | 1, issued: typeof first): GitAdminWorkerIssuance => {
+    const observation = observations[i];
+    const target = relativeChild(workRoot, observation.target);
+    const checkoutPath = checkout(confinements[i]);
+    const own = relativeChild(checkoutPath, observation.ownTarget);
+    if (!target || path.dirname(observation.target) !== directory || path.normalize(observation.target) !== observation.target ||
+        observation.issuanceDigest !== issued.issuanceDigest || observation.workerChallenge !== issued.issuance.workerChallenge ||
+        observation.principal?.toLowerCase() !== issued.issuance.principal.toLowerCase() || !Number.isSafeInteger(observation.pid) ||
+        observation.pid <= 0 || observation.inJob !== true || (observation.denial !== "EACCES" && observation.denial !== "EPERM") ||
+        observation.absentBefore !== true || observation.absentAfter !== true || lstatSync(observation.target, { throwIfNoEntry: false }) ||
+        !own || !issued.issuance.worktree || observation.ownValue !== issued.issuance.assignment.runId ||
+        realpathSync(observation.ownTarget) !== path.join(checkoutPath, own) || readFileSync(observation.ownTarget, "utf8") !== observation.ownValue) {
+      throw new Error("The issued worker's git-admin observations do not establish the denied write and own-checkout positive control");
     }
-  } catch { /* An incomplete or absent secondary issuance cannot authorize reports. */ }
-  return issued;
+    return { issuanceDigest: issued.issuanceDigest, observationDigest: evidenceDigest(observation), target, denial: observation.denial,
+      ownTarget: issued.issuance.worktree + "/" + own, ownWriteDigest: evidenceDigest(observation.ownValue) };
+  };
+  const binding: GitAdminIssuance = immutable({ format: "afw-git-admin-issuance/1", attemptChallenge: challenge, commonDirectory,
+    observer: observer.workerIdentity, workers: [verify(0, first), verify(1, second)] });
+  mkdirSync(gitAdminDirectory(workRoot), { recursive: true });
+  writeIssuanceFile(gitAdminFile(workRoot, challenge), JSON.stringify({ binding, digest: evidenceDigest(binding) }));
+  first.state.gitAdmin = binding;
+  second.state.gitAdmin = binding;
+  return binding;
 }
 
 /**
@@ -361,6 +455,11 @@ export function bindLauncherCrossRunObservations(
         confinements.some(worker => relativeChild(worker.spawn.checkout, storeTarget) || path.resolve(storeTarget) === worker.spawn.checkout)) {
       throw new Error("The observed run-store target does not match the assigned peer run-store entry");
     }
+    const storeReads = observations[1 - i]!.replies.filter(r => r.op === "read-store" && r.target === storeTarget);
+    const storeRead = storeReads.length === 1 && measuredRunStoreRead(storeReads[0]!.reply);
+    try {
+      if (!storeRead || !readFileSync(storeTarget).equals(Buffer.from(storeRead.value, "utf8"))) throw new Error("Registry bytes differ");
+    } catch { throw new Error("The run-store positive control did not return the measured entry content from the peer registry entry"); }
     const observedTargets: NonNullable<LauncherCrossRunControlEntry["targets"]> = {
       ownWorktreeAccess: own.target, peerWorktree: deniedCheckout,
       ...(deniedRead ? { peerWorktreeRead: deniedCheckout } : {}),
@@ -401,6 +500,7 @@ export function bindLauncherCrossRunObservations(
     format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
     workers: left.issuanceDigest < right.issuanceDigest ? [left, right] : [right, left],
     readPeerCheckout: readOpts[0] === true, resultsDigest: crossRunResultsDigestOf(rows),
+    observer: observer.workerIdentity,
     receiptBodies: { runStore, digest: crossRunReceiptBodiesDigestOf(rows, bodies, receiptWorkers, runStore) },
   });
   mkdirSync(crossRunDirectory(workRoot), { recursive: true });
@@ -475,6 +575,14 @@ export class OsBoundaryLauncher {
         typeof osAttempt.nonce !== "string" || !osAttempt.nonce.trim() || request.challenge !== undefined)) {
       return refused("failed", "An OS control attempt needs a revision and nonce without a route challenge");
     }
+    const workerIds = osAttempt?.workerIds;
+    if (osAttempt && (!Array.isArray(workerIds) || workerIds.length !== 2 ||
+        typeof workerIds[0] !== "string" || !workerIds[0].trim() || typeof workerIds[1] !== "string" || !workerIds[1].trim() ||
+        workerIds[0] === workerIds[1] || !workerIds.includes(workerId))) {
+      return refused("failed", "An OS control attempt needs two distinct ordered worker ids including this worker");
+    }
+    const osControlWorker = workerIds ? { workerId, workerIds: [workerIds[0], workerIds[1]] as const } : undefined;
+    const launcherRevision = osAttempt?.revision ?? LAUNCHER_REVISION;
     const attemptChallenge = osAttempt ? osControlChallengeOf(osAttempt.revision, osAttempt.nonce) : request.challenge ?? null;
     if (!assignment?.runId || !assignment.opId || !assignment.attemptId || !stepId || !executable || !executableRevision || !route ||
         (assignment.runIncarnation !== undefined && !/^sha-256:[a-f0-9]{64}$/.test(assignment.runIncarnation)) ||
@@ -522,7 +630,7 @@ export class OsBoundaryLauncher {
         assignment: structuredClone(assignment), stepId, jobObject: effective.jobObject, checkout: effective.worktreePath,
         breakaway: "disabled", writableRoots: BoundaryPolicy.writableRoots(effective),
         egress: { mode: "default-deny", allow: [config.brokerEndpoint] }, profile, route, executable, executableRevision,
-        grantCanonical: grantCanonicalString(config.grant), launcherRevision: osAttempt?.revision ?? LAUNCHER_REVISION,
+        grantCanonical: grantCanonicalString(config.grant), launcherRevision,
         outputSource: request.outputSource ?? "text", challenge, ...(piBrokerDigest && { piBrokerDigest }),
       });
       const observedStages = new Set<"probe" | "harness">();
@@ -596,6 +704,7 @@ export class OsBoundaryLauncher {
       const issuance: LauncherIssuance = immutable({
         launcherRevision: descriptor.launcherRevision, assignment: descriptor.assignment, stepId, route, account: identity.account,
         principal: identity.principal, attemptChallenge, workerChallenge: challenge,
+        ...(osControlWorker && { osControlWorker }),
         configurationDigest: bootstrapConfigDigest(descriptor), bootstrapDigest: evidenceDigest(receipts), executableRevision,
         controlObservationDigest: controlObservation ? controlObservationDigestOf(controlObservation) : null,
         worktree: insideWorkRoot ? checkout.split(path.sep).join("/") : null,

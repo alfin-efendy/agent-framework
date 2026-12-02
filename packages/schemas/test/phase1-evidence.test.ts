@@ -527,6 +527,12 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
     expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(reason);
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
   });
+  test("4a the issuance-aware check refuses a controller substituted only in the bootstrap", () => {
+    const { probe, record, issuances } = genuinePair("claude-cli", "stream", "claude", (report) => {
+      report.bootstrap.workers[1].controlIdentity = "other-controller";
+    });
+    expect(gate2ExercisedError(probe, record as never, digest => issuances.get(digest))).toContain("control worker or grant mismatch");
+  });
 
   test("4b an exercised probe-program bundle withholds the harness-dependent legs and finalizes with exit 3", () => {
     const { report, candidateEvidence, bundle, expected, issuanceOf, runner } = fullBundle({ allRoutes: true, staged: true });
@@ -883,7 +889,7 @@ describe("phase-specific review types (compile-time; Phase-0 JSON unchanged)", (
 // ---- Finalize: GATE-3 references against genuine probe reports ----------------------------
 
 describe("finalize verifies every GATE-3 reference against its genuine probe report and every artifact through its verifier", () => {
-  test("XC-B1 OS-only mechanism verifiers receive the trusted issuance records in artifact order", () => {
+  test("XC-B1 OS-only mechanism verifiers receive the trusted issuance records in launcher order", () => {
     const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
     const verifiers = { ...candidateEvidence.gate3Artifacts.verifiers };
     const seen = new Set<string>();
@@ -891,6 +897,9 @@ describe("finalize verifies every GATE-3 reference against its genuine probe rep
       verifiers[name] = (artifact, context) => {
         const { issuances: [left, right] } = artifact as { issuances: [string, string] };
         expect(context.issuances).toEqual([issuanceOf(left)!, issuanceOf(right)!]);
+        const [first, second] = context.issuances!;
+        const orderedWorkers = [first.osControlWorker!.workerId, second.osControlWorker!.workerId] as const;
+        for (const record of [first, second]) expect(record.osControlWorker?.workerIds).toEqual(orderedWorkers);
         seen.add(context.leg);
         return undefined;
       };

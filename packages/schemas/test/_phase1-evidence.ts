@@ -1,8 +1,8 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
 import {
-  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
-  isOsOnlyConfinementLeg, osControlChallengeOf, prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type CrossRunIssuance, type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
+  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
+  isOsOnlyConfinementLeg, osConfinementControlsOf, osControlChallengeOf, prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  type CrossRunIssuance, type GitAdminIssuance, type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import codexDecision from "../test-fixtures/gate-report/phase1-codex-decision.json";
@@ -203,17 +203,53 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
           body.attemptNonce = "os-control-fixture-" + ref.mechanism;
           const attemptChallenge = osControlChallengeOf(report.revision, body.attemptNonce);
           const records = [...pair.issuances.values()];
+          const workerIds = [records[0]!.assignment.runId, records[1]!.assignment.runId] as const;
+          if (pair.probe.outcome !== "exercised" || !pair.probe.bootstrap) throw new Error("OS control fixture needs an exercised bootstrap");
+          const { bootstrap: boot, receipts } = pair.probe;
+          const observer = boot.supervisorIdentity;
+          const observations = records.map(record => {
+            const original = controlObservationOf(boot, receipts);
+            return { ...original, controls: { ...original.controls,
+              executorWrite: { ...original.controls.executorWrite, workerIdentity: record.account, grantDigest: record.grantDigest } } };
+          });
           const issued = records.map(({ crossRun: _binding, ...record }, i) => ({
             ...record, launcherRevision: report.revision, attemptChallenge,
-            controlObservationDigest: evidenceDigest([attemptChallenge, "bootstrap controls", i]),
+            ...(ref.mechanism === "git-admin-denied" && { grant: "workspace-write" as const }),
+            osControlWorker: { workerId: workerIds[i]!, workerIds },
+            controlObservationDigest: controlObservationDigestOf(observations[i]!),
           }));
           body.issuances = issued.map(evidenceDigest);
+          body.format = "afw-gate3-confinement/1";
+          body.controls = osConfinementControlsOf(ref.mechanism, observer);
+          body.principals = records.map(record => record.principal);
+          body.controlObservations = observations;
           const [left, right] = body.issuances as [string, string];
-          const binding: CrossRunIssuance = { ...records[0]!.crossRun!, attemptChallenge, workers: [
-            { issuanceDigest: left, observationDigest: evidenceDigest([attemptChallenge, left]) },
-            { issuanceDigest: right, observationDigest: evidenceDigest([attemptChallenge, right]) },
-          ] };
-          for (const [i, record] of issued.entries()) issuances.set(body.issuances[i], { ...record, crossRun: binding });
+          if (ref.mechanism === "cross-run-denials") {
+            const boundary = pair.probe.dimensions.executionBoundary;
+            if (boundary.state !== "observed") throw new Error("OS control fixture needs observed cross-run controls");
+            const rows = boundary.value.crossRunControlDenial.map((row, i) => ({ ...row,
+              peerWorktreeRead: { denial: `os-control-${i}-read-denied`, positiveControl: `os-control-${i}-read-allowed` } }));
+            const workers = [{ ...boot.workers[0], readPeerCheckout: true }, { ...boot.workers[1], readPeerCheckout: true }] as const;
+            const receipts = crossRunReceiptBodiesOf(rows, workers, { workerIdentity: observer, grantDigest: boot.supervisorGrantDigest }, boot.runStore);
+            const receiptBodies = { runStore: boot.runStore, digest: crossRunReceiptBodiesDigestOf(rows, receipts, workers, boot.runStore) };
+            const binding: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge, readPeerCheckout: true, observer,
+              resultsDigest: crossRunResultsDigestOf(rows), receiptBodies, workers: [
+              { issuanceDigest: left, observationDigest: evidenceDigest([attemptChallenge, left]) },
+              { issuanceDigest: right, observationDigest: evidenceDigest([attemptChallenge, right]) },
+            ] };
+            body.seal = clone(receiptBodies);
+            for (const [i, record] of issued.entries()) issuances.set(body.issuances[i], { ...record, crossRun: binding });
+          } else {
+            const commonDirectory = "suites/os-control-repo/.git";
+            const worker = (i: number, issuanceDigest: string) => ({ issuanceDigest, denial: "EACCES" as const,
+              observationDigest: evidenceDigest([attemptChallenge, "git-admin", i]),
+              target: commonDirectory + "/write-test-" + i, ownTarget: issued[i]!.worktree + "/own.txt",
+              ownWriteDigest: evidenceDigest(issued[i]!.assignment.runId) });
+            const gitAdmin: GitAdminIssuance = { format: "afw-git-admin-issuance/1", attemptChallenge, commonDirectory, observer,
+              workers: [worker(0, left), worker(1, right)] };
+            body.gitAdmin = clone(gitAdmin);
+            for (const [i, record] of issued.entries()) issuances.set(body.issuances[i], { ...record, gitAdmin });
+          }
         }
         artifacts.set(ref.path, body);
         ref.digest = evidenceDigest(body);
