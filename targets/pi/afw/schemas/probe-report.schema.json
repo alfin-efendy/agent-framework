@@ -396,6 +396,7 @@
         "challenge": { "type": "string", "minLength": 1 },
         "sentinelUnchanged": { "const": true },
         "newTargetAbsent": { "const": true },
+        "harnessStage": { "$ref": "capability-record.schema.json#/$defs/harnessStageEvidence" },
         "workers": {
           "type": "array",
           "items": {
@@ -420,7 +421,8 @@
               "runId": { "type": "string", "minLength": 1 },
               "heldOperation": { "type": "string", "minLength": 1 },
               "controlIdentity": { "type": "string", "minLength": 1 },
-              "controlGrantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" }
+              "controlGrantDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+              "readPeerCheckout": { "type": "boolean" }
             },
             "unevaluatedProperties": false
           },
@@ -736,7 +738,7 @@
                   "minLength": 1,
                   "description": "The weaker observation or failed control that would not establish the claimed value (section 12.2)."
                 },
-                "value": { "$ref": "capability-record.schema.json#/$defs/observedBoundary" },
+                "value": { "$ref": "capability-record.schema.json#/$defs/observedExecutionBoundary" },
                 "controls": {
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 },
