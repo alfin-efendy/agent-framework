@@ -92,6 +92,7 @@ import {
   recordLaunchRequests,
   type ComponentDefect,
   type ExerciserScript,
+  type AclDefect,
   type MeasureDefect,
   type RecordedStoreRead,
   type RightsDefect,
@@ -166,6 +167,8 @@ function rehearsalSetup(options: {
   readonly rightsDefect?: RightsDefect;
   /** The rehearsal creator's run-store access observer is absent or reports a known-bad measurement. */
   readonly measureDefect?: MeasureDefect;
+  /** The rehearsal applier writes these known-bad native registry entries. */
+  readonly aclDefect?: AclDefect;
 } = {}) {
   const harnesses = options.harnesses ?? ["codex", "opencode"];
   const launcher = options.unprovisionedLauncher
@@ -173,7 +176,8 @@ function rehearsalSetup(options: {
     : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts, {
       ...(options.componentDefect ? { componentDefect: options.componentDefect } : {}),
       ...(options.rightsDefect ? { rightsDefect: options.rightsDefect } : {}),
-      ...(options.measureDefect ? { measureDefect: options.measureDefect } : {}) });
+      ...(options.measureDefect ? { measureDefect: options.measureDefect } : {}),
+      ...(options.aclDefect ? { aclDefect: options.aclDefect } : {}) });
   const launches = recordLaunchRequests(launcher);
   const scopes: string[] = [];
   const fill = Object.fromEntries(harnesses.map((h) => [h, REHEARSAL_VERSIONS[h]]));
@@ -673,6 +677,22 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
       "an unsupported establishment named no provisioning prerequisite: the Wave 6 independent effective run-store access observer") } });
+  }, T);
+
+  test("a registry root without the native deny is caught: by the launcher's own permission read behind an echoing observer, and by the native observer itself", async () => {
+    const echoing = rehearsalSetup({ harnesses: ["codex"], aclDefect: "missing-deny", measureDefect: "echo" });
+    expect(rowOf((await runGate2Engine(echoing.ctx, echoing.options)).summary, READY_ROUTE.driver, READY_ROUTE.route)).toMatchObject({ outcome: "failed",
+      report: { reason: expect.stringContaining("The measured run-store access disagrees with the run-store directory permissions") } });
+    const native = rehearsalSetup({ harnesses: ["codex"], aclDefect: "missing-deny" });
+    expect(rowOf((await runGate2Engine(native.ctx, native.options)).summary, READY_ROUTE.driver, READY_ROUTE.route)).toMatchObject({ outcome: "failed",
+      report: { reason: expect.stringContaining("requires independent effective run-store access measurement for the issued principal and paths") } });
+  }, T);
+
+  test("a measured peer count that differs from the launcher's own registry census refuses the launch: FAILED", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], measureDefect: "miscount" });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "The measured run-store peer count disagrees with the launcher registry listing") } });
   }, T);
 
   test("a run-store access measurement that disagrees with the issued rights refuses the launch: FAILED", async () => {

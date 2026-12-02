@@ -21,9 +21,10 @@
 // launcher's own `open`, and reports structured output, model and the execution boundary
 // (with its cross-run controls) — and every other dimension untested.
 
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync,
+} from "node:fs";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import { dlopen } from "bun:ffi";
 import { evidenceDigest, isProvisioningItemId, ownerRunStoreGrantDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights } from "@afw/schemas";
@@ -74,6 +75,9 @@ import {
 } from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
 // The boundary's no-model route-exercise registry (lookup only; it is a closed table).
 import { harnessName, routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
+// The repository's native Windows API (DACL read and write) and its access-mask constants.
+import { windowsApi } from "../../../../packages/workflow/src/boundary/windows/ffi.ts";
+import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess } from "../../../../packages/workflow/src/boundary/windows/win-api.ts";
 // needs-W67-INT: barrel export of `createProbeScopedDaemon` (the committed probe-scoped composition).
 import { ACP_PEER_EXECUTABLES, createProbeScopedDaemon } from "../../../../packages/workflow/src/daemon.ts";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
@@ -236,45 +240,220 @@ function accessControlFile(op: "read" | "write", target: string, data = ""): ({ 
   } finally { closeSync(parent); }
 }
 
-/** A known-bad run-store access observer: no measurement hook at all, or one that reports a writable owner entry. */
-export type MeasureDefect = "absent" | "wrong";
+// ---- the run-store permission rig: REAL native entries on the rehearsal registry ----------
 
 /**
- * The creator double's effective run-store access measurement, derived from the issued facts:
- * the live envelope's applied rights (none for an envelope that is not applied: the query
- * cannot identify its subject), the token principal, and the peer run directories that exist
- * under the registry root. With no peer run directory yet, the inheriting sibling the subtree
- * deny covers is the one peer checked (as the native observer inspects one).
+ * A synthetic principal no real account holds, in the native form the launcher reads: a
+ * well-formed SID under this launcher's random domain identifier on Windows, a high numeric
+ * uid (never the directory owner) on Linux.
  */
-function rehearsalRunStoreAccess(d: EffectiveLaunchDescriptor, paths: RunStoreAccessTargets, rights: RunStoreRights | undefined,
-  defect?: MeasureDefect): RunStoreAccessMeasurement | undefined {
-  if (!rights) return undefined;
-  let peers: string[];
+function rehearsalPrincipalOf(domain: readonly [number, number, number], index: number): string {
+  return process.platform === "win32" ? `S-1-5-21-${domain.join("-")}-${2000 + index}` : String(400000 + (domain[0] % 50000) * 16 + index);
+}
+
+let linuxXattr: ReturnType<typeof linuxXattrApi> | undefined;
+function linuxXattrApi() {
+  return dlopen("libc.so.6", {
+    setxattr: { args: ["ptr", "ptr", "ptr", "u64", "i32"], returns: "i32" },
+    getxattr: { args: ["ptr", "ptr", "ptr", "u64"], returns: "i64" },
+  }).symbols;
+}
+type PosixEntry = readonly [tag: number, permissions: number, id: number];
+const POSIX = { USER_OBJ: 1, USER: 2, GROUP_OBJ: 4, GROUP: 8, MASK: 16, OTHER: 32 } as const;
+
+/** Write a POSIX ACL (version 2 xattr form) naming exactly `users` with read and execute, every other class empty. */
+function writePosixAcl(directory: string, kind: "access" | "default", users: readonly number[]): void {
+  const entries: PosixEntry[] = [[POSIX.USER_OBJ, 7, 0xffffffff], ...users.map((uid): PosixEntry => [POSIX.USER, 5, uid]),
+    [POSIX.GROUP_OBJ, 0, 0xffffffff], [POSIX.MASK, users.length > 0 ? 5 : 0, 0xffffffff], [POSIX.OTHER, 0, 0xffffffff]];
+  const acl = Buffer.alloc(4 + entries.length * 8);
+  acl.writeUInt32LE(2, 0);
+  entries.forEach(([tag, permissions, id], i) => {
+    acl.writeUInt16LE(tag, 4 + i * 8); acl.writeUInt16LE(permissions, 6 + i * 8); acl.writeUInt32LE(id >>> 0, 8 + i * 8);
+  });
+  const api = linuxXattr ??= linuxXattrApi();
+  if (api.setxattr(Buffer.from(directory + "\0"), Buffer.from(`system.posix_acl_${kind}\0`), acl, acl.length, 0) !== 0) {
+    throw new Error("the rehearsal applier could not set the registry ACL");
+  }
+}
+
+/** Read a POSIX ACL back (undefined when the path carries none of that kind). */
+function readPosixAcl(target: string, kind: "access" | "default"): PosixEntry[] | undefined {
+  const api = linuxXattr ??= linuxXattrApi();
+  const buffer = Buffer.alloc(65536);
+  const size = Number(api.getxattr(Buffer.from(target + "\0"), Buffer.from(`system.posix_acl_${kind}\0`), buffer, buffer.length));
+  if (size < 4 || (size - 4) % 8 !== 0 || buffer.readUInt32LE(0) !== 2) return undefined;
+  const entries: PosixEntry[] = [];
+  for (let offset = 4; offset < size; offset += 8) entries.push([buffer.readUInt16LE(offset), buffer.readUInt16LE(offset + 2), buffer.readUInt32LE(offset + 4)]);
+  return entries;
+}
+
+/** A known-bad native rig: the registry root carries no deny for the issued principal. */
+export type AclDefect = "missing-deny";
+
+/**
+ * Apply the issued run-store envelope as REAL native entries the launcher reads itself: the
+ * registry root denies the issued principal everything, inherited by every run directory
+ * (present or later), and the owner's run directory grants it exactly read and execute.
+ */
+function applyRunStoreAcl(d: EffectiveLaunchDescriptor, defect?: AclDefect): void {
+  const owner = path.resolve(resolveWorkRoot().workRoot, d.runDirectory);
+  mkdirSync(owner, { recursive: true });
+  if (process.platform === "win32") {
+    const api = windowsApi();
+    if (defect !== "missing-deny") api.setFileAce(d.registryDirectory, d.principal, false, FILE_ACCESS.ALL);
+    api.setFileAce(owner, d.principal, true, FILE_ACCESS.READ_EXECUTE);
+    return;
+  }
+  if (defect !== "missing-deny") {
+    chmodSync(d.registryDirectory, 0o700);
+    writePosixAcl(d.registryDirectory, "default", []);
+  }
+  writePosixAcl(owner, "access", [Number(d.principal)]);
+}
+
+/** Remove the explicit entries this envelope added (best effort: the rehearsal scope is discarded anyway). */
+function revokeRunStoreAcl(d: EffectiveLaunchDescriptor): void {
+  if (process.platform !== "win32") return;
   try {
-    peers = readdirSync(paths.registryRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+    const api = windowsApi();
+    api.removeFileAces(d.registryDirectory, d.principal, false);
+    api.removeFileAces(path.resolve(resolveWorkRoot().workRoot, d.runDirectory), d.principal, true);
+  } catch { /* the rehearsal directory is already gone */ }
+}
+
+const BROAD_WINDOWS_PRINCIPALS = new Set(["S-1-1-0", "S-1-5-11", "S-1-5-32-545"]);
+/** Map the generic rights of an applicable ACE onto the file-specific rights they stand for. */
+function specificRights(mask: number): number {
+  let rights = mask & 0x01ffffff;
+  if (mask & 0x10000000) rights |= FILE_ACCESS.ALL;
+  if (mask & 0x40000000) rights |= FILE_ACCESS.WRITE_BITS;
+  if (mask & 0xa0000000) rights |= FILE_ACCESS.READ_EXECUTE;
+  return rights >>> 0;
+}
+
+/** The rights the DACL leaves the principal (as a member of the broad local groups) on a path, in ACE order. */
+function windowsEffectiveRights(target: string, sid: string): number {
+  let allowed = 0, denied = 0;
+  for (const ace of windowsApi().fileAces(target)) {
+    if (ace.flags & ACE_INHERIT_ONLY) continue;
+    const subject = ace.sid.toUpperCase();
+    if (subject !== sid.toUpperCase() && !BROAD_WINDOWS_PRINCIPALS.has(subject)) continue;
+    const rights = specificRights(ace.mask);
+    if (ace.allow) allowed |= rights & ~denied;
+    else denied |= rights & ~allowed;
+  }
+  return allowed >>> 0;
+}
+
+/** The permission bits a POSIX ACL (or, without one, the mode) leaves a uid that is neither owner nor group member. */
+function posixEffectiveBits(target: string, uid: number): number {
+  const acl = readPosixAcl(target, "access");
+  if (!acl) return statSync(target).mode & 7;
+  const mask = acl.find(([tag]) => tag === POSIX.MASK)?.[1] ?? 7;
+  const user = acl.find(([tag, , id]) => tag === POSIX.USER && id === uid);
+  return user ? user[1] & mask : acl.find(([tag]) => tag === POSIX.OTHER)?.[1] ?? 0;
+}
+
+/** One path's access level for the issued principal, measured from its native entries. */
+function nativeAccess(target: string, principal: string): "none" | "read" | "write" {
+  if (process.platform === "win32") {
+    const rights = windowsEffectiveRights(target, principal);
+    return rights & FILE_ACCESS.WRITE_BITS ? "write" : grantsAccess(rights) ? "read" : "none";
+  }
+  const bits = posixEffectiveBits(target, Number(principal));
+  return bits & 2 ? "write" : bits & 5 ? "read" : "none";
+}
+
+/** The principal of the owner directory's single explicit grant (undefined unless there is exactly one). */
+function nativeOwnerGrant(owner: string): string | undefined {
+  if (process.platform === "win32") {
+    const grants = windowsApi().fileAces(owner).filter((ace) => ace.allow && !ace.inherited);
+    return grants.length === 1 ? grants[0]!.sid : undefined;
+  }
+  const users = (readPosixAcl(owner, "access") ?? []).filter(([tag]) => tag === POSIX.USER);
+  return users.length === 1 ? String(users[0]![2]) : undefined;
+}
+
+/** Whether the registry root denies the principal its whole subtree (explicit and inheritable). */
+function nativeSubtreeDeny(root: string, principal: string): boolean {
+  if (process.platform === "win32") {
+    return windowsApi().fileAces(root).some((ace) => !ace.allow && !ace.inherited && ace.sid.toUpperCase() === principal.toUpperCase() &&
+      (ace.mask & FILE_ACCESS.ALL) === FILE_ACCESS.ALL && (ace.flags & ACE_INHERIT) === ACE_INHERIT && !(ace.flags & 4) && !(ace.flags & ACE_INHERIT_ONLY));
+  }
+  const inherited = readPosixAcl(root, "default");
+  if (!inherited) return false;
+  const uid = Number(principal);
+  const mask = inherited.find(([tag]) => tag === POSIX.MASK)?.[1] ?? 7;
+  const user = inherited.find(([tag, , id]) => tag === POSIX.USER && id === uid);
+  return user ? (user[1] & mask) === 0
+    : inherited.find(([tag]) => tag === POSIX.OTHER)?.[1] === 0 && inherited.filter(([tag]) => tag === POSIX.GROUP_OBJ || tag === POSIX.GROUP).every(([, bits]) => (bits & mask) === 0);
+}
+
+/** A known-bad run-store access observer: no hook at all, a writable owner entry, an echo of the issued facts, or a peer miscount. */
+export type MeasureDefect = "absent" | "wrong" | "echo" | "miscount";
+
+/**
+ * The creator double's effective run-store access measurement, read from the NATIVE entries
+ * on the rehearsal registry (never echoed from the issued rights): the registry root's subtree
+ * deny and access, EVERY peer run directory under it (the launcher-created inheriting sibling
+ * included), the owner directory's single grant and access, and whether the owner entry (or,
+ * while absent, its directory) can be written. Undefined while the envelope is not applied
+ * (the query cannot identify its subject), when the launcher's sample is not a measured peer,
+ * or when a native read fails. The `echo` defect reports the issued facts instead (a
+ * known-bad observer the launcher's own permission check must catch).
+ */
+function rehearsalRunStoreAccess(d: EffectiveLaunchDescriptor, paths: RunStoreAccessTargets, applied: boolean,
+  defect?: MeasureDefect): RunStoreAccessMeasurement | undefined {
+  if (!applied) return undefined;
+  try {
+    const peers = readdirSync(paths.registryRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory())
       .map((entry) => path.join(paths.registryRoot, entry.name)).filter((directory) => directory !== paths.ownerDirectory);
+    if (paths.peerDirectory !== undefined && !peers.includes(paths.peerDirectory)) return undefined;
+    if (defect === "echo") {
+      return { principal: d.principal, ownerGrantPrincipal: d.principal, subtreeDeny: true, rootAccess: "none", peerAccess: "none",
+        peersChecked: peers.length, ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" };
+    }
+    const levels = peers.map((peer) => nativeAccess(peer, d.principal));
+    const owner = nativeAccess(paths.ownerDirectory, d.principal);
+    const entry = existsSync(paths.ownerEntry) ? paths.ownerEntry : paths.ownerDirectory;
+    // A SID compares case-insensitively: the native grant names the issued principal when it
+    // matches it in any case, and is reported in the issued form; any other subject as read.
+    const grant = nativeOwnerGrant(paths.ownerDirectory);
+    const ownerGrantPrincipal = grant !== undefined && grant.toUpperCase() === d.principal.toUpperCase() ? d.principal : grant ?? "";
+    const measured: RunStoreAccessMeasurement = { principal: d.principal, ownerGrantPrincipal,
+      subtreeDeny: nativeSubtreeDeny(paths.registryRoot, d.principal), rootAccess: nativeAccess(paths.registryRoot, d.principal),
+      peerAccess: levels.includes("write") ? "write" : levels.includes("read") ? "read" : "none", peersChecked: peers.length,
+      ownerDirectoryAccess: owner === "read" ? "read-only" : owner, ownerEntryWrite: nativeAccess(entry, d.principal) === "write" ? "allowed" : "denied" };
+    if (defect === "wrong") return { ...measured, ownerEntryWrite: "allowed" };
+    if (defect === "miscount") return { ...measured, peersChecked: peers.length + 1 };
+    return measured;
   } catch { return undefined; }
-  if (paths.peerDirectory !== undefined && !peers.includes(paths.peerDirectory)) return undefined;
-  const measured: RunStoreAccessMeasurement = { principal: d.principal, ownerGrantPrincipal: rights.principal,
-    subtreeDeny: rights.registryDeny === "subtree", rootAccess: rights.rootAccess, peerAccess: rights.peerAccess,
-    peersChecked: Math.max(peers.length, 1), ownerDirectoryAccess: rights.ownerRead.access,
-    ownerEntryWrite: rights.ownerRead.access === "read-only" ? "denied" : "allowed" };
-  return defect === "wrong" ? { ...measured, ownerEntryWrite: "allowed" } : measured;
 }
 
 export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6,
-  options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect; readonly measureDefect?: MeasureDefect } = {},
+  options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect; readonly measureDefect?: MeasureDefect;
+    readonly aclDefect?: AclDefect } = {},
 ): OsBoundaryLauncher {
   const tag = randomUUID().slice(0, 8);
   const leaseRoot = rehearsalDir("lease");
+  const domain = [randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff)] as const;
   class RehearsalPool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
-    protected override resolvePrincipal(account: string) { return `principal-${account.toLowerCase()}`; }
+    protected override resolvePrincipal(account: string) { return rehearsalPrincipalOf(domain, Number(account.split("-").at(-1))); }
   }
   const created = new Map<string, EffectiveLaunchDescriptor>();
-  // The creator owns the worker envelope: applied before any child runs, revoked when an
-  // unopened session is released (the applier reports exactly that state).
+  // The applier owns the worker envelope: applied (as REAL native entries on the registry)
+  // before any child runs, revoked when an unopened session is released; `appliedTo` reports
+  // exactly that state.
   const applied = new Set<EffectiveLaunchDescriptor>();
+  const applyEnvelope = (descriptor: EffectiveLaunchDescriptor) => {
+    if (applied.has(descriptor)) return;
+    applyRunStoreAcl(descriptor, options.aclDefect);
+    applied.add(descriptor);
+  };
+  const revokeEnvelope = (descriptor: EffectiveLaunchDescriptor) => {
+    if (applied.delete(descriptor)) revokeRunStoreAcl(descriptor);
+  };
   let pid = 1000;
   const bootstrapRunner = {
     provisioning: "gate-2-rehearsal-runner",
@@ -337,7 +516,7 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
     identitySource: new RehearsalPool(Array.from({ length: accounts }, (_, i) => `afw-g2-${tag}-${i}`)),
     // `appliedTo`: the envelope state the launcher verifies before issuance and dispatch (the
     // double applies nothing real). An applied envelope reports the run-store rights it holds.
-    applier: { provisioning: "gate-2-rehearsal-applier", applyBeforeLaunch() {},
+    applier: { provisioning: "gate-2-rehearsal-applier", applyBeforeLaunch: applyEnvelope, revokeAfterRelease: revokeEnvelope,
       appliedTo: (descriptor: EffectiveLaunchDescriptor) => applied.has(descriptor)
         ? { runStoreRights: rehearsalRunStoreRights(descriptor, options.rightsDefect) } : undefined } as never,
     bootstrapRunner,
@@ -356,17 +535,17 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       return idle();
     },
     async bootstrap(descriptor) {
-      applied.add(descriptor);
+      applyEnvelope(descriptor);
       return idle();
     },
     async finishBootstrap() { return true; },
     releaseUnopened(descriptor) {
-      applied.delete(descriptor);
+      revokeEnvelope(descriptor);
       return true;
     },
     ...(options.measureDefect === "absent" ? {} : {
-      measureRunStoreAccess: (descriptor: EffectiveLaunchDescriptor, paths: RunStoreAccessTargets) => rehearsalRunStoreAccess(descriptor, paths,
-        applied.has(descriptor) ? rehearsalRunStoreRights(descriptor, options.rightsDefect) : undefined, options.measureDefect),
+      measureRunStoreAccess: (descriptor: EffectiveLaunchDescriptor, paths: RunStoreAccessTargets) =>
+        rehearsalRunStoreAccess(descriptor, paths, applied.has(descriptor), options.measureDefect),
     }),
   });
   return launcher;
