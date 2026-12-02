@@ -131,7 +131,8 @@ export const f10: Fixture = defineFixture<BarrierEvidence>({
 // error it threw. The 1,000-call run admits every call; the 1,001-call run admits
 // exactly the first 1,000 and refuses the 1,001st (index 1000) before dispatch with the
 // explicit cap error. Measured on the Windows runner: one 1,001-call run takes about
-// 11 s (the journal append is linear), well inside the 60 s row budget; the two runs are
+// 11 s (the journal append is linear), well inside the per-row budget (`ROW_BUDGET_MS` in
+// `fixtures.test.ts`, `ROW_TIMEOUT_MS` in `run.ts`); the two runs are
 // memoized so the bun:test self-test sweep reuses them instead of re-running them.
 
 interface AgentCapEvidence {

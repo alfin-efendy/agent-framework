@@ -16,6 +16,21 @@ import { describe, expect, test } from "bun:test";
 import { FIXTURES, REQUIRED_IDS } from "./fixtures/index.ts";
 import { SUBJECTS, type SubjectId } from "./fixtures/_fixture.ts";
 
+// The per-row budget (the standalone runner's `ROW_TIMEOUT_MS` in `run.ts` is the same
+// value). The slowest row is F41, which races two real resumers at every publication
+// boundary: on the designated Windows runner (sharing the machine with other suites)
+// it took 53.3 to 62.0 s inside the full tier-1 run (61.6 s when it hit the former
+// 60 s budget), 55.0, 68.3 and 79.0 s alone and 87.2 s in this file's own run; on
+// Linux (WSL2, ext4) 3.7 to 4.4 s. The budget is more than three times the slowest
+// observed run; a stuck row still fails at the budget, and no assertion changed.
+const ROW_BUDGET_MS = 300_000;
+
+// The budget of the self-test sweep below, which runs every row's self-test in one test.
+// On the designated Windows runner (sharing the machine with other suites) it took
+// 59.9, 66.4, 66.8, 71.4 and 100.2 s; the budget is more than three times the slowest
+// observed run, and no assertion changed.
+const SELF_TEST_SWEEP_BUDGET_MS = 360_000;
+
 describe("GATE-1 — the normative fixture table F1–F49 (fake + recording drivers)", () => {
   for (const fixture of FIXTURES) {
     test(
@@ -25,7 +40,7 @@ describe("GATE-1 — the normative fixture table F1–F49 (fake + recording driv
         // full expected value and side-effect assertions; it throws on any failure.
         await fixture.check();
       },
-      60_000,
+      ROW_BUDGET_MS,
     );
   }
 });
@@ -57,7 +72,7 @@ describe("GATE-1 inventory: exactly one result per id over F1–F49", () => {
       expect(report.goodCount, `${fixture.id} has no good reference`).toBeGreaterThan(0);
       expect(report.badCount, `${fixture.id} has no bad reference`).toBeGreaterThan(0);
     }
-  }, 120_000);
+  }, SELF_TEST_SWEEP_BUDGET_MS);
 });
 
 function idOrder(a: string, b: string): number {
