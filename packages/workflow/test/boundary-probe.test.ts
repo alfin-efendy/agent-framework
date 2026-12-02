@@ -255,6 +255,17 @@ function crossRunPair(root: string, readPeerCheckout: boolean, operationOf: (id:
   });
 }
 
+// XC11-m2: the exerciser's privileged run-store read must return the entry's content.
+test.each([["undefined", undefined], ["an empty string", ""], ["a non-text value", { journal: true }]] as const)(
+  "a run-store positive control that returns %s is refused by the exerciser", async (_name, returned) => {
+    const root = freshWorkRoot("store-read-" + String(_name).replace(/\W+/g, "-"));
+    const [a, b] = crossRunPair(root, false) as [ReturnType<typeof crossRunPair>[number], ReturnType<typeof crossRunPair>[number]];
+    const vacant = { ...b, receiver: { ...b.receiver, readStore: async () => returned as unknown as string } };
+    await expect(probeCrossRunControlDenial(a, vacant)).rejects.toThrow("returned no entry content");
+    // The same pair with the owner's genuine read produces both entries.
+    expect(await probeCrossRunControlDenial(a, b)).toHaveLength(2);
+  });
+
 test("the peer-CHECKOUT read slot: denied to the peer, read by the owner, bound to the operation's read receipt", async () => {
   const { crossRunDenialDigest, crossRunGrantDigest } = await import("../src/boundary/bootstrap-probe.ts");
   const root = freshWorkRoot("peer-checkout-read");
@@ -286,7 +297,7 @@ test("the peer-CHECKOUT read slot: denied to the peer, read by the owner, bound 
 });
 
 test("a trusted bootstrap observation is the only source of the control results and of the launcher-hashed control observation", async () => {
-  const { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, trustedObservationError, verifyBootstrapObservation,
+  const { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, trustedObservationError, verifyBootstrapObservation,
     verifyTrustedBootstrapObservation, TRUSTED_BOOTSTRAP_FORMAT } = await import("../src/boundary/bootstrap-probe.ts");
   const { evidenceDigest } = await import("@afw/schemas");
   const r = launchFixture("trusted-observation", boundaryConfigOf(workspaceWriteGrant(), "worker", freshWorkRoot("checkout")));
@@ -314,9 +325,27 @@ test("a trusted bootstrap observation is the only source of the control results 
     observer: "S-1-5-21-4-4-4-900", worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
     observerAuthority: { workerIdentity: "afw-supervisor", grantDigest: sha("7") }, stages: { probe: stage(11, false), harness: stage(12, true) } };
   const raw = { source: "os-observer", configDigest: trusted.configDigest, challenge: d.challenge, sessionId: d.profile.sessionId, profileDir: d.profile.directory,
-    loadedComponents: [{ name: "harness", revision: "1" }], probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+    loadedComponents: (expectedLoadedComponents(d) ?? []).map((name) => ({ name, revision: name === "codex" ? d.executableRevision : sha("9") })),
+    probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
     trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
   expect(() => verifyTrustedBootstrapObservation(raw, d)).not.toThrow();
+  // RR8-M1: the loaded components are EXACTLY the profile's framework components plus the pinned harness.
+  expect(expectedLoadedComponents(d)).toEqual(["afw-probe", "bun", "afw-hook:deny-outside-worktree", "codex"]);
+  const components = raw.loadedComponents;
+  for (const [change, reason] of [
+    [[], "afw-probe was not loaded"],
+    [components.filter((c) => c.name !== "bun"), "bun was not loaded"],
+    [components.filter((c) => c.name !== "codex"), "codex was not loaded"],
+    [[...components, { name: "an-extra-plugin", revision: sha("8") }], "an-extra-plugin is not in the expected set"],
+    [[...components, components[2]!], "listed twice"],
+    [components.map((c) => c.name === "codex" ? { ...c, revision: sha("7") } : c), "not the pinned revision"],
+    [components.map((c) => c.name === "bun" ? { ...c, revision: "unknown" } : c), "no known revision"],
+  ] as const) {
+    expect(() => verifyTrustedBootstrapObservation({ ...raw, loadedComponents: change }, d)).toThrow(reason);
+  }
+  // A profile that carries no expected set is refused (fail closed).
+  const { components: _dropped, ...bareProfile } = d.profile;
+  expect(() => verifyTrustedBootstrapObservation(raw, { ...d, profile: bareProfile } as typeof d)).toThrow();
   // The canonical kind and the honest performer are accepted; the launcher-bound provenance is their derivation.
   const canonical = { ...trusted, stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!,
     kind: "protocol-handshake", denialPerformer: "probe-program" as const } } } };

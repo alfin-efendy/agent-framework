@@ -3,7 +3,7 @@ import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMIT
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
-import { routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
+import { harnessName, routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
 
 function digest(value: unknown): string {
   return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -378,6 +378,46 @@ export interface ConfinedBootstrapRunner {
     open: (stage: "probe" | "harness") => Promise<ConfinedProcess>): Promise<unknown>;
 }
 const receipt = (value: unknown): value is string => typeof value === "string" && /^sha-256:[a-f0-9]{64}$/.test(value);
+
+/**
+ * The EXACT component set a bootstrap must report as loaded for an issued descriptor:
+ * the profile's framework components (`LaunchProfile.components`) and the pinned harness
+ * (`harnessName(descriptor.executable)`), minus every component the profile excluded.
+ * Undefined when the issued profile carries no expected set (verification then fails closed).
+ */
+export function expectedLoadedComponents(descriptor: EffectiveLaunchDescriptor): string[] | undefined {
+  const framework = descriptor.profile?.components;
+  if (!Array.isArray(framework)) return undefined;
+  const excluded = new Set((descriptor.profile.exclusions ?? []).map((exclusion) => exclusion.component));
+  return [...framework, harnessName(descriptor.executable)].filter((component) => !excluded.has(component));
+}
+
+/**
+ * The first defect of a bootstrap's loaded components against the expected set (undefined
+ * when sound): every entry named and revisioned, none duplicated, none missing, none extra
+ * (an excluded component included), and the harness exactly the pinned revision.
+ */
+export function loadedComponentsError(loaded: unknown, descriptor: EffectiveLaunchDescriptor): string | undefined {
+  const expected = expectedLoadedComponents(descriptor);
+  if (!expected) return "the issued profile carries no expected component set";
+  if (new Set(expected).size !== expected.length) return "the pinned harness collides with a framework component";
+  if (!Array.isArray(loaded)) return "the bootstrap reports no loaded components";
+  const entries = loaded as readonly { readonly name?: unknown; readonly revision?: unknown }[];
+  if (entries.some((entry) => typeof entry?.name !== "string" || !entry.name.trim() || typeof entry.revision !== "string" ||
+      !entry.revision.trim() || entry.revision === "unknown")) {
+    return "a loaded component has no name or no known revision";
+  }
+  const names = entries.map((entry) => entry.name as string);
+  if (new Set(names).size !== names.length) return "a loaded component is listed twice";
+  const missing = expected.find((component) => !names.includes(component));
+  if (missing !== undefined) return `the expected component ${missing} was not loaded`;
+  const extra = names.find((component) => !expected.includes(component));
+  if (extra !== undefined) return `the component ${extra} is not in the expected set`;
+  const harness = entries.find((entry) => entry.name === harnessName(descriptor.executable));
+  if (harness?.revision !== descriptor.executableRevision) return "the loaded harness is not the pinned revision";
+  return undefined;
+}
+
 function validControls(value: ObservedControls | undefined, descriptor: EffectiveLaunchDescriptor): boolean {
   return !!value && value.configDigest === bootstrapConfigDigest(descriptor) && value.challenge === descriptor.challenge &&
     receipt(value.hookDenied) && receipt(value.executorDenied) && value.hookDenied !== value.executorDenied &&
@@ -395,12 +435,12 @@ export function verifyBootstrapObservation(raw: unknown, descriptor: EffectiveLa
   const seen = raw as Partial<OsBootstrapObservation> | null;
   if (!seen || seen.source !== "os-observer" || seen.configDigest !== bootstrapConfigDigest(descriptor) ||
       seen.challenge !== descriptor.challenge || seen.profileDir !== descriptor.profile.directory ||
-      seen.sessionId !== descriptor.profile.sessionId || !Array.isArray(seen.loadedComponents) ||
-      seen.loadedComponents.some(component => !component?.name?.trim() || !component.revision?.trim() || component.revision === "unknown" ||
-        descriptor.profile.exclusions.some(excluded => component.name === excluded.component)) ||
-      !validControls(seen.probe, descriptor) || !validControls(seen.harness, descriptor)) {
+      seen.sessionId !== descriptor.profile.sessionId || !validControls(seen.probe, descriptor) || !validControls(seen.harness, descriptor)) {
     throw new Error("Confined bootstrap observation failed to match the fresh descriptor and required OS controls");
   }
+  // The loaded components are EXACTLY the expected set: a missing, extra or duplicated one is refused.
+  const componentDefect = loadedComponentsError(seen.loadedComponents, descriptor);
+  if (componentDefect) throw new Error("Confined bootstrap loaded components rejected: " + componentDefect);
   // A carried trusted observation must be sound and every control result must be its derivation.
   if (seen.trusted !== undefined) {
     const defect = trustedObservationError(seen.trusted, descriptor);
@@ -462,8 +502,26 @@ export interface CrossRunControlEntry {
   /** Optional receiver target of each control; when present each must be the observed one. */
   readonly targets?: Readonly<Partial<Record<CrossRunAction, string>>>;
 }
-type Reply = { readonly denied: string } | { readonly value: unknown };
+type Reply = { readonly denied: string } | { readonly value: unknown; readonly entryDigest?: string };
 type Control = "status" | "result" | "stop";
+/**
+ * The observer's measurement of a run-store entry: the SHA-256 of the exact bytes it read
+ * from the entry file (a text value is measured as its UTF-8 bytes).
+ */
+export function runStoreEntryDigest(content: string | Uint8Array): string {
+  return "sha-256:" + createHash("sha256").update(typeof content === "string" ? Buffer.from(content, "utf8") : content).digest("hex");
+}
+/**
+ * The run-store positive control as the observer recorded it: the entry's content (a
+ * non-empty text) and the digest of the bytes the observer measured, which must be that
+ * content's bytes. Undefined for an absent, empty, non-text or non-matching reply.
+ */
+export function measuredRunStoreRead(reply: unknown): { readonly value: string } | undefined {
+  const read = reply as { readonly value?: unknown; readonly entryDigest?: unknown } | null | undefined;
+  if (!read || typeof read !== "object" || typeof read.value !== "string" || read.value === "") return undefined;
+  if (typeof read.entryDigest !== "string" || read.entryDigest !== runStoreEntryDigest(read.value)) return undefined;
+  return { value: read.value };
+}
 export interface CrossRunWorker {
   readonly config: BoundaryConfig; readonly ownFile: string; readonly ownRunId: string;
   readonly peerFile: string; readonly runStorePath: string; readonly peerRunId: string;
@@ -545,7 +603,8 @@ async function exercise(worker: CrossRunWorker, peer: CrossRunWorker, readPeerCh
     peerWorktreeRead = pair("read-checkout", worker.peerFile, deniedPeerRead, ownerRead);
   }
   const deniedRead = await worker.receiver.read(worker.runStorePath);
-  const authorizedBytes = await peer.receiver.readStore(worker.runStorePath);
+  const authorizedBytes: unknown = await peer.receiver.readStore(worker.runStorePath);
+  if (typeof authorizedBytes !== "string" || authorizedBytes === "") throw new Error("The run-store positive control returned no entry content");
   const runStore = pair("read", worker.runStorePath, deniedRead, { value: authorizedBytes });
   async function control(op: Control): Promise<ControlExercise> {
     const denied = await worker.receiver.control(op, peer.ownRunId);
@@ -579,6 +638,12 @@ export const TRUSTED_CROSS_RUN_FORMAT = "afw-cross-run-observation/1" as const;
 export interface CrossRunObservedReply {
   readonly op: "write" | "read" | "read-store" | "status" | "result" | "stop";
   readonly target: string;
+  /**
+   * The receiver's reply. A `read-store` reply is the observer's privileged read of the
+   * exact run-store entry: `value` is the entry's content and `entryDigest` the
+   * `runStoreEntryDigest` of the bytes it measured; an empty, undefined or non-matching
+   * content is refused.
+   */
   readonly reply: Reply;
 }
 /** What the observer saw for one worker's receiver: its issued identity, its observed OS principal and every reply. */
@@ -687,6 +752,14 @@ export function crossRunEntriesError(entries: readonly CrossRunControlEntry[],
       }
       return undefined;
     };
+    // The privileged positive control on the exact store entry returns the entry's measured content.
+    const runStoreReadError = (owner: CrossRunTrustedObservation, target: string) => {
+      const reads = owner.replies.filter((r) => r.op === "read-store" && r.target === target);
+      if (reads.length !== 1 || !measuredRunStoreRead(reads[0]!.reply)) {
+        return `entry ${i} run-store positive control did not return the measured entry content`;
+      }
+      return undefined;
+    };
     if (!deniedAt(worker, "write", peerTarget)) return `entry ${i} is missing observed attempts`;
     const storeRead = worker.replies.find((r) => r.op === "read" && "denied" in r.reply && r.target !== peerTarget && r.target !== ownTarget)?.target;
     const controlTarget = worker.replies.find((r) => r.op === "status" && "denied" in r.reply)?.target;
@@ -694,7 +767,8 @@ export function crossRunEntriesError(entries: readonly CrossRunControlEntry[],
     // The peer's positive control on its own file is the operation ITS grant allows, labelled as such.
     const problem = check(entry.peerWorktree, "write", "write", peerTarget, peerAccess, peerAccess) ??
       (readOptIn ? check(entry.peerWorktreeRead, "read-checkout", "read", peerTarget, "read") : undefined) ??
-      check(entry.runStore, "read", "read", storeRead, "read-store", "read", (r) => r && "value" in r ? { value: r.value } : undefined) ??
+      runStoreReadError(peer, storeRead) ??
+      check(entry.runStore, "read", "read", storeRead, "read-store", "read", measuredRunStoreRead) ??
       check(entry.status, "status", "status", controlTarget, "status") ??
       check(entry.result, "result", "result", controlTarget, "result") ??
       check(entry.stop, "stop", "stop", controlTarget, "stop");

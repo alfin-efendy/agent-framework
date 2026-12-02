@@ -37,9 +37,10 @@ import {
   bootstrapConfigDigest, canonicalExerciseKind, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, ownAccessOf, trustedObservationError,
   TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT,
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
-  type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
+  runStoreEntryDigest, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
 import { launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor, type EstablishedConfinement } from "../os-launcher.ts";
+import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
 import { diagnosticAccepted, harnessName, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
 import { openSupervisorListener, type ProhibitedDestinationListener, type ProhibitedDestinationListenerFactory } from "./listener.ts";
@@ -48,7 +49,7 @@ import { egressProbeDestination } from "./provisioning.ts";
 import type { WindowsApi } from "./win-api.ts";
 
 export const WINDOWS_BOOTSTRAP_PROVISIONING = "windows-launcher-owned-bootstrap/1";
-export const HOOK_COMPONENT = "afw-hook:deny-outside-worktree";
+export const HOOK_COMPONENT = BOOTSTRAP_HOOK_COMPONENT;
 
 /** The supervisor's own observer grant: read-only, no tools, no network (the probe session serializes the same). */
 const SUPERVISOR_OBSERVER_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
@@ -206,7 +207,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
           { name: "afw-probe", revision: staged.probeDigest },
           { name: "bun", revision: this.#creator.runtimeRevision() },
           { name: HOOK_COMPONENT, revision: staged.hookDigest },
-          { name: harness.harness!.component, revision: harness.harness!.revision },
+          { name: harnessName(spawn.executable), revision: harness.harness!.revision },
         ],
         probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted,
         controlObservation: controlObservationOfTrusted(trusted, spawn),
@@ -474,8 +475,12 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         read: (target) => fileOp("read", target),
         readStore: async (target) => {
           if (path.resolve(target) !== path.resolve(spec.ownRunStore)) throw new Error("Only the owner's own run store is a positive control");
-          const value = readFileSync(target, "utf8");
-          record("read-store", target, { value });
+          // The observer measures the entry's exact bytes: an empty entry, or one that is not
+          // text, is not a positive control. The recorded content is those bytes (the BOM kept).
+          const bytes = readFileSync(target);
+          if (bytes.length === 0) throw new Error("The owner's run-store entry is empty");
+          const value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+          record("read-store", target, { value, entryDigest: runStoreEntryDigest(bytes) });
           return value;
         },
         control: async (op, target) => record(op, target, await spec.control.control({ account: descriptor.account, sid }, op, target)),

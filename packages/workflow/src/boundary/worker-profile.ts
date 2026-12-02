@@ -157,9 +157,25 @@ export function verifyWorkerProfile(
   };
 }
 
+/** The installed hook component the confined bootstrap stages into every worker home. */
+export const BOOTSTRAP_HOOK_COMPONENT = "afw-hook:deny-outside-worktree";
+/**
+ * The framework's own components every confined bootstrap loads into the worker: the
+ * staged probe program, the runtime it runs under and the installed hook. With the pinned
+ * harness (from the issued descriptor) they are the EXACT loaded set a bootstrap
+ * observation must report.
+ */
+export const BOOTSTRAP_COMPONENTS: readonly string[] = Object.freeze(["afw-probe", "bun", BOOTSTRAP_HOOK_COMPONENT]);
+
 export interface LaunchProfile extends VerifiedWorkerProfile {
   readonly directory: string;
   readonly environment: Readonly<Record<string, string> & { HOME: string }>;
+  /**
+   * The framework components this worker's bootstrap must load: `BOOTSTRAP_COMPONENTS`
+   * minus any the profile excluded. A descriptor whose profile lacks it carries no expected
+   * set, and a bootstrap observation against it is refused.
+   */
+  readonly components: readonly string[];
 }
 
 /** Create a fresh home. The confined creator supplies only these harness config
@@ -177,5 +193,8 @@ export function createWorkerProfile(directory: string, workerId: string, challen
     HERMES_HOME: path.join(directory, "hermes"),
   };
   for (const dir of new Set(Object.values(homes))) if (dir !== directory) mkdirSync(dir, { mode: 0o700 });
-  return { ...verifyWorkerProfile(workerId, inherited, { sessionSeed: challenge }), directory, environment: Object.freeze(homes) };
+  const verified = verifyWorkerProfile(workerId, inherited, { sessionSeed: challenge });
+  const excluded = new Set(verified.exclusions.map((exclusion) => exclusion.component));
+  return { ...verified, directory, environment: Object.freeze(homes),
+    components: Object.freeze(BOOTSTRAP_COMPONENTS.filter((component) => !excluded.has(component))) };
 }

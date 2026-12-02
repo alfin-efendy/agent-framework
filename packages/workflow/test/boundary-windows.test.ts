@@ -23,11 +23,11 @@ import capabilityFixture from "../../schemas/test-fixtures/capability-record/goo
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
   bindLauncherCrossRunObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE,
-  OsBoundaryLauncher, probeRunController,
+  OsBoundaryLauncher, probeRunController, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
 import {
-  controlObservationOfTrusted, controlsFromTrusted, crossRunControlDigest, crossRunEntriesError, crossRunOwnReadDigest, crossRunOwnWriteDigest,
+  controlObservationOfTrusted, controlsFromTrusted, crossRunControlDigest, crossRunEntriesError, expectedLoadedComponents, runStoreEntryDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest,
   probeCrossRunControlDenial, trustedObservationError,
   verifyBootstrapObservation, verifyTrustedBootstrapObservation,
   type CrossRunTrustedObservation,
@@ -72,7 +72,8 @@ interface Rig {
   listener?: FakeListener;
 }
 
-function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[] } = {}): Rig {
+function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[];
+  verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"] } = {}): Rig {
   const root = suiteRoot("win-backend-");
   for (const dir of ["worktrees", "runs", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
   const api = new FakeWindowsApi();
@@ -105,7 +106,8 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
   const fence = new JobObjectFenceObserver(api, creator, applier, { quiesceTimeoutMs: 100 });
   const pool = offlinePool(accounts, root, (account) => api.accounts.get(account)!);
   const identity = revokingIdentitySource(pool, (id) => creator.releaseWorker(id));
-  const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence });
+  const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence,
+    ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}) });
   installConfinedChildCreator(launcher, creator);
   const r: Rig = { root, api, applier, brokers, creator, runner, fence, launcher, sids, pool, identity };
   Object.defineProperty(r, "listener", { get: () => holder.listener });
@@ -820,6 +822,64 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     await Promise.all(workers.map((worker) => worker.close()));
   });
 
+  // XC11-m2: the privileged positive control on the exact peer registry entry returns the
+  // entry's content as the observer measured it; an undefined, empty or other content never seals.
+  test("the run-store positive control carries the measured entry content; an undefined, empty or other content never seals", async () => {
+    const r = rig();
+    const { a, b, workers, entries, observations } = await pair(r, ["xc11-left", "xc11-right"], [workspaceWriteGrant(), readOnlyGrant()]);
+    // The observer measured the exact bytes of each owner's own registry entry at the privileged read.
+    for (const [i, owner] of [[0, a], [1, b]] as const) {
+      const entry = runRegistryEntryPath(r.root, owner.spawn.assignment.runId);
+      const reads = observations[i].replies.filter((reply) => reply.op === "read-store");
+      expect(reads.map((reply) => reply.target)).toEqual([entry]);
+      expect(reads[0]!.reply).toEqual({ value: readFileSync(entry, "utf8"), entryDigest: runStoreEntryDigest(readFileSync(entry)) });
+    }
+    // Worker 0's run-store denial is sealed by its peer's read-store reply; each substitution
+    // recomputes the entry's positive control over the substituted value, so only the
+    // measured-content guard can refuse it.
+    const storeTarget = runRegistryEntryPath(r.root, b.spawn.assignment.runId);
+    const actual = observations[1].replies.find((reply) => reply.op === "read-store")!.reply as { value: string; entryDigest: string };
+    const substituted = (reply: Record<string, unknown>, extra = false) => {
+      const replies = extra ? [...observations[1].replies, { op: "read-store" as const, target: storeTarget, reply }]
+        : observations[1].replies.map((seen) => seen.op === "read-store" ? { ...seen, reply } : seen);
+      const changed = [observations[0], { ...observations[1], replies }] as unknown as typeof observations;
+      const recomputed = extra ? entries : [{ ...entries[0]!, runStore: { ...entries[0]!.runStore,
+        positiveControl: crossRunControlDigest(observations[1].workerIdentity, "read", storeTarget, { value: reply.value }) } }, entries[1]!];
+      return { changed, recomputed };
+    };
+    const refusals: readonly [string, Record<string, unknown>, boolean?][] = [
+      ["an undefined value", { value: undefined, entryDigest: actual.entryDigest }],
+      ["an empty value", { value: "", entryDigest: runStoreEntryDigest("") }],
+      ["other content than the measured entry", { value: "other content", entryDigest: actual.entryDigest }],
+      ["the content without the observer's measurement", { value: actual.value }],
+      ["a non-text value", { value: { runId: b.spawn.assignment.runId }, entryDigest: actual.entryDigest }],
+      ["a second, contradicting read of the same entry", { value: "other content", entryDigest: runStoreEntryDigest("other content") }, true],
+    ];
+    for (const [name, reply, extra] of refusals) {
+      const { changed, recomputed } = substituted(reply, extra);
+      expect(crossRunEntriesError(recomputed, changed), name).toContain("run-store positive control did not return the measured entry content");
+      expect(() => bindLauncherCrossRunObservations([a, b], recomputed, changed), name).toThrow("run-store positive control did not return the measured entry content");
+    }
+    // The genuine measurement seals.
+    expect(crossRunEntriesError(entries, observations)).toBeUndefined();
+    expect(bindLauncherCrossRunObservations([a, b], entries, observations).receiptBodies).toBeDefined();
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+
+  test("the observer refuses an empty run-store entry and a non-text one (never a positive control)", async () => {
+    for (const [name, bytes] of [["empty", Buffer.alloc(0)], ["non-text", Buffer.from([0xc3, 0x28, 0xff])]] as const) {
+      const r = rig();
+      const run = r.runner.crossRunWorker.bind(r.runner);
+      // The owner's own registry entry is rewritten just before the receivers exercise it.
+      const created: WindowsCrossRunWorker[] = [];
+      r.runner.crossRunWorker = async (spec) => { const worker = await run(spec); created.push(worker); writeFileSync(spec.ownRunStore, bytes); return worker; };
+      try {
+        await expect(pair(r, ["xc11-" + name + "-left", "xc11-" + name + "-right"], [workspaceWriteGrant(), workspaceWriteGrant()]), name)
+          .rejects.toThrow(name === "empty" ? "run-store entry is empty" : /encoded|invalid|decode/i);
+      } finally { await Promise.all(created.map((worker) => worker.close())); }
+    }
+  });
+
   test("a substituted observer authority on one worker's receipts is refused by the launcher seal", async () => {
     const r = rig();
     const run = r.runner.runConfinedBootstrap.bind(r.runner);
@@ -964,6 +1024,56 @@ describe("the observer drives the process-exit and http channels and records the
       if (!outcome.established) expect(outcome.reason).toContain(reason);
     }
   });
+});
+
+// RR8-M1: a bootstrap must report EXACTLY the expected loaded components (the profile's
+// framework components plus the pinned harness), on the protocol-handshake branch and on
+// the harness-turn branch of the real launcher.
+describe("the loaded components are exactly the expected set on both launcher branches", () => {
+  type Edit = (components: readonly { name: string; revision: string }[]) => { name: string; revision: string }[];
+  const removals: readonly [string, Edit][] = [
+    ["an empty list", () => []],
+    ["the runtime removed", (c) => c.filter((entry) => entry.name !== "bun")],
+    ["the harness removed", (c) => c.filter((entry) => entry.name !== "codex")],
+    ["an extra component", (c) => [...c, { name: "an-extra-plugin", revision: evidenceDigest("extra") }]],
+    ["a duplicated component", (c) => [...c, c[0]!]],
+  ];
+  /** A runner wrapper that edits the loaded components, and optionally relabels the stage as a verified harness turn. */
+  function wrap(r: Rig, edit: Edit | undefined, turn: boolean) {
+    const run = r.runner.runConfinedBootstrap.bind(r.runner);
+    r.runner.runConfinedBootstrap = async (...args) => {
+      const raw = await run(...args);
+      const h = raw.trusted!.stages.harness.harness! as unknown as Record<string, unknown>;
+      if (turn) { Object.assign(h, { kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: h.pid }); delete h.limitation; }
+      return edit ? { ...raw, loadedComponents: edit(raw.loadedComponents) } : raw;
+    };
+  }
+  const turnVerifier = (raw: unknown) => raw as VerifiedHarnessTurnBootstrap;
+
+  test("the full expected set establishes on both branches", async () => {
+    const handshake = rig();
+    const outcome = await handshake.launcher.establish(request(handshake, "components-full"));
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(outcome.receipts.loadedComponents.map((c) => c.name)).toEqual(expectedLoadedComponents(outcome.spawn) ?? ["no expected set"]);
+    expect(outcome.spawn.profile.components).toEqual(["afw-probe", "bun", "afw-hook:deny-outside-worktree"]);
+    expect(outcome.receipts.loadedComponents.find((c) => c.name === "codex")?.revision).toBe(outcome.spawn.executableRevision);
+    const turned = rig({ verifyHarnessTurnBootstrap: turnVerifier });
+    wrap(turned, undefined, true);
+    const turn = await turned.launcher.establish(request(turned, "components-turn-full"));
+    if (!turn.established) throw new Error(turn.reason);
+    expect(turn.receipts.harnessStage).toMatchObject({ kind: "harness-turn", denialPerformer: "harness-worker" }); // the turn branch was taken
+  });
+
+  for (const [name, edit] of removals) {
+    test.each([["protocol-handshake", false], ["harness-turn", true]] as const)(`${name} is refused on the %s branch`, async (branch, turn) => {
+      const r = rig(turn ? { verifyHarnessTurnBootstrap: turnVerifier } : {});
+      wrap(r, edit, turn);
+      const outcome = await r.launcher.establish(request(r, "components-" + branch + "-" + ++unique));
+      expect(outcome).toMatchObject({ established: false, state: "failed" });
+      if (!outcome.established) expect(outcome.reason).toMatch(/component/i);
+      expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+    });
+  }
 });
 
 describe("the production construction always supplies every backend", () => {
