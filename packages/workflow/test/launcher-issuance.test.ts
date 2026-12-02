@@ -7,7 +7,8 @@
 // the genuine handoff verifies; a route or assignment substitution with a re-digested
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { dlopen } from "bun:ffi";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
@@ -16,12 +17,14 @@ import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
 import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
   type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
-  type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
+  type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type RunStoreAccessTargets, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   crossRunControlDigest, crossRunDenialDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT,
   type CrossRunTrustedObservation, type CrossRunWorker,
   type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
 import { harnessName, routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
+import { FILE_ACCESS } from "../src/boundary/windows/win-api.ts";
 import { registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
@@ -34,13 +37,70 @@ import {
 import { offlinePool, launchFixture } from "./_boundary-doubles.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 
-const freshDir = (label: string) => mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", label));
+function freshDir(label: string) {
+  const suites = path.join(resolveWorkRoot().workRoot, "suites");
+  mkdirSync(suites, { recursive: true });
+  return mkdtempSync(path.join(suites, label));
+}
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 const configOf = (account: string): BoundaryConfig =>
   ({ grant: workspaceWriteGrant(), workerAccount: account, worktreePath: freshDir("issuance-checkout"), brokerEndpoint: "127.0.0.1:52001", jobObject: account });
 const primaryRoute = "app-server";
 const otherRoute = "pi --mode rpc";
 const launchRoute = (route = primaryRoute) => ({ route, executable: route === otherRoute ? "pi" : "codex" });
+
+type RegistryFixture = "honest" | "missing-deny" | "extra-owner-grant" | "wrong-owner-grant" | "readable-peer";
+let linuxAcl: ReturnType<typeof linuxAclWriter> | undefined;
+function linuxAclWriter() {
+  return dlopen("libc.so.6", { setxattr: { args: ["ptr", "ptr", "ptr", "u64", "i32"], returns: "i32" } }).symbols;
+}
+
+function writeFixtureAcl(directory: string, kind: "access" | "default", users: readonly number[], other = 0) {
+  const entries = [[1, 7, -1], ...users.map(uid => [2, 5, uid]), [4, 0, -1], [16, users.length ? 5 : 0, -1], [32, other, -1]];
+  const acl = Buffer.alloc(4 + entries.length * 8);
+  acl.writeUInt32LE(2);
+  for (const [[tag, permission, id], offset] of entries.map((entry, i) => [entry, 4 + i * 8] as const)) {
+    acl.writeUInt16LE(tag!, offset);
+    acl.writeUInt16LE(permission!, offset + 2);
+    acl.writeUInt32LE(id! >>> 0, offset + 4);
+  }
+  const api = linuxAcl ??= linuxAclWriter();
+  if (api.setxattr(Buffer.from(directory + "\0"), Buffer.from("system.posix_acl_" + kind + "\0"), acl, acl.length, 0) !== 0) {
+    throw new Error("Could not set the fixture directory ACL");
+  }
+}
+
+function prepareRegistry(d: EffectiveLaunchDescriptor, variant: RegistryFixture) {
+  const root = d.registryDirectory;
+  const owner = path.join(root, d.assignment.runId);
+  const peer = path.join(root, "other-run");
+  if (process.platform === "win32") {
+    const api = windowsApi();
+    const different = "S-1-5-21-0-0-0-1999";
+    mkdirSync(root, { recursive: true });
+    if (variant !== "missing-deny") api.setFileAce(root, d.principal, false, FILE_ACCESS.ALL);
+    else api.setFileAce(root, "S-1-1-0", true, FILE_ACCESS.READ_EXECUTE);
+    mkdirSync(owner, { recursive: true });
+    api.setFileAce(owner, variant === "wrong-owner-grant" ? different : d.principal, true, FILE_ACCESS.READ_EXECUTE);
+    if (variant === "extra-owner-grant") api.setFileAce(owner, different, true, FILE_ACCESS.READ_EXECUTE);
+    if (variant === "readable-peer") {
+      mkdirSync(peer, { recursive: true });
+      api.setFileAce(peer, d.principal, true, FILE_ACCESS.READ_EXECUTE);
+    }
+  } else {
+    const uid = Number(d.principal);
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    chmodSync(root, variant === "missing-deny" ? 0o705 : 0o700);
+    writeFixtureAcl(root, "default", [], variant === "missing-deny" ? 5 : 0);
+    mkdirSync(owner, { recursive: true });
+    writeFixtureAcl(owner, "access", variant === "wrong-owner-grant" ? [100001] :
+      variant === "extra-owner-grant" ? [100001, uid] : [uid]);
+    if (variant === "readable-peer") {
+      mkdirSync(peer, { recursive: true });
+      writeFixtureAcl(peer, "access", [uid]);
+    }
+  }
+}
 
 /** The privileged bootstrap test runner derives controls from the same stage facts as production. */
 const bootstrapRunner = {
@@ -89,11 +149,13 @@ const RUN = randomUUID().slice(0, 8);
 let unique = 0;
 function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?: boolean; busy?: () => boolean;
   rights?: (descriptor: EffectiveLaunchDescriptor) => unknown;
-  measure?: false | ((measurement: Record<string, unknown>) => Record<string, unknown>);
+  measure?: false | ((measurement: Record<string, unknown>, targets: RunStoreAccessTargets) => Record<string, unknown>);
+  registry?: RegistryFixture;
   receivers?: ReadonlyMap<EffectiveLaunchDescriptor, number>;
       runner?: ConfinedBootstrapRunner; verifyHarnessTurnBootstrap?: NonNullable<OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]> } = {}): OsBoundaryLauncher {
   const tag = ++unique;
   const applied = new WeakSet<EffectiveLaunchDescriptor>();
+  const prepared = new WeakSet<EffectiveLaunchDescriptor>();
   const applier = {
     provisioning: "issuance-test-applier",
     applyBeforeLaunch(d: EffectiveLaunchDescriptor) { if (!options.idle) applied.add(d); },
@@ -103,23 +165,33 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
     },
   };
   const launcher = new OsBoundaryLauncher({
-    platform: "win32", identitySource: offlinePool(Array.from({ length: accounts }, (_, i) => `afw-issue-${tag}-${i}`)),
+    platform: "win32", identitySource: offlinePool(Array.from({ length: accounts }, (_, i) => `afw-issue-${tag}-${i}`),
+      undefined, account => {
+        const uid = 200000 + Number(account.split("-").at(-1)) + 8 * tag;
+        return process.platform === "win32" ? "S-1-5-21-0-0-0-" + uid : String(uid);
+      }),
     applier, bootstrapRunner: options.runner ?? bootstrapRunner,
     ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}),
     fenceObserver: { provisioning: "issuance-test-observer", observe: () => undefined },
   });
   installConfinedChildCreator(launcher, {
     async open() { return process_; },
-    async bootstrap(d) { applier.applyBeforeLaunch(d); return process_; },
+    async bootstrap(d) {
+      if (!prepared.has(d)) { prepareRegistry(d, options.registry ?? "honest"); prepared.add(d); }
+      applier.applyBeforeLaunch(d);
+      return process_;
+    },
     async finishBootstrap(d) {
       if (options.idleAfterBootstrap) applier.revokeAfterRelease(d);
       return true;
     },
     ...(options.measure === false ? {} : {
-      measureRunStoreAccess(d: EffectiveLaunchDescriptor) {
+      measureRunStoreAccess(d: EffectiveLaunchDescriptor, targets: RunStoreAccessTargets) {
+        const peers = readdirSync(d.registryDirectory, { withFileTypes: true })
+          .filter(entry => entry.isDirectory() && entry.name !== d.assignment.runId);
         const measured = { principal: d.principal, ownerGrantPrincipal: d.principal, subtreeDeny: true,
-          rootAccess: "none", peerAccess: "none", peersChecked: 1, ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" } as const;
-        return (typeof options.measure === "function" ? options.measure(measured) : measured) as typeof measured;
+          rootAccess: "none", peerAccess: "none", peersChecked: Math.max(1, peers.length), ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" } as const;
+        return (typeof options.measure === "function" ? options.measure(measured, targets) : measured) as typeof measured;
       },
     }),
     verifyControlReceiver(d, pid) {
@@ -167,6 +239,45 @@ describe("launcher issuance regressions", () => {
       ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" });
     expect(launcher.releaseUnopened(honest)).toBe(true);
   });
+  test.each([[0, 2], [2, 1]])("XC15-m3 refuses %s real peers reported as %s and issues with the measured census",
+    async (peerCount, reported) => {
+      const registryScope = freshDir("issuance-peer-count");
+      const runs = path.join(registryScope, "runs");
+      mkdirSync(runs, { mode: 0o700 });
+      for (let i = 0; i < peerCount; i++) mkdirSync(path.join(runs, "peer-" + i), { mode: 0o700 });
+      const liar = launcherOf(1, { measure: facts => ({ ...facts, peersChecked: reported }) });
+      const request = { ...fixtureOf(), runRegistryWorkRoot: registryScope };
+      expect(await liar.establish(request)).toMatchObject({ established: false, reason: expect.stringContaining("peer count") });
+      // Use a separate registry so the first attempt's owner is not counted as a peer.
+      const clean = freshDir("issuance-honest-peer-count");
+      const cleanRuns = path.join(clean, "runs");
+      mkdirSync(cleanRuns, { mode: 0o700 });
+      for (let i = 0; i < peerCount; i++) mkdirSync(path.join(cleanRuns, "peer-" + i), { mode: 0o700 });
+      const honest = launcherOf(1);
+      const outcome = await honest.establish({ ...fixtureOf(), runRegistryWorkRoot: clean });
+      if (!outcome.established) throw new Error(outcome.reason);
+      expect(launcherIssuanceOf(outcome)!.issuance.runStoreAccess.peersChecked).toBe(Math.max(1, peerCount));
+      expect(honest.releaseUnopened(outcome)).toBe(true);
+    });
+  test("XC15-m3 refuses one reported sample when a sibling is added beside the existing peer", async () => {
+    const scope = freshDir("issuance-extra-peer");
+    const runs = path.join(scope, "runs");
+    const existing = path.join(runs, "existing-run");
+    mkdirSync(existing, { recursive: true, mode: 0o700 });
+    const launcher = launcherOf(1, { measure(facts, targets) {
+      expect(targets.peerDirectory).toBe(existing);
+      mkdirSync(path.join(runs, ".extra-sibling"));
+      return facts;
+    } });
+    expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope }))
+      .toMatchObject({ established: false, reason: expect.stringContaining("peer count") });
+  });
+  test.each(["missing-deny", "extra-owner-grant", "wrong-owner-grant", "readable-peer"] as const)(
+    "XC15 DACL cross-check refuses an ideal hook with %s", async registry => {
+      const launcher = launcherOf(1, { registry });
+      expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: freshDir("issuance-real-acl") }))
+        .toMatchObject({ established: false, reason: expect.stringContaining("run-store directory permissions") });
+    });
   test("refuses an applied envelope without verified run-store rights", async () => {
     const launcher = launcherOf(2, { rights: () => ({}) });
     const result = await launcher.establish(fixtureOf());
@@ -229,7 +340,8 @@ describe("launcher issuance regressions", () => {
   });
   const fixtureOf = () => {
     const fixture = launchFixture(`issuance-${RUN}-${++unique}`, configOf("regression"));
-    return { ...fixture, ...launchRoute(), assignment: { ...fixture.assignment, runIncarnation: sha(fixture.workerId) } };
+    return { ...fixture, ...launchRoute(), runRegistryWorkRoot: freshDir("issuance-run-store"),
+      assignment: { ...fixture.assignment, runIncarnation: sha(fixture.workerId) } };
   };
   const leaseDirectory = () => path.join(resolveWorkRoot().workRoot, "worker-leases");
   function issuanceFiles(): string[] {
@@ -411,7 +523,8 @@ describe("launcher issuance regressions", () => {
     const launch = (id: string, workerId: string) => {
       const broker = new PerWorkerBrokerEndpoint({ authority: { workerId, stepId: fixture.stepId, runId: fixture.assignment.runId,
         attemptId: fixture.assignment.attemptId, grant: fixture.config.grant }, callbacks: ["result-tool"] }, () => undefined);
-      return launcher.establish({ ...fixture, workerId, broker, config: { ...fixture.config, brokerEndpoint: broker.endpoint },
+      return launcher.establish({ ...fixture, workerId, broker, runRegistryWorkRoot: freshDir("issuance-incarnation-registry"),
+        config: { ...fixture.config, brokerEndpoint: broker.endpoint },
         assignment: { ...fixture.assignment, runIncarnation: sha(id) } });
     };
     const first = await launch("first", fixture.workerId + "-one");
@@ -489,8 +602,13 @@ describe("launcher issuance regressions", () => {
     const receivers = new Map<EffectiveLaunchDescriptor, number>();
     const launcher = launcherOf(2, { receivers });
     const commonDirectory = freshDir("issuance-git-admin");
+    const registryScope = freshDir("issuance-git-registry");
+    const admin = path.join(commonDirectory, "worktrees", "second");
     expect(Bun.spawnSync(["git", "init", "--bare"], { cwd: commonDirectory }).exitCode).toBe(0);
     mkdirSync(path.join(commonDirectory, "objects", "ab"), { recursive: true });
+    mkdirSync(admin, { recursive: true });
+    writeFileSync(path.join(admin, "commondir"), "../..\n");
+    writeFileSync(path.join(admin, "HEAD"), readFileSync(path.join(commonDirectory, "HEAD")));
     const requests = [fixtureOf(), fixtureOf()];
     const workerIds = [requests[0]!.workerId, requests[1]!.workerId] as const;
     const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds };
@@ -504,13 +622,20 @@ describe("launcher issuance regressions", () => {
       osControlAttempt: { ...osControlAttempt, workerIds: [firstRequest.workerId, workerIds[1]] } });
     expect(refused).toMatchObject({ established: false, reason: expect.stringContaining("absent at issuance") });
     unlinkSync(preexisting);
-    const launch = async ({ challenge: _route, ...request }: ReturnType<typeof fixtureOf>) => {
-      writeFileSync(path.join(request.config.worktreePath, ".git"), "gitdir: " + commonDirectory.split(path.sep).join("/") + "\n");
-      const result = await launcher.establish({ ...request, osControlAttempt });
+    const launch = async ({ challenge: _route, ...request }: ReturnType<typeof fixtureOf>, gitDirectory: string) => {
+      const gitfile = "gitdir: " + gitDirectory.split(path.sep).join("/") + "\n";
+      writeFileSync(path.join(request.config.worktreePath, ".git"), gitfile);
+      const result = await launcher.establish({ ...request, osControlAttempt, runRegistryWorkRoot: registryScope });
       if (!result.established) throw new Error(result.reason);
+      const view = launcherIssuanceOf(result)!;
+      expect(readLauncherIssuance(view.issuanceDigest)?.gitAdminLocation).toEqual({
+        commonDirectoryIdentity: controlDirectoryIdentity(commonDirectory), gitfile,
+      });
       return result;
     };
-    const pair = [await launch(requests[0]!), await launch(requests[1]!)] as const;
+    const pair = [await launch(requests[0]!, commonDirectory), await launch(requests[1]!, admin)] as const;
+    const gitfiles = pair.map(worker => path.join(worker.spawn.checkout, ".git"));
+    const originals = gitfiles.map(file => readFileSync(file, "utf8"));
     pair.forEach((worker, i) => {
       expect(worker.spawn.attemptChallenge).toBe(attempt);
       receivers.set(worker.spawn, i + 1);
@@ -534,6 +659,24 @@ describe("launcher issuance regressions", () => {
     }));
     const [first, second] = [observations[0]!, observations[1]!] as const;
     for (const observation of observations) writeFileSync(observation.ownTarget, observation.ownValue);
+    const gitfile = gitfiles[0]!;
+    const original = originals[0]!;
+    try {
+      writeFileSync(gitfile, "gitdir: " + path.relative(pair[0].spawn.checkout, commonDirectory).split(path.sep).join("/") + "\n");
+      expect(() => bindLauncherGitAdminObservations(pair, [first, second])).toThrow("launcher-issued git common directory");
+    } finally { writeFileSync(gitfile, original); }
+    const relocated = commonDirectory + "-relocated";
+    renameSync(commonDirectory, relocated);
+    try {
+      symlinkSync(relocated, commonDirectory, process.platform === "win32" ? "junction" : "dir");
+      try { expect(() => bindLauncherGitAdminObservations(pair, [first, second])).toThrow("launcher-issued git common directory"); }
+      finally { unlinkSync(commonDirectory); }
+      cpSync(relocated, commonDirectory, { recursive: true });
+      expect(() => bindLauncherGitAdminObservations(pair, [first, second])).toThrow("launcher-issued git common directory");
+    } finally {
+      if (existsSync(commonDirectory)) renameSync(commonDirectory, commonDirectory + "-copy");
+      renameSync(relocated, commonDirectory);
+    }
     expect(() => bindLauncherGitAdminObservations(pair, [{ ...first, ownValue: "other-run" }, second])).toThrow("git-admin observations");
     expect(() => bindLauncherGitAdminObservations(pair, [{ ...first, target: path.join(pair[0].spawn.checkout, "denial") }, second])).toThrow("git-admin observations");
     expect(() => bindLauncherGitAdminObservations(pair, [second, first])).toThrow("git-admin observations");
@@ -553,7 +696,7 @@ describe("launcher issuance regressions", () => {
         }),
       });
       expect(() => bindLauncherGitAdminObservations(pair, [retarget(first), retarget(second)])).toThrow("launcher-issued git common directory");
-    } finally { pointAt(commonDirectory); }
+    } finally { gitfiles.forEach((file, i) => writeFileSync(file, originals[i]!)); }
     for (const i of [0, 1] as const) {
       const source = observations[i]!;
       const { trials, ...topLevelOnly } = source;
@@ -609,7 +752,7 @@ describe("launcher issuance regressions", () => {
     const launcher = launcherOf();
     const request = requestOf();
     const workRoot = resolveWorkRoot().workRoot;
-    const registryScope = peerGrant === "read-only" ? path.join(workRoot, "suites", "issuance-" + RUN) : workRoot;
+    const registryScope = freshDir("issuance-pair-registry");
     const osOnly = exercise === "OS control";
     const workerIds = [`issuance-${RUN}-os-left-${++unique}`, `issuance-${RUN}-os-right-${++unique}`] as const;
     const osControlAttempt = { revision: request.revision, nonce: request.nonce, workerIds };
@@ -888,7 +1031,7 @@ async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttem
   });
   const outcome = await launcher.establish({ ...fixture, ...launchRoute(route),
     ...(osControlAttempt ? { osControlAttempt } : { challenge: request.challenge }),
-    ...(runRegistryWorkRoot && { runRegistryWorkRoot }) });
+    runRegistryWorkRoot: runRegistryWorkRoot ?? freshDir("issuance-worker-registry") });
   if (!outcome.established) throw new Error(`establish failed: ${outcome.state}: ${"reason" in outcome ? outcome.reason : ""}`);
   brokers.set(outcome, fixture.broker.broker);
   return outcome;
@@ -1059,7 +1202,7 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     // Workers established WITHOUT the outer challenge carry a null attempt binding.
     const fixture = launchFixture(`issuance-${RUN}-unbound-${++unique}`, configOf("afw-unbound"));
     const { challenge: _drop, ...unboundRequest } = fixture;
-    const unbound = await launcher.establish({ ...unboundRequest, ...launchRoute() });
+    const unbound = await launcher.establish({ ...unboundRequest, ...launchRoute(), runRegistryWorkRoot: freshDir("issuance-unbound-registry") });
     if (!unbound.established) throw new Error("unbound establish failed");
     expect(launcherIssuanceOf(unbound)?.issuance.attemptChallenge).toBeNull();
     const unboundAttempt = attemptOf(request, [workerOf(a, "a"), workerOf(unbound, "b")]);

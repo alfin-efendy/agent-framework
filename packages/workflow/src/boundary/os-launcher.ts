@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { dlopen } from "bun:ffi";
-import { execFileSync } from "node:child_process";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest,
@@ -27,7 +26,9 @@ import { claimWorkerBroker, type BrokerLease } from "./broker-endpoint.ts";
 import { BOOTSTRAP_COMPONENTS, createWorkerProfile, type InheritedConfiguration, type LaunchProfile } from "./worker-profile.ts";
 import { refuseTransport, TransportBoundaryError } from "./refusal.ts";
 import { routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
+import { windowsApi } from "./windows/ffi.ts";
 import { NativeFrame } from "./windows/ffi-guards.ts";
+import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess } from "./windows/win-api.ts";
 
 export const LAUNCHER_REVISION = "afw-os-launcher/2";
 export const CONFINED_CREATION_PREREQUISITE =
@@ -119,7 +120,7 @@ export interface RunStoreAccessTargets {
   readonly registryRoot: string;
   readonly ownerDirectory: string;
   readonly ownerEntry: string;
-  /** Required peer at pair sealing. Inspect every peer run directory or a supervisor-owned, inheriting sibling when none exists. */
+  /** The launcher-selected peer, or its inheriting sibling when there are no peers. Inspect every peer directory. */
   readonly peerDirectory?: string;
 }
 /** The collector's report-ready bootstrap results accompany the verified OS observation. */
@@ -389,7 +390,11 @@ function windowsRelativeOpenApi() {
 }
 let relativeOpenApi: ReturnType<typeof windowsRelativeOpenApi> | undefined;
 function linuxPathApi() {
-  return dlopen("libc.so.6", { openat: { args: ["i32", "ptr", "i32"], returns: "i32" } }).symbols;
+  return dlopen("libc.so.6", {
+    openat: { args: ["i32", "ptr", "i32"], returns: "i32" },
+    listxattr: { args: ["ptr", "ptr", "u64"], returns: "i64" },
+    getxattr: { args: ["ptr", "ptr", "ptr", "u64"], returns: "i64" },
+  }).symbols;
 }
 let linuxApi: ReturnType<typeof linuxPathApi> | undefined;
 
@@ -408,6 +413,7 @@ interface PathInspection {
   readonly parentIdentity?: string;
   readonly bytes?: Buffer;
 }
+type OpenDirectoryVisitor = (directory: string, info: PathInspection) => void;
 
 const identityVolume = (identity: string) => identity.split(":", 2).join(":");
 
@@ -469,7 +475,7 @@ function windowsFileBytes(handle: bigint): Buffer {
   }
 }
 
-function inspectWindowsPath(target: string, read: boolean): PathInspection {
+function inspectWindowsPath(target: string, read: boolean, visit?: OpenDirectoryVisitor): PathInspection {
   windowsLocalPath(target);
   const api = pathApi ??= windowsPathApi();
   const root = path.parse(target).root;
@@ -497,7 +503,9 @@ function inspectWindowsPath(target: string, read: boolean): PathInspection {
     const last = handles.at(-1)!;
     const resolved = windowsFinalPath(last);
     if (read && (info.directory || info.links !== 1 || resolved !== target)) throw new Error("The file is not an exact local control target");
-    return { ...info, path: resolved, ...(parentIdentity && { parentIdentity }), ...(read && { bytes: windowsFileBytes(last) }) };
+    const found = { ...info, path: resolved, ...(parentIdentity && { parentIdentity }), ...(read && { bytes: windowsFileBytes(last) }) };
+    visit?.(resolved, found);
+    return found;
   } finally { for (const handle of handles.reverse()) api.CloseHandle(handle); }
 }
 
@@ -507,7 +515,7 @@ function posixInfo(fd: number): Omit<PathInspection, "path"> {
   return { identity: "posix:" + stat.dev.toString(16) + ":" + stat.ino.toString(16), directory: stat.isDirectory(), links: Number(stat.nlink) };
 }
 
-function inspectLinuxPath(target: string, read: boolean): PathInspection {
+function inspectLinuxPath(target: string, read: boolean, visit?: OpenDirectoryVisitor): PathInspection {
   const api = linuxApi ??= linuxPathApi();
   const flags = 0x200000 /* O_PATH */ | constants.O_NOFOLLOW | (constants.O_NOCTTY ?? 0) | 0x80000 /* O_CLOEXEC */;
   const root = api.openat(-100 /* AT_FDCWD */, Buffer.from("/\0"), flags);
@@ -529,16 +537,115 @@ function inspectLinuxPath(target: string, read: boolean): PathInspection {
     const resolved = readlinkSync(last);
     if (read && (info.directory || info.links !== 1 || resolved !== target || !parentIdentity ||
         identityVolume(parentIdentity) !== identityVolume(info.identity))) throw new Error("The file is not an exact local control target");
-    return { ...info, path: resolved, ...(parentIdentity && { parentIdentity }),
+    const found = { ...info, path: resolved, ...(parentIdentity && { parentIdentity }),
       ...(read && { bytes: readFileSync(last, { flag: constants.O_RDONLY | (constants.O_NOCTTY ?? 0) }) }) };
+    visit?.(last, found);
+    return found;
   } finally { for (const fd of fds.reverse()) closeSync(fd); }
 }
 
-function inspectPath(target: string, read = false): PathInspection {
+function inspectPath(target: string, read = false, visit?: OpenDirectoryVisitor): PathInspection {
   if (!path.isAbsolute(target) || path.normalize(target) !== target || target.includes("\0")) throw new Error("The control target is not already canonical");
-  if (process.platform === "win32") return inspectWindowsPath(target, read);
-  if (process.platform === "linux") return inspectLinuxPath(target, read);
+  if (process.platform === "win32") return inspectWindowsPath(target, read, visit);
+  if (process.platform === "linux") return inspectLinuxPath(target, read, visit);
   throw new Error("Safe control-path identity requires a Windows or Linux host");
+}
+
+/** Read the verified directory while the no-follow walk still holds its handles. */
+function readLocalDirectory<T>(target: string, read: (directory: string, info: PathInspection) => T): T {
+  let result!: T;
+  inspectPath(target, false, (directory, info) => {
+    if (!info.directory || info.path !== target) throw new Error("The run-store directory is not an exact local path");
+    result = read(directory, info);
+  });
+  return result;
+}
+
+function registryPeers(registry: string, owner: string): ReadonlyMap<string, string> {
+  return readLocalDirectory(registry, (directory, root) => {
+    const peers = new Map<string, string>();
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const candidate = path.join(registry, entry.name);
+      if (entry.isSymbolicLink()) throw new Error("The registry contains a redirected entry");
+      if (!entry.isDirectory() || candidate === owner) continue;
+      const found = inspectPath(candidate);
+      if (!found.directory || found.path !== candidate || found.parentIdentity !== root.identity ||
+          identityVolume(found.identity) !== identityVolume(root.identity)) throw new Error("The registry peer is not a local run directory");
+      peers.set(candidate, found.identity);
+    }
+    return peers;
+  });
+}
+
+const broadWindowsPrincipals = new Set(["S-1-1-0", "S-1-5-11", "S-1-5-32-545"]);
+
+function windowsDirectoryPermits(directory: string, role: "root" | "peer" | "owner", principal: string): boolean {
+  const aces = windowsApi().fileAces(directory);
+  const sid = principal.toUpperCase();
+  const applies = (flags: number) => (flags & ACE_INHERIT_ONLY) === 0;
+  if (role === "owner") {
+    const grants = aces.filter(ace => ace.allow && !ace.inherited);
+    return grants.length === 1 && grants[0]!.sid.toUpperCase() === sid && applies(grants[0]!.flags) &&
+      grants[0]!.mask === FILE_ACCESS.READ_EXECUTE;
+  }
+  for (const ace of aces) {
+    if (!applies(ace.flags)) continue;
+    const subject = ace.sid.toUpperCase();
+    if (!ace.allow && subject === sid && (ace.mask & FILE_ACCESS.ALL) === FILE_ACCESS.ALL &&
+        (role === "peer" || (!ace.inherited && (ace.flags & ACE_INHERIT) === ACE_INHERIT && !(ace.flags & 4)))) return true;
+    if (ace.allow && (subject === sid || broadWindowsPrincipals.has(subject)) && grantsAccess(ace.mask)) return false;
+  }
+  return false;
+}
+
+interface PosixAclEntry { readonly tag: number; readonly permissions: number; readonly id: number }
+
+function posixDirectoryAcl(directory: string, kind: "access" | "default"): PosixAclEntry[] | undefined {
+  const api = linuxApi ??= linuxPathApi();
+  const file = Buffer.from(directory + "\0");
+  const attribute = "system.posix_acl_" + kind;
+  const attributes = Buffer.alloc(65536);
+  const names = Number(api.listxattr(file, attributes, attributes.length));
+  if (names < 0) throw new Error("The local directory attributes could not be listed");
+  if (!attributes.toString("utf8", 0, names).split("\0").includes(attribute)) return undefined;
+  const size = Number(api.getxattr(file, Buffer.from(attribute + "\0"), attributes, attributes.length));
+  if (size < 4 || (size - 4) % 8 !== 0 || attributes.readUInt32LE(0) !== 2) throw new Error("The local directory ACL could not be read");
+  const entries: PosixAclEntry[] = [];
+  for (let offset = 4; offset < size; offset += 8) {
+    entries.push({ tag: attributes.readUInt16LE(offset), permissions: attributes.readUInt16LE(offset + 2), id: attributes.readUInt32LE(offset + 4) });
+  }
+  return entries;
+}
+
+function posixAclDenies(entries: PosixAclEntry[], uid: number): boolean {
+  const mask = entries.find(entry => entry.tag === 16)?.permissions ?? 7;
+  const user = entries.find(entry => entry.tag === 2 && entry.id === uid);
+  if (user) return (user.permissions & mask) === 0;
+  return entries.find(entry => entry.tag === 32)?.permissions === 0 &&
+    entries.filter(entry => entry.tag === 4 || entry.tag === 8).every(entry => (entry.permissions & mask) === 0);
+}
+
+function posixDirectoryPermits(directory: string, role: "root" | "peer" | "owner", principal: string): boolean {
+  const uid = Number(principal);
+  const { uid: owner, mode } = statSync(directory);
+  if (!/^[1-9]\d*$/.test(principal) || !Number.isSafeInteger(uid) || uid >= 0xffffffff || uid === owner) return false;
+  const access = posixDirectoryAcl(directory, "access");
+  if (role === "owner") {
+    const users = access?.filter(entry => entry.tag === 2);
+    return users?.length === 1 && users[0]!.id === uid && users[0]!.permissions === 5 &&
+      (access!.find(entry => entry.tag === 16)?.permissions ?? 0) === 5 && (mode & 7) === 0;
+  }
+  const denied = access ? posixAclDenies(access, uid) : (mode & 0o077) === 0;
+  if (role === "peer" || !denied) return denied;
+  const inheritable = posixDirectoryAcl(directory, "default");
+  return !!inheritable && posixAclDenies(inheritable, uid);
+}
+
+function verifiesRegistryPermissions(registry: string, owner: string, peer: string, principal: string, peerIdentity: string): boolean {
+  const permits = process.platform === "win32" ? windowsDirectoryPermits : posixDirectoryPermits;
+  return readLocalDirectory(registry, directory => permits(directory, "root", principal)) &&
+    readLocalDirectory(owner, directory => permits(directory, "owner", principal)) &&
+    readLocalDirectory(peer, (directory, info) => info.identity === peerIdentity && permits(directory, "peer", principal));
 }
 
 export function controlDirectoryIdentity(directory: string): string {
@@ -610,14 +717,40 @@ function containsObservedPath(root: string, target: string): boolean {
   catch { return false; }
 }
 
-function issuedGitCommonDirectory(checkout: string): string | undefined {
+const gitText = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+
+function localGitPath(parent: string, reference: string): string {
+  if (!reference || reference.includes("\0") || (process.platform === "win32" &&
+      (/^[\\/]/.test(reference) || (/^[a-z]:/i.test(reference) && !/^[a-z]:[\\/]/i.test(reference))))) {
+    throw new Error("The Git administrative reference is not a local path");
+  }
+  return path.resolve(parent, reference);
+}
+
+function gitAdminLocationOf(checkout: string, checkoutIdentity: string) {
   try {
-    if (!lstatSync(path.join(checkout, ".git"), { throwIfNoEntry: false })) return undefined;
-    const located = execFileSync("git", ["-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
-    const found = inspectPath(path.normalize(located));
-    if (found.directory) return found.path;
+    const file = inspectPath(path.join(checkout, ".git"), true);
+    if (file.parentIdentity !== checkoutIdentity) return undefined;
+    const gitfile = gitText(file.bytes!);
+    const reference = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(gitfile)?.[1];
+    if (!reference) return undefined;
+    const admin = inspectPath(localGitPath(checkout, reference));
+    if (!admin.directory) return undefined;
+    const common = readLocalDirectory(admin.path, directory => readdirSync(directory).includes("commondir")
+      ? inspectPath(path.join(admin.path, "commondir"), true) : undefined);
+    if (common && common.parentIdentity !== admin.identity) return undefined;
+    const directory = common ? inspectPath(localGitPath(admin.path, gitText(common.bytes!).replace(/\r?\n$/, ""))) : admin;
+    if (directory.directory) return { directory: directory.path, binding: { commonDirectoryIdentity: directory.identity, gitfile } };
   } catch { return undefined; }
+}
+
+function matchesIssuedGitLocation(issued: LauncherIssuance, checkout: string, common: PathInspection): boolean {
+  try {
+    const file = inspectPath(path.join(checkout, ".git"), true);
+    return file.parentIdentity === issued.checkoutIdentity && !!issued.gitAdminLocation &&
+      common.identity === issued.gitAdminLocation.commonDirectoryIdentity &&
+      gitText(file.bytes!) === issued.gitAdminLocation.gitfile;
+  } catch { return false; }
 }
 
 function fileDigest(file: string): string {
@@ -754,9 +887,13 @@ export function bindLauncherGitAdminObservations(
   const checkout = (worker: EstablishedConfinement) => inspectPath(worker.spawn.checkout).path;
   const commonDirectory = first.issuance.gitCommonDirectory;
   const directory = commonDirectory && path.resolve(workRoot, commonDirectory);
+  let common: PathInspection | undefined;
+  try { if (directory) common = inspectPath(directory); } catch { /* A redirected directory cannot be sealed. */ }
   if (!commonDirectory || !directory || commonDirectory !== second.issuance.gitCommonDirectory ||
-      confinements.some(worker => issuedGitCommonDirectory(worker.spawn.checkout) !== directory ||
-        containsObservedPath(checkout(worker), directory))) {
+      !common?.directory || common.path !== directory ||
+      !matchesIssuedGitLocation(first.issuance, a.spawn.checkout, common) ||
+      !matchesIssuedGitLocation(second.issuance, b.spawn.checkout, common) ||
+      confinements.some(worker => containsObservedPath(worker.spawn.checkout, directory))) {
     throw new Error("Git-admin observations need the shared launcher-issued git common directory outside both checkouts");
   }
   const observer = a.receipts.trusted!.observerAuthority;
@@ -1094,16 +1231,39 @@ export class OsBoundaryLauncher {
 
   #measureRunStoreAccess(descriptor: EffectiveLaunchDescriptor, workRoot: string, peerDirectory?: string): RunStoreAccessMeasurement {
     const ownerDirectory = path.resolve(workRoot, descriptor.runDirectory);
-    if (peerDirectory && (path.dirname(peerDirectory) !== descriptor.registryDirectory || peerDirectory === ownerDirectory)) {
-      throw new Error("Effective run-store access requires the peer directory under the issued registry root");
+    const registry = descriptor.registryDirectory;
+    let sibling: string | undefined;
+    try {
+      let peers = registryPeers(registry, ownerDirectory);
+      if (peerDirectory !== undefined && !peers.has(peerDirectory)) {
+        throw new Error("Effective run-store access requires the peer directory under the issued registry root");
+      }
+      if (peers.size === 0) {
+        sibling = path.join(registry, ".afw-peer-probe-" + randomUUID());
+        mkdirSync(sibling);
+        peers = registryPeers(registry, ownerDirectory);
+        if (peers.size !== 1 || !peers.has(sibling)) {
+          throw new Error("The run-store peer count changed while preparing the inheriting sibling");
+        }
+      }
+      const selected = peerDirectory ?? sibling ?? peers.keys().next().value!;
+      const measured = this.#creator?.measureRunStoreAccess?.(descriptor, Object.freeze({ registryRoot: registry,
+        ownerDirectory, ownerEntry: path.join(ownerDirectory, RUN_REGISTRY_ENTRY_FILENAME), peerDirectory: selected }));
+      if (!measured || !verifiesRunStoreAccess(measured, descriptor.principal)) {
+        throw new Error("The worker requires independent effective run-store access measurement for the issued principal and paths");
+      }
+      const observed = registryPeers(registry, ownerDirectory);
+      if (measured.peersChecked !== peers.size || !isDeepStrictEqual(peers, observed)) {
+        throw new Error("The measured run-store peer count disagrees with the launcher registry listing");
+      }
+      if (!verifiesRegistryPermissions(registry, ownerDirectory, selected, descriptor.principal, peers.get(selected)!)) {
+        throw new Error("The measured run-store access disagrees with the run-store directory permissions");
+      }
+      const { principal, ownerGrantPrincipal, subtreeDeny, rootAccess, peerAccess, peersChecked, ownerDirectoryAccess, ownerEntryWrite } = measured;
+      return Object.freeze({ principal, ownerGrantPrincipal, subtreeDeny, rootAccess, peerAccess, peersChecked, ownerDirectoryAccess, ownerEntryWrite });
+    } finally {
+      if (sibling !== undefined) rmdirSync(sibling);
     }
-    const measured = this.#creator?.measureRunStoreAccess?.(descriptor, Object.freeze({ registryRoot: descriptor.registryDirectory,
-      ownerDirectory, ownerEntry: path.join(ownerDirectory, RUN_REGISTRY_ENTRY_FILENAME), ...(peerDirectory && { peerDirectory }) }));
-    if (!measured || !verifiesRunStoreAccess(measured, descriptor.principal)) {
-      throw new Error("The worker requires independent effective run-store access measurement for the issued principal and paths");
-    }
-    const { principal, ownerGrantPrincipal, subtreeDeny, rootAccess, peerAccess, peersChecked, ownerDirectoryAccess, ownerEntryWrite } = measured;
-    return Object.freeze({ principal, ownerGrantPrincipal, subtreeDeny, rootAccess, peerAccess, peersChecked, ownerDirectoryAccess, ownerEntryWrite });
   }
 
   async establish(request: LaunchRequest): Promise<LaunchOutcome> {
@@ -1165,7 +1325,8 @@ export class OsBoundaryLauncher {
       if (!/^[a-z0-9_-][a-z0-9_.-]*$/i.test(controlName) || controlName.endsWith(".")) throw new Error("Invalid cross-run control filename");
       const crossRunControlFile = relativeChild(workRoot, path.join(checkout, controlName));
       if (!crossRunControlFile) throw new Error("The issued checkout must be under the external work root");
-      const gitDirectory = osAttempt && issuedGitCommonDirectory(checkout);
+      const gitLocation = osAttempt && gitAdminLocationOf(checkout, checkoutInfo.identity);
+      const gitDirectory = gitLocation && gitLocation.directory;
       const gitCommonDirectory = gitDirectory && relativeChild(workRoot, gitDirectory);
       const challenge = randomUUID();
       const gitAdminBaseline = gitDirectory && gitCommonDirectory && attemptChallenge && !containsObservedPath(checkout, gitDirectory)
@@ -1272,7 +1433,7 @@ export class OsBoundaryLauncher {
         controlObservationDigest: controlObservation ? controlObservationDigestOf(controlObservation) : null,
         worktree: relativeChild(workRoot, descriptor.checkout)!,
         checkoutIdentity: descriptor.checkoutIdentity, crossRunControlFile, runDirectory: descriptor.runDirectory, runStoreRights, runStoreAccess,
-        ...(gitCommonDirectory && { gitCommonDirectory }),
+        ...(gitCommonDirectory && gitLocation && { gitCommonDirectory, gitAdminLocation: gitLocation.binding }),
         ...(gitAdminBaseline && { gitAdminBaseline }),
         brokerEndpoint: descriptor.egress.allow[0]!, grant: effective.grant.level, grantDigest: evidenceDigest(descriptor.grantCanonical),
       });

@@ -1476,6 +1476,8 @@ export interface LaunchIssuanceRecord {
   readonly runStoreAccess?: RunStoreAccessMeasurement;
   /** Git common directory resolved under the external work root before the OS-control worker starts. */
   readonly gitCommonDirectory?: string;
+  /** No-follow filesystem identity of the Git common directory and exact checkout gitfile text at issuance. */
+  readonly gitAdminLocation?: { readonly commonDirectoryIdentity: string; readonly gitfile: string };
   readonly gitAdminBaseline?: GitAdminIssuanceBaseline;
   readonly brokerEndpoint: string;
   readonly grant: "read-only" | "workspace-write" | "full";
