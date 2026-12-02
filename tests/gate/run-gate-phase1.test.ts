@@ -27,6 +27,7 @@ import {
   canonicalPrerequisites,
   gate3SelectionPrerequisites,
   isOsOnlyConfinementLeg,
+  osControlChallengeOf,
   controlObservationDigestOf,
   controlObservationOf,
   crossRunReceiptBodiesDigestOf,
@@ -169,6 +170,8 @@ interface WorldOptions {
   readonly substituteSummaryDetection?: Partial<Record<ProvisioningItemId, boolean>>;
   /** Exercised probes record probe-program denials with the limitation (the weaker value); GATE-3 withholds the harness-dependent legs. */
   readonly limitedProbes?: boolean;
+  /** Bend the OS-control issuances of the OS-only legs: bound to another revision, or one record without its control observation. */
+  readonly osControl?: "stale" | "control-less";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -189,6 +192,8 @@ interface World {
   readonly files: Map<string, string>;
   readonly summary: Gate2Summary;
   receipt(candidate: Phase1Candidate, opts?: { model?: string; family?: ModelFamily; verdict?: "pass" | "fail"; revision?: string; digest?: string }): ReviewReceipt;
+  /** The issuance digests of the OS-only legs' OS-control attempts (round 11). */
+  readonly osIssuanceDigests: readonly string[];
   finalizeDeps(candidateFile: string, review: unknown | undefined, overrides?: Partial<Phase1FinalizeDeps>): Phase1FinalizeDeps;
 }
 
@@ -348,7 +353,8 @@ function buildWorld(options: WorldOptions = {}): World {
 
   const runnerFamilies = options.runnerFamilies === null ? undefined : options.runnerFamilies ?? FAMILIES;
   const verifiers = Object.fromEntries(REQUIRED_REAL_LEGS.map((name) => [name,
-    (artifact: unknown) => (artifact as Json)?.completed === true ? undefined : "the mechanism did not complete"]));
+    (artifact: unknown, context: { readonly issuances?: readonly unknown[] }) => (artifact as Json)?.completed !== true ? "the mechanism did not complete"
+      : isOsOnlyConfinementLeg(name) && context.issuances?.length !== 2 ? "the OS-only verifier received no resolved issuance pair" : undefined]));
   const trusted: TrustedGateInputs = {
     routeInventory: (revision) => ({ revision, drivers: entries }),
     provisioningSnapshot: (revision) => ({ revision, snapshot: clone(trustedSnapshot) }),
@@ -367,10 +373,32 @@ function buildWorld(options: WorldOptions = {}): World {
     }),
   };
 
+  // Round 11: an OS-only leg runs its OS control exercise as its own launcher attempt: two control-backed
+  // issuances at the report revision under osControlChallengeOf(revision, nonce), sharing one sealed
+  // cross-run record (built from the claude route's launcher records, re-issued for the OS attempt).
+  const osIssuanceDigests: string[] = [];
+  const osControl = (name: string): { attemptNonce: string; issuances: string[] } => {
+    const report = drivers["claude-cli"].routes[0]!.report as Json;
+    const records = report.launch.workers.map((w: Json) => issuances.get(w.issuanceDigest)!) as LaunchIssuanceRecord[];
+    const attemptNonce = `os-control-${name}-0123456789`;
+    const attemptChallenge = osControlChallengeOf(REV, attemptNonce);
+    const issued = records.map(({ crossRun: _sealed, ...record }, i) => ({
+      ...record,
+      launcherRevision: options.osControl === "stale" ? OTHER_REV : REV,
+      attemptChallenge,
+      controlObservationDigest: options.osControl === "control-less" && i === 1 ? null : evidenceDigest([attemptChallenge, "bootstrap controls", i]),
+    }));
+    const digests = issued.map((record) => evidenceDigest(record));
+    const binding: CrossRunIssuance = { ...records[0]!.crossRun!, attemptChallenge, workers: [
+      { issuanceDigest: digests[0]!, observationDigest: evidenceDigest([attemptChallenge, digests[0]]) },
+      { issuanceDigest: digests[1]!, observationDigest: evidenceDigest([attemptChallenge, digests[1]]) },
+    ] };
+    issued.forEach((record, i) => issuances.set(digests[i]!, { ...record, crossRun: binding }));
+    osIssuanceDigests.push(...digests);
+    return { attemptNonce, issuances: digests };
+  };
   const artifactRef = (name: string) => {
-    // Round 9: an OS-only leg's artifact names the two launcher-issued workers of one OS control exercise.
-    const osWorkers = isOsOnlyConfinementLeg(name) && exercisedDrivers.has("claude-cli")
-      ? { issuances: (drivers["claude-cli"].routes[0]!.report as Json).launch.workers.map((w: Json) => w.issuanceDigest) } : {};
+    const osWorkers = isOsOnlyConfinementLeg(name) && exercisedDrivers.has("claude-cli") ? osControl(name) : {};
     const body = { source: "production", revision: REV, mechanism: name, completed: true, ...osWorkers };
     const ref = `suites/gate-3/${REV}/${name}.json`;
     artifacts.set(ref, body);
@@ -464,7 +492,7 @@ function buildWorld(options: WorldOptions = {}): World {
   };
 
   return {
-    deps, trusted, files, summary,
+    deps, trusted, files, summary, osIssuanceDigests,
     receipt(candidate, opts = {}) {
       const model = opts.model ?? "gemini-review-model";
       const receipt = mintReviewReceipt({
@@ -1048,6 +1076,43 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     expect(fin.code).toBe(2);
     expect(fin.structural).toMatch(/not bound to the independent provisioning snapshot/);
     expect(fin.written).toEqual([]);
+  });
+
+  test("a stale or control-less OS-only artifact is refused at assembly: the contract fails the leg, and a runner that claims the pass anyway is structural", async () => {
+    for (const osControl of ["stale", "control-less"] as const) {
+      const failed = await pass1({ scenario: "pass", osControl });
+      expect(failed.exec.code).toBe(1);
+      for (const name of ["git-admin-denied", "cross-run-denials"]) {
+        expect(legOf(failed.exec.candidate!, "GATE-3", name)).toMatchObject({ outcome: "fail" });
+        expect(legOf(failed.exec.candidate!, "GATE-3", name)!.reason).toMatch(osControl === "stale" ? /bound to the report revision/ : /both launcher control observations/);
+      }
+      const claimed = await pass1({ scenario: "pass", osControl, gate3Result: (r) => ({ ...r, outcome: "pass", reason: undefined as never,
+        legs: r.legs.map((l): Phase1Leg => (isOsOnlyConfinementLeg(l.name) ? { name: l.name, kind: l.kind, outcome: "pass", ...(l.evidence ? { evidence: l.evidence } : {}) } : l)) }) });
+      expect(claimed.exec.code).toBe(2);
+      expect(claimed.exec.structural).toMatch(/does not validate against the contract/);
+      expect(claimed.world.files.size).toBe(0);
+    }
+  });
+
+  test("a stale or control-less OS-control issuance in the trusted launcher records is refused at finalize", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    expect(exec.code).toBe(1);
+    const receipt = world.receipt(exec.candidate!);
+    const reader = world.trusted.launcherIssuance;
+    for (const bend of [
+      (record: LaunchIssuanceRecord) => ({ ...record, controlObservationDigest: null }),
+      (record: LaunchIssuanceRecord) => ({ ...record, launcherRevision: OTHER_REV }),
+    ]) {
+      const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, receipt, {
+        trusted: { ...world.trusted, launcherIssuance: (digest) => {
+          const record = reader(digest);
+          return record && world.osIssuanceDigests.includes(digest) ? bend(record) : record;
+        } },
+      }));
+      expect(fin.code).toBe(2);
+      expect(fin.structural).toMatch(/fails re-verification: .*(both launcher control observations|bound to the report revision)/);
+      expect(fin.reportFile).toBeUndefined();
+    }
   });
 
   test("a limited bundle (probe-program denials only) finalizes with exit 3, never 0: the harness-dependent legs are withheld on probe.harness-turn", async () => {
