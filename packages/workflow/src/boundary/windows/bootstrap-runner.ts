@@ -43,12 +43,13 @@ import {
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   runStoreEntryDigest, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
-import { bindLauncherGitAdminObservations, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
+import { bindLauncherGitAdminObservations, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
   type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
   type LauncherCrossRunObservedReply } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
 import { diagnosticAccepted, harnessName, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
+import { measureOpenControlFile } from "./handle-identity.ts";
 import { openSupervisorListener, type ProhibitedDestinationListener, type ProhibitedDestinationListenerFactory } from "./listener.ts";
 import { LineChannel, LineReader, type ObservedProcess } from "./process.ts";
 import { egressProbeDestination } from "./provisioning.ts";
@@ -678,11 +679,12 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     const replies: LauncherCrossRunObservedReply[] = [];
     let registryControlled = false;
     const grantDigest = crossRunGrantDigest(grant);
-    // A successful path reply carries the identity (volume serial and file index) of the
-    // accessed file's parent, measured by the observer when the reply arrives.
+    // A successful path reply carries the identities of the accessed file and its parent
+    // directory and the file's link count, measured by the observer from OPEN handles
+    // (a no-follow walk; see handle-identity.ts) when the reply arrives.
     const record = <T extends CrossRunObservedReply["reply"]>(op: CrossRunObservedReply["op"], target: string, reply: T,
       extra: { readonly ownerReadGrantDigest?: string } = {}): T => {
-      const measured = (op === "read" || op === "write") && "value" in reply ? { parentIdentity: controlDirectoryIdentity(path.dirname(target)) } : {};
+      const measured = (op === "read" || op === "write") && "value" in reply ? measureOpenControlFile(target) : {};
       replies.push({ op, target, reply: structuredClone(reply), ...measured, ...extra });
       return reply;
     };

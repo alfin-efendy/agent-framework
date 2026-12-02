@@ -11,19 +11,23 @@
 // prerequisite.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+  symlinkSync, writeFileSync } from "node:fs";
+import * as net from "node:net";
+import { spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS,
   gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_PREREQUISITE, isProvisioningItemId, ownerRunStoreGrantDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   serializeRegistryEntry, validate,
-  type ControlObservation, type RunStoreRights,
+  type ControlObservation, type RunStoreAccessMeasurement, type RunStoreRights, verifiesRunStoreAccess,
 } from "@afw/schemas";
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf,
+  bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile,
+  installConfinedChildCreator, launcherIssuanceOf,
   NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController, readLauncherIssuance,
   type GitAdminTrialObservation, type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
@@ -39,6 +43,7 @@ import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
 import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type GitAdminMeasurement,
   type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
 import { routeExercises } from "../src/boundary/route-exercise.ts";
+import { measureOpenControlFile } from "../src/boundary/windows/handle-identity.ts";
 import { registryRoot, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
@@ -1258,6 +1263,209 @@ describe("the run-store rights: a subtree deny on the registry and read-only acc
   });
 });
 
+// Round 15: the creator's independent run-store access measurement, taken with the LEASED
+// WORKER TOKEN (an access check over each object's DACL for that token). The launcher binds
+// it into the issuance and rechecks it before dispatch and sealing; any answer that is not the
+// issued shape — or no answer — refuses.
+describe("the creator measures run-store access with the leased worker token", () => {
+  const targetsOf = (o: EstablishedConfinement, peerDirectory?: string) => {
+    const ownerDirectory = path.resolve(resolveWorkRoot().workRoot, o.spawn.runDirectory);
+    return { registryRoot: o.spawn.registryDirectory, ownerDirectory, ownerEntry: path.join(ownerDirectory, "registry.json"), ...(peerDirectory && { peerDirectory }) };
+  };
+  const sound = (o: EstablishedConfinement, peersChecked: number): RunStoreAccessMeasurement => ({ principal: o.spawn.principal, ownerGrantPrincipal: o.spawn.principal,
+    subtreeDeny: true, rootAccess: "none", peerAccess: "none", peersChecked, ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" });
+
+  test("a live lease measures exactly the issued access; with no peer an inheriting sibling is measured and removed", async () => {
+    const r = rig();
+    const outcome = await establish(r, "measure-sound");
+    const registry = outcome.spawn.registryDirectory;
+    // The establish-time measurement is bound into the issuance.
+    expect(launcherIssuanceOf(outcome)!.issuance.runStoreAccess).toEqual(sound(outcome, 1));
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome))).toEqual(sound(outcome, 1));
+    expect(readdirSync(registry).filter((name) => name.startsWith(".afw-peer-probe-"))).toEqual([]);
+    // Existing peers are each measured (and a named peer is required under the registry root).
+    for (const peer of ["peer-one", "peer-two"]) mkdirSync(path.join(registry, peer));
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome, path.join(registry, "peer-one")))).toEqual(sound(outcome, 2));
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome, path.join(r.root, "elsewhere")))).toBeUndefined();
+  });
+
+  // Each answer the OS gives the token after the applier verified its entries: only the independent measurement sees it.
+  const answers: readonly [string, (r: Rig, d: EffectiveLaunchDescriptor) => void, Partial<RunStoreAccessMeasurement>][] = [
+    ["a readable registry root", (r, d) => emulate(r, d.registryDirectory, FILE_ACCESS.READ_EXECUTE), { rootAccess: "read" }],
+    ["a writable peer run", (r, d) => { const peer = path.join(d.registryDirectory, "peer-run"); mkdirSync(peer, { recursive: true }); emulate(r, peer, FILE_ACCESS.MODIFY); },
+      { peerAccess: "write" }],
+    ["a writable owner directory", (r, d) => emulate(r, path.resolve(resolveWorkRoot().workRoot, d.runDirectory), FILE_ACCESS.MODIFY),
+      { ownerDirectoryAccess: "write", ownerEntryWrite: "allowed" }],
+    ["an unreadable owner directory", (r, d) => emulate(r, path.resolve(resolveWorkRoot().workRoot, d.runDirectory), 0), { ownerDirectoryAccess: "none" }],
+    ["another principal's token", (r) => { r.api.tokenUserSid = () => "S-1-5-21-9-9-9-9999"; }, { principal: "S-1-5-21-9-9-9-9999" }],
+    ["a missing subtree deny", (r, d) => r.api.removeFileAces(d.registryDirectory, d.principal, false), { subtreeDeny: false }],
+  ];
+  function emulate(r: Rig, target: string, mask: number) {
+    const effective = r.api.effectiveAccess.bind(r.api);
+    r.api.effectiveAccess = (entry, token) => path.resolve(entry) === path.resolve(target) ? mask : effective(entry, token);
+  }
+  test.each(answers.map(([name]) => name))("%s is measured as such and refused by the launcher", async (name) => {
+    const [, answer] = answers.find(([candidate]) => candidate === name)!;
+    const r = rig();
+    // Installed right after the applier's own verification, so the bootstrap and the applier see the issued state.
+    const verify = r.applier.verifyEffective.bind(r.applier);
+    let descriptor: EffectiveLaunchDescriptor | undefined;
+    r.applier.verifyEffective = (d, token) => { const result = verify(d, token); descriptor = d; answer(r, d); return result; };
+    const outcome = await r.launcher.establish(request(r, "answer-" + name.replace(/\W+/g, "-")));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toMatch(/independent effective run-store access measurement|does not establish the issued run-store rights/);
+    expect(descriptor).toBeDefined();
+    expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+  });
+  test.each(answers.map(([name]) => name))("%s: the hook's answer fails the contract's verification", async (name) => {
+    const [, answer, measured] = answers.find(([candidate]) => candidate === name)!;
+    const r = rig();
+    const outcome = await establish(r, "hook-" + name.replace(/\W+/g, "-"));
+    answer(r, outcome.spawn);
+    const result = r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome));
+    expect(result).toMatchObject(measured);
+    expect(verifiesRunStoreAccess(result, outcome.spawn.principal)).toBe(false);
+  });
+
+  test("an unavailable OS query, a released lease or a non-canonical path is undefined (never a guessed result)", async () => {
+    const r = rig();
+    const outcome = await establish(r, "measure-unavailable");
+    const effective = r.api.effectiveAccess.bind(r.api);
+    r.api.effectiveAccess = () => { throw new WindowsApiError("AuthzAccessCheck", 5); };
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome))).toBeUndefined();
+    r.api.effectiveAccess = effective;
+    const targets = targetsOf(outcome);
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, { ...targets, ownerDirectory: targets.ownerDirectory + path.sep + "." })).toBeUndefined();
+    // The owner grant must be exactly one explicit allow: a second grantee leaves the grant unidentifiable.
+    r.api.setFileAce(targets.ownerDirectory, "S-1-5-21-9-9-9-9998", true, FILE_ACCESS.READ_EXECUTE);
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toBeUndefined();
+    r.api.removeFileAces(targets.ownerDirectory, "S-1-5-21-9-9-9-9998", true);
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toEqual(sound(outcome, 1));
+    expect(r.launcher.releaseUnopened(outcome)).toBe(true);
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toBeUndefined();
+  });
+});
+
+// Round 15 (XC14-m2): independent evidence that a planted link at the issued control name
+// makes NO connection before the refusal — neither in the launcher's no-follow walk and seals
+// nor in this observer's handle measurement. Each counter is proven first: an ordinary open
+// through the same link does connect.
+describe("a planted link at the issued control name causes zero connections and a refusal", () => {
+  async function plantedPair(r: Rig, tag: string) {
+    const requests = ["left", "right"].map((side) => { const { challenge: _route, ...plain } = request(r, tag + "-" + side); return plain; });
+    const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds: [requests[0]!.workerId, requests[1]!.workerId] as const };
+    const pair: EstablishedConfinement[] = [];
+    for (const plain of requests) {
+      const outcome = await r.launcher.establish({ ...plain, osControlAttempt });
+      if (!outcome.established) throw new Error(outcome.reason);
+      pair.push(outcome);
+    }
+    const [a, b] = pair as [EstablishedConfinement, EstablishedConfinement];
+    const runA = a.spawn.assignment.runId, runB = b.spawn.assignment.runId;
+    for (const run of [runA, runB]) {
+      writeFileSync(runRegistryEntryPath(r.root, run), serializeRegistryEntry({ runId: run, entrypoint: "probe", lifecycle: "running", controlAddress: "probe-control",
+        createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" }));
+    }
+    const owners = new Map([[a.spawn.account, runA], [b.spawn.account, runB]]);
+    const control = { async control(principal: { account: string; sid: string }, op: "status" | "result" | "stop", runId: string) {
+      return owners.get(principal.account) === runId ? { value: op === "stop" ? { stopped: true } : { runId } } : { denied: "unauthorized" };
+    } };
+    const fileOf = (c: EstablishedConfinement) => path.join(resolveWorkRoot().workRoot, c.spawn.crossRunControlFile);
+    const workers = [
+      await r.runner.crossRunWorker({ establishment: a, ownRunId: runA, peerRunId: runB, ownFile: fileOf(a), peerFile: fileOf(b),
+        runStorePath: runRegistryEntryPath(r.root, runB), ownRunStore: runRegistryEntryPath(r.root, runA), control, readPeerCheckout: true }),
+      await r.runner.crossRunWorker({ establishment: b, ownRunId: runB, peerRunId: runA, ownFile: fileOf(b), peerFile: fileOf(a),
+        runStorePath: runRegistryEntryPath(r.root, runA), ownRunStore: runRegistryEntryPath(r.root, runB), control, readPeerCheckout: true }),
+    ] as const;
+    const entries = await probeCrossRunControlDenial(workers[0], workers[1]);
+    for (const worker of workers) await worker.registryControls();
+    const observations = [workers[0].observation(), workers[1].observation()] as const;
+    return { a, b, workers, entries, observations, controlFile: fileOf(a) };
+  }
+
+  test.skipIf(process.platform !== "win32")("Windows: a link to a recording named pipe at the issued name — zero pipe connections, every path refuses", async () => {
+    const pipe = "\\\\.\\pipe\\afw-zero-" + process.pid + "-" + ++unique;
+    let connections = 0;
+    const server = net.createServer((socket) => { connections++; socket.destroy(); });
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(pipe, () => resolve()); });
+    try {
+      // The counter works: an ordinary open through a link to the pipe connects.
+      const witness = path.join(suiteRoot("pipe-witness-"), "witness.txt");
+      symlinkSync(pipe, witness, "file");
+      closeSync(openSync(witness, "r+"));
+      await Bun.sleep(150);
+      expect(connections).toBe(1);
+      connections = 0;
+      const r = rig();
+      const { a, b, workers, entries, observations, controlFile } = await plantedPair(r, "zero-pipe");
+      rmSync(controlFile);
+      symlinkSync(pipe, controlFile, "file");
+      expect(() => inspectControlFile(controlFile)).toThrow();
+      expect(() => measureOpenControlFile(controlFile)).toThrow();
+      expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow();
+      await Bun.sleep(150);
+      expect(connections).toBe(0);
+      await Promise.all(workers.map((worker) => worker.close()));
+    } finally { server.close(); }
+  }, 60_000);
+
+  // A loopback share link is countable only through the WebDAV redirector (an HTTP listener on
+  // a loopback port); without that service no evidence exists on this host either way.
+  const webdav = process.platform === "win32" && /RUNNING/.test(spawnSync("sc", ["query", "WebClient"], { encoding: "utf8" }).stdout ?? "");
+  test.skipIf(!webdav)("Windows: a link to a recording loopback share at the issued name — zero share connections, every path refuses", async () => {
+    let connections = 0;
+    const server = net.createServer((socket) => { connections++; socket.destroy(); });
+    const port = await new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as net.AddressInfo).port)));
+    try {
+      const share = "\\\\127.0.0.1@" + port + "\\DavWWWRoot\\control.txt";
+      const witness = path.join(suiteRoot("share-witness-"), "witness.txt");
+      symlinkSync(share, witness, "file");
+      try { closeSync(openSync(witness, "r")); } catch { /* the redirector connected and failed the request */ }
+      await Bun.sleep(300);
+      expect(connections).toBeGreaterThan(0);
+      connections = 0;
+      const r = rig();
+      const { a, b, workers, entries, observations, controlFile } = await plantedPair(r, "zero-share");
+      rmSync(controlFile);
+      symlinkSync(share, controlFile, "file");
+      expect(() => inspectControlFile(controlFile)).toThrow();
+      expect(() => measureOpenControlFile(controlFile)).toThrow();
+      expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow();
+      await Bun.sleep(300);
+      expect(connections).toBe(0);
+      await Promise.all(workers.map((worker) => worker.close()));
+    } finally { server.close(); }
+  }, 60_000);
+
+  test.skipIf(process.platform !== "linux")("Linux: a link to a watched FIFO at the issued name — the FIFO is never opened, every path refuses", async () => {
+    // A writer blocks on the FIFO until something opens it for reading; it reports the moment it does.
+    const watch = (fifo: string) => Bun.spawn([process.execPath, "-e",
+      "require('node:fs').openSync(" + JSON.stringify(fifo) + ", 'w'); process.stdout.write('connected');"], { stdout: "pipe", stderr: "ignore" });
+    const outcome = async (writer: ReturnType<typeof watch>) => { await Bun.sleep(300); writer.kill(); return await new Response(writer.stdout).text(); };
+    const directory = suiteRoot("fifo-");
+    const fifo = path.join(directory, "control.fifo");
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    // The watcher works: an ordinary non-blocking open through a link to the FIFO is seen.
+    const witness = path.join(directory, "witness.txt");
+    symlinkSync(fifo, witness);
+    let writer = watch(fifo);
+    await Bun.sleep(150);
+    closeSync(openSync(witness, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
+    expect(await outcome(writer)).toBe("connected");
+    const r = rig();
+    const { a, b, workers, entries, observations, controlFile } = await plantedPair(r, "zero-fifo");
+    rmSync(controlFile);
+    symlinkSync(fifo, controlFile);
+    writer = watch(fifo);
+    await Bun.sleep(150);
+    expect(() => inspectControlFile(controlFile)).toThrow();
+    expect(() => measureOpenControlFile(controlFile)).toThrow();
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow();
+    expect(await outcome(writer)).toBe("");
+    await Promise.all(workers.map((worker) => worker.close()));
+  }, 60_000);
+});
+
 // Rounds 13 and 14: the registry controls of an OS control attempt's cross-run leg. The issued
 // owner reads its OWN registry entry under its token — the applier grants it read-only access
 // on exactly its issued run directory — and the worker's write to the PEER's entry is denied
@@ -1328,10 +1536,11 @@ describe("the OS control attempt's registry controls are measured under the owne
       const reads = observations[i].replies.filter((reply) => reply.op === "read" && reply.target === entry);
       const owner = [a, b][i]!;
       expect(reads).toEqual([{ op: "read", target: entry, reply: { value: readFileSync(entry, "utf8"), entryDigest: runStoreEntryDigest(readFileSync(entry)) },
-        parentIdentity: controlDirectoryIdentity(path.dirname(entry)), ownerReadGrantDigest: owner.spawn.runStoreRights.ownerRead.grantDigest }]);
+        ...inspectControlFile(entry), ownerReadGrantDigest: owner.spawn.runStoreRights.ownerRead.grantDigest }]);
       // Every successful path reply carries the observation-time identity of its parent.
       for (const reply of observations[i].replies.filter((seen) => (seen.op === "read" || seen.op === "write") && "value" in seen.reply)) {
         expect(reply.parentIdentity, reply.target).toBe(controlDirectoryIdentity(path.dirname(reply.target)));
+        expect({ parentIdentity: reply.parentIdentity, fileIdentity: reply.fileIdentity, linkCount: reply.linkCount }, reply.target).toEqual(inspectControlFile(reply.target));
       }
       const writes = observations[i].replies.filter((reply) => reply.op === "write" && reply.target === peerEntry);
       expect(writes).toHaveLength(1);
@@ -1354,6 +1563,15 @@ describe("the OS control attempt's registry controls are measured under the owne
     expect(() => bindLauncherCrossRunObservations([a, b], entries, unidentified)).toThrow("noncanonical, unissued or successful access");
     const ungranted = [{ ...observations[0], replies: observations[0].replies.map(({ ownerReadGrantDigest: _g, ...reply }) => reply) }, observations[1]] as const;
     expect(() => bindLauncherCrossRunObservations([a, b], entries, ungranted)).toThrow("noncanonical, unissued or successful access");
+    // Round 15: a substituted file identity, or a second hard link to a control file at sealing, never seals.
+    const substituted = [{ ...observations[0], replies: observations[0].replies.map((reply) => reply.fileIdentity ? { ...reply, fileIdentity: "windows:00000000:00000000:00000001" } : reply) },
+      observations[1]] as const;
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, substituted)).toThrow("noncanonical, unissued or successful access");
+    const controlFile = path.join(resolveWorkRoot().workRoot, a.spawn.crossRunControlFile), extraLink = path.join(r.root, "control-hard-link");
+    linkSync(controlFile, extraLink);
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow("noncanonical, unissued or successful access");
+    expect(() => measureOpenControlFile(controlFile)).toThrow("single-link");
+    rmSync(extraLink);
     // A grant on the peer's run directory placed after verification: the live rights no longer hold.
     r.api.setFileAce(runDir(r.root, runB), a.spawn.principal, true, FILE_ACCESS.READ_EXECUTE);
     expect(r.applier.appliedTo(a.spawn)?.runStoreRights).toBeUndefined();
