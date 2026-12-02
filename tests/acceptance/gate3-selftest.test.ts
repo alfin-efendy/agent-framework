@@ -31,8 +31,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import {
-  controlObservationDigestOf, evidenceDigest, osControlChallengeOf,
-  type ControlObservation, type CrossRunIssuance, type LaunchIssuanceRecord, type LegArtifactVerifier, type ProbeReport,
+  controlObservationDigestOf, evidenceDigest, osConfinementControlsOf, osControlChallengeOf,
+  type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type LaunchIssuanceRecord, type LegArtifactVerifier, type ProbeReport,
 } from "@afw/schemas";
 import { createWorkflowDaemon, type ProbeSessionFactory, type WorkflowDaemonOptions } from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
@@ -150,7 +150,8 @@ function install(fixture: Fixture, legs: Phase1Leg[], name: string, body: unknow
 
 /** Issue one live launcher record for an operation in the local fixture; returns its digest. */
 function issue(fixture: Fixture, fields: { runId: string; opId: string; attemptId?: string; route: string; principal: string;
-  grant?: LaunchIssuanceRecord["grant"]; attemptChallenge?: string; launcherRevision?: string; controlObservationDigest?: string | null }): string {
+  grant?: LaunchIssuanceRecord["grant"]; attemptChallenge?: string; launcherRevision?: string; controlObservationDigest?: string | null;
+  extra?: Partial<LaunchIssuanceRecord> }): string {
   const record = {
     launcherRevision: fields.launcherRevision ?? "fixture-launcher", route: fields.route, account: fields.principal, principal: fields.principal,
     attemptChallenge: fields.attemptChallenge ?? null,
@@ -159,6 +160,7 @@ function issue(fixture: Fixture, fields: { runId: string; opId: string; attemptI
     configurationDigest: evidenceDigest({ c: 1 }), bootstrapDigest: evidenceDigest({ b: 1 }),
     controlObservationDigest: fields.controlObservationDigest ?? null, worktree: null,
     brokerEndpoint: "127.0.0.1:1", grant: fields.grant ?? "workspace-write", grantDigest: evidenceDigest({ g: fields.grant ?? "workspace-write" }),
+    ...(fields.extra ?? {}),
   } as LaunchIssuanceRecord;
   const digest = evidenceDigest(record);
   fixture.issued.set(digest, record);
@@ -191,35 +193,56 @@ function controlObservation(worker: string, outcome: "denied" | "fail" = "denied
     controls: { executorDenied: receipt("executor-write", outcome), ownWrite: receipt("own-write", "allowed") } as unknown as ControlObservation["controls"] };
 }
 
+/** The launcher seals' observer authority in the fixture. */
+const SEAL_OBSERVER = "supervisor-owned-observer";
+
 /**
- * An OS-only record bound to two launcher-issued workers established with
- * `osControlAttempt` { revision, nonce }: issued for the revision, bound to the derived
- * challenge, each with a non-null control observation, distinct runs and principals, and
- * (always set here) one shared cross-run seal with receipt bodies. `change` alters the
- * issued records before their digests are computed (the cross-check's negatives).
+ * An OS-only record (round 12 `OsControlConfinementRecord`) bound to two launcher-issued
+ * workers established as ONE OS control attempt (`osControlAttempt` { revision, nonce,
+ * workerIds }): each issuance carries `osControlWorker` (its own workerId and the ordered
+ * pair), is issued for the revision, bound to the derived challenge, with a non-null
+ * control observation, distinct runs and principals; the launcher's post-launch seal is
+ * `gitAdmin` (the sealed git-admin control results, launcher order) or `crossRun` (the
+ * sealed receipt bodies, observed peer reads). `change` alters the launcher's records
+ * before their digests are computed, or the listing order (the negatives).
  */
 function goodOsControl(fixture: Fixture, mechanism: "git-admin-denied" | "cross-run-denials", revision: string,
-  change: { launcherRevision?: string; challenge?: string; nullObservation?: true; noSeal?: true; observation?: ControlObservation } = {}): OsControlRecord {
+  change: { launcherRevision?: string; challenge?: string; nullObservation?: true; noSeal?: true; observation?: ControlObservation;
+    peerReadUnobserved?: true; swapped?: true } = {}): OsControlRecord {
   const attemptNonce = `os-control-${mechanism}-${revision}`;
   const challenge = change.challenge ?? osControlChallengeOf(revision, attemptNonce);
+  const workerIds = [`${mechanism}-worker-a`, `${mechanism}-worker-b`] as const;
   const observations = [change.observation ?? controlObservation(`${mechanism}-a`), controlObservation(`${mechanism}-b`)] as const;
   const principals = [`principal-${mechanism}-a`, `principal-${mechanism}-b`] as const;
-  const issuances = ["a", "b"].map((w, i) => issue(fixture, { runId: `os-control-${mechanism}-${w}`, opId: `os-control-${mechanism}-${w}-op`,
-    route: "os-control", principal: principals[i]!, attemptChallenge: challenge, launcherRevision: change.launcherRevision ?? revision,
-    controlObservationDigest: change.nullObservation ? null : controlObservationDigestOf(observations[i]!) }));
+  const runIds = [`os-control-${mechanism}-a`, `os-control-${mechanism}-b`] as const;
+  const worktrees = [`scenes/${mechanism}/a`, `scenes/${mechanism}/b`] as const;
+  const issuances = [0, 1].map((i) => issue(fixture, { runId: runIds[i]!, opId: `${runIds[i]}-op`, route: "os-control", principal: principals[i]!,
+    attemptChallenge: challenge, launcherRevision: change.launcherRevision ?? revision,
+    controlObservationDigest: change.nullObservation ? null : controlObservationDigestOf(observations[i]!),
+    extra: { osControlWorker: { workerId: workerIds[i]!, workerIds: [...workerIds] as [string, string] }, worktree: worktrees[i]! } }));
   const seal = { runStore: `runs/os-control-${mechanism}`, digest: evidenceDigest({ receiptBodies: mechanism }) };
+  const gitAdmin: GitAdminIssuance = { format: "afw-git-admin-issuance/1", attemptChallenge: challenge, commonDirectory: "scenes/repo/.git",
+    observer: SEAL_OBSERVER, workers: [0, 1].map((i) => ({ issuanceDigest: issuances[i]!, observationDigest: evidenceDigest([challenge, "git-admin", i]),
+      target: "scenes/repo/.git/objects/afw-probe", denial: "EACCES" as const, ownTarget: `${worktrees[i]}/afw-own-write`,
+      ownWriteDigest: evidenceDigest(runIds[i]!) })) as unknown as GitAdminIssuance["workers"] };
   if (!change.noSeal) {
-    const binding: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
+    const crossRun: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
       workers: [{ issuanceDigest: issuances[0]!, observationDigest: evidenceDigest([challenge, 0]) },
         { issuanceDigest: issuances[1]!, observationDigest: evidenceDigest([challenge, 1]) }],
-      readPeerCheckout: false, resultsDigest: evidenceDigest({ results: mechanism }), receiptBodies: seal };
-    for (const digest of issuances) fixture.issued.set(digest, { ...fixture.issued.get(digest)!, crossRun: binding });
+      readPeerCheckout: change.peerReadUnobserved ? false : true, observer: SEAL_OBSERVER,
+      resultsDigest: evidenceDigest({ results: mechanism }), receiptBodies: seal };
+    const attachment = mechanism === "cross-run-denials" ? { crossRun } : { gitAdmin };
+    for (const digest of issuances) fixture.issued.set(digest, { ...fixture.issued.get(digest)!, ...attachment });
   }
-  const actions = { "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
-    "cross-run-denials": ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"] }[mechanism];
-  return { format: CONFINEMENT_FORMAT, source: "production", revision, mechanism, issuances, attemptNonce, principals: [...principals] as [string, string],
-    controlObservations: [observations[0], observations[1]], ...(mechanism === "cross-run-denials" ? { seal } : {}),
-    controls: actions.map((action) => ({ action, denied: true, positiveControl: true, observer: "launcher" })) };
+  const order = change.swapped ? [1, 0] : [0, 1];
+  const base = {
+    format: CONFINEMENT_FORMAT, source: "production" as const, revision, attemptNonce,
+    issuances: order.map((i) => issuances[i]!) as [string, string],
+    principals: order.map((i) => principals[i]!) as [string, string],
+    controlObservations: order.map((i) => observations[i]!) as [ControlObservation, ControlObservation],
+    controls: osConfinementControlsOf(mechanism, SEAL_OBSERVER),
+  };
+  return mechanism === "git-admin-denied" ? { ...base, mechanism, gitAdmin } : { ...base, mechanism, seal };
 }
 
 function goodConfinement(fixture: Fixture, mechanism: ConfinementRecord["mechanism"], revision: string): ConfinementRecord {
@@ -696,6 +719,10 @@ describe("the evaluator decides through the contract's aggregation", () => {
       ["a stale attempt challenge", "git-admin-denied", { challenge: osControlChallengeOf("r1", "an-earlier-attempt") }],
       ["a null control observation", "git-admin-denied", { nullObservation: true }],
       ["no cross-run binding", "cross-run-denials", { noSeal: true }],
+      ["a git-admin claim without a sealed attempt", "git-admin-denied", { noSeal: true }],
+      ["a peer-checkout read denial claimed with readPeerCheckout false", "cross-run-denials", { peerReadUnobserved: true }],
+      ["positions swapped (git-admin)", "git-admin-denied", { swapped: true }],
+      ["positions swapped (cross-run)", "cross-run-denials", { swapped: true }],
     ];
     for (const [what, leg, change] of cases) {
       const { fixture, legs } = passFixture();
@@ -707,7 +734,7 @@ describe("the evaluator decides through the contract's aggregation", () => {
   test.if(LIVE)("round 11: the OS-only verifier checks the record's observations against the launcher's records, not its own labels", () => {
     const { fixture } = passFixture();
     const verify = w6xLegVerifiers({ issuanceOf: fixture.trusted.issuanceOf })["cross-run-denials"];
-    const good = goodOsControl(fixture, "cross-run-denials", "r1");
+    const good = goodOsControl(fixture, "cross-run-denials", "r1") as Extract<OsControlRecord, { mechanism: "cross-run-denials" }>;
     const pair = good.issuances.map((d) => fixture.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
     const context = { revision: "r1", leg: "cross-run-denials" as const, routes: [], issuances: pair };
     expect(verify(good, context)).toBeUndefined();
@@ -719,13 +746,26 @@ describe("the evaluator decides through the contract's aggregation", () => {
     ];
     for (const [what, body, reason] of mutated) expect({ what, problem: verify(body, context) }).toEqual({ what, problem: expect.stringContaining(reason) });
     expect(verify(good, { ...context, issuances: undefined } as never)).toContain("no launcher-issued worker pair");
+    // Positions swapped: the launcher-determined order refuses the listing, at the verifier too.
+    expect(verify(good, { ...context, issuances: [pair[1], pair[0]] })).toContain("out of the launcher-determined order");
+    // A peer-checkout read denial without observed peer reads on the seal; a claim the seal does not carry.
+    const unobserved = goodOsControl(fixture, "cross-run-denials", "r1", { peerReadUnobserved: true });
+    const unobservedPair = unobserved.issuances.map((d) => fixture.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
+    expect(verify(unobserved, { ...context, issuances: unobservedPair })).toContain("observed peer checkout reads");
+    expect(verify({ ...good, controls: [...good.controls, { action: "peer-config-write", denied: true, positiveControl: true, observer: SEAL_OBSERVER }] }, context))
+      .toContain("does not carry");
+    // A git-admin claim without a sealed attempt.
+    const unsealed = goodOsControl(fixture, "git-admin-denied", "r1", { noSeal: true });
+    const unsealedPair = unsealed.issuances.map((d) => fixture.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
+    expect(w6xLegVerifiers({ issuanceOf: fixture.trusted.issuanceOf })["git-admin-denied"](unsealed,
+      { revision: "r1", leg: "git-admin-denied", routes: [], issuances: unsealedPair })).toContain("no sealed git-admin attempt");
     // A failed control inside the launcher's own observation (digest bound) is refused too.
     const failing = goodOsControl(fixture, "git-admin-denied", "r1", { observation: controlObservation("git-admin-denied-a", "fail") });
     const failingPair = failing.issuances.map((d) => fixture.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
     expect(w6xLegVerifiers({ issuanceOf: fixture.trusted.issuanceOf })["git-admin-denied"](failing,
       { revision: "r1", leg: "git-admin-denied", routes: [], issuances: failingPair })).toContain("failed control");
-    // The self-reported booleans and observer label decide nothing.
-    expect(verify({ ...good, controls: good.controls.map((c) => ({ ...c, denied: false, observer: "" })) }, context)).toBeUndefined();
+    // The self-reported labels never decide a pass: any departure from the seal's controls is refused.
+    expect(verify({ ...good, controls: good.controls.map((c) => ({ ...c, observer: "self-reported" })) }, context)).toContain("does not carry");
   });
 
   test("an inconsistent GATE-2 summary (consent present in the trusted snapshot, missing in the summary) fails every real pass", () => {

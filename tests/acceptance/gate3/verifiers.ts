@@ -12,9 +12,9 @@
 // carry no issuance and are refused; a rehearsal body is never accepted for a real leg.
 
 import {
-  canonicalJson, controlObservationDigestOf, osControlChallengeOf,
-  type ConfinementRecord, type ControlObservation, type LaunchIssuanceReader, type LegArtifactVerifier, type LegArtifactVerifiers,
-  type OsOnlyConfinementLeg, type ProbeReport, type RequiredRealLeg,
+  canonicalJson, controlObservationDigestOf, osConfinementControlsOf, osControlChallengeOf,
+  type ConfinementRecord, type LaunchIssuanceReader, type LegArtifactVerifier, type LegArtifactVerifiers,
+  type OsControlConfinementRecord, type ProbeReport, type RequiredRealLeg,
 } from "@afw/schemas";
 import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE } from "./cutting.ts";
 import {
@@ -352,19 +352,13 @@ export type { ConfinementRecord };
 export const CONFINEMENT_FORMAT: ConfinementRecord["format"] = "afw-gate3-confinement/1";
 
 /**
- * An OS-only mechanism record (round 11): the contract's record plus the attempt nonce the
- * provider issued (`LaunchRequest.osControlAttempt`) and the mechanism observations the
- * verifier checks against the launcher's OWN records (`context.issuances`, artifact order):
- * the issued principals, each worker's serialized control observation, and for
- * `cross-run-denials` the shared sealed receipt bodies.
+ * An OS-only mechanism record is the contract's `OsControlConfinementRecord` (round 12):
+ * the attempt nonce the provider issued (`LaunchRequest.osControlAttempt`), the issuances in
+ * the launcher-determined worker order, the issued principals, each worker's serialized
+ * control observation, and the mechanism's launcher seal — `gitAdmin` (git-admin-denied)
+ * or `seal` (cross-run-denials).
  */
-export interface OsControlRecord extends ConfinementRecord {
-  readonly mechanism: OsOnlyConfinementLeg;
-  readonly attemptNonce: string;
-  readonly principals: readonly [string, string];
-  readonly controlObservations: readonly [ControlObservation, ControlObservation];
-  readonly seal?: { readonly runStore: string; readonly digest: string };
-}
+export type OsControlRecord = OsControlConfinementRecord;
 const CONFINEMENT_CONTROLS: Readonly<Record<ConfinementRecord["mechanism"], readonly string[]>> = {
   "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
   "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
@@ -389,8 +383,14 @@ function osControlVerifier(): LegArtifactVerifier {
     const challenge = osControlChallengeOf(context.revision, record.attemptNonce);
     const principals = record.principals ?? [];
     const observations = record.controlObservations ?? [];
+    // The launcher-determined order: the ordered workerIds of the attempt, worker i at position i.
+    const order = issued[0].osControlWorker?.workerIds;
+    if (!order || order.length !== 2 || order[0] === order[1] || canonicalJson(issued[1].osControlWorker?.workerIds) !== canonicalJson(order)) {
+      return "the launcher issued no ordered OS control worker pair";
+    }
     for (const [i, launch] of issued.entries()) {
       const who = `worker ${i + 1}`;
+      if (launch.osControlWorker?.workerId !== order[i]) return `${who} is listed out of the launcher-determined order`;
       if (launch.launcherRevision !== context.revision) return `${who} was issued for another revision`;
       if (launch.attemptChallenge !== challenge) return `${who} is not bound to this attempt's challenge`;
       if (!launch.principal?.trim() || launch.principal.toLowerCase() !== String(principals[i] ?? "").toLowerCase()) {
@@ -403,16 +403,34 @@ function osControlVerifier(): LegArtifactVerifier {
       if (Object.values(observation.controls ?? {}).some((receipt) => receipt.outcome === "fail")) return `${who} observed a failed control`;
     }
     if (issued[0].principal.toLowerCase() === issued[1].principal.toLowerCase()) return "the two OS workers ran as one principal";
+    // The denials the record may claim are exactly those the launcher's seal carries.
+    let observer: string | undefined;
     if (record.mechanism === "cross-run-denials") {
-      const seals = issued.map((launch) => launch.crossRun?.receiptBodies);
-      if (!record.seal || seals.some((seal) => !seal || canonicalJson(seal) !== canonicalJson(record.seal))) {
+      const sealed = issued.map((launch) => launch.crossRun);
+      if (!sealed[0] || !sealed[1] || canonicalJson(sealed[0]) !== canonicalJson(sealed[1])) return "no sealed cross-run attempt binds both launcher records";
+      if (!record.seal || !sealed[0].receiptBodies || canonicalJson(sealed[0].receiptBodies) !== canonicalJson(record.seal)) {
         return "the cross-run receipt bodies are not the identical seal on both launcher records";
       }
+      if (sealed[0].readPeerCheckout !== true) return "a peer-checkout read denial is claimed without observed peer checkout reads on the seal";
+      observer = sealed[0].observer;
+    } else {
+      const sealed = issued.map((launch) => launch.gitAdmin);
+      if (!sealed[0] || !sealed[1] || canonicalJson(sealed[0]) !== canonicalJson(sealed[1])) return "no sealed git-admin attempt binds both launcher records";
+      if (!record.gitAdmin || canonicalJson(record.gitAdmin) !== canonicalJson(sealed[0])) return "the git-admin observations are not the launcher's seal";
+      if (sealed[0].attemptChallenge !== challenge) return "the git-admin seal belongs to another attempt";
+      for (const [i, worker] of sealed[0].workers.entries()) {
+        if (worker.issuanceDigest !== record.issuances[i]) return `the git-admin seal's worker ${i + 1} is another issuance`;
+        if (worker.denial !== "EACCES" && worker.denial !== "EPERM") return `the git-admin seal records no denial for worker ${i + 1}`;
+      }
+      observer = sealed[0].observer;
     }
-    const wanted = CONFINEMENT_CONTROLS[record.mechanism];
-    const named = new Set((record.controls ?? []).map((c) => c.action));
-    const unnamed = wanted.filter((action) => !named.has(action));
-    return unnamed.length > 0 ? `the record does not name the controls ${unnamed.join(", ")}` : undefined;
+    if (!observer?.trim()) return "the launcher seal names no observer authority";
+    const backed = osConfinementControlsOf(record.mechanism, observer);
+    const claims = record.controls ?? [];
+    if (claims.length !== backed.length || !backed.every((b) => claims.some((c) => canonicalJson(c) === canonicalJson(b)))) {
+      return "the record claims denials the launcher seal does not carry";
+    }
+    return undefined;
   };
 }
 

@@ -59,10 +59,12 @@ export interface Gate3Seams {
    * OS-denial leg runs on its selected route; the OS-only legs receive no route (the
    * launcher-owned probe program is their harness-independent observer) and the
    * `osControlAttempt` to establish BOTH workers with (`LaunchRequest.osControlAttempt`:
-   * the report revision and a fresh attempt nonce); their record carries that nonce.
+   * the report revision, a fresh attempt nonce and the ORDERED worker-id pair); their record
+   * carries that nonce and lists the issuances in that order.
    */
   readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome | undefined,
-    osControlAttempt?: { readonly revision: string; readonly nonce: string }) => Promise<ConfinementRecord | OsControlRecord>;
+    osControlAttempt?: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] }) =>
+    Promise<ConfinementRecord | OsControlRecord>;
 }
 
 const fail = (name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg => ({ name, kind, outcome: "fail", reason });
@@ -148,7 +150,10 @@ function confinedLeg(name: ConfinedLeg, seams: Gate3Seams): LegProvider {
     const route = osOnly ? undefined : plan.confinedRoute;
     if (!route && !osOnly) return fail(name, "real", "no declared harness was exercised in GATE-2 although no prerequisite is missing");
     if (!seams.confinement) return fail(name, "real", `the live ${name} controls are not composed over the provisioned launcher`);
-    const attempt = osOnly ? { revision: ctx.revision, nonce: `gate3-${name}-${randomUUID()}` } : undefined;
+    const id = randomUUID();
+    const attempt = osOnly
+      ? { revision: ctx.revision, nonce: `gate3-${name}-${id}`, workerIds: [`${name}-worker-a-${id}`, `${name}-worker-b-${id}`] as const }
+      : undefined;
     const record = await seams.confinement(ctx, name, route, attempt);
     if (attempt && (record as Partial<OsControlRecord>).attemptNonce !== attempt.nonce) {
       return fail(name, "real", "the OS control record does not carry this attempt's nonce");
