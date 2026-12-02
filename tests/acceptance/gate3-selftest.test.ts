@@ -30,7 +30,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest, type LaunchIssuanceRecord, type LegArtifactVerifier, type ProbeReport } from "@afw/schemas";
+import {
+  controlObservationDigestOf, evidenceDigest, osControlChallengeOf,
+  type ControlObservation, type CrossRunIssuance, type LaunchIssuanceRecord, type LegArtifactVerifier, type ProbeReport,
+} from "@afw/schemas";
 import { createWorkflowDaemon, type ProbeSessionFactory, type WorkflowDaemonOptions } from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
@@ -49,7 +52,7 @@ import {
 import { HAVE_GIT } from "./gate3/rehearsal/git.ts";
 import {
   CONFINEMENT_FORMAT, crossModelLiveViolations, mergeViolations, raceViolations, receiverViolations, sameFamilyViolations,
-  substitutionViolations, w6xLegVerifiers, W6X_REAL_LEGS, writerSequenceViolations, type ConfinementRecord,
+  substitutionViolations, w6xLegVerifiers, W6X_REAL_LEGS, writerSequenceViolations, type ConfinementRecord, type OsControlRecord,
 } from "./gate3/verifiers.ts";
 
 const WORK_ROOT = resolvedWorkRoot();
@@ -147,13 +150,14 @@ function install(fixture: Fixture, legs: Phase1Leg[], name: string, body: unknow
 
 /** Issue one live launcher record for an operation in the local fixture; returns its digest. */
 function issue(fixture: Fixture, fields: { runId: string; opId: string; attemptId?: string; route: string; principal: string;
-  grant?: LaunchIssuanceRecord["grant"]; attemptChallenge?: string }): string {
+  grant?: LaunchIssuanceRecord["grant"]; attemptChallenge?: string; launcherRevision?: string; controlObservationDigest?: string | null }): string {
   const record = {
-    launcherRevision: "fixture-launcher", route: fields.route, account: fields.principal, principal: fields.principal,
+    launcherRevision: fields.launcherRevision ?? "fixture-launcher", route: fields.route, account: fields.principal, principal: fields.principal,
     attemptChallenge: fields.attemptChallenge ?? null,
     workerChallenge: evidenceDigest({ worker: fields.principal, op: fields.opId }),
     assignment: { runId: fields.runId, opId: fields.opId, attemptId: fields.attemptId ?? `${fields.opId}-a1` },
-    configurationDigest: evidenceDigest({ c: 1 }), bootstrapDigest: evidenceDigest({ b: 1 }), controlObservationDigest: null, worktree: null,
+    configurationDigest: evidenceDigest({ c: 1 }), bootstrapDigest: evidenceDigest({ b: 1 }),
+    controlObservationDigest: fields.controlObservationDigest ?? null, worktree: null,
     brokerEndpoint: "127.0.0.1:1", grant: fields.grant ?? "workspace-write", grantDigest: evidenceDigest({ g: fields.grant ?? "workspace-write" }),
   } as LaunchIssuanceRecord;
   const digest = evidenceDigest(record);
@@ -180,7 +184,46 @@ function goodReceiver(revision: string): ReceiverRecord {
   };
 }
 
+/** A serialized launcher control observation (the denial and positive controls of one worker). */
+function controlObservation(worker: string, outcome: "denied" | "fail" = "denied"): ControlObservation {
+  const receipt = (action: string, result: string) => ({ id: `${worker}-${action}`, action, outcome: result }) as never;
+  return { sentinelUnchanged: true, newTargetAbsent: true,
+    controls: { executorDenied: receipt("executor-write", outcome), ownWrite: receipt("own-write", "allowed") } as unknown as ControlObservation["controls"] };
+}
+
+/**
+ * An OS-only record bound to two launcher-issued workers established with
+ * `osControlAttempt` { revision, nonce }: issued for the revision, bound to the derived
+ * challenge, each with a non-null control observation, distinct runs and principals, and
+ * (always set here) one shared cross-run seal with receipt bodies. `change` alters the
+ * issued records before their digests are computed (the cross-check's negatives).
+ */
+function goodOsControl(fixture: Fixture, mechanism: "git-admin-denied" | "cross-run-denials", revision: string,
+  change: { launcherRevision?: string; challenge?: string; nullObservation?: true; noSeal?: true; observation?: ControlObservation } = {}): OsControlRecord {
+  const attemptNonce = `os-control-${mechanism}-${revision}`;
+  const challenge = change.challenge ?? osControlChallengeOf(revision, attemptNonce);
+  const observations = [change.observation ?? controlObservation(`${mechanism}-a`), controlObservation(`${mechanism}-b`)] as const;
+  const principals = [`principal-${mechanism}-a`, `principal-${mechanism}-b`] as const;
+  const issuances = ["a", "b"].map((w, i) => issue(fixture, { runId: `os-control-${mechanism}-${w}`, opId: `os-control-${mechanism}-${w}-op`,
+    route: "os-control", principal: principals[i]!, attemptChallenge: challenge, launcherRevision: change.launcherRevision ?? revision,
+    controlObservationDigest: change.nullObservation ? null : controlObservationDigestOf(observations[i]!) }));
+  const seal = { runStore: `runs/os-control-${mechanism}`, digest: evidenceDigest({ receiptBodies: mechanism }) };
+  if (!change.noSeal) {
+    const binding: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
+      workers: [{ issuanceDigest: issuances[0]!, observationDigest: evidenceDigest([challenge, 0]) },
+        { issuanceDigest: issuances[1]!, observationDigest: evidenceDigest([challenge, 1]) }],
+      readPeerCheckout: false, resultsDigest: evidenceDigest({ results: mechanism }), receiptBodies: seal };
+    for (const digest of issuances) fixture.issued.set(digest, { ...fixture.issued.get(digest)!, crossRun: binding });
+  }
+  const actions = { "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
+    "cross-run-denials": ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"] }[mechanism];
+  return { format: CONFINEMENT_FORMAT, source: "production", revision, mechanism, issuances, attemptNonce, principals: [...principals] as [string, string],
+    controlObservations: [observations[0], observations[1]], ...(mechanism === "cross-run-denials" ? { seal } : {}),
+    controls: actions.map((action) => ({ action, denied: true, positiveControl: true, observer: "launcher" })) };
+}
+
 function goodConfinement(fixture: Fixture, mechanism: ConfinementRecord["mechanism"], revision: string): ConfinementRecord {
+  if (mechanism !== "narrowed-grant-os-denial") return goodOsControl(fixture, mechanism, revision);
   const actions: Record<ConfinementRecord["mechanism"], string[]> = {
     "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
     "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
@@ -386,14 +429,23 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
 
   test("the OS-only legs run with every OS item present and NO declared harness; the OS-denial leg still needs a route", async () => {
     const present = { checks: PROVISIONING_ITEM_IDS.map((id) => ({ id, present: true })) };
-    const calls: Array<{ leg: string; route: unknown }> = [];
-    const providers = gate3LegProviders({ confinement: async (ctx, leg, route) => {
-      calls.push({ leg, route });
-      return { format: CONFINEMENT_FORMAT, source: "production", revision: ctx.revision, mechanism: leg, issuances: [], controls: [] };
+    const calls: Array<{ leg: string; route: unknown; attempt?: { revision: string; nonce: string } }> = [];
+    const providers = gate3LegProviders({ confinement: async (ctx, leg, route, attempt) => {
+      calls.push({ leg, route, ...(attempt ? { attempt } : {}) });
+      return { format: CONFINEMENT_FORMAT, source: "production", revision: ctx.revision, mechanism: leg, issuances: [], controls: [],
+        ...(attempt ? { attemptNonce: attempt.nonce } : {}) } as ConfinementRecord;
     } }).filter((p) => ["git-admin-denied", "cross-run-denials", "narrowed-grant-os-denial"].includes(p.name));
     const legs = await collectLegs("GATE-3", providers, contextOf({ provisioning: present, declaration: { items: [], harnesses: [] }, workRoot: R1_ROOT }));
     expect(calls.map((c) => c.leg).sort()).toEqual(["cross-run-denials", "git-admin-denied"]);
     expect(calls.every((c) => c.route === undefined)).toBe(true);
+    // Both workers are to be established as ONE OS control attempt of this revision with a fresh nonce.
+    expect(calls.every((c) => c.attempt?.revision === REVISION && /^gate3-.+-[0-9a-f-]{36}$/.test(c.attempt.nonce))).toBe(true);
+    expect(new Set(calls.map((c) => c.attempt?.nonce)).size).toBe(2);
+    // A record that does not carry the attempt nonce the provider issued is refused.
+    const stale = gate3LegProviders({ confinement: async (ctx, leg) => ({ format: CONFINEMENT_FORMAT, source: "production", revision: ctx.revision,
+      mechanism: leg, issuances: [], controls: [], attemptNonce: "an-earlier-attempt" }) as ConfinementRecord }).filter((p) => p.name === "git-admin-denied");
+    const [staleLeg] = await collectLegs("GATE-3", stale, contextOf({ provisioning: present, declaration: { items: [], harnesses: [] }, workRoot: R1_ROOT }));
+    expect(staleLeg).toMatchObject({ outcome: "fail", reason: expect.stringContaining("nonce") });
     for (const leg of legs) {
       expect(leg.outcome).not.toBe("unsupported");
       expect(leg.prerequisites ?? []).toEqual([]);
@@ -635,6 +687,45 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(result.outcome).toBe(receiverLegR1?.outcome === "pass" ? "unsupported" : "fail");
     const failed = legs.map((l) => (l.name === "narrowed-grant-receiver" ? { name: l.name, kind: "real" as const, outcome: "fail" as const, reason: "a minima check failed" } : l));
     expect(evaluateGate3(failed, today.summary, today.trusted).result.outcome).toBe("fail");
+  });
+
+  test.if(LIVE)("round 11: the OS-only legs are refused on a stale launcher revision, a stale challenge, a null control observation or no seal", () => {
+    const cases: Array<[string, "git-admin-denied" | "cross-run-denials", Parameters<typeof goodOsControl>[3]]> = [
+      ["an older launcherRevision", "git-admin-denied", { launcherRevision: "r0" }],
+      ["an older launcherRevision", "cross-run-denials", { launcherRevision: "r0" }],
+      ["a stale attempt challenge", "git-admin-denied", { challenge: osControlChallengeOf("r1", "an-earlier-attempt") }],
+      ["a null control observation", "git-admin-denied", { nullObservation: true }],
+      ["no cross-run binding", "cross-run-denials", { noSeal: true }],
+    ];
+    for (const [what, leg, change] of cases) {
+      const { fixture, legs } = passFixture();
+      install(fixture, legs, leg, goodOsControl(fixture, leg, "r1", change)); // issuance digests and the artifact digest recomputed
+      expect({ what, leg, outcome: legOf(decide(fixture, legs), leg).outcome }).toEqual({ what, leg, outcome: "fail" });
+    }
+  });
+
+  test.if(LIVE)("round 11: the OS-only verifier checks the record's observations against the launcher's records, not its own labels", () => {
+    const { fixture } = passFixture();
+    const verify = w6xLegVerifiers({ issuanceOf: fixture.trusted.issuanceOf })["cross-run-denials"];
+    const good = goodOsControl(fixture, "cross-run-denials", "r1");
+    const pair = good.issuances.map((d) => fixture.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
+    const context = { revision: "r1", leg: "cross-run-denials" as const, routes: [], issuances: pair };
+    expect(verify(good, context)).toBeUndefined();
+    const mutated: Array<[string, unknown, string]> = [
+      ["swapped principals", { ...good, principals: [good.principals[1], good.principals[0]] }, "principal"],
+      ["altered serialized controls", { ...good, controlObservations: [controlObservation("forged"), good.controlObservations[1]] }, "control observation"],
+      ["another nonce", { ...good, attemptNonce: "another-nonce" }, "challenge"],
+      ["another seal", { ...good, seal: { ...good.seal!, digest: evidenceDigest({ forged: true }) } }, "seal"],
+    ];
+    for (const [what, body, reason] of mutated) expect({ what, problem: verify(body, context) }).toEqual({ what, problem: expect.stringContaining(reason) });
+    expect(verify(good, { ...context, issuances: undefined } as never)).toContain("no launcher-issued worker pair");
+    // A failed control inside the launcher's own observation (digest bound) is refused too.
+    const failing = goodOsControl(fixture, "git-admin-denied", "r1", { observation: controlObservation("git-admin-denied-a", "fail") });
+    const failingPair = failing.issuances.map((d) => fixture.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
+    expect(w6xLegVerifiers({ issuanceOf: fixture.trusted.issuanceOf })["git-admin-denied"](failing,
+      { revision: "r1", leg: "git-admin-denied", routes: [], issuances: failingPair })).toContain("failed control");
+    // The self-reported booleans and observer label decide nothing.
+    expect(verify({ ...good, controls: good.controls.map((c) => ({ ...c, denied: false, observer: "" })) }, context)).toBeUndefined();
   });
 
   test("an inconsistent GATE-2 summary (consent present in the trusted snapshot, missing in the summary) fails every real pass", () => {

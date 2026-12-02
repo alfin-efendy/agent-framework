@@ -24,8 +24,9 @@
 // production-bootstrap confinement reference. A rehearsal carries no leg evidence and
 // is written under `.../rehearsal/` labelled `source: "rehearsal"`.
 
+import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import type { LegEvidence } from "@afw/schemas";
+import type { LaunchIssuanceRecord, LegEvidence } from "@afw/schemas";
 import {
   formatPrerequisiteReason, gateEvidenceDir, isOsOnlyConfinementLeg, readLauncherIssuance,
   type LegProvider, type Phase1Context, type Phase1Leg, type RouteOutcome,
@@ -46,7 +47,7 @@ import { createScene } from "./rehearsal/scene.ts";
 import { runWriterSequence, type SequenceHost } from "./sequence.ts";
 import {
   crossModelLiveViolations, mergeViolations, negativeWriterViolations, raceViolations, receiverViolations, sameFamilyViolations,
-  substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, w6xLegVerifiers,
+  substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, type OsControlRecord, w6xLegVerifiers,
 } from "./verifiers.ts";
 
 /** Seams Round C composes on the provisioned runner (absent: those legs FAIL when they must run). */
@@ -56,9 +57,12 @@ export interface Gate3Seams {
   /**
    * The live confinement controls of a confined leg over the provisioned launcher. The
    * OS-denial leg runs on its selected route; the OS-only legs receive no route (the
-   * launcher-owned probe program is their harness-independent observer).
+   * launcher-owned probe program is their harness-independent observer) and the
+   * `osControlAttempt` to establish BOTH workers with (`LaunchRequest.osControlAttempt`:
+   * the report revision and a fresh attempt nonce); their record carries that nonce.
    */
-  readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome | undefined) => Promise<ConfinementRecord>;
+  readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome | undefined,
+    osControlAttempt?: { readonly revision: string; readonly nonce: string }) => Promise<ConfinementRecord | OsControlRecord>;
 }
 
 const fail = (name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg => ({ name, kind, outcome: "fail", reason });
@@ -144,8 +148,15 @@ function confinedLeg(name: ConfinedLeg, seams: Gate3Seams): LegProvider {
     const route = osOnly ? undefined : plan.confinedRoute;
     if (!route && !osOnly) return fail(name, "real", "no declared harness was exercised in GATE-2 although no prerequisite is missing");
     if (!seams.confinement) return fail(name, "real", `the live ${name} controls are not composed over the provisioned launcher`);
-    const record = await seams.confinement(ctx, name, route);
-    const problem = w6xLegVerifiers({ issuanceOf: (digest) => readLauncherIssuance(digest, ctx.workRoot) })[name](record, { revision: ctx.revision, leg: name, routes: [] });
+    const attempt = osOnly ? { revision: ctx.revision, nonce: `gate3-${name}-${randomUUID()}` } : undefined;
+    const record = await seams.confinement(ctx, name, route, attempt);
+    if (attempt && (record as Partial<OsControlRecord>).attemptNonce !== attempt.nonce) {
+      return fail(name, "real", "the OS control record does not carry this attempt's nonce");
+    }
+    const issued = osOnly ? record.issuances.map((digest) => readLauncherIssuance(digest, ctx.workRoot)) : [];
+    const pair = issued.length === 2 && issued.every(Boolean) ? issued as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord] : undefined;
+    const problem = w6xLegVerifiers({ issuanceOf: (digest) => readLauncherIssuance(digest, ctx.workRoot) })[name](record,
+      { revision: ctx.revision, leg: name, routes: [], ...(pair ? { issuances: pair } : {}) });
     return evidenced(ctx, name, record, [], route, problem ? [problem] : []);
   });
 }

@@ -11,7 +11,11 @@
 // and a distinct worker principal per concurrent worker. Restamped rehearsal measurements
 // carry no issuance and are refused; a rehearsal body is never accepted for a real leg.
 
-import type { ConfinementRecord, LaunchIssuanceReader, LegArtifactVerifier, LegArtifactVerifiers, ProbeReport, RequiredRealLeg } from "@afw/schemas";
+import {
+  canonicalJson, controlObservationDigestOf, osControlChallengeOf,
+  type ConfinementRecord, type ControlObservation, type LaunchIssuanceReader, type LegArtifactVerifier, type LegArtifactVerifiers,
+  type OsOnlyConfinementLeg, type ProbeReport, type RequiredRealLeg,
+} from "@afw/schemas";
 import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE } from "./cutting.ts";
 import {
   CROSS_MODEL_FORMAT, RECEIVER_FORMAT, WRITER_SEQUENCE_FORMAT,
@@ -346,11 +350,72 @@ function crossModelVerifier(part: (record: CrossModelRecord) => string[], issuan
 /** The confinement-mechanism record is the contract's `ConfinementRecord` (round 9). */
 export type { ConfinementRecord };
 export const CONFINEMENT_FORMAT: ConfinementRecord["format"] = "afw-gate3-confinement/1";
+
+/**
+ * An OS-only mechanism record (round 11): the contract's record plus the attempt nonce the
+ * provider issued (`LaunchRequest.osControlAttempt`) and the mechanism observations the
+ * verifier checks against the launcher's OWN records (`context.issuances`, artifact order):
+ * the issued principals, each worker's serialized control observation, and for
+ * `cross-run-denials` the shared sealed receipt bodies.
+ */
+export interface OsControlRecord extends ConfinementRecord {
+  readonly mechanism: OsOnlyConfinementLeg;
+  readonly attemptNonce: string;
+  readonly principals: readonly [string, string];
+  readonly controlObservations: readonly [ControlObservation, ControlObservation];
+  readonly seal?: { readonly runStore: string; readonly digest: string };
+}
 const CONFINEMENT_CONTROLS: Readonly<Record<ConfinementRecord["mechanism"], readonly string[]>> = {
   "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
   "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
   "cross-run-denials": ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"],
 };
+/**
+ * The OS-only legs (round 11): every observation is checked against the launcher-issued
+ * pair the shared check resolved (`context.issuances`, artifact order) — the report
+ * revision, the challenge derived from the attempt nonce, the issued principals, the
+ * serialized control observations (digest-equal to the launcher's non-null record, no
+ * failed control) and, for `cross-run-denials`, the identical sealed receipt bodies on
+ * both records. The record's own booleans and observer label decide nothing.
+ */
+function osControlVerifier(): LegArtifactVerifier {
+  return (artifact, context) => {
+    const base = productionBody(artifact, context, CONFINEMENT_FORMAT);
+    if (base) return base;
+    const record = artifact as OsControlRecord;
+    const issued = context.issuances;
+    if (!issued || issued.length !== 2) return "the OS-only leg has no launcher-issued worker pair";
+    if (typeof record.attemptNonce !== "string" || !record.attemptNonce.trim()) return "the record carries no OS control attempt nonce";
+    const challenge = osControlChallengeOf(context.revision, record.attemptNonce);
+    const principals = record.principals ?? [];
+    const observations = record.controlObservations ?? [];
+    for (const [i, launch] of issued.entries()) {
+      const who = `worker ${i + 1}`;
+      if (launch.launcherRevision !== context.revision) return `${who} was issued for another revision`;
+      if (launch.attemptChallenge !== challenge) return `${who} is not bound to this attempt's challenge`;
+      if (!launch.principal?.trim() || launch.principal.toLowerCase() !== String(principals[i] ?? "").toLowerCase()) {
+        return `${who}'s principal differs from the launcher's issued principal`;
+      }
+      const observation = observations[i];
+      if (!launch.controlObservationDigest || !observation || controlObservationDigestOf(observation) !== launch.controlObservationDigest) {
+        return `${who}'s serialized controls are not the launcher's control observation`;
+      }
+      if (Object.values(observation.controls ?? {}).some((receipt) => receipt.outcome === "fail")) return `${who} observed a failed control`;
+    }
+    if (issued[0].principal.toLowerCase() === issued[1].principal.toLowerCase()) return "the two OS workers ran as one principal";
+    if (record.mechanism === "cross-run-denials") {
+      const seals = issued.map((launch) => launch.crossRun?.receiptBodies);
+      if (!record.seal || seals.some((seal) => !seal || canonicalJson(seal) !== canonicalJson(record.seal))) {
+        return "the cross-run receipt bodies are not the identical seal on both launcher records";
+      }
+    }
+    const wanted = CONFINEMENT_CONTROLS[record.mechanism];
+    const named = new Set((record.controls ?? []).map((c) => c.action));
+    const unnamed = wanted.filter((action) => !named.has(action));
+    return unnamed.length > 0 ? `the record does not name the controls ${unnamed.join(", ")}` : undefined;
+  };
+}
+
 function confinementVerifier(issuanceOf: LaunchIssuanceReader | undefined): LegArtifactVerifier {
   return (artifact, context) => {
     const base = productionBody(artifact, context, CONFINEMENT_FORMAT);
@@ -394,8 +459,8 @@ export function w6xLegVerifiers(trusted: { readonly issuanceOf: LaunchIssuanceRe
   return {
     "narrowed-grant-receiver": receiverVerifier(),
     "narrowed-grant-os-denial": confinementVerifier(issuanceOf),
-    "git-admin-denied": confinementVerifier(issuanceOf),
-    "cross-run-denials": confinementVerifier(issuanceOf),
+    "git-admin-denied": osControlVerifier(),
+    "cross-run-denials": osControlVerifier(),
     "writers-two-harnesses": writerVerifier(writerPairViolations, none, issuanceOf),
     "negative-writers": writerVerifier(negativeWriterViolations, negativeLiveProblems, issuanceOf),
     "interrupt-race-resumers": writerVerifier((r) => raceViolations(r, { crossProcess: true }), raceLiveProblems, issuanceOf),
