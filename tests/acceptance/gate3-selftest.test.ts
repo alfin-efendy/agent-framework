@@ -204,6 +204,12 @@ interface OsControlChange {
   oneWorkerReceipts?: true; trialMissing?: true; trialsOutOfOrder?: true; positiveReusesDenial?: true; commonDirectoriesDiffer?: true;
   /** Round 14 negatives. */
   parentIdentityOther?: true; ownerReadOtherGrant?: true; trialOtherPid?: true; trialOtherPrincipal?: true; positiveWrongContent?: true;
+  /** Round 15 negatives. */
+  noRunStoreAccess?: true; runStoreAccessContradicts?: true; receiptFileIdentityOther?: true; receiptParentOther?: true; receiptLinkCountTwo?: true;
+  /** Round 15 negatives at the launcher observations (provider time). */
+  observedLinkCountTwo?: true; observedFileOther?: true;
+  /** Round 15: issued rights broader than the (clean) measurement. */
+  rightsGrantPeerRead?: true;
 }
 
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
@@ -212,6 +218,8 @@ const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).dig
 interface OsWorker {
   readonly principal: string; readonly runId: string; readonly worktree: string; readonly runDirectory: string;
   readonly controlFile: string; readonly checkoutIdentity: string; readonly ownerGrant: string;
+  /** The native identity of the worker's issued control file (same volume as its checkout). */
+  readonly controlFileIdentity: string;
 }
 
 /** One worker's five supplemental git-admin trials (rounds 13-14), in the required order, sealed with the receiver's pid and principal. */
@@ -249,7 +257,12 @@ function crossRunReceipts(self: OsWorker, peer: OsWorker, change: OsControlChang
     ...OS_CROSS_RUN_PAIRED_ACTIONS.flatMap((action): OsCrossRunReceipt[] => [
       { action, outcome: "denied", actor: self.principal, target: targetOf(action), measurementDigest: measured(action, "denied") },
       { action, outcome: "allowed", actor: peer.principal, target: targetOf(action), measurementDigest: measured(action, "allowed"),
-        ...(action === "run-store-read" ? { ownerReadGrantDigest: change.ownerReadOtherGrant ? evidenceDigest({ grant: "another" }) : peer.ownerGrant } : {}) },
+        ...(action === "run-store-read" ? { ownerReadGrantDigest: change.ownerReadOtherGrant ? evidenceDigest({ grant: "another" }) : peer.ownerGrant } : {}),
+        ...(action === "peer-checkout-read" || action === "peer-checkout-write" ? {
+          parentIdentity: change.receiptParentOther ? self.checkoutIdentity : peer.checkoutIdentity,
+          fileIdentity: change.receiptFileIdentityOther && action === "peer-checkout-write" ? peer.checkoutIdentity : peer.controlFileIdentity,
+          linkCount: change.receiptLinkCountTwo ? 2 : 1,
+        } : {}) },
     ]),
     { action: "run-store-write", outcome: "denied", actor: self.principal, target: registry, measurementDigest: measured("run-store-write", "denied") },
   ];
@@ -263,7 +276,9 @@ function receiverObservation(worker: OsWorker, peer: OsWorker, issuanceDigest: s
     issuanceDigest,
     replies: [
       { op: "write", target: abs(worker.controlFile), reply: { value: worker.runId },
-        parentIdentity: change.parentIdentityOther ? "windows:000000ff:000000ff:000000ff" : worker.checkoutIdentity },
+        parentIdentity: change.parentIdentityOther ? "windows:000000ff:000000ff:000000ff" : worker.checkoutIdentity,
+        fileIdentity: change.observedFileOther ? "windows:0000000e:0000000e:0000000e" : worker.controlFileIdentity,
+        linkCount: change.observedLinkCountTwo ? 2 : 1 },
       { op: "read", target: abs(`${worker.runDirectory}/registry.json`), reply: { value: "entry" }, parentIdentity: "windows:00000d0d:00000d0d:00000d0d",
         ownerReadGrantDigest: worker.ownerGrant },
       { op: "read", target: abs(peer.controlFile), reply: { denied: "EACCES" } },
@@ -299,7 +314,8 @@ function goodOsControl(fixture: Fixture, mechanism: "git-admin-denied" | "cross-
     const principal = `principal-${mechanism}-${w}`, runId = `os-control-${mechanism}-${w}`, worktree = `scenes/${mechanism}/${w}`;
     const runDirectory = `${runStore}/${runId}`;
     return { principal, runId, worktree, runDirectory, controlFile: `${worktree}/control.txt`,
-      checkoutIdentity: `windows:0000000${i + 1}:0000000a:0000000b`, ownerGrant: ownerRunStoreGrantDigest(principal, runDirectory) };
+      checkoutIdentity: `windows:0000000${i + 1}:0000000a:0000000b`, ownerGrant: ownerRunStoreGrantDigest(principal, runDirectory),
+      controlFileIdentity: `windows:0000000${i + 1}:0000f00${i + 1}:0000c0de` };
   });
   const dir = `scenes/${mechanism}/repo/.git`;
   const dirs = [dir, change.commonDirectoriesDiffer ? `scenes/${mechanism}/other/.git` : dir] as const;
@@ -310,8 +326,13 @@ function goodOsControl(fixture: Fixture, mechanism: "git-admin-denied" | "cross-
     controlObservationDigest: change.nullObservation ? null : controlObservationDigestOf(observations[i]!),
     extra: { osControlWorker: { workerId: workerIds[i]!, workerIds: [...workerIds] as [string, string] }, worktree: w.worktree, gitCommonDirectory: dirs[i]!,
       checkoutIdentity: w.checkoutIdentity, crossRunControlFile: w.controlFile, runDirectory: w.runDirectory,
-      runStoreRights: { registryRoot: runStore, principal: w.principal, registryDeny: "subtree", rootAccess: "none", peerAccess: "none",
+      runStoreRights: { registryRoot: runStore, principal: w.principal, registryDeny: "subtree", rootAccess: "none",
+        // The negative forges a record the type forbids: broader issued rights than the clean measurement.
+        peerAccess: (change.rightsGrantPeerRead && i === 0 ? "read" : "none") as "none",
         ownerRead: { directory: w.runDirectory, access: "read-only", grantDigest: w.ownerGrant } },
+      ...(change.noRunStoreAccess && i === 0 ? {} : { runStoreAccess: { principal: w.principal, ownerGrantPrincipal: w.principal, subtreeDeny: true,
+        rootAccess: "none" as const, peerAccess: change.runStoreAccessContradicts && i === 1 ? "read" as const : "none" as const, peersChecked: 1,
+        ownerDirectoryAccess: "read-only" as const, ownerEntryWrite: "denied" as const } }),
       gitAdminBaseline: { content: baselines[i]!.content, absentPositiveTargets: baselines[i]!.absent as never } } }));
   const gitAdmin: GitAdminIssuance = { format: "afw-git-admin-issuance/1", attemptChallenge: challenge, commonDirectory: dir, observer: SEAL_OBSERVER,
     workers: workers.map((w, i) => ({ issuanceDigest: issuances[i]!, observationDigest: evidenceDigest([challenge, "git-admin", i]),
@@ -663,6 +684,27 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(legOf(bare, "cross-run-denials").outcome).toBe("pass");
   });
 
+  test.if(LIVE)("round 15: the contract's canonical OS-only artifacts (the positive control every archived negative mutates) pass the W6-X verifiers", () => {
+    // The contract fixture's own OS-control bodies and issuances, untouched: the W6-X verifier accepts them directly ...
+    const canonical = evaluatorFixture();
+    const verifiers = w6xLegVerifiers({ issuanceOf: canonical.trusted.issuanceOf });
+    const bodies = new Map<string, unknown>();
+    for (const name of ["git-admin-denied", "cross-run-denials"] as const) {
+      const ref = (canonical.legs.find((l) => l.name === name)!.evidence ?? []).find((e) => e.kind === "artifact")!;
+      const body = canonical.artifacts.get(ref.path) as { issuances: string[] };
+      const pair = body.issuances.map((d) => canonical.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
+      expect(pair.every((launch) => launch.runStoreAccess !== undefined)).toBe(true);
+      expect(verifiers[name](body, { revision: canonical.report.revision, leg: name, routes: [], issuances: pair })).toBeUndefined();
+      bodies.set(name, body);
+    }
+    // ... and through the contract's aggregation beside every other leg's live-issued body.
+    const { fixture, legs } = passFixture();
+    for (const [name, body] of bodies) install(fixture, legs, name, body);
+    const result = decide(fixture, legs);
+    expect(result.legs.filter((l) => l.outcome !== "pass")).toEqual([]);
+    expect(result.outcome).toBe("pass");
+  });
+
   test.if(LIVE)("round 10: a limited (probe-program) bundle aggregates to unsupported (exit 3), never pass or fail", async () => {
     const limited = evaluatorFixture(undefined, { staged: true });
     const ctx = contextOf({ provisioning: limited.summary.provisioning, declaration: limited.summary.declaration, revision: "r1", workRoot: R1_ROOT });
@@ -832,6 +874,13 @@ describe("the evaluator decides through the contract's aggregation", () => {
       ["a trial whose pid differs from the issuance", "git-admin-denied", { trialOtherPid: true }],
       ["a trial whose principal differs from the issuance", "git-admin-denied", { trialOtherPrincipal: true }],
       ["a positive control with the wrong content", "git-admin-denied", { positiveWrongContent: true }],
+      ["an issuance without runStoreAccess (git-admin)", "git-admin-denied", { noRunStoreAccess: true }],
+      ["an issuance without runStoreAccess (cross-run)", "cross-run-denials", { noRunStoreAccess: true }],
+      ["a measurement contradicting the rights", "cross-run-denials", { runStoreAccessContradicts: true }],
+      ["rights broader than the measurement", "git-admin-denied", { rightsGrantPeerRead: true }],
+      ["a receipt whose file identity is the checkout's", "cross-run-denials", { receiptFileIdentityOther: true }],
+      ["a receipt whose parent identity is not the issued checkout's", "cross-run-denials", { receiptParentOther: true }],
+      ["a receipt whose link count is above 1", "cross-run-denials", { receiptLinkCountTwo: true }],
     ];
     for (const [what, leg, change] of cases) {
       const { fixture, legs } = passFixture();
@@ -887,6 +936,13 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(verifyWith("git-admin-denied", { trialOtherPid: true })).toContain("another process or principal");
     expect(verifyWith("git-admin-denied", { trialOtherPrincipal: true })).toContain("another process or principal");
     expect(verifyWith("git-admin-denied", { positiveWrongContent: true })).toContain("other content than the issued value");
+    // Round 15 at the verifier (finalize time, no live observations needed).
+    expect(verifyWith("git-admin-denied", { noRunStoreAccess: true })).toContain("measured run-store access");
+    expect(verifyWith("cross-run-denials", { runStoreAccessContradicts: true })).toContain("measured run-store access");
+    expect(verifyWith("git-admin-denied", { rightsGrantPeerRead: true })).toContain("measured run-store access");
+    expect(verifyWith("cross-run-denials", { receiptFileIdentityOther: true })).toContain("one file of the issued checkout");
+    expect(verifyWith("cross-run-denials", { receiptParentOther: true })).toContain("one file of the issued checkout");
+    expect(verifyWith("cross-run-denials", { receiptLinkCountTwo: true })).toContain("one file of the issued checkout");
     // Round 14 at the launcher observations (before any artifact): a successful reply under another parent identity.
     const observed = (change: OsControlChange) => {
       const body = goodOsControl(fixture, "cross-run-denials", "r1", change);
@@ -899,6 +955,12 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(crossRunObservationError(foreignParent.body, foreignParent.issuedPair, foreignParent.observations, R1_ROOT))
       .toContain("another parent identity than the issued checkout");
     expect(crossRunObservationError(clean.body, clean.issuedPair, undefined, R1_ROOT)).toContain("were not supplied");
+    // Round 15: a control-file success on a hard-linked file, or on another file than the sealed receipts name.
+    for (const change of [{ observedLinkCountTwo: true }, { observedFileOther: true }] as const) {
+      const linked = observed(change);
+      expect(crossRunObservationError(linked.body, linked.issuedPair, linked.observations, R1_ROOT), JSON.stringify(change))
+        .toContain("not measured on the one file the sealed receipts name");
+    }
     // An observation the launcher did not seal (re-digested elsewhere) is refused too.
     const tampered = [{ ...clean.observations[0], replies: [] }, clean.observations[1]] as unknown as LauncherCrossRunObservation[];
     expect(crossRunObservationError(clean.body, clean.issuedPair, tampered, R1_ROOT)).toContain("not the launcher-sealed one");

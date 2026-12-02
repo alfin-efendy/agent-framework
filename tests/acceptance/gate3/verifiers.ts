@@ -15,9 +15,9 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import {
   canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, OS_CROSS_RUN_PAIRED_ACTIONS,
-  osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
+  osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest, verifiesRunStoreAccess,
   type ConfinementRecord, type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifier, type LegArtifactVerifiers,
-  type OsControlConfinementRecord, type ProbeReport, type RequiredRealLeg,
+  type OsControlConfinementRecord, type OsCrossRunWorkerReceipts, type ProbeReport, type RequiredRealLeg,
 } from "@afw/schemas";
 import type { LauncherCrossRunObservation } from "@afw/workflow";
 import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE } from "./cutting.ts";
@@ -411,6 +411,15 @@ function osControlVerifier(): LegArtifactVerifier {
       if (Object.values(observation.controls ?? {}).some((receipt) => receipt.outcome === "fail")) return `${who} observed a failed control`;
     }
     if (issued[0].principal.toLowerCase() === issued[1].principal.toLowerCase()) return "the two OS workers ran as one principal";
+    // Round 15: the launcher's INDEPENDENT effective-access measurement must confirm the issued rights.
+    for (const [i, launch] of issued.entries()) {
+      const rights = launch.runStoreRights, measured = launch.runStoreAccess;
+      if (!rights || rights.principal !== launch.principal || !verifiesRunStoreAccess(measured, launch.principal) ||
+          measured!.principal !== rights.principal || rights.registryDeny !== "subtree" || measured!.rootAccess !== rights.rootAccess ||
+          measured!.peerAccess !== rights.peerAccess || measured!.ownerDirectoryAccess !== rights.ownerRead.access) {
+        return `worker ${i + 1}'s measured run-store access does not confirm its issued rights`;
+      }
+    }
     // The denials the record may claim are exactly those the launcher's seal carries.
     let observer: string | undefined;
     if (record.mechanism === "cross-run-denials") {
@@ -436,6 +445,20 @@ function osControlVerifier(): LegArtifactVerifier {
             return `worker ${i + 1}'s seal does not measure the ${action} denial with its positive control`;
           }
         }
+        // Round 15: the allowed checkout reads/writes were measured on ONE file (link count 1) whose parent is the
+        // owner's issued checkout; no other receipt carries a file identity.
+        const ownerCheckout = issued[1 - i]!.checkoutIdentity;
+        const checkoutAllowed = worker.receipts.filter((r) => r.outcome === "allowed" && (r.action === "peer-checkout-read" || r.action === "peer-checkout-write"));
+        const fileIdentity = checkoutAllowed[0]?.fileIdentity;
+        if (!ownerCheckout || checkoutAllowed.length !== 2 || !fileIdentity || issued.some((launch) => launch.checkoutIdentity === fileIdentity) ||
+            fileIdentity.split(":", 2).join(":") !== ownerCheckout.split(":", 2).join(":") ||
+            checkoutAllowed.some((r) => r.parentIdentity !== ownerCheckout || r.fileIdentity !== fileIdentity || r.linkCount !== 1)) {
+          return `worker ${i + 1}'s checkout controls were not measured on one file of the issued checkout`;
+        }
+        if (worker.receipts.some((r) => !checkoutAllowed.includes(r) && (r.parentIdentity !== undefined || r.fileIdentity !== undefined || r.linkCount !== undefined))) {
+          return `worker ${i + 1}'s seal attaches file identities to another receipt`;
+        }
+        if (proof[1 - i]?.receipts.some((r) => r.fileIdentity === fileIdentity)) return "both workers' checkout controls name one file";
         // The allowed owner read: the peer's issued read-only grant on exactly its issued registry entry.
         const owner = issued[1 - i]!;
         const rights = owner.runStoreRights;
@@ -520,6 +543,7 @@ export function crossRunObservationError(record: OsControlConfinementRecord,
   if (record.mechanism !== "cross-run-denials") return undefined;
   if (!observations || observations.length !== 2) return "the cross-run receivers' launcher observations were not supplied";
   const key = (file: string) => path.resolve(file).toLowerCase();
+  const sealedReceipts = (record.seal as { readonly osControls?: { readonly workers?: readonly OsCrossRunWorkerReceipts[] } } | undefined)?.osControls?.workers;
   for (const [i, launch] of issued.entries()) {
     const observation = observations[i]!;
     const sealed = launch.crossRun?.workers.find((w) => w.issuanceDigest === record.issuances[i]);
@@ -537,6 +561,11 @@ export function crossRunObservationError(record: OsControlConfinementRecord,
       if (target === controlFile) {
         if (reply.parentIdentity !== launch.checkoutIdentity || reply.ownerReadGrantDigest !== undefined) {
           return `worker ${i + 1} succeeded on its control file under another parent identity than the issued checkout`;
+        }
+        // Round 15: measured on ONE file (link count 1), the very file the peer's sealed allowed checkout receipts name.
+        const sealedFile = sealedReceipts?.[1 - i]?.receipts.find((r) => r.outcome === "allowed" && r.action === "peer-checkout-read")?.fileIdentity;
+        if (reply.linkCount !== 1 || !reply.fileIdentity || reply.fileIdentity !== sealedFile) {
+          return `worker ${i + 1}'s control-file success was not measured on the one file the sealed receipts name`;
         }
       } else if (reply.op !== "read" || target !== ownEntry || !reply.parentIdentity ||
           reply.ownerReadGrantDigest !== launch.runStoreRights.ownerRead.grantDigest) {
