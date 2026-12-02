@@ -6,10 +6,12 @@
 // cannot confirm its item reports it missing. Remediation text names what to provision
 // and never carries a secret or a machine path.
 
+import { lstatSync } from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import { isIP } from "node:net";
 import { RUNNER_PROVISIONING_ITEMS, type ProvisioningCheck, type ProvisioningReport } from "@afw/schemas";
-import { BATCH_LOGON_RIGHT, CREATION_PRIVILEGES, FILE_ACCESS, type FileAce, type FirewallPolicy, type FirewallRule, type WindowsApi } from "./win-api.ts";
+import { ACE_INHERIT, BATCH_LOGON_RIGHT, CREATION_PRIVILEGES, FILE_ACCESS, type FileAce, type FirewallPolicy, type FirewallRule, type WindowsApi } from "./win-api.ts";
 
 export type RunnerProvisioningItem = typeof RUNNER_PROVISIONING_ITEMS[number];
 
@@ -52,7 +54,19 @@ export function egressProbeDestination(env: Readonly<Record<string, string | und
 }
 
 /** What the operator must do for each runner item. No secret, no machine path. */
-export const RUNNER_ITEM_REMEDIATION: Readonly<Record<RunnerProvisioningItem, string>> = Object.freeze({
+/**
+ * The runner item for the run registry root's descriptor (contract rounds 17–18): the launcher
+ * admits a registry only when its root is protected and carries only the administrative
+ * entries, the runner account's own allow and the workers' deny-alls. It is detected natively
+ * below and joins the report as soon as the shared vocabulary (`RUNNER_PROVISIONING_ITEMS`)
+ * lists it.
+ */
+export const RUN_REGISTRY_ITEM = "os.run-registry-protected";
+
+export const RUNNER_ITEM_REMEDIATION: Readonly<Record<RunnerProvisioningItem | typeof RUN_REGISTRY_ITEM, string>> = Object.freeze({
+  [RUN_REGISTRY_ITEM]: "protect the run registry root (the runs directory under the work root): disable its inheritance so that its only " +
+    "allow entries are SYSTEM, Administrators and the runner account itself (no Users, Authenticated Users or other allow); " +
+    "the applier adds each worker's explicit inheritable deny-all",
   "os.windows-host": "run the confined backend on a Windows host (Windows 8 or later, for nested Job Objects)",
   "os.worker-accounts": "create at least two distinct, enabled, non-administrator local worker accounts, grant each the batch logon right, " +
     "list them in " + WORKER_ACCOUNTS_ENV + ", and give the work root no access entry for them or for Everyone, Authenticated Users, Users or BATCH",
@@ -123,8 +137,43 @@ function credentialMatches(stored: string | undefined, account: string): boolean
  * Detect every runner-level `os.*` item. The report lists all six items in canonical
  * order, each `present` or missing with its remediation.
  */
+/** The administrative principals a run registry root may allow (with the runner account itself). */
+const ADMINISTRATIVE_SIDS: readonly string[] = Object.freeze(["S-1-5-18", "S-1-5-32-544"]);
+const WORKER_ACCOUNT_SID = /^S-1-5-21-(?:\d+-){3}\d+$/i;
+
+/**
+ * The first defect of a run registry root against the descriptor the launcher admits
+ * (undefined when sound), read natively and failing closed: a local, non-link directory whose
+ * DACL is PROTECTED (no inherited entry), whose allow entries name only SYSTEM,
+ * Administrators or the runner account, whose deny entries are explicit inheritable deny-alls
+ * for worker account SIDs, and whose explicit denies precede its explicit allows.
+ */
+export function runRegistryLayoutError(api: WindowsApi, registryRoot: string, runner: string): string | undefined {
+  const stat = lstatSync(registryRoot, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return "the run registry root is not a local directory";
+  let security: { readonly protected: boolean; readonly aces: readonly FileAce[] };
+  try { security = api.fileSecurity(registryRoot); } catch { return "the run registry root's descriptor could not be read"; }
+  if (!security.protected) return "the run registry root inherits entries (its descriptor is not protected)";
+  const administrative = [...ADMINISTRATIVE_SIDS, runner];
+  let allowSeen = false;
+  for (const ace of security.aces) {
+    if (ace.inherited) return "the run registry root carries an inherited entry";
+    if (ace.allow) {
+      if (!administrative.some((sid) => same(sid, ace.sid))) return "the run registry root allows a non-administrative principal";
+      allowSeen = true;
+      continue;
+    }
+    if (allowSeen) return "the run registry root's entries are not in canonical order";
+    if (administrative.some((sid) => same(sid, ace.sid))) continue;
+    if (!WORKER_ACCOUNT_SID.test(ace.sid) || ace.flags !== ACE_INHERIT || ace.mask !== FILE_ACCESS.ALL) {
+      return "the run registry root carries a deny entry that is not a worker's inheritable deny-all";
+    }
+  }
+  return undefined;
+}
+
 export function detectWindowsProvisioning(probe: WindowsProvisioningProbe): ProvisioningReport {
-  const present = new Set<RunnerProvisioningItem>();
+  const present = new Set<string>();
   const [major, minor] = probe.release.split(".").map((part) => Number(part));
   const windows = probe.platform === "win32" && Number.isFinite(major) && (major! > 6 || (major === 6 && (minor ?? 0) >= 2));
   if (windows) {
@@ -138,7 +187,7 @@ export function detectWindowsProvisioning(probe: WindowsProvisioningProbe): Prov
   return { checks };
 }
 
-function detectOnWindows(api: WindowsApi, probe: WindowsProvisioningProbe, present: Set<RunnerProvisioningItem>): void {
+function detectOnWindows(api: WindowsApi, probe: WindowsProvisioningProbe, present: Set<string>): void {
   const accounts = workerAccountsOf(probe.env);
   const facts = accounts.map((account) => accountFacts(api, account));
   let runner: string | undefined;
@@ -154,6 +203,9 @@ function detectOnWindows(api: WindowsApi, probe: WindowsProvisioningProbe, prese
     workRootClosed = !aces.some((ace) => ace.allow && (WORKER_GROUP_SIDS.some((g) => same(g, ace.sid)) || workerSids.some((w) => same(w, ace.sid))));
   } catch { workRootClosed = false; }
   if (enough && workRootClosed && facts.every((f) => f.user && f.lowPrivilege && f.batchRight)) present.add("os.worker-accounts");
+
+  // The run registry root the launcher admits (reported once the shared vocabulary lists the item).
+  if (runner && runRegistryLayoutError(api, path.join(probe.workRoot, "runs"), runner) === undefined) present.add(RUN_REGISTRY_ITEM);
 
   const distinct = new Set(sids.map((sid) => sid?.toUpperCase()));
   if (enough && runner && facts.every((f) => f.sid && f.user && !same(f.sid, runner!)) && distinct.size === facts.length) {

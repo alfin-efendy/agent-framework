@@ -43,6 +43,7 @@ import { gitCommonDirOf, localGitReference, WindowsConfinementApplier } from "..
 import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type GitAdminMeasurement,
   type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
 import { routeExercises } from "../src/boundary/route-exercise.ts";
+import { SUPERVISOR_GRANT as WORKFLOW_SUPERVISOR_GRANT } from "../src/index.ts";
 import { measureOpenControlFile } from "../src/boundary/windows/handle-identity.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { registryRoot, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
@@ -91,8 +92,10 @@ interface Rig {
 function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[];
   verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"] } = {}): Rig {
   const root = suiteRoot("win-backend-");
-  for (const dir of ["worktrees", "runs", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
+  for (const dir of ["worktrees", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
   const api = new FakeWindowsApi();
+  // The scratch run registry is provisioned like the runner's (a protected root, administrative entries only).
+  api.provisionRegistryRoot(path.join(root, "runs"));
   const accounts = options.accounts ?? [`afw-w1-${RUN}-${++unique}`, `afw-w2-${RUN}-${unique}`];
   const sids = accounts.map((_, i) => `S-1-5-21-100-200-300-${2001 + unique * 10 + i}`);
   accounts.forEach((account, i) => {
@@ -354,7 +357,13 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(tokens.some((token) => r.api.open.has(token))).toBe(false);
     expect((r.api.aces.get(path.resolve(unopened.spawn.checkout)) ?? []).some((ace) => ace.allow)).toBe(false);
     expect(await r.fence.observe(unopened.spawn.assignment)).toBeUndefined(); // no witness is ever claimed
-    const opened = await establish(r, "opened");
+    // A released run keeps its directory with the owner grant revoked, so the next issuance uses a
+    // FRESH run registry (never one holding a directory whose grant was revoked).
+    const fresh = path.join(r.root, "registry-after-release");
+    r.api.provisionRegistryRoot(path.join(fresh, "runs"));
+    const reissued = await r.launcher.establish({ ...request(r, "opened"), runRegistryWorkRoot: fresh });
+    if (!reissued.established) throw new Error(`establish failed (${reissued.state}): ${reissued.reason}`);
+    const opened = reissued;
     const child = await r.creator.open(opened.spawn, ["--print"]);
     expect(r.creator.releaseUnopened(opened.spawn)).toBe(false);
     // Even once the work child's job is empty, only the fence path may release it.
@@ -780,6 +789,8 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     // default (never a worker's own grant), the authority the probe session serializes.
     const supervisorGrant = { level: "read-only", tools: { allow: [], deny: [] }, network: "off" } as unknown as Grant;
     expect(SUPERVISOR_OBSERVER_AUTHORITY).toEqual({ workerIdentity: "afw-supervisor", grantDigest: evidenceDigest(grantCanonicalString(supervisorGrant)) });
+    // The observer authority is the probe session's own supervisor grant (the barrel's SUPERVISOR_GRANT), not a copy.
+    expect(SUPERVISOR_OBSERVER_AUTHORITY.grantDigest).toBe(evidenceDigest(grantCanonicalString(WORKFLOW_SUPERVISOR_GRANT)));
     expect(a.receipts.trusted!.observerAuthority).toEqual(SUPERVISOR_OBSERVER_AUTHORITY);
     expect(b.receipts.trusted!.observerAuthority).toEqual(SUPERVISOR_OBSERVER_AUTHORITY);
     // The grant-aware launcher seal admits the pair (a relabelled own control first fails the seal).
@@ -1241,6 +1252,7 @@ describe("the run-store rights: a subtree deny on the registry and read-only acc
     for (const scope of [undefined, "scopes/probe-scope"] as const) {
       const r = rig();
       const scopeRoot = scope ? path.join(r.root, ...scope.split("/")) : r.root;
+      if (scope) r.api.provisionRegistryRoot(path.join(scopeRoot, "runs"));
       const outcome = await r.launcher.establish({ ...request(r, "rights-" + (scope ? "scoped" : "default")), runRegistryWorkRoot: scopeRoot });
       if (!outcome.established) throw new Error(outcome.reason);
       const workRoot = path.resolve(resolveWorkRoot().workRoot);

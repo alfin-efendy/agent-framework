@@ -6,7 +6,7 @@
 // no secret or path), 1 when a DECLARED item is missing, 2 when it cannot run.
 
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { RUNNER_PROVISIONING_ITEMS, type ProvisioningReport } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
@@ -14,8 +14,9 @@ import { renderProvisionCheck, runProvisionCheck } from "../../../scripts/provis
 import { classifyProvisioning, EMPTY_PROVISIONING_DECLARATION, parseProvisioningDeclaration } from "@afw/schemas";
 import {
   detectWindowsProvisioning, egressProbeDestination, missingRunnerItems, RUNNER_ITEM_REMEDIATION, workerAccountsOf, workerCredentialRef,
-  WORKER_GROUP_SIDS, type WindowsProvisioningProbe,
+  WORKER_GROUP_SIDS, type WindowsProvisioningProbe, RUN_REGISTRY_ITEM, runRegistryLayoutError,
 } from "../src/boundary/windows/provisioning.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { WindowsWorkerIdentitySource } from "../src/boundary/windows/identity.ts";
 import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts";
 import { FakeWindowsApi, firewallPolicyOf, suiteRoot } from "./_boundary-doubles.ts";
@@ -161,6 +162,69 @@ describe("runner-level os.* detection", () => {
       expect(egressProbeDestination({ AFW_EGRESS_PROBE_DESTINATION: bad })).toBeUndefined();
     }
     expect(WORKER_GROUP_SIDS).toContain("S-1-5-11");
+  });
+});
+
+// Contract rounds 17–18: the launcher admits a run registry only when its root is protected and
+// carries only the administrative entries, the runner account's own allow and the workers'
+// deny-alls. The detector reads that natively and fails closed; its item id is RUN_REGISTRY_ITEM.
+describe("the run registry root's descriptor (os.run-registry-protected)", () => {
+  const runner = process.platform === "win32" ? windowsApi().currentUserSid() : "S-1-5-21-0-0-0-500";
+  const provisioned = () => {
+    const api = new FakeWindowsApi();
+    const root = path.join(suiteRoot("registry-layout-"), "runs");
+    api.provisionRegistryRoot(root);
+    return { api, root };
+  };
+
+  test("the item id and its remediation name the operator step without a machine path", () => {
+    expect(RUN_REGISTRY_ITEM).toBe("os.run-registry-protected");
+    expect(RUNNER_ITEM_REMEDIATION[RUN_REGISTRY_ITEM]).toMatch(/disable its inheritance/);
+    expect(RUNNER_ITEM_REMEDIATION[RUN_REGISTRY_ITEM]).not.toMatch(/[A-Za-z]:\\|\/home\//);
+  });
+
+  test("a protected root with only the administrative entries, the runner's allow and the workers' deny-alls is sound", () => {
+    const { api, root } = provisioned();
+    expect(runRegistryLayoutError(api, root, runner)).toBeUndefined();
+    api.setFileAce(root, "S-1-5-21-100-200-300-7001", false, FILE_ACCESS.ALL);
+    api.setFileAce(root, "S-1-5-21-100-200-300-7002", false, FILE_ACCESS.ALL);
+    expect(runRegistryLayoutError(api, root, runner)).toBeUndefined();
+  });
+
+  test.each([
+    ["an unprotected root", (api: FakeWindowsApi, root: string) => { api.protectedPaths.delete(path.resolve(root)); }, "not protected"],
+    ["a Users allow", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.push({ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    ["an Authenticated Users allow", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.push({ sid: "S-1-5-11", allow: true, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    ["a worker's own allow", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.push({ sid: "S-1-5-21-100-200-300-7001", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    // The shim keeps a protected descriptor free of inherited entries and in canonical order, so these
+    // two answers are given by the emulated OS directly (a descriptor a real protected DACL cannot hold).
+    ["an inherited entry", (api: FakeWindowsApi, root: string) => { const security = api.fileSecurity(root);
+      api.fileSecurity = () => ({ protected: true, aces: [...security.aces, { sid: "S-1-5-18", allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: true }] }); },
+      "inherited entry"],
+    ["a partial deny", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.WRITE_BITS, flags: 3, inherited: false }); },
+      "not a worker's inheritable deny-all"],
+    ["a non-inheritable deny", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 0, inherited: false }); },
+      "not a worker's inheritable deny-all"],
+    ["a deny after an allow", (api: FakeWindowsApi, root: string) => { const security = api.fileSecurity(root);
+      api.fileSecurity = () => ({ protected: true, aces: [...security.aces, { sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }] }); },
+      "canonical order"],
+    ["a missing root", (_api: FakeWindowsApi, root: string) => { rmSync(root, { recursive: true, force: true }); }, "not a local directory"],
+  ] as const)("%s is refused", (_name, damage, reason) => {
+    const { api, root } = provisioned();
+    damage(api, root);
+    expect(runRegistryLayoutError(api, root, runner)).toContain(reason);
+  });
+
+  // On a Windows host the same check runs over the REAL descriptor.
+  test.skipIf(process.platform !== "win32")("natively: an icacls-protected root is sound, an inheriting directory is refused", () => {
+    const { root } = provisioned();
+    expect(runRegistryLayoutError(windowsApi(), root, runner)).toBeUndefined();
+    const inheriting = path.join(suiteRoot("registry-inheriting-"), "runs");
+    mkdirSync(inheriting);
+    expect(runRegistryLayoutError(windowsApi(), inheriting, runner)).toContain("not protected");
   });
 });
 

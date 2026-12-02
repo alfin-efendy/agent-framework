@@ -46,6 +46,7 @@ import { bindLauncherGitAdminObservations, controlDirectoryIdentity, launcherIss
   type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
   type LauncherCrossRunObservedReply } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
+import { SUPERVISOR_GRANT } from "../../supervisor/probe-session.ts";
 import { diagnosticAccepted, harnessName, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
 import { measureOpenControlFile } from "./handle-identity.ts";
@@ -57,17 +58,16 @@ import type { WindowsApi } from "./win-api.ts";
 export const WINDOWS_BOOTSTRAP_PROVISIONING = "windows-launcher-owned-bootstrap/1";
 export const HOOK_COMPONENT = BOOTSTRAP_HOOK_COMPONENT;
 
-/** The supervisor's own observer grant: read-only, no tools, no network (the probe session serializes the same). */
-const SUPERVISOR_OBSERVER_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
 /**
  * The ONE supervisor-owned observer authority every bootstrap receipt records by default
  * (never derived from a worker's own grant), so both workers of a probe attempt — a writer
  * and a read-only worker included — carry the same observer and their cross-run controls
- * can be sealed together. It is the authority the probe session serializes as its supervisor.
+ * can be sealed together. It is the authority the probe session serializes as its supervisor:
+ * the same identity under the probe session's own `SUPERVISOR_GRANT`.
  */
 export const SUPERVISOR_OBSERVER_AUTHORITY = Object.freeze({
   workerIdentity: "afw-supervisor",
-  grantDigest: evidenceDigest(grantCanonicalString(SUPERVISOR_OBSERVER_GRANT)),
+  grantDigest: evidenceDigest(grantCanonicalString(SUPERVISOR_GRANT)),
 });
 
 const sha = (bytes: Uint8Array | string) => "sha-256:" + createHash("sha256").update(bytes).digest("hex");
