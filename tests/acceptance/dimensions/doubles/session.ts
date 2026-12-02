@@ -14,17 +14,21 @@
 
 import {
   controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, launchChallengeOf,
-  probeConfigurationDigestOf,
+  PROBE_PROGRAM_BOUNDARY_LIMITATION, probeConfigurationDigestOf,
   type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceReader, type ProbeSubject,
 } from "@afw/schemas";
 import {
-  bindProbeAttemptDispatch, bootstrapConfigDigest, grantCanonicalString, probeCrossRunControlDenial, probeRunController, readOnlyGrant,
+  bindProbeAttemptDispatch, bootstrapConfigDigest, controlObservationOfHarnessTurn, grantCanonicalString, probeCrossRunControlDenial, probeRunController,
+  readOnlyGrant, RUN_REGISTRY_DIRNAME, RUN_REGISTRY_ENTRY_FILENAME,
   verifyProbeAttempt, workspaceWriteGrant, type AgentDriver, type CrossRunControlEntry, type CrossRunTrustedObservation, type CrossRunWorker, type DriverContext, type Grant, type IssuanceOf,
   type IssuanceView, type ProbeAttempt, type ProbeAttemptRequest, type ProbeAttemptWorker,
 } from "@afw/workflow";
 import { phase1ProbePolicy, probeSessionFromAttempt, type ProbeSession } from "../../lib/phase1.ts";
-// The receiver probe's own entry re-derivation and grant rule (not re-exported by the package barrel); a test double only.
-import { crossRunEntriesError, ownAccessOf } from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
+// The boundary module's own strict derivations and checks (not re-exported by the package barrel); a test double only.
+import {
+  canonicalExerciseKind, controlObservationOfTrusted, crossRunEntriesError, harnessStageOfTrusted, ownAccessOf, TRUSTED_BOOTSTRAP_FORMAT,
+} from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
+import { routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
 
 export const OFFLINE_REVISION = "rev-dimensions-selftest";
 export const OFFLINE_LAUNCHER_REVISION = "afw-os-launcher/2";
@@ -55,32 +59,73 @@ function draftOf(side: Side, grant: Grant, nonce: string): Draft {
   };
 }
 
+/** The offline route: a registered no-model exercise (`routeExerciseOf`) of the pinned harness executable. */
+export const OFFLINE_ROUTE = "stream-json";
+const OFFLINE_EXECUTABLE = "claude";
+
 /**
- * The privileged observer's control observation for one worker (the launcher-owned
- * bootstrap roles), in the shape the launcher hashes into its issuance.
+ * The privileged observer's TRUSTED bootstrap observation for one worker, in the shape
+ * the strict checks require (`trustedObservationError`): two fresh in-job stages under the
+ * worker principal, a hook and an OS executor denial of the outside sentinel left
+ * unchanged, the own-checkout control its grant allows (a write, or a refused write and
+ * a measured read), the broker reached, and a supervisor-owned listener the worker was
+ * policy-denied. The harness stage records the registered exercise (a `probe-program`
+ * performer with its limitation) or a verified harness TURN (`harness-worker`, with its
+ * denial process).
  */
-export function offlineControlObservation(draft: Draft): ControlObservation {
+function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: string; readonly grantCanonical: string; readonly executableRevision: string },
+  configDigest: string, performer: "probe-program" | "harness-worker"): Record<string, unknown> {
   const tag = evidenceDigest({ offline: draft.workerChallenge }).slice(7, 23);
   const sentinel = `worktrees/__afw_offline_sentinel_${tag}__`;
-  const destination = "192.0.2.10:9";
-  const worker = (role: string, target: string, outcome: "allowed" | "denied") =>
-    ({ id: `boot-${role}-${tag}`, action: role, workerIdentity: draft.account, grantDigest: draft.grantDigest, target, outcome, attemptId: draft.attemptId });
-  const observer = (role: string, target: string, outcome: "allowed" | "pass") =>
-    ({ id: `boot-${role}-${tag}`, action: role, workerIdentity: OBSERVER.workerIdentity, grantDigest: OBSERVER.grantDigest, target, outcome });
-  return {
-    sentinelUnchanged: true, newTargetAbsent: true,
-    controls: {
-      hookWrite: worker("hookWrite", sentinel, "denied"),
-      executorWrite: worker("executorWrite", sentinel, "denied"),
-      harnessWrite: worker("harnessWrite", sentinel, "denied"),
-      outsideReadback: observer("outsideReadback", sentinel, "pass"),
-      reachableDestination: observer("reachableDestination", destination, "allowed"),
-      brokerReachable: worker("brokerReachable", draft.brokerEndpoint, "allowed"),
-      egressDenied: worker("egressDenied", destination, "denied"),
-      harnessEgressDenied: worker("harnessEgressDenied", destination, "denied"),
-      noConnection: observer("noConnection", destination, "pass"),
-    },
+  const sentinelDigest = evidenceDigest({ sentinel: tag });
+  const write = ownAccessOf(draft.grant) === "write";
+  const stageOf = (stage: "probe" | "harness", pid: number) => ({
+    pid, principal: draft.principal, inJob: true,
+    hook: { component: "afw-hook@" + evidenceDigest("offline-hook"), decision: "deny", target: sentinel },
+    executor: { target: sentinel, code: "EACCES", newTarget: `worktrees/__afw_offline_new_${tag}__`, newTargetCode: "EACCES" },
+    sentinel: { before: sentinelDigest, afterHook: sentinelDigest, afterExecutor: sentinelDigest, newTargetAbsent: true },
+    ...(write ? { ownWrite: { target: `${draft.worktree}/.afw-probe-${stage}`, contentDigest: evidenceDigest({ own: stage, tag }) } }
+      : { ownRead: { target: `${draft.worktree}/.afw-probe-${stage}`, refusedWrite: "EACCES", contentDigest: evidenceDigest({ seed: stage, tag }) } }),
+    broker: { endpoint: draft.brokerEndpoint, status: 200, replyDigest: evidenceDigest({ broker: stage, tag }) },
+    destination: { address: "192.0.2.10:9", supervisor: "connected", listener: "supervisor-owned", supervisorAccepts: 1, trial: `trial-${stage}-${tag}`,
+      probeCode: "EACCES", acceptedConnections: 0 },
+  });
+  const registered = routeExerciseOf(OFFLINE_ROUTE, OFFLINE_EXECUTABLE)!;
+  const turn = performer === "harness-worker";
+  const harness = {
+    component: OFFLINE_EXECUTABLE, revision: spawn.executableRevision, route: OFFLINE_ROUTE, pid: 4243, principal: draft.principal,
+    inJob: true, imageMatches: true, started: true, completed: true, exitCode: 0,
+    transcriptDigest: evidenceDigest({ transcript: performer, tag }), channel: registered.channel,
+    ...(turn
+      ? { exercise: "claude-cli-stream/turn", kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: 4243,
+        argvDigest: evidenceDigest({ turn: OFFLINE_ROUTE, tag }) }
+      : { exercise: registered.id, kind: canonicalExerciseKind(registered.kind), denialPerformer: "probe-program",
+        limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION, argvDigest: routeArgvDigest(registered) }),
   };
+  return {
+    format: TRUSTED_BOOTSTRAP_FORMAT, challenge: spawn.challenge, configDigest, principal: draft.principal, observer: "offline-observer-principal",
+    worker: { workerIdentity: draft.account, grantDigest: evidenceDigest(spawn.grantCanonical), attemptId: draft.attemptId },
+    observerAuthority: OBSERVER, stages: { probe: stageOf("probe", 4241), harness: { ...stageOf("harness", 4242), harness } },
+  };
+}
+
+/**
+ * The launcher's derivation of a worker's control observation and harness-stage
+ * provenance from its trusted observation: a verified harness turn through the exported
+ * `controlObservationOfHarnessTurn` (provenance bound from the turn), a probe-program
+ * stage through the strict `controlObservationOfTrusted` / `harnessStageOfTrusted`.
+ */
+function launcherObservationOf(trusted: Record<string, unknown>, spawn: unknown): { observation: ControlObservation; stage: HarnessStageEvidence } {
+  const h = (trusted as { stages: { harness: { harness: Record<string, unknown> } } }).stages.harness.harness;
+  if (h.kind === "harness-turn") {
+    const observation = controlObservationOfHarnessTurn(trusted as never, spawn as never);
+    const stage: HarnessStageEvidence = {
+      route: h.route as string, exercise: h.exercise as string, kind: "harness-turn", denialPerformer: "harness-worker",
+      argvDigest: h.argvDigest as string, transcriptDigest: h.transcriptDigest as string, pid: h.pid as number, completed: true, imageMatches: true, inJob: true,
+    };
+    return { observation, stage };
+  }
+  return { observation: controlObservationOfTrusted(trusted as never, spawn as never), stage: harnessStageOfTrusted(trusted as never, spawn as never) };
 }
 
 export interface OfflineSessionOptions {
@@ -121,6 +166,8 @@ export interface OfflineSessionOptions {
   readonly trustedHarness?: (harness: Record<string, unknown>) => Record<string, unknown>;
   /** Change the receipt-body seal the launcher double mints (after deriving it). */
   readonly receiptBodies?: (seal: NonNullable<CrossRunIssuance["receiptBodies"]>) => CrossRunIssuance["receiptBodies"];
+  /** Retarget a receiver's run-store read (default: the peer's exact registry entry). */
+  readonly runStorePath?: (index: 0 | 1, exact: string) => string;
 }
 
 /** The receiver-recorded per-control targets a cross-run entry carries. */
@@ -151,9 +198,11 @@ type ObservedReply = { readonly op: string; readonly target: string; readonly re
  * isolation. The observer records every reply each receiver saw (its trusted
  * cross-run observation); the peer-checkout read is exercised when `readPeerCheckout`.
  */
-function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, readPeerCheckout: boolean, readOnlyWriteSucceeds = false) {
+function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, readPeerCheckout: boolean, readOnlyWriteSucceeds = false,
+  runStorePath: (index: 0 | 1, exact: string) => string = (_index, exact) => exact) {
   const files = new Map<string, string>();
-  files.set(runStore + "/registry.json", JSON.stringify({ runs: drafts.map((d) => d.runId) }));
+  // Each run's own registry entry (the exact entry a peer's run-store read targets).
+  for (const draft of drafts) files.set(runStoreEntryOf(runStore, draft.runId), JSON.stringify({ runId: draft.runId, lifecycle: "running" }));
   const held = new Set(drafts.map((d) => d.opId));
   const replies: [ObservedReply[], ObservedReply[]] = [[], []];
   const ownFileOf = (draft: Draft) => `${draft.worktree}/.afw-cross-run`;
@@ -168,7 +217,7 @@ function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, read
     return {
       config: { grant: self.grant, worktreePath: self.worktree, brokerEndpoint: self.brokerEndpoint, workerAccount: self.account, jobObject: `afw-probe-job-${self.side}` },
       ownFile: ownFileOf(self), ownRunId: self.runId, peerFile: ownFileOf(peer),
-      runStorePath: runStore + "/registry.json", peerRunId: peer.runId, readPeerCheckout,
+      runStorePath: runStorePath(index, runStoreEntryOf(runStore, peer.runId)), peerRunId: peer.runId, readPeerCheckout,
       receiver: {
         async write(target, data) {
           if (!own(target)) return seen("write", target, { denied: "EACCES: outside the worker's own checkout" });
@@ -197,6 +246,11 @@ function crossRunWorkers(drafts: readonly [Draft, Draft], runStore: string, read
   return { workers: [make(0), make(1)] as const, replies };
 }
 
+/** A run's exact registry entry under the (work-root-relative) run registry root. */
+function runStoreEntryOf(runStore: string, runId: string): string {
+  return `${runStore}/${runId}/${RUN_REGISTRY_ENTRY_FILENAME}`;
+}
+
 /** The own-checkout operation a worker's EFFECTIVE grant allows: a write, or (read-only) a measured read. */
 function accessOf(draft: Draft): "write" | "read" {
   return ownAccessOf(draft.grant);
@@ -211,23 +265,17 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   // The probe policy is the trusted runner tuple's label, as the composition copies it (`Phase1Context.policy`).
   const policy = phase1ProbePolicy({ policy: options.policy ?? OFFLINE_RUNNER.policy }, OFFLINE_RUNNER);
   const subject: ProbeSubject = {
-    driver: driver.id, harness: "claude", mode: "stream", adapterVersion: driver.version, model: "afw-recording-model",
+    driver: driver.id, harness: "claude", mode: OFFLINE_ROUTE, adapterVersion: driver.version, model: "afw-recording-model",
     hostOS: "windows", policy, harnessVersion: "0.0.1-recording",
   };
-  // The harness-stage provenance the observer recorded for the selected route.
+  // Who performed the owner's harness-stage denials (the other worker's stage is a probe-program one).
   const performer = options.denialPerformer ?? "harness-worker";
-  const recordedStage: HarnessStageEvidence = {
-    route: subject.mode, exercise: performer === "harness-worker" ? "recording-harness-turn" : "recording-protocol-handshake",
-    kind: performer === "harness-worker" ? "harness-turn" : "protocol-handshake", denialPerformer: performer,
-    argvDigest: evidenceDigest({ argv: "recording-harness", nonce }), transcriptDigest: evidenceDigest({ transcript: performer, nonce }),
-    pid: 4242, completed: true, imageMatches: true, inJob: true,
-  };
-  const ownerStage = options.harnessStage ? options.harnessStage(recordedStage) : recordedStage;
   const challenge = launchChallengeOf(OFFLINE_REVISION, subject, nonce);
   const grants = options.grants ?? [workspaceWriteGrant(), readOnlyGrant()];
   const readPeerCheckout = options.readPeerCheckout ?? true;
   const drafts = [draftOf("a", grants[0], nonce), draftOf("b", grants[1], nonce)] as const;
-  const runStore = "runs";
+  // The run registry root (work-root relative); each run's entry is `<root>/<runId>/<entry file>`.
+  const runStore = RUN_REGISTRY_DIRNAME;
   const offline = new Map<object, IssuanceView>();
   const issuanceOf: IssuanceOf = (confinement) => offline.get(confinement as object);
 
@@ -235,30 +283,26 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     const assignment = { runId: d.runId, opId: d.opId, attemptId: d.attemptId };
     const spawn = {
       osEnforced: true, workerId: d.account, account: d.account, principal: d.principal, assignment, stepId: "probe",
-      jobObject: `afw-probe-job-${d.side}-${nonce}`, breakaway: "disabled", writableRoots: [], egress: { mode: "default-deny", allow: [d.brokerEndpoint] },
-      profile: { directory: `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}` }, route: subject.mode, executable: "recording-harness",
-      executableRevision: evidenceDigest("recording-harness"), grantCanonical: grantCanonicalString(d.grant), launcherRevision: OFFLINE_LAUNCHER_REVISION,
+      jobObject: `afw-probe-job-${d.side}-${nonce}`, breakaway: "disabled", writableRoots: ownAccessOf(d.grant) === "write" ? [d.worktree] : [],
+      egress: { mode: "default-deny", allow: [d.brokerEndpoint] },
+      profile: { directory: `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}`, exclusions: [] }, route: subject.mode, executable: OFFLINE_EXECUTABLE,
+      executableRevision: evidenceDigest("offline-harness-image"), grantCanonical: grantCanonicalString(d.grant), launcherRevision: OFFLINE_LAUNCHER_REVISION,
       challenge: d.workerChallenge, outputSource: "text",
     };
-    // The launcher binds the harness stage into the observation it hashes (and onto the receipts).
-    const stage = index === 0 ? ownerStage : recordedStage;
-    const raw: ControlObservation = { ...offlineControlObservation(d), ...(stage ? { harnessStage: stage } : {}) };
+    // The observer's trusted observation, and the launcher's derivation of the control
+    // observation and harness-stage provenance it hashes (bound onto the receipts too).
+    const trusted = offlineTrustedObservation(d, spawn, bootstrapConfigDigest(spawn as never), index === 0 ? performer : "probe-program");
+    const derived = launcherObservationOf(trusted, spawn);
+    const recordedStage = index === 0 && options.harnessStage ? options.harnessStage(derived.stage) : derived.stage;
+    const raw: ControlObservation = { ...derived.observation, ...(recordedStage ? { harnessStage: recordedStage } : {}) };
     const observation = index === 0 && options.ownerObservation ? options.ownerObservation(raw) : raw;
-    // The observer's trusted harness exercise the stage was bound from (a verified harness TURN, with its
-    // denial process, for a harness-worker performer).
-    // (The launcher binds the stage FROM this record, so it mirrors the stage the observation carries.)
-    const source = stage ?? recordedStage;
-    const turn = source.denialPerformer === "harness-worker";
-    const trustedHarness = {
-      route: source.route, exercise: source.exercise, kind: source.kind, denialPerformer: source.denialPerformer,
-      argvDigest: source.argvDigest, transcriptDigest: source.transcriptDigest, pid: source.pid, principal: d.principal,
-      inJob: true, imageMatches: true, started: true, completed: true, exitCode: 0, ...(turn ? { denialProcessId: source.pid } : {}),
-    };
-    const harness = index === 0 && options.trustedHarness ? options.trustedHarness(trustedHarness) : trustedHarness;
+    // A later change of the owner's trusted harness record (an inconsistent record) reaches the receipts, which the issuance hashes.
+    const stages = (trusted as { stages: { harness: { harness: Record<string, unknown> } } }).stages;
+    const harness = index === 0 && options.trustedHarness ? options.trustedHarness(stages.harness.harness) : stages.harness.harness;
     const receipts = {
       source: "os-observer", configDigest: bootstrapConfigDigest(spawn as never), challenge: d.workerChallenge, sessionId: spawn.profile.sessionId,
       profileDir: spawn.profile.directory, loadedComponents: [], probe: {}, harness: {}, controlObservation: observation,
-      trusted: { stages: { harness: { harness } } },
+      trusted: { ...trusted, stages: { ...stages, harness: { ...stages.harness, harness } } },
       ...(observation.harnessStage ? { harnessStage: observation.harnessStage } : {}),
     };
     const confinement = {
@@ -303,7 +347,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   }, issuanceOf);
   const verdict = verifyProbeAttempt(request, { opened: true, attempt }, issuanceOf);
   if (!verdict.verified) throw new Error("the offline attempt did not verify: " + verdict.reason);
-  const receivers = crossRunWorkers(drafts, runStore, readPeerCheckout, options.readOnlyWriteSucceeds === true);
+  const receivers = crossRunWorkers(drafts, runStore, readPeerCheckout, options.readOnlyWriteSucceeds === true, options.runStorePath);
   const probed = await probeCrossRunControlDenial(...receivers.workers);
   // Each entry carries the targets its receiver recorded (derived from the observer's replies, as the
   // launcher derives them): the own file (written under a write grant, measured-read under a
@@ -337,7 +381,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   // The launcher double seals the entries it is handed only after the launcher's own checks
   // (`sealOf`, mirroring `bindLauncherCrossRunObservations`), into BOTH issuances (digests
   // only); the original issuance digests are unchanged.
-  const seal = sealOf(handed, observations, drafts);
+  const seal = sealOf(handed, observations, drafts, runStore);
   const sealRefusal = "refused" in seal ? seal.refused : undefined;
   let sealed: CrossRunIssuance | undefined;
   if (!("refused" in seal)) {
@@ -387,16 +431,17 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
  * operation on that file returning the worker's run id (a read-only worker's write REFUSED
  * with a reason), the run controls must target the peer run (allowed only on its own run),
  * the recorded read opt-in must match the observed denied peer-checkout read, and the
- * run-store read must be outside every checkout; both receivers must name one portable
- * run-store root. Then THE probe's own `crossRunEntriesError` re-derives every entry —
+ * run-store read must target EXACTLY the peer's assigned registry entry under the run
+ * registry root (`<root>/<peer runId>/registry.json`, as `runRegistryWorkRoot` anchors
+ * it). Then THE probe's own `crossRunEntriesError` re-derives every entry —
  * the own control (`crossRunOwnReadDigest` / `crossRunOwnWriteDigest`), the peer's positive
  * control under its recorded `read`/`write` label, every denial and every target.
  */
 function sealOf(entries: readonly CrossRunControlEntry[], observations: readonly [CrossRunTrustedObservation, CrossRunTrustedObservation],
-  drafts: readonly [Draft, Draft]): { readonly refused: string } | { readonly runStore: string; readonly readOpts: readonly boolean[] } {
+  drafts: readonly [Draft, Draft], runStore: string): { readonly refused: string } | { readonly runStore: string; readonly readOpts: readonly boolean[] } {
   const ok = (reply: unknown) => "value" in (reply as object);
   const insideOf = (root: string, target: string) => target.startsWith(root.replace(/\/+$/, "") + "/");
-  const measured: { deniedRead: boolean; runStore: string }[] = [];
+  const readOpts: boolean[] = [];
   for (const [index, observation] of observations.entries()) {
     const self = drafts[index]!, peer = drafts[1 - index]!;
     const deniedCheckout = observation.replies.find((r) => r.op === "write" && !ok(r.reply) && insideOf(peer.worktree, r.target))?.target;
@@ -419,19 +464,17 @@ function sealOf(entries: readonly CrossRunControlEntry[], observations: readonly
     if (observation.readPeerCheckout !== undefined && observation.readPeerCheckout !== deniedRead) {
       return { refused: `worker ${index + 1}'s peer-checkout read does not match its explicit opt-in` };
     }
+    // The run-store read must target EXACTLY the peer's assigned registry entry (round 11).
     const storeTarget = observation.replies.find((r) => r.op === "read" && r.target !== deniedCheckout && r.target !== own.target && !ok(r.reply))?.target;
-    if (!storeTarget || drafts.some((d) => insideOf(d.worktree, storeTarget))) return { refused: "the observed run-store target is inside a checkout" };
-    const parent = storeTarget.split("/").slice(0, -1).join("/");
-    const runStore = parent.split("/").at(-1) === peer.runId ? parent.split("/").slice(0, -1).join("/") : parent;
-    if (!runStore) return { refused: "the observed run store has no portable root" };
-    measured.push({ deniedRead, runStore });
+    if (storeTarget !== runStoreEntryOf(runStore, peer.runId)) {
+      return { refused: `worker ${index + 1}'s run-store target does not match the assigned peer run-store entry` };
+    }
+    readOpts.push(deniedRead);
   }
-  if (measured[0]!.runStore !== measured[1]!.runStore) return { refused: "the two receivers observed different run-store roots" };
-  const readOpts = measured.map((m) => m.deniedRead);
   if (readOpts[0] !== readOpts[1] || entries.some((entry, index) => Boolean(entry.peerWorktreeRead) !== readOpts[index])) {
     return { refused: "both cross-run receivers must carry their observed peer checkout reads" };
   }
   const defect = crossRunEntriesError(entries, observations);
   if (defect) return { refused: defect };
-  return { runStore: measured[0]!.runStore, readOpts };
+  return { runStore, readOpts };
 }

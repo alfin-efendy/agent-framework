@@ -24,8 +24,10 @@
 // The owner's harness-stage provenance (exercise KIND and denial PERFORMER) is part of
 // the hashed observation and is carried unchanged into both `bootstrap.harnessStage` and
 // the boundary value. Only a `harness-worker` performer (a completed `harness-turn`
-// transcript) earns the stronger value; a `probe-program` performer yields the weaker
-// value carrying the exact `PROBE_PROGRAM_BOUNDARY_LIMITATION`. A harness-worker claim
+// transcript) earns the stronger value, and only when the carried controls are exactly the
+// exported turn-aware derivation (`controlObservationOfHarnessTurn`, with its strict OS
+// checks) of the launcher's trusted turn — never a promotion. A `probe-program` performer
+// yields the weaker value carrying the exact `PROBE_PROGRAM_BOUNDARY_LIMITATION`. A harness-worker claim
 // without its harness-turn transcript, or no harness-stage evidence, is a failure. Each
 // entry's receiver-recorded targets (optional) must be the serialized controls' targets.
 //
@@ -44,7 +46,8 @@ import {
   PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord,
 } from "@afw/schemas";
 import {
-  isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView, type TrustedHarnessTurnExercise,
+  controlObservationOfHarnessTurn, isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView,
+  type TrustedHarnessTurnExercise,
 } from "@afw/workflow";
 import { failedExercise, observedEntry, syntheticReport, unobservedExercise, verifierError } from "./derive.ts";
 import { ReceiptWriter, routeLabel, UnportableEvidenceError } from "./receipts.ts";
@@ -148,6 +151,23 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
     }
     if (stage.denialPerformer === "harness-worker" && (trusted.kind !== "harness-turn" || trusted.denialProcessId !== trusted.pid)) {
       throw new BoundaryShortfall("a harness-worker stage without the launcher's verified harness turn and its denial process");
+    }
+  }
+  if (stage.denialPerformer === "harness-worker") {
+    // The stronger value rests on the turn itself: the carried controls must be exactly the
+    // exported turn-aware derivation (`controlObservationOfHarnessTurn`, which runs the strict
+    // OS checks) of the launcher's trusted turn for this worker's descriptor — never a promotion.
+    const full = (owner.confinement.receipts as { trusted?: unknown }).trusted;
+    if (!trusted || !full) throw new BoundaryShortfall("a harness-worker stage without the launcher's trusted harness turn");
+    let derived: ControlObservation;
+    try {
+      derived = controlObservationOfHarnessTurn(full as Parameters<typeof controlObservationOfHarnessTurn>[0], owner.confinement.spawn);
+    } catch {
+      throw new BoundaryShortfall("the launcher's trusted harness turn does not pass the strict checks for this worker's descriptor");
+    }
+    const { harnessStage: _bound, ...carried } = observation;
+    if (evidenceDigest(carried) !== evidenceDigest(derived)) {
+      throw new BoundaryShortfall("the carried controls are not the derivation of the launcher's verified harness turn");
     }
   }
   return stage;
