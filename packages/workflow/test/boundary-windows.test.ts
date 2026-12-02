@@ -2081,10 +2081,25 @@ describe("the production construction always supplies every backend", () => {
     expect(api.calls).not.toContain("createProcess");
   });
 
+  // Round C: the production composition exposes exactly its seams — the launcher, provisioning,
+  // the broker resolver, the cross-run receivers (with their registry controls and handle
+  // telemetry) and the git-admin seal — each wired to the composed runner.
+  test("the production composition exposes the git-admin seal and the cross-run receivers, wired to its own runner", async () => {
+    const root = suiteRoot("composition-seams-");
+    const boundary = createWindowsBoundary({ platform: "win32", workRoot: root, environment: {} });
+    expect(Object.keys(boundary).sort()).toEqual(["brokerPeer", "crossRunWorker", "gitAdminSeal", "launcher", "provisioning"]);
+    expect(Object.isFrozen(boundary)).toBe(true);
+    // Both reach the runner's own checks (no live establishment exists on this unprovisioned host).
+    const copy = { established: true } as unknown as EstablishedConfinement;
+    await expect(boundary.gitAdminSeal([copy, copy], [path.join(root, "a"), path.join(root, "b")])).rejects.toThrow("not a live establishment of the real launcher");
+    await expect(boundary.crossRunWorker({ establishment: copy } as never)).rejects.toThrow("not a live establishment of the real launcher");
+  });
+
   test("no barrel exports the creator class, the install seam, the internal composition or a test double", async () => {
     const boundary = await import("../src/boundary/index.ts");
     const windows = await import("../src/boundary/windows/index.ts");
-    for (const name of ["WindowsConfinedChildCreator", "installConfinedChildCreator", "composeWindowsBoundary", "FakeWindowsApi", "probeProgram", "windowsApi"]) {
+    for (const name of ["WindowsConfinedChildCreator", "installConfinedChildCreator", "composeWindowsBoundary", "FakeWindowsApi", "probeProgram", "windowsApi",
+      "WindowsBootstrapRunner", "measureOpenControlFile", "offlinePool", "launchFixture"]) {
       expect(name in boundary).toBe(false);
       expect(name in windows).toBe(false);
     }

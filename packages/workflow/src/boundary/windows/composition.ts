@@ -8,14 +8,14 @@
 // before any native creation (`nativelyValidatedIdentitySource`), and the launcher is
 // provisioned only when native detection reports every runner item present.
 
-import type { ProvisioningReport } from "@afw/schemas";
+import type { GitAdminIssuance, ProvisioningReport } from "@afw/schemas";
 import type { BrokerAuthority } from "../../contracts/broker.ts";
 import type { BrokerPeer } from "../broker-endpoint.ts";
 import { resolveWorkRoot } from "../../../../../scripts/env-bootstrap.ts";
 import type { WorkerIdentitySource } from "../identity.ts";
-import { installConfinedChildCreator, OsBoundaryLauncher } from "../os-launcher.ts";
+import { installConfinedChildCreator, OsBoundaryLauncher, type EstablishedConfinement } from "../os-launcher.ts";
 import { WindowsConfinementApplier } from "./applier.ts";
-import { WindowsBootstrapRunner, type CrossRunReceiverSpec, type WindowsCrossRunWorker } from "./bootstrap-runner.ts";
+import { WindowsBootstrapRunner, type CrossRunReceiverSpec, type GitAdminMeasurement, type WindowsCrossRunWorker } from "./bootstrap-runner.ts";
 import { WindowsBrokerPrincipalResolver } from "./broker-principal.ts";
 import { WindowsConfinedChildCreator } from "./creator.ts";
 import { JobObjectFenceObserver } from "./fence-observer.ts";
@@ -45,8 +45,20 @@ export interface WindowsBoundary {
   readonly provisioning: () => ProvisioningReport;
   /** The broker principal resolver for `ConfinedWorkerLauncher.brokerPeer` (403 for anything unresolved). */
   readonly brokerPeer: (peer: BrokerPeer) => BrokerAuthority | undefined;
-  /** A cross-run receiver acting as a live worker's principal (the two-worker control-denial probe). */
+  /**
+   * A cross-run receiver acting as a live worker's principal (the two-worker control-denial
+   * probe). The receiver carries the OS control attempt's `registryControls()`, and every
+   * successful path reply in its `observation()` already carries the handle-measured
+   * `parentIdentity`, `fileIdentity` and `linkCount`.
+   */
   readonly crossRunWorker: (spec: CrossRunReceiverSpec) => Promise<WindowsCrossRunWorker>;
+  /**
+   * The git-admin control of an OS control attempt: the observer measures both live
+   * workspace-write workers under their own tokens, in the launcher's order, and seals the
+   * pair through the launcher (`bindLauncherGitAdminObservations`).
+   */
+  readonly gitAdminSeal: (pair: readonly [EstablishedConfinement, EstablishedConfinement], ownFiles: readonly [string, string]) =>
+    Promise<{ readonly binding: GitAdminIssuance; readonly measurements: readonly [GitAdminMeasurement, GitAdminMeasurement] }>;
 }
 
 /** The OS-facing parts of the composition (the real FFI and detection in production). */
@@ -97,5 +109,7 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
     provisioning: detect,
     brokerPeer: (peer: BrokerPeer) => brokers.resolve(peer),
     crossRunWorker: (spec: CrossRunReceiverSpec) => bootstrapRunner.crossRunWorker(spec),
+    gitAdminSeal: (pair: readonly [EstablishedConfinement, EstablishedConfinement], ownFiles: readonly [string, string]) =>
+      bootstrapRunner.gitAdminSeal(pair, ownFiles),
   });
 }
