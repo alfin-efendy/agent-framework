@@ -339,6 +339,33 @@ this section and a later section follows this section and raises the conflict.
    the denial-claim binding, to a contract change that seals per-issuance control observations the
    artifacts are then compared against, with the observer side (the git-admin control, the read
    content) owned by W6-OSB-B; the chain is pushed only after an independent verdict of `sound`.
+   Contract round 12 then closed both lists in one pass: the issuance pair is ordered by the launcher
+   (the OS-control attempt names the ordered worker pair and every issuance carries its worker), an
+   OS-only artifact is the typed `OsControlConfinementRecord` whose denial claims are compared per
+   issuance position with launcher-sealed evidence (a `GitAdminTrustedObservation` of both live
+   workspace-write workers' denied writes into the git common directory and their own-checkout
+   read-backs, bound by the launcher; the cross-run seal requiring the peer-checkout read to have been
+   attempted and naming its observer), both launcher branches require the exact expected loaded
+   component set before any issuance (the expected set comes from the issued profile's components
+   plus the harness, minus exclusions — W6-OSB-B's shared check, committed first because the contract
+   imports it), the run-store positive read must return the exact entry's bytes at sealing, the nonce
+   is typed, and the vocabulary test asserts the §5/§6 tables. The consumers adapted again in their own
+   commits (W7-GATE, W6-DIM, W6-X, W6-PROBE, W6-WIRE-C — whose probe-scoped daemon now registers every
+   probe run so a real cross-run seal has a peer registry entry to measure), and W6-OSB-B delivered the
+   native git-admin observation producer: the observer itself finds the common directory, starts a
+   receiver as the issued principal inside a restricted job, requires each trial target absent before and
+   after a denied exclusive create, reads the worker's own-checkout write back, and seals the ordered
+   pair; the sealed target is the config write, the ref and object writes are measured and reported
+   but not sealed; the denial itself is exercised for real only once the `os.*` items exist, so the leg
+   stays an honest `unsupported` on this runner. Round 12 again received the independent pair of checks
+   (the OpenAI re-review's first attempt was stopped mid-run by the provider's content classifier on
+   neutral wording and was retried unchanged; the Anthropic cross-check ran in parallel). The OpenAI
+   re-review of round 12 confirmed the order binding, the component admission, the registry read and
+   every earlier refusal, and found three more gaps: a cross-run seal was accepted without the receipt
+   bodies of the two reads it vouches for, the launcher sealed receiver evidence that recorded both a
+   denial and a successful read of the same target by the same worker, and the broad confinement record
+   type still admitted an OS-only mechanism without its attempt nonce — contract round 13, which also
+   takes the Anthropic cross-check's findings on round 12 when they land.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
