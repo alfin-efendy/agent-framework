@@ -27,7 +27,7 @@
 //     offered as a real leg, including restamped rehearsal measurements without live
 //     launcher issuances; an inconsistent GATE-2 summary.
 
-import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
@@ -46,7 +46,6 @@ import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-repor
 import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
 import { ConfinedRecordingDriver, confinedLauncher, OFFLINE_ROUTE, refusingSeam } from "../../packages/workflow/test/_confined-doubles.ts";
 import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
-import * as windowsFfi from "../../packages/workflow/src/boundary/windows/ffi.ts";
 import { windowsApi } from "../../packages/workflow/src/boundary/windows/ffi.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { HermeticGitRunner } from "./lib/git.ts";
@@ -164,26 +163,6 @@ function prepareRegistry(workRoot: string): string {
     setDirectoryDacl(root, [SYSTEM_SID, ADMINISTRATORS_SID, supervisor].map((sid) => `(A;OICI;FA;;;${sid})`).join(""), true);
   }
   return root;
-}
-
-/**
- * The offline launcher fixture's accounts (W6-WIRE-C's `confinedLauncher`) are fictional names, so
- * the launcher's account check (`requireWindowsIssuanceAccount`: `windowsApi().lookupAccount(account)`
- * must resolve to a USER whose SID is the issued principal) needs them resolved through the same API
- * layer the launcher calls. The Windows API is a frozen module singleton with no injection seam, so
- * the self-test replaces the module's `windowsApi` export (bun's module mock updates the live
- * bindings) with a frozen wrapper that delegates EVERY call to the real API and answers
- * `lookupAccount` from this map only for the accounts a fixture registered; outside the
- * real-launcher test the map is empty and the wrapper is the real API.
- */
-const fixtureAccounts = new Map<string, { readonly sid: string; readonly user: true }>();
-let fixtureAccountLayer = false;
-function resolveFixtureAccounts(): void {
-  if (process.platform !== "win32" || fixtureAccountLayer) return;
-  const real = windowsApi();
-  const wrapper = Object.freeze({ ...real, lookupAccount: (account: string) => fixtureAccounts.get(account) ?? real.lookupAccount(account) });
-  mock.module("../../packages/workflow/src/boundary/windows/ffi.ts", () => ({ ...windowsFfi, windowsApi: () => wrapper }));
-  fixtureAccountLayer = true;
 }
 
 /** The registry root's layout as the OS reports it (Windows): protected, and its allows by principal. */
@@ -885,21 +864,15 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     //
     // Round 20: the launcher verifies its issuance store natively (protected, administratively
     // owned) and refuses the shared work root's long-lived, unprotected store; this launcher runs
-    // over a FRESH work root whose store the launcher itself creates protected. Its fixture
-    // accounts resolve to their issued principals through the Windows API layer (above).
+    // over a FRESH work root whose store the launcher itself creates protected. The fixture's
+    // accounts are disabled local users that resolve natively to their own SIDs (the offline
+    // backends), which the launcher's account check requires.
     const launcherRoot = path.join(WORK_ROOT, "suites", "gate-3", REVISION, `launcher-root-${randomUUID().slice(0, 8)}`);
     mkdirSync(path.join(launcherRoot, "suites"), { recursive: true });
     const previousRoot = process.env.AFW_WORK_ROOT;
     process.env.AFW_WORK_ROOT = launcherRoot;
-    resolveFixtureAccounts();
-    const domain = 1_000_000_000 + Math.floor(Math.random() * 900_000_000);
-    const fixturePrincipal = (account: string) => {
-      const sid = `S-1-5-21-${domain}-2000000000-3000000000-${1000 + Number(account.slice(account.lastIndexOf("-") + 1))}`;
-      fixtureAccounts.set(account, { sid, user: true });
-      return sid;
-    };
     try {
-      const launcher = confinedLauncher(process.platform === "win32" ? { principal: fixturePrincipal } : {});
+      const launcher = confinedLauncher();
       const observations = new Map<string, ControlObservation>();
       const seam = launcher.seam();
       const capturing = { ...seam, launcher: { ...seam.launcher, establish: async (request: Parameters<typeof seam.launcher.establish>[0]) => {
@@ -961,7 +934,6 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     } finally {
       if (previousRoot === undefined) delete process.env.AFW_WORK_ROOT;
       else process.env.AFW_WORK_ROOT = previousRoot;
-      fixtureAccounts.clear();
     }
   });
 
