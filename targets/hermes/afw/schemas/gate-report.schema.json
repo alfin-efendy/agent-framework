@@ -767,6 +767,7 @@
         "os.process-creation-right",
         "os.egress-rule-group",
         "os.run-registry-protected",
+        "os.issuance-store-protected",
         "harness.claude.installed",
         "harness.claude.version-pinned",
         "harness.claude.model-pinned",
