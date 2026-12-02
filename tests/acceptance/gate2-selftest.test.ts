@@ -93,6 +93,7 @@ import {
   type ComponentDefect,
   type ExerciserScript,
   type RecordedStoreRead,
+  type RightsDefect,
   type RehearsalRoute,
 } from "./gate2/selftest/rehearsal.ts";
 import { driverRouteEnumerator } from "../../packages/workflow/src/drivers/route-enumerator.ts";
@@ -160,12 +161,15 @@ function rehearsalSetup(options: {
   readonly handoffRunStore?: string;
   /** The rehearsal bootstrap reports this known-bad loaded-component set. */
   readonly componentDefect?: ComponentDefect;
+  /** The rehearsal applier reports these known-bad run-store rights. */
+  readonly rightsDefect?: RightsDefect;
 } = {}) {
   const harnesses = options.harnesses ?? ["codex", "opencode"];
   const launcher = options.unprovisionedLauncher
     ? new OsBoundaryLauncher({ platform: "win32", identitySource: new PooledIdentitySource([]) })
-    : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts,
-      options.componentDefect ? { componentDefect: options.componentDefect } : {});
+    : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts, {
+      ...(options.componentDefect ? { componentDefect: options.componentDefect } : {}),
+      ...(options.rightsDefect ? { rightsDefect: options.rightsDefect } : {}) });
   const launches = recordLaunchRequests(launcher);
   const scopes: string[] = [];
   const fill = Object.fromEntries(harnesses.map((h) => [h, REHEARSAL_VERSIONS[h]]));
@@ -640,6 +644,22 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect(setup.launches.length).toBeGreaterThanOrEqual(2);
     expect(setup.launches.every((launch) => launch.runRegistryWorkRoot !== undefined)).toBe(true);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("run-store target differs from the launcher binding") } });
+  }, T);
+
+  test("an applied envelope without the issued run-store rights, or with broader rights, is never issued: FAILED, never unavailable", async () => {
+    for (const rightsDefect of ["missing", "broader"] as const) {
+      const setup = rehearsalSetup({ harnesses: ["codex"], rightsDefect });
+      const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+      expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("does not establish the issued run-store rights") } });
+    }
+  }, T);
+
+  test("a successful path reply whose parent identity is not the issued checkout's is refused at sealing", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"] });
+    const options: Gate2EngineOptions = { ...setup.options, crossRunControls: rehearsalCrossRun({ foreignParentIdentity: true }) };
+    const row = rowOf((await runGate2Engine(setup.ctx, options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed",
+      report: { reason: expect.stringContaining("noncanonical, unissued or successful access to a peer checkout or peer run directory") } });
   }, T);
 
   test("a bootstrap whose loaded components are not the descriptor's exact expected set is never issued: FAILED, never unavailable", async () => {

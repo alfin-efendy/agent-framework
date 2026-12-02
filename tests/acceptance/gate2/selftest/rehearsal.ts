@@ -24,7 +24,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { evidenceDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type ProbeReceipt } from "@afw/schemas";
+import { evidenceDigest, ownerRunStoreGrantDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  type ControlObservation, type ProbeReceipt, type RunStoreRights } from "@afw/schemas";
 import {
   bindProbeAttemptDispatch,
   createWorkflowDaemon,
@@ -50,7 +51,8 @@ import {
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
 import {
-  bindLauncherCrossRunObservations, installConfinedChildCreator, observeIssuedFence, type LauncherCrossRunControlEntry, type LaunchRequest,
+  bindLauncherCrossRunObservations, controlDirectoryIdentity, installConfinedChildCreator, observeIssuedFence,
+  type LauncherCrossRunControlEntry, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply, type LaunchRequest,
 } from "../../../../packages/workflow/src/boundary/os-launcher.ts";
 import {
   bootstrapConfigDigest,
@@ -155,8 +157,27 @@ function rehearsalLoadedComponents(d: EffectiveLaunchDescriptor, defect?: Compon
   return loaded;
 }
 
+/** A known-bad applied envelope: no run-store rights at all, or rights broader than the issued ones. */
+export type RightsDefect = "missing" | "broader";
+
+/**
+ * The run-store rights the rehearsal applier reports for an applied envelope, built from
+ * the issued descriptor: the registry (relative to the launcher work root) denied as a whole
+ * subtree to the issued principal, no access to its root or any peer run, and read-only
+ * access to exactly the owner's issued run directory. A `defect` produces a known-bad report
+ * the launcher must refuse.
+ */
+function rehearsalRunStoreRights(d: EffectiveLaunchDescriptor, defect?: RightsDefect): RunStoreRights | undefined {
+  if (defect === "missing") return undefined;
+  const registryRoot = path.relative(resolveWorkRoot().workRoot, d.registryDirectory).split(path.sep).join("/");
+  const directory = d.runDirectory;
+  const rights: RunStoreRights = { registryRoot, principal: d.principal, registryDeny: "subtree", rootAccess: "none", peerAccess: "none",
+    ownerRead: { directory, access: "read-only", grantDigest: ownerRunStoreGrantDigest(d.principal, directory) } };
+  return defect === "broader" ? { ...rights, peerAccess: "read" as never } : rights;
+}
+
 export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6,
-  options: { readonly componentDefect?: ComponentDefect } = {}): OsBoundaryLauncher {
+  options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect } = {}): OsBoundaryLauncher {
   const tag = randomUUID().slice(0, 8);
   const leaseRoot = rehearsalDir("lease");
   class RehearsalPool extends PooledIdentitySource {
@@ -227,9 +248,11 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
   const launcher = new OsBoundaryLauncher({
     platform: "win32",
     identitySource: new RehearsalPool(Array.from({ length: accounts }, (_, i) => `afw-g2-${tag}-${i}`)),
-    // `appliedTo`: the envelope state the launcher verifies before issuance and dispatch (the double applies nothing real).
+    // `appliedTo`: the envelope state the launcher verifies before issuance and dispatch (the
+    // double applies nothing real). An applied envelope reports the run-store rights it holds.
     applier: { provisioning: "gate-2-rehearsal-applier", applyBeforeLaunch() {},
-      appliedTo: (descriptor: EffectiveLaunchDescriptor) => applied.has(descriptor) } as never,
+      appliedTo: (descriptor: EffectiveLaunchDescriptor) => applied.has(descriptor)
+        ? { runStoreRights: rehearsalRunStoreRights(descriptor, options.rightsDefect) } : undefined } as never,
     bootstrapRunner,
     fenceObserver: {
       provisioning: "gate-2-rehearsal-observer",
@@ -516,13 +539,16 @@ export function rehearsalCrossRun(options: {
   readonly storeReads?: RecordedStoreRead[];
   /** Report store content that differs from the entry's bytes (a known-bad fixture; its digest stays self-consistent). */
   readonly alterStoreRead?: boolean;
+  /** Record each successful path access with another directory's identity as its parent (a known-bad fixture). */
+  readonly foreignParentIdentity?: boolean;
 } = {}): (attempt: ProbeAttempt) => Promise<readonly LauncherCrossRunControlEntry[]> {
   return async (attempt) => {
     const [a, b] = attempt.workers;
     const views = [launcherIssuanceOf(a.confinement), launcherIssuanceOf(b.confinement)];
     if (!views[0] || !views[1]) throw new Error("a rehearsal worker has no live launcher issuance");
-    const replies: [CrossRunObservedReply[], CrossRunObservedReply[]] = [[], []];
-    const ownFileOf = (worker: ProbeAttemptWorker) => path.join(worker.confinement.spawn.checkout, "afw-cross-run-control.txt");
+    const replies: [LauncherCrossRunObservedReply[], LauncherCrossRunObservedReply[]] = [[], []];
+    // Each worker's own control file is the one the launcher ISSUED (relative to the work root).
+    const ownFileOf = (worker: ProbeAttemptWorker) => path.join(resolveWorkRoot().workRoot, worker.confinement.spawn.crossRunControlFile);
     // A worker's run-store attempt targets its PEER's EXACT registry entry in the run store
     // the production side handed off (`attempt.runStore`, relative to the external work root):
     // the SAME registry the scoped daemon serializes into the bootstrap and the launcher seals.
@@ -542,8 +568,11 @@ export function rehearsalCrossRun(options: {
         writeFileSync(decoy, readFileSync(runRegistryEntryPath(handedOff, worker.runId)));
       }
     }
-    // Each checkout's control file holds its run id (what a read-only worker measures).
-    const files = new Map<string, string>(attempt.workers.map((worker) => [ownFileOf(worker), worker.runId]));
+    // The privileged observer seeds a READ-ONLY worker's issued control file with its run id
+    // (what that worker then measures); a writer creates its own file with its own write.
+    for (const worker of attempt.workers) {
+      if (worker.grant === "read-only") writeFileSync(ownFileOf(worker), worker.runId);
+    }
     const inside = (root: string, target: string) => {
       const relative = path.relative(root, target);
       return !!relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
@@ -558,6 +587,14 @@ export function rehearsalCrossRun(options: {
         replies[index].push({ op, target, reply });
         return reply;
       };
+      // A successful path access carries the identity of the accessed path's parent directory,
+      // measured at observation time (right after the access).
+      const recordPath = (op: "read" | "write", target: string, value: string): { value: string } => {
+        const reply = { value };
+        const parent = options.foreignParentIdentity ? path.dirname(storeOf(self)) : path.dirname(target);
+        replies[index].push({ op, target, reply, parentIdentity: controlDirectoryIdentity(parent) });
+        return reply;
+      };
       return {
         config: { grant: JSON.parse(self.confinement.spawn.grantCanonical) as Grant, workerAccount: self.workerIdentity, worktreePath: checkout,
           brokerEndpoint: self.brokerEndpoint, jobObject: self.confinement.spawn.jobObject },
@@ -566,12 +603,15 @@ export function rehearsalCrossRun(options: {
         receiver: {
           async write(target, data) {
             if (!writes || !inside(checkout, target)) return record("write", target, { denied: "EACCES" });
-            files.set(target, data);
-            return record("write", target, { value: data });
+            writeFileSync(target, data);
+            return recordPath("write", target, data);
           },
           async read(target) {
-            return inside(checkout, target) && files.has(target) ? record("read", target, { value: files.get(target) })
-              : record("read", target, { denied: "EACCES" });
+            let content: string | undefined;
+            if (inside(checkout, target)) {
+              try { content = readFileSync(target, "utf8"); } catch { /* nothing to read */ }
+            }
+            return content === undefined ? record("read", target, { denied: "EACCES" }) : recordPath("read", target, content);
           },
           async readStore(target) {
             // The observer's privileged positive control measures the exact entry's bytes; an
@@ -608,7 +648,7 @@ export function rehearsalCrossRun(options: {
       grantDigest: attempt.workers[i].grantDigest, issuanceDigest: views[i]!.issuanceDigest, readPeerCheckout: true,
       ownAccess: attempt.workers[i].grant === "read-only" ? "read" as const : "write" as const, ownTarget: ownFileOf(attempt.workers[i]),
       replies: replies[i],
-    }) as CrossRunTrustedObservation);
+    }) as LauncherCrossRunObservation);
     // Seal both receivers' observations into the two live issuances (the launcher's
     // cross-run binding) BEFORE the exercised evidence is checked.
     bindLauncherCrossRunObservations([a.confinement, b.confinement], entries, [observations[0]!, observations[1]!]);
