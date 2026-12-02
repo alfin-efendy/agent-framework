@@ -381,7 +381,7 @@ export class WindowsConfinementApplier implements ConfinementApplier {
    */
   #needsAccessCheck(isProtected: boolean, aces: readonly FileAce[], sid: string): boolean {
     if (isProtected) return true;
-    if (aces.some((ace) => ace.allow && !ace.inherited)) return true;
+    if (aces.some((ace) => ace.aceType !== undefined || (ace.allow && !ace.inherited))) return true;
     return !aces.some((ace) => !ace.allow && same(ace.sid, sid) && (ace.mask & FILE_ACCESS.ALL) === FILE_ACCESS.ALL);
   }
 

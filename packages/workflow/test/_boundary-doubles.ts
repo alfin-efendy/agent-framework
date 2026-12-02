@@ -362,11 +362,13 @@ export class FakeWindowsApi implements WindowsApi {
   }
   #accessFor(user: string, key: string): number {
     const holds = new Set([user.toUpperCase(), ...TOKEN_GROUPS]);
-    const acl = this.#acl(key).filter((ace) => (ace.flags & ACE_INHERIT_ONLY) === 0 && holds.has(ace.sid.toUpperCase()));
+    // A callback allow (type 9) carries a condition the shim does not evaluate: it is taken to apply.
+    const callbackAllow = (ace: FileAce) => ace.aceType === 9;
+    const acl = this.#acl(key).filter((ace) => (ace.flags & ACE_INHERIT_ONLY) === 0 && (callbackAllow(ace) || holds.has(ace.sid.toUpperCase())));
     let granted = 0, decided = 0;
     for (const ace of acl) {
       const fresh = ace.mask & ~decided;
-      if (ace.allow) granted |= fresh;
+      if (ace.allow || callbackAllow(ace)) granted |= fresh;
       decided |= ace.mask;
     }
     return granted >>> 0;
@@ -409,15 +411,16 @@ export class FakeWindowsApi implements WindowsApi {
   provisionRegistryRoot(root: string) {
     const key = path.resolve(root);
     mkdirSync(key, { recursive: true });
-    const supervisor = process.platform === "win32" ? windowsApi().currentUserSid() : "S-1-5-21-0-0-0-500";
     if (process.platform === "win32") {
-      const grants = ["S-1-5-18", "S-1-5-32-544", supervisor].map((sid) => "*" + sid + ":(OI)(CI)F");
+      // The real DACL names the real running account (the launcher reads it natively).
+      const grants = ["S-1-5-18", "S-1-5-32-544", windowsApi().currentUserSid()].map((sid) => "*" + sid + ":(OI)(CI)F");
       const result = spawnSync("icacls", [key, "/inheritance:r", "/grant:r", ...grants], { encoding: "utf8" });
       if (result.status !== 0) throw new Error("The scratch run registry root could not be protected");
     }
+    // The shim's own record names the shim's runner account (what its `currentUserSid()` reports).
     this.protectedPaths.add(key);
     this.aces.set(key, [...(this.aces.get(key) ?? []).filter((ace) => !ace.inherited),
-      ...["S-1-5-18", "S-1-5-32-544", supervisor].map((sid) => ({ sid, allow: true, mask: 0x1f01ff, flags: 3, inherited: false }))]);
+      ...["S-1-5-18", "S-1-5-32-544", this.runnerSid].map((sid) => ({ sid, allow: true, mask: 0x1f01ff, flags: 3, inherited: false }))]);
   }
   setFileAce(target: string, sid: string, allow: boolean, mask: number) {
     this.#native((api) => api.setFileAce(path.resolve(target), sid.toUpperCase(), allow, mask));

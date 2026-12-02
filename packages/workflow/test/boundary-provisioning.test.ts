@@ -6,22 +6,24 @@
 // no secret or path), 1 when a DECLARED item is missing, 2 when it cannot run.
 
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 import { RUNNER_PROVISIONING_ITEMS, type ProvisioningReport } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { renderProvisionCheck, runProvisionCheck } from "../../../scripts/provision-check.ts";
 import { classifyProvisioning, EMPTY_PROVISIONING_DECLARATION, parseProvisioningDeclaration } from "@afw/schemas";
 import {
   detectWindowsProvisioning, egressProbeDestination, missingRunnerItems, RUNNER_ITEM_REMEDIATION, workerAccountsOf, workerCredentialRef,
-  WORKER_GROUP_SIDS, type WindowsProvisioningProbe, RUN_REGISTRY_ITEM, runRegistryLayoutError,
+  WORKER_GROUP_SIDS, type WindowsProvisioningProbe, RUN_REGISTRY_ITEM, runRegistryLayoutError, ISSUANCE_STORE_ITEM, issuanceStoreLayoutError,
 } from "../src/boundary/windows/provisioning.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { WindowsWorkerIdentitySource } from "../src/boundary/windows/identity.ts";
 import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts";
 import { FakeWindowsApi, firewallPolicyOf, suiteRoot } from "./_boundary-doubles.ts";
 
-const WORK_ROOT = "work-root-under-test";
+// A real work root: the run registry and issuance store detectors inspect the directories themselves.
+const WORK_ROOT = suiteRoot("provisioned-work-root-");
 const RUNTIME = "pinned-runtime";
 
 /** A fully provisioned runner, as the shim reports it; each test breaks exactly one fact. */
@@ -34,6 +36,9 @@ function provisioned() {
   });
   api.firewall = firewallPolicyOf(accounts.map((account) => api.accounts.get(account)!));
   api.aces.set(path.resolve(WORK_ROOT), [{ sid: api.runnerSid, allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }]);
+  // The run registry root and the issuance store, provisioned like the runner's (os.run-registry-protected, os.issuance-store-protected).
+  api.provisionRegistryRoot(path.join(WORK_ROOT, "runs"));
+  api.provisionRegistryRoot(path.join(WORK_ROOT, "worker-leases"));
   api.aces.set(path.resolve(RUNTIME), [{ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 0, inherited: true }]);
   const probe = (overrides: Partial<WindowsProvisioningProbe> = {}): WindowsProvisioningProbe => ({
     platform: "win32", release: "10.0.26100", workRoot: WORK_ROOT, probeRuntime: RUNTIME, api: () => api, localAddresses: () => ["198.51.100.7"],
@@ -76,6 +81,11 @@ describe("runner-level os.* detection", () => {
     ["no batch logon right", (p: ReturnType<typeof provisioned>) => { p.api.accountRights = () => []; return p.probe(); }, ["os.worker-accounts"]],
     ["the work root open to Authenticated Users", (p: ReturnType<typeof provisioned>) => {
       p.api.aces.set(path.resolve(WORK_ROOT), [{ sid: "S-1-5-11", allow: true, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: true }]);
+      return p.probe();
+    }, ["os.worker-accounts"]],
+    // XC18-m2: a callback (non-plain) entry on the work root is never skipped by the closure check.
+    ["a callback entry on the work root", (p: ReturnType<typeof provisioned>) => {
+      p.api.aces.set(path.resolve(WORK_ROOT), [{ sid: "", allow: false, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false, aceType: 9 }]);
       return p.probe();
     }, ["os.worker-accounts"]],
     ["two accounts on one SID", (p: ReturnType<typeof provisioned>) => { p.api.accounts.set(p.accounts[1]!, p.api.accounts.get(p.accounts[0]!)!); return p.probe(); },
@@ -169,7 +179,8 @@ describe("runner-level os.* detection", () => {
 // carries only the administrative entries, the runner account's own allow and the workers'
 // deny-alls. The detector reads that natively and fails closed; its item id is RUN_REGISTRY_ITEM.
 describe("the run registry root's descriptor (os.run-registry-protected)", () => {
-  const runner = process.platform === "win32" ? windowsApi().currentUserSid() : "S-1-5-21-0-0-0-500";
+  const runner = new FakeWindowsApi().runnerSid;
+  const nativeRunner = () => windowsApi().currentUserSid();
   const provisioned = () => {
     const api = new FakeWindowsApi();
     const root = path.join(suiteRoot("registry-layout-"), "runs");
@@ -212,6 +223,8 @@ describe("the run registry root's descriptor (os.run-registry-protected)", () =>
       api.fileSecurity = () => ({ protected: true, aces: [...security.aces, { sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }] }); },
       "canonical order"],
     ["a missing root", (_api: FakeWindowsApi, root: string) => { rmSync(root, { recursive: true, force: true }); }, "not a local directory"],
+    ["a callback allow", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.push({ sid: "", allow: false, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false, aceType: 9 }); },
+      "non-plain"],
   ] as const)("%s is refused", (_name, damage, reason) => {
     const { api, root } = provisioned();
     damage(api, root);
@@ -221,10 +234,107 @@ describe("the run registry root's descriptor (os.run-registry-protected)", () =>
   // On a Windows host the same check runs over the REAL descriptor.
   test.skipIf(process.platform !== "win32")("natively: an icacls-protected root is sound, an inheriting directory is refused", () => {
     const { root } = provisioned();
-    expect(runRegistryLayoutError(windowsApi(), root, runner)).toBeUndefined();
+    expect(runRegistryLayoutError(windowsApi(), root, nativeRunner())).toBeUndefined();
     const inheriting = path.join(suiteRoot("registry-inheriting-"), "runs");
     mkdirSync(inheriting);
-    expect(runRegistryLayoutError(windowsApi(), inheriting, runner)).toContain("not protected");
+    expect(runRegistryLayoutError(windowsApi(), inheriting, nativeRunner())).toContain("not protected");
+  });
+});
+
+// XC18-m2: the launcher's issuance store (worker-leases and every directory beneath it) must
+// satisfy the same allow-list as the run registry root; contract round 20 verifies it natively.
+describe("the issuance store's descriptors (os.issuance-store-protected)", () => {
+  const runner = new FakeWindowsApi().runnerSid;
+  const nativeRunner = () => windowsApi().currentUserSid();
+  const provisioned = () => {
+    const api = new FakeWindowsApi();
+    const workRoot = suiteRoot("store-layout-");
+    const store = path.join(workRoot, "worker-leases");
+    for (const directory of [store, path.join(store, "issuances"), path.join(store, "issuances", "cross-run")]) api.provisionRegistryRoot(directory);
+    writeFileSync(path.join(store, "issuances", "record.json"), "{}");
+    return { api, workRoot, store };
+  };
+
+  test("the item id and its remediation name the operator step without a machine path", () => {
+    expect(ISSUANCE_STORE_ITEM).toBe("os.issuance-store-protected");
+    expect(RUNNER_ITEM_REMEDIATION[ISSUANCE_STORE_ITEM]).toMatch(/worker-leases directory under the work root/);
+    expect(RUNNER_ITEM_REMEDIATION[ISSUANCE_STORE_ITEM]).not.toMatch(/[A-Za-z]:\\|\/home\//);
+  });
+
+  test("a store whose every directory is protected with only the administrative entries and the workers' deny-alls is sound", () => {
+    const { api, workRoot, store } = provisioned();
+    expect(issuanceStoreLayoutError(api, workRoot, runner)).toBeUndefined();
+    for (const directory of [store, path.join(store, "issuances")]) api.setFileAce(directory, "S-1-5-21-100-200-300-7001", false, FILE_ACCESS.ALL);
+    expect(issuanceStoreLayoutError(api, workRoot, runner)).toBeUndefined();
+  });
+
+  const damages: readonly [string, (api: FakeWindowsApi, directory: string) => void, string][] = [
+    ["an unprotected descriptor", (api, directory) => { api.protectedPaths.delete(path.resolve(directory)); }, "not protected"],
+    ["a Users allow", (api, directory) => { api.aces.get(path.resolve(directory))!.push({ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    ["a Local account allow", (api, directory) => { api.aces.get(path.resolve(directory))!.push({ sid: "S-1-5-113", allow: true, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    ["a This Organization allow", (api, directory) => { api.aces.get(path.resolve(directory))!.push({ sid: "S-1-5-15", allow: true, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    ["an Everyone allow", (api, directory) => { api.aces.get(path.resolve(directory))!.push({ sid: "S-1-1-0", allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    ["a worker's own allow", (api, directory) => { api.aces.get(path.resolve(directory))!.push({ sid: "S-1-5-21-100-200-300-7001", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 3, inherited: false }); },
+      "non-administrative principal"],
+    ["a callback entry", (api, directory) => { api.aces.get(path.resolve(directory))!.push({ sid: "", allow: false, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false, aceType: 9 }); },
+      "non-plain"],
+    ["an inherited entry", (api, directory) => { const read = api.fileSecurity.bind(api), key = path.resolve(directory);
+      api.fileSecurity = (target) => path.resolve(target) === key ? { protected: true, aces: [...read(target).aces, { sid: "S-1-5-18", allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: true }] } : read(target); },
+      "inherited entry"],
+    ["a deny after an allow", (api, directory) => { const read = api.fileSecurity.bind(api), key = path.resolve(directory);
+      api.fileSecurity = (target) => path.resolve(target) === key ? { protected: true, aces: [...read(target).aces, { sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }] } : read(target); },
+      "canonical order"],
+    ["a partial deny", (api, directory) => { api.aces.get(path.resolve(directory))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.WRITE_BITS, flags: 3, inherited: false }); },
+      "not a worker's inheritable deny-all"],
+    ["a non-inheritable deny", (api, directory) => { api.aces.get(path.resolve(directory))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 0, inherited: false }); },
+      "not a worker's inheritable deny-all"],
+  ];
+  test.each(damages.map(([name]) => name))("%s on the store root, or on a directory beneath it, is refused", (name) => {
+    const [, damage, reason] = damages.find(([candidate]) => candidate === name)!;
+    for (const below of ["", "issuances/cross-run"]) {
+      const { api, workRoot, store } = provisioned();
+      damage(api, path.join(store, ...below.split("/").filter(Boolean)));
+      expect(issuanceStoreLayoutError(api, workRoot, runner), below || "root").toContain(reason);
+    }
+  });
+
+  test("a missing store, a directory created later without protection, or a link in the store is refused", () => {
+    const missing = provisioned();
+    rmSync(missing.store, { recursive: true, force: true });
+    expect(issuanceStoreLayoutError(missing.api, missing.workRoot, runner)).toContain("not a local directory");
+    const later = provisioned();
+    mkdirSync(path.join(later.store, "observations"));
+    expect(issuanceStoreLayoutError(later.api, later.workRoot, runner)).toContain("not protected");
+    const linked = provisioned();
+    symlinkSync(linked.workRoot, path.join(linked.store, "redirect"), process.platform === "win32" ? "junction" : "dir");
+    expect(issuanceStoreLayoutError(linked.api, linked.workRoot, runner)).toContain("holds a link");
+  });
+
+  // A real callback (conditional) allow, written through its SDDL form, is reported by the native
+  // reader (never skipped) and refused. It needs PowerShell 7 to write the conditional entry.
+  const pwsh = process.platform === "win32" && spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { encoding: "utf8" }).status === 0;
+  test.skipIf(!pwsh)("natively: a real callback allow on the store is reported by the reader and refused", () => {
+    const { workRoot, store } = provisioned();
+    const sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + nativeRunner() + ")(XA;OICI;0x1301bf;;;WD;(Exists TestAttribute))";
+    // Only the access section is written (a full descriptor write would need the audit privilege).
+    const script = "$acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm('" + sddl + "', 'Access'); " +
+      "[System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]::new('" + store + "'), $acl)";
+    expect(spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" }).status).toBe(0);
+    expect(windowsApi().fileSecurity(store).aces).toContainEqual(expect.objectContaining({ aceType: 9, sid: "" }));
+    expect(issuanceStoreLayoutError(windowsApi(), workRoot, nativeRunner())).toContain("non-plain");
+    expect(runRegistryLayoutError(windowsApi(), store, nativeRunner())).toContain("non-plain");
+  }, 60_000);
+
+  // On a Windows host the same check runs over the REAL descriptors.
+  test.skipIf(process.platform !== "win32")("natively: an icacls-protected store is sound, an inheriting directory beneath it is refused", () => {
+    const { workRoot, store } = provisioned();
+    expect(issuanceStoreLayoutError(windowsApi(), workRoot, nativeRunner())).toBeUndefined();
+    mkdirSync(path.join(store, "issuances", "inheriting"));
+    expect(issuanceStoreLayoutError(windowsApi(), workRoot, nativeRunner())).toContain("not protected");
   });
 });
 
@@ -263,7 +373,7 @@ describe("scripts/provision-check.ts", () => {
     expect(run(report(RUNNER_PROVISIONING_ITEMS)).exit).toBe(0);
     const unsupported = run(report(["os.windows-host"]));
     expect(unsupported.exit).toBe(3);
-    expect(unsupported.lines.filter((line) => line.startsWith("  missing"))).toHaveLength(5);
+    expect(unsupported.lines.filter((line) => line.startsWith("  missing"))).toHaveLength(RUNNER_PROVISIONING_ITEMS.length - 1);
     const declared = run(report(["os.windows-host"]), parseProvisioningDeclaration(JSON.stringify({ items: ["os.worker-accounts"] })));
     expect(declared.exit).toBe(1);
     expect(declared.lines.join("\n")).toContain("DECLARED-MISSING os.worker-accounts");

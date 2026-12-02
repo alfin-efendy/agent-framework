@@ -6,7 +6,7 @@
 // cannot confirm its item reports it missing. Remediation text names what to provision
 // and never carries a secret or a machine path.
 
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isIP } from "node:net";
@@ -62,8 +62,19 @@ export function egressProbeDestination(env: Readonly<Record<string, string | und
  * lists it.
  */
 export const RUN_REGISTRY_ITEM = "os.run-registry-protected";
+/**
+ * The runner item for the launcher's issuance store (`worker-leases` and every directory under
+ * it): the same allow-list as the run registry root (XC18-m2; contract round 20 makes the
+ * launcher verify the store natively too). It joins the report as soon as the shared
+ * vocabulary lists it.
+ */
+export const ISSUANCE_STORE_ITEM = "os.issuance-store-protected";
 
-export const RUNNER_ITEM_REMEDIATION: Readonly<Record<RunnerProvisioningItem | typeof RUN_REGISTRY_ITEM, string>> = Object.freeze({
+export const RUNNER_ITEM_REMEDIATION: Readonly<Record<RunnerProvisioningItem | typeof RUN_REGISTRY_ITEM | typeof ISSUANCE_STORE_ITEM, string>> = Object.freeze({
+  [ISSUANCE_STORE_ITEM]: "protect the issuance store (the worker-leases directory under the work root) and every directory under it: " +
+    "disable inheritance so that each one's only allow entries are SYSTEM, Administrators and the runner account itself (no Users, " +
+    "Authenticated Users, Local account, This Organization or other allow, and no callback or object entry); the applier adds each " +
+    "worker's explicit inheritable deny-all",
   [RUN_REGISTRY_ITEM]: "protect the run registry root (the runs directory under the work root): disable its inheritance so that its only " +
     "allow entries are SYSTEM, Administrators and the runner account itself (no Users, Authenticated Users or other allow); " +
     "the applier adds each worker's explicit inheritable deny-all",
@@ -149,27 +160,63 @@ const WORKER_ACCOUNT_SID = /^S-1-5-21-(?:\d+-){3}\d+$/i;
  * for worker account SIDs, and whose explicit denies precede its explicit allows.
  */
 export function runRegistryLayoutError(api: WindowsApi, registryRoot: string, runner: string): string | undefined {
-  const stat = lstatSync(registryRoot, { throwIfNoEntry: false });
-  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return "the run registry root is not a local directory";
+  return protectedDirectoryError(api, registryRoot, runner, "the run registry root");
+}
+
+/**
+ * The shared allow-list of a directory in the trusted root (the run registry root, the
+ * issuance store): a local, non-link directory whose DACL is PROTECTED (no inherited entry),
+ * carries no non-plain entry (callback, object, ...), allows only SYSTEM, Administrators or
+ * the runner account, denies only through workers' explicit inheritable deny-alls, and lists
+ * its explicit denies before its explicit allows. The first defect, or undefined.
+ */
+function protectedDirectoryError(api: WindowsApi, directory: string, runner: string, name: string): string | undefined {
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return name + " is not a local directory";
   let security: { readonly protected: boolean; readonly aces: readonly FileAce[] };
-  try { security = api.fileSecurity(registryRoot); } catch { return "the run registry root's descriptor could not be read"; }
-  if (!security.protected) return "the run registry root inherits entries (its descriptor is not protected)";
+  try { security = api.fileSecurity(directory); } catch { return name + "'s descriptor could not be read"; }
+  if (!security.protected) return name + " inherits entries (its descriptor is not protected)";
   const administrative = [...ADMINISTRATIVE_SIDS, runner];
   let allowSeen = false;
   for (const ace of security.aces) {
-    if (ace.inherited) return "the run registry root carries an inherited entry";
+    if (ace.aceType !== undefined) return name + " carries a non-plain (callback, object or other) entry";
+    if (ace.inherited) return name + " carries an inherited entry";
     if (ace.allow) {
-      if (!administrative.some((sid) => same(sid, ace.sid))) return "the run registry root allows a non-administrative principal";
+      if (!administrative.some((sid) => same(sid, ace.sid))) return name + " allows a non-administrative principal";
       allowSeen = true;
       continue;
     }
-    if (allowSeen) return "the run registry root's entries are not in canonical order";
+    if (allowSeen) return name + "'s entries are not in canonical order";
     if (administrative.some((sid) => same(sid, ace.sid))) continue;
     if (!WORKER_ACCOUNT_SID.test(ace.sid) || ace.flags !== ACE_INHERIT || ace.mask !== FILE_ACCESS.ALL) {
-      return "the run registry root carries a deny entry that is not a worker's inheritable deny-all";
+      return name + " carries a deny entry that is not a worker's inheritable deny-all";
     }
   }
   return undefined;
+}
+
+/**
+ * The first defect of the launcher's issuance store (undefined when sound): `worker-leases`
+ * under the work root and EVERY directory beneath it each satisfy the trusted-root allow-list
+ * (`protectedDirectoryError`); a link anywhere in the store is refused rather than followed.
+ */
+export function issuanceStoreLayoutError(api: WindowsApi, workRoot: string, runner: string): string | undefined {
+  const store = path.join(workRoot, "worker-leases");
+  const visit = (directory: string, name: string): string | undefined => {
+    const defect = protectedDirectoryError(api, directory, runner, name);
+    if (defect) return defect;
+    let entries;
+    try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return name + " could not be listed"; }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) return "the issuance store holds a link";
+      if (entry.isDirectory()) {
+        const found = visit(path.join(directory, entry.name), "an issuance store directory");
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  return visit(store, "the issuance store");
 }
 
 export function detectWindowsProvisioning(probe: WindowsProvisioningProbe): ProvisioningReport {
@@ -200,12 +247,14 @@ function detectOnWindows(api: WindowsApi, probe: WindowsProvisioningProbe, prese
   try {
     const aces = api.fileAces(probe.workRoot);
     const workerSids = sids.filter((sid): sid is string => !!sid);
-    workRootClosed = !aces.some((ace) => ace.allow && (WORKER_GROUP_SIDS.some((g) => same(g, ace.sid)) || workerSids.some((w) => same(w, ace.sid))));
+    workRootClosed = !aces.some((ace) => ace.aceType !== undefined ||
+      (ace.allow && (WORKER_GROUP_SIDS.some((g) => same(g, ace.sid)) || workerSids.some((w) => same(w, ace.sid)))));
   } catch { workRootClosed = false; }
   if (enough && workRootClosed && facts.every((f) => f.user && f.lowPrivilege && f.batchRight)) present.add("os.worker-accounts");
 
-  // The run registry root the launcher admits (reported once the shared vocabulary lists the item).
+  // The run registry root and the issuance store the launcher admits (each reported once the shared vocabulary lists it).
   if (runner && runRegistryLayoutError(api, path.join(probe.workRoot, "runs"), runner) === undefined) present.add(RUN_REGISTRY_ITEM);
+  if (runner && issuanceStoreLayoutError(api, probe.workRoot, runner) === undefined) present.add(ISSUANCE_STORE_ITEM);
 
   const distinct = new Set(sids.map((sid) => sid?.toUpperCase()));
   if (enough && runner && facts.every((f) => f.sid && f.user && !same(f.sid, runner!)) && distinct.size === facts.length) {

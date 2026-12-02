@@ -681,6 +681,18 @@ describe("the confinement applier", () => {
     expect(ok.established).toBe(true);
   });
 
+  // XC18-m2: a callback (non-plain) entry is never skipped by the effective-rights walk — the
+  // inherited deny does not let it pass unexamined.
+  test.skipIf(!NATIVE_RUN_STORE)("a callback allow deep in a peer checkout is examined by the effective-rights walk and refused", async () => {
+    const r = rig();
+    const deep = path.join(r.root, "worktrees", "peer-callback", "src");
+    mkdirSync(deep, { recursive: true });
+    r.api.aces.set(path.resolve(deep), [{ sid: "", allow: false, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false, aceType: 9 }]);
+    const outcome = await r.launcher.establish(request(r, "callback-peer"));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("grants the worker effective access");
+  });
+
   test("a work-root target missing at application is created and denied, and a checkout outside the worktrees root is refused", () => {
     const r = rig();
     rmSync(path.join(r.root, "runs"), { recursive: true, force: true });
@@ -2056,6 +2068,9 @@ describe("the production construction always supplies every backend", () => {
         localAddresses: () => ["192.0.2.10"] }),
     });
     api.aces.set(path.resolve("pinned-runtime"), [{ sid: "S-1-5-32-545", allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 0, inherited: true }]);
+    // The run registry root and the issuance store are provisioned like the runner's.
+    api.provisionRegistryRoot(path.join(root, "runs"));
+    api.provisionRegistryRoot(path.join(root, "worker-leases"));
     return { root, api, boundary, accounts, sids, environment };
   }
 

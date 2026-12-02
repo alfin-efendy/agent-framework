@@ -70,6 +70,12 @@ export interface FileAce {
   readonly flags: number;
   /** True for an ACE inherited from a parent. */
   readonly inherited: boolean;
+  /**
+   * Set (to the native ACE type) for an entry that is NOT a plain ACCESS_ALLOWED /
+   * ACCESS_DENIED ACE — a callback, object or any other entry. Such an entry carries no
+   * plain SID (`sid` is empty) and is reported so that no check silently skips it.
+   */
+  readonly aceType?: number;
 }
 
 export interface JobAccounting {

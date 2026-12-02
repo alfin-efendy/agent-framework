@@ -219,7 +219,11 @@ function load(): WindowsApi {
       if (!a.GetAce(dacl, index, slot)) fail("GetAce");
       const entry = pointerAt(slot);
       const type = read.u8(entry, 0), flags = read.u8(entry, 1);
-      if (type !== 0 && type !== 1) continue; // only ACCESS_ALLOWED / ACCESS_DENIED carry a plain SID
+      if (type !== 0 && type !== 1) {
+        // Any other entry (a callback or object ACE, ...) is reported, never skipped: every check refuses it.
+        out.push({ index, type, ace: { sid: "", allow: false, mask: read.u32(entry, 4), flags: flags & 0x0f, inherited: (flags & 0x10) !== 0, aceType: type } });
+        continue;
+      }
       out.push({ index, type, ace: { sid: sidString((entry + 8) as Pointer), allow: type === 0, mask: read.u32(entry, 4),
         flags: flags & 0x0f, inherited: (flags & 0x10) !== 0 } });
     }
