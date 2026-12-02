@@ -10,7 +10,8 @@
 //     rule the report check also applies);
 //   - `harness.<h>.auth`: present only when the harness credential SOURCE is established
 //     without reading a credential (BYOK: where it comes from, never its value);
-//   - the route items and the operator items (live-spend consent from the explicit flag).
+//   - the route items (one per named ACP peer, `route.acp-generic.<peer>.peer`) and the
+//     operator items (live-spend consent from the explicit flag).
 //
 // The OS items (`os.*`) are NOT detected here: they arrive as the injected runner
 // provisioning report (`Phase1Context.provisioning`, the Round-A snapshot types) that
@@ -22,6 +23,7 @@
 
 import {
   HARNESS_IDS,
+  ROUTE_PROVISIONING_ITEMS,
   mergeProvisioningReports,
   pinChecks,
   provisioningSnapshotError,
@@ -69,8 +71,8 @@ export interface HarnessHost {
    * when it cannot be established (the item is then missing — detection is never assumed).
    */
   credentialSource(harness: HarnessId): string | undefined;
-  /** Whether the generic ACP client has a configured named peer (`route.acp-generic.peer`). */
-  acpGenericPeerConfigured(): boolean;
+  /** Whether the generic ACP client has the named peer configured (`route.acp-generic.<peer>.peer`). */
+  acpPeerConfigured(peer: string): boolean;
   /** Whether a live check reached the OpenCode free-model provider (`route.opencode-free-model.reachable`). */
   opencodeFreeModelReachable(): boolean;
   /** Whether operator harness provisioning (hosts without a harness id) is established (`operator.harness-provisioning`). */
@@ -92,7 +94,7 @@ export function defaultHarnessHost(): HarnessHost {
       return probe.responded ? probe.version : undefined;
     },
     credentialSource: () => undefined,
-    acpGenericPeerConfigured: () => false,
+    acpPeerConfigured: () => false,
     opencodeFreeModelReachable: () => false,
     operatorHarnessProvisioned: () => false,
   };
@@ -137,8 +139,11 @@ export function detectHarnessProvisioning(host: HarnessHost, pins: Phase1Pins, l
   }
   checks.push(...pinChecks(pins));
   checks.push(check("route.pi-acp.peer", false, "no Pi ACP peer is shipped for this runner; the Pi ACP route stays withheld"));
-  checks.push(check("route.acp-generic.peer", host.acpGenericPeerConfigured(),
-    "configure a named ACP peer for the generic ACP client"));
+  // One item per named ACP peer: a missing single peer withholds only its own route.
+  for (const item of ROUTE_PROVISIONING_ITEMS) {
+    const peer = /^route.acp-generic.(.+).peer$/.exec(item)?.[1];
+    if (peer) checks.push(check(item, host.acpPeerConfigured(peer), `configure the named ACP peer ${peer} for the generic ACP client`));
+  }
   checks.push(check("route.opencode-free-model.reachable", host.opencodeFreeModelReachable(),
     "establish reachability of the OpenCode free-model provider from this runner"));
   checks.push(liveSpendCheck(liveSpend));

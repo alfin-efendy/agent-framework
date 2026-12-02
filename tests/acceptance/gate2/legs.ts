@@ -61,7 +61,7 @@ export interface Gate2Providers {
 }
 
 /** Build the GATE-2 leg providers over one shared engine run per context. */
-export function createGate2Providers(options: Gate2EngineOptions = {}): Gate2Providers {
+export function createGate2Providers(options: Gate2EngineOptions): Gate2Providers {
   const runs = new WeakMap<Phase1Context, Promise<Gate2Evaluated>>();
   const evaluated = (ctx: Phase1Context): Promise<Gate2Evaluated> => {
     let pending = runs.get(ctx);
@@ -95,8 +95,8 @@ export function createGate2Providers(options: Gate2EngineOptions = {}): Gate2Pro
   return { providers, evaluated };
 }
 
-/** The GATE-2 leg providers (deliverable 7) with production defaults. */
-export function gate2LegProviders(options: Gate2EngineOptions = {}): readonly LegProvider[] {
+/** The GATE-2 leg providers (deliverable 7); `options.runner` is the trusted runner tuple. */
+export function gate2LegProviders(options: Gate2EngineOptions): readonly LegProvider[] {
   return createGate2Providers(options).providers;
 }
 
@@ -118,8 +118,8 @@ export class Gate2SummaryUnavailable extends Error {
  */
 export async function runGate2(ctx: Phase1Context, input: {
   readonly extraProviders?: readonly LegProvider[];
-  readonly options?: Gate2EngineOptions;
-} = {}): Promise<Gate2Run> {
+  readonly options: Gate2EngineOptions;
+}): Promise<Gate2Run> {
   const set = createGate2Providers(input.options);
   const legs = await collectLegs("GATE-2", [...set.providers, ...(input.extraProviders ?? [])], ctx);
   let shared: Gate2Evaluated;

@@ -30,11 +30,12 @@ import {
   PHASE1_DRIVER_IDS,
   type Phase1DriverId,
   type ProvisioningItemId,
+  type Phase1RunnerTuple,
   type ProvisioningSnapshot,
   type RouteInventory,
 } from "@afw/schemas";
 import { readLauncherIssuance } from "@afw/workflow";
-import type { DriverSummary, Gate2Summary, Phase1Context, Phase1Leg, RouteOutcome } from "../lib/phase1.ts";
+import { phase1ProbePolicy, type DriverSummary, type Gate2Summary, type Phase1Context, type Phase1Leg, type RouteOutcome } from "../lib/phase1.ts";
 import {
   assembleRegistry,
   deriveCapabilityRecord,
@@ -42,7 +43,6 @@ import {
   engineFailure,
   failedReport,
   gate2Subject,
-  GATE2_PROBE_POLICY,
   probeIdOf,
   unavailableReport,
 } from "./assemble.ts";
@@ -51,12 +51,16 @@ import { gate2EvidenceRoot, recordPathOf, REGISTRY_PATH, reportPathOf, writeGate
 import { launchPathLegs, type LaunchPathOptions } from "./launch-path.ts";
 import { exerciseRoute, GATE2_PROBE_CONTROLS, type Gate2SessionOptions } from "./session.ts";
 
-/** The trusted, optional engine inputs the composition root supplies (never a client). */
+/** The trusted engine inputs the composition root supplies (never a client). */
 export interface Gate2EngineOptions extends Gate2SessionOptions {
+  /**
+   * The trusted runner tuple (`TrustedGateInputs.runnerTuple(revision)`). The probe policy
+   * every subject carries is `Phase1Context.policy`; it must equal this tuple's policy, or
+   * the run is refused structurally before any probe (`phase1ProbePolicy`).
+   */
+  readonly runner: Pick<Phase1RunnerTuple, "policy">;
   /** The harness-side detection host (default: the runner's PATH and version answers; no credential source). */
   readonly harnessHost?: HarnessHost;
-  /** The probe policy label the subjects carry; it must equal the runner tuple's policy (default `probe-default`). */
-  readonly policy?: string;
   /** The launch-path deliverable inputs (default: the shipped driver set and route resolver). */
   readonly launchPath?: LaunchPathOptions;
 }
@@ -86,14 +90,24 @@ export function enumerateGate2Routes(ctx: Pick<Phase1Context, "routes" | "revisi
   }
 }
 
+/** The probe policy of a run: the context's trusted label, refused structurally when it disagrees with the runner tuple. */
+export function gate2ProbePolicy(ctx: Pick<Phase1Context, "policy">, runner: Pick<Phase1RunnerTuple, "policy"> | undefined): string {
+  if (!runner) throw new Gate2InputError("the trusted runner tuple is required to bind the probe policy label");
+  try {
+    return phase1ProbePolicy(ctx, runner);
+  } catch (error) {
+    throw new Gate2InputError(`the probe policy label is refused: ${(error as Error).message}`);
+  }
+}
+
 /** Run the GATE-2 engine once and write its evidence. */
-export async function runGate2Engine(ctx: Phase1Context, options: Gate2EngineOptions = {}): Promise<Gate2EngineRun> {
+export async function runGate2Engine(ctx: Phase1Context, options: Gate2EngineOptions): Promise<Gate2EngineRun> {
   const evidenceRoot = gate2EvidenceRoot(ctx.revision);
+  const policy = gate2ProbePolicy(ctx, options?.runner);
   const inventory = enumerateGate2Routes(ctx);
   const host = options.harnessHost ?? defaultHarnessHost();
   const { report: provisioning, snapshot } = gate2Provisioning(ctx.provisioning,
     detectHarnessProvisioning(host, ctx.pins, ctx.liveSpend), ctx.declaration);
-  const policy = options.policy ?? GATE2_PROBE_POLICY;
   const issuanceOf = (digest: string) => readLauncherIssuance(digest, ctx.workRoot);
   const launchPaths = await launchPathLegs(ctx, inventory, host, options.launchPath);
   const diagnostics: RouteDiagnostics[] = [];

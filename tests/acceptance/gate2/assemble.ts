@@ -29,6 +29,7 @@ import type {
 } from "@afw/schemas";
 import {
   formatPrerequisiteReason,
+  inspectedTools,
   pinKeyOf,
   prerequisiteStateOf,
   routeSubject,
@@ -43,8 +44,6 @@ type Exercised = Extract<ProbeReport, { outcome: "exercised" }>;
 type Unavailable = Extract<ProbeReport, { outcome: "unavailable" }>;
 type Failed = Extract<ProbeReport, { outcome: "failed" }>;
 
-/** The probe policy label every GATE-2 subject carries (the runner tuple's policy). */
-export const GATE2_PROBE_POLICY = "probe-default";
 /** The subject placeholder for an unfilled pin slot (an unavailable route only; never exercised). */
 export const UNPINNED = "unpinned";
 /** The engine's own authority for receipts it makes before a production attempt exists. */
@@ -185,7 +184,13 @@ export function assembleExercised(input: {
   const accountingTrials = single(items.map((i) => i.accountingTrials), "accounting trials");
   const conflict = [bootstrap, callCapTrial, injectionWorkers, accountingTrials].find((s) => s.error);
   if (conflict?.error) return { ok: false, reason: conflict.error };
-  if (exercise.tools.tools.length === 0) return { ok: false, reason: "no harness tool was inspected on an exercised route" };
+  // THE inspection guard: a reason-bearing empty inspection is NOT exercisable (never an exercised tool list).
+  let tools: Exercised["tools"];
+  try {
+    tools = inspectedTools(exercise.tools);
+  } catch (error) {
+    return { ok: false, reason: `the route is not exercisable: ${(error as Error).message}` };
+  }
   const dimensions = Object.fromEntries(PROBE_DIMENSIONS.map((d) => [d, byDimension.get(d)!.entry])) as unknown as Exercised["dimensions"];
   const report = withDigest({
     probeId: input.probeId,
@@ -194,7 +199,7 @@ export function assembleExercised(input: {
     outcome: "exercised" as const,
     dimensions,
     recoveryMapping: exercise.recovery.recoveryMapping,
-    tools: exercise.tools.tools,
+    tools,
     receipts,
     launch: input.launch,
     ...(bootstrap.value !== undefined ? { bootstrap: bootstrap.value } : {}),

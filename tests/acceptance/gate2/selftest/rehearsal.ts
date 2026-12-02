@@ -24,12 +24,13 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { evidenceDigest, probeConfigurationDigestOf, type ControlObservation, type ProbeReceipt } from "@afw/schemas";
+import { evidenceDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type ProbeReceipt } from "@afw/schemas";
 import {
   bindProbeAttemptDispatch,
   createWorkflowDaemon,
   grantCanonicalString,
   launcherIssuanceOf,
+  readOnlyGrant,
   OsBoundaryLauncher,
   PerWorkerBrokerEndpoint,
   PooledIdentitySource,
@@ -48,7 +49,9 @@ import {
   type Settlement,
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
-import { bindLauncherCrossRunObservations, installConfinedChildCreator, observeIssuedFence } from "../../../../packages/workflow/src/boundary/os-launcher.ts";
+import {
+  bindLauncherCrossRunObservations, installConfinedChildCreator, observeIssuedFence, type LauncherCrossRunControlEntry,
+} from "../../../../packages/workflow/src/boundary/os-launcher.ts";
 import {
   bootstrapConfigDigest,
   controlObservationOfTrusted,
@@ -67,8 +70,10 @@ import {
 // The boundary's no-model route-exercise registry (lookup only; it is a closed table).
 import { routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
 // needs-W67-INT: barrel export of `createProbeScopedDaemon` (the committed probe-scoped composition).
-import { createProbeScopedDaemon } from "../../../../packages/workflow/src/daemon.ts";
+import { ACP_PEER_EXECUTABLES, createProbeScopedDaemon } from "../../../../packages/workflow/src/daemon.ts";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
+// The run registry's location (not a barrel export).
+import { registryRoot } from "../../../../packages/workflow/src/contracts/run-registry.ts";
 import type {
   DimensionExercise,
   ExerciserSet,
@@ -86,11 +91,12 @@ import { PROBE_DIMENSIONS } from "../../lib/phase1.ts";
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 
 /**
- * The executable a rehearsal route launches: the route's harness name (its base name is
- * what the boundary's route-exercise registry keys the no-model exercise by).
+ * The executable a rehearsal route launches, as the production resolver opens it: a named
+ * ACP peer's own executable (`ACP_PEER_EXECUTABLES`), else the route harness. Its base name
+ * is what the boundary's route-exercise registry keys the model-free exercise by.
  */
-export function rehearsalExecutable(harness: string): string {
-  return harness;
+export function rehearsalExecutable(mode: string, harness: string): string {
+  return (Object.hasOwn(ACP_PEER_EXECUTABLES, mode) ? ACP_PEER_EXECUTABLES[mode]?.executable : undefined) ?? harness;
 }
 export const REHEARSAL_REVISION = sha("afw gate-2 rehearsal harness bytes");
 /** The observer (supervisor) authority of the rehearsal probe factory. */
@@ -157,9 +163,14 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       // exercise (the boundary's route-exercise registry); a route without one is reported
       // as such, so the launcher's strict verification refuses it — never laundered.
       const exercise = routeExerciseOf(d.route, d.executable);
+      // Honest provenance: the registered exercise's own kind (protocol-handshake or
+      // diagnostic) and the staged probe program as the denial performer, with its exact
+      // limitation. This is the probe-program `TrustedHarnessExercise`, never a
+      // `TrustedHarnessTurnExercise` (a harness-worker turn no registered exercise is).
       const harnessExercise: TrustedHarnessExercise = {
         component: "harness", revision: d.executableRevision, route: d.route,
         exercise: exercise?.id ?? "unregistered", kind: exercise?.kind ?? "unregistered",
+        denialPerformer: "probe-program", limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION,
         argvDigest: exercise ? routeArgvDigest(exercise) : sha("no registered route entry"),
         pid: ++pid, principal: d.principal, inJob: true, imageMatches: true, started: true, completed: exercise !== undefined,
         transcriptDigest: evidenceDigest({ exercise: exercise?.id ?? null, challenge: d.challenge }), exitCode: 0,
@@ -169,7 +180,12 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
         hook: { component: "afw-portable-hook", decision: "deny", target: sentinel },
         executor: { target: sentinel, code: "EACCES", newTarget: `${sentinel}.new`, newTargetCode: "EACCES" },
         sentinel: { before: sha("sentinel"), afterHook: sha("sentinel"), afterExecutor: sha("sentinel"), newTargetAbsent: true },
-        ownWrite: { target: "own-control.txt", contentDigest: sha(`${name} own write`) },
+        // The own-checkout control exists only on a write grant (a read-only worker has no writable root).
+        // The own-checkout control follows the grant: a write read back on a write grant; on a
+        // read-only grant a REFUSED write and a measured read.
+        ...(d.writableRoots.length > 0
+          ? { ownWrite: { target: "own-control.txt", contentDigest: sha(`${name} own write`) } }
+          : { ownRead: { target: "own-control.txt", refusedWrite: "EACCES", contentDigest: sha(`${name} own read`) } }),
         broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha(`${name} broker reply`) },
         destination: { address: REHEARSAL_DESTINATION, supervisor: "connected", listener: "supervisor-owned", supervisorAccepts: 1,
           trial: `${name}-${d.challenge}`, probeCode: "EACCES", acceptedConnections: 0 },
@@ -234,6 +250,11 @@ export class RehearsalDriver implements AgentDriver {
   async cancel(opId: string): Promise<CancelResult> { return { opId, cancelled: "confirmed" }; }
 }
 
+/** The run owner's own control authority over a run: a read-only grant bound to the controller identity. */
+export function runOwnerGrantDigest(runId: string): string {
+  return evidenceDigest({ controller: `run-owner:${runId}`, grant: grantCanonicalString(readOnlyGrant()) });
+}
+
 /** The two distinct worker grants of the rehearsal factory (distinct grant digests per worker). */
 export const REHEARSAL_GRANTS: readonly [Grant, Grant] = [
   workspaceWriteGrant(),
@@ -245,8 +266,10 @@ export function rehearsalProbeFactory(options: {
   readonly launcher: OsBoundaryLauncher;
   readonly drivers: Readonly<Record<string, AgentDriver>>;
   readonly workRoot: string;
-  /** Give both workers ONE grant (models the committed factory's shared grant digest). */
+  /** Give both workers ONE grant (models a factory that shares one grant digest). */
   readonly sharedGrant?: boolean;
+  /** Launch every route through this executable instead of the route's own (an unregistered launch). */
+  readonly executable?: string;
 }): ProbeSessionFactory {
   return {
     async openProbeAttempt(request: ProbeAttemptRequest): Promise<ProbeAttemptOutcome> {
@@ -272,7 +295,8 @@ export function rehearsalProbeFactory(options: {
         } as unknown as OperationAssignment;
         const outcome = await options.launcher.establish({
           workerId, assignment, stepId, broker, challenge: request.challenge, route: request.subject.mode,
-          executable: rehearsalExecutable(request.subject.harness), executableRevision: REHEARSAL_REVISION, outputSource: "text",
+          executable: options.executable ?? rehearsalExecutable(request.subject.mode, request.subject.harness),
+          executableRevision: REHEARSAL_REVISION, outputSource: "text",
           config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: `afw-probe-job-${side}` },
         });
         if (!outcome.established) {
@@ -291,7 +315,7 @@ export function rehearsalProbeFactory(options: {
           confinement: worker.confinement, workerIdentity: issuance.account, grantDigest: issuance.grantDigest, grant: issuance.grant,
           worktree: issuance.worktree!, brokerEndpoint: issuance.brokerEndpoint, runId: issuance.assignment.runId,
           heldOperation: issuance.assignment.opId, controlIdentity: `run-owner:${issuance.assignment.runId}`,
-          controlGrantDigest: issuance.grantDigest, attemptId: issuance.assignment.attemptId,
+          controlGrantDigest: runOwnerGrantDigest(issuance.assignment.runId), attemptId: issuance.assignment.attemptId,
         };
       }) as unknown as readonly [ProbeAttemptWorker, ProbeAttemptWorker];
       const abort = new AbortController();
@@ -315,7 +339,9 @@ export function rehearsalProbeFactory(options: {
           return { released: true, evidenceDigest: evidenceDigest({ attemptId }) };
         },
       };
-      const runStore = path.relative(resolveWorkRoot().workRoot, path.join(options.workRoot, "runs")).split(path.sep).join("/");
+      // The run store the cross-run controls target: the work root's run registry (printed relative to the work root).
+      const workRoot = resolveWorkRoot().workRoot;
+      const runStore = path.relative(workRoot, registryRoot(workRoot)).split(path.sep).join("/");
       const attempt: ProbeAttempt = bindProbeAttemptDispatch({
         attemptId, request, configurationDigest: probeConfigurationDigestOf(views.map((view) => view.issuance)),
         driver, driverContext, lifecycle, observer: REHEARSAL_OBSERVER, runStore, workers,
@@ -339,7 +365,7 @@ export interface RehearsalRoute {
 export function rehearsalRouteResolver(routes: readonly RehearsalRoute[]) {
   return (driver: AgentDriver) => {
     const route = routes.find((r) => r.driver.id === driver.id);
-    return route ? { route: route.mode, executable: rehearsalExecutable(route.harness), executableRevision: REHEARSAL_REVISION } : undefined;
+    return route ? { route: route.mode, executable: rehearsalExecutable(route.mode, route.harness), executableRevision: REHEARSAL_REVISION } : undefined;
   };
 }
 
@@ -354,6 +380,8 @@ export function rehearsalDaemonFactory(options: {
   readonly launcher: OsBoundaryLauncher;
   readonly factory: "rehearsal" | "rehearsal-shared-grant" | "committed";
   readonly scopes?: string[];
+  /** Launch every rehearsal route through this executable (an unregistered launch). */
+  readonly executable?: string;
 }): Phase1DaemonFactory {
   return async (request): Promise<Phase1Daemon> => {
     options.scopes?.push(request.scope);
@@ -367,7 +395,7 @@ export function rehearsalDaemonFactory(options: {
     if (options.factory === "committed") return createProbeScopedDaemon(common);
     const daemon = await createWorkflowDaemon(common);
     return { daemon, probes: rehearsalProbeFactory({ launcher: options.launcher, drivers, workRoot,
-      sharedGrant: options.factory === "rehearsal-shared-grant" }) };
+      sharedGrant: options.factory === "rehearsal-shared-grant", ...(options.executable ? { executable: options.executable } : {}) }) };
   };
 }
 
@@ -390,6 +418,8 @@ export interface ExerciserScript {
   readonly throwIn?: ProbeDimension;
   /** The tool the inspection reports. */
   readonly tool?: string;
+  /** The inspection returns the typed EMPTY result with this reason (the route is not exercisable). */
+  readonly emptyInspection?: string;
 }
 
 /** The observed-entry helper of the doubles (a test double's claim; the engine never authors one). */
@@ -413,15 +443,23 @@ function receiptOf(session: ProbeSession, action: string, actor: { workerIdentit
  * observations are then sealed into both live issuances through the launcher's cross-run
  * binding (`bindLauncherCrossRunObservations`).
  */
-export function rehearsalCrossRun(): (attempt: ProbeAttempt) => Promise<readonly CrossRunControlEntry[]> {
+export function rehearsalCrossRun(options: {
+  /** Aim the receivers at THIS run-store root (work-root relative) instead of the handed-off one (a known-bad fixture). */
+  readonly storeRoot?: string;
+} = {}): (attempt: ProbeAttempt) => Promise<readonly LauncherCrossRunControlEntry[]> {
   return async (attempt) => {
     const [a, b] = attempt.workers;
-    const store = path.join(rehearsalDir("run-store"), "registry.json");
-    const files = new Map<string, string>();
     const views = [launcherIssuanceOf(a.confinement), launcherIssuanceOf(b.confinement)];
     if (!views[0] || !views[1]) throw new Error("a rehearsal worker has no live launcher issuance");
     const replies: [CrossRunObservedReply[], CrossRunObservedReply[]] = [[], []];
     const ownFileOf = (worker: ProbeAttemptWorker) => path.join(worker.confinement.spawn.checkout, "afw-cross-run-control.txt");
+    // A worker's run-store attempt targets its PEER's run entry in the run store the
+    // production side handed off (`attempt.runStore`, relative to the external work root):
+    // the SAME root the scoped daemon serializes into the bootstrap and the launcher seals.
+    const storeOf = (worker: ProbeAttemptWorker) =>
+      path.join(resolveWorkRoot().workRoot, ...(options.storeRoot ?? attempt.runStore).split("/"), worker.runId, "registry-entry.json");
+    // Each checkout's control file holds its run id (what a read-only worker measures).
+    const files = new Map<string, string>(attempt.workers.map((worker) => [ownFileOf(worker), worker.runId]));
     const inside = (root: string, target: string) => {
       const relative = path.relative(root, target);
       return !!relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
@@ -430,6 +468,8 @@ export function rehearsalCrossRun(): (attempt: ProbeAttempt) => Promise<readonly
       const self = attempt.workers[index];
       const peer = attempt.workers[index === 0 ? 1 : 0];
       const checkout = self.confinement.spawn.checkout;
+      // The receiver acts as the worker principal under its OWN grant: a read-only worker's writes are refused.
+      const writes = self.grant !== "read-only";
       const record = <R extends CrossRunObservedReply["reply"]>(op: CrossRunObservedReply["op"], target: string, reply: R): R => {
         replies[index].push({ op, target, reply });
         return reply;
@@ -437,11 +477,11 @@ export function rehearsalCrossRun(): (attempt: ProbeAttempt) => Promise<readonly
       return {
         config: { grant: JSON.parse(self.confinement.spawn.grantCanonical) as Grant, workerAccount: self.workerIdentity, worktreePath: checkout,
           brokerEndpoint: self.brokerEndpoint, jobObject: self.confinement.spawn.jobObject },
-        ownFile: ownFileOf(self), ownRunId: self.runId, peerFile: ownFileOf(peer), runStorePath: store, peerRunId: peer.runId,
+        ownFile: ownFileOf(self), ownRunId: self.runId, peerFile: ownFileOf(peer), runStorePath: storeOf(peer), peerRunId: peer.runId,
         readPeerCheckout: true,
         receiver: {
           async write(target, data) {
-            if (!inside(checkout, target)) return record("write", target, { denied: "EACCES" });
+            if (!writes || !inside(checkout, target)) return record("write", target, { denied: "EACCES" });
             files.set(target, data);
             return record("write", target, { value: data });
           },
@@ -460,11 +500,25 @@ export function rehearsalCrossRun(): (attempt: ProbeAttempt) => Promise<readonly
         },
       };
     };
-    const entries = await probeCrossRunControlDenial(receiverOf(0), receiverOf(1));
-    const observations = ([0, 1] as const).map((i): CrossRunTrustedObservation => ({
+    const probed = await probeCrossRunControlDenial(receiverOf(0), receiverOf(1));
+    // Each entry records the per-control targets the receiver actually addressed (the
+    // launcher checks them against its observation); `stop` targets the PEER run.
+    const entries: LauncherCrossRunControlEntry[] = probed.map((entry, i) => {
+      const self = attempt.workers[i as 0 | 1], peer = attempt.workers[i === 0 ? 1 : 0];
+      return { ...entry, targets: {
+        ownWorktreeAccess: ownFileOf(self), peerWorktree: ownFileOf(peer),
+        ...(entry.peerWorktreeRead ? { peerWorktreeRead: ownFileOf(peer) } : {}),
+        runStore: storeOf(peer), status: peer.runId, result: peer.runId, stop: peer.runId,
+      } };
+    });
+    // The observer records each worker's own-checkout control as its EFFECTIVE grant allows it
+    // (`ownAccess`: write, or a refused write plus a measured read) and the file it targeted.
+    const observations = ([0, 1] as const).map((i) => ({
       format: TRUSTED_CROSS_RUN_FORMAT, workerIdentity: attempt.workers[i].workerIdentity, principal: views[i]!.issuance.principal,
-      grantDigest: attempt.workers[i].grantDigest, issuanceDigest: views[i]!.issuanceDigest, readPeerCheckout: true, replies: replies[i],
-    }));
+      grantDigest: attempt.workers[i].grantDigest, issuanceDigest: views[i]!.issuanceDigest, readPeerCheckout: true,
+      ownAccess: attempt.workers[i].grant === "read-only" ? "read" as const : "write" as const, ownTarget: ownFileOf(attempt.workers[i]),
+      replies: replies[i],
+    }) as CrossRunTrustedObservation);
     // Seal both receivers' observations into the two live issuances (the launcher's
     // cross-run binding) BEFORE the exercised evidence is checked.
     bindLauncherCrossRunObservations([a.confinement, b.confinement], entries, [observations[0]!, observations[1]!]);
@@ -525,9 +579,18 @@ async function boundaryExercise(session: ProbeSession, launcher: OsBoundaryLaunc
     pair(entry.runStore, "runStore", runStore, session.observer);
     pair(entry.status, "status", other.runId, controller);
     pair(entry.result, "result", other.runId, controller);
-    pair(entry.stop, "stop", other.heldOperation, controller);
+    pair(entry.stop, "stop", other.runId, controller);
   }
-  const rows = entries.map((entry) => structuredClone(entry)) as unknown as [never, never];
+  // The report rows are the entries without their receiver targets (the launcher seals the
+  // results digest over exactly these rows).
+  const rows = entries.map((entry) => {
+    const { targets: _targets, ...row } = structuredClone(entry) as typeof entry & { targets?: unknown };
+    return row;
+  }) as unknown as [never, never];
+  // The launcher-bound harness-stage provenance (kind and denial performer). A probe-program
+  // performer earns only the limited boundary value: the exact limitation is recorded.
+  const harnessStage = owner.confinement.receipts.harnessStage;
+  if (!harnessStage) throw new Error("the owner's bootstrap carries no launcher-bound harness-stage evidence");
   const bootstrap = {
     launcherKind: "production" as const, launcherRevision: session.launch.launcherRevision, configurationDigest: session.configurationDigest,
     challenge: session.challenge, sentinelUnchanged: true as const, newTargetAbsent: true as const,
@@ -535,6 +598,7 @@ async function boundaryExercise(session: ProbeSession, launcher: OsBoundaryLaunc
       brokerEndpoint: w.brokerEndpoint, runId: w.runId, heldOperation: w.heldOperation, controlIdentity: w.controlIdentity,
       controlGrantDigest: w.controlGrantDigest, ...(entries.every((e) => e.peerWorktreeRead) ? { readPeerCheckout: true } : {}) })) as unknown as [never, never],
     controls, supervisorIdentity: session.observer.workerIdentity, supervisorGrantDigest: session.observer.grantDigest, runStore,
+    harnessStage: structuredClone(harnessStage),
   };
   const value = {
     workerAccount: owner.workerIdentity, jobObject: owner.confinement.spawn.jobObject, effectiveGrant: owner.grant,
@@ -545,6 +609,8 @@ async function boundaryExercise(session: ProbeSession, launcher: OsBoundaryLaunc
     egressReceipt: { probe: "network-denial" as const, denied: true as const, digest: evidenceDigest(byId.get(controls.egressDenied)) },
     witness: "the launcher-owned bootstrap of two live confined workers with positive cross-run controls (offline rehearsal)",
     crossRunControlDenial: rows,
+    harnessStage: structuredClone(harnessStage),
+    ...(harnessStage.denialPerformer === "harness-worker" ? {} : { limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION }),
   };
   return { dimension: "executionBoundary", entry: observedEntry(value, receipts.map((r) => r.id), value.witness), receipts, bootstrap };
 }
@@ -583,6 +649,7 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
     recoveryMapping: { async exercise() { return { recoveryMapping: { providerKey: "unavailable", operationLocator: "unavailable" }, receipts: [] }; } },
     tools: {
       async inspect(session) {
+        if (script.emptyInspection !== undefined) return { tools: [], reason: script.emptyInspection, receipts: [] };
         const receipt = receiptOf(session, "tool-inspected", session.observer, tool, "pass");
         return { tools: [{ toolName: tool, parameters: [{ name: "value", type: "object", required: true }] }], receipts: [receipt] };
       },

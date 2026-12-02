@@ -3,7 +3,7 @@
 // GATE-2 run, the evaluator and the engine's trusted option seams. No test double is
 // reachable from here.
 
-export { runGate2Engine, enumerateGate2Routes, type Gate2EngineOptions, type Gate2EngineRun } from "./engine.ts";
+export { runGate2Engine, enumerateGate2Routes, gate2ProbePolicy, type Gate2EngineOptions, type Gate2EngineRun } from "./engine.ts";
 export {
   createGate2Providers,
   gate2LegProviders,
@@ -42,7 +42,6 @@ export {
   probeIdOf,
   unavailableReport,
   GATE2_ENGINE_IDENTITY,
-  GATE2_PROBE_POLICY,
   UNPINNED,
   type RouteExercise,
 } from "./assemble.ts";

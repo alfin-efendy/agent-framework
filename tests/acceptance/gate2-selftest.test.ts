@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
+  ACP_PEER_HARNESS,
   canonicalJson,
   evidenceDigest,
   harnessItems,
@@ -19,18 +20,22 @@ import {
   launchPathLeg,
   PHASE1_DRIVER_IDS,
   pinChecks,
+  PROBE_PROGRAM_BOUNDARY_LIMITATION,
   probeLeg,
   REGISTRY_LEG,
+  ROUTE_PROVISIONING_ITEMS,
+  routeProvisioningItemOf,
   RUNNER_PROVISIONING_LEG,
   verifyCapabilityEvidence,
   verifyRouteEvidence,
+  type HarnessId,
   type Phase1DriverId,
   type ProbeReport,
   type ProvisioningItemId,
   type RouteEnumerator,
 } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, readLauncherIssuance } from "@afw/workflow";
-import { collectLegs, gateEvidenceDir, type Gate2Summary, type LegProvider, type Phase1Leg } from "./lib/phase1.ts";
+import { collectLegs, gateEvidenceDir, type Gate2Summary, type LegProvider, type Phase1Leg, type RouteOutcome } from "./lib/phase1.ts";
 import { repoRoot, resolveWorkRoot } from "../../scripts/env-bootstrap.ts";
 import { carriesMachinePath } from "./gate2/paths.ts";
 import {
@@ -46,6 +51,7 @@ import {
   gate2ResultOf,
   Gate2InputError,
   Gate2SummaryUnavailable,
+  harnessExecutable,
   launchPathLegs,
   readGate2Summary,
   runGate2,
@@ -67,6 +73,8 @@ import {
   rowOf,
   runnerReport,
   selftestContext,
+  SELFTEST_POLICY,
+  SELFTEST_RUNNER,
   TODAY_RUNNER_MISSING,
 } from "./gate2/selftest/fixtures.ts";
 import {
@@ -77,13 +85,14 @@ import {
   recordingExercisers,
   RehearsalDriver,
   rehearsalDaemonFactory,
-  rehearsalDir,
   rehearsalCrossRun,
+  rehearsalExecutable,
   rehearsalLauncher,
   type ExerciserScript,
   type RehearsalRoute,
 } from "./gate2/selftest/rehearsal.ts";
 import { driverRouteEnumerator } from "../../packages/workflow/src/drivers/route-enumerator.ts";
+import { routeExerciseOf } from "../../packages/workflow/src/boundary/route-exercise.ts";
 
 const T = 60_000;
 const INVENTORY_STUB: LegProvider = {
@@ -91,64 +100,78 @@ const INVENTORY_STUB: LegProvider = {
   // The required inventory leg belongs to the gate runner / Round C: stubbed EXPLICITLY here.
   provide: async () => [{ name: "inventory", kind: "deliverable", outcome: "pass" }],
 };
-/**
- * The rehearsal's ready route: the Codex app-server route, one of the routes the
- * boundary's no-model route-exercise registry covers (the bootstrap of a route without a
- * registered exercise fails closed before any process exists).
- */
+/** The trusted engine options of a run without exercisable routes. */
+const OFFLINE: Gate2EngineOptions = { runner: SELFTEST_RUNNER, harnessHost: fakeHarnessHost() };
+const INVENTORY = enumerateGate2Routes({ routes: driverRouteEnumerator, revision: "r-selftest" });
+const SHIPPED_ROWS = PHASE1_DRIVER_IDS.reduce((n, d) => n + INVENTORY.drivers[d].length, 0);
+const ACP_PEERS = Object.keys(ACP_PEER_HARNESS);
+
+/** The rehearsal's main ready route (a registered protocol-handshake exercise). */
 const READY = "app-server";
 const READY_ROUTE = { driver: "codex-exec" as const, route: READY };
-/** The other Codex route: ready too (same requirements), but with no registered exercise. */
-const UNREGISTERED = "exec";
-const PINNED = { codex: { version: "0.9.1", model: "rehearsal-codex-model" }, pi: { version: "0.4.2", model: "rehearsal-pi-model" } };
+/** Every route of the default rehearsal setup that is ready to exercise (shipped-table order). */
+const DEFAULT_READY: readonly { driver: Phase1DriverId; route: string }[] = [
+  { driver: "codex-exec", route: "exec" }, { driver: "codex-exec", route: "app-server" },
+  { driver: "opencode", route: "opencode-acp" }, { driver: "opencode", route: "opencode-standalone" },
+  { driver: "opencode", route: "opencode-http" }, { driver: "opencode", route: "opencode-free-model" },
+];
+/** The rehearsal pins: every harness version and model slot filled. */
+const REHEARSAL_VERSIONS: Readonly<Record<HarnessId, string>> = Object.fromEntries(HARNESS_IDS.map((h, i) => [h, `1.0.${i + 1}`])) as Record<HarnessId, string>;
 
 afterAll(() => {
   cleanupSelftestEvidence();
   cleanupRehearsalDirs();
 });
 
+/** One rehearsal driver per Phase-1 driver (its primary route is what the committed factory's resolver selects; Codex selects app-server). */
+function rehearsalRoutes(): RehearsalRoute[] {
+  return PHASE1_DRIVER_IDS.map((driver) => {
+    const entry = driver === "codex-exec" ? INVENTORY.drivers[driver].find((e) => e.route === READY)! : INVENTORY.drivers[driver][0]!;
+    return { driver: new RehearsalDriver(driver, entry.subject.adapterVersion), mode: entry.subject.mode, harness: entry.subject.harness };
+  });
+}
+
 /**
- * A rehearsal context in which the Codex routes (and, with `withPi`, the Pi routes) are
- * ready to exercise: every runner item present, the harness installed at its pin, its
- * credential source established, both pins filled and live-spend consent granted (the
- * routes are paid; nothing is spent — the drivers are rehearsal doubles).
+ * A rehearsal context in which every route of the listed harnesses is ready to exercise
+ * (every runner item present, the harness installed at its pin, its credential source
+ * established, both pins filled, live-spend consent granted, the OpenCode free-model
+ * provider reachable when OpenCode is listed) and the listed named ACP peers configured.
+ * Nothing is spent: the drivers are rehearsal doubles.
  */
 function rehearsalSetup(options: {
+  readonly harnesses?: readonly HarnessId[];
+  readonly peers?: readonly string[];
   readonly factory?: "rehearsal" | "rehearsal-shared-grant" | "committed";
   readonly script?: ExerciserScript;
   readonly exercisers?: false;
   readonly declaration?: ReturnType<typeof declarationOf>;
-  readonly withPi?: boolean;
   /** The size of the runner's worker-account pool (default 6). */
   readonly accounts?: number;
   /** Compose over a launcher with NO worker accounts (production then withholds every attempt). */
   readonly unprovisionedLauncher?: boolean;
+  /** Launch every route through this executable (no registered exercise matches it). */
+  readonly executable?: string;
 } = {}) {
+  const harnesses = options.harnesses ?? ["codex", "opencode"];
   const launcher = options.unprovisionedLauncher
     ? new OsBoundaryLauncher({ platform: "win32", identitySource: new PooledIdentitySource([]) })
     : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts);
-  const routes: RehearsalRoute[] = [
-    { driver: new RehearsalDriver("codex-exec", "0.0.0"), mode: READY, harness: "codex" },
-    ...(options.withPi ? [{ driver: new RehearsalDriver("pi-rpc", "0.0.0"), mode: "pi --mode rpc", harness: "pi" }] : []),
-  ];
   const scopes: string[] = [];
+  const fill = Object.fromEntries(harnesses.map((h) => [h, REHEARSAL_VERSIONS[h]]));
   const ctx = selftestContext({
     provisioning: runnerReport([]),
     liveSpend: true,
-    pins: pinsWith(committedPins(), {
-      harnesses: { codex: PINNED.codex.version, ...(options.withPi ? { pi: PINNED.pi.version } : {}) },
-      models: { codex: PINNED.codex.model, ...(options.withPi ? { pi: PINNED.pi.model } : {}) },
-    }),
-    daemonFactory: rehearsalDaemonFactory({ routes, launcher, factory: options.factory ?? "rehearsal", scopes }),
+    pins: pinsWith(committedPins(), { harnesses: fill, models: Object.fromEntries(harnesses.map((h) => [h, `rehearsal-${h}-model`])) }),
+    daemonFactory: rehearsalDaemonFactory({ routes: rehearsalRoutes(), launcher, factory: options.factory ?? "rehearsal", scopes,
+      ...(options.executable ? { executable: options.executable } : {}) }),
     ...(options.exercisers === false ? {} : { exercisers: recordingExercisers(launcher, options.script) }),
     ...(options.declaration ? { declaration: options.declaration } : {}),
   });
-  const host = fakeHarnessHost({
-    installed: { codex: PINNED.codex.version, ...(options.withPi ? { pi: PINNED.pi.version } : {}) },
-    binaries: { codex: fakeBinary("codex"), ...(options.withPi ? { pi: fakeBinary("pi") } : {}) },
-    auth: options.withPi ? ["codex", "pi"] : ["codex"],
-  });
-  return { ctx, host, scopes, options: { harnessHost: host, crossRunControls: rehearsalCrossRun() } satisfies Gate2EngineOptions };
+  const binaries = Object.fromEntries(harnesses.map((h) => [h, fakeBinary(harnessExecutable(h))]));
+  const host = fakeHarnessHost({ installed: fill, binaries, auth: harnesses, freeModel: harnesses.includes("opencode"),
+    acpPeers: options.peers ?? [] });
+  const engine: Gate2EngineOptions = { runner: SELFTEST_RUNNER, harnessHost: host, crossRunControls: rehearsalCrossRun() };
+  return { ctx, host, scopes, options: engine };
 }
 
 function legOf(legs: readonly Phase1Leg[], name: string): Phase1Leg {
@@ -156,17 +179,24 @@ function legOf(legs: readonly Phase1Leg[], name: string): Phase1Leg {
   if (!leg) throw new Error(`no leg ${name}`);
   return leg;
 }
+const reasonOf = (row: RouteOutcome) => (row.report as Extract<ProbeReport, { outcome: "failed" }>).reason;
+const exercisedOf = (row: RouteOutcome) => row.report as Extract<ProbeReport, { outcome: "exercised" }>;
+const routeItemsOf = (row: RouteOutcome) => (row.prerequisites ?? []).filter((id) => id.startsWith("route."));
 
 // ---- Deliverable 1: route enumeration from the shipped tables ---------------------------
 
 describe("route enumeration: every row comes from the shipped route tables", () => {
-  test("each primary and each named fallback is its own row, primary first, for all eight drivers", () => {
-    const inventory = enumerateGate2Routes({ routes: driverRouteEnumerator, revision: "r-enum" });
-    const counts = Object.fromEntries(PHASE1_DRIVER_IDS.map((d) => [d, inventory.drivers[d].length]));
-    expect(counts).toEqual({ "claude-cli": 1, "codex-exec": 2, "agy-cli": 1, opencode: 4, "pi-rpc": 3, hermes: 2, copilot: 1, "acp-generic": 4 });
-    for (const driver of PHASE1_DRIVER_IDS) expect(inventory.drivers[driver].map((e) => e.primary)).toEqual(inventory.drivers[driver].map((_, i) => i === 0));
-    expect(inventory.drivers["pi-rpc"].find((e) => e.route === "acp")?.requires.routeItems).toEqual(["route.pi-acp.peer"]);
-    expect(inventory.drivers["acp-generic"].map((e) => e.route)).toEqual(["claude-agent-acp", "codex-acp", "agy-acp", "copilot-acp"]);
+  test("each primary and each named fallback is its own row, primary first; each ACP peer requires only its own item", () => {
+    const counts = Object.fromEntries(PHASE1_DRIVER_IDS.filter((d) => d !== "acp-generic").map((d) => [d, INVENTORY.drivers[d].length]));
+    expect(counts).toEqual({ "claude-cli": 1, "codex-exec": 2, "agy-cli": 1, opencode: 4, "pi-rpc": 3, hermes: 2, copilot: 1 });
+    for (const driver of PHASE1_DRIVER_IDS) expect(INVENTORY.drivers[driver].map((e) => e.primary)).toEqual(INVENTORY.drivers[driver].map((_, i) => i === 0));
+    expect(INVENTORY.drivers["pi-rpc"].find((e) => e.route === "acp")?.requires.routeItems).toEqual(["route.pi-acp.peer"]);
+    // Every covered named peer is its own acp-generic row with its own per-peer prerequisite.
+    expect(INVENTORY.drivers["acp-generic"].map((e) => e.route)).toEqual(ACP_PEERS);
+    for (const entry of INVENTORY.drivers["acp-generic"]) {
+      expect(entry.requires.routeItems).toEqual([`route.acp-generic.${entry.route}.peer` as ProvisioningItemId]);
+      expect(entry.requires.routeItems).toEqual([routeProvisioningItemOf("acp-generic", entry.route)!]);
+    }
   });
 
   test("an absent enumerator is a failure, never zero routes", () => {
@@ -185,7 +215,7 @@ describe("route enumeration: every row comes from the shipped route tables", () 
     const ctx = rest as typeof rest & { routes?: never };
     let caught: unknown;
     try {
-      await runGate2(ctx, { extraProviders: [INVENTORY_STUB], options: { harnessHost: fakeHarnessHost() } });
+      await runGate2(ctx, { extraProviders: [INVENTORY_STUB], options: OFFLINE });
     } catch (error) {
       caught = error;
     }
@@ -197,15 +227,34 @@ describe("route enumeration: every row comes from the shipped route tables", () 
   }, T);
 });
 
+// ---- The probe policy label (trusted runner tuple) ------------------------------------
+
+describe("the probe policy label comes from the context and must equal the trusted runner tuple", () => {
+  test("every subject carries the context's label", async () => {
+    const run = await runGate2Engine(selftestContext(), OFFLINE);
+    for (const driver of PHASE1_DRIVER_IDS) for (const row of run.summary.drivers[driver].routes) expect(row.subject.policy).toBe(SELFTEST_POLICY);
+    expect(run.policy).toBe(SELFTEST_POLICY);
+  }, T);
+
+  test("a label that disagrees with the runner tuple, a blank label or no runner tuple is refused structurally — no leg is ever withheld", async () => {
+    await expect(runGate2Engine(selftestContext(), { ...OFFLINE, runner: { policy: "another-policy" } })).rejects.toThrow(Gate2InputError);
+    await expect(runGate2Engine(selftestContext({ policy: " " }), { ...OFFLINE, runner: { policy: " " } })).rejects.toThrow(/probe policy/);
+    await expect(runGate2Engine(selftestContext(), { harnessHost: fakeHarnessHost() } as unknown as Gate2EngineOptions)).rejects.toThrow(/runner tuple/);
+    const legs = await collectLegs("GATE-2", createGate2Providers({ ...OFFLINE, runner: { policy: "another-policy" } }).providers, selftestContext());
+    expect(legs.length).toBeGreaterThan(0);
+    expect(legs.every((l) => l.outcome === "fail" && (l.reason ?? "").includes("probe policy"))).toBe(true);
+  }, T);
+});
+
 // ---- Deliverable 2: harness detection merged with the injected runner report ------------
 
 describe("prerequisite detection: harness side + injected runner report + declaration", () => {
   const pins = pinsWith(committedPins(), { harnesses: { codex: "0.9.1" } });
 
-  test("installed needs PATH AND the pinned version; auth needs an established source; pins, routes and consent are detected", () => {
+  test("installed needs PATH AND the pinned version; auth needs an established source; pins, per-peer routes and consent are detected", () => {
     const host = fakeHarnessHost({
       installed: { claude: pins.harnesses.claude!, codex: "0.9.1", opencode: "9.9.9" },
-      auth: ["claude"], acpPeer: true,
+      auth: ["claude"], acpPeers: ["claude-agent-acp"],
     });
     const report = detectHarnessProvisioning(host, pins, false);
     const present = new Map(report.checks.map((c) => [c.id, c.present]));
@@ -219,13 +268,15 @@ describe("prerequisite detection: harness side + injected runner report + declar
     expect(present.get("harness.codex.version-pinned")).toBe(true);
     expect(present.get("harness.claude.model-pinned")).toBe(pins.models.claude !== null);
     expect(present.get("route.pi-acp.peer")).toBe(false);
-    expect(present.get("route.acp-generic.peer")).toBe(true);
+    // One item per named ACP peer: only the configured peer is present.
+    for (const peer of ACP_PEERS) expect(present.get(`route.acp-generic.${peer}.peer` as ProvisioningItemId)).toBe(peer === "claude-agent-acp");
+    expect(present.has("route.acp-generic.peer" as ProvisioningItemId)).toBe(false);
     expect(present.get("route.opencode-free-model.reachable")).toBe(false);
     expect(present.get("operator.live-spend-consent")).toBe(false);
     expect(detectHarnessProvisioning(host, pins, true).checks.find((c) => c.id === "operator.live-spend-consent")?.present).toBe(true);
     // Every harness, route and operator item is covered; no OS item is detected here.
     expect(report.checks.some((c) => c.id.startsWith("os."))).toBe(false);
-    expect(report.checks).toHaveLength(HARNESS_IDS.length * 2 + pinChecks(pins).length + 5);
+    expect(report.checks).toHaveLength(HARNESS_IDS.length * 2 + pinChecks(pins).length + ROUTE_PROVISIONING_ITEMS.length + 2);
     for (const harness of HARNESS_IDS) {
       if (!Object.hasOwn(pins.harnesses, harness)) continue; // a harness without a pin slot at this revision
       for (const id of harnessItems(harness)) expect(present.has(id)).toBe(true);
@@ -255,8 +306,7 @@ describe("prerequisite detection: harness side + injected runner report + declar
 
   test("an engine run over an incomplete runner report fails every leg (a missing detector never surfaces as unsupported)", async () => {
     const ctx = selftestContext({ provisioning: { checks: [] } });
-    const set = createGate2Providers({ harnessHost: fakeHarnessHost() });
-    const legs = await collectLegs("GATE-2", set.providers, ctx);
+    const legs = await collectLegs("GATE-2", createGate2Providers(OFFLINE).providers, ctx);
     expect(legs.length).toBeGreaterThan(0);
     expect(legs.every((l) => l.outcome === "fail")).toBe(true);
     expect(legs[0]!.reason).toContain("incomplete");
@@ -280,7 +330,7 @@ describe("today's runner: os.* missing — every route unavailable, GATE-2 unsup
       binaries: { claude: fakeBinary("claude"), codex: fakeBinary("codex"), opencode: fakeBinary("opencode") },
       auth: ["claude", "codex", "opencode"],
     });
-    const set = createGate2Providers({ harnessHost: host });
+    const set = createGate2Providers({ runner: SELFTEST_RUNNER, harnessHost: host });
     const legs = await collectLegs("GATE-2", [...set.providers, INVENTORY_STUB], ctx);
     const shared = await set.evaluated(ctx);
     run = shared.run;
@@ -304,7 +354,11 @@ describe("today's runner: os.* missing — every route unavailable, GATE-2 unsup
         expect(route.record?.states.executionBoundary).toBe("unsupported");
       }
     }
-    expect(rows).toBe(18);
+    expect(rows).toBe(SHIPPED_ROWS);
+    // Each named ACP peer row is withheld on its OWN peer item only.
+    for (const row of run.summary.drivers["acp-generic"].routes) {
+      expect(routeItemsOf(row)).toEqual([routeProvisioningItemOf("acp-generic", row.route)!]);
+    }
     expect(scopes).toEqual(["launch-path"]); // no attempt was ever opened: nothing ran, nothing was spent
   });
 
@@ -322,7 +376,7 @@ describe("today's runner: os.* missing — every route unavailable, GATE-2 unsup
 
   test("every probe leg is withheld on exactly its derived items; GATE-2 is unsupported and the exit is 3", () => {
     const probes = gate.result.legs.filter((l) => l.name.startsWith("probe:"));
-    expect(probes).toHaveLength(18);
+    expect(probes).toHaveLength(SHIPPED_ROWS);
     for (const leg of probes) {
       expect(leg.outcome).toBe("unsupported");
       expect(leg.prerequisites!.slice(0, 5)).toEqual([...TODAY_RUNNER_MISSING]);
@@ -360,11 +414,11 @@ describe("today's runner: os.* missing — every route unavailable, GATE-2 unsup
 
   test("a declared harness that detection finds missing is a regression: failed reports and GATE-2 fails (exit 1)", async () => {
     const ctx = selftestContext({ declaration: declarationOf(["agy"]) });
-    const result = await runGate2(ctx, { extraProviders: [INVENTORY_STUB], options: { harnessHost: fakeHarnessHost() } });
+    const result = await runGate2(ctx, { extraProviders: [INVENTORY_STUB], options: OFFLINE });
     const agy = result.summary.drivers["agy-cli"].routes[0]!;
     expect(agy.outcome).toBe("failed");
     expect(agy.record).toBeUndefined();
-    expect((agy.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toContain("declared item(s) missing (regression): harness.agy.");
+    expect(reasonOf(agy)).toContain("declared item(s) missing (regression): harness.agy.");
     expect(legOf(result.result.legs, probeLeg("agy-cli", "stream")).outcome).toBe("fail");
     expect(result.result.outcome).toBe("fail");
     expect(gate2Exit(result.result)).toBe(1);
@@ -385,35 +439,54 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     run = await runGate2Engine(setup.ctx, setup.options);
   }, T);
 
-  test("a ready route runs through the daemon factory, a verified attempt and every exerciser; the pair verifies", () => {
-    const row = rowOf(run.summary, READY_ROUTE.driver, READY_ROUTE.route);
-    expect(row.outcome).toBe("exercised");
-    // Both ready Codex routes run through the daemon factory, in shipped-table order.
-    expect(scopes).toEqual(["launch-path", `probe-codex-exec-${UNREGISTERED}`, `probe-codex-exec-${READY}`]);
-    const report = row.report as Extract<ProbeReport, { outcome: "exercised" }>;
-    expect(report.launch?.revision).toBe(run.summary.revision);
-    expect(report.bootstrap?.launcherKind).toBe("production");
-    // The very @afw/schemas verification the evaluator applies, against the launcher's DURABLE issuance.
-    expect(() => verifyRouteEvidence(row, run.summary.revision, row.report, row.record,
-      (digest) => readLauncherIssuance(digest, resolveWorkRoot().workRoot))).not.toThrow();
-    expect(report.evidenceDigest).toBe(row.digest);
-    expect(row.recordPath).toBe(`routes/codex-exec/${READY}/capability-record.json`);
+  test("every ready route (Codex x2, OpenCode x4) runs through the daemon factory, a verified attempt and every exerciser; each pair verifies", () => {
+    expect(scopes).toEqual(["launch-path", ...DEFAULT_READY.map((r) => `probe-${r.driver}-${r.route}`)]);
+    for (const ready of DEFAULT_READY) {
+      const row = rowOf(run.summary, ready.driver, ready.route);
+      expect(row.outcome).toBe("exercised");
+      const report = exercisedOf(row);
+      expect(report.launch?.revision).toBe(run.summary.revision);
+      expect(report.bootstrap?.launcherKind).toBe("production");
+      expect(report.evidenceDigest).toBe(row.digest);
+      // The very @afw/schemas verification the evaluator applies, against the launcher's DURABLE issuance.
+      expect(() => verifyRouteEvidence(row, run.summary.revision, row.report, row.record,
+        (digest) => readLauncherIssuance(digest, resolveWorkRoot().workRoot))).not.toThrow();
+      expect(row.recordPath).toBe(`routes/${ready.driver}/${ready.route}/capability-record.json`);
+    }
     // The cross-run rows are the entries the engine's `crossRunControls` seam supplied to the session.
+    const report = exercisedOf(rowOf(run.summary, READY_ROUTE.driver, READY_ROUTE.route));
     const rows = (report.dimensions.executionBoundary as { value: { crossRunControlDenial: { workerIdentity: string; ownWorktreeAccess: string }[] } })
       .value.crossRunControlDenial;
     expect(rows.map((r) => r.workerIdentity)).toEqual(report.bootstrap!.workers.map((w) => w.workerIdentity));
     for (const r of rows) expect(report.receipts.some((receipt) => receipt.id === r.ownWorktreeAccess && receipt.action === "own-write")).toBe(true);
   });
 
+  test("the harness stage records the registered exercise's KIND and the probe-program PERFORMER, with the exact boundary limitation", () => {
+    for (const ready of DEFAULT_READY) {
+      const row = rowOf(run.summary, ready.driver, ready.route);
+      const report = exercisedOf(row);
+      const exercise = routeExerciseOf(row.subject.mode, rehearsalExecutable(row.subject.mode, row.subject.harness))!;
+      const stage = report.bootstrap!.harnessStage!;
+      expect(stage).toMatchObject({ route: row.subject.mode, exercise: exercise.id, kind: exercise.kind, denialPerformer: "probe-program" });
+      expect(["protocol-handshake", "diagnostic"]).toContain(stage.kind);
+      const boundary = (report.dimensions.executionBoundary as { value: { harnessStage: unknown; limitation?: string } }).value;
+      expect(canonicalJson(boundary.harnessStage)).toBe(canonicalJson(stage));
+      expect(boundary.limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
+    }
+    // Both kinds occur among the rehearsal's ready routes.
+    const kinds = new Set(DEFAULT_READY.map((r) => exercisedOf(rowOf(run.summary, r.driver, r.route)).bootstrap!.harnessStage!.kind));
+    expect(kinds).toEqual(new Set(["protocol-handshake", "diagnostic"]));
+  });
+
   test("without the cross-run controls seam the execution boundary is not observed: FAILED, never exercised", async () => {
-    const setup = rehearsalSetup();
-    const row = rowOf((await runGate2Engine(setup.ctx, { harnessHost: setup.host })).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    const setup = rehearsalSetup({ harnesses: ["codex"] });
+    const row = rowOf((await runGate2Engine(setup.ctx, { runner: SELFTEST_RUNNER, harnessHost: setup.host })).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("no two-worker cross-run controls") } });
   }, T);
 
   test("the record is DERIVED: states, observed values, witnesses and the report link are copied", () => {
     const row = rowOf(run.summary, READY_ROUTE.driver, READY_ROUTE.route);
-    const report = row.report as Extract<ProbeReport, { outcome: "exercised" }>;
+    const report = exercisedOf(row);
     const record = row.record!;
     expect(canonicalJson(record)).toBe(canonicalJson(deriveCapabilityRecord(report)));
     expect(record.probeReportRef).toEqual({ probeId: report.probeId, digest: report.evidenceDigest, revision: report.revision });
@@ -430,10 +503,12 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect(deriveCapabilityRecord({ ...claude.report, outcome: "failed" } as unknown as ProbeReport)).toBeUndefined();
   });
 
-  test("the registry rows are exactly the exercised report's tools with its subject and provenance", () => {
-    const row = rowOf(run.summary, READY_ROUTE.driver, READY_ROUTE.route);
-    expect(run.summary.registry.rows).toEqual([{ toolName: "afw_submit_result", parameters: [{ name: "value", type: "object", required: true }],
-      subject: row.subject, provenance: { probe: row.probeId, revision: row.revision, digest: row.digest } }]);
+  test("the registry rows are exactly each exercised report's tools with its subject and provenance", () => {
+    expect(run.summary.registry.rows).toEqual(DEFAULT_READY.map((ready) => {
+      const row = rowOf(run.summary, ready.driver, ready.route);
+      return { toolName: "afw_submit_result", parameters: [{ name: "value", type: "object", required: true }],
+        subject: row.subject, provenance: { probe: row.probeId, revision: row.revision, digest: row.digest } };
+    }));
   });
 
   test("the record derivation is the ONLY place the engine names the observed state", () => {
@@ -445,23 +520,40 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect(total).toBe(count(deriveCapabilityRecord.toString()));
   });
 
+  test("a single configured ACP peer is exercised; every other peer row is withheld on ITS OWN peer item only", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"] });
+    const summary = (await runGate2Engine(setup.ctx, setup.options)).summary;
+    expect(rowOf(summary, "acp-generic", "codex-acp").outcome).toBe("exercised");
+    for (const row of summary.drivers["acp-generic"].routes.filter((r) => r.route !== "codex-acp")) {
+      expect(row.outcome).toBe("unavailable");
+      expect(routeItemsOf(row)).toEqual([routeProvisioningItemOf("acp-generic", row.route)!]);
+    }
+  }, T);
+
   test("a failed control yields a FAILED report carrying that control's receipt (no record, no registry row)", async () => {
-    const setup = rehearsalSetup({ script: { failControl: "structuredOutput" } });
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { failControl: "structuredOutput" } });
     const failed = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(failed.outcome).toBe("failed");
-    const report = failed.report as Extract<ProbeReport, { outcome: "failed" }>;
-    expect(report.failedControl).toMatchObject({ action: "accepted-native", outcome: "fail" });
+    expect((failed.report as Extract<ProbeReport, { outcome: "failed" }>).failedControl).toMatchObject({ action: "accepted-native", outcome: "fail" });
     expect(failed.record).toBeUndefined();
   }, T);
 
+  test("a reason-bearing EMPTY tool inspection makes the route not exercisable (FAILED), never an exercised tool list", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { emptyInspection: "the route exposes no inspectable harness tool" } });
+    const summary = (await runGate2Engine(setup.ctx, setup.options)).summary;
+    const row = rowOf(summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("not exercisable: the route exposes no inspectable harness tool") } });
+    expect(summary.registry.rows).toHaveLength(0);
+  }, T);
+
   test("an exerciser that throws, or no exerciser set, is a FAILED report — never unsupported", async () => {
-    const throwing = rehearsalSetup({ script: { throwIn: "model" } });
+    const throwing = rehearsalSetup({ harnesses: ["codex"], script: { throwIn: "model" } });
     const thrown = (await runGate2Engine(throwing.ctx, throwing.options)).summary;
     expect(rowOf(thrown, READY_ROUTE.driver, READY_ROUTE.route)).toMatchObject({ outcome: "failed",
       report: { reason: expect.stringContaining("an exerciser failed: the model exerciser could not reach its control") } });
     expect(thrown.registry.rows).toHaveLength(0);
     // Without an exerciser set no attempt is opened at all (no worker, no spend): the route fails up front.
-    const none = rehearsalSetup({ exercisers: false });
+    const none = rehearsalSetup({ harnesses: ["codex"], exercisers: false });
     const summary = (await runGate2Engine(none.ctx, none.options)).summary;
     expect(rowOf(summary, READY_ROUTE.driver, READY_ROUTE.route)).toMatchObject({ outcome: "failed",
       report: { reason: expect.stringContaining("no GATE-2 exerciser set is injected") } });
@@ -470,66 +562,91 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
 
   test("production withholding an attempt that detection found ready is a contradiction: FAILED", async () => {
     // Detection says every required item is present; the launcher has no worker account.
-    const setup = rehearsalSetup({ unprovisionedLauncher: true });
+    const setup = rehearsalSetup({ harnesses: ["codex"], unprovisionedLauncher: true });
     const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
       "withheld the attempt on os.worker-accounts although detection found every required item present") } });
   }, T);
 
-  test("each attempt releases its leases: a runner with exactly two worker accounts exercises two routes in turn", async () => {
-    const setup = rehearsalSetup({ withPi: true, accounts: 2 });
+  test("a ready route whose launch has no registered model-free exercise fails its bootstrap: FAILED, never unsupported", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], executable: "afw-unregistered-harness" });
     const summary = (await runGate2Engine(setup.ctx, setup.options)).summary;
-    expect([rowOf(summary, "codex-exec", READY).outcome, rowOf(summary, "pi-rpc", "rpc").outcome]).toEqual(["exercised", "exercised"]);
+    for (const route of ["exec", "app-server"]) {
+      const row = rowOf(summary, "codex-exec", route);
+      expect(row.outcome).toBe("failed");
+      expect(row.record).toBeUndefined();
+      expect(reasonOf(row)).toContain("has no registered no-model exercise");
+    }
+  }, T);
+
+  test("receivers aimed at another run store than the handed-off one never yield an exercised route", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"] });
+    const options: Gate2EngineOptions = { ...setup.options, crossRunControls: rehearsalCrossRun({ storeRoot: "suites/gate-2-selftest-foreign-store" }) };
+    const row = rowOf((await runGate2Engine(setup.ctx, options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("run-store target differs from the launcher binding") } });
+  }, T);
+
+  test("each attempt releases its leases: a runner with exactly two worker accounts exercises two routes in turn", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], accounts: 2 });
+    const summary = (await runGate2Engine(setup.ctx, setup.options)).summary;
+    expect(summary.drivers["codex-exec"].routes.map((r) => r.outcome)).toEqual(["exercised", "exercised"]);
   }, T);
 
   test("evidence that does not verify is FAILED, never an exercised row (workers sharing one grant digest)", async () => {
-    const setup = rehearsalSetup({ factory: "rehearsal-shared-grant" });
+    const setup = rehearsalSetup({ harnesses: ["codex"], factory: "rehearsal-shared-grant" });
     const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row.outcome).toBe("failed");
-    expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toContain("workers share grantDigest");
+    expect(reasonOf(row)).toContain("workers share grantDigest");
   }, T);
 
-  test("through the COMMITTED createProbeScopedDaemon factory (distinct per-worker grants) a ready route is exercised and verifies", async () => {
-    const setup = rehearsalSetup({ factory: "committed" });
+  test("through the COMMITTED createProbeScopedDaemon factory (writer + read-only worker) a ready route is exercised and verifies", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], factory: "committed" });
     const run2 = await runGate2Engine(setup.ctx, setup.options);
     const row = rowOf(run2.summary, READY_ROUTE.driver, READY_ROUTE.route);
+    // The grant-aware launcher seal admits the mixed pair; the receivers target the run
+    // store the scoped daemon handed off, which is the root the bootstrap serializes.
     expect(row.outcome).toBe("exercised");
     expect(() => verifyRouteEvidence(row, run2.summary.revision, row.report, row.record,
       (digest) => readLauncherIssuance(digest, resolveWorkRoot().workRoot))).not.toThrow();
-    const report = row.report as Extract<ProbeReport, { outcome: "exercised" }>;
+    const report = exercisedOf(row);
     expect(new Set(report.bootstrap!.workers.map((w) => w.grantDigest)).size).toBe(2);
     expect(report.bootstrap!.workers.map((w) => w.grant)).toEqual(["workspace-write", "read-only"]);
+    expect(report.bootstrap!.harnessStage).toMatchObject({ denialPerformer: "probe-program" });
     expect(legOf(evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2)).legs, probeLeg("codex-exec", READY)).outcome).toBe("pass");
-    // The committed factory refuses a subject whose route is not the adapter's selected route.
-    expect(rowOf(run2.summary, "codex-exec", UNREGISTERED)).toMatchObject({ outcome: "failed",
-      report: { reason: expect.stringContaining("does not match the configured codex-exec adapter's selected route") } });
+    // The committed factory refuses a subject route its configured adapter does not drive: FAILED, never unavailable.
+    const other = rowOf(run2.summary, "codex-exec", "exec");
+    expect(other.outcome).toBe("failed");
+    expect(reasonOf(other)).toContain("the production handoff did not verify");
   }, T);
 
-  test("a ready route with no registered no-model exercise fails its bootstrap: FAILED, never unsupported", () => {
-    const row = rowOf(run.summary, "codex-exec", UNREGISTERED);
-    expect(row.outcome).toBe("failed");
-    expect(row.record).toBeUndefined();
-    expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toContain("has no registered no-model exercise");
-  });
-
-  test("every ready route with a registered exercise is exercised, across harnesses; each pair verifies and the registry holds each route's tools", async () => {
-    const setup = rehearsalSetup({ withPi: true });
+  test("REHEARSAL (never evidence): with every harness and named peer provisioned, every shipped route with a registered exercise is exercised and its leg passes", async () => {
+    const setup = rehearsalSetup({ harnesses: HARNESS_IDS, peers: ACP_PEERS });
     const run2 = await runGate2Engine(setup.ctx, setup.options);
-    const exercised = [rowOf(run2.summary, "codex-exec", READY), rowOf(run2.summary, "pi-rpc", "rpc")];
-    expect(exercised.map((r) => r.outcome)).toEqual(["exercised", "exercised"]);
-    // Ready without a registered exercise: failed; the Pi ACP route stays withheld on its peer.
-    expect(rowOf(run2.summary, "pi-rpc", "json").outcome).toBe("failed");
-    expect(rowOf(run2.summary, "pi-rpc", "acp")).toMatchObject({ outcome: "unavailable", prerequisites: ["route.pi-acp.peer"] });
-    const challenges = new Set(exercised.map((r) => (r.report as Extract<ProbeReport, { outcome: "exercised" }>).launch!.attemptChallenge));
-    expect(challenges.size).toBe(2);
-    expect(run2.summary.registry.rows.map((r) => r.provenance.probe).sort()).toEqual(exercised.map((r) => r.probeId).sort());
-    const evaluation = evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2));
-    for (const row of exercised) expect(legOf(evaluation.legs, probeLeg(row.driver, row.route)).outcome).toBe("pass");
-    expect(legOf(evaluation.legs, REGISTRY_LEG).outcome).toBe("pass");
+    const trusted = trustedInputsOf(setup.ctx, run2);
+    const evaluation = evaluateGate2(run2.summary, trusted);
+    let exercised = 0;
+    for (const driver of PHASE1_DRIVER_IDS) {
+      for (const row of run2.summary.drivers[driver].routes) {
+        if (driver === "pi-rpc" && row.route === "acp") {
+          // No Pi ACP peer is shipped: withheld on exactly that peer item (an absent peer passes as honest).
+          expect(row).toMatchObject({ outcome: "unavailable", prerequisites: ["route.pi-acp.peer"] });
+        } else {
+          expect(routeExerciseOf(row.subject.mode, rehearsalExecutable(row.subject.mode, row.subject.harness))).toBeDefined();
+          expect([driver, row.route, row.outcome]).toEqual([driver, row.route, "exercised"]);
+          exercised++;
+        }
+        expect(legOf(evaluation.legs, probeLeg(driver, row.route)).outcome).toBe("pass");
+      }
+    }
+    expect(exercised).toBe(SHIPPED_ROWS - 1);
+    expect(new Set(run2.summary.registry.rows.map((r) => r.provenance.probe)).size).toBe(exercised);
+    const result = gate2ResultOf(evaluation, trusted, [{ name: "inventory", kind: "deliverable", outcome: "pass" }]);
+    expect(result.legs.filter((l) => l.outcome !== "pass")).toEqual([]);
+    expect(result.outcome).toBe("pass");
   }, T);
 
   test("the evidence writer refuses an artifact that carries a machine path", async () => {
-    const run2 = await runGate2Engine(selftestContext(), { harnessHost: fakeHarnessHost() });
+    const run2 = await runGate2Engine(selftestContext(), OFFLINE);
     const workRoot = resolveWorkRoot().workRoot;
     const tainted = cloneSummary(run2.summary);
     (tainted as { provisioning: unknown }).provisioning = { checks: [{ id: "os.windows-host", present: false, remediation: `see ${workRoot}` }] };
@@ -537,10 +654,10 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
   }, T);
 
   test("exercised evidence carrying a machine path is refused (FAILED), never written", async () => {
-    const setup = rehearsalSetup({ script: { tool: resolveWorkRoot().workRoot } });
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { tool: resolveWorkRoot().workRoot } });
     const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row.outcome).toBe("failed");
-    expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).reason).toContain("machine path");
+    expect(reasonOf(row)).toContain("machine path");
   }, T);
 });
 
@@ -559,20 +676,20 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
 
   const evaluate = (summary: Gate2Summary, inputs: Gate2TrustedInputs = trusted) => evaluateGate2(summary, inputs);
   const outcomeOf = (summary: Gate2Summary, name: string, inputs?: Gate2TrustedInputs) => legOf(evaluate(summary, inputs).legs, name);
-  const FREE = probeLeg("codex-exec", READY);
+  const READY_LEG = probeLeg("codex-exec", READY);
   const CLAUDE = probeLeg("claude-cli", "stream");
+  const resultOf = (summary: Gate2Summary) => gate2ResultOf(evaluate(summary), trusted, [{ name: "inventory", kind: "deliverable", outcome: "pass" }]);
 
-  test("baseline: the good summary verifies every route and passes the legs the negatives target", () => {
+  test("baseline: the good summary verifies every route and NO leg fails", () => {
     const evaluation = evaluate(good);
     expect(evaluation.summaryProblems).toEqual([]);
     expect(evaluation.routes.every((r) => r.evidenceOk)).toBe(true);
-    for (const name of [FREE, CLAUDE, probeLeg("hermes", "hermes-acp"), probeLeg("opencode", "opencode-acp"), probeLeg("agy-cli", "stream"),
+    for (const ready of DEFAULT_READY) expect(legOf(evaluation.legs, probeLeg(ready.driver, ready.route)).outcome).toBe("pass");
+    for (const name of [CLAUDE, probeLeg("hermes", "hermes-acp"), probeLeg("agy-cli", "stream"), probeLeg("acp-generic", "codex-acp"),
       REGISTRY_LEG, RUNNER_PROVISIONING_LEG]) {
       expect(legOf(evaluation.legs, name).outcome).toBe("pass");
     }
-    // The only failing leg is the ready Codex route without a registered no-model exercise.
-    const result = gate2ResultOf(evaluation, trusted, [{ name: "inventory", kind: "deliverable", outcome: "pass" }]);
-    expect(result.legs.filter((l) => l.outcome === "fail").map((l) => l.name)).toEqual([probeLeg("codex-exec", UNREGISTERED)]);
+    expect(resultOf(good).legs.filter((l) => l.outcome === "fail")).toEqual([]);
   });
 
   test("a missing driver fails", () => {
@@ -581,13 +698,37 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     for (const name of [probeLeg("hermes", "hermes-acp"), probeLeg("hermes", "hermes-oneshot")]) {
       expect(outcomeOf(bad, name)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("missing from the GATE-2 summary") });
     }
+    expect(resultOf(bad).outcome).toBe("fail");
   });
 
-  test("a missing route fails, and so does a route the shipped table does not list", () => {
+  test("an unknown driver key fails the whole summary (never ignored)", () => {
     const bad = cloneSummary(good);
-    (bad.drivers["codex-exec"] as unknown as { routes: unknown[] }).routes = bad.drivers["codex-exec"].routes.filter((r) => r.route !== "app-server");
-    expect(outcomeOf(bad, probeLeg("codex-exec", "app-server"))).toMatchObject({ outcome: "fail", reason: expect.stringContaining("no probe report") });
-    // A skipping enumerator's summary checked against the TRUSTED inventory fails the same way.
+    (bad.drivers as unknown as Record<string, unknown>)["foreign-driver"] = structuredClone(bad.drivers.copilot);
+    const evaluation = evaluate(bad);
+    expect(evaluation.summaryProblems.join()).toContain("unknown driver");
+    for (const leg of evaluation.legs.filter((l) => l.kind === "real")) expect(leg.outcome).toBe("fail");
+    expect(resultOf(bad).outcome).toBe("fail");
+  });
+
+  test("a duplicate shipped route with a conflicting outcome fails (the first row is never picked)", () => {
+    const bad = cloneSummary(good);
+    const duplicate = structuredClone(rowOf(bad, "codex-exec", READY));
+    const conflicting = { ...structuredClone(rowOf(bad, "claude-cli", "stream")), driver: "codex-exec", route: READY } as unknown as RouteOutcome;
+    (bad.drivers["codex-exec"] as unknown as { routes: unknown[] }).routes = [...bad.drivers["codex-exec"].routes, conflicting, duplicate];
+    const evaluation = evaluate(bad);
+    expect(evaluation.summaryProblems.join()).toContain("more than once");
+    expect(legOf(evaluation.legs, READY_LEG).outcome).toBe("fail");
+    expect(resultOf(bad).outcome).toBe("fail");
+  });
+
+  test("a missing route fails, and so does a reordered table or a route the shipped table does not list", () => {
+    const bad = cloneSummary(good);
+    (bad.drivers["codex-exec"] as unknown as { routes: unknown[] }).routes = bad.drivers["codex-exec"].routes.filter((r) => r.route !== READY);
+    expect(outcomeOf(bad, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("no probe report") });
+    const reordered = cloneSummary(good);
+    (reordered.drivers.opencode as unknown as { routes: unknown[] }).routes = [...reordered.drivers.opencode.routes].reverse();
+    expect(evaluate(reordered).summaryProblems.join()).toContain("not exactly the shipped table in order");
+    expect(outcomeOf(reordered, probeLeg("opencode", "opencode-acp")).outcome).toBe("fail");
     const extra = cloneSummary(good);
     (extra.drivers.copilot as unknown as { routes: unknown[] }).routes = [...extra.drivers.copilot.routes, { ...structuredClone(extra.drivers.copilot.routes[0]!), route: "phantom" }];
     expect(outcomeOf(extra, probeLeg("copilot", "phantom"))).toMatchObject({ outcome: "fail", reason: expect.stringContaining("does not") });
@@ -599,13 +740,29 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
       const ids: string[] = report.dimensions.model.controls;
       report.receipts = report.receipts.filter((r: { id: string }) => !ids.includes(r.id));
     });
-    expect(outcomeOf(bad, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("missing evidence for model") });
+    expect(outcomeOf(bad, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("missing evidence for model") });
+  });
+
+  test("a probe-program performer is never granted the stronger execution-boundary value", () => {
+    // Claiming the stronger value: the probe-program denials without the exact limitation.
+    const stronger = cloneSummary(good);
+    rebindReport(stronger, "codex-exec", READY, (report) => { delete report.dimensions.executionBoundary.value.limitation; });
+    expect(outcomeOf(stronger, READY_LEG)).toMatchObject({ outcome: "fail",
+      reason: expect.stringContaining("probe-program denials require the exact execution boundary limitation") });
+    // Claiming a harness-worker performer for a model-free (non harness-turn) exercise.
+    const performer = cloneSummary(good);
+    rebindReport(performer, "codex-exec", READY, (report) => {
+      report.bootstrap.harnessStage.denialPerformer = "harness-worker";
+      report.dimensions.executionBoundary.value.harnessStage.denialPerformer = "harness-worker";
+      delete report.dimensions.executionBoundary.value.limitation;
+    });
+    expect(outcomeOf(performer, READY_LEG)).toMatchObject({ outcome: "fail",
+      reason: expect.stringContaining("harness-worker denials require a completed harness-turn transcript") });
   });
 
   test("an observed record paired with an unavailable report fails", () => {
     const bad = cloneSummary(good);
-    const row = rowOf(bad, "claude-cli", "stream");
-    const record = row.record as unknown as Record<string, any>;
+    const record = rowOf(bad, "claude-cli", "stream").record as unknown as Record<string, any>;
     record.states.model = "observed";
     record.witnesses = { model: { witness: "fabricated", failureOutcome: "fabricated" } };
     expect(outcomeOf(bad, CLAUDE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("claims an exercised capability") });
@@ -620,7 +777,7 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
   test("a subject mismatch fails (row against report, and row against the shipped table and pins)", () => {
     const report = cloneSummary(good);
     rebindReport(report, "codex-exec", READY, (r) => { r.subject = { ...r.subject, model: "another-model" }; });
-    expect(outcomeOf(report, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("subject mismatch") });
+    expect(outcomeOf(report, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("subject mismatch") });
     const row = cloneSummary(good);
     (rowOf(row, "claude-cli", "stream") as { subject: object }).subject = { ...rowOf(row, "claude-cli", "stream").subject, mode: "another-mode" };
     expect(outcomeOf(row, CLAUDE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("subject mode") });
@@ -633,11 +790,18 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     expect(outcomeOf(bad, CLAUDE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("differs from the pins") });
   });
 
+  test("a row whose subject policy is not the runner tuple's label fails", () => {
+    const bad = cloneSummary(good);
+    (rowOf(bad, "claude-cli", "stream") as { subject: object }).subject = { ...rowOf(bad, "claude-cli", "stream").subject, policy: "another-policy" };
+    rebindReport(bad, "claude-cli", "stream", (r) => { r.subject = { ...r.subject, policy: "another-policy" }; });
+    expect(outcomeOf(bad, CLAUDE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("policy differs from the runner tuple") });
+  });
+
   test("a tampered digest fails (report body changed, or the row's digest changed)", () => {
     const body = cloneSummary(good);
     const receipts = (rowOf(body, "codex-exec", READY).report as unknown as { receipts: { target: string }[] }).receipts;
     receipts[0]!.target = "tampered";
-    expect(outcomeOf(body, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("digest mismatch") });
+    expect(outcomeOf(body, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("digest mismatch") });
     const link = cloneSummary(good);
     (rowOf(link, "claude-cli", "stream") as { digest: string }).digest = evidenceDigest("another report");
     expect(outcomeOf(link, CLAUDE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("digest mismatch") });
@@ -654,11 +818,11 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
   });
 
   test("a failed report fails its leg (and is retained, linked, without a record)", async () => {
-    const setup = rehearsalSetup({ script: { failControl: "model" } });
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { failControl: "model" } });
     const run = await runGate2Engine(setup.ctx, setup.options);
     const evaluation = evaluateGate2(run.summary, trustedInputsOf(setup.ctx, run));
     expect(evaluation.routes.find((r) => r.route === READY)?.evidenceOk).toBe(true); // correctly linked
-    expect(legOf(evaluation.legs, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("failed a control") });
+    expect(legOf(evaluation.legs, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("failed a control") });
     expect(legOf(evaluation.legs, REGISTRY_LEG).outcome).toBe("pass");
   }, T);
 
@@ -691,14 +855,22 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
       c.id === "harness.claude.installed" ? { id: c.id, present: true } : c) };
     expect(evaluate(bad, inputs).summaryProblems).toEqual([]);
     expect(rowOf(bad, "claude-cli", "stream").prerequisites).toContain("harness.claude.installed");
-    const leg = outcomeOf(bad, CLAUDE, inputs);
-    expect(leg).toMatchObject({ outcome: "fail", reason: expect.stringContaining("derived missing items") });
+    expect(outcomeOf(bad, CLAUDE, inputs)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("derived missing items") });
+  });
+
+  test("an unavailable peer row naming another peer's item fails (per-peer items are exact)", () => {
+    const bad = cloneSummary(good);
+    rebindReport(bad, "acp-generic", "codex-acp", (report) => {
+      report.prerequisite.reason = "missing prerequisites: route.acp-generic.claude-agent-acp.peer";
+    });
+    (rowOf(bad, "acp-generic", "codex-acp") as { prerequisites?: unknown }).prerequisites = ["route.acp-generic.claude-agent-acp.peer"];
+    expect(outcomeOf(bad, probeLeg("acp-generic", "codex-acp")).outcome).toBe("fail");
   });
 
   test("an exercised or failed row naming a prerequisite detection did not find missing fails", () => {
     const bad = cloneSummary(good);
     (rowOf(bad, "codex-exec", READY) as { prerequisites?: unknown }).prerequisites = ["harness.codex.auth"];
-    expect(outcomeOf(bad, FREE)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("detection did not find missing") });
+    expect(outcomeOf(bad, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("detection did not find missing") });
   });
 
   test("an exercised row whose required item the bound snapshot marks missing fails", () => {
@@ -707,7 +879,7 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     const bad = cloneSummary(good);
     (bad as { provisioning: unknown }).provisioning = { checks: bad.provisioning.checks.map((c) =>
       c.id === "harness.codex.auth" ? { id: c.id, present: false, remediation: "establish it" } : c) };
-    expect(outcomeOf(bad, FREE, inputs)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("exercised although required item") });
+    expect(outcomeOf(bad, READY_LEG, inputs)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("exercised although required item") });
   });
 
   test("a summary whose provisioning disagrees with the bound snapshot fails every real leg", () => {
@@ -729,36 +901,36 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
 // ---- Deliverable 7: the launch-path deliverables and the leg providers -------------------
 
 describe("the launch-path deliverables are pass or fail only, from the shipped composition", () => {
-  const inventory = enumerateGate2Routes({ routes: driverRouteEnumerator, revision: "r-launch" });
   const host = fakeHarnessHost();
 
   test("the production composition delivers all eight launch paths", async () => {
-    const legs = await launchPathLegs(selftestContext(), inventory, host);
+    const legs = await launchPathLegs(selftestContext(), INVENTORY, host);
     for (const driver of PHASE1_DRIVER_IDS) expect(legs[driver]).toEqual({ name: launchPathLeg(driver), kind: "deliverable", outcome: "pass" });
   }, T);
 
   test("an unregistered driver, a version that differs from the table, no route resolution or an out-of-vocabulary withholding each FAIL", async () => {
     const launcher = rehearsalLauncher();
-    const only = selftestContext({ daemonFactory: rehearsalDaemonFactory({
-      routes: [{ driver: new RehearsalDriver("codex-exec", "0.0.0"), mode: READY, harness: "codex" }], launcher, factory: "rehearsal" }) });
-    const narrowed = { ...only, daemonFactory: async () => only.daemonFactory({ gate: "GATE-2", scope: "probe-only-codex" }) };
-    const unregistered = await launchPathLegs(narrowed, inventory, host);
+    const partial = rehearsalRoutes().filter((r) => r.driver.id === "codex-exec" || r.driver.id === "opencode");
+    const only = selftestContext({ daemonFactory: rehearsalDaemonFactory({ routes: partial, launcher, factory: "rehearsal" }) });
+    const narrowed = { ...only, daemonFactory: async () => only.daemonFactory({ gate: "GATE-2", scope: "probe-codex-and-opencode" }) };
+    const unregistered = await launchPathLegs(narrowed, INVENTORY, host);
     expect(unregistered["claude-cli"]).toMatchObject({ outcome: "fail", reason: expect.stringContaining("does not register") });
     expect(unregistered["codex-exec"].outcome).toBe("pass");
+    expect(unregistered.opencode.outcome).toBe("pass");
     const ctx = selftestContext();
-    const versioned = await launchPathLegs(ctx, inventory, host, { drivers: () => ({ copilot: new RehearsalDriver("copilot", "9.9.9") }) });
+    const versioned = await launchPathLegs(ctx, INVENTORY, host, { drivers: () => ({ copilot: new RehearsalDriver("copilot", "9.9.9") }) });
     expect(versioned.copilot).toMatchObject({ outcome: "fail", reason: expect.stringContaining("adapter version 9.9.9") });
     expect(versioned.hermes).toMatchObject({ outcome: "fail", reason: expect.stringContaining("does not construct") });
-    const unresolved = await launchPathLegs(ctx, inventory, host, { resolver: () => () => undefined });
+    const unresolved = await launchPathLegs(ctx, INVENTORY, host, { resolver: () => () => undefined });
     expect(unresolved["codex-exec"]).toMatchObject({ outcome: "fail", reason: expect.stringContaining("no trusted route resolution") });
-    const vague = await launchPathLegs(ctx, inventory, host, { resolver: () => () => ({ unavailable: ["not-an-item" as ProvisioningItemId], reason: "x" }) });
+    const vague = await launchPathLegs(ctx, INVENTORY, host, { resolver: () => () => ({ unavailable: ["not-an-item" as ProvisioningItemId], reason: "x" }) });
     expect(vague["agy-cli"]).toMatchObject({ outcome: "fail", reason: expect.stringContaining("outside the provisioning vocabulary") });
-    const broken = await launchPathLegs({ ...ctx, daemonFactory: async () => { throw new Error("no daemon"); } }, inventory, host);
+    const broken = await launchPathLegs({ ...ctx, daemonFactory: async () => { throw new Error("no daemon"); } }, INVENTORY, host);
     for (const driver of PHASE1_DRIVER_IDS) expect(broken[driver].outcome).toBe("fail");
   }, T);
 
   test("the providers: 8 deliverable launch paths, real runner-provisioning, real probe:, real registry — all GATE-2", () => {
-    const providers = gate2LegProviders();
+    const providers = gate2LegProviders(OFFLINE);
     expect(providers.map((p) => [p.gate, p.kind, p.name])).toEqual([
       ...PHASE1_DRIVER_IDS.map((d) => ["GATE-2", "deliverable", launchPathLeg(d)]),
       ["GATE-2", "real", RUNNER_PROVISIONING_LEG],
@@ -768,7 +940,7 @@ describe("the launch-path deliverables are pass or fail only, from the shipped c
   });
 
   test("without the injected inventory leg the gate FAILS (a required leg is never silently omitted)", async () => {
-    const result = await runGate2(selftestContext(), { options: { harnessHost: fakeHarnessHost() } });
+    const result = await runGate2(selftestContext(), { options: OFFLINE });
     expect(result.result.outcome).toBe("fail");
     expect(legOf(result.result.legs, "inventory")).toMatchObject({ outcome: "fail", reason: expect.stringContaining("missing") });
   }, T);
@@ -777,10 +949,9 @@ describe("the launch-path deliverables are pass or fail only, from the shipped c
     const ctx = selftestContext();
     const scopes: string[] = [];
     const counted = { ...ctx, daemonFactory: async (request: Parameters<typeof ctx.daemonFactory>[0]) => { scopes.push(request.scope); return ctx.daemonFactory(request); } };
-    const set = createGate2Providers({ harnessHost: fakeHarnessHost() });
-    const legs = await collectLegs("GATE-2", set.providers, counted);
+    const legs = await collectLegs("GATE-2", createGate2Providers(OFFLINE).providers, counted);
     expect(scopes).toEqual(["launch-path"]);
-    expect(legs.filter((l) => l.name.startsWith("probe:"))).toHaveLength(18);
+    expect(legs.filter((l) => l.name.startsWith("probe:"))).toHaveLength(SHIPPED_ROWS);
     expect(legs.filter((l) => l.kind === "deliverable")).toHaveLength(8);
   }, T);
 });

@@ -29,6 +29,11 @@ import { deriveCapabilityRecord } from "../assemble.ts";
 import { gate2EvidenceRoot } from "../evidence.ts";
 import { productionDaemonFactory } from "./rehearsal.ts";
 
+/** The self-test runner tuple's probe policy label (copied into the context, as composition does). */
+export const SELFTEST_POLICY = "selftest-probe-policy";
+/** The trusted runner tuple the self-test engine options carry. */
+export const SELFTEST_RUNNER = Object.freeze({ policy: SELFTEST_POLICY });
+
 /** A runner (OS) provisioning report: every `os.*` item, the listed ones missing. */
 export function runnerReport(missing: readonly ProvisioningItemId[]): ProvisioningReport {
   return { checks: RUNNER_PROVISIONING_ITEMS.map((id) => missing.includes(id)
@@ -44,7 +49,8 @@ export function fakeHarnessHost(input: {
   readonly installed?: Partial<Record<HarnessId, string>>;
   readonly binaries?: Partial<Record<HarnessId, string>>;
   readonly auth?: readonly HarnessId[];
-  readonly acpPeer?: boolean;
+  /** The named ACP peers configured for the generic client (each its own route item). */
+  readonly acpPeers?: readonly string[];
   readonly freeModel?: boolean;
   readonly operator?: boolean;
 } = {}): HarnessHost & { readonly asked: string[] } {
@@ -65,7 +71,7 @@ export function fakeHarnessHost(input: {
       return version === undefined ? undefined : `${executable} ${version}`;
     },
     credentialSource: (harness) => input.auth?.includes(harness) ? `env:AFW_OFFLINE_${harness.toUpperCase()}_SOURCE` : undefined,
-    acpGenericPeerConfigured: () => input.acpPeer ?? false,
+    acpPeerConfigured: (peer) => input.acpPeers?.includes(peer) ?? false,
     opencodeFreeModelReachable: () => input.freeModel ?? false,
     operatorHarnessProvisioned: () => input.operator ?? false,
   };
@@ -109,6 +115,7 @@ export function selftestContext(overrides: Partial<Phase1Context> = {}): Phase1C
     repoRoot: repoRoot(),
     revision: selftestRevision(),
     hostOS: "windows",
+    policy: SELFTEST_POLICY,
     provisioning: runnerReport(TODAY_RUNNER_MISSING),
     declaration: EMPTY_PROVISIONING_DECLARATION,
     liveSpend: false,

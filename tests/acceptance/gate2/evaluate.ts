@@ -101,9 +101,44 @@ function fail(name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg 
   return { name, kind, outcome: "fail", reason };
 }
 
+/**
+ * The summary's SHAPE against the trusted inventory, checked before any leg is derived:
+ * exactly the eight driver keys (no unknown driver, none missing), each driver's routes
+ * an array of exactly the shipped rows — the same cardinality, every name once, in the
+ * shipped order. A duplicate row, a foreign driver or a reordered table is never
+ * resolved by picking one row: it makes the whole summary inconsistent.
+ */
+function summaryShapeProblems(summary: Gate2Summary, inventory: RouteInventory): string[] {
+  const problems: string[] = [];
+  const drivers = summary?.drivers as Readonly<Record<string, unknown>> | undefined;
+  if (!drivers || typeof drivers !== "object" || Array.isArray(drivers)) return ["the summary carries no driver map"];
+  for (const key of Object.keys(drivers)) {
+    if (!(PHASE1_DRIVER_IDS as readonly string[]).includes(key)) problems.push(`the summary lists the unknown driver ${JSON.stringify(key)}`);
+  }
+  for (const driver of PHASE1_DRIVER_IDS) {
+    if (!Object.hasOwn(drivers, driver)) {
+      problems.push(`the driver ${driver} is missing from the GATE-2 summary`);
+      continue;
+    }
+    const listed = drivers[driver] as { driver?: unknown; routes?: unknown } | null;
+    if (!listed || listed.driver !== driver || !Array.isArray(listed.routes)) {
+      problems.push(`the summary entry for ${driver} is not that driver's route list`);
+      continue;
+    }
+    const names = (listed.routes as readonly { route?: unknown }[]).map((row) => row?.route);
+    const shipped = (inventory.drivers[driver] ?? []).map((entry) => entry.route);
+    const repeated = names.filter((name, index) => names.indexOf(name) !== index);
+    if (repeated.length > 0) problems.push(`the driver ${driver} lists the route(s) ${[...new Set(repeated)].map(String).join(", ")} more than once`);
+    if (names.length !== shipped.length || names.some((name, index) => name !== shipped[index])) {
+      problems.push(`the driver ${driver} routes (${names.map(String).join(", ")}) are not exactly the shipped table in order (${shipped.join(", ")})`);
+    }
+  }
+  return problems;
+}
+
 /** The summary-level consistency problems against the trusted inputs. */
 function summaryProblemsOf(summary: Gate2Summary, trusted: Gate2TrustedInputs): string[] {
-  const problems: string[] = [];
+  const problems: string[] = [...summaryShapeProblems(summary, trusted.inventory)];
   if (summary?.revision !== trusted.revision || trusted.inventory.revision !== trusted.revision) {
     problems.push("the summary, the trusted inventory and the run are not at one revision");
   }
