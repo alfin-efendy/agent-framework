@@ -30,6 +30,19 @@ import type { Check, ScanContext } from "../src/types.ts";
 const FIXTURES = resolve(import.meta.dir, "..", "test-fixtures");
 const REPO_ROOT = repoRoot();
 
+// Explicit budgets for the two tests that run over the whole repository (the
+// full `afw-checks all` aggregate, and the repository-mode build-drift lane that
+// runs a full `afw build --check` of the real plugin). Both outgrow bun's default
+// 5000 ms per-test budget, and hosted CI runs the suite without a `--timeout`
+// flag, so each declares its own. Measured on fresh clean checkouts with
+// regenerated roots (Windows runner): the aggregate took 13.0 to 15.3 s, the
+// repository-mode build-drift test 0.6 s warm and 4.1 s on the first run after
+// the build. Each budget is more than three times the slowest observed run of
+// its test (and of the whole 66-test file, 21.3 s at most); the assertions are
+// unchanged.
+const REPOSITORY_AGGREGATE_TIMEOUT_MS = 90_000;
+const REPOSITORY_BUILD_TIMEOUT_MS = 30_000;
+
 /** The validated external work root (off the system drive, outside the repo). */
 function workRootTmp(): string {
   const { workRoot } = resolveWorkRoot();
@@ -434,7 +447,7 @@ describe("build-drift", () => {
     const [result] = runChecks(REPO_ROOT, { only: ["build-drift"], isRepoRoot: true });
     expect(result?.ok).toBe(true);
     expect(result?.findings).toEqual([]);
-  });
+  }, REPOSITORY_BUILD_TIMEOUT_MS);
 });
 
 describe("aggregate validation", () => {
@@ -554,7 +567,7 @@ describe("repository-wide aggregate", () => {
     // `afw build --check` over the committed targets/, so green here includes a
     // verified no-drift result for the committed roots.
     expect(results.map((r) => r.id)).toEqual(aggregateCheckIds());
-  });
+  }, REPOSITORY_AGGREGATE_TIMEOUT_MS);
 });
 
 afterAll(() => {
