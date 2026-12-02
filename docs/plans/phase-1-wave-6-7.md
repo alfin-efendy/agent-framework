@@ -443,6 +443,21 @@ this section and a later section follows this section and raises the conflict.
    link at the issued control name is not caught. With them, the next pass seals the parent identity into
    the receipts so finalize can re-check it (the GATE-3 unit's observation). The chain is pushed on this
    verdict; the Round-C integration starts on the pushed revision while contract round 15 runs.
+   Contract round 15 closed the three minors and the observation: the launcher requires an independent
+   effective-access measurement from the child creator (token principal, grant principal, the subtree
+   deny, root and peer access, the peer count, the owner-directory access and the owner-entry write
+   denial, measured with the leased worker token; a missing measurement refuses provisioning before
+   bootstrap) in addition to the applier's exact agreement, binds it into the issuance and rechecks it
+   before dispatch and sealing; its canonical walk checks every successful spelling against the issued
+   targets before opening anything, opens with directory-relative handles, reparse refusal and
+   identification-level security quality of service (lstat and no-follow opens elsewhere) and reads
+   through the verified handle, so it never connects to an object a worker named; and the file identity,
+   parent identity and link count are taken from the open receiver handle and its held parent, checked
+   against a safe live inspection and sealed into both allowed checkout receipts, whose body digest covers
+   them, so finalize re-checks them without the live observations. The native measurement, the receiver
+   telemetry and independent zero-connection evidence for the planted-link case are W6-OSB-B's next
+   delivery; the consumers adapt their doubles and fixtures; the fourth independent check runs on
+   round 15 (the Anthropic cross-check; the OpenAI re-review as the classifier allows).
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
