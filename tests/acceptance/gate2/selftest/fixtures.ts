@@ -41,8 +41,13 @@ export function runnerReport(missing: readonly ProvisioningItemId[]): Provisioni
     : { id, present: true }) };
 }
 
-/** Today's runner: a Windows host without worker accounts, SIDs, credential references, creation right or egress rule group. */
-export const TODAY_RUNNER_MISSING: readonly ProvisioningItemId[] = RUNNER_PROVISIONING_ITEMS.filter((id) => id !== "os.windows-host");
+/**
+ * Today's runner, as `scripts/provision-check.ts` observes it: a Windows host with a
+ * protected run registry, but without worker accounts, SIDs, credential references,
+ * creation right or egress rule group.
+ */
+export const TODAY_RUNNER_MISSING: readonly ProvisioningItemId[] =
+  RUNNER_PROVISIONING_ITEMS.filter((id) => id !== "os.windows-host" && id !== "os.run-registry-protected");
 
 /** A synthetic harness host: which harness answers which version, which has a credential source, and the route/operator items. */
 export function fakeHarnessHost(input: {

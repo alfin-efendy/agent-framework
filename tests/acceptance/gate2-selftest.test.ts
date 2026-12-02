@@ -25,6 +25,7 @@ import {
   REGISTRY_LEG,
   ROUTE_PROVISIONING_ITEMS,
   routeProvisioningItemOf,
+  RUNNER_PROVISIONING_ITEMS,
   RUNNER_PROVISIONING_LEG,
   verifyCapabilityEvidence,
   verifyRouteEvidence,
@@ -79,6 +80,7 @@ import {
 } from "./gate2/selftest/fixtures.ts";
 import {
   cleanupRehearsalDirs,
+  enterRehearsalWorkRoot,
   COMMITTED_OBSERVER,
   fakeBinary,
   productionDaemonFactory,
@@ -127,9 +129,15 @@ const DEFAULT_READY: readonly { driver: Phase1DriverId; route: string }[] = [
 /** The rehearsal pins: every harness version and model slot filled. */
 const REHEARSAL_VERSIONS: Readonly<Record<HarnessId, string>> = Object.fromEntries(HARNESS_IDS.map((h, i) => [h, `1.0.${i + 1}`])) as Record<HarnessId, string>;
 
+// The whole suite runs under a fresh work root whose launcher issuance store is protected
+// before any establishment (the configured work root's store is never touched).
+let leaveRehearsalWorkRoot: (() => void) | undefined;
+beforeAll(() => { leaveRehearsalWorkRoot = enterRehearsalWorkRoot(); });
+
 afterAll(() => {
   cleanupSelftestEvidence();
   cleanupRehearsalDirs();
+  leaveRehearsalWorkRoot?.();
 });
 
 /** One rehearsal driver per Phase-1 driver (its primary route is what the committed factory's resolver selects; Codex selects app-server). */
@@ -327,7 +335,7 @@ describe("prerequisite detection: harness side + injected runner report + declar
     const harness = detectHarnessProvisioning(fakeHarnessHost(), pins, false);
     const bound = gate2Provisioning(runnerReport(TODAY_RUNNER_MISSING), harness, declarationOf(["claude"]));
     expect(bound.snapshot.declaration.harnesses).toEqual(["claude"]);
-    expect(bound.snapshot.detection.filter((d) => !d.present).slice(0, 5).map((d) => d.id)).toEqual([...TODAY_RUNNER_MISSING]);
+    expect(bound.snapshot.detection.filter((d) => !d.present).slice(0, TODAY_RUNNER_MISSING.length).map((d) => d.id)).toEqual([...TODAY_RUNNER_MISSING]);
     const contradictory = { checks: [...runnerReport([]).checks, { id: "harness.claude.installed" as ProvisioningItemId, present: true }] };
     expect(() => gate2Provisioning(contradictory, harness, declarationOf([]))).toThrow(/contradictory/);
     const incomplete = { checks: runnerReport([]).checks.filter((c) => c.id !== "os.worker-sids") };
@@ -376,9 +384,9 @@ describe("today's runner: os.* missing — every route unavailable, GATE-2 unsup
       for (const route of run.summary.drivers[driver].routes) {
         rows++;
         expect(route.outcome).toBe("unavailable");
-        expect(route.prerequisites!.slice(0, 5)).toEqual([...TODAY_RUNNER_MISSING]);
-        expect(route.prerequisites!.slice(5).some((id) => id.startsWith("os."))).toBe(false);
-        expect(route.prerequisites!.slice(5).length).toBeGreaterThan(0);
+        expect(route.prerequisites!.slice(0, TODAY_RUNNER_MISSING.length)).toEqual([...TODAY_RUNNER_MISSING]);
+        expect(route.prerequisites!.slice(TODAY_RUNNER_MISSING.length).some((id) => id.startsWith("os."))).toBe(false);
+        expect(route.prerequisites!.slice(TODAY_RUNNER_MISSING.length).length).toBeGreaterThan(0);
         expect((route.report as Extract<ProbeReport, { outcome: "unavailable" }>).prerequisite.reason)
           .toBe(`missing prerequisites: ${route.prerequisites!.join(", ")}`);
         expect(route.record?.states.executionBoundary).toBe("unsupported");
@@ -391,6 +399,19 @@ describe("today's runner: os.* missing — every route unavailable, GATE-2 unsup
     }
     expect(scopes).toEqual(["launch-path"]); // no attempt was ever opened: nothing ran, nothing was spent
   });
+
+  test("a runner whose run registry is not protected withholds every route on that item too, in vocabulary order", async () => {
+    const missing = RUNNER_PROVISIONING_ITEMS.filter((id) => id !== "os.windows-host");
+    expect(missing).toContain("os.run-registry-protected");
+    const ctx = selftestContext({ provisioning: runnerReport(missing) });
+    const summary = (await runGate2Engine(ctx, OFFLINE)).summary;
+    for (const driver of PHASE1_DRIVER_IDS) {
+      for (const route of summary.drivers[driver].routes) {
+        expect(route.outcome).toBe("unavailable");
+        expect(route.prerequisites!.slice(0, missing.length)).toEqual([...missing]);
+      }
+    }
+  }, T);
 
   test("the eight launch-path deliverables pass; the registry has zero rows and passes; the runner leg is unsupported", () => {
     for (const driver of PHASE1_DRIVER_IDS) {
@@ -409,7 +430,7 @@ describe("today's runner: os.* missing — every route unavailable, GATE-2 unsup
     expect(probes).toHaveLength(SHIPPED_ROWS);
     for (const leg of probes) {
       expect(leg.outcome).toBe("unsupported");
-      expect(leg.prerequisites!.slice(0, 5)).toEqual([...TODAY_RUNNER_MISSING]);
+      expect(leg.prerequisites!.slice(0, TODAY_RUNNER_MISSING.length)).toEqual([...TODAY_RUNNER_MISSING]);
     }
     expect(gate.result.outcome).toBe("unsupported");
     expect(gate.result.legs.some((l) => l.outcome === "fail")).toBe(false);

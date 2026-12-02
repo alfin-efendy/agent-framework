@@ -25,6 +25,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rea
 } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomInt, randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { dlopen } from "bun:ffi";
 import { evidenceDigest, isProvisioningItemId, ownerRunStoreGrantDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights } from "@afw/schemas";
@@ -245,12 +246,87 @@ function accessControlFile(op: "read" | "write", target: string, data = ""): ({ 
 // ---- the run-store permission rig: REAL native entries on the rehearsal registry ----------
 
 /**
- * A synthetic principal no real account holds, in the native form the launcher reads: a
- * well-formed SID under this launcher's random domain identifier on Windows, a high numeric
- * uid (never the directory owner) on Linux.
+ * A Linux worker principal no real account holds: a high numeric uid (never the directory
+ * owner). Windows principals are real accounts instead (`rehearsalWindowsAccounts`).
  */
-function rehearsalPrincipalOf(domain: readonly [number, number, number], index: number): string {
-  return process.platform === "win32" ? `S-1-5-21-${domain.join("-")}-${2000 + index}` : String(400000 + (domain[0] % 50000) * 16 + index);
+function rehearsalLinuxPrincipalOf(domain: readonly [number, number, number], index: number): string {
+  return String(400000 + (domain[0] % 50000) * 16 + index);
+}
+
+let lookupAccounts: string[] | undefined;
+/**
+ * The Windows worker accounts of the rehearsal: REAL, disabled, non-administrator local
+ * accounts, because the launcher resolves every recorded principal to a specific user
+ * through the native account lookup (`windowsApi().lookupAccount`, which has no injection
+ * seam). They are used ONLY for those SID lookups and for deny entries on scratch
+ * directories: never logged on, never enabled, never changed.
+ */
+function rehearsalWindowsAccounts(count: number): string[] {
+  lookupAccounts ??= (() => {
+    const listed = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      "Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } | ForEach-Object Name"],
+    { encoding: "utf8", windowsHide: true });
+    if (listed.status !== 0) throw new Error("the rehearsal could not list the local accounts it uses for native SID lookups");
+    const api = windowsApi();
+    return listed.stdout.split(/\r?\n/).map((name) => name.trim()).filter((name) => {
+      if (!name) return false;
+      const user = api.localUser(name);
+      return user !== undefined && !user.enabled && user.privilege !== "admin" && api.lookupAccount(name)?.user === true;
+    });
+  })();
+  if (lookupAccounts.length < 2) throw new Error("the rehearsal needs two disabled non-administrator local accounts for native SID lookups");
+  return lookupAccounts.slice(0, Math.max(2, Math.min(count, lookupAccounts.length)));
+}
+
+const REHEARSAL_ROOT_PREFIX = "gate-2-selftest-root-";
+const REHEARSAL_ROOT_OWNER = ".afw-rehearsal-owner";
+
+/**
+ * Remove earlier rehearsal work roots whose owning test process has exited (a root can
+ * outlive its run: the launcher may still hold a store handle when the suite's last hook
+ * runs). A root owned by a live process is never touched; a root without an owner file
+ * (an older layout) is removed only once it is more than five minutes old.
+ */
+function sweepStaleRehearsalRoots(parent: string): void {
+  for (const name of readdirSync(parent)) {
+    if (!name.startsWith(REHEARSAL_ROOT_PREFIX)) continue;
+    const root = path.join(parent, name);
+    let owner: number | undefined;
+    try { owner = Number(readFileSync(path.join(root, REHEARSAL_ROOT_OWNER), "utf8")); } catch { owner = undefined; }
+    if (owner !== undefined) {
+      if (!Number.isSafeInteger(owner) || owner <= 0) continue;
+      try { process.kill(owner, 0); continue; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue; }
+    } else {
+      try { if (Date.now() - statSync(root).mtimeMs < 5 * 60_000) continue; } catch { continue; }
+    }
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* still in use: a later run retries */ }
+  }
+}
+
+/**
+ * Run the rehearsal under a FRESH work root (below the configured one), so the launcher's
+ * issuance store (`worker-leases` and everything beneath it) is created protected for this
+ * suite and the shared work root's store is never touched; on Windows the store is
+ * provisioned protected before any establishment. Returns the function that restores the
+ * configured work root and discards the fresh one.
+ */
+export function enterRehearsalWorkRoot(): () => void {
+  const previous = process.env.AFW_WORK_ROOT;
+  const parent = path.join(resolveWorkRoot().workRoot, "suites");
+  mkdirSync(parent, { recursive: true });
+  sweepStaleRehearsalRoots(parent);
+  const fresh = mkdtempSync(path.join(parent, REHEARSAL_ROOT_PREFIX));
+  writeFileSync(path.join(fresh, REHEARSAL_ROOT_OWNER), String(process.pid));
+  process.env.AFW_WORK_ROOT = fresh;
+  if (process.platform === "win32") provisionRegistryRoot(path.join(resolveWorkRoot().workRoot, "worker-leases"));
+  return () => {
+    if (previous === undefined) delete process.env.AFW_WORK_ROOT;
+    else process.env.AFW_WORK_ROOT = previous;
+    try { rmSync(fresh, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch (error) {
+      // Best effort (nothing in it is evidence), but never silent: the operator can remove it.
+      console.warn(`the rehearsal work root ${path.basename(fresh)} could not be removed: ${(error as Error).message}`);
+    }
+  };
 }
 
 let linuxXattr: ReturnType<typeof linuxXattrApi> | undefined;
@@ -498,7 +574,12 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
   const domain = [randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff)] as const;
   class RehearsalPool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
-    protected override resolvePrincipal(account: string) { return rehearsalPrincipalOf(domain, Number(account.split("-").at(-1))); }
+    protected override resolvePrincipal(account: string) {
+      if (process.platform !== "win32") return rehearsalLinuxPrincipalOf(domain, Number(account.split("-").at(-1)));
+      const resolved = windowsApi().lookupAccount(account);
+      if (!resolved?.user) throw new Error("a rehearsal worker account does not resolve to a local user");
+      return resolved.sid;
+    }
   }
   const created = new Map<string, EffectiveLaunchDescriptor>();
   // The applier owns the worker envelope: applied (as REAL native entries on the registry)
@@ -572,7 +653,8 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
   };
   const launcher = new OsBoundaryLauncher({
     platform: "win32",
-    identitySource: new RehearsalPool(Array.from({ length: accounts }, (_, i) => `afw-g2-${tag}-${i}`)),
+    identitySource: new RehearsalPool(process.platform === "win32" ? rehearsalWindowsAccounts(accounts)
+      : Array.from({ length: accounts }, (_, i) => `afw-g2-${tag}-${i}`)),
     // `appliedTo`: the envelope state the launcher verifies before issuance and dispatch (the
     // double applies nothing real). An applied envelope reports the run-store rights it holds.
     applier: { provisioning: "gate-2-rehearsal-applier", applyBeforeLaunch: applyEnvelope, revokeAfterRelease: revokeEnvelope,
