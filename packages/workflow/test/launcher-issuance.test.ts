@@ -8,14 +8,14 @@
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
 import { dlopen } from "bun:ffi";
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
   evidenceDigest, gitAdminPositiveName, gitAdminPositiveValue, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
+import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance, verifiesWindowsRegistrySecurity,
   type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
   type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type RunStoreAccessTargets, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
@@ -50,6 +50,101 @@ const otherRoute = "pi --mode rpc";
 const launchRoute = (route = primaryRoute) => ({ route, executable: route === otherRoute ? "pi" : "codex" });
 
 type RegistryFixture = "honest" | "missing-deny" | "extra-owner-grant" | "wrong-owner-grant" | "readable-peer";
+type RegistryRole = "root" | "owner" | "peer";
+type WindowsLayout = readonly [string, RegistryRole, (sid: string, admin: string) => string];
+const fixtureRead = (sid: string) => `(A;OICI;0x1200a9;;;${sid})`;
+const fixtureDeny = (sid: string, inherited = true) => `(D;OICI${inherited ? "ID" : ""};FA;;;${sid})`;
+const fixtureAdmin = (sid: string, inherited = true) => `(A;OICI${inherited ? "ID" : ""};FA;;;${sid})`;
+const fixtureCallback = (mask: string) => `(XA;OICI;${mask};;;WD;(Member_of {SID(WD)}))`;
+const windowsLayouts: readonly WindowsLayout[] = [
+  ...([ ["Local account", "S-1-5-113"], ["BATCH", "S-1-5-3"], ["This Organization", "S-1-5-15"],
+    ["INTERACTIVE", "S-1-5-4"], ["Authenticated Users", "S-1-5-11"], ["Users", "BU"], ["Everyone", "WD"],
+    ["an unlisted SID", "S-1-5-21-0-0-0-1999"],
+  ] as const).map(([name, group]): WindowsLayout => ["peer allow for " + name, "peer", (sid, admin) =>
+    fixtureRead(group) + fixtureDeny(sid) + fixtureAdmin(admin)]),
+  ["peer callback allow", "peer", (sid, admin) => fixtureCallback("0x1200a9") + fixtureDeny(sid) + fixtureAdmin(admin)],
+  ["peer callback deny", "peer", (sid, admin) => `(XD;OICI;FA;;;${sid};(Member_of {SID(WD)}))` + fixtureDeny(sid) + fixtureAdmin(admin)],
+  ["owner callback allow", "owner", (sid, admin) => fixtureRead(sid) + fixtureCallback("FA") + fixtureDeny(sid) + fixtureAdmin(admin)],
+  ["owner inherited full-control allow", "owner", (sid, admin) => fixtureRead(sid) + fixtureAdmin(sid) + fixtureAdmin(admin)],
+  ["root Local account allow before deny", "root", (sid, admin) => fixtureRead("S-1-5-113") + fixtureDeny(sid, false) + fixtureAdmin(admin)],
+  ["root callback allow before deny", "root", (sid, admin) => fixtureCallback("0x1200a9") + fixtureDeny(sid, false) + fixtureAdmin(admin)],
+  ["root administrative allow before deny", "root", (sid, admin) => fixtureAdmin(admin, false) + fixtureDeny(sid, false)],
+  ["owner without inherited deny", "owner", (sid, admin) => fixtureRead(sid) + fixtureAdmin(admin)],
+  ["owner with explicit deny in place of inherited deny", "owner", (sid, admin) =>
+    fixtureDeny(sid, false) + fixtureRead(sid) + fixtureAdmin(admin)],
+  ["peer without inherited deny", "peer", (_sid, admin) => fixtureAdmin(admin)],
+];
+
+function setFixtureDacl(directory: string, entries: string, protect = false): void {
+  const advapi = dlopen("advapi32.dll", {
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    SetFileSecurityW: { args: ["ptr", "u32", "u64"], returns: "i32" },
+  });
+  const kernel = dlopen("kernel32.dll", { LocalFree: { args: ["u64"], returns: "u64" } });
+  const wide = (value: string) => Buffer.from(value + "\0", "utf16le");
+  const descriptor = new BigUint64Array(1);
+  try {
+    if (!advapi.symbols.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide("D:" + (protect ? "P" : "") + entries), 1, descriptor, null) ||
+        !advapi.symbols.SetFileSecurityW(wide(directory), 4 | (protect ? 0x80000000 : 0x20000000), descriptor[0]!)) {
+      throw new Error("Could not set the fixture DACL");
+    }
+  } finally {
+    if (descriptor[0]) kernel.symbols.LocalFree(descriptor[0]);
+    advapi.close();
+    kernel.close();
+  }
+}
+
+function applyWindowsLayout(targets: Pick<RunStoreAccessTargets, "registryRoot" | "ownerDirectory" | "peerDirectory">,
+  principal: string, [, role, entries]: WindowsLayout): void {
+  const directory = role === "root" ? targets.registryRoot : role === "owner" ? targets.ownerDirectory : targets.peerDirectory;
+  if (!directory) throw new Error("The fixture needs a peer directory");
+  setFixtureDacl(directory, entries(principal, windowsApi().currentUserSid()));
+}
+
+const windowsTest = test.skipIf(process.platform !== "win32");
+const preparedRegistryRoots = new Set<string>();
+
+function issuanceRecordFile(worker: EstablishedConfinement): string {
+  const { issuanceDigest } = launcherIssuanceOf(worker)!;
+  return path.join(resolveWorkRoot().workRoot, "worker-leases", "issuances", issuanceDigest.slice("sha-256:".length) + ".json");
+}
+
+const peerGrantLayouts = [
+  ["group grant", () => fixtureRead("S-1-5-32-545")],
+  ["measuring worker grant", (_owner: string, worker: string) => fixtureRead(worker)],
+  ["two grants", (owner: string) => fixtureRead(owner) + fixtureRead("S-1-5-21-0-0-0-1999")],
+  ["issuance-disagreeing grant", () => fixtureRead("S-1-5-21-0-0-0-1999")],
+  ["missing grant", () => ""],
+] as const;
+
+function setPeerGrants(directory: string, owner: string, worker: string, grants: string): void {
+  setFixtureDacl(directory, grants + fixtureDeny(owner) + fixtureDeny(worker) + fixtureAdmin(windowsApi().currentUserSid()));
+}
+
+function checkPeerSealRefusals(worker: EstablishedConfinement, peer: EstablishedConfinement, seal: () => unknown, error: string): void {
+  if (process.platform !== "win32") return;
+  const directory = path.join(peer.spawn.registryDirectory, peer.spawn.assignment.runId);
+  const owner = peer.identity.principal, measuring = worker.identity.principal;
+  try {
+    for (const [, grants] of peerGrantLayouts) {
+      setPeerGrants(directory, owner, measuring, grants(owner, measuring));
+      expect(seal).toThrow(error);
+    }
+  } finally { setPeerGrants(directory, owner, measuring, fixtureRead(owner)); }
+  const record = issuanceRecordFile(peer);
+  renameSync(record, record + ".held");
+  try { expect(seal).toThrow(error); }
+  finally { renameSync(record + ".held", record); }
+}
+
+function dispatchFixture(launcher: OsBoundaryLauncher, d: EffectiveLaunchDescriptor) {
+  return launcher.open({ runId: d.assignment.runId, opId: d.assignment.opId, attemptId: d.assignment.attemptId,
+    stepId: d.stepId, callIdentity: "open", grant: workspaceWriteGrant(), confinement: d, prompt: "",
+    model: "fixture", effort: "default", interaction: "autonomous", timeoutMs: 1000, attachments: [], options: {},
+    worktree: { path: d.checkout, baseCommit: d.assignment.expectedBase, owner: d.assignment.runId } },
+  d.executable, [], d.route, "text");
+}
 let linuxAcl: ReturnType<typeof linuxAclWriter> | undefined;
 function linuxAclWriter() {
   return dlopen("libc.so.6", { setxattr: { args: ["ptr", "ptr", "ptr", "u64", "i32"], returns: "i32" } }).symbols;
@@ -78,6 +173,10 @@ function prepareRegistry(d: EffectiveLaunchDescriptor, variant: RegistryFixture)
     const api = windowsApi();
     const different = "S-1-5-21-0-0-0-1999";
     mkdirSync(root, { recursive: true });
+    if (!preparedRegistryRoots.has(root)) {
+      setFixtureDacl(root, fixtureAdmin(api.currentUserSid(), false), true);
+      preparedRegistryRoots.add(root);
+    }
     if (variant !== "missing-deny") api.setFileAce(root, d.principal, false, FILE_ACCESS.ALL);
     else api.setFileAce(root, "S-1-1-0", true, FILE_ACCESS.READ_EXECUTE);
     mkdirSync(owner, { recursive: true });
@@ -207,6 +306,113 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
 }
 
 describe("launcher issuance regressions", () => {
+  windowsTest("XC16-m1 publishing a peer reference cannot leave an issuance on failure", async () => {
+    const previous = process.env.AFW_WORK_ROOT;
+    const workRoot = freshDir("issuance-reference-failure");
+    const store = path.join(workRoot, "worker-leases", "issuances");
+    mkdirSync(store, { recursive: true });
+    writeFileSync(path.join(store, "run-directories"), "fixture path collision");
+    process.env.AFW_WORK_ROOT = workRoot;
+    try {
+      expect((await launcherOf(1).establish(fixtureOf())).established).toBe(false);
+      expect(readdirSync(store)).toEqual(["run-directories"]);
+    } finally {
+      if (previous === undefined) delete process.env.AFW_WORK_ROOT;
+      else process.env.AFW_WORK_ROOT = previous;
+    }
+  });
+
+  windowsTest("XC16-m1 concurrently requested workers issue and dispatch with their shared registry", async () => {
+    const launcher = launcherOf(2);
+    const runRegistryWorkRoot = freshDir("issuance-concurrent-peers");
+    const outcomes = await Promise.all([fixtureOf(), fixtureOf()].map(request => launcher.establish({ ...request, runRegistryWorkRoot })));
+    for (const outcome of outcomes) {
+      if (!outcome.established) throw new Error(outcome.reason);
+      expect(await dispatchFixture(launcher, outcome.spawn)).toBe(process_);
+    }
+  });
+  windowsTest.each([...peerGrantLayouts.map(([name]) => name), "missing issuance", "replaced directory"] as const)(
+    "XC16-m1 issuance and dispatch refuse a peer with %s", async name => {
+      const runRegistryWorkRoot = freshDir("issuance-peer-owner");
+      const peerLauncher = launcherOf(1);
+      const peer = await peerLauncher.establish({ ...fixtureOf(), runRegistryWorkRoot });
+      if (!peer.established) throw new Error(peer.reason);
+      const directory = path.join(peer.spawn.registryDirectory, peer.spawn.assignment.runId);
+      const record = issuanceRecordFile(peer);
+      const displaced = path.join(runRegistryWorkRoot, "displaced");
+      const owner = peer.identity.principal;
+      let measuring = "", restore = () => {};
+      const tamper = () => {
+        if (name === "missing issuance") {
+          renameSync(record, record + ".held");
+          restore = () => renameSync(record + ".held", record);
+        } else if (name === "replaced directory") {
+          renameSync(directory, displaced);
+          mkdirSync(directory);
+          windowsApi().setFileAce(directory, owner, true, FILE_ACCESS.READ_EXECUTE);
+          restore = () => { rmdirSync(directory); renameSync(displaced, directory); };
+        } else {
+          setPeerGrants(directory, owner, measuring, peerGrantLayouts.find(([label]) => name === label)![1](owner, measuring));
+          restore = () => setPeerGrants(directory, owner, measuring, fixtureRead(owner));
+        }
+      };
+      let duringIssuance = true;
+      const launcher = launcherOf(1, { measure(facts) {
+        measuring = String(facts.principal);
+        if (duringIssuance && name !== "replaced directory") tamper();
+        return facts;
+      } });
+      const request = { ...fixtureOf(), runRegistryWorkRoot };
+      try {
+        if (name === "replaced directory") tamper();
+        expect(await launcher.establish(request)).toMatchObject({ established: false,
+          reason: expect.stringContaining("run-store directory permissions") });
+      } finally { restore(); }
+      // Use the same assignment so the failed attempt's owner directory cannot become a different peer.
+      duringIssuance = false;
+      const broker = new PerWorkerBrokerEndpoint({ authority: { workerId: request.workerId, stepId: request.stepId,
+        runId: request.assignment.runId, attemptId: request.assignment.attemptId, grant: request.config.grant },
+        callbacks: ["result-tool"] }, () => undefined);
+      const issued = await launcher.establish({ ...request, broker, config: { ...request.config, brokerEndpoint: broker.endpoint } });
+      if (!issued.established) throw new Error(issued.reason);
+      try {
+        tamper();
+        await expect(dispatchFixture(launcher, issued.spawn)).rejects.toThrow("effective run-store access could not be verified");
+      } finally {
+        restore();
+        expect(launcher.releaseUnopened(issued)).toBe(true);
+        expect(peerLauncher.releaseUnopened(peer)).toBe(true);
+      }
+    });
+
+  test.each(["root", "owner", "peer"] as const)("XC16-m1 checks the descriptor owner and ACE type for %s", role => {
+    const worker = "S-1-5-21-0-0-0-200001", supervisor = "S-1-5-21-0-0-0-200002", other = "S-1-5-21-0-0-0-200003";
+    const aces = [
+      ...(role === "root" ? [] : [{ type: 0, flags: 3, sid: role === "owner" ? worker : other, mask: FILE_ACCESS.READ_EXECUTE }]),
+      { type: 1, flags: role === "root" ? 3 : 0x13, sid: worker, mask: FILE_ACCESS.ALL },
+      { type: 0, flags: role === "root" ? 3 : 0x13, sid: supervisor, mask: FILE_ACCESS.ALL },
+    ];
+    const security = { ownerSid: supervisor, protected: role === "root", aces };
+    const peer = role === "peer" ? other : undefined;
+    expect(verifiesWindowsRegistrySecurity(security, role, worker, supervisor, peer)).toBe(true);
+    for (const ownerSid of [worker, other, ""]) {
+      expect(verifiesWindowsRegistrySecurity({ ...security, ownerSid }, role, worker, supervisor, peer)).toBe(false);
+    }
+    expect(verifiesWindowsRegistrySecurity({ ...security, aces: [{ type: 255, flags: 3, sid: supervisor, mask: FILE_ACCESS.ALL }, ...aces] },
+      role, worker, supervisor, peer)).toBe(false);
+  });
+  test("XC16-m1 the peer descriptor refuses duplicate grants and non-user principals", () => {
+    const worker = "S-1-5-21-0-0-0-200001", supervisor = "S-1-5-21-0-0-0-200002", peer = "S-1-5-21-0-0-0-200003";
+    const allow = (sid: string) => ({ type: 0, flags: 3, sid, mask: FILE_ACCESS.READ_EXECUTE });
+    const deny = { type: 1, flags: 0x13, sid: worker, mask: FILE_ACCESS.ALL };
+    const security = { ownerSid: supervisor, protected: false, aces: [allow(peer), deny] };
+    expect(verifiesWindowsRegistrySecurity(security, "peer", worker, supervisor, peer)).toBe(true);
+    expect(verifiesWindowsRegistrySecurity({ ...security, aces: [allow(peer), allow(peer), deny] },
+      "peer", worker, supervisor, peer)).toBe(false);
+    const group = "S-1-5-32-545";
+    expect(verifiesWindowsRegistrySecurity({ ...security, aces: [allow(group), deny] },
+      "peer", worker, supervisor, group)).toBe(false);
+  });
   test("XC14-m2 the native path walk refuses local directory links and junctions", () => {
     const root = freshDir("issuance-nofollow");
     const directory = path.join(root, "directory");
@@ -253,11 +459,23 @@ describe("launcher issuance regressions", () => {
       const cleanRuns = path.join(clean, "runs");
       mkdirSync(cleanRuns, { mode: 0o700 });
       for (let i = 0; i < peerCount; i++) mkdirSync(path.join(cleanRuns, "peer-" + i), { mode: 0o700 });
-      const honest = launcherOf(1);
+      const honest = launcherOf(peerCount + 1);
+      const active: EstablishedConfinement[] = [];
+      if (process.platform === "win32") {
+        for (let i = 0; i < peerCount; i++) {
+          rmdirSync(path.join(cleanRuns, "peer-" + i));
+        }
+        for (let i = 0; i < peerCount; i++) {
+          const peer = await honest.establish({ ...fixtureOf(), runRegistryWorkRoot: clean });
+          if (!peer.established) throw new Error(peer.reason);
+          active.push(peer);
+        }
+      }
       const outcome = await honest.establish({ ...fixtureOf(), runRegistryWorkRoot: clean });
       if (!outcome.established) throw new Error(outcome.reason);
       expect(launcherIssuanceOf(outcome)!.issuance.runStoreAccess.peersChecked).toBe(Math.max(1, peerCount));
       expect(honest.releaseUnopened(outcome)).toBe(true);
+      for (const peer of active) expect(honest.releaseUnopened(peer)).toBe(true);
     });
   test("XC15-m3 refuses one reported sample when a sibling is added beside the existing peer", async () => {
     const scope = freshDir("issuance-extra-peer");
@@ -278,6 +496,27 @@ describe("launcher issuance regressions", () => {
       expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: freshDir("issuance-real-acl") }))
         .toMatchObject({ established: false, reason: expect.stringContaining("run-store directory permissions") });
     });
+  windowsTest.each(windowsLayouts)("XC16-m1 issuance refuses %s with an ideal measurement", async (name, role, entries) => {
+    const launcher = launcherOf(1, { measure(facts, targets) {
+      applyWindowsLayout(targets, String(facts.principal), [name, role, entries]);
+      return facts;
+    } });
+    expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false,
+      reason: expect.stringContaining("run-store directory permissions") });
+  });
+  windowsTest.each(windowsLayouts)("XC16-m1 dispatch refuses %s with an ideal measurement", async (name, role, entries) => {
+    let dispatching = false;
+    const launcher = launcherOf(1, { measure(facts, targets) {
+      if (dispatching) applyWindowsLayout(targets, String(facts.principal), [name, role, entries]);
+      return facts;
+    } });
+    const outcome = await launcher.establish(fixtureOf());
+    if (!outcome.established) throw new Error(outcome.reason);
+    try {
+      dispatching = true;
+      await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow("effective run-store access could not be verified");
+    } finally { launcher.releaseUnopened(outcome); }
+  });
   test("refuses an applied envelope without verified run-store rights", async () => {
     const launcher = launcherOf(2, { rights: () => ({}) });
     const result = await launcher.establish(fixtureOf());
@@ -734,6 +973,8 @@ describe("launcher issuance regressions", () => {
       } finally { writeFileSync(target, original); }
     }
     expect(readLauncherIssuance(first.issuanceDigest)?.gitAdmin).toBeUndefined();
+    checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherGitAdminObservations(pair, [first, second]),
+      "run-store");
     const seal = bindLauncherGitAdminObservations(pair, [first, second]);
     expect(seal.workers.map(worker => worker.issuanceDigest)).toEqual([first.issuanceDigest, second.issuanceDigest]);
     for (const [i, worker] of pair.entries()) {
@@ -966,6 +1207,8 @@ describe("launcher issuance regressions", () => {
         expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
       }
     }
+    checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations),
+      "run-store");
     const binding = bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations);
     expect(binding.readPeerCheckout).toBe(true);
     if (osOnly) {
