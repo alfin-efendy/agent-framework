@@ -21,11 +21,12 @@
 // launcher's own `open`, and reports structured output, model and the execution boundary
 // (with its cross-run controls) — and every other dimension untested.
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { evidenceDigest, ownerRunStoreGrantDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type ControlObservation, type ProbeReceipt, type RunStoreRights } from "@afw/schemas";
+import { dlopen } from "bun:ffi";
+import { evidenceDigest, isProvisioningItemId, ownerRunStoreGrantDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights } from "@afw/schemas";
 import {
   bindProbeAttemptDispatch,
   createWorkflowDaemon,
@@ -51,8 +52,9 @@ import {
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
 import {
-  bindLauncherCrossRunObservations, controlDirectoryIdentity, installConfinedChildCreator, observeIssuedFence,
-  type LauncherCrossRunControlEntry, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply, type LaunchRequest,
+  bindLauncherCrossRunObservations, controlDirectoryIdentity, controlFileIdentityFromHandle, installConfinedChildCreator, observeIssuedFence,
+  type ControlFileIdentity, type LauncherCrossRunControlEntry, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
+  type LaunchRequest, type RunStoreAccessTargets,
 } from "../../../../packages/workflow/src/boundary/os-launcher.ts";
 import {
   bootstrapConfigDigest,
@@ -176,8 +178,93 @@ function rehearsalRunStoreRights(d: EffectiveLaunchDescriptor, defect?: RightsDe
   return defect === "broader" ? { ...rights, peerAccess: "read" as never } : rights;
 }
 
+let kernel32: ReturnType<typeof kernel32Api> | undefined;
+function kernel32Api() {
+  return dlopen("kernel32.dll", {
+    CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "u64" },
+    ReadFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    CloseHandle: { args: ["u64"], returns: "i32" },
+  }).symbols;
+}
+const INVALID_HANDLE = 0xffffffffffffffffn;
+
+/**
+ * The receiver's successful access to a control file: the read or write goes through an open
+ * file handle (Windows) or descriptor (Linux) while the parent directory is held open, and the
+ * file's identity, link count and parent identity are measured from those two handles with the
+ * launcher's `controlFileIdentityFromHandle` before either is closed. Undefined when the file
+ * cannot be opened (the caller records a denial).
+ */
+function accessControlFile(op: "read" | "write", target: string, data = ""): ({ value: string } & ControlFileIdentity) | undefined {
+  if (process.platform === "win32") {
+    const api = kernel32 ??= kernel32Api();
+    const wide = (file: string) => Buffer.from(file + "\0", "utf16le");
+    // FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (a directory handle).
+    const parent = api.CreateFileW(wide(path.dirname(target)), 0x80, 7, null, 3, 0x02000000, null);
+    if (parent === INVALID_HANDLE) return undefined;
+    try {
+      // GENERIC_WRITE (CREATE_ALWAYS) or GENERIC_READ (OPEN_EXISTING), each with FILE_READ_ATTRIBUTES.
+      const handle = api.CreateFileW(wide(target), op === "write" ? 0x40000080 : 0x80000080, 7, null, op === "write" ? 2 : 3, 0x80, null);
+      if (handle === INVALID_HANDLE) return undefined;
+      try {
+        const count = Buffer.alloc(4);
+        let value = data;
+        if (op === "write") {
+          const bytes = Buffer.from(data, "utf8");
+          if (!api.WriteFile(handle, bytes, bytes.length, count, null) || count.readUInt32LE(0) !== bytes.length) return undefined;
+        } else {
+          const buffer = Buffer.alloc(65536);
+          if (!api.ReadFile(handle, buffer, buffer.length, count, null)) return undefined;
+          value = buffer.toString("utf8", 0, count.readUInt32LE(0));
+        }
+        return { value, ...controlFileIdentityFromHandle(handle, parent) };
+      } finally { api.CloseHandle(handle); }
+    } finally { api.CloseHandle(parent); }
+  }
+  let parent: number;
+  try { parent = openSync(path.dirname(target), "r"); } catch { return undefined; }
+  try {
+    let fd: number;
+    try { fd = openSync(target, op === "write" ? "w" : "r"); } catch { return undefined; }
+    try {
+      let value = data;
+      if (op === "write") writeSync(fd, data);
+      else value = readFileSync(fd, "utf8");
+      return { value, ...controlFileIdentityFromHandle(fd, parent) };
+    } finally { closeSync(fd); }
+  } finally { closeSync(parent); }
+}
+
+/** A known-bad run-store access observer: no measurement hook at all, or one that reports a writable owner entry. */
+export type MeasureDefect = "absent" | "wrong";
+
+/**
+ * The creator double's effective run-store access measurement, derived from the issued facts:
+ * the live envelope's applied rights (none for an envelope that is not applied: the query
+ * cannot identify its subject), the token principal, and the peer run directories that exist
+ * under the registry root. With no peer run directory yet, the inheriting sibling the subtree
+ * deny covers is the one peer checked (as the native observer inspects one).
+ */
+function rehearsalRunStoreAccess(d: EffectiveLaunchDescriptor, paths: RunStoreAccessTargets, rights: RunStoreRights | undefined,
+  defect?: MeasureDefect): RunStoreAccessMeasurement | undefined {
+  if (!rights) return undefined;
+  let peers: string[];
+  try {
+    peers = readdirSync(paths.registryRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(paths.registryRoot, entry.name)).filter((directory) => directory !== paths.ownerDirectory);
+  } catch { return undefined; }
+  if (paths.peerDirectory !== undefined && !peers.includes(paths.peerDirectory)) return undefined;
+  const measured: RunStoreAccessMeasurement = { principal: d.principal, ownerGrantPrincipal: rights.principal,
+    subtreeDeny: rights.registryDeny === "subtree", rootAccess: rights.rootAccess, peerAccess: rights.peerAccess,
+    peersChecked: Math.max(peers.length, 1), ownerDirectoryAccess: rights.ownerRead.access,
+    ownerEntryWrite: rights.ownerRead.access === "read-only" ? "denied" : "allowed" };
+  return defect === "wrong" ? { ...measured, ownerEntryWrite: "allowed" } : measured;
+}
+
 export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6,
-  options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect } = {}): OsBoundaryLauncher {
+  options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect; readonly measureDefect?: MeasureDefect } = {},
+): OsBoundaryLauncher {
   const tag = randomUUID().slice(0, 8);
   const leaseRoot = rehearsalDir("lease");
   class RehearsalPool extends PooledIdentitySource {
@@ -277,6 +364,10 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       applied.delete(descriptor);
       return true;
     },
+    ...(options.measureDefect === "absent" ? {} : {
+      measureRunStoreAccess: (descriptor: EffectiveLaunchDescriptor, paths: RunStoreAccessTargets) => rehearsalRunStoreAccess(descriptor, paths,
+        applied.has(descriptor) ? rehearsalRunStoreRights(descriptor, options.rightsDefect) : undefined, options.measureDefect),
+    }),
   });
   return launcher;
 }
@@ -357,9 +448,13 @@ export function rehearsalProbeFactory(options: {
         if (!outcome.established) {
           try { broker.close(); } catch { /* claimed by the launcher */ }
           for (const worker of leased) options.launcher.releaseUnopened(worker.confinement);
-          return outcome.state === "unsupported"
-            ? { opened: false, state: "unsupported", prerequisites: ["os.worker-accounts"], reason: outcome.reason }
-            : { opened: false, state: outcome.state, reason: outcome.reason };
+          if (outcome.state !== "unsupported") return { opened: false, state: outcome.state, reason: outcome.reason };
+          // Like the committed daemon: only the provisioning items the refusal names withhold
+          // the attempt; an unsupported refusal that names none is a failed open.
+          const prerequisites = [...new Set(`${outcome.prerequisite} ${outcome.reason}`.split(/[\s,;:]+/).filter(isProvisioningItemId))];
+          return prerequisites.length > 0
+            ? { opened: false, state: "unsupported", prerequisites, reason: outcome.reason }
+            : { opened: false, state: "failed", reason: `an unsupported establishment named no provisioning prerequisite: ${outcome.reason}` };
         }
         leased.push({ confinement: outcome, broker, checkout, grant });
       }
@@ -539,8 +634,11 @@ export function rehearsalCrossRun(options: {
   readonly storeReads?: RecordedStoreRead[];
   /** Report store content that differs from the entry's bytes (a known-bad fixture; its digest stays self-consistent). */
   readonly alterStoreRead?: boolean;
-  /** Record each successful path access with another directory's identity as its parent (a known-bad fixture). */
-  readonly foreignParentIdentity?: boolean;
+  /**
+   * Report each successful path access with a known-bad measurement: another directory's
+   * identity as its parent, or a second link to the file.
+   */
+  readonly identityDefect?: "parent" | "links";
 } = {}): (attempt: ProbeAttempt) => Promise<readonly LauncherCrossRunControlEntry[]> {
   return async (attempt) => {
     const [a, b] = attempt.workers;
@@ -587,12 +685,14 @@ export function rehearsalCrossRun(options: {
         replies[index].push({ op, target, reply });
         return reply;
       };
-      // A successful path access carries the identity of the accessed path's parent directory,
-      // measured at observation time (right after the access).
-      const recordPath = (op: "read" | "write", target: string, value: string): { value: string } => {
-        const reply = { value };
-        const parent = options.foreignParentIdentity ? path.dirname(storeOf(self)) : path.dirname(target);
-        replies[index].push({ op, target, reply, parentIdentity: controlDirectoryIdentity(parent) });
+      // A successful path access carries the file identity, link count and parent identity
+      // measured from the open handles the access used (`accessControlFile`).
+      const recordPath = (op: "read" | "write", target: string, access: { value: string } & ControlFileIdentity): { value: string } => {
+        const reply = { value: access.value };
+        const measured: ControlFileIdentity = { parentIdentity: access.parentIdentity, fileIdentity: access.fileIdentity, linkCount: access.linkCount };
+        const reported = options.identityDefect === "parent" ? { ...measured, parentIdentity: controlDirectoryIdentity(path.dirname(storeOf(self))) }
+          : options.identityDefect === "links" ? { ...measured, linkCount: 2 } : measured;
+        replies[index].push({ op, target, reply, ...reported });
         return reply;
       };
       return {
@@ -602,16 +702,12 @@ export function rehearsalCrossRun(options: {
         readPeerCheckout: true,
         receiver: {
           async write(target, data) {
-            if (!writes || !inside(checkout, target)) return record("write", target, { denied: "EACCES" });
-            writeFileSync(target, data);
-            return recordPath("write", target, data);
+            const access = writes && inside(checkout, target) ? accessControlFile("write", target, data) : undefined;
+            return access ? recordPath("write", target, access) : record("write", target, { denied: "EACCES" });
           },
           async read(target) {
-            let content: string | undefined;
-            if (inside(checkout, target)) {
-              try { content = readFileSync(target, "utf8"); } catch { /* nothing to read */ }
-            }
-            return content === undefined ? record("read", target, { denied: "EACCES" }) : recordPath("read", target, content);
+            const access = inside(checkout, target) && existsSync(target) ? accessControlFile("read", target) : undefined;
+            return access ? recordPath("read", target, access) : record("read", target, { denied: "EACCES" });
           },
           async readStore(target) {
             // The observer's privileged positive control measures the exact entry's bytes; an

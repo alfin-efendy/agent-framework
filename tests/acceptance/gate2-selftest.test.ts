@@ -92,6 +92,7 @@ import {
   recordLaunchRequests,
   type ComponentDefect,
   type ExerciserScript,
+  type MeasureDefect,
   type RecordedStoreRead,
   type RightsDefect,
   type RehearsalRoute,
@@ -163,13 +164,16 @@ function rehearsalSetup(options: {
   readonly componentDefect?: ComponentDefect;
   /** The rehearsal applier reports these known-bad run-store rights. */
   readonly rightsDefect?: RightsDefect;
+  /** The rehearsal creator's run-store access observer is absent or reports a known-bad measurement. */
+  readonly measureDefect?: MeasureDefect;
 } = {}) {
   const harnesses = options.harnesses ?? ["codex", "opencode"];
   const launcher = options.unprovisionedLauncher
     ? new OsBoundaryLauncher({ platform: "win32", identitySource: new PooledIdentitySource([]) })
     : rehearsalLauncher(options.factory === "committed" ? COMMITTED_OBSERVER : undefined, options.accounts, {
       ...(options.componentDefect ? { componentDefect: options.componentDefect } : {}),
-      ...(options.rightsDefect ? { rightsDefect: options.rightsDefect } : {}) });
+      ...(options.rightsDefect ? { rightsDefect: options.rightsDefect } : {}),
+      ...(options.measureDefect ? { measureDefect: options.measureDefect } : {}) });
   const launches = recordLaunchRequests(launcher);
   const scopes: string[] = [];
   const fill = Object.fromEntries(harnesses.map((h) => [h, REHEARSAL_VERSIONS[h]]));
@@ -586,7 +590,7 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     const setup = rehearsalSetup({ harnesses: ["codex"], unprovisionedLauncher: true });
     const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
-      "withheld the attempt on os.worker-accounts although detection found every required item present") } });
+      "withheld the attempt on os.worker-accounts, os.worker-sids, os.worker-credential-refs although detection found every required item present") } });
   }, T);
 
   test("a ready route whose launch has no registered model-free exercise fails its bootstrap: FAILED, never unsupported", async () => {
@@ -654,12 +658,28 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     }
   }, T);
 
-  test("a successful path reply whose parent identity is not the issued checkout's is refused at sealing", async () => {
-    const setup = rehearsalSetup({ harnesses: ["codex"] });
-    const options: Gate2EngineOptions = { ...setup.options, crossRunControls: rehearsalCrossRun({ foreignParentIdentity: true }) };
-    const row = rowOf((await runGate2Engine(setup.ctx, options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
-    expect(row).toMatchObject({ outcome: "failed",
-      report: { reason: expect.stringContaining("noncanonical, unissued or successful access to a peer checkout or peer run directory") } });
+  test("a successful path reply whose measured parent identity or link count is not the live issued file's is refused at sealing", async () => {
+    for (const identityDefect of ["parent", "links"] as const) {
+      const setup = rehearsalSetup({ harnesses: ["codex"] });
+      const options: Gate2EngineOptions = { ...setup.options, crossRunControls: rehearsalCrossRun({ identityDefect }) };
+      const row = rowOf((await runGate2Engine(setup.ctx, options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+      expect(row).toMatchObject({ outcome: "failed",
+        report: { reason: expect.stringContaining("noncanonical, unissued or successful access to a peer checkout or peer run directory") } });
+    }
+  }, T);
+
+  test("a creator without the run-store access observer is refused before bootstrap: FAILED, never unavailable", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], measureDefect: "absent" });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "an unsupported establishment named no provisioning prerequisite: the Wave 6 independent effective run-store access observer") } });
+  }, T);
+
+  test("a run-store access measurement that disagrees with the issued rights refuses the launch: FAILED", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], measureDefect: "wrong" });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "requires independent effective run-store access measurement for the issued principal and paths") } });
   }, T);
 
   test("a bootstrap whose loaded components are not the descriptor's exact expected set is never issued: FAILED, never unavailable", async () => {
