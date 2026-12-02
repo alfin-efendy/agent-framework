@@ -319,6 +319,26 @@ this section and a later section follows this section and raises the conflict.
    the full issued assignment compared before any driver dispatch; the terminal-only ACP model; a
    stranded lease on a second-checkout failure; route key, mode and version validated before
    provisioning) go back to their owners before Round C.
+   Contract round 11 closed both families' findings together: the two OS-only legs rest on
+   control-backed issuances bound to the report revision and an attempt nonce (`cross-run-denials`
+   additionally on the identical shared receipt-body seal), the leg-artifact verifiers receive the
+   ordered issuances tuple, the harness-turn launcher path runs the strict checks of the weaker path
+   with `controlObservationOfHarnessTurn` as the exported derivation, the run store is anchored to the
+   exact peer registry entry under the daemon scope (`runRegistryWorkRoot`), both peer-read opt-ins
+   must agree with both read slots, and the producer-attestation test follows HEAD. Every consumer
+   adapted in its own commit (W7-GATE, W6-DIM, W6-X, W6-OSB-B, W6-PROBE, W6-WIRE-C). The same pair of
+   independent checks then ran on round 11: the OpenAI re-review found the issuance pair order still
+   taken from the artifact's own listing and an empty loaded-component list still issuing on both
+   branches; the Anthropic cross-check confirmed every earlier substitution refused and found that the
+   contract never compares what an OS-only artifact claims about its denials with a launcher-sealed
+   observation (no sealed observation of the git-common-dir writes exists at all, and the cross-run
+   seal does not require the peer-checkout read to have been attempted), that `ConfinementRecord` does
+   not declare the nonce it is checked for, and that the run-store positive reply is not checked for
+   content. These go to contract round 12 (the pair order bound by launcher evidence, the expected
+   loaded components required at issuance, the plan tables asserted by the vocabulary test) and, for
+   the denial-claim binding, to a contract change that seals per-issuance control observations the
+   artifacts are then compared against, with the observer side (the git-admin control, the read
+   content) owned by W6-OSB-B; the chain is pushed only after an independent verdict of `sound`.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
