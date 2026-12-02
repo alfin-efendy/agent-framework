@@ -28,7 +28,7 @@ import {
   type GateModule,
 } from "./lib/types.ts";
 import {
-  InstrumentPrerequisiteMissing, MissingInstrumentImplementation, NEEDS_OS_CONTROL_RUN_CONTROL, PHASE1_RACE_CHILD_ENTRY,
+  InstrumentPrerequisiteMissing, MissingInstrumentImplementation, PHASE1_RACE_CHILD_ENTRY,
   PHASE1_RACE_REVISION_ENV, PRODUCTION_INSTRUMENTS, createPhase1Composition, instrumentSetProblem, isTrustedComposition,
   opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstruments, type Phase1Composition,
 } from "./lib/phase1-wiring.ts";
@@ -432,26 +432,44 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
       .rejects.toThrow(/OS control attempt bound to this revision/);
   });
 
-  test.if(ready)("cross-run-denials names its one missing piece before anything is established", async () => {
-    const composition = compose();
-    const attempt = { revision: composition.revision, nonce: "self-test", workerIds: ["self-test-a", "self-test-b"] as const };
-    await expect(composition.gate3Seams.confinement!(composition.context, "cross-run-denials", undefined, attempt))
-      .rejects.toThrow(NEEDS_OS_CONTROL_RUN_CONTROL);
-  });
+  // Both OS-only legs are COMPOSED (cross-run-denials: the OS control attempt's own run control,
+  // the receivers with the registry controls and the launcher's cross-run seal; git-admin-denied:
+  // the git-admin seal). Without the provisioned OS envelope each refuses naming the missing
+  // items, and creates nothing.
+  for (const leg of ["cross-run-denials", "git-admin-denied"] as const) {
+    test.if(ready)(`${leg} refuses without the provisioned OS envelope, naming the missing items, and creates nothing`, async () => {
+      const composition = compose();
+      const { existsSync, readdirSync } = await import("node:fs");
+      const scenes = path.join(composition.workRoot, "suites", "gate-3", composition.revision, "scenes");
+      const listing = () => existsSync(scenes) ? readdirSync(scenes).filter((name) => name.startsWith("os-control-")).sort() : [];
+      const before = listing();
+      const attempt = { revision: composition.revision, nonce: "self-test", workerIds: ["self-test-a", "self-test-b"] as const };
+      if (composition.boundary.launcher.provisioned()) return; // a provisioned runner establishes for real; this is the unprovisioned refusal
+      const refusal = composition.gate3Seams.confinement!(composition.context, leg, undefined, attempt);
+      await expect(refusal).rejects.toThrow(/provisioned OS envelope is missing/);
+      await refusal.catch((error: Error) => expect(error.message).not.toContain("needs-W6-WIRE-C"));
+      // No scene, repository or worker was created, and no seal or record was produced.
+      expect(listing()).toEqual(before);
+    }, CAPTURE_TEST_MS);
+  }
 
-  test.if(ready)("git-admin-denied refuses without the provisioned OS envelope, naming the missing items, and creates nothing", async () => {
-    const composition = compose();
-    const { existsSync, readdirSync } = await import("node:fs");
-    const scenes = path.join(composition.workRoot, "suites", "gate-3", composition.revision, "scenes");
-    const listing = () => existsSync(scenes) ? readdirSync(scenes).filter((name) => name.startsWith("os-control-")).sort() : [];
-    const before = listing();
-    const attempt = { revision: composition.revision, nonce: "self-test", workerIds: ["self-test-a", "self-test-b"] as const };
-    const provisioned = composition.boundary.launcher.provisioned();
-    if (provisioned) return; // a provisioned runner establishes for real; this check is the unprovisioned refusal
-    await expect(composition.gate3Seams.confinement!(composition.context, "git-admin-denied", undefined, attempt))
-      .rejects.toThrow(/provisioned OS envelope is missing/);
-    // No scene, repository or worker was created, and no seal or record was produced.
-    expect(listing()).toEqual(before);
+  // The OS control attempt's run control is built only over the two LIVE launcher
+  // establishments of ONE attempt whose runs are entries of the given daemon scope's registry.
+  // This runner cannot establish a live confinement, so the negatives here use non-live
+  // parties: a probe attempt's two workers (as the probe session hands them out) and a foreign
+  // scope are refused at construction. The live-issuance negatives (two workers of different
+  // attempts, the same worker twice, a run outside the scope) are W6-WIRE-C's
+  // (packages/workflow/test/wire-c-probe.test.ts).
+  test("the OS control run control refuses a probe attempt's workers and a foreign scope at construction", async () => {
+    const { osControlRunControlChannel } = await import("@afw/workflow");
+    const probeWorkers = [
+      { confinement: { spawn: {}, receipts: {} }, runId: "probe-run-a" },
+      { confinement: { spawn: {}, receipts: {} }, runId: "probe-run-b" },
+    ] as never;
+    expect(() => osControlRunControlChannel(probeWorkers, path.join(resolvedRepoRoot(), "no-such-scope"))).toThrow(/no live launcher issuance/);
+    const foreign = path.join(path.parse(resolvedRepoRoot()).root, "foreign-scope");
+    expect(() => osControlRunControlChannel(probeWorkers, foreign)).toThrow();
+    expect(() => osControlRunControlChannel([probeWorkers[0]] as never, foreign)).toThrow(/exactly two runs/);
   });
 
   test.if(ready)("the race seam is a minted PRODUCTION race child running the wiring's own entry, never the rehearsal child", async () => {

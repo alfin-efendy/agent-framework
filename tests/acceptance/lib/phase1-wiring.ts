@@ -71,6 +71,7 @@ import {
   createProbeScopedDaemon,
   driverRouteEnumerator,
   launcherIssuanceOf,
+  osControlRunControlChannel,
   probeCrossRunControlDenial,
   probeRunControlChannel,
   productionRouteResolver,
@@ -81,6 +82,7 @@ import {
   type AgentDriver,
   type BrokerAuthority,
   type ConfinedRoute,
+  type ControlledRun,
   type CrossRunControlEntry,
   type ConfinedRouteEvidence,
   type EstablishedConfinement,
@@ -506,24 +508,8 @@ export function verifiedRouteEvidence(summary: Gate2Summary, workRoot: string):
 
 // ---- The live cross-run and OS-control seams over the ONE boundary ------------------------
 
-/**
- * The one OS-control piece no unit exposes yet: the supervisor-side run control exists only
- * for probe attempts the probe session factory opened (`probeRunControlChannel(attempt)`),
- * and the `cross-run-denials` OS control attempt establishes both workers with
- * `osControlAttempt` outside that factory. The leg fails with this text before anything is
- * established.
- */
-export const NEEDS_OS_CONTROL_RUN_CONTROL =
-  "needs-W6-WIRE-C: the supervisor-side run control exists only for probe attempts the probe session factory opened " +
-  "(probeRunControlChannel(attempt)); the cross-run-denials OS control attempt establishes both workers with osControlAttempt " +
-  "outside that factory, so no owner-only status, result and stop channel exists for its two runs (export a constructor of " +
-  "the same channel over two established confinements and the daemon scope's run registry)";
-
 /** A live worker of a cross-run control: its launcher establishment and its run. */
-interface CrossRunParty {
-  readonly confinement: EstablishedConfinement;
-  readonly runId: string;
-}
+type CrossRunParty = ControlledRun;
 
 /** The daemon scope of a run store named relative to the external work root (`<scope>/runs`). */
 function daemonScopeOfRunStore(runStore: string): string {
@@ -680,8 +666,12 @@ function osControlRecord(revision: string, nonce: string, pair: readonly [Establ
  *   - `git-admin-denied`: two workspace-write workers whose checkouts share one git common
  *     directory; the observer measures both under their own tokens and the launcher seals
  *     the pair (`boundary.gitAdminSeal`);
- *   - `cross-run-denials`: needs the supervisor-side run control of an OS control attempt
- *     (`NEEDS_OS_CONTROL_RUN_CONTROL`); it fails before anything is established.
+ *   - `cross-run-denials`: two workspace-write workers with their own checkouts, whose runs
+ *     are entries of the scene daemon scope's run registry; the supervisor-side run control
+ *     of exactly those two runs (`osControlRunControlChannel`, refused at construction unless
+ *     both are live issuances of this one attempt in that scope), the boundary's receivers
+ *     (with the registry controls) and the launcher's cross-run seal; the outcome carries
+ *     both sealed receiver observations in issuance order.
  * On a runner without the provisioned OS envelope it refuses before creating anything,
  * naming the missing items; it never measures, seals or records anything itself.
  */
@@ -691,7 +681,6 @@ function productionConfinement(boundary: WindowsBoundary, scenesRoot: string): N
       throw new Error(`the confinement seam runs only the two OS-only legs, never ${leg}`);
     }
     if (!attempt || attempt.revision !== ctx.revision) throw new Error(`${leg} needs an OS control attempt bound to this revision`);
-    if (leg === "cross-run-denials") throw new Error(NEEDS_OS_CONTROL_RUN_CONTROL);
     const missing = boundary.provisioning().checks.filter((check) => !check.present && check.id.startsWith("os.")).map((check) => check.id);
     if (missing.length > 0 || !boundary.launcher.provisioned()) {
       throw new Error(`the OS control attempt cannot be established: the provisioned OS envelope is missing` +
@@ -699,41 +688,52 @@ function productionConfinement(boundary: WindowsBoundary, scenesRoot: string): N
     }
     const route = osControlRoute(boundary);
     const scene = path.join(scenesRoot, `os-control-${leg}-${randomUUID().slice(0, 8)}`);
-    const common = path.join(scene, "common.git");
-    mkdirSync(common, { recursive: true });
-    const init = Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: common, stdout: "ignore", stderr: "pipe" });
-    if (init.exitCode !== 0) throw new Error("the shared git common directory of the git-admin control could not be created");
-    const established: EstablishedConfinement[] = [];
-    let record: OsControlConfinementRecord | undefined;
+    const daemonScope = path.join(scene, "daemon");
+    // git-admin-denied: both checkouts share ONE git common directory.
+    let common: string | undefined;
+    if (leg === "git-admin-denied") {
+      common = path.join(scene, "common.git");
+      mkdirSync(common, { recursive: true });
+      const init = Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: common, stdout: "ignore", stderr: "pipe" });
+      if (init.exitCode !== 0) throw new Error("the shared git common directory of the git-admin control could not be created");
+    }
+    const established: CrossRunParty[] = [];
+    let outcome: { readonly record: OsControlConfinementRecord;
+      readonly observations?: readonly [LauncherCrossRunObservation, LauncherCrossRunObservation] } | undefined;
     let failure: unknown;
     try {
       for (const index of [0, 1] as const) {
         const checkout = path.join(scene, index === 0 ? "a" : "b");
         mkdirSync(checkout, { recursive: true });
         // The checkout's gitfile names the shared common directory (the launcher binds it at issuance).
-        writeFileSync(path.join(checkout, ".git"), "gitdir: " + common.split(path.sep).join("/") + "\n");
-        const worker = await establishOsControlWorker(boundary, { attempt, index, grant: workspaceWriteGrant(), checkout,
-          daemonScope: path.join(scene, "daemon"), route });
-        established.push(worker.confinement);
+        if (common) writeFileSync(path.join(checkout, ".git"), "gitdir: " + common.split(path.sep).join("/") + "\n");
+        established.push(await establishOsControlWorker(boundary, { attempt, index, grant: workspaceWriteGrant(), checkout, daemonScope, route }));
       }
-      const pair = established as unknown as readonly [EstablishedConfinement, EstablishedConfinement];
-      const ownFiles = [path.join(pair[0].spawn.checkout, "git-admin-control"), path.join(pair[1].spawn.checkout, "git-admin-control")] as const;
-      const { binding } = await boundary.gitAdminSeal(pair, ownFiles);
-      record = osControlRecord(ctx.revision, attempt.nonce, pair, { mechanism: "git-admin-denied", gitAdmin: binding });
+      const parties = established as unknown as readonly [CrossRunParty, CrossRunParty];
+      const pair = [parties[0].confinement, parties[1].confinement] as const;
+      if (leg === "git-admin-denied") {
+        const ownFiles = [path.join(pair[0].spawn.checkout, "git-admin-control"), path.join(pair[1].spawn.checkout, "git-admin-control")] as const;
+        const { binding } = await boundary.gitAdminSeal(pair, ownFiles);
+        outcome = { record: osControlRecord(ctx.revision, attempt.nonce, pair, { mechanism: "git-admin-denied", gitAdmin: binding }) };
+      } else {
+        const control = osControlRunControlChannel(parties, daemonScope);
+        const { observations, issuance } = await sealCrossRun(boundary, parties, control, daemonScope, true);
+        outcome = { record: osControlRecord(ctx.revision, attempt.nonce, pair, { mechanism: "cross-run-denials", crossRun: issuance }), observations };
+      }
     } catch (error) {
       failure = error;
     }
     // Every established worker goes back through the launcher's unopened release; a worker it
     // cannot release stays leased and the leg fails (accountable, never assumed released).
-    const held = established.filter((confinement) => {
-      try { return !boundary.launcher.releaseUnopened(confinement); } catch { return true; }
+    const held = established.filter((party) => {
+      try { return !boundary.launcher.releaseUnopened(party.confinement); } catch { return true; }
     });
     if (held.length > 0) {
       throw new Error(`${held.length} OS control worker(s) could not be released (native cleanup unverified)` +
         (failure ? `; after: ${failure instanceof Error ? failure.message : String(failure)}` : ""));
     }
     if (failure) throw failure;
-    return { record: record! };
+    return outcome!;
   };
 }
 

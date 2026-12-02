@@ -91,7 +91,12 @@ explicit GATE-1 boundary.
   that attempt's two probe runs, and the launcher seals both receivers' observations. The
   `git-admin-denied` leg establishes two workspace-write workers as ONE OS control attempt
   over a shared git common directory in a scratch scene and seals them through the
-  boundary's git-admin seal. The `interrupt-race-resumers` race runs as separate processes
+  boundary's git-admin seal. The `cross-run-denials` leg establishes two workspace-write
+  workers as ONE OS control attempt whose runs are entries of the scene daemon's run
+  registry; the supervisor's run control of exactly those two runs (built only over two live
+  issuances of that attempt in that registry), the boundary's receivers with the registry
+  controls and the launcher's cross-run seal produce its record. The
+  `interrupt-race-resumers` race runs as separate processes
   of `tests/acceptance/lib/phase1-race-child.ts`, each composing its own production daemon
   over the same revision. Every one of these refuses before measuring, sealing or recording
   anything when the provisioned OS envelope is missing.
@@ -112,8 +117,6 @@ explicit GATE-1 boundary.
   step to the launcher's own verified control observation: the launcher stores it
   create-once under the work root before it publishes the issuance, and the reader returns
   it only when its digest equals the issuance's bound digest.
-- **Not composed yet** (fails closed with its exact missing piece on a provisioned
-  runner): the run control of an OS control attempt's two runs (`cross-run-denials`).
 
 ## Evidence and candidate layout
 
@@ -199,7 +202,9 @@ reason is a failure.
   deny-all, ordered before the allows. Detection reads that directory's native descriptor
   and requires it protected (no inherited entry) with exactly those allows. Each run's
   owner directory under it stays unprotected and carries exactly one read-execute allow,
-  for its owner. The launcher also cross-checks the run store's permissions against this
+  for its owner. `provision-check` lists the item (present once the `runs` directory is
+  protected, as on a runner where an operator already applied it). The launcher also
+  cross-checks the run store's permissions against this
   allow-list at issuance, at both seals and at dispatch.
 - **Issuance store permissions** (`os.issuance-store-protected`). The launcher verifies its
   issuance store natively: `worker-leases` under the work root and every directory beneath
