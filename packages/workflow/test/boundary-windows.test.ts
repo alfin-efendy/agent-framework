@@ -16,13 +16,14 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS,
-  HARNESS_TURN_PREREQUISITE, isProvisioningItemId, PROBE_PROGRAM_BOUNDARY_LIMITATION, serializeRegistryEntry, validate,
-  type ControlObservation,
+  gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_PREREQUISITE, isProvisioningItemId, ownerRunStoreGrantDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  serializeRegistryEntry, validate,
+  type ControlObservation, type RunStoreRights,
 } from "@afw/schemas";
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf,
+  bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf,
   NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController, readLauncherIssuance,
   type GitAdminTrialObservation, type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
@@ -121,7 +122,7 @@ function request(r: Rig, tag: string, grant: Grant = workspaceWriteGrant(), rout
   mkdirSync(checkout, { recursive: true });
   const fixture = launchFixture(`w-${RUN}-${tag}-${++unique}`, { grant, workerAccount: "requested", worktreePath: checkout,
     brokerEndpoint: "127.0.0.1:1", jobObject: "afw-job-" + tag });
-  return { ...fixture, executable, executableRevision: PINNED, route, challenge: evidenceDigest({ outer: tag, RUN }) };
+  return { ...fixture, executable, executableRevision: PINNED, route, challenge: evidenceDigest({ outer: tag, RUN }), runRegistryWorkRoot: r.root };
 }
 
 async function establish(r: Rig, tag: string, grant?: Grant): Promise<EstablishedConfinement> {
@@ -542,11 +543,15 @@ describe("the confinement applier", () => {
     // A second worker reuses the existing denies instead of re-propagating them.
     const before = r.api.calls.filter((c) => c === "setFileAce").length;
     r.applier.apply(frozenDescriptor(r, "applier-2"));
-    expect(r.api.calls.filter((c) => c === "setFileAce").length - before).toBe(2); // only its own checkout and profile grants
+    expect(r.api.calls.filter((c) => c === "setFileAce").length - before).toBe(3); // only its own checkout, profile and run-directory grants
+    // Round 14: the registry is denied as a subtree and the owner run directory is granted read-only.
+    expect(applied.registry).toBe(path.join(r.root, "runs"));
+    expect(r.api.aces.get(path.resolve(applied.ownerDirectory))).toContainEqual(expect.objectContaining({ sid, allow: true, mask: FILE_ACCESS.READ_EXECUTE }));
     const fence = r.applier.fenceWrites(descriptor);
     expect(fence).toMatch(/^sha-256:/);
     r.applier.release(descriptor);
     expect((r.api.aces.get(path.resolve(descriptor.profile.directory)) ?? []).some((ace) => ace.allow && ace.sid === sid)).toBe(false);
+    expect((r.api.aces.get(path.resolve(applied.ownerDirectory)) ?? []).some((ace) => ace.allow && ace.sid === sid)).toBe(false);
   });
 
   test("a read-only grant gets read/execute only, and a missing per-SID egress rule refuses before any ACL change", () => {
@@ -648,7 +653,7 @@ describe("the cross-run receivers act AS the issued worker principal", () => {
     const control = { async control(principal: { account: string; sid: string }, op: "status" | "result" | "stop", runId: string) {
       return owners.get(principal.account) === runId ? { value: op === "stop" ? { stopped: true } : { runId } } : { denied: "unauthorized" };
     } };
-    const fileOf = (c: EstablishedConfinement) => path.join(c.spawn.checkout, "control");
+    const fileOf = (c: EstablishedConfinement) => path.join(resolveWorkRoot().workRoot, c.spawn.crossRunControlFile);
     const workers: WindowsCrossRunWorker[] = [
       await r.runner.crossRunWorker({ establishment: a, ownRunId: runA, peerRunId: runB, ownFile: fileOf(a), peerFile: fileOf(b),
         runStorePath: store(runB), ownRunStore: store(runA), control, readPeerCheckout: true }),
@@ -704,7 +709,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     const control = { async control(principal: { account: string; sid: string }, op: "status" | "result" | "stop", runId: string) {
       return owners.get(principal.account) === runId ? { value: op === "stop" ? { stopped: true } : { runId } } : { denied: "unauthorized" };
     } };
-    const fileOf = (c: EstablishedConfinement) => path.join(c.spawn.checkout, "control");
+    const fileOf = (c: EstablishedConfinement) => path.join(resolveWorkRoot().workRoot, c.spawn.crossRunControlFile);
     const workers = [
       await r.runner.crossRunWorker({ establishment: a, ownRunId: runA, peerRunId: runB, ownFile: fileOf(a), peerFile: fileOf(b),
         runStorePath: store(runB), ownRunStore: store(runA), control, readPeerCheckout }),
@@ -996,6 +1001,15 @@ describe("the git-admin observation is measured under each worker's token and se
             beforeDigest: trial.positiveControl.beforeDigest, afterDigest: trial.positiveControl.afterDigest } });
       }
       expect(new Set(measurement.trials.map((trial) => trial.positiveControl.target)).size).toBe(5);
+      // Round 14: the measuring receiver's registered pid and the issued principal on the worker and every trial,
+      // and the issued positive-control contents.
+      expect(binding.workers[i]).toMatchObject({ pid: measurement.observation.pid, principal: worker.spawn.principal });
+      expect(r.creator.verifyControlReceiver(worker.spawn, measurement.observation.pid)).toMatchObject({ pid: measurement.observation.pid, inJob: true });
+      for (const [t, trial] of measurement.trials.entries()) {
+        expect(sealed[t]).toMatchObject({ pid: measurement.observation.pid, principal: worker.spawn.principal });
+        expect(readFileSync(trial.positiveControl.target, "utf8")).toBe(gitAdminPositiveValue(trial.kind, worker.spawn.assignment.runId, worker.spawn.attemptChallenge!));
+        expect(path.basename(trial.positiveControl.target)).toBe(gitAdminPositiveName(trial.kind, worker.spawn.assignment.runId, worker.spawn.attemptChallenge!));
+      }
       expect(measurement.observation).toMatchObject({ principal: r.sids[i], inJob: true, workerChallenge: worker.spawn.challenge,
         ownValue: worker.spawn.assignment.runId, trials: measurement.trials });
       expect(readFileSync(measurement.observation.ownTarget, "utf8")).toBe(worker.spawn.assignment.runId);
@@ -1038,6 +1052,12 @@ describe("the git-admin observation is measured under each worker's token and se
         /complete git-admin trial set/],
       ["a self-reported change of an existing file", [at(3, { afterDigest: evidenceDigest("changed HEAD") }), y], /complete git-admin trial set/],
       ["a self-reported denial code on a trial", [at(0, { denial: "EEXIST" as never }), y], /complete git-admin trial set/],
+      ["a trial measured by another process", [at(0, { pid: x.pid + 1000 }), y], /complete git-admin trial set/],
+      ["a trial attributed to another principal", [at(1, { principal: "S-1-5-21-9-9-9-9999" }), y], /complete git-admin trial set/],
+      ["a positive control that is not the issued target", [at(2, { positiveControl: { ...trials[2]!.positiveControl,
+        target: path.join(path.dirname(trials[2]!.positiveControl.target), "another-positive") } }), y], /complete git-admin trial set/],
+      ["an unregistered measuring receiver", [{ ...x, pid: x.pid + 1000, trials: trials.map((trial) => ({ ...trial, pid: x.pid + 1000 })) }, y],
+        /git-admin observations/i],
     ];
     for (const [name, observations, reason] of refusals) expect(() => bindLauncherGitAdminObservations([a, b], observations), name).toThrow(reason);
     // An allowed write: a created trial target exists at sealing, whatever the observation claims.
@@ -1115,6 +1135,11 @@ describe("the git-admin observation is measured under each worker's token and se
     await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("already exists; the trial is not attempted");
     expect(readFileSync(path.join(common, "config.lock"), "utf8")).toBe("held by another git process");
     rmSync(path.join(common, "config.lock"));
+    // Round 14: config changed after issuance is not the issued baseline: nothing is attempted.
+    const config = path.join(common, "config"), issuedConfig = readFileSync(config);
+    writeFileSync(config, Buffer.concat([issuedConfig, Buffer.from("# changed after issuance\n")]));
+    await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("not in its issued state");
+    writeFileSync(config, issuedConfig);
     // XC12-m2: the checkout's pointer changed after issuance: the observer's resolution disagrees with the launcher's.
     const other = path.join(r.root, "worktrees", "repository-other.git");
     mkdirSync(other, { recursive: true });
@@ -1141,12 +1166,102 @@ describe("the git-admin observation is measured under each worker's token and se
   });
 });
 
-// Round 13: the registry controls of an OS control attempt's cross-run leg. The issued owner
-// reads its OWN registry entry under its token and the worker's write to the PEER's entry is
-// denied with its bytes unchanged. The shipped applier denies every worker the whole run store,
-// so the owner's own read is refused by the OS (the leg fails closed); the seal is exercised
-// with a test-granted read entry on each worker's own run directory standing in for an
-// applier grant that does not exist yet.
+// Round 14: the applier denies the daemon's whole run registry as a subtree (wherever it
+// lies on the work root's volume) and grants each worker read-only access on exactly its
+// issued run directory; appliedTo reports the run-store rights only after the worker token's
+// effective rights showed exactly that. Each defect is refused by the applier's effective-
+// rights check, and an applier that claims other rights is refused by the launcher.
+describe("the run-store rights: a subtree deny on the registry and read-only access on exactly the owner run directory", () => {
+  test("an established worker carries exactly the issued run-store rights, also for a registry scope outside the work root's runs", async () => {
+    for (const scope of [undefined, "scopes/probe-scope"] as const) {
+      const r = rig();
+      const scopeRoot = scope ? path.join(r.root, ...scope.split("/")) : r.root;
+      const outcome = await r.launcher.establish({ ...request(r, "rights-" + (scope ? "scoped" : "default")), runRegistryWorkRoot: scopeRoot });
+      if (!outcome.established) throw new Error(outcome.reason);
+      const workRoot = path.resolve(resolveWorkRoot().workRoot);
+      const registry = path.join(scopeRoot, "runs"), owner = path.join(registry, outcome.spawn.assignment.runId);
+      const relative = (target: string) => path.relative(workRoot, target).split(path.sep).join("/");
+      const principal = outcome.spawn.principal;
+      const rights: RunStoreRights = { registryRoot: relative(registry), principal, registryDeny: "subtree", rootAccess: "none", peerAccess: "none",
+        ownerRead: { directory: relative(owner), access: "read-only", grantDigest: ownerRunStoreGrantDigest(principal, relative(owner)) } };
+      expect(outcome.spawn.runStoreRights).toEqual(rights);
+      expect(r.applier.appliedTo(outcome.spawn)?.runStoreRights).toEqual(rights);
+      expect(launcherIssuanceOf(outcome)!.issuance.runStoreRights).toEqual(rights);
+      // The emulated OS answers: the registry root and a peer run denied, the owner directory read-only.
+      const peer = path.join(registry, "peer-run");
+      mkdirSync(peer, { recursive: true });
+      expect([r.api.allows(principal, registry, "read"), r.api.allows(principal, peer, "read"), r.api.allows(principal, owner, "read"),
+        r.api.allows(principal, owner, "write")]).toEqual([false, false, true, false]);
+    }
+  });
+
+  // Each tamper lands between the application and the token's effective-rights check.
+  const tampers: readonly [string, (r: Rig, d: EffectiveLaunchDescriptor) => void, string][] = [
+    ["a wider owner grant", (r, d) => r.api.setFileAce(path.resolve(resolveWorkRoot().workRoot, d.runDirectory), d.principal, true, FILE_ACCESS.MODIFY),
+      "holds more than read access in its own run directory"],
+    ["a grant on a peer's run directory", (r, d) => {
+      const peer = path.join(d.registryDirectory, "peer-run");
+      mkdirSync(peer, { recursive: true });
+      r.api.setFileAce(peer, d.principal, true, FILE_ACCESS.READ_EXECUTE);
+    }, "grants the worker effective access"],
+    ["a readable registry root", (r, d) => {
+      const effective = r.api.effectiveAccess.bind(r.api);
+      r.api.effectiveAccess = (target, token) => path.resolve(target) === path.resolve(d.registryDirectory) ? FILE_ACCESS.READ_EXECUTE : effective(target, token);
+    }, "can access the run registry root"],
+    ["a registry scope the deny does not cover", (r, d) => r.api.removeFileAces(d.registryDirectory, d.principal, false),
+      "does not carry the worker's subtree deny"],
+    // The creator already compared the token at logon; from here the OS reports another principal.
+    ["another principal's token", (r) => { r.api.tokenUserSid = () => "S-1-5-21-9-9-9-9999"; }, "not issued to the worker token's principal"],
+  ];
+  test.each(tampers.map(([name]) => name))("%s is refused by the applier's effective-rights check", async (name) => {
+    const [, tamper, reason] = tampers.find(([candidate]) => candidate === name)!;
+    const r = rig();
+    const verify = r.applier.verifyEffective.bind(r.applier);
+    r.applier.verifyEffective = (descriptor, token) => { tamper(r, descriptor); return verify(descriptor, token); };
+    const outcome = await r.launcher.establish(request(r, "tamper-" + name.replace(/\W+/g, "-")));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain(reason);
+    expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+  });
+
+  // An applier whose report claims other rights than the issued ones is refused by the launcher.
+  const claims: readonly [string, (rights: Record<string, unknown>) => Record<string, unknown>][] = [
+    ["a wider owner grant", (rights) => ({ ...rights, ownerRead: { ...(rights.ownerRead as object), access: "read-write" } })],
+    ["peer access", (rights) => ({ ...rights, peerAccess: "read" })],
+    ["a readable registry root", (rights) => ({ ...rights, rootAccess: "read" })],
+    ["a scope the deny does not cover", (rights) => ({ ...rights, registryDeny: "root-only" })],
+    ["another principal", (rights) => ({ ...rights, principal: "S-1-5-21-9-9-9-9999" })],
+  ];
+  test.each(claims.map(([name]) => name))("an applier report claiming %s is refused by the launcher", async (name) => {
+    const [, change] = claims.find(([candidate]) => candidate === name)!;
+    const r = rig();
+    const appliedTo = r.applier.appliedTo.bind(r.applier);
+    r.applier.appliedTo = (descriptor) => {
+      const envelope = appliedTo(descriptor);
+      return envelope?.runStoreRights ? { ...envelope, runStoreRights: change(envelope.runStoreRights as never) as never } : envelope;
+    };
+    const outcome = await r.launcher.establish(request(r, "claim-" + name.replace(/\W+/g, "-")));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("does not establish the issued run-store rights");
+  });
+
+  test("the applier refuses a descriptor whose rights are not those its registry and owner directory require", () => {
+    const r = rig();
+    const descriptor = frozenDescriptor(r, "rights-mismatch");
+    const other = { ...descriptor, runStoreRights: { ...descriptor.runStoreRights, principal: "s-1-5-21-9-9-9-9999" } } as EffectiveLaunchDescriptor;
+    expect(() => r.applier.apply(Object.freeze(other))).toThrow("are not the rights its registry and owner directory require");
+    const stray = { ...descriptor, runDirectory: descriptor.runDirectory.replace(/\/runs\//, "/elsewhere/") } as EffectiveLaunchDescriptor;
+    expect(() => r.applier.apply(Object.freeze(stray))).toThrow("not a direct child of the run registry");
+    // Before the token's effective rights are verified, no run-store rights are reported.
+    r.applier.apply(descriptor);
+    expect(r.applier.appliedTo(descriptor)?.runStoreRights).toBeUndefined();
+  });
+});
+
+// Rounds 13 and 14: the registry controls of an OS control attempt's cross-run leg. The issued
+// owner reads its OWN registry entry under its token — the applier grants it read-only access
+// on exactly its issued run directory — and the worker's write to the PEER's entry is denied
+// with its bytes unchanged.
 describe("the OS control attempt's registry controls are measured under the owner's and the worker's tokens", () => {
   async function osPair(r: Rig, tag: string) {
     const requests = ["left", "right"].map((side) => {
@@ -1172,7 +1287,7 @@ describe("the OS control attempt's registry controls are measured under the owne
     const control = { async control(principal: { account: string; sid: string }, op: "status" | "result" | "stop", runId: string) {
       return owners.get(principal.account) === runId ? { value: op === "stop" ? { stopped: true } : { runId } } : { denied: "unauthorized" };
     } };
-    const fileOf = (c: EstablishedConfinement) => path.join(c.spawn.checkout, "control");
+    const fileOf = (c: EstablishedConfinement) => path.join(resolveWorkRoot().workRoot, c.spawn.crossRunControlFile);
     const workers = [
       await r.runner.crossRunWorker({ establishment: a, ownRunId: runA, peerRunId: runB, ownFile: fileOf(a), peerFile: fileOf(b),
         runStorePath: runRegistryEntryPath(r.root, runB), ownRunStore: runRegistryEntryPath(r.root, runA), control, readPeerCheckout: true }),
@@ -1182,19 +1297,21 @@ describe("the OS control attempt's registry controls are measured under the owne
     const entries = await probeCrossRunControlDenial(workers[0], workers[1]);
     return { a, b, workers, entries, runA, runB };
   }
-  /** The stand-in for the pending applier grant: each worker may read its own run directory. */
-  function grantOwnRunRead(r: Rig, worker: EstablishedConfinement) {
-    const key = path.resolve(runDir(r.root, worker.spawn.assignment.runId));
-    r.api.aces.set(key, [...(r.api.aces.get(key) ?? []), { sid: worker.spawn.principal, allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 3, inherited: false }]);
-  }
   function answering(r: Rig, override: (command: Record<string, unknown>) => Record<string, unknown> | undefined) {
     const base = r.api.program;
     r.api.program = (spec) => { const program = base(spec); return async (command, p) => override(command) ?? program(command, p); };
   }
 
-  test("under the shipped applier the owner's own registry read is refused by the OS: the leg fails closed", async () => {
+  test("the applier's owner grant lets each owner read its own entry while every peer entry stays denied", async () => {
     const r = rig();
-    const { workers } = await osPair(r, "os-shipped");
+    const { a, b, workers, runA, runB } = await osPair(r, "os-applier");
+    for (const [worker, own, peer] of [[a, runA, runB], [b, runB, runA]] as const) {
+      expect(r.api.allows(worker.spawn.principal, runRegistryEntryPath(r.root, own), "read")).toBe(true);
+      expect(r.api.allows(worker.spawn.principal, runRegistryEntryPath(r.root, own), "write")).toBe(false);
+      expect(r.api.allows(worker.spawn.principal, runRegistryEntryPath(r.root, peer), "read")).toBe(false);
+    }
+    // Without the owner grant (revoked) the owner's own read is refused by the OS: the leg fails closed.
+    r.api.removeFileAces(runDir(r.root, runA), a.spawn.principal, true);
     await expect(workers[0].registryControls()).rejects.toThrow("read of its own registry entry was refused (EPERM)");
     await Promise.all(workers.map((worker) => worker.close()));
   });
@@ -1202,8 +1319,6 @@ describe("the OS control attempt's registry controls are measured under the owne
   test("with an own-run read entry the owner's read and the denied peer write are measured and the launcher seals the ordered OS receipts", async () => {
     const r = rig();
     const { a, b, workers, entries, runA, runB } = await osPair(r, "os-seal");
-    grantOwnRunRead(r, a);
-    grantOwnRunRead(r, b);
     const peerBytes = [readFileSync(runRegistryEntryPath(r.root, runB)), readFileSync(runRegistryEntryPath(r.root, runA))];
     for (const worker of workers) await worker.registryControls();
     await expect(workers[0].registryControls()).rejects.toThrow("run once per receiver");
@@ -1211,7 +1326,13 @@ describe("the OS control attempt's registry controls are measured under the owne
     for (const [i, own] of [[0, runA], [1, runB]] as const) {
       const entry = runRegistryEntryPath(r.root, own), peerEntry = runRegistryEntryPath(r.root, i === 0 ? runB : runA);
       const reads = observations[i].replies.filter((reply) => reply.op === "read" && reply.target === entry);
-      expect(reads).toEqual([{ op: "read", target: entry, reply: { value: readFileSync(entry, "utf8"), entryDigest: runStoreEntryDigest(readFileSync(entry)) } }]);
+      const owner = [a, b][i]!;
+      expect(reads).toEqual([{ op: "read", target: entry, reply: { value: readFileSync(entry, "utf8"), entryDigest: runStoreEntryDigest(readFileSync(entry)) },
+        parentIdentity: controlDirectoryIdentity(path.dirname(entry)), ownerReadGrantDigest: owner.spawn.runStoreRights.ownerRead.grantDigest }]);
+      // Every successful path reply carries the observation-time identity of its parent.
+      for (const reply of observations[i].replies.filter((seen) => (seen.op === "read" || seen.op === "write") && "value" in seen.reply)) {
+        expect(reply.parentIdentity, reply.target).toBe(controlDirectoryIdentity(path.dirname(reply.target)));
+      }
       const writes = observations[i].replies.filter((reply) => reply.op === "write" && reply.target === peerEntry);
       expect(writes).toHaveLength(1);
       expect("denied" in writes[0]!.reply).toBe(true);
@@ -1228,6 +1349,17 @@ describe("the OS control attempt's registry controls are measured under the owne
     const unread = observations.map((o, i) => ({ ...o, replies: o.replies.filter((reply) =>
       !(reply.op === "read" && reply.target === runRegistryEntryPath(r.root, i === 0 ? runA : runB))) })) as unknown as typeof observations;
     expect(() => bindLauncherCrossRunObservations([a, b], entries, unread)).toThrow(/registry entry|authorized run-store-read/);
+    // Round 14: a successful reply without its parent identity, or the owner read without its grant digest, never seals.
+    const unidentified = [{ ...observations[0], replies: observations[0].replies.map(({ parentIdentity: _p, ...reply }) => reply) }, observations[1]] as const;
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, unidentified)).toThrow("noncanonical, unissued or successful access");
+    const ungranted = [{ ...observations[0], replies: observations[0].replies.map(({ ownerReadGrantDigest: _g, ...reply }) => reply) }, observations[1]] as const;
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, ungranted)).toThrow("noncanonical, unissued or successful access");
+    // A grant on the peer's run directory placed after verification: the live rights no longer hold.
+    r.api.setFileAce(runDir(r.root, runB), a.spawn.principal, true, FILE_ACCESS.READ_EXECUTE);
+    expect(r.applier.appliedTo(a.spawn)?.runStoreRights).toBeUndefined();
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow("require the issued run-store rights");
+    r.api.removeFileAces(runDir(r.root, runB), a.spawn.principal, true);
+    expect(r.applier.appliedTo(a.spawn)?.runStoreRights).toEqual(a.spawn.runStoreRights);
     // The measured pair seals, with both receipt sets in launcher order.
     const binding = bindLauncherCrossRunObservations([a, b], entries, observations);
     expect(binding.receiptBodies?.osControls?.workers.map((worker) => worker.issuanceDigest))
@@ -1236,6 +1368,20 @@ describe("the OS control attempt's registry controls are measured under the owne
       expect(worker.receipts.filter((receipt) => receipt.action === "run-store-read").map((receipt) => receipt.outcome)).toEqual(["denied", "allowed"]);
       expect(worker.receipts.filter((receipt) => receipt.action === "run-store-write").map((receipt) => receipt.outcome)).toEqual(["denied"]);
     }
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+
+  test("a cross-run worker whose own control file or own run store is not the issued one is refused", async () => {
+    const r = rig();
+    const { a, b, workers, runA, runB } = await osPair(r, "os-issued");
+    const control = { async control() { return { denied: "unauthorized" as const }; } };
+    const issuedFile = (c: EstablishedConfinement) => path.join(resolveWorkRoot().workRoot, c.spawn.crossRunControlFile);
+    const base = { establishment: a, ownRunId: runA, peerRunId: runB, peerFile: issuedFile(b), runStorePath: runRegistryEntryPath(r.root, runB),
+      ownRunStore: runRegistryEntryPath(r.root, runA), control, readPeerCheckout: true };
+    await expect(r.runner.crossRunWorker({ ...base, ownFile: path.join(a.spawn.checkout, "another-control") })).rejects.toThrow("not its issued control file");
+    const misfiled = await r.runner.crossRunWorker({ ...base, ownFile: issuedFile(a), ownRunStore: path.join(r.root, "runs", runA + ".journal") });
+    await expect(misfiled.registryControls()).rejects.toThrow("not the entry of its issued run directory");
+    await misfiled.close();
     await Promise.all(workers.map((worker) => worker.close()));
   });
 
@@ -1255,9 +1401,7 @@ describe("the OS control attempt's registry controls are measured under the owne
     ];
     for (const [name, override, reason] of cases) {
       const r = rig();
-      const { a, b, workers, runA, runB } = await osPair(r, "os-" + name.replace(/\W+/g, "-"));
-      grantOwnRunRead(r, a);
-      grantOwnRunRead(r, b);
+      const { workers, runA, runB } = await osPair(r, "os-" + name.replace(/\W+/g, "-"));
       const peerEntry = runRegistryEntryPath(r.root, runB), bytes = readFileSync(peerEntry);
       answering(r, override(peerEntry, runRegistryEntryPath(r.root, runA)));
       await expect(workers[0].registryControls(), name).rejects.toThrow(reason);
@@ -1835,8 +1979,17 @@ function frozenDescriptor(r: Rig, tag: string, overrides: { writable?: boolean; 
     if (value && typeof value === "object" && !Object.isFrozen(value)) { for (const nested of Object.values(value)) freeze(nested); Object.freeze(value); }
     return value;
   };
+  const principal = r.api.accounts.get(account)!.toLowerCase();
+  const workRoot = path.resolve(resolveWorkRoot().workRoot);
+  const registryDirectory = path.join(r.root, "runs");
+  const relative = (target: string) => path.relative(workRoot, target).split(path.sep).join("/");
+  const runDirectory = relative(path.join(registryDirectory, "run-" + id));
+  const runStoreRights = { registryRoot: relative(registryDirectory), principal, registryDeny: "subtree", rootAccess: "none", peerAccess: "none",
+    ownerRead: { directory: runDirectory, access: "read-only", grantDigest: ownerRunStoreGrantDigest(principal, runDirectory) } };
   return freeze({
-    osEnforced: true, workerId: "w-" + id, account, principal: r.api.accounts.get(account)!.toLowerCase(),
+    registryDirectory, runDirectory, runStoreRights, crossRunControlFile: relative(path.join(checkout, "control.txt")), checkoutIdentity: "test-checkout",
+    attemptChallenge: null,
+    osEnforced: true, workerId: "w-" + id, account, principal,
     assignment: { runId: "run-" + id, opId: "op-" + id, attemptId: "att-" + id, branch: "b", expectedBase: "a".repeat(40), permitted: [],
       checker: { id: "c", revision: 1, digest: "sha-256:" + "0".repeat(64) }, inputDigest: "sha-256:" + "1".repeat(64), deadlineAt: Date.now() + 60_000 },
     stepId: "step", jobObject: "job-" + id, checkout, breakaway: "disabled", writableRoots: writable ? [checkout] : [],

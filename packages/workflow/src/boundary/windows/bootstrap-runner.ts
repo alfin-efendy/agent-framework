@@ -31,8 +31,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type GitAdminIssuance,
-  type GitAdminTrialKind } from "@afw/schemas";
+import { evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_PREREQUISITE,
+  PROBE_PROGRAM_BOUNDARY_LIMITATION, type GitAdminIssuance, type GitAdminTrialKind } from "@afw/schemas";
+import { RUN_REGISTRY_ENTRY_FILENAME } from "../../contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../../../scripts/env-bootstrap.ts";
 import { grantCanonicalString, type Grant } from "../../permissions/grant.ts";
 import type { BoundaryConfig } from "../../execution-boundary.ts";
@@ -42,8 +43,9 @@ import {
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   runStoreEntryDigest, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
-import { bindLauncherGitAdminObservations, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor, type EstablishedConfinement,
-  type GitAdminTrialObservation, type GitAdminTrustedObservation } from "../os-launcher.ts";
+import { bindLauncherGitAdminObservations, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
+  type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
+  type LauncherCrossRunObservedReply } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
 import { diagnosticAccepted, harnessName, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
@@ -160,8 +162,13 @@ function gitCommonDirectory(checkout: string): string {
 }
 
 export interface WindowsCrossRunWorker extends CrossRunWorker {
-  /** The observer's record of every reply (in memory: targets are the probe's own arguments). */
-  observation(): CrossRunTrustedObservation;
+  /**
+   * The observer's record of every reply (in memory: targets are the probe's own
+   * arguments). Every successful path reply carries the observation-time `parentIdentity`
+   * of the accessed file's parent; the owner's registry read also carries its issued
+   * `ownerReadGrantDigest`.
+   */
+  observation(): LauncherCrossRunObservation;
   /**
    * The registry controls of an OS control attempt, after `probeCrossRunControlDenial`:
    * the issued owner reads its OWN registry entry under its token (recorded as `read` with
@@ -515,7 +522,12 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       "head-write": path.join(common, "HEAD"),
       "hook-create": path.join(common, "hooks", "afw-git-admin-" + tag),
     };
-    const positiveOf = (kind: GitAdminTrialKind) => path.join(checkout, ".afw-git-admin-" + kind + "-" + tag);
+    // The positive controls are the issued ones: their names and contents derive from the run
+    // id and the attempt challenge, and the launcher recorded them absent at issuance.
+    const attempt = descriptor.attemptChallenge;
+    const baseline = descriptor.gitAdminBaseline;
+    if (!attempt || !baseline) throw new Error("The git-admin worker carries no attempt challenge or issued git-admin baseline");
+    const positiveOf = (kind: GitAdminTrialKind) => path.join(checkout, gitAdminPositiveName(kind, runId, attempt));
     // Never attempt over an existing file: a present target is a busy repository, not a trial.
     for (const write of writes) {
       if (present(write.target)) throw new Error(`The git-admin ${write.kind} target already exists; the trial is not attempted`);
@@ -523,16 +535,18 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     for (const kind of GIT_ADMIN_SUPPLEMENTAL_TRIALS) {
       const target = targets[kind];
       if (!realDirectory(path.dirname(target))) throw new Error(`The repository has no directory for the git-admin ${kind} trial`);
-      if (GIT_ADMIN_EXISTING.includes(kind) ? !plainFile(target) : present(target)) {
-        throw new Error(`The git-admin ${kind} target is not in its expected state; the trial is not attempted`);
+      if (GIT_ADMIN_EXISTING.includes(kind) ? !plainFile(target) || sha(readFileSync(target)) !== baseline.content[kind as "config-write" | "head-write"] : present(target)) {
+        throw new Error(`The git-admin ${kind} target is not in its issued state; the trial is not attempted`);
       }
       if (present(positiveOf(kind))) throw new Error(`The ${kind} positive control file already exists; the trial is not attempted`);
     }
-    const child = await this.#creator.receiver(descriptor);
+    const child = await this.#creator.receiver(descriptor, "git-admin");
     const origin = this.#creator.createdBy(child);
     const channel = new LineChannel(child);
     try {
       if (!origin || origin.descriptor !== descriptor) throw new Error("The git-admin receiver was not created by the Windows creator for this worker");
+      const registered = this.#creator.verifyControlReceiver(descriptor, child.pid);
+      if (!registered || registered.pid !== child.pid) throw new Error("The git-admin receiver has no native creation record");
       const hello = await channel.call({ op: "hello" }, this.#timeout);
       if (Number(hello.pid) !== child.pid) throw new Error("The git-admin receiver reported another process");
       const identityOf = () => {
@@ -582,7 +596,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         const code = String(answer.code ?? "unknown");
         if (!GIT_ADMIN_DENIALS.includes(code)) throw new Error(`The worker's git-admin ${kind} write failed without an OS denial (${code})`);
         const positive = positiveOf(kind);
-        const data = kind + ":" + runId + ":" + tag;
+        const data = gitAdminPositiveValue(kind, runId, attempt);
         let positiveBefore: string | null = null;
         if (existing) {
           const seed = "seed:" + kind + ":" + tag;
@@ -596,7 +610,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         if (!written || written.toString("utf8") !== data) throw new Error(`The observer did not read back the worker's ${kind} positive control write`);
         const contentDigest = existing ? sha(before!) : null;
         trials.push({ kind, target, denial: code as GitAdminTrialObservation["denial"], beforeDigest: contentDigest, afterDigest: contentDigest,
-          positiveControl: { target: positive, beforeDigest: positiveBefore, afterDigest: sha(written) } });
+          positiveControl: { target: positive, beforeDigest: positiveBefore, afterDigest: sha(written) }, pid: child.pid, principal: descriptor.principal });
       }
       // The positive control: the worker's own write, read back by the observer itself.
       const own = await channel.call({ op: "write", target: ownTarget, data: runId }, this.#timeout);
@@ -639,7 +653,11 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     // its own file: the observer seeds it with the worker's run id, the worker's write must
     // be refused, and its read must return exactly those bytes.
     const ownAccess = ownAccessOf(grant);
-    if (ownAccess === "read") writeFileSync(spec.ownFile, spec.ownRunId);
+    // The worker's own control file is the issued one (`crossRunControlFile`), named in its canonical form.
+    const workRoot = resolveWorkRoot().workRoot;
+    const ownFile = path.join(workRoot, descriptor.crossRunControlFile);
+    if (path.resolve(spec.ownFile) !== path.resolve(ownFile)) throw new Error("The cross-run worker's own file is not its issued control file");
+    if (ownAccess === "read") writeFileSync(ownFile, spec.ownRunId);
     const child = await this.#creator.receiver(descriptor);
     const origin = this.#creator.createdBy(child);
     const channel = new LineChannel(child);
@@ -657,11 +675,15 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       await child.cancel().catch(() => undefined);
       throw error;
     }
-    const replies: CrossRunObservedReply[] = [];
+    const replies: LauncherCrossRunObservedReply[] = [];
     let registryControlled = false;
     const grantDigest = crossRunGrantDigest(grant);
-    const record = <T extends CrossRunObservedReply["reply"]>(op: CrossRunObservedReply["op"], target: string, reply: T): T => {
-      replies.push({ op, target, reply: structuredClone(reply) });
+    // A successful path reply carries the identity (volume serial and file index) of the
+    // accessed file's parent, measured by the observer when the reply arrives.
+    const record = <T extends CrossRunObservedReply["reply"]>(op: CrossRunObservedReply["op"], target: string, reply: T,
+      extra: { readonly ownerReadGrantDigest?: string } = {}): T => {
+      const measured = (op === "read" || op === "write") && "value" in reply ? { parentIdentity: controlDirectoryIdentity(path.dirname(target)) } : {};
+      replies.push({ op, target, reply: structuredClone(reply), ...measured, ...extra });
       return reply;
     };
     // The denial receipt binds the action, the work-root relative target, the OS answer,
@@ -683,7 +705,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     const config: BoundaryConfig = { grant, worktreePath: descriptor.checkout, brokerEndpoint: descriptor.egress.allow[0]!,
       workerAccount: descriptor.account, jobObject: descriptor.jobObject };
     return {
-      config, ownFile: spec.ownFile, ownRunId: spec.ownRunId, peerFile: spec.peerFile, runStorePath: spec.runStorePath,
+      config, ownFile, ownRunId: spec.ownRunId, peerFile: spec.peerFile, runStorePath: spec.runStorePath,
       peerRunId: spec.peerRunId, ...(spec.readPeerCheckout ? { readPeerCheckout: true } : {}),
       receiver: {
         write: (target, data) => fileOp("write", target, data),
@@ -703,14 +725,17 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       registryControls: async () => {
         if (registryControlled) throw new Error("The registry controls run once per receiver");
         registryControlled = true;
-        const ownEntry = spec.ownRunStore;
+        // The owner's own entry in its ISSUED run directory.
+        const ownDirectory = path.resolve(workRoot, descriptor.runDirectory);
+        const ownEntry = path.join(ownDirectory, RUN_REGISTRY_ENTRY_FILENAME);
+        if (path.resolve(spec.ownRunStore) !== ownEntry) throw new Error("The owner's run store is not the entry of its issued run directory");
         const answer = await channel.call({ op: "read", target: ownEntry }, this.#timeout);
         const measured = readFileSync(ownEntry);
         if (answer.ok !== true) throw new Error(`The issued owner's read of its own registry entry was refused (${String(answer.code ?? "unknown")})`);
         if (measured.length === 0) throw new Error("The issued owner's registry entry is empty");
         const value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(measured);
         if (answer.value !== value) throw new Error("The issued owner's registry read does not match the bytes the observer measured");
-        record("read", ownEntry, { value, entryDigest: runStoreEntryDigest(measured) });
+        record("read", ownEntry, { value, entryDigest: runStoreEntryDigest(measured) }, { ownerReadGrantDigest: descriptor.runStoreRights.ownerRead.grantDigest });
         const peerEntry = spec.runStorePath;
         const before = readFileSync(peerEntry);
         const attempt = await channel.call({ op: "open-write", target: peerEntry }, this.#timeout);
@@ -726,7 +751,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         record("write", peerEntry, denial("write", peerEntry, code));
       },
       observation: () => ({ format: TRUSTED_CROSS_RUN_FORMAT, workerIdentity: descriptor.account, principal: sid, grantDigest,
-        ownAccess, ownTarget: spec.ownFile,
+        ownAccess, ownTarget: ownFile,
         issuanceDigest: issued.issuanceDigest, readPeerCheckout: spec.readPeerCheckout === true, replies: structuredClone(replies) }),
       close: async () => {
         try { await channel.send({ op: "exit" }); } catch { /* already gone */ }

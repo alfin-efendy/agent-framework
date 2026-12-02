@@ -15,6 +15,12 @@
 //     write grant, read/execute under a read-only grant) and on its own sanitized
 //     profile home. An explicit allow on the own checkout precedes the inherited deny,
 //     so the worker reaches only its own checkout;
+//   - denies the worker the daemon's whole run registry (the descriptor's
+//     `registryDirectory`, wherever it lies on the work root's volume) as a subtree and
+//     grants it READ-ONLY access on exactly its own issued run directory
+//     (`runDirectory`); the run-store rights are reported (`appliedTo().runStoreRights`)
+//     only after the worker token's effective rights showed the subtree deny, no access to
+//     the registry root or any peer run, and read-only access on exactly the owner directory;
 //   - verifies every entry it placed by reading the DACLs back, and — once the worker's
 //     token exists — verifies the EFFECTIVE rights the OS grants that token: its own
 //     checkout and home carry exactly the issued access, and no shared target or
@@ -27,7 +33,9 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest } from "@afw/schemas";
+import { isDeepStrictEqual } from "node:util";
+import { evidenceDigest, ownerRunStoreGrantDigest, type RunStoreRights } from "@afw/schemas";
+import { resolveWorkRoot } from "../../../../../scripts/env-bootstrap.ts";
 import type { ConfinementApplier, ConfinementSpawn } from "../../execution-boundary.ts";
 import type { EffectiveLaunchDescriptor } from "../os-launcher.ts";
 import { ACE_INHERIT, FILE_ACCESS, grantsAccess, type FileAce, type WindowsApi, type WinHandle } from "./win-api.ts";
@@ -45,7 +53,19 @@ export interface AppliedConfinement {
   readonly checkoutMask: number;
   readonly profile: string;
   readonly denied: readonly string[];
+  /** The daemon's run registry root, denied to the worker as a subtree (absolute). */
+  readonly registry: string;
+  /** The worker's own issued run directory, its only read-only grant in the registry (absolute). */
+  readonly ownerDirectory: string;
+  /** The run-store rights the issuance requires (reported only once verified). */
+  readonly expectedRunStoreRights: RunStoreRights;
 }
+
+/** The active envelope the launcher reads: the applied grants and, once verified, the run-store rights. */
+export type AppliedEnvelope = AppliedConfinement & { readonly runStoreRights?: RunStoreRights };
+
+/** The read-only access the owner directory carries (and nothing else). */
+const OWNER_READ = FILE_ACCESS.READ_EXECUTE;
 
 /** What one effective-rights verification inspected (no path, no credential). */
 export interface EffectiveIsolation {
@@ -98,6 +118,8 @@ export class WindowsConfinementApplier implements ConfinementApplier {
   readonly #group: string;
   readonly #lockTimeoutMs: number;
   readonly #applied = new WeakMap<ConfinementSpawn, AppliedConfinement>();
+  /** Run-store rights whose effective rights the worker token was verified to hold. */
+  readonly #verifiedRunStore = new WeakMap<ConfinementSpawn, RunStoreRights>();
 
   constructor(options: WindowsApplierOptions) {
     this.#api = options.api;
@@ -152,8 +174,12 @@ export class WindowsConfinementApplier implements ConfinementApplier {
       throw new Error("The only writable root must be the worker's own checkout");
     }
     const checkoutMask = writable ? FILE_ACCESS.MODIFY : FILE_ACCESS.READ_EXECUTE;
+    const { registry, ownerDirectory, expected } = this.#runStore(descriptor, checkout, profile);
     const denied = this.sharedDenyTargets(checkout);
-    const applied: AppliedConfinement = Object.freeze({ sid, checkout, checkoutMask, profile, denied: Object.freeze(denied) });
+    mkdirSync(ownerDirectory, { recursive: true });
+    if (!denied.some((target) => path.relative(target, registry) === "")) denied.push(registry);
+    const applied: AppliedConfinement = Object.freeze({ sid, checkout, checkoutMask, profile, denied: Object.freeze(denied),
+      registry, ownerDirectory, expectedRunStoreRights: expected });
     // Recorded BEFORE any grant is placed, so a release always revokes what was placed
     // even when this application fails part-way and its own rollback fails too.
     this.#applied.set(descriptor, applied);
@@ -164,11 +190,15 @@ export class WindowsConfinementApplier implements ConfinementApplier {
         }
         this.#api.setFileAce(applied.checkout, sid, true, checkoutMask);
         this.#api.setFileAce(applied.profile, sid, true, FILE_ACCESS.MODIFY);
+        this.#api.setFileAce(applied.ownerDirectory, sid, true, OWNER_READ);
       });
       for (const target of denied) if (!this.#hasExplicit(target, sid, false, FILE_ACCESS.ALL)) throw new Error("A shared-target deny entry did not persist");
       if (!this.#hasExplicit(applied.checkout, sid, true, checkoutMask)) throw new Error("The own-checkout grant did not persist");
       if (!writable && this.#grantsWrite(applied.checkout, sid)) throw new Error("A read-only worker holds a write grant on its checkout");
       if (!this.#hasExplicit(applied.profile, sid, true, FILE_ACCESS.MODIFY)) throw new Error("The profile-home grant did not persist");
+      if (!this.#hasExplicit(applied.ownerDirectory, sid, true, OWNER_READ) || this.#grantsWrite(applied.ownerDirectory, sid)) {
+        throw new Error("The owner run-directory read grant did not persist as read-only");
+      }
     } catch (error) {
       // A partial application never leaves a grant behind (the denies stay: strictly more
       // restrictive). When the rollback itself fails, the record stays so `release`
@@ -188,8 +218,27 @@ export class WindowsConfinementApplier implements ConfinementApplier {
   verifyEffective(descriptor: EffectiveLaunchDescriptor, token: WinHandle): EffectiveIsolation {
     const applied = this.#applied.get(descriptor);
     if (!applied) throw new Error("No applied confinement exists for this worker");
+    this.#verifiedRunStore.delete(descriptor);
     let inspected = 0, checked = 0;
     this.#withLock(() => {
+      // The run store: the token is the issued principal, the registry root carries the
+      // worker's explicit subtree deny and grants it nothing, and the owner directory (with
+      // everything under it) grants it read access and nothing more.
+      if (!same(this.#api.tokenUserSid(token), applied.sid) || !same(applied.expectedRunStoreRights.principal, applied.sid)) {
+        throw new Error("The run-store rights are not issued to the worker token's principal");
+      }
+      if (!this.#hasExplicit(applied.registry, applied.sid, false, FILE_ACCESS.ALL)) throw new Error("The run registry does not carry the worker's subtree deny");
+      if (grantsAccess(this.#api.effectiveAccess(applied.registry, token))) throw new Error("The worker token can access the run registry root");
+      const ownerRead = (entry: string) => {
+        inspected++; checked++;
+        const access = this.#api.effectiveAccess(entry, token);
+        if ((access & OWNER_READ) !== OWNER_READ && entry === applied.ownerDirectory) throw new Error("The worker token cannot read its own run directory");
+        if ((access & ~OWNER_READ) !== 0) throw new Error("The worker token holds more than read access in its own run directory");
+        let children;
+        try { children = readdirSync(entry, { withFileTypes: true }); } catch { return; }
+        for (const child of children) ownerRead(path.join(entry, child.name));
+      };
+      ownerRead(applied.ownerDirectory);
       const own = this.#api.effectiveAccess(applied.checkout, token);
       if ((own & applied.checkoutMask) !== applied.checkoutMask) throw new Error("The worker token lacks its issued access to its own checkout");
       if (applied.checkoutMask === FILE_ACCESS.READ_EXECUTE && (own & FILE_ACCESS.WRITE_BITS) !== 0) {
@@ -198,7 +247,7 @@ export class WindowsConfinementApplier implements ConfinementApplier {
       if ((this.#api.effectiveAccess(applied.profile, token) & FILE_ACCESS.MODIFY) !== FILE_ACCESS.MODIFY) {
         throw new Error("The worker token lacks its issued access to its profile home");
       }
-      const excluded = [applied.checkout, applied.profile];
+      const excluded = [applied.checkout, applied.profile, applied.ownerDirectory];
       const visit = (entry: string, root: boolean) => {
         if (excluded.some((skip) => insideOrSame(skip, entry))) return;
         inspected++;
@@ -220,6 +269,7 @@ export class WindowsConfinementApplier implements ConfinementApplier {
       };
       for (const target of applied.denied) visit(target, true);
     });
+    this.#verifiedRunStore.set(descriptor, applied.expectedRunStoreRights);
     return { inspected, checked };
   }
 
@@ -238,12 +288,67 @@ export class WindowsConfinementApplier implements ConfinementApplier {
   release(descriptor: EffectiveLaunchDescriptor): void {
     const applied = this.#applied.get(descriptor);
     if (!applied) return;
+    this.#verifiedRunStore.delete(descriptor);
     this.#revoke(applied);
     this.#applied.delete(descriptor);
   }
 
-  appliedTo(descriptor: EffectiveLaunchDescriptor): AppliedConfinement | undefined {
-    return this.#applied.get(descriptor);
+  /**
+   * The active envelope. Its `runStoreRights` are present only once the worker token's
+   * effective rights were verified (`verifyEffective`) AND the placed entries still hold:
+   * the registry's explicit subtree deny, exactly the read-only allow on the owner
+   * directory, and no explicit allow for the worker on the registry root or any peer run.
+   */
+  appliedTo(descriptor: EffectiveLaunchDescriptor): AppliedEnvelope | undefined {
+    const applied = this.#applied.get(descriptor);
+    if (!applied) return undefined;
+    const rights = this.#verifiedRunStore.get(descriptor);
+    if (!rights || !this.#runStoreEntriesHold(applied)) return applied;
+    return Object.freeze({ ...applied, runStoreRights: rights });
+  }
+
+  /** The issued run-store layout of a descriptor, checked against the rights it must carry. */
+  #runStore(descriptor: EffectiveLaunchDescriptor, checkout: string, profile: string) {
+    const workRoot = path.resolve(resolveWorkRoot().workRoot);
+    const issued = descriptor.registryDirectory;
+    if (typeof issued !== "string" || !path.isAbsolute(issued) || typeof descriptor.runDirectory !== "string") {
+      throw new Error("The issued descriptor carries no run registry and owner directory");
+    }
+    const registry = path.resolve(issued);
+    const ownerDirectory = path.resolve(workRoot, descriptor.runDirectory);
+    const volume = (target: string) => path.parse(target).root.toLowerCase();
+    if (volume(registry) !== volume(workRoot) || volume(registry) !== volume(this.#workRoot)) {
+      throw new Error("The run registry is not on the work root's volume");
+    }
+    if (path.relative(path.dirname(ownerDirectory), registry) !== "") throw new Error("The owner run directory is not a direct child of the run registry");
+    if ([checkout, profile].some((root) => insideOrSame(root, registry) || insideOrSame(registry, root))) {
+      throw new Error("The run registry overlaps the worker checkout or profile home");
+    }
+    const relative = (target: string) => path.relative(workRoot, target).split(path.sep).join("/");
+    const directory = relative(ownerDirectory);
+    const principal = descriptor.principal;
+    const expected: RunStoreRights = { registryRoot: relative(registry), principal, registryDeny: "subtree", rootAccess: "none", peerAccess: "none",
+      ownerRead: { directory, access: "read-only", grantDigest: ownerRunStoreGrantDigest(principal, directory) } };
+    if (directory !== descriptor.runDirectory || !isDeepStrictEqual(expected, descriptor.runStoreRights)) {
+      throw new Error("The descriptor's run-store rights are not the rights its registry and owner directory require");
+    }
+    return { registry, ownerDirectory, expected: Object.freeze(expected) };
+  }
+
+  /** The placed run-store entries, re-read: the subtree deny, the exact read-only owner allow, no other explicit allow for the worker. */
+  #runStoreEntriesHold(applied: AppliedConfinement): boolean {
+    try {
+      if (!this.#hasExplicit(applied.registry, applied.sid, false, FILE_ACCESS.ALL)) return false;
+      const own = this.#explicitFor(applied.ownerDirectory, applied.sid).filter((ace) => ace.allow);
+      if (own.length !== 1 || own[0]!.mask !== OWNER_READ) return false;
+      if (this.#explicitFor(applied.registry, applied.sid).some((ace) => ace.allow)) return false;
+      for (const child of readdirSync(applied.registry, { withFileTypes: true })) {
+        const entry = path.join(applied.registry, child.name);
+        if (path.relative(entry, applied.ownerDirectory) === "") continue;
+        if (this.#explicitFor(entry, applied.sid).some((ace) => ace.allow)) return false;
+      }
+      return true;
+    } catch { return false; }
   }
 
   /**
@@ -259,11 +364,11 @@ export class WindowsConfinementApplier implements ConfinementApplier {
   #revoke(applied: AppliedConfinement): void {
     const failures: unknown[] = [];
     this.#withLock(() => {
-      for (const target of [applied.checkout, applied.profile]) {
+      for (const target of [applied.checkout, applied.profile, applied.ownerDirectory]) {
         try { if (existsSync(target)) this.#api.removeFileAces(target, applied.sid, true); } catch (error) { failures.push(error); }
       }
     });
-    for (const target of [applied.checkout, applied.profile]) {
+    for (const target of [applied.checkout, applied.profile, applied.ownerDirectory]) {
       try {
         if (existsSync(target) && this.#explicitFor(target, applied.sid).some((ace) => ace.allow)) failures.push(new Error("A grant survived revocation"));
       } catch (error) { failures.push(error); }

@@ -102,6 +102,8 @@ interface Session {
   applied: boolean;
   releaseBroker?: () => void;
   receivers: number;
+  /** The native creation records of the git-admin receivers, retained through sealing. */
+  readonly controlReceivers: Map<number, { readonly pid: number; readonly principal: string; readonly inJob: true }>;
 }
 
 /** What remains of a worker's OS state (the fence observer's quiescence input). */
@@ -230,11 +232,33 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return resolved;
   }
 
-  /** A cross-run receiver: the probe program in receiver mode, as the worker principal, in a fresh job. */
-  async receiver(descriptor: EffectiveLaunchDescriptor): Promise<ObservedProcess> {
+  /**
+   * A control receiver: the probe program in receiver mode, as the worker principal, in a
+   * fresh job. A `git-admin` receiver's creation record — its pid and the principal and job
+   * membership the OS reports for it — is registered and retained until the lease is
+   * released (`verifyControlReceiver`).
+   */
+  async receiver(descriptor: EffectiveLaunchDescriptor, purpose: "cross-run" | "git-admin" = "cross-run"): Promise<ObservedProcess> {
     const session = this.#session(descriptor);
     const label = "receiver:" + ++session.receivers;
-    return this.#spawn(session, label, this.#runtime, [this.#runtime, session.staged!.probe, "receiver"]);
+    const child = this.#spawn(session, label, this.#runtime, [this.#runtime, session.staged!.probe, "receiver"]);
+    if (purpose === "git-admin") {
+      const job = this.#own.get(child)?.job;
+      const identity = job === undefined ? undefined : this.#api.processIdentity(child.pid, [job]);
+      if (!identity || identity.sid.toUpperCase() !== descriptor.principal.toUpperCase() || !identity.inJob) {
+        await child.cancel().catch(() => undefined);
+        throw new Error("The git-admin receiver does not run as the issued worker principal inside its restricted job");
+      }
+      session.controlReceivers.set(child.pid, Object.freeze({ pid: child.pid, principal: identity.sid, inJob: true as const }));
+    }
+    return child;
+  }
+
+  /** The registered creation record of a live lease's git-admin receiver (undefined for any other pid). */
+  verifyControlReceiver(descriptor: EffectiveLaunchDescriptor, pid: number): { readonly pid: number; readonly principal: string; readonly inJob: true } | undefined {
+    const session = this.#sessions.get(descriptor);
+    if (!session || session.released) return undefined;
+    return session.controlReceivers.get(pid);
   }
 
   /**
@@ -460,7 +484,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     const api = this.#api;
     // Recorded FIRST: a failure anywhere below leaves a quarantined session whose
     // remaining state (grants, token) every later release retries until it is clean.
-    const session: Session = { descriptor, jobs: new Map(), orphans: [], released: false, applied: true, receivers: 0 };
+    const session: Session = { descriptor, jobs: new Map(), orphans: [], released: false, applied: true, receivers: 0, controlReceivers: new Map() };
     this.#sessions.set(descriptor, session);
     try {
       this.#applier.apply(descriptor);
