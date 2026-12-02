@@ -35,12 +35,12 @@ const REPO_ROOT = repoRoot();
 // runs a full `afw build --check` of the real plugin). Both outgrow bun's default
 // 5000 ms per-test budget, and hosted CI runs the suite without a `--timeout`
 // flag, so each declares its own. Measured on fresh clean checkouts with
-// regenerated roots (Windows runner): the aggregate took 13.0 to 15.3 s, the
-// repository-mode build-drift test 0.6 s warm and 4.1 s on the first run after
-// the build. Each budget is more than three times the slowest observed run of
-// its test (and of the whole 66-test file, 21.3 s at most); the assertions are
-// unchanged.
-const REPOSITORY_AGGREGATE_TIMEOUT_MS = 90_000;
+// regenerated roots: on the Windows runner the aggregate took 12.3 to 19.0 s (alone
+// and inside the full tier-1 run), on Linux (WSL2, ext4) 19.9 s alone and 30.1 s
+// under concurrent load; the repository-mode build-drift test took 0.3 to 4.1 s
+// alone and up to 6.2 s inside the full Windows tier-1 run. Each budget is more than
+// three times the slowest observed run of its test; the assertions are unchanged.
+const REPOSITORY_AGGREGATE_TIMEOUT_MS = 120_000;
 const REPOSITORY_BUILD_TIMEOUT_MS = 30_000;
 
 /** The validated external work root (off the system drive, outside the repo). */

@@ -80,7 +80,7 @@ const REQUIRED_FILES = [
 const REQUIRED_SCRIPT_COMMANDS: Record<string, string> = {
   typecheck: "tsc --noEmit",
   "ci:tier0": "bun packages/checks/src/cli.ts all",
-  "ci:tier1": "bun test packages servers plugins tests/conformance",
+  "ci:tier1": "bun test packages servers plugins tests/conformance tests/gate tests/replay",
   gate: "bun run scripts/gate.ts",
   "gate:install": "bun run tests/acceptance/run.ts --only G-A",
   "gate:cross-driver": "bun run tests/acceptance/run.ts --only G-B",
@@ -88,6 +88,9 @@ const REQUIRED_SCRIPT_COMMANDS: Record<string, string> = {
   "gate:authority": "bun run tests/acceptance/run.ts --only G-D",
   "gate:replay": "bun run tests/acceptance/run.ts --only G-E",
   "gate:loader": "bun test tests/conformance/loader",
+  "gate:fixtures": "bun run tests/conformance/runtime/run.ts",
+  "gate:probes": "bun run tests/acceptance/run.ts --only GATE-2",
+  "gate:cross-harness": "bun run tests/acceptance/run.ts --only GATE-3",
   acceptance: "bun run tests/acceptance/run.ts",
   "probe:capabilities": "bun run tests/acceptance/probe-capabilities.ts",
   "probe:codex": "bun run tests/acceptance/probe-codex.ts",
@@ -203,6 +206,17 @@ function collectSteps(jobs: Record<string, any>): { stepRuns: string[]; uses: st
   return { stepRuns, uses };
 }
 
+/**
+ * Whether a step body runs the authenticated acceptance suite or the exit gate itself:
+ * `bun run acceptance` or `bun run gate`, with or without arguments. A script whose
+ * name only STARTS with those words — the offline `bun run gate:fixtures` GATE-1 step
+ * hosted CI runs — is a different script, so neither a `:` nor a word character may
+ * follow the name.
+ */
+function runsAuthenticatedGate(runText: string): boolean {
+  return /\bbun run (?:acceptance|gate)(?![\w:-])/.test(runText);
+}
+
 function onTriggers(doc: any): Record<string, any> {
   // The `yaml` parser keeps `on` as a string key under the core schema, but guard
   // for a YAML-1.1 boolean-true coercion too.
@@ -244,7 +258,7 @@ function checkCiWorkflow(raw: string, doc: any): string[] {
   if (!/claude plugin validate/.test(runText)) {
     f.push("ci.yml: no offline manifest-validator invocation (`claude plugin validate`) in an executable step");
   }
-  if (/\bbun run acceptance\b/.test(runText) || /\bbun run gate\b/.test(runText)) {
+  if (runsAuthenticatedGate(runText)) {
     f.push("ci.yml: must not run the authenticated acceptance/gate in hosted CI");
   }
 
@@ -280,7 +294,7 @@ function checkNightlyWorkflow(raw: string, doc: any): string[] {
   const { stepRuns, uses } = collectSteps(jobs);
   const runText = stepRuns.join("\n");
 
-  if (!/\bbun run gate\b/.test(runText) && !/\bbun run acceptance\b/.test(runText)) {
+  if (!runsAuthenticatedGate(runText)) {
     f.push("nightly.yml: does not run the real-harness acceptance/gate");
   }
   const capSteps = stepRuns.filter((r) => /\bprobe:capabilities\b/.test(r));
@@ -355,6 +369,19 @@ function selfTest(goodCi: string, goodCiDoc: any, goodNightly: string, goodNight
       aggregate: { needs: ["gate"], steps: [] },
     },
   })));
+  // The authenticated gate in hosted CI: a literal `bun run gate` step (bare, or with
+  // arguments) and `bun run acceptance` are rejected; the offline `bun run gate:fixtures`
+  // GATE-1 step is a different script and is accepted.
+  const ciWith = (run: string) => checkCiWorkflow("", {
+    jobs: {
+      gate: { strategy: { matrix: { os: ["windows-latest", "ubuntu-latest"] } }, steps: [{ run: "bun ci\nbun run ci:tier0\nclaude plugin validate x" }, { run }] },
+      aggregate: { needs: ["gate"], steps: [] },
+    },
+  });
+  f.push(...expectFail("ci-authenticated-gate", ciWith("bun run gate")));
+  f.push(...expectFail("ci-authenticated-gate-with-args", ciWith("bun run gate --linux-evidence evidence.json")));
+  f.push(...expectFail("ci-authenticated-acceptance", ciWith("bun run acceptance")));
+  f.push(...expectPass("ci-offline-gate-fixtures(good)", ciWith("bun run gate:fixtures --evidence-out evidence.json")));
 
   // Nightly workflow: the real file passes; crafted defects are rejected.
   f.push(...expectPass("nightly(good)", checkNightlyWorkflow(goodNightly, goodNightlyDoc)));
@@ -363,6 +390,10 @@ function selfTest(goodCi: string, goodCiDoc: any, goodNightly: string, goodNight
   })));
   f.push(...expectFail("nightly-no-gate", checkNightlyWorkflow("", {
     jobs: { acceptance: { "runs-on": ["self-hosted"], steps: [{ run: "bun run probe:capabilities" }, { run: "bun run probe:codex" }] } },
+  })));
+  // The offline GATE-1 step alone is not the real-harness gate.
+  f.push(...expectFail("nightly-fixtures-only", checkNightlyWorkflow("", {
+    jobs: { acceptance: { "runs-on": ["self-hosted"], steps: [{ run: "bun run probe:capabilities" }, { run: "bun run probe:codex" }, { run: "bun run gate:fixtures" }] } },
   })));
 
   return f;

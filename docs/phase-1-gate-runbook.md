@@ -1,0 +1,197 @@
+# Phase 1 — exit-gate runbook
+
+How the Phase-1 exit gate is run on the designated Windows runner, what each command
+proves, where its evidence lands and what the operator must provision before a gate leg
+can pass. The authoritative rules are the Phase-1 specification (sections 12, 14, 15 and
+16) and the Waves 6–7 plan; this page is the operator's view of them. Nothing here
+relaxes a rule: a leg passes on real evidence, or it is withheld (`unsupported`) on a
+named provisioning item, or it fails.
+
+## Commands
+
+| Command | What it runs | Exit codes |
+|---|---|---|
+| `bun run gate:fixtures --evidence-out <file>` | GATE-1: the 49-row fixture table on this host, revision-bound evidence written outside the repository | 0 pass · 1 a row failed · 2 refused (dirty tree, wrong revision) |
+| `bun run gate:loader` | the loader conformance against the installed hosts (Claude Code, OpenCode, Codex and the Phase-1 hosts), each through a validated scratch environment | the test runner's code |
+| `bun run gate:probes` | GATE-2 alone (`run.ts --only GATE-2`) | 0 pass · 1 fail · 3 withheld · 2 structural |
+| `bun run gate:cross-harness` | GATE-3 alone (`run.ts --only GATE-3`); it first runs the GATE-2 engine for the summary GATE-3 selects its routes from | 0 pass · 1 fail · 3 withheld · 2 structural |
+| `bun run gate --linux-evidence <file>` | the Phase-1 exit gate, pass 1: GATE-1, GATE-2 and GATE-3, then the unsigned candidate | see the exit matrix below |
+| `bun run gate --finalize <candidate> --review <receipt>` | pass 2: re-verify the candidate and consume the review receipt; re-runs no gate | see the exit matrix below |
+| `bun run gate --phase 0` | the Phase-0 architecture-proof gate (G-A…G-E), unchanged | the Phase-0 codes |
+
+Every Phase-1 command binds a **clean checkout at HEAD**: a dirty tree is refused with
+exit 2 before anything runs. All state lands under `AFW_WORK_ROOT`; reports print
+`<AFW_WORK_ROOT>`, never the physical path.
+
+Exit matrix of `bun run gate` (Phase 1):
+
+| Condition | Exit | Output |
+|---|---|---|
+| Usage error or structural fault (a missing or duplicate gate result, regressed CI wiring, a candidate that does not validate, a moved HEAD) | 2 | nothing written |
+| A gate failed, or a supplied review is rejected | 1 | unsigned candidate |
+| All three gates pass on pass 1 (awaiting the review) | 1 | unsigned candidate |
+| No failure, a leg withheld on a named prerequisite | 3 | unsigned candidate; with an accepted review, finalize writes `gate-report.json` with `aggregateUnsupported: true` |
+| No failure, finalize finds no third-family reviewer (`review.third-family-unavailable`) | 3 | the candidate stays unsigned |
+| All three pass and the review is accepted (finalize) | 0 | `gate-report.json` with `aggregateUnsupported: false` |
+
+## The composition
+
+`tests/acceptance/lib/phase1-wiring.ts` composes the gate for one clean revision; the
+acceptance runner's Phase-1 registry (`tests/acceptance/run.ts`) is the only way to reach
+the GATE-2 and GATE-3 assemblers (`tests/acceptance/gates/gate-2-probes.ts`,
+`tests/acceptance/gates/gate-3-cross-harness.ts`), and both refuse any composition the
+wiring did not mint.
+
+- **One launcher.** `createWindowsBoundary()` builds the real Windows confinement backends
+  once; its launcher is the only launcher every production transport, the ACP peers, the
+  probe sessions and the gate legs open through, and its broker principal resolver serves
+  every daemon. The `afw daemon` entry composes the same boundary for the detached
+  supervisor.
+- **One provisioning snapshot.** The Windows `os.*` detection (the same detector
+  `scripts/provision-check.ts` uses) is merged with the harness detection and bound with
+  the operator declaration ONCE per revision; GATE-2, GATE-3, candidate assembly and
+  finalize all verify against that single snapshot. Finalize runs in its own process and
+  captures again, so it must run under the same provisioning and consent as pass 1, or it
+  is refused as structural.
+- **Scratch scenes only.** Every GATE-3 daemon runs in a scratch scene repository under
+  `<AFW_WORK_ROOT>/suites/gate-3/<revision>/scenes/`; a request without one, or one that
+  points anywhere else (the project repository included), is refused.
+- **Trusted inputs.** The route inventory comes from the shipped route tables, the runner
+  tuple from the committed pins at the revision, the launch bindings from the launcher's
+  durable issuance records, the producer commits from git plus the committed attestation,
+  and the review verification from the runtime's own journal.
+
+## Evidence and candidate layout
+
+Under `<AFW_WORK_ROOT>/suites/`:
+
+| Path | Content |
+|---|---|
+| `gate-2/<revision>/summary.json` | the GATE-2 summary (every shipped route of the eight drivers) |
+| `gate-2/<revision>/provisioning.json`, `route-inventory.json`, `registry.json` | the bound detection, the trusted route inventory, the harness-tools registry |
+| `gate-2/<revision>/routes/<driver>/<route>/probe-report.json`, `capability-record.json` | each route's probe report and the record derived from it (no record for a failed report) |
+| `gate-2/<revision>/diagnostics/…` | redacted failure diagnostics (never evidence) |
+| `gate-3/<revision>/<leg>.json`, `gate-3/<revision>/detached/client-<creator>.json` | each production leg's mechanism artifact |
+| `gate-3/<revision>/rehearsal/…`, `gate-3/<revision>/scenes/…` | the rehearsal records (never counted toward a real leg) and the scratch scenes |
+| `gate/<revision>/inventory-junit.xml` | the tagged inventory conformance run (`[inventory:<item>]` tests) |
+| `gate/<revision>/candidate.json` | the unsigned Phase-1 candidate report |
+| `gate/<revision>/evidence-bundle.json` | everything finalize re-verifies the candidate against (`afw-gate-evidence-bundle/1`): the probe reports, records, registry, GATE-3 artifacts, the Codex decision and the inventory conformance artifact |
+
+The candidate is the Phase-1 branch of `gate-report.schema.json`: `revision`, `host`,
+`pins`, the three `gates` (each with its `legs`: `name`, `kind` — real, rehearsal,
+deliverable or self-test — `outcome`, `reason`, `prerequisites` and typed `evidence`), the
+eight `drivers` with their `routes` (subject, probe id, revision, digest, outcome,
+requirements), the 21-item `inventory`, `gate1Evidence` for Windows and Linux,
+`provisioning` (the declaration and the detection snapshot), `routeInventoryDigest`,
+`inventoryConformanceDigest`, `aggregateUnsupported` and `evidenceDigest`. Finalize adds the
+verification record (`phase1Verification`: reviewer family and observed identity, the
+producer families, the verdict, the bound revision and evidence digest, and the
+`receiptDigest` of the runtime-minted receipt).
+
+A withheld leg names only items of the closed provisioning vocabulary: the runner items
+`os.windows-host`, `os.worker-accounts`, `os.worker-sids`, `os.worker-credential-refs`,
+`os.process-creation-right`, `os.egress-rule-group`; per harness
+`harness.<h>.installed`, `.version-pinned`, `.model-pinned`, `.auth`; the route items
+`route.pi-acp.peer`, `route.opencode-free-model.reachable` and one
+`route.acp-generic.<peer>.peer` per named ACP peer; the operator items
+`operator.live-spend-consent` and `operator.harness-provisioning`; and, for GATE-3 only,
+the derived `selection.distinct-model-families` and `probe.harness-turn`. Any other
+reason is a failure.
+
+## The two-pass sign-off
+
+1. `bun run gate --linux-evidence <file>` runs the three gates and writes the unsigned
+   candidate and its bundle, printing the revision and the evidence digest. The Linux
+   GATE-1 evidence is the `gate:fixtures --evidence-out` file of the SAME revision
+   produced on Linux (hosted CI uploads it; nightly fetches it); missing or mismatched
+   Linux evidence fails GATE-1.
+2. The producer family set is derived from the `Produced-By-Family:` commit trailers over
+   `cb23035ddd1bd5827bab92f6e06278dd3310147b..<revision>` plus the one-time attested
+   backfill committed at `tests/gate/attestations/producer-backfill.json` (full commit
+   ids). For Phase 1 the set is `{anthropic, openai}`, so the final record needs a
+   reviewer of a **third** family.
+3. The review is a reviewing turn run through the runtime on the detached daemon: a
+   Phase-1 driver call whose options carry `review: { revision, evidenceDigest }` (the
+   candidate's) and whose settled value carries `verdict: "pass" | "fail"`. When the
+   transport reports the turn's model and the trusted model table resolves it to a
+   family, the runtime mints the `ReviewReceipt` under the run's `reviews/` directory. The
+   receipt is never written by hand: finalize re-reads the journal and the runtime's
+   observation of that settlement and rejects any receipt that does not match them.
+4. `bun run gate --finalize <AFW_WORK_ROOT>/suites/gate/<revision>/candidate.json --review <receipt>`
+   re-verifies everything from disk (revision = HEAD, digest recomputed, every bundled
+   report, record, registry and artifact, the inventory re-derived) and decides the review
+   through the contract. Same family, unknown family, an identity/family mismatch, a stale
+   revision or digest and a failed verdict are each rejected with their own reason.
+   Without `--review` it reports `review.third-family-unavailable` (exit 3 when no gate
+   failed).
+
+## Operator provisioning (what remains before a real pass)
+
+- **Worker identities and the OS envelope** (`os.*`): the low-privilege worker accounts,
+  their SIDs, their credentials in the runner's OS credential store (referenced by name
+  only), the process-creation right, and the per-worker egress rule group.
+  `bun run scripts/provision-check.ts` names exactly what is missing (exit 3 until all
+  are present). `AFW_EGRESS_PROBE_DESTINATION` must name a non-loopback address of the
+  runner that the egress rule group blocks for the workers.
+- **Loopback firewall.** A harness route whose launcher-owned exercise uses the `http`
+  channel makes the observer issue ONE inbound loopback GET to the worker's own server;
+  the runner's firewall must allow inbound loopback connections to the worker process
+  (the per-worker egress rules stay in force).
+- **Declaration.** `<AFW_WORK_ROOT>/runner/provisioning.json` lists the items and harnesses
+  the operator declares provisioned (never committed, no secrets). A declared item that
+  detection finds missing is a regression (exit 1).
+- **Pins.** Harness versions and one cheap capable model per harness in
+  `scripts/pins.json` (a `null` slot withholds that harness's routes). Codex 0.172.0 is
+  installed on the designated runner but `harnesses.codex.version` is still `null`.
+- **Codex portable-route decision.** Once the Codex version is pinned, run
+  `bun packages/build/src/codex-portable-cli.ts` on a clean checkout: it installs the
+  committed portable root into a scratch Codex home, records the install run with a
+  runner receipt and writes the decision under `<AFW_WORK_ROOT>/suites/codex-portable/<revision>/`.
+  A portable-accepted decision exempts the native Codex root (`not-applicable`);
+  otherwise the native root is required.
+- **Credential sources.** Each harness's credential source is recorded by source, never
+  read: the API-key variable's presence or the config marker of the harness's isolated
+  home under `<AFW_WORK_ROOT>/homes/` (bring your own login or key).
+- **Trusted model table.** `<AFW_WORK_ROOT>/runner/model-families.json`
+  (`{ "format": "afw-model-families/1", "models": { "<model id>": "<family>" } }`) maps
+  the pinned models and the reviewer's model to their families. Both the `afw daemon`
+  entry and the gate read it; without it every observed model is of an unknown family, so
+  no cross-model pair and no independent review can be accepted.
+- **Live-spend consent.** Paid probes and the harness-dependent GATE-3 legs run only with
+  `AFW_ACCEPTANCE_LIVE_MODELS=1` set by the operator for that run; without it they are
+  withheld on `operator.live-spend-consent`.
+- **Third-family reviewer.** A reviewer of a family outside `{anthropic, openai}`
+  reachable through a Phase-1 route (for example an OpenCode no-login free model of
+  another family), with its family in the trusted model table.
+
+## The explicit merge
+
+GATE-3's `exact-two-commit-merge` leg drives the one merge surface (CLI and IPC only; the
+MCP family keeps its five tools):
+
+```
+afw merge <run> --commit <id> [--commit <id> ...] --into <ref> [--base <commit>]
+```
+
+It reaches the supervisor's IPC `merge` operation
+(`{ runId, commitIds, destination, expectedIntegrationBase }`), which merges EXACTLY the
+named commit ids — each must be a verified, published commit of that run — into the
+destination by a conditional update. The reply is `{ merged: true, destination, commit }`
+or a typed refusal with its reason: `merge-unverified` (the selection is not exactly
+verified commits of the run on the expected base), `merge-destination-moved` (the
+destination is no longer at the expected integration base), `merge-extra-change` (the
+merge would bring in ancestors or changes beyond the selected verified commits) or
+`grant-denied` (the caller holds no receiver-derived write authority). `--base` is
+required when the destination branch does not exist yet.
+
+## The install roots
+
+`bun packages/cli/src/cli.ts build` generates six committed install roots under
+`targets/`: `portable` (the Agent-Plugins root, also the install route for Codex, Cursor
+and Copilot CLI), `opencode`, `hermes`, `antigravity`, `pi` and the native `codex` root.
+`build --check` reports drift and is part of Tier 0. The native Codex root registers its
+hook through `hooks/hooks.json`; Codex runs a non-managed hook only after it is trusted by
+hash, so its install performs a trust-and-enablement step (`trustCodexPluginHooks`)
+through the Codex app server and confirms every plugin hook reads back `trusted` and the
+plugin enabled. The roots are regenerated only through the public build, from a clean
+checkout, and committed as their own change.

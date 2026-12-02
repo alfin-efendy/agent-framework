@@ -44,6 +44,16 @@ export type GateId = "G-A" | "G-B" | "G-C" | "G-D" | "G-E";
 
 export const GATE_IDS: readonly GateId[] = ["G-A", "G-B", "G-C", "G-D", "G-E"];
 
+/**
+ * The Phase-1 gate ids the acceptance runner assembles (`--only GATE-2`, `--only GATE-3`;
+ * plan phase-1-wave-6-7 section 8). GATE-1 is the fixture table (`bun run gate:fixtures`),
+ * and `bun run gate` runs all three. The Phase-1 registry (`run.ts`) holds exactly one
+ * module per id; each module refuses a composition the trusted wiring did not mint.
+ */
+export type Phase1AcceptanceId = "GATE-2" | "GATE-3";
+
+export const PHASE1_ACCEPTANCE_IDS: readonly Phase1AcceptanceId[] = ["GATE-2", "GATE-3"];
+
 /** One independently reported unit of evidence inside a gate. */
 export interface Leg {
   /** A short, stable leg name. */

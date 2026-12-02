@@ -52,3 +52,13 @@ export type { GcRegistry, GcOptions, GcOutcome, RetentionReason } from "./gc.ts"
 // `afw watch` — the live tree with authority-bound controls.
 export { WatchController, WATCH_DEFERRED_PREREQUISITE } from "./watch.ts";
 export type { WatchControl } from "./watch.ts";
+
+// The real ACP peer transports, all opening through the trusted launcher (spec 3.2,
+// 7.6): trusted composition only (the `afw daemon` entry and the gate wiring).
+export {
+  buildAcpPeers,
+  ConfinedAcpTransport,
+  PRIMARY_ACP_PEERS,
+  FALLBACK_ACP_PEERS,
+} from "./acp-transport.ts";
+export type { NamedAcpPeer, AcpPeer, AcpObservation } from "./acp-transport.ts";

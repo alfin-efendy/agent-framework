@@ -1,0 +1,56 @@
+// GATE-3 — cross-harness writers, confinement, detached clients and cross-model identity
+// (spec 15 GATE-3; plan phase-1-wave-6-7 sections 6 and 8).
+//
+// A THIN assembler over the Round-B leg providers, reached only through the trusted
+// Phase-1 registry in `run.ts`:
+//   - W6-X's providers (`gate3LegProviders`) with the composition's seams over the ONE
+//     provisioned launcher (the live confinement controls; the OS-only legs receive the
+//     attempt to establish both workers with);
+//   - W6-DETACH's three detached-client legs (`DETACHED_CLIENT_LEG_PROVIDERS`);
+//   - W6-X's `runGate3`: the GATE-2 summary is verified FIRST against the trusted inputs
+//     (the launcher's durable issuance, the runner tuple with the trusted family resolver,
+//     the route inventory and the ONE independent provisioning snapshot), then the legs are
+//     collected and aggregated by the contract with W6-X's mechanism verifiers and
+//     W6-DETACH's (`DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS`), reading every artifact as JSON
+//     at `<AFW_WORK_ROOT>/<path>`.
+// A composition the trusted wiring did not mint is refused.
+
+import { gate3LegProviders } from "../gate3/providers.ts";
+import { runGate3 } from "../gate3/evaluator.ts";
+import { DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS, DETACHED_CLIENT_LEG_PROVIDERS } from "../detached/index.ts";
+import type { Gate2Summary, LegProvider, Phase1GateResult } from "../lib/phase1.ts";
+import { gate3ArtifactsOf, isTrustedComposition, type Phase1Composition } from "../lib/phase1-wiring.ts";
+
+function trusted(composition: Phase1Composition): Phase1Composition {
+  if (!isTrustedComposition(composition)) throw new Error("GATE-3 runs only over a composition minted by the trusted Phase-1 wiring");
+  return composition;
+}
+
+/** The GATE-3 module of the Phase-1 registry. */
+const gate3CrossHarness = Object.freeze({
+  id: "GATE-3" as const,
+  title: "cross-harness writers, confinement, detached clients and cross-model identity",
+  /** Every GATE-3 leg provider of the composition (W6-X's, then the detached-client legs). */
+  providers(composition: Phase1Composition): readonly LegProvider[] {
+    const c = trusted(composition);
+    return [...gate3LegProviders(c.gate3Seams), ...DETACHED_CLIENT_LEG_PROVIDERS];
+  },
+  /** Run GATE-3 over the GATE-2 summary (`GateRunners.runGate3`). */
+  async run(composition: Phase1Composition, summary: Gate2Summary): Promise<Phase1GateResult> {
+    const c = trusted(composition);
+    c.bindGate2Summary(summary);
+    const revision = c.revision;
+    return runGate3(c.context, gate3CrossHarness.providers(c), summary, {
+      issuanceOf: c.trusted.launcherIssuance,
+      runner: c.trusted.runnerTuple(revision),
+      inventory: c.trusted.routeInventory(revision),
+      provisioning: c.trusted.provisioningSnapshot(revision),
+      artifact: gate3ArtifactsOf(c),
+      modelFamilies: c.trusted.modelFamilies,
+      verifiers: DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS,
+    });
+  },
+});
+
+export type Gate3CrossHarnessModule = typeof gate3CrossHarness;
+export default gate3CrossHarness;

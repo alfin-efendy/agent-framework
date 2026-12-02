@@ -8,9 +8,18 @@ import {
   RunRegistry,
   digestToken,
   createOsLocalTransport,
+  isModelFamily,
+  MODEL_FAMILIES,
+  productionRouteResolver,
   readProjectPolicy,
+  type ModelFamily,
   type WorkflowDaemonOptions,
 } from "@afw/workflow";
+// The Windows confinement composition is imported from its own module (never through the
+// workflow barrel); `createWindowsBoundary()` is its only production construction.
+import { createWindowsBoundary } from "../../workflow/src/boundary/windows/index.ts";
+import { SUPERVISOR_OBSERVER_AUTHORITY } from "../../workflow/src/boundary/windows/bootstrap-runner.ts";
+import { buildAcpPeers } from "./acp-transport.ts";
 import { bootstrapEnv, repoRoot } from "../../../scripts/env-bootstrap.ts";
 import { Cli, parseArgs } from "./runner.ts";
 import { readDaemonAddress } from "../../../scripts/daemon-address.ts";
@@ -130,6 +139,66 @@ async function controlInit(verifier: string, worker: boolean, pipe: PrivateContr
   return 0;
 }
 
+/** The format of the operator's trusted model table (model id → family). */
+export const MODEL_TABLE_FORMAT = "afw-model-families/1" as const;
+
+/** Where the operator records the trusted model table: outside the repository, under the work root. */
+export function operatorModelTablePath(workRoot: string): string {
+  return path.join(workRoot, "runner", "model-families.json");
+}
+
+/**
+ * Read the operator's trusted model table (`{ "format": "afw-model-families/1",
+ * "models": { "<model id>": "<family>" } }`, spec 11): the authoritative source of a
+ * model's family for the runtime's cross-model admission, the runtime-minted review
+ * receipt and the gate's review decision. Absent: an empty table, so every observed model
+ * resolves to an unknown family (a cross-model pair and an independent review are then
+ * refused, never assumed). Malformed, or naming a family outside the closed vocabulary:
+ * throws (fail closed). Holds model ids and family names only, never a credential.
+ */
+export function readOperatorModelTable(workRoot: string): Readonly<Record<string, ModelFamily>> {
+  const file = operatorModelTablePath(workRoot);
+  if (!existsSync(file)) return Object.freeze({});
+  const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("the operator model table is not a JSON object");
+  const record = raw as Record<string, unknown>;
+  if (record.format !== MODEL_TABLE_FORMAT || Object.keys(record).some((key) => key !== "format" && key !== "models")) {
+    throw new Error(`the operator model table must be { "format": "${MODEL_TABLE_FORMAT}", "models": { ... } }`);
+  }
+  const models = record.models;
+  if (models === null || typeof models !== "object" || Array.isArray(models)) throw new Error("the operator model table carries no models object");
+  const table: Record<string, ModelFamily> = {};
+  for (const [model, family] of Object.entries(models as Record<string, unknown>)) {
+    if (!model.trim() || typeof family !== "string" || !isModelFamily(family)) {
+      throw new Error(`the operator model table maps ${JSON.stringify(model)} to an unknown family (known: ${MODEL_FAMILIES.join(", ")})`);
+    }
+    table[model] = family;
+  }
+  return Object.freeze(table);
+}
+
+/**
+ * The production daemon's confined-execution composition (spec 7.2, 11, Decision 5; plan
+ * phase-1-wave-6-7 section 8): ONE real Windows boundary whose launcher every production
+ * transport, the real ACP peers and the supervisor's confined dispatch open through, its
+ * broker principal resolver, the trusted production route resolver, and the trusted
+ * model-family configuration (the operator's model table; the daemon adds the committed
+ * pins of the repository). On an unprovisioned runner (or off Windows) the launcher
+ * refuses with the exact provisioning prerequisites, so a real worker is never launched
+ * unconfined. Used only when the executable entry runs the daemon; a trusted offline
+ * composition that calls `main(argv, serviceOptions)` supplies its own options instead.
+ */
+function productionDaemonOptions(workRoot: string): Partial<WorkflowDaemonOptions> {
+  const boundary = createWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY } });
+  return {
+    launcher: boundary.launcher,
+    brokerPeer: boundary.brokerPeer,
+    acpPeers: buildAcpPeers({ launcher: boundary.launcher, receiptRoot: path.join(workRoot, "acp-receipts") }),
+    routeResolver: productionRouteResolver(),
+    modelRouting: { models: readOperatorModelTable(workRoot) },
+  };
+}
+
 /** The executable and trusted offline service composition share this entry. */
 export async function main(
   argv = process.argv.slice(2),
@@ -157,11 +226,14 @@ export async function main(
     }
     try {
       const hostPolicy = typeof flags["host-policy"] === "string" ? readProjectPolicy(flags["host-policy"]) : undefined;
+      // The trusted seam: the executable entry injects the production composition; a
+      // trusted offline composition passes its own service options and nothing is implied.
+      const composition = serviceOptions ?? productionDaemonOptions(env.workRoot);
       const daemon = await startDetachedService({
         workRoot: env.workRoot, repoDir: root, defaultDriverId: "claude-cli",
         projectPolicy: typeof flags["project-policy"] === "string" ? flags["project-policy"] : projectPolicy,
         ...(hostPolicy ? localHostAuthority(env.workRoot, hostPolicy) : {}),
-        ...serviceOptions,
+        ...composition,
       });
       await new Promise<void>((resolve) => {
         process.once("SIGINT", resolve);

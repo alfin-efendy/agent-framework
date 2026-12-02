@@ -14,21 +14,103 @@
 // missing/unauthenticated/rate-limited harness or an unprovisioned restricted
 // boundary — which is NEVER a pass); 2 on a structural error (a missing or
 // duplicate gate id). All generated state resolves under the external work root.
+//
+// Phase 1 (plan phase-1-wave-6-7 section 8). A second, separate registry holds exactly
+// one module per Phase-1 gate the runner assembles: `--only GATE-2` (`bun run
+// gate:probes`) imports `gates/gate-2-probes.ts`, `--only GATE-3` (`bun run
+// gate:cross-harness`) imports `gates/gate-3-cross-harness.ts` — both EXPLICITLY. They
+// run over the ONE production composition (`lib/phase1-wiring.ts`) of the clean HEAD
+// revision, and each module refuses any composition the wiring did not mint, so a
+// Phase-1 assembler is reachable only through this registry. `bun run gate` (Phase 1)
+// takes its gate runners from `phase1GateRunners` here as well. The Phase-0 path
+// (G-A..G-E) is unchanged. A dirty checkout is refused (exit 2): Phase-1 evidence binds
+// a clean revision.
 
 import * as path from "node:path";
 import { bootstrapEnv } from "../../scripts/env-bootstrap.ts";
 import { probeCapabilities } from "./probe-capabilities.ts";
-import { GATE_IDS, type GateContext, type GateId, type GateModule, type GateResult, type Outcome } from "./lib/types.ts";
+import {
+  GATE_IDS, PHASE1_ACCEPTANCE_IDS,
+  type GateContext, type GateId, type GateModule, type GateResult, type Outcome, type Phase1AcceptanceId,
+} from "./lib/types.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
+import { redactWorkRoot, type GateRunners, type Phase1GateResult } from "./lib/phase1.ts";
+import { createPhase1Composition, type Phase1Composition } from "./lib/phase1-wiring.ts";
+import { linuxEvidenceFromFile, readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
 
 import gA from "./gates/g-a-install.ts";
 import gB from "./gates/g-b-cross-driver.ts";
 import gC from "./gates/g-c-worktree.ts";
 import gD from "./gates/g-d-authority.ts";
 import gE from "./gates/g-e-replay.ts";
+import gate2Probes, { type Gate2ProbesModule } from "./gates/gate-2-probes.ts";
+import gate3CrossHarness, { type Gate3CrossHarnessModule } from "./gates/gate-3-cross-harness.ts";
 
 /** The five gate modules, imported explicitly (never discovered). */
 const MODULES: readonly GateModule[] = [gA, gB, gC, gD, gE];
+
+/** The Phase-1 registry: exactly one module per Phase-1 acceptance id, imported explicitly. */
+export interface Phase1Registry {
+  readonly "GATE-2": Gate2ProbesModule;
+  readonly "GATE-3": Gate3CrossHarnessModule;
+}
+export const PHASE1_REGISTRY: Phase1Registry = Object.freeze({ "GATE-2": gate2Probes, "GATE-3": gate3CrossHarness });
+
+/**
+ * Validate a Phase-1 registry: exactly the ids GATE-2 and GATE-3, each module carrying its
+ * own id (fail closed on a missing, duplicate, extra or mis-identified module).
+ */
+export function validatePhase1Registry(registry: Readonly<Record<string, { readonly id: string } | undefined>>): void {
+  const keys = Object.keys(registry);
+  const missing = PHASE1_ACCEPTANCE_IDS.filter((id) => !registry[id]);
+  if (missing.length > 0) throw new GateRegistryError(`missing Phase-1 gate id(s): ${missing.join(", ")}`);
+  const unexpected = keys.filter((key) => !PHASE1_ACCEPTANCE_IDS.includes(key as Phase1AcceptanceId));
+  if (unexpected.length > 0) throw new GateRegistryError(`unexpected Phase-1 gate id(s): ${unexpected.join(", ")}`);
+  // Each module must carry the id it is registered under, so one module can never stand
+  // for both gates.
+  for (const id of PHASE1_ACCEPTANCE_IDS) {
+    if (registry[id]!.id !== id) throw new GateRegistryError(`the Phase-1 module registered under ${id} reports the id ${registry[id]!.id}`);
+  }
+}
+
+/**
+ * The concrete gate runners `bun run gate` (Phase 1) executes, over ONE trusted
+ * composition: GATE-1 is this host's fixture table bound to the composition's revision,
+ * GATE-2 and GATE-3 are the registry's modules, the Linux evidence is read from the
+ * `--linux-evidence` file, and the inventory conformance is the composition's single
+ * shared tally (the GATE-2 inventory leg reads the same one).
+ */
+export function phase1GateRunners(composition: Phase1Composition): GateRunners {
+  validatePhase1Registry(PHASE1_REGISTRY as unknown as Record<string, { readonly id: string }>);
+  return {
+    async runGate1() {
+      const { runGateFixtures, fixtureEvidenceOf } = await import("../conformance/runtime/run.ts");
+      const report = await runGateFixtures(false);
+      if (report.revision !== composition.revision) {
+        throw new Error(`the fixture table ran at revision ${report.revision}, not the composition's ${composition.revision}`);
+      }
+      return fixtureEvidenceOf(report, composition.revision);
+    },
+    runGate2: () => PHASE1_REGISTRY["GATE-2"].run(composition),
+    runGate3: (summary) => PHASE1_REGISTRY["GATE-3"].run(composition, summary),
+    loadLinuxEvidence: linuxEvidenceFromFile(),
+    runInventoryConformance: () => composition.inventoryConformance() as ReturnType<GateRunners["runInventoryConformance"]>,
+    trusted: composition.trusted,
+  };
+}
+
+/**
+ * Compose the Phase-1 production wiring over the clean HEAD revision of the repository.
+ * Throws `GateRegistryError` (structural) on a checkout that cannot bind evidence.
+ */
+export function composePhase1(): Phase1Composition {
+  bootstrapEnv();
+  const repoRoot = resolvedRepoRoot();
+  const state = readGitSourceState(repoRoot);
+  const problem = sourceProblem(state);
+  if (problem) throw new GateRegistryError(`Phase-1 evidence binds a clean checkout at HEAD: ${problem}`);
+  return createPhase1Composition({ repoRoot, workRoot: resolvedWorkRoot(), revision: state.head! });
+}
 
 /** A structural error in the gate registry (a missing or duplicate gate id). */
 export class GateRegistryError extends Error {
@@ -61,8 +143,11 @@ export function validateRegistry(modules: readonly GateModule[]): void {
   }
 }
 
-/** Parse `--only G-X` / `--only=G-X` from argv; undefined means run all five. */
-export function parseOnly(argv: readonly string[]): GateId | undefined {
+/**
+ * Parse `--only <id>` / `--only=<id>` from argv: a Phase-0 id (G-A..G-E, also `GA`) or a
+ * Phase-1 id (GATE-2, GATE-3); undefined means run all five Phase-0 gates.
+ */
+export function parseOnly(argv: readonly string[]): GateId | Phase1AcceptanceId | undefined {
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
     if (token === "--only") {
@@ -75,10 +160,17 @@ export function parseOnly(argv: readonly string[]): GateId | undefined {
   return undefined;
 }
 
-function normalizeId(raw: string): GateId {
-  const id = raw.trim().toUpperCase().replace(/^G([A-E])$/, "G-$1");
+/** Whether a parsed `--only` id names a Phase-1 gate. */
+export function isPhase1AcceptanceId(id: string | undefined): id is Phase1AcceptanceId {
+  return id !== undefined && PHASE1_ACCEPTANCE_IDS.includes(id as Phase1AcceptanceId);
+}
+
+function normalizeId(raw: string): GateId | Phase1AcceptanceId {
+  const upper = raw.trim().toUpperCase();
+  if (PHASE1_ACCEPTANCE_IDS.includes(upper as Phase1AcceptanceId)) return upper as Phase1AcceptanceId;
+  const id = upper.replace(/^G([A-E])$/, "G-$1");
   if (!GATE_IDS.includes(id as GateId)) {
-    throw new GateRegistryError(`--only expects one of ${GATE_IDS.join(", ")}, got "${raw}"`);
+    throw new GateRegistryError(`--only expects one of ${[...GATE_IDS, ...PHASE1_ACCEPTANCE_IDS].join(", ")}, got "${raw}"`);
   }
   return id as GateId;
 }
@@ -201,14 +293,93 @@ export function report(run: AcceptanceRun): number {
   return 0;
 }
 
+/** The outcome of one standalone Phase-1 gate run. */
+export interface Phase1AcceptanceRun {
+  readonly id: Phase1AcceptanceId;
+  readonly revision: string;
+  readonly result: Phase1GateResult;
+  /** The GATE-2 routes behind the result (GATE-2 only): one line per shipped route. */
+  readonly routes?: readonly string[];
+}
+
+/**
+ * Run one Phase-1 gate standalone over the composition (`gate:probes`, `gate:cross-harness`).
+ * GATE-2 runs every provider including the inventory leg; GATE-3 first runs the GATE-2
+ * engine for the summary it selects its routes from (that summary is verified against the
+ * trusted inputs before any route-dependent provider runs), then its own providers.
+ */
+export async function runPhase1Acceptance(id: Phase1AcceptanceId, composition: Phase1Composition): Promise<Phase1AcceptanceRun> {
+  validatePhase1Registry(PHASE1_REGISTRY as unknown as Record<string, { readonly id: string }>);
+  const routeLines = (summary: Awaited<ReturnType<Gate2ProbesModule["summary"]>>) => Object.values(summary.drivers).flatMap((driver) =>
+    driver.routes.map((route) => `${route.driver}/${route.route}: ${route.outcome}${route.prerequisites?.length ? ` (${route.prerequisites.join(", ")})` : ""}`));
+  if (id === "GATE-2") {
+    const module = PHASE1_REGISTRY["GATE-2"];
+    try {
+      const run = await module.run(composition);
+      return { id, revision: composition.revision, result: run.result, routes: routeLines(run.summary) };
+    } catch (error) {
+      const result = module.unavailableResult(error);
+      if (result) return { id, revision: composition.revision, result };
+      throw error;
+    }
+  }
+  const summary = await PHASE1_REGISTRY["GATE-2"].summary(composition);
+  const result = await PHASE1_REGISTRY["GATE-3"].run(composition, summary);
+  return { id, revision: composition.revision, result };
+}
+
+/** Print a standalone Phase-1 run and return its exit code (0 pass, 1 fail, 3 withheld on named prerequisites). */
+export function reportPhase1(run: Phase1AcceptanceRun, workRoot: string): number {
+  const module = run.id === "GATE-2" ? PHASE1_REGISTRY["GATE-2"] : PHASE1_REGISTRY["GATE-3"];
+  const lines: string[] = [];
+  lines.push(`afw acceptance (phase 1) — ${run.id}: ${module.title}`);
+  lines.push(`revision ${run.revision} · work root <AFW_WORK_ROOT>`);
+  lines.push("");
+  lines.push(`${run.id}  ${tag(run.result.outcome)}${run.result.outcome === "pass" ? "" : ` — ${run.result.reason ?? run.result.outcome}`}`);
+  for (const leg of run.result.legs) {
+    const why = leg.outcome === "pass" ? "" : ` — ${leg.prerequisites?.length ? `[${leg.prerequisites.join(", ")}] ` : ""}${leg.reason ?? ""}`;
+    lines.push(`      ${tag(leg.outcome)}${leg.kind.padEnd(12, " ")}${leg.name}${why}`);
+  }
+  if (run.routes) {
+    lines.push("");
+    lines.push(`routes (${run.routes.length}):`);
+    for (const route of run.routes) lines.push(`      ${route}`);
+  }
+  const counts = { pass: 0, fail: 0, unsupported: 0 };
+  for (const leg of run.result.legs) counts[leg.outcome] += 1;
+  lines.push("");
+  lines.push(`summary: ${counts.pass} pass, ${counts.fail} fail, ${counts.unsupported} unsupported of ${run.result.legs.length} leg(s)`);
+  process.stdout.write(lines.map((line) => redactWorkRoot(line, workRoot)).join("\n") + "\n");
+  if (run.result.outcome === "fail") return 1;
+  if (run.result.outcome === "unsupported") return 3;
+  return 0;
+}
+
 /** `bun run acceptance` / `bun run gate:<check>` entry. */
 async function main(): Promise<void> {
-  let only: GateId | undefined;
+  let only: GateId | Phase1AcceptanceId | undefined;
   try {
     only = parseOnly(process.argv.slice(2));
   } catch (err) {
     process.stderr.write(`acceptance: ${(err as Error).message}\n`);
     process.exit(2);
+  }
+  if (isPhase1AcceptanceId(only)) {
+    let composition: Phase1Composition;
+    try {
+      composition = composePhase1();
+    } catch (err) {
+      process.stderr.write(`acceptance: structural error: ${(err as Error).message}\n`);
+      process.exit(2);
+    }
+    try {
+      const run = await runPhase1Acceptance(only, composition);
+      process.exit(reportPhase1(run, composition.workRoot));
+    } catch (err) {
+      const message = redactWorkRoot((err as Error).stack ?? String(err), composition.workRoot);
+      process.stderr.write(`acceptance: ${err instanceof GateRegistryError ? "structural error: " : ""}${message}\n`);
+      process.exit(err instanceof GateRegistryError ? 2 : 1);
+    }
   }
   try {
     const run = await runAcceptance(only ? { only } : {});
@@ -224,6 +395,8 @@ async function main(): Promise<void> {
   }
 }
 
+// Awaited at the top level, so a long gate run never ends early while a step is pending
+// without an active handle.
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.path)) {
-  void main();
+  await main();
 }

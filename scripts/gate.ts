@@ -1,72 +1,43 @@
-// The exit-gate runner (spec section 16; plan task T12).
+// The exit-gate runner (spec sections 15 and 16; plan phase-1-wave-6-7 sections 7 and 8).
 //
-// `bun run gate` runs G-A..G-E in order on Windows against the required external
-// work root, REUSING the acceptance runner (`tests/acceptance/run.ts` — never a
-// second copy of the five checks), emits `gate-report.json` validated by
-// `gate-report.schema.json`, consumes an INDEPENDENT cross-model verification record
-// (a reviewer of a DIFFERENT model family from the Opus/Claude producer, bound to the
-// passing revision + evidence digest), merges the probe/T9/T11 capability records,
-// and confirms the CI wiring. It prints a five-line per-gate report plus an
-// "independent verification: <accepted|rejected: reason>" line.
+// `bun run gate` runs the Phase-1 exit gate by default (`--phase 1`): GATE-1 (this host's
+// fixture table), GATE-2 and GATE-3 over ONE production composition of the clean HEAD
+// revision (`tests/acceptance/lib/phase1-wiring.ts`, through the trusted Phase-1 registry
+// of `tests/acceptance/run.ts`), executed by `executePhase1Gate`, which writes the
+// UNSIGNED candidate and its evidence bundle under `<AFW_WORK_ROOT>/suites/gate/<rev>/`.
+// The second pass, `bun run gate --finalize <candidate> --review <receipt>`, re-runs no
+// gate: `finalizePhase1Gate` re-verifies the candidate from disk against the same trusted
+// inputs, consumes the runtime-minted review receipt and writes the signed report
+// (default `gate-report.json` at the repository root, or `--report <file>`).
 //
-// Exit codes: 0 only when ALL five gates pass AND the review is accepted; 1 if any
-// gate or the acceptance runner's offline denial-policy probe failed, or the
-// review is rejected (a supplied-but-bad review, or an all-pass
-// run with no accepted sign-off); 3 if no gate failed but some are `unsupported` (an
-// honest non-pass — e.g. an unprovisioned worker boundary / unauthenticated harness
-// on this host); 2 on a structural error (a missing gate, an invalid report, or a
-// regressed CI wiring).
+// `bun run gate --phase 0` keeps the Phase-0 architecture-proof gate (G-A..G-E through
+// the acceptance runner, `executeGate`) unchanged.
 //
-// This file is deliberately THIN: the gate-report assembly, the review consumption,
-// the capability merge and the CI-config assertion live under `tests/gate/lib/**`
-// (which resolves the `@afw/*` workspace packages); `scripts/gate.ts` only wires the
-// real environment, the real acceptance runner and the review source, then prints
-// and exits.
+// Exit codes: 0 all gates pass and an accepted independent review signs the report; 1 a
+// gate failed or a supplied review was rejected (or, on the initial pass, every gate
+// passed and the candidate awaits its review); 3 no gate failed but a leg is withheld on
+// a named prerequisite, or no third-family reviewer is reachable at finalize; 2 a usage
+// error or a structural fault (nothing written).
+//
+// This file is deliberately THIN: the executors, the report assembly, the review
+// consumption and the CI-config assertion live under `tests/gate/lib/**`, the gate
+// composition under `tests/acceptance/**`; this file parses the command line, composes,
+// prints and exits.
 
 import * as path from "node:path";
-import { runAcceptance } from "../tests/acceptance/run.ts";
+import { runAcceptance, composePhase1, phase1GateRunners } from "../tests/acceptance/run.ts";
 import { repoRoot, resolveWorkRoot } from "./env-bootstrap.ts";
 import { executeGate } from "../tests/gate/lib/run-gate.ts";
-import { resolveReviewSource } from "../tests/gate/lib/review.ts";
+import { resolveReviewSource, readPhase1ReviewSource } from "../tests/gate/lib/review.ts";
+import { GateArgsError, parseGateArgs, type GateArgs } from "../tests/gate/lib/args.ts";
+import { executePhase1Gate, finalizePhase1Gate, trustedContextFields } from "../tests/gate/lib/run-gate-phase1.ts";
+import { redactWorkRoot } from "../tests/acceptance/lib/phase1.ts";
+import { implementedInventory } from "../packages/build/src/index.ts";
 
-/** Parse `--review <file>` / `--report <file>` (and their `=` forms) from argv. */
-function parseArgs(argv: readonly string[]): { review?: string; report?: string } {
-  let review: string | undefined;
-  let report: string | undefined;
-  for (let i = 0; i < argv.length; i++) {
-    const t = argv[i]!;
-    if (t === "--review") review = argv[++i];
-    else if (t.startsWith("--review=")) review = t.slice("--review=".length);
-    else if (t === "--report") report = argv[++i];
-    else if (t.startsWith("--report=")) report = t.slice("--report=".length);
-  }
-  return {
-    ...(review ? { review } : {}),
-    ...(report ? { report } : {}),
-  };
-}
-
-async function main(): Promise<void> {
-  const { review, report } = parseArgs(process.argv.slice(2));
-  const root = repoRoot();
-
-  // Resolve (and validate) the external work root fail-closed, before the gates, so
-  // the review default path and the capability-record merge resolve under it.
-  let workRoot: string;
-  try {
-    workRoot = resolveWorkRoot().workRoot;
-  } catch (err) {
-    process.stderr.write(`gate: ${(err as Error).message}\n`);
-    process.exit(2);
-    return;
-  }
-
-  const reviewSource = resolveReviewSource({
-    ...(review ? { reviewArg: review } : {}),
-    workRoot,
-  });
-  const reportPath = report ? path.resolve(report) : path.join(root, "gate-report.json");
-
+/** The Phase-0 gate (G-A..G-E), unchanged. */
+async function phase0(args: GateArgs, root: string, workRoot: string): Promise<number> {
+  const reviewSource = resolveReviewSource({ ...(args.review ? { reviewArg: args.review } : {}), workRoot });
+  const reportPath = args.report ? path.resolve(args.report) : path.join(root, "gate-report.json");
   const exec = await executeGate({
     runAcceptance,
     repoRoot: root,
@@ -76,14 +47,70 @@ async function main(): Promise<void> {
     producerFamily: process.env.AFW_GATE_PRODUCER_FAMILY ?? "anthropic",
     workRootForMerge: workRoot,
   });
-
   process.stdout.write(`${exec.lines.join("\n")}\n`);
-  process.exit(exec.code);
+  return exec.code;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.path)) {
-  main().catch((err) => {
-    process.stderr.write(`gate: structural error: ${(err as Error).stack ?? String(err)}\n`);
-    process.exit(2);
+/** The Phase-1 gate: the initial pass, or `--finalize`. */
+async function phase1(args: GateArgs, root: string, workRoot: string): Promise<number> {
+  const composition = composePhase1();
+  if (args.finalize !== undefined) {
+    const exec = await finalizePhase1Gate({
+      trusted: composition.trusted,
+      repoRoot: root,
+      workRoot,
+      candidateFile: path.resolve(args.finalize),
+      review: readPhase1ReviewSource(args.review),
+      reportFile: args.report ? path.resolve(args.report) : path.join(root, "gate-report.json"),
+      implementedInventory: () => implementedInventory(),
+    });
+    process.stdout.write(`${exec.lines.join("\n")}\n`);
+    return exec.code;
+  }
+  const exec = await executePhase1Gate({
+    runners: phase1GateRunners(composition),
+    repoRoot: root,
+    workRoot,
+    ...(args.linuxEvidence !== undefined ? { linuxEvidence: path.resolve(args.linuxEvidence) } : {}),
+    implementedInventory: () => implementedInventory(),
+    policy: trustedContextFields(composition.trusted, composition.revision).policy,
   });
+  process.stdout.write(`${exec.lines.join("\n")}\n`);
+  return exec.code;
+}
+
+async function main(): Promise<void> {
+  let args: GateArgs;
+  try {
+    args = parseGateArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`gate: usage error: ${(err as Error).message}\n` +
+      "usage: bun run gate [--phase 0|1] [--linux-evidence <file>] | --finalize <candidate> [--review <receipt>] [--report <file>]\n");
+    process.exit(2);
+    return;
+  }
+  const root = repoRoot();
+  // Resolve (and validate) the external work root fail-closed before anything runs.
+  let workRoot: string;
+  try {
+    workRoot = resolveWorkRoot().workRoot;
+  } catch (err) {
+    process.stderr.write(`gate: ${(err as Error).message}\n`);
+    process.exit(2);
+    return;
+  }
+  try {
+    process.exit(args.phase === 0 ? await phase0(args, root, workRoot) : await phase1(args, root, workRoot));
+  } catch (err) {
+    const message = err instanceof GateArgsError ? err.message : (err as Error).stack ?? String(err);
+    process.stderr.write(`gate: structural error: ${redactWorkRoot(message, workRoot)}\n`);
+    process.exit(2);
+  }
+}
+
+// The entry AWAITS the run at the top level: a long gate (the GATE-1 fixture table runs in
+// this process) can briefly hold no active handle while a step is still pending, and an
+// un-awaited `main()` would let the process end there with exit 0 and no report.
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.path)) {
+  await main();
 }

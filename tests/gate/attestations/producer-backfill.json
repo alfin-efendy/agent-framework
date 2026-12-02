@@ -1,0 +1,29 @@
+{
+  "format": "afw-producer-backfill/1",
+  "attestedBy": "orchestrator",
+  "attestedOn": "2026-12-02",
+  "phaseBase": "cb23035ddd1bd5827bab92f6e06278dd3310147b",
+  "phaseBaseNote": "docs(phase-1): implementation plan — the last commit before Phase-1 implementation. The attested range is phaseBase..<first commit carrying a Produced-By-Family trailer> (9dd094a); every commit in that range is listed below by its full id. Commits from 9dd094a onward carry the trailer themselves.",
+  "note": "One-time attestation of the model families that PRODUCED each Phase-1 commit that predates the Produced-By-Family commit trailer. Sources: the commit messages and the orchestrator session record. Where a wave was built by Opus sub-agents (or by the orchestrator itself) the producer is anthropic; where the commit is a Codex self-fix of its own review findings the producer is openai. The aggregate producer set for Phase 1 is {anthropic, openai}; per the Round-A contract the final verification record therefore requires a reviewer from a third family. Place this file where W7-GATE / W67-INT decide (parsed by parseProducerBackfill). Ids are full 40-hex commit ids; no abbreviations, no duplicates.",
+  "commits": [
+    { "commit": "01645e542cc778eec2f50df33609f2fc99178568", "families": ["anthropic"], "basis": "wave 1 lead — @afw/compaction manifest, gate scripts, lockfile (orchestrator-led, Opus)" },
+    { "commit": "4ba317b497ace5db10c6d7bd76efccda6c2f1fb1", "families": ["anthropic"], "basis": "wave 1 build — schemas, runtime contract seams, compaction skeleton (Opus sub-agents)" },
+    { "commit": "89d76de72940fcaebef7aa54ae6b274540a895c6", "families": ["openai"], "basis": "wave 1 — Codex self-fixed all 31 review findings" },
+    { "commit": "bf849865d7a2e5013f8e86fabab57d67244effb5", "families": ["anthropic"], "basis": "wave 2 build — Opus sub-agents" },
+    { "commit": "39fa9ec0d81b80e14b4def13630e4c3d9314dc56", "families": ["openai"], "basis": "wave 2 — Codex self-fixed all 48 review findings" },
+    { "commit": "6390b1a73297ea108395f4b055b2dd5f7ef43055", "families": ["anthropic"], "basis": "wave 3 build — Opus sub-agents" },
+    { "commit": "5bcbe5f3e4a5259bceb121fc666637f332243f15", "families": ["anthropic"], "basis": "orchestrator test-timeout hotfix" },
+    { "commit": "a7d6b6873448e3aa055182f3a19e9207e66165f8", "families": ["openai"], "basis": "wave 3 — Codex self-fixed all 28 review findings" },
+    { "commit": "2f17a9bb314a07d65e5aebf63aabd0a3234a5793", "families": ["anthropic"], "basis": "wave 4 build — Opus sub-agents" },
+    { "commit": "e0cde028f142c466869f88902577841a06ed9450", "families": ["anthropic"], "basis": "wave 4 blocker fixes — Opus sub-agents" },
+    { "commit": "83fc94b9ee9bf63aafe9ad4eb244fd086bd14bf5", "families": ["anthropic"], "basis": "wave 4 major fixes — Opus sub-agents" },
+    { "commit": "0737f6f4eb1246a2496a00cf6d5f1fcda9f91c3f", "families": ["anthropic"], "basis": "wave 4 re-review residuals + OS-local transport — Opus sub-agents" },
+    { "commit": "6c4b3af09ba50a0d589f5bcd23821887f9618a3c", "families": ["openai"], "basis": "wave 4 final convergence — Codex fixed its own re-review-2 findings" },
+    { "commit": "7ec5f2308c29fd5fa49f946e190a952fafe24a3f", "families": ["anthropic"], "basis": "wave 5 build — Opus sub-agents" },
+    { "commit": "f41fb0527696ef5affcbaf1dd887b8dfadd3cdf1", "families": ["anthropic"], "basis": "wave 5 fidelity rework — Opus sub-agents" },
+    { "commit": "3780784ab78daaf835ab5b00b4e8a6e2206262f9", "families": ["anthropic"], "basis": "wave 5b part 1 — Opus sub-agents" },
+    { "commit": "324d39134fb7f2a804fcbf8cb14eacbc330359d4", "families": ["anthropic"], "basis": "wave 5b part 2 — Opus sub-agents" },
+    { "commit": "bf1619083aa285ca7f2b3de1ffb9d916f536edb0", "families": ["anthropic"], "basis": "wave 5b part 3 — Opus sub-agents" },
+    { "commit": "332ad4db7bd63fe8457c0245f8f6e9c2be872b03", "families": ["anthropic"], "basis": "wave 5b part 4 (commit-service keystone) — Opus sub-agent" }
+  ]
+}
