@@ -457,7 +457,23 @@ this section and a later section follows this section and raises the conflict.
    them, so finalize re-checks them without the live observations. The native measurement, the receiver
    telemetry and independent zero-connection evidence for the planted-link case are W6-OSB-B's next
    delivery; the consumers adapt their doubles and fixtures; the fourth independent check runs on
-   round 15 (the Anthropic cross-check; the OpenAI re-review as the classifier allows).
+   round 15 (the Anthropic cross-check; the OpenAI re-review was stopped by the provider's classifier
+   once more, so it remains the Anthropic check alone). The pushed revision before round 15 (the
+   regenerated roots on top of the round-14 chain) passed the hosted aggregate gate on both Windows and
+   Linux — the first fully green hosted run since the Wave-6 push. The Anthropic cross-check of round 15
+   returned **sound**: a missing measurement is refused before bootstrap, a real access-control rig with an
+   echoing applier refuses an everyone-readable root and every bad field, the measurement is inside the
+   issuance and re-measured before both seals and before dispatch, pipe and share links at the issued
+   control name draw zero connections and are refused, the handle helper refuses every link and
+   wrong-parent case, forty-six receipt substitutions are refused without live observations, and a limited
+   bundle still finalizes exit 3. Three minors remain for round 16: the git-admin seal still runs git in
+   the worker's checkout at sealing, so a rewritten repository pointer made the launcher connect to a pipe
+   and a share before refusing (the common directory's identity and pointer text must be recorded at
+   issuance and re-inspected without git); one new contract test assumes a directory that a fresh work root
+   does not have; and the measured peer count is not compared with the launcher's own registry listing.
+   Round 16 also narrows the hook-trust residual the cross-check recorded — the launcher reads the
+   security descriptors itself where no worker token is needed and cross-checks the hook's claims — and
+   repairs the archived round-11 replay matrix whose conversion predates the complete trial set.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
