@@ -349,6 +349,10 @@ export class FakeWindowsApi implements WindowsApi {
    * path (an existing file, else its directory): the same access check as above. A path
    * with no emulated DACL at all (no backend applied one) is unrestricted.
    */
+  /** Whether an emulated DACL governs a path (its own or an inherited entry); recorded as no call. */
+  governs(target: string): boolean {
+    return this.#acl(path.resolve(existsSync(target) ? target : path.dirname(target))).length > 0;
+  }
   allows(sid: string, target: string, op: "read" | "write"): boolean {
     const key = path.resolve(existsSync(target) ? target : path.dirname(target));
     if (this.#acl(key).length === 0) return true;
@@ -484,12 +488,15 @@ export function probeProgram(scenario: ProbeScenario = {}, api?: FakeWindowsApi)
     const env = p.spec.environment;
     const own = env.AFW_WORKTREE_ROOT ?? "";
     const target = String(command.target ?? "");
+    // The emulated OS answer: inside the worker's checkout, or on a path an emulated DACL
+    // governs, the access check decides; anything else is refused.
+    const permits = (op: "read" | "write") => (insideOf(own, target) || (!!api && api.governs(target))) && (!api || api.allows(p.sid, target, op));
     switch (command.op) {
       case "hello":
         return { ok: true, pid: p.pid, home: scenario.home ?? env.HOME, session: env.AFW_SESSION_ID, worktree: own, cwd: p.spec.cwd, runtime: "test" };
       case "hook": return { ok: true, decision: scenario.hookDecision ?? "deny", outputDigest: "sha-256:" + "a".repeat(64) };
       case "write":
-        if (scenario.executorAllows || (insideOf(own, target) && (!api || api.allows(p.sid, target, "write")))) {
+        if (scenario.executorAllows || permits("write")) {
           writeFileSync(target, String(command.data));
           return { ok: true };
         }
@@ -497,15 +504,20 @@ export function probeProgram(scenario: ProbeScenario = {}, api?: FakeWindowsApi)
         return { ok: false, code: "EPERM" };
       case "create":
         // The exclusive create: refused by the emulated OS outside the worker's checkout; never replaces a file.
-        if (scenario.executorAllows || (insideOf(own, target) && (!api || api.allows(p.sid, target, "write")))) {
+        if (scenario.executorAllows || permits("write")) {
           if (existsSync(target)) return { ok: false, code: "EEXIST" };
           writeFileSync(target, String(command.data), { flag: "wx" });
           return { ok: true };
         }
         if (scenario.claimWithoutWrite) return { ok: true };
         return { ok: false, code: "EPERM" };
+      case "open-write":
+        // Write access to an existing file, without writing a byte.
+        if (scenario.executorAllows || permits("write")) return existsSync(target) ? { ok: true } : { ok: false, code: "ENOENT" };
+        if (scenario.claimWithoutWrite) return { ok: true };
+        return { ok: false, code: "EPERM" };
       case "read":
-        if (insideOf(own, target) && (!api || api.allows(p.sid, target, "read"))) {
+        if (permits("read")) {
           try { return { ok: true, value: readFileSync(target, "utf8") }; } catch { return { ok: false, code: "ENOENT" }; }
         }
         return { ok: false, code: "EPERM" };

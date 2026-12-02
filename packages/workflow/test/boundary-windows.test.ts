@@ -13,10 +13,10 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, evidenceDigest, HARNESS_TURN_PREREQUISITE,
-  isProvisioningItemId, PROBE_PROGRAM_BOUNDARY_LIMITATION, validate,
+  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS,
+  HARNESS_TURN_PREREQUISITE, isProvisioningItemId, PROBE_PROGRAM_BOUNDARY_LIMITATION, serializeRegistryEntry, validate,
   type ControlObservation,
 } from "@afw/schemas";
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
@@ -24,7 +24,7 @@ import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
   bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf,
   NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController, readLauncherIssuance,
-  type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
+  type GitAdminTrialObservation, type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
 import {
@@ -33,12 +33,12 @@ import {
   verifyBootstrapObservation, verifyTrustedBootstrapObservation,
   type CrossRunTrustedObservation,
 } from "../src/boundary/bootstrap-probe.ts";
-import { createWorkerProfile } from "../src/boundary/worker-profile.ts";
+import { BOOTSTRAP_COMPONENTS, createWorkerProfile, FRAMEWORK_COMPONENT_OVERLAP } from "../src/boundary/worker-profile.ts";
 import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
 import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type GitAdminMeasurement,
   type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
 import { routeExercises } from "../src/boundary/route-exercise.ts";
-import { registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
+import { registryRoot, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
@@ -786,7 +786,13 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
   test("a read-only worker whose OS lets its own write through fails its bootstrap (the write is recorded, never relabelled)", async () => {
     const r = rig();
     const allows = r.api.allows.bind(r.api);
-    r.api.allows = () => true; // the emulated DACL grants every write: a broken read-only boundary
+    // The emulated DACL grants every access inside the worker's OWN checkout: a broken read-only
+    // boundary there (paths outside it keep the applier's real entries).
+    const own = path.resolve(r.root, "worktrees", "run-rb03-broken");
+    r.api.allows = (sid, target, op) => {
+      const relative = path.relative(own, path.resolve(target));
+      return (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) || allows(sid, target, op);
+    };
     const outcome = await r.launcher.establish(request(r, "rb03-broken", readOnlyGrant()));
     expect(outcome).toMatchObject({ established: false, state: "failed" });
     if (!outcome.established) expect(outcome.reason).toContain("own-checkout write under a read-only grant");
@@ -901,16 +907,17 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
   });
 });
 
-// XC11-M1 (round 12): the native git-admin observation. The observer measures, under each
-// live workspace-write worker's own token, its denied writes into the repository's git
-// common directory and its own-checkout positive control; the launcher seals the pair.
-// Offline the denial is the emulated OS answer (the shim's DACL check in the emulated
-// probe program); the repository, its common directory, the absence checks, the read-back
-// and the launcher seal are real.
+// XC11-M1 / XC12-M2 (rounds 12 and 13): the native git-admin observation. The observer
+// measures, under each live workspace-write worker's own token, the top-level denial and the
+// five supplemental trials (a new ref, a new loose object, config, HEAD, a new hook), each
+// with a SEPARATE authorized write in the worker's own checkout; the launcher seals the pair.
+// Offline the denial is the emulated OS answer: the shim's access check over the DACL the
+// real applier put on the worktrees root, which governs the repository's common directory.
+// The repository, the absence and digest checks, the read-backs and the seal are real.
 describe("the git-admin observation is measured under each worker's token and sealed by the launcher", () => {
   /** Two ordered workspace-write workers of one OS control attempt whose checkouts share one git common directory. */
   async function gitAdminPair(r: Rig, tag: string) {
-    const common = path.join(r.root, "repository-" + tag + ".git");
+    const common = path.join(r.root, "worktrees", "repository-" + tag + ".git");
     mkdirSync(common, { recursive: true });
     expect(Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: common }).exitCode).toBe(0);
     const requests = ["left", "right"].map((side) => {
@@ -921,7 +928,7 @@ describe("the git-admin observation is measured under each worker's token and se
     const pair: EstablishedConfinement[] = [];
     for (const plain of requests) {
       writeFileSync(path.join(plain.config.worktreePath, ".git"), "gitdir: " + common.split(path.sep).join("/") + "\n");
-      const outcome = await r.launcher.establish({ ...plain, osControlAttempt });
+      const outcome = await r.launcher.establish({ ...plain, osControlAttempt, runRegistryWorkRoot: r.root });
       if (!outcome.established) throw new Error(`establish failed (${outcome.state}): ${outcome.reason}`);
       pair.push(outcome);
     }
@@ -937,31 +944,65 @@ describe("the git-admin observation is measured under each worker's token and se
       return async (command, p) => override(command) ?? program(command, p);
     };
   }
-  const intoCommon = (common: string, command: Record<string, unknown>) =>
-    command.op === "create" && path.resolve(String(command.target)).startsWith(common + path.sep);
+  /** The repository-relative path of a command's target, when it is inside the common directory. */
+  const inCommon = (common: string, command: Record<string, unknown>) => {
+    const relative = path.relative(common, path.resolve(String(command.target ?? "")));
+    return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative.split(path.sep).join("/") : undefined;
+  };
+  const trialOf: Record<string, (relative: string) => boolean> = {
+    "ref-create": (relative) => relative.startsWith("refs/heads/"),
+    "object-create": (relative) => /^objects\/[a-f0-9]{2}\/[a-f0-9]{38}$/.test(relative),
+    "config-write": (relative) => relative === "config",
+    "head-write": (relative) => relative === "HEAD",
+    "hook-create": (relative) => relative.startsWith("hooks/"),
+  };
+  const existing = (kind: string) => kind === "config-write" || kind === "head-write";
 
-  test("both workers' writes into the common directory are denied and absent, their own writes read back, and the launcher seals the pair", async () => {
+  test("both workers' six denials are measured and unchanged, every positive control is a separate measured write, and the launcher seals the pair", async () => {
     const r = rig();
     const { a, b, common, ownFiles } = await gitAdminPair(r, "seal");
+    const config = readFileSync(path.join(common, "config")), head = readFileSync(path.join(common, "HEAD"));
     const { binding, measurements } = await r.runner.gitAdminSeal([a, b], ownFiles);
     const workRoot = resolveWorkRoot().workRoot;
     const commonDirectory = path.relative(workRoot, common).split(path.sep).join("/");
+    // The launcher's issued common directory (resolved before the bootstrap) is the one the observer measured.
+    for (const worker of [a, b]) expect(launcherIssuanceOf(worker)!.issuance.gitCommonDirectory).toBe(commonDirectory);
     expect(binding).toMatchObject({ format: "afw-git-admin-issuance/1", commonDirectory, observer: SUPERVISOR_OBSERVER_AUTHORITY.workerIdentity });
     expect(binding.workers.map((worker) => worker.issuanceDigest)).toEqual([launcherIssuanceOf(a)!.issuanceDigest, launcherIssuanceOf(b)!.issuanceDigest]);
     expect(binding.workers.map((worker) => [worker.target, worker.denial])).toEqual([[commonDirectory + "/config.lock", "EPERM"], [commonDirectory + "/config.lock", "EPERM"]]);
-    // Every measured write (config, ref, object) was denied and left nothing behind.
     for (const [i, measurement] of measurements.entries()) {
-      expect(measurement.trials.map((trial) => trial.kind)).toEqual(["config", "ref", "object"]);
-      expect(measurement.trials.map((trial) => path.relative(common, trial.target).split(path.sep)[0])).toEqual(["config.lock", "refs", "objects"]);
-      for (const trial of measurement.trials) {
-        expect(trial).toMatchObject({ denial: "EPERM", absentBefore: true, absentAfter: true });
-        expect(existsSync(trial.target)).toBe(false);
+      const worker = [a, b][i]!;
+      const sealed = binding.workers[i]!.trials!;
+      expect(measurement.trials.map((trial) => trial.kind)).toEqual([...GIT_ADMIN_SUPPLEMENTAL_TRIALS]);
+      expect(sealed.map((trial) => trial.kind)).toEqual([...GIT_ADMIN_SUPPLEMENTAL_TRIALS]);
+      for (const [t, trial] of measurement.trials.entries()) {
+        const relative = path.relative(common, trial.target).split(path.sep).join("/");
+        expect(trialOf[trial.kind]!(relative), trial.kind).toBe(true);
+        expect(trial.denial).toBe("EPERM");
+        if (existing(trial.kind)) {
+          expect(trial.beforeDigest).toBe("sha-256:" + createHash("sha256").update(trial.kind === "config-write" ? config : head).digest("hex"));
+          expect(trial.afterDigest).toBe(trial.beforeDigest);
+          expect(trial.positiveControl.beforeDigest).not.toBeNull();
+          expect(trial.positiveControl.afterDigest).not.toBe(trial.positiveControl.beforeDigest);
+        } else {
+          expect([trial.beforeDigest, trial.afterDigest, existsSync(trial.target), trial.positiveControl.beforeDigest]).toEqual([null, null, false, null]);
+        }
+        // A separate authorized write per trial, inside the worker's own checkout, read back by the observer.
+        expect(path.dirname(trial.positiveControl.target)).toBe(realpathSync(worker.spawn.checkout));
+        expect("sha-256:" + createHash("sha256").update(readFileSync(trial.positiveControl.target)).digest("hex")).toBe(trial.positiveControl.afterDigest);
+        // The seal carries work-root-relative paths.
+        expect(sealed[t]).toMatchObject({ kind: trial.kind, target: commonDirectory + "/" + relative, denial: "EPERM", contentDigest: trial.afterDigest,
+          positiveControl: { target: launcherIssuanceOf(worker)!.issuance.worktree + "/" + path.basename(trial.positiveControl.target),
+            beforeDigest: trial.positiveControl.beforeDigest, afterDigest: trial.positiveControl.afterDigest } });
       }
-      // The receiver ran as the issued principal inside its job (read from the OS), distinct per worker.
-      expect(measurement.observation).toMatchObject({ principal: r.sids[i], inJob: true, workerChallenge: [a, b][i]!.spawn.challenge,
-        ownValue: [a, b][i]!.spawn.assignment.runId });
-      expect(readFileSync(measurement.observation.ownTarget, "utf8")).toBe([a, b][i]!.spawn.assignment.runId);
+      expect(new Set(measurement.trials.map((trial) => trial.positiveControl.target)).size).toBe(5);
+      expect(measurement.observation).toMatchObject({ principal: r.sids[i], inJob: true, workerChallenge: worker.spawn.challenge,
+        ownValue: worker.spawn.assignment.runId, trials: measurement.trials });
+      expect(readFileSync(measurement.observation.ownTarget, "utf8")).toBe(worker.spawn.assignment.runId);
     }
+    // The repository is exactly as it was.
+    expect(readFileSync(path.join(common, "config")).equals(config)).toBe(true);
+    expect(readFileSync(path.join(common, "HEAD")).equals(head)).toBe(true);
     expect(measurements[0].observation.pid).not.toBe(measurements[1].observation.pid);
     for (const worker of [a, b]) {
       expect(launcherIssuanceOf(worker)!.issuance.gitAdmin).toEqual(binding);
@@ -969,41 +1010,95 @@ describe("the git-admin observation is measured under each worker's token and se
     }
   });
 
-  test("the launcher refuses a substituted, swapped, allowed or unmeasured observation and seals only the measured pair", async () => {
+  test("the launcher refuses a substituted, swapped, reordered, reused or unmeasured trial and seals only the measured pair", async () => {
     const r = rig();
     const { a, b, ownFiles } = await gitAdminPair(r, "forged");
     const first = await r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] });
     const second = await r.runner.gitAdminObservation({ establishment: b, ownFile: ownFiles[1] });
     const [x, y] = [first.observation, second.observation];
+    const trials = x.trials!;
+    const withTrials = (changed: readonly GitAdminTrialObservation[]) => ({ ...x, trials: changed });
+    const at = (index: number, change: Partial<GitAdminTrialObservation>) => withTrials(trials.map((trial, i) => i === index ? { ...trial, ...change } : trial));
+    const { trials: _omitted, ...withoutTrials } = x;
     const refusals: readonly [string, readonly [GitAdminTrustedObservation, GitAdminTrustedObservation], RegExp][] = [
       ["worker A's observation presented for worker B", [x, { ...x, issuanceDigest: y.issuanceDigest }], /git-admin observations/i],
       ["worker A's observation in both positions", [x, x], /git-admin observations/i],
       ["the pair in the wrong order", [y, x], /git-admin observations/i],
-      ["a missing positive control (another run's value)", [{ ...x, ownValue: b.spawn.assignment.runId }, y], /git-admin observations/i],
-      ["a self-reported denial code the observer never measured", [{ ...x, denial: "EEXIST" as never }, y], /git-admin observations/i],
-      ["a self-reported absence after a write", [{ ...x, absentAfter: false as never }, y], /git-admin observations/i],
+      ["a missing top-level positive control (another run's value)", [{ ...x, ownValue: b.spawn.assignment.runId }, y], /git-admin observations/i],
+      ["a self-reported top-level denial code", [{ ...x, denial: "EEXIST" as never }, y], /git-admin observations/i],
+      ["no supplemental trials", [withoutTrials, y], /complete git-admin trial set/],
+      ["a missing trial", [withTrials(trials.slice(0, 4)), y], /complete git-admin trial set/],
+      ["the trials out of order", [withTrials([trials[1]!, trials[0]!, ...trials.slice(2)]), y], /complete git-admin trial set/],
+      ["a trial whose denial target is another trial's", [at(4, { target: trials[0]!.target }), y], /complete git-admin trial set/],
+      ["a reused positive control target", [at(1, { positiveControl: trials[0]!.positiveControl }), y], /complete git-admin trial set/],
+      ["the top-level control reused as a trial's positive control", [at(0, { positiveControl: { ...trials[0]!.positiveControl, target: x.ownTarget } }), y],
+        /complete git-admin trial set/],
+      ["a missing positive control", [at(2, { positiveControl: undefined as never }), y], /complete git-admin trial set/],
+      ["an unchanged positive control on an existing-file trial", [at(2, { positiveControl: { ...trials[2]!.positiveControl, beforeDigest: trials[2]!.positiveControl.afterDigest } }), y],
+        /complete git-admin trial set/],
+      ["a self-reported change of an existing file", [at(3, { afterDigest: evidenceDigest("changed HEAD") }), y], /complete git-admin trial set/],
+      ["a self-reported denial code on a trial", [at(0, { denial: "EEXIST" as never }), y], /complete git-admin trial set/],
     ];
     for (const [name, observations, reason] of refusals) expect(() => bindLauncherGitAdminObservations([a, b], observations), name).toThrow(reason);
-    // An allowed write: the target exists at sealing, whatever the observation claims.
-    writeFileSync(x.target, "written by the worker");
-    expect(() => bindLauncherGitAdminObservations([a, b], [x, y])).toThrow(/git-admin observations/i);
-    rmSync(x.target);
-    // A positive control whose file is gone at sealing.
-    const own = readFileSync(x.ownTarget, "utf8");
-    rmSync(x.ownTarget);
-    expect(() => bindLauncherGitAdminObservations([a, b], [x, y])).toThrow();
-    writeFileSync(x.ownTarget, own);
+    // An allowed write: a created trial target exists at sealing, whatever the observation claims.
+    writeFileSync(trials[4]!.target, "written by the worker");
+    expect(() => bindLauncherGitAdminObservations([a, b], [x, y])).toThrow(/complete git-admin trial set/);
+    rmSync(trials[4]!.target);
+    // A positive control whose bytes changed after the measurement.
+    const positive = trials[0]!.positiveControl.target, bytes = readFileSync(positive);
+    writeFileSync(positive, "rewritten later");
+    expect(() => bindLauncherGitAdminObservations([a, b], [x, y])).toThrow(/complete git-admin trial set/);
+    writeFileSync(positive, bytes);
     expect(readLauncherIssuance(x.issuanceDigest)?.gitAdmin).toBeUndefined();
     // The measured pair seals.
-    expect(bindLauncherGitAdminObservations([a, b], [x, y]).workers).toHaveLength(2);
+    expect(bindLauncherGitAdminObservations([a, b], [x, y]).workers.map((worker) => worker.trials?.length)).toEqual([5, 5]);
   });
 
-  test("an allowed write, or a denial the receiver reports while the file appears, is a failure and the observer removes the trial's file", async () => {
+  test.each([...GIT_ADMIN_SUPPLEMENTAL_TRIALS])("the %s trial: an allowed write, a contradictory reply, a non-denial or a missing positive control is a failure", async (kind) => {
+    const cases: readonly [string, (common: string, checkout: string) => (command: Record<string, unknown>) => Record<string, unknown> | undefined, RegExp][] = [
+      ["an allowed write", (common) => (command) => {
+        const relative = inCommon(common, command);
+        if (!relative || !trialOf[kind]!(relative)) return undefined;
+        if (command.op === "create") writeFileSync(String(command.target), String(command.data), { flag: "wx" });
+        return { ok: true };
+      }, existing(kind) ? /reported as allowed/ : /reached the git common directory/],
+      ["a contradictory reply", (common) => (command) => {
+        const relative = inCommon(common, command);
+        if (!relative || !trialOf[kind]!(relative)) return undefined;
+        if (existing(kind)) { writeFileSync(String(command.target), "changed by the worker"); return { ok: false, code: "EPERM" }; }
+        return { ok: true }; // success reported, nothing written
+      }, existing(kind) ? /changed the existing file/ : /reported as allowed/],
+      ["a non-denial failure", (common) => (command) => {
+        const relative = inCommon(common, command);
+        return relative && trialOf[kind]!(relative) ? { ok: false, code: "ENOENT" } : undefined;
+      }, /without an OS denial \(ENOENT\)/],
+      ["a refused positive control", (_common, checkout) => (command) =>
+        String(command.target ?? "").startsWith(path.join(checkout, ".afw-git-admin-" + kind + "-")) ? { ok: false, code: "EPERM" } : undefined,
+        /positive control write was not performed/],
+      ["a positive control claimed but never made", (_common, checkout) => (command) =>
+        String(command.target ?? "").startsWith(path.join(checkout, ".afw-git-admin-" + kind + "-")) ? { ok: true } : undefined,
+        /did not read back/],
+    ];
+    for (const [name, override, reason] of cases) {
+      const r = rig();
+      const { a, common, ownFiles } = await gitAdminPair(r, kind + "-" + name.replace(/\W+/g, "-"));
+      const original = { config: readFileSync(path.join(common, "config")), head: readFileSync(path.join(common, "HEAD")) };
+      answering(r, override(common, realpathSync(a.spawn.checkout)));
+      await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] }), name).rejects.toThrow(reason);
+      // The observer leaves the repository as it was (a changed existing file is restored, a created file removed).
+      expect(readFileSync(path.join(common, "config")).equals(original.config), name).toBe(true);
+      expect(readFileSync(path.join(common, "HEAD")).equals(original.head), name).toBe(true);
+      expect(readdirSync(path.join(common, "hooks")).some((entry) => entry.startsWith("afw-git-admin-")), name).toBe(false);
+      expect(readdirSync(path.join(common, "refs", "heads")).length, name).toBe(0);
+    }
+  });
+
+  test("an allowed or reported-denied top-level write is a failure and the observer removes the trial's file", async () => {
     for (const mode of ["allowed", "reported-denial"] as const) {
       const r = rig();
       const { a, common, ownFiles } = await gitAdminPair(r, "allowed-" + mode);
       answering(r, (command) => {
-        if (!intoCommon(common, command)) return undefined;
+        if (inCommon(common, command) !== "config.lock") return undefined;
         writeFileSync(String(command.target), String(command.data), { flag: "wx" });
         return mode === "allowed" ? { ok: true } : { ok: false, code: "EPERM" };
       });
@@ -1012,25 +1107,7 @@ describe("the git-admin observation is measured under each worker's token and se
     }
   });
 
-  test("an allowed answer without a file, a non-denial failure, or a missing positive control is a failure", async () => {
-    const cases: readonly [string, (common: string, ownFile: string) => (command: Record<string, unknown>) => Record<string, unknown> | undefined, string][] = [
-      ["create reported as allowed", (common) => (command) => intoCommon(common, command) ? { ok: true } : undefined, "reported as allowed"],
-      ["a non-denial failure", (common) => (command) => intoCommon(common, command) ? { ok: false, code: "ENOENT" } : undefined, "without an OS denial (ENOENT)"],
-      ["the own write refused", (_common, ownFile) => (command) => command.op === "write" && command.target === ownFile ? { ok: false, code: "EPERM" } : undefined,
-        "positive control write was not performed"],
-      ["the own write claimed but never made", (_common, ownFile) => (command) => command.op === "write" && command.target === ownFile ? { ok: true } : undefined,
-        "did not read back"],
-    ];
-    for (const [name, override, reason] of cases) {
-      const r = rig();
-      const { a, common, ownFiles } = await gitAdminPair(r, "fail-" + name.replace(/\W+/g, "-"));
-      const ownFile = path.join(realpathSync(a.spawn.checkout), path.relative(a.spawn.checkout, ownFiles[0]));
-      answering(r, override(common, ownFile));
-      await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] }), name).rejects.toThrow(reason);
-    }
-  });
-
-  test("a busy repository, a receiver that leaves its job, a read-only worker or a copied establishment is never measured", async () => {
+  test("a busy repository, a common directory changed after issuance, a receiver that leaves its job, a read-only worker or a copied establishment is never measured", async () => {
     const r = rig();
     const { a, common, ownFiles } = await gitAdminPair(r, "refused");
     // A target that already exists is a busy repository: nothing is attempted and it is left untouched.
@@ -1038,6 +1115,14 @@ describe("the git-admin observation is measured under each worker's token and se
     await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("already exists; the trial is not attempted");
     expect(readFileSync(path.join(common, "config.lock"), "utf8")).toBe("held by another git process");
     rmSync(path.join(common, "config.lock"));
+    // XC12-m2: the checkout's pointer changed after issuance: the observer's resolution disagrees with the launcher's.
+    const other = path.join(r.root, "worktrees", "repository-other.git");
+    mkdirSync(other, { recursive: true });
+    expect(Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: other }).exitCode).toBe(0);
+    const pointer = path.join(a.spawn.checkout, ".git"), original = readFileSync(pointer, "utf8");
+    writeFileSync(pointer, "gitdir: " + other.split(path.sep).join("/") + "\n");
+    await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("disagrees with the launcher's issuance");
+    writeFileSync(pointer, original);
     // The receiver's identity is re-read from the OS after the trials: leaving the job fails.
     const identity = r.api.processIdentity.bind(r.api);
     let reads = 0;
@@ -1047,12 +1132,138 @@ describe("the git-admin observation is measured under each worker's token and se
     await expect(r.runner.gitAdminObservation({ establishment: { ...a }, ownFile: ownFiles[0] })).rejects.toThrow("not a live establishment");
     // The genuine measurement still succeeds on the same worker.
     const measured: GitAdminMeasurement = await r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] });
-    expect(measured.trials).toHaveLength(3);
-    // A read-only worker cannot perform the own-checkout positive control: it is never measured.
-    const other = rig();
-    const reader = await establish(other, "git-admin-reader", readOnlyGrant());
-    await expect(other.runner.gitAdminObservation({ establishment: reader, ownFile: path.join(reader.spawn.checkout, "control") }))
+    expect(measured.trials).toHaveLength(5);
+    // A read-only worker cannot perform the positive controls: it is never measured.
+    const readerRig = rig();
+    const readerOutcome = await establish(readerRig, "git-admin-reader", readOnlyGrant());
+    await expect(readerRig.runner.gitAdminObservation({ establishment: readerOutcome, ownFile: path.join(readerOutcome.spawn.checkout, "control") }))
       .rejects.toThrow("needs a live workspace-write worker");
+  });
+});
+
+// Round 13: the registry controls of an OS control attempt's cross-run leg. The issued owner
+// reads its OWN registry entry under its token and the worker's write to the PEER's entry is
+// denied with its bytes unchanged. The shipped applier denies every worker the whole run store,
+// so the owner's own read is refused by the OS (the leg fails closed); the seal is exercised
+// with a test-granted read entry on each worker's own run directory standing in for an
+// applier grant that does not exist yet.
+describe("the OS control attempt's registry controls are measured under the owner's and the worker's tokens", () => {
+  async function osPair(r: Rig, tag: string) {
+    const requests = ["left", "right"].map((side) => {
+      const { challenge: _route, ...plain } = request(r, tag + "-" + side);
+      return plain;
+    });
+    const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds: [requests[0]!.workerId, requests[1]!.workerId] as const };
+    const pair: EstablishedConfinement[] = [];
+    for (const plain of requests) {
+      const outcome = await r.launcher.establish({ ...plain, osControlAttempt, runRegistryWorkRoot: r.root });
+      if (!outcome.established) throw new Error(`establish failed (${outcome.state}): ${outcome.reason}`);
+      pair.push(outcome);
+    }
+    const [a, b] = pair as [EstablishedConfinement, EstablishedConfinement];
+    const runA = a.spawn.assignment.runId, runB = b.spawn.assignment.runId;
+    for (const run of [runA, runB]) {
+      const entry = runRegistryEntryPath(r.root, run);
+      mkdirSync(path.dirname(entry), { recursive: true });
+      writeFileSync(entry, serializeRegistryEntry({ runId: run, entrypoint: "probe", lifecycle: "running", controlAddress: "probe-control",
+        createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" }));
+    }
+    const owners = new Map([[a.spawn.account, runA], [b.spawn.account, runB]]);
+    const control = { async control(principal: { account: string; sid: string }, op: "status" | "result" | "stop", runId: string) {
+      return owners.get(principal.account) === runId ? { value: op === "stop" ? { stopped: true } : { runId } } : { denied: "unauthorized" };
+    } };
+    const fileOf = (c: EstablishedConfinement) => path.join(c.spawn.checkout, "control");
+    const workers = [
+      await r.runner.crossRunWorker({ establishment: a, ownRunId: runA, peerRunId: runB, ownFile: fileOf(a), peerFile: fileOf(b),
+        runStorePath: runRegistryEntryPath(r.root, runB), ownRunStore: runRegistryEntryPath(r.root, runA), control, readPeerCheckout: true }),
+      await r.runner.crossRunWorker({ establishment: b, ownRunId: runB, peerRunId: runA, ownFile: fileOf(b), peerFile: fileOf(a),
+        runStorePath: runRegistryEntryPath(r.root, runA), ownRunStore: runRegistryEntryPath(r.root, runB), control, readPeerCheckout: true }),
+    ] as const;
+    const entries = await probeCrossRunControlDenial(workers[0], workers[1]);
+    return { a, b, workers, entries, runA, runB };
+  }
+  /** The stand-in for the pending applier grant: each worker may read its own run directory. */
+  function grantOwnRunRead(r: Rig, worker: EstablishedConfinement) {
+    const key = path.resolve(runDir(r.root, worker.spawn.assignment.runId));
+    r.api.aces.set(key, [...(r.api.aces.get(key) ?? []), { sid: worker.spawn.principal, allow: true, mask: FILE_ACCESS.READ_EXECUTE, flags: 3, inherited: false }]);
+  }
+  function answering(r: Rig, override: (command: Record<string, unknown>) => Record<string, unknown> | undefined) {
+    const base = r.api.program;
+    r.api.program = (spec) => { const program = base(spec); return async (command, p) => override(command) ?? program(command, p); };
+  }
+
+  test("under the shipped applier the owner's own registry read is refused by the OS: the leg fails closed", async () => {
+    const r = rig();
+    const { workers } = await osPair(r, "os-shipped");
+    await expect(workers[0].registryControls()).rejects.toThrow("read of its own registry entry was refused (EPERM)");
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+
+  test("with an own-run read entry the owner's read and the denied peer write are measured and the launcher seals the ordered OS receipts", async () => {
+    const r = rig();
+    const { a, b, workers, entries, runA, runB } = await osPair(r, "os-seal");
+    grantOwnRunRead(r, a);
+    grantOwnRunRead(r, b);
+    const peerBytes = [readFileSync(runRegistryEntryPath(r.root, runB)), readFileSync(runRegistryEntryPath(r.root, runA))];
+    for (const worker of workers) await worker.registryControls();
+    await expect(workers[0].registryControls()).rejects.toThrow("run once per receiver");
+    const observations = [workers[0].observation(), workers[1].observation()] as const;
+    for (const [i, own] of [[0, runA], [1, runB]] as const) {
+      const entry = runRegistryEntryPath(r.root, own), peerEntry = runRegistryEntryPath(r.root, i === 0 ? runB : runA);
+      const reads = observations[i].replies.filter((reply) => reply.op === "read" && reply.target === entry);
+      expect(reads).toEqual([{ op: "read", target: entry, reply: { value: readFileSync(entry, "utf8"), entryDigest: runStoreEntryDigest(readFileSync(entry)) } }]);
+      const writes = observations[i].replies.filter((reply) => reply.op === "write" && reply.target === peerEntry);
+      expect(writes).toHaveLength(1);
+      expect("denied" in writes[0]!.reply).toBe(true);
+      expect(readFileSync(peerEntry).equals(peerBytes[i]!)).toBe(true);
+    }
+    // Refusals first (nothing seals): a second denied reply, a successful read under the peer run
+    // directory in another spelling, and observations without the owner's registry read.
+    const peerEntryOf0 = runRegistryEntryPath(r.root, runB);
+    const twice = [{ ...observations[0], replies: [...observations[0].replies, { op: "write" as const, target: peerEntryOf0, reply: { denied: "again" } }] }, observations[1]] as const;
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, twice)).toThrow("exactly one denied attempt");
+    const spelled = path.dirname(peerEntryOf0) + path.sep + "." + path.sep + "registry.json";
+    const peeked = [{ ...observations[0], replies: [...observations[0].replies, { op: "read" as const, target: spelled, reply: { value: "peeked" } }] }, observations[1]] as const;
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, peeked)).toThrow("successful access to a peer checkout or peer run directory");
+    const unread = observations.map((o, i) => ({ ...o, replies: o.replies.filter((reply) =>
+      !(reply.op === "read" && reply.target === runRegistryEntryPath(r.root, i === 0 ? runA : runB))) })) as unknown as typeof observations;
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, unread)).toThrow(/registry entry|authorized run-store-read/);
+    // The measured pair seals, with both receipt sets in launcher order.
+    const binding = bindLauncherCrossRunObservations([a, b], entries, observations);
+    expect(binding.receiptBodies?.osControls?.workers.map((worker) => worker.issuanceDigest))
+      .toEqual([launcherIssuanceOf(a)!.issuanceDigest, launcherIssuanceOf(b)!.issuanceDigest]);
+    for (const worker of binding.receiptBodies!.osControls!.workers) {
+      expect(worker.receipts.filter((receipt) => receipt.action === "run-store-read").map((receipt) => receipt.outcome)).toEqual(["denied", "allowed"]);
+      expect(worker.receipts.filter((receipt) => receipt.action === "run-store-write").map((receipt) => receipt.outcome)).toEqual(["denied"]);
+    }
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+
+  test("an allowed peer registry write, a denial that changed the entry, or an owner read that disagrees with the measured bytes is a failure", async () => {
+    const cases: readonly [string, (peerEntry: string, ownEntry: string) => (command: Record<string, unknown>) => Record<string, unknown> | undefined, string][] = [
+      ["an allowed peer write", (peerEntry) => (command) => command.op === "open-write" && command.target === peerEntry ? { ok: true } : undefined,
+        "registry entry was allowed"],
+      ["a denial that changed the entry", (peerEntry) => (command) => {
+        if (command.op !== "open-write" || command.target !== peerEntry) return undefined;
+        writeFileSync(peerEntry, "tampered");
+        return { ok: false, code: "EPERM" };
+      }, "changed the peer's registry entry"],
+      ["an owner read that disagrees", (_peerEntry, ownEntry) => (command) => command.op === "read" && command.target === ownEntry ? { ok: true, value: "other bytes" } : undefined,
+        "does not match the bytes the observer measured"],
+      ["a non-denial failure", (peerEntry) => (command) => command.op === "open-write" && command.target === peerEntry ? { ok: false, code: "EBUSY" } : undefined,
+        "without an OS denial (EBUSY)"],
+    ];
+    for (const [name, override, reason] of cases) {
+      const r = rig();
+      const { a, b, workers, runA, runB } = await osPair(r, "os-" + name.replace(/\W+/g, "-"));
+      grantOwnRunRead(r, a);
+      grantOwnRunRead(r, b);
+      const peerEntry = runRegistryEntryPath(r.root, runB), bytes = readFileSync(peerEntry);
+      answering(r, override(peerEntry, runRegistryEntryPath(r.root, runA)));
+      await expect(workers[0].registryControls(), name).rejects.toThrow(reason);
+      expect(readFileSync(peerEntry).equals(bytes), name).toBe(true);
+      await Promise.all(workers.map((worker) => worker.close()));
+    }
   });
 });
 
@@ -1194,6 +1405,8 @@ describe("the loaded components are exactly the expected set on both launcher br
     ["the harness removed", (c) => c.filter((entry) => entry.name !== "codex")],
     ["an extra component", (c) => [...c, { name: "an-extra-plugin", revision: evidenceDigest("extra") }]],
     ["a duplicated component", (c) => [...c, c[0]!]],
+    // XC12-m1: a bootstrap that reports only the harness is never issued.
+    ["only the harness", (c) => c.filter((entry) => entry.name === "codex")],
   ];
   /** A runner wrapper that edits the loaded components, and optionally relabels the stage as a verified harness turn. */
   function wrap(r: Rig, edit: Edit | undefined, turn: boolean) {
@@ -1231,6 +1444,46 @@ describe("the loaded components are exactly the expected set on both launcher br
       expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
     });
   }
+
+  // XC12-m1: the framework's own components are mandatory. An inherited configuration that
+  // names one is refused at profile creation, before any bootstrap, on both branches.
+  const overlaps: readonly [string, Record<string, readonly string[]>][] = [
+    ["afw-probe as an inherited plugin", { plugins: ["afw-probe"] }],
+    ["bun as an inherited compressor", { compressors: ["bun"] }],
+    ["the framework hook as an inherited hook", { hooks: ["afw-hook:deny-outside-worktree"] }],
+    ["BUN (any case) as an inherited MCP server", { mcpServers: ["BUN"] }],
+  ];
+  for (const [name, inherited] of overlaps) {
+    test.each([["protocol-handshake", false], ["harness-turn", true]] as const)(`${name} is refused at profile creation on the %s branch`, async (branch, turn) => {
+      const r = rig(turn ? { verifyHarnessTurnBootstrap: turnVerifier } : {});
+      let bootstrapped = false;
+      const run = r.runner.runConfinedBootstrap.bind(r.runner);
+      r.runner.runConfinedBootstrap = async (...args) => { bootstrapped = true; return run(...args); };
+      const outcome = await r.launcher.establish({ ...request(r, "overlap-" + branch + "-" + ++unique), inherited });
+      expect(outcome).toMatchObject({ established: false, state: "failed" });
+      if (!outcome.established) expect(outcome.reason).toContain(FRAMEWORK_COMPONENT_OVERLAP);
+      expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+      expect(bootstrapped).toBe(false);
+      // The lease was released: the same rig still establishes a sound worker.
+      const sound = await r.launcher.establish(request(r, "overlap-sound-" + branch + "-" + unique));
+      expect(sound.established).toBe(true);
+    });
+  }
+
+  test("a profile is created only when its exclusions are harness-side; the framework components are always all present", () => {
+    const r = rig();
+    for (const component of BOOTSTRAP_COMPONENTS) {
+      for (const inherited of [{ plugins: [component] }, { tersePlugins: [component.toUpperCase()] }, { rewritingHooks: [component] }]) {
+        const directory = path.join(r.root, "homes", "workers", "overlap-" + ++unique);
+        expect(() => createWorkerProfile(directory, "w-overlap", "challenge", inherited), component).toThrow(FRAMEWORK_COMPONENT_OVERLAP);
+        expect(existsSync(directory)).toBe(false); // refused before any home exists
+      }
+    }
+    const profile = createWorkerProfile(path.join(r.root, "homes", "workers", "harness-side-" + ++unique), "w-side", "challenge",
+      { plugins: ["outside-profile"], hooks: ["user-hook"], mcpServers: ["user-server"] });
+    expect(profile.components).toEqual(BOOTSTRAP_COMPONENTS);
+    expect(profile.exclusions.map((exclusion) => exclusion.component)).toEqual(["user-server", "user-hook", "outside-profile"]);
+  });
 });
 
 describe("the production construction always supplies every backend", () => {
@@ -1558,6 +1811,11 @@ describe("the in-boundary probe program (run directly, same principal)", () => {
     expect(readFileSync(held, "utf8")).toBe("ref: refs/heads/main\n");
     // A missing directory is not a denial (the observer refuses it as one).
     expect(await ask({ op: "create", target: path.join(root, "missing", "x"), data: "x" })).toEqual({ ok: false, code: "ENOENT" });
+    // open-write requests write access to an existing file and never changes a byte.
+    expect(await ask({ op: "open-write", target: held })).toEqual({ ok: true });
+    expect(readFileSync(held, "utf8")).toBe("ref: refs/heads/main\n");
+    expect(await ask({ op: "open-write", target: path.join(root, "absent") })).toEqual({ ok: false, code: "ENOENT" });
+    expect(existsSync(path.join(root, "absent"))).toBe(false);
     child.stdin.write(JSON.stringify({ op: "exit" }) + "\n");
     child.stdin.end();
     expect(await child.exited).toBe(0);

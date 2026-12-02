@@ -346,6 +346,31 @@ test("a trusted bootstrap observation is the only source of the control results 
   // A profile that carries no expected set is refused (fail closed).
   const { components: _dropped, ...bareProfile } = d.profile;
   expect(() => verifyTrustedBootstrapObservation(raw, { ...d, profile: bareProfile } as typeof d)).toThrow();
+  // XC12-m1: the framework's own components are mandatory, also when an exclusion slipped
+  // past profile creation: no expected set, and neither the full set nor the harness alone verifies.
+  // Each observation is rebuilt for its descriptor (its config digest and derived controls), so only the component check decides.
+  const rawFor = (desc: typeof d, loaded: readonly { name: string; revision: string }[]) => {
+    const rebuilt = { ...trusted, configDigest: bootstrapConfigDigest(desc) };
+    return { ...raw, configDigest: rebuilt.configDigest, loadedComponents: loaded, probe: controlsFromTrusted(rebuilt, "probe"),
+      harness: controlsFromTrusted(rebuilt, "harness"), trusted: rebuilt, controlObservation: controlObservationOfTrusted(rebuilt, desc) };
+  };
+  const harnessOnly = components.filter((c) => c.name === "codex");
+  const excluding = (component: string) => ({ ...d, profile: { ...d.profile, exclusions: [...d.profile.exclusions,
+    { component, kind: "plugin" as const, revision: "1", decision: "excluded" as const, reason: "slipped past profile creation" }] } });
+  // A harness-side exclusion added the same way still verifies (the rebuild is sound).
+  expect(() => verifyTrustedBootstrapObservation(rawFor(excluding("outside-profile"), components), excluding("outside-profile"))).not.toThrow();
+  for (const [component, reason] of [["afw-probe", "excludes the framework component afw-probe"], ["bun", "excludes the framework component bun"],
+    ["afw-hook:deny-outside-worktree", "excludes the framework component afw-hook:deny-outside-worktree"], ["AFW-PROBE", "excludes the framework component AFW-PROBE"],
+    ["codex", "excludes the pinned harness"]] as const) {
+    const slipped = excluding(component);
+    expect(expectedLoadedComponents(slipped), component).toBeUndefined();
+    expect(() => verifyTrustedBootstrapObservation(rawFor(slipped, components), slipped), component).toThrow(reason);
+    expect(() => verifyTrustedBootstrapObservation(rawFor(slipped, harnessOnly), slipped), component).toThrow(reason);
+  }
+  // A profile that carries a reduced framework set is refused the same way.
+  const reduced = { ...d, profile: { ...d.profile, components: ["codex"] } };
+  expect(expectedLoadedComponents(reduced)).toBeUndefined();
+  expect(() => verifyTrustedBootstrapObservation(rawFor(reduced, harnessOnly), reduced)).toThrow("does not carry exactly the framework's own components");
   // The canonical kind and the honest performer are accepted; the launcher-bound provenance is their derivation.
   const canonical = { ...trusted, stages: { ...trusted.stages, harness: { ...stage(12, true), harness: { ...stage(12, true).harness!,
     kind: "protocol-handshake", denialPerformer: "probe-program" as const } } } };

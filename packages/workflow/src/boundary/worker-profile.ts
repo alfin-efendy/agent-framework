@@ -166,22 +166,39 @@ export const BOOTSTRAP_HOOK_COMPONENT = "afw-hook:deny-outside-worktree";
  * observation must report.
  */
 export const BOOTSTRAP_COMPONENTS: readonly string[] = Object.freeze(["afw-probe", "bun", BOOTSTRAP_HOOK_COMPONENT]);
+/**
+ * Whether a component name is one of the framework's own bootstrap components (compared
+ * case-insensitively). They are mandatory: an exclusion may name only an inherited,
+ * harness-side component, never one of these.
+ */
+export function isBootstrapComponent(name: unknown): boolean {
+  return typeof name === "string" && BOOTSTRAP_COMPONENTS.includes(name.trim().toLowerCase());
+}
+/** The refusal of a profile whose inherited configuration names a framework component. */
+export const FRAMEWORK_COMPONENT_OVERLAP = "Inherited configuration overlaps a framework bootstrap component";
 
 export interface LaunchProfile extends VerifiedWorkerProfile {
   readonly directory: string;
   readonly environment: Readonly<Record<string, string> & { HOME: string }>;
   /**
-   * The framework components this worker's bootstrap must load: `BOOTSTRAP_COMPONENTS`
-   * minus any the profile excluded. A descriptor whose profile lacks it carries no expected
-   * set, and a bootstrap observation against it is refused.
+   * The framework components this worker's bootstrap must load: exactly
+   * `BOOTSTRAP_COMPONENTS` (mandatory, never excluded). A descriptor whose profile lacks
+   * them, or carries any other set, has no expected set, and its bootstrap is refused.
    */
   readonly components: readonly string[];
 }
 
 /** Create a fresh home. The confined creator supplies only these harness config
- * locations and separately provisions the admitted credential route. */
+ * locations and separately provisions the admitted credential route. An inherited
+ * configuration that names a framework component is refused before any home exists:
+ * exclusions apply only to inherited harness-side components. */
 export function createWorkerProfile(directory: string, workerId: string, challenge: string,
   inherited: InheritedConfiguration): LaunchProfile {
+  const verified = verifyWorkerProfile(workerId, inherited, { sessionSeed: challenge });
+  const overlap = verified.exclusions.find((exclusion) => isBootstrapComponent(exclusion.component));
+  if (overlap) {
+    throw new Error(`${FRAMEWORK_COMPONENT_OVERLAP} (${overlap.component}): the framework's own components are mandatory and never excluded`);
+  }
   mkdirSync(path.dirname(directory), { recursive: true });
   mkdirSync(directory, { mode: 0o700 });
   const homes = {
@@ -193,8 +210,5 @@ export function createWorkerProfile(directory: string, workerId: string, challen
     HERMES_HOME: path.join(directory, "hermes"),
   };
   for (const dir of new Set(Object.values(homes))) if (dir !== directory) mkdirSync(dir, { mode: 0o700 });
-  const verified = verifyWorkerProfile(workerId, inherited, { sessionSeed: challenge });
-  const excluded = new Set(verified.exclusions.map((exclusion) => exclusion.component));
-  return { ...verified, directory, environment: Object.freeze(homes),
-    components: Object.freeze(BOOTSTRAP_COMPONENTS.filter((component) => !excluded.has(component))) };
+  return { ...verified, directory, environment: Object.freeze(homes), components: Object.freeze([...BOOTSTRAP_COMPONENTS]) };
 }

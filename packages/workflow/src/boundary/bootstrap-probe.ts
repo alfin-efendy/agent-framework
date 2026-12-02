@@ -4,6 +4,7 @@ import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execu
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
 import { harnessName, routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
+import { BOOTSTRAP_COMPONENTS, isBootstrapComponent } from "./worker-profile.ts";
 
 function digest(value: unknown): string {
   return "sha-256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -380,27 +381,50 @@ export interface ConfinedBootstrapRunner {
 const receipt = (value: unknown): value is string => typeof value === "string" && /^sha-256:[a-f0-9]{64}$/.test(value);
 
 /**
- * The EXACT component set a bootstrap must report as loaded for an issued descriptor:
- * the profile's framework components (`LaunchProfile.components`) and the pinned harness
- * (`harnessName(descriptor.executable)`), minus every component the profile excluded.
- * Undefined when the issued profile carries no expected set (verification then fails closed).
+ * Why an issued descriptor carries no expected component set (undefined when it does):
+ * the framework's own components are mandatory, so the profile must carry exactly
+ * `BOOTSTRAP_COMPONENTS` and exclude none of them, and the pinned harness must be neither
+ * excluded nor a framework component's name.
+ */
+function expectedSetDefect(descriptor: EffectiveLaunchDescriptor): string | undefined {
+  const framework = descriptor.profile?.components;
+  if (!Array.isArray(framework)) return "the issued profile carries no expected component set";
+  if (framework.length !== BOOTSTRAP_COMPONENTS.length || BOOTSTRAP_COMPONENTS.some((component) => !framework.includes(component))) {
+    return "the issued profile does not carry exactly the framework's own components";
+  }
+  const exclusions = Array.isArray(descriptor.profile.exclusions) ? descriptor.profile.exclusions : [];
+  const framed = exclusions.find((exclusion) => isBootstrapComponent(exclusion?.component));
+  if (framed) return `the issued profile excludes the framework component ${framed.component}`;
+  const harness = harnessName(descriptor.executable);
+  if (isBootstrapComponent(harness)) return "the pinned harness collides with a framework component";
+  if (exclusions.some((exclusion) => typeof exclusion?.component === "string" && exclusion.component.trim().toLowerCase() === harness)) {
+    return "the issued profile excludes the pinned harness";
+  }
+  return undefined;
+}
+
+/**
+ * The EXACT component set a bootstrap must report as loaded for an issued descriptor: the
+ * framework's own components (`BOOTSTRAP_COMPONENTS`, mandatory; the profile's
+ * `LaunchProfile.components` must be exactly them) and the pinned harness
+ * (`harnessName(descriptor.executable)`). Undefined when the issued profile carries no
+ * sound expected set, so verification and issuance fail closed.
  */
 export function expectedLoadedComponents(descriptor: EffectiveLaunchDescriptor): string[] | undefined {
-  const framework = descriptor.profile?.components;
-  if (!Array.isArray(framework)) return undefined;
-  const excluded = new Set((descriptor.profile.exclusions ?? []).map((exclusion) => exclusion.component));
-  return [...framework, harnessName(descriptor.executable)].filter((component) => !excluded.has(component));
+  if (expectedSetDefect(descriptor)) return undefined;
+  return [...BOOTSTRAP_COMPONENTS, harnessName(descriptor.executable)];
 }
 
 /**
  * The first defect of a bootstrap's loaded components against the expected set (undefined
- * when sound): every entry named and revisioned, none duplicated, none missing, none extra
- * (an excluded component included), and the harness exactly the pinned revision.
+ * when sound): a sound expected set (see `expectedLoadedComponents`), every entry named and
+ * revisioned, none duplicated, none missing, none extra (an excluded component included),
+ * and the harness exactly the pinned revision.
  */
 export function loadedComponentsError(loaded: unknown, descriptor: EffectiveLaunchDescriptor): string | undefined {
-  const expected = expectedLoadedComponents(descriptor);
-  if (!expected) return "the issued profile carries no expected component set";
-  if (new Set(expected).size !== expected.length) return "the pinned harness collides with a framework component";
+  const defect = expectedSetDefect(descriptor);
+  if (defect) return defect;
+  const expected = expectedLoadedComponents(descriptor)!;
   if (!Array.isArray(loaded)) return "the bootstrap reports no loaded components";
   const entries = loaded as readonly { readonly name?: unknown; readonly revision?: unknown }[];
   if (entries.some((entry) => typeof entry?.name !== "string" || !entry.name.trim() || typeof entry.revision !== "string" ||

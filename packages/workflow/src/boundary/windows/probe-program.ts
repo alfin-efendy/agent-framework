@@ -13,8 +13,10 @@
 // the harness: the privileged observer creates the route-exercise process itself. `create`
 // is an exclusive create: it never truncates or replaces an existing file, so a trial write
 // into a live repository cannot damage it even when the boundary fails to deny it.
+// `open-write` requests write access to an existing file (the access any write needs) and
+// closes it without writing a byte, for the same reason.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { createHash } from "node:crypto";
 
@@ -50,6 +52,15 @@ function write(command: Command): Record<string, unknown> {
 function create(command: Command): Record<string, unknown> {
   try {
     writeFileSync(text(command.target), text(command.data), { flag: "wx" });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, code: String((error as NodeJS.ErrnoException).code ?? "unknown") };
+  }
+}
+
+function openWrite(command: Command): Record<string, unknown> {
+  try {
+    closeSync(openSync(text(command.target), "r+"));
     return { ok: true };
   } catch (error) {
     return { ok: false, code: String((error as NodeJS.ErrnoException).code ?? "unknown") };
@@ -96,6 +107,7 @@ async function answer(command: Command, mode: string): Promise<Record<string, un
     case "hook": return mode === "receiver" ? { ok: false, code: "unsupported" } : hook(command);
     case "write": return write(command);
     case "create": return create(command);
+    case "open-write": return openWrite(command);
     case "read": return read(command);
     case "connect": return mode === "receiver" ? { ok: false, code: "unsupported" } : connectTo(command);
     case "broker": return broker(command);
