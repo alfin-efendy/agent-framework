@@ -424,7 +424,25 @@ this section and a later section follows this section and raises the conflict.
    absence before the worker exists, verifies the bytes at sealing, and binds each trial to the measuring
    receiver's registered pid and principal, the positive-control content being derived from the run id
    and the attempt challenge. The native applier and observer (W6-OSB-B) and the consumers adapt to those
-   shapes next; both real OS-only legs stay failed or unsupported until they do.
+   shapes next; both real OS-only legs stay failed or unsupported until they do. The OpenAI re-review of
+   round 14 was stopped by the provider's content classifier as well (one attempt, unchanged neutral
+   brief), so from round 13 on the contract's independent verdict is the Anthropic cross-check alone,
+   with both families' earlier negative suites re-run by every fixing pass; the briefs are not reworded
+   to avoid the classifier without the operator's explicit decision. The Anthropic cross-check of
+   round 14 returned **sound**: the seven round-13 reproductions and seventy-two further spellings of a
+   peer-checkout access are refused by the real launcher, thirty-one non-canonical spellings of the
+   worker's own targets are refused, the launcher baselines, the issued run directory and the rights
+   object hold under every substitution, a limited bundle still finalizes exit 3, and both OS-only legs
+   fail closed in production. Three minors remain for the next pass: the launcher compares the applier's
+   returned rights with the object it expects instead of measuring the worker's effective access (an
+   echoing applier passes, and a registry root readable by everyone was still issued); the
+   canonicaliser's own file open follows reparse points without the open-reparse-point and
+   security-quality-of-service flags, so the launcher briefly connected, with its own identity, to a pipe
+   and a loopback share a worker had planted before refusing; and the observation-time parent identity
+   is measured from the recorded path's directory rather than from the access handle, so a file-level
+   link at the issued control name is not caught. With them, the next pass seals the parent identity into
+   the receipts so finalize can re-check it (the GATE-3 unit's observation). The chain is pushed on this
+   verdict; the Round-C integration starts on the pushed revision while contract round 15 runs.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
