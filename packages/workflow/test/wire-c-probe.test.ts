@@ -207,8 +207,9 @@ describe("M4 cleanup: a worker established before a failed setup is released thr
     const failed = await factory.openProbeAttempt(offlineRequest());
     expect(failed).toMatchObject({ opened: false, state: "failed" });
     expect(fixture.releasedUnopened).toHaveLength(1);
-    // Both accounts are free again: a fresh attempt leases two distinct principals.
-    expect(await factory.openProbeAttempt(offlineRequest())).toMatchObject({ opened: true });
+    // Both accounts are free again: a fresh attempt — in fresh run directories (a new daemon
+    // scope over the SAME launcher and identity pool) — leases two distinct principals.
+    expect(await factoryOver(fixture, "wc-unopened-retry").openProbeAttempt(offlineRequest())).toMatchObject({ opened: true });
   });
 
   test("a failed native cleanup is reported and the lease stays HELD (never assumed released)", async () => {
@@ -327,9 +328,10 @@ describe("RB-R03: every setup failure after the first establishment goes through
       // The released first run's registry entry is settled, never left `running`.
       const rows = await new RunRegistry(workRoot).list();
       expect(rows.map((row) => row.lifecycle)).toEqual(["cancelled"]);
-      // Both accounts are free again.
+      // Both accounts are free again: a retry in fresh run directories (a new daemon scope over
+      // the SAME launcher and identity pool) leases both.
       establish.mockRestore();
-      expect(await factory.openProbeAttempt(offlineRequest())).toMatchObject({ opened: true });
+      expect(await factoryOver(fixture, "wc-r03-retry").openProbeAttempt(offlineRequest())).toMatchObject({ opened: true });
     } finally { establish.mockRestore(); }
   });
 });

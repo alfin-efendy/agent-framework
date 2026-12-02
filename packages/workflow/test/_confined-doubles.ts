@@ -394,7 +394,48 @@ function kernel32Api() {
     WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     SetEndOfFile: { args: ["u64"], returns: "i32" },
     CloseHandle: { args: ["u64"], returns: "i32" },
+    LocalFree: { args: ["u64"], returns: "u64" },
   }).symbols;
+}
+let advapi32: ReturnType<typeof advapi32Api> | undefined;
+function advapi32Api() {
+  return dlopen("advapi32.dll", {
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    GetSecurityDescriptorDacl: { args: ["u64", "ptr", "ptr", "ptr"], returns: "i32" },
+    SetNamedSecurityInfoW: { args: ["ptr", "u32", "u32", "ptr", "ptr", "u64", "ptr"], returns: "u32" },
+  }).symbols;
+}
+
+/**
+ * Give a fixture's scratch registry root the protected administrative layout: inheritance
+ * disabled and full control only for SYSTEM, Administrators and the supervisor's own account
+ * (inherited by every run directory), so no allow inherited from the drive reaches it. A root
+ * already in that layout (its workers' explicit denies included) is left as it is.
+ */
+function protectRegistryRoot(registry: string): void {
+  const api = windowsApi();
+  const supervisor = api.currentUserSid().toUpperCase();
+  const administrative = new Set([supervisor, "S-1-5-18", "S-1-5-32-544"]);
+  const current = api.fileSecurity(registry);
+  if (current.protected && current.aces.every((ace) => !ace.inherited && (!ace.allow || administrative.has(ace.sid.toUpperCase())))) return;
+  const wide = (value: string) => Buffer.from(value + "\0", "utf16le");
+  const advapi = advapi32 ??= advapi32Api();
+  const kernel = kernel32 ??= kernel32Api();
+  const descriptor = new BigUint64Array(1);
+  if (!advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    wide(`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${supervisor})`), 1 /* SDDL_REVISION_1 */, descriptor, null)) {
+    throw new Error("the rig could not build the protected registry descriptor");
+  }
+  try {
+    const present = new Int32Array(1), dacl = new BigUint64Array(1), defaulted = new Int32Array(1);
+    if (!advapi.GetSecurityDescriptorDacl(descriptor[0]!, present, dacl, defaulted) || !present[0] || !dacl[0]) {
+      throw new Error("the rig's protected registry descriptor has no DACL");
+    }
+    // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION: existing run directories
+    // are re-propagated from the protected root.
+    const status = advapi.SetNamedSecurityInfoW(wide(registry), 1 /* SE_FILE_OBJECT */, 0x4 | 0x80000000, null, null, dacl[0]!, null);
+    if (status !== 0) throw new Error(`the rig could not protect the registry root (Windows error ${status})`);
+  } finally { kernel.LocalFree(descriptor[0]!); }
 }
 
 /**
@@ -511,9 +552,12 @@ function applyRunStoreEntries(d: EffectiveLaunchDescriptor): void {
   if (process.platform === "win32") {
     const api = windowsApi();
     const sid = d.principal.toUpperCase();
-    // An explicit, inheritable deny of every right on the registry root (propagated to every
-    // existing peer and inherited by every later one), and exactly one explicit read-only
-    // grant on the worker's own run directory.
+    // The registry root is a PROTECTED descriptor whose only allows are SYSTEM, Administrators
+    // and the supervisor's own account (contract rounds 17-18); each worker adds an explicit,
+    // inheritable deny of every right (propagated to every existing peer and inherited by every
+    // later one), and its own run directory — unprotected, inheriting those denies — carries
+    // exactly one explicit read-only grant.
+    protectRegistryRoot(registry);
     api.setFileAce(registry, sid, false, FILE_ACCESS.ALL);
     api.setFileAce(owner, sid, true, FILE_ACCESS.READ_EXECUTE);
     return;
