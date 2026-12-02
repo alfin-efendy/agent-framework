@@ -26,7 +26,6 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import * as path from "node:path";
 import { evidenceDigest, isProvisioningItemId, probeConfigurationDigestOf } from "@afw/schemas";
-import type { ProvisioningItemId } from "@afw/schemas";
 import type { Redactor } from "@afw/compaction";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import {
@@ -44,7 +43,7 @@ import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import type { AgentDriver, DispatchRequest, OutputSource, RouteLookupRequest } from "../drivers/types.ts";
 import {
   prerequisiteIdsOf, productionDriverContext, readOnlyAssignment, releaseConfinedWorker, runRegistryIncarnation, structuredRungOf,
-  type ConfinedRelease, type ConfinedRoute, type ConfinedWorkerLauncher,
+  type ConfinedRelease, type ConfinedWorkerLauncher,
 } from "./confined-dispatch.ts";
 
 /**
@@ -153,14 +152,18 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
       // and verified SEPARATELY against the trusted resolution of a shipping adapter that
       // drives that route — the registered instance when it does, else the composition's
       // adapter for that route (an alternate mode such as the Codex app-server).
-      const tableKey = (resolution: ConfinedRoute) => resolution.tableRoute ?? resolution.route;
+      // The route binding a resolution names: a resolved route, or an unavailable one whose
+      // route itself resolved (only its provisioning is missing).
+      const bindingOf = (resolution: ReturnType<ConfinedWorkerLauncher["route"]>) =>
+        resolution && resolution.route !== undefined ? { mode: resolution.route, key: resolution.tableRoute ?? resolution.route } : undefined;
       const candidates = [registered, options.routeDriver?.(request.driverId, request.route)]
         .filter((candidate): candidate is AgentDriver => candidate !== undefined && candidate.id === request.driverId);
       let driver: AgentDriver | undefined;
       let resolved: ReturnType<ConfinedWorkerLauncher["route"]>;
       for (const candidate of candidates) {
         const resolution = options.route(candidate, lookup);
-        if (resolution && !("unavailable" in resolution) && tableKey(resolution) !== request.route) continue;
+        const candidateBinding = bindingOf(resolution);
+        if (candidateBinding && candidateBinding.key !== request.route) continue;
         driver = candidate;
         resolved = resolution;
         break;
@@ -170,22 +173,31 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           reason: `no shipping ${request.driverId} adapter of this composition drives the requested route ${request.route}` };
       }
       if (!resolved) return { opened: false, state: "failed", reason: `no trusted route resolution exists for ${request.driverId}` };
+      // The requested subject is bound to the EXACT adapter, its selected route key, that
+      // route's launch mode and adapter version BEFORE provisioning is consulted (review
+      // RB-R04: a missing binary never masks an invalid binding) and before either worker is
+      // leased (review B4): a subject naming another key, mode or adapter version than the
+      // trusted resolver selected for this adapter is refused, so a handoff can never attest
+      // a route the adapter did not resolve (or another route's executable).
+      const binding = bindingOf(resolved);
+      if ((binding && (request.route !== binding.key || request.subject.mode !== binding.mode)) ||
+          request.subject.adapterVersion !== driver.version) {
+        return { opened: false, state: "failed",
+          reason: `the probe subject (route ${request.route}, mode ${request.subject.mode}, adapter ${request.subject.adapterVersion}) ` +
+            `does not match the ${request.driverId} adapter's selected route ${binding?.key ?? "(unresolved)"} ` +
+            `(mode ${binding?.mode ?? "(unresolved)"}, adapter ${driver.version})` };
+      }
       if ("unavailable" in resolved) {
         const prerequisites = resolved.unavailable.filter(isProvisioningItemId);
         return prerequisites.length > 0
           ? { opened: false, state: "unsupported", prerequisites, reason: resolved.reason }
           : { opened: false, state: "failed", reason: resolved.reason };
       }
-      // The requested subject is bound to the EXACT adapter, its selected route key, that
-      // route's launch mode and its executable BEFORE either worker is leased (review B4):
-      // a subject naming another key, mode or adapter version than the trusted resolver
-      // selected for this adapter is refused, so a handoff can never attest a route the
-      // adapter did not resolve (or another route's executable).
-      if (request.route !== tableKey(resolved) || request.subject.mode !== resolved.route ||
-          request.subject.adapterVersion !== driver.version) {
-        return { opened: false, state: "failed",
-          reason: `the probe subject (route ${request.route}, mode ${request.subject.mode}, adapter ${request.subject.adapterVersion}) ` +
-            `does not match the ${request.driverId} adapter's selected route ${tableKey(resolved)} (mode ${resolved.route}, adapter ${driver.version})` };
+      // The run store the handoff names must be the store this daemon creates the probe runs
+      // in, inside the external work root: no fallback to a store the daemon never used.
+      const runStore = workRootRelative(registryRoot(options.workRoot));
+      if (!runStore) {
+        return { opened: false, state: "failed", reason: "the probe run store must resolve inside the external work root" };
       }
       const { subject } = request;
       const evidence = options.evidence?.(driver, resolved.route);
@@ -210,10 +222,17 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         const workerAttempt = `${opId}-a1`;
         const stepId = "probe";
         const grant = probeWorkerGrant(side, workerAttempt);
-        mkdirSync(path.join(registryRoot(options.workRoot), runId), { recursive: true });
         const checkout = path.join(options.workRoot, "worktrees", runId);
-        mkdirSync(checkout, { recursive: true });
         if (!workRootRelative(checkout)) return abandon("the probe checkout must resolve inside the external work root");
+        // EVERY setup step after the first acquisition is routed through the accountable
+        // cleanup (review RB-R03): a run-directory or checkout collision, or any other setup
+        // error, releases the workers already established and returns a typed failure.
+        try {
+          mkdirSync(path.join(registryRoot(options.workRoot), runId), { recursive: true });
+          mkdirSync(checkout, { recursive: true });
+        } catch (err) {
+          return abandon(`the probe setup of worker ${side} failed: ${(err as Error).message}`);
+        }
         const workerId = `afw-probe-${attemptId}-${side}`;
         const owner: BrokerAuthority = { workerId, runId, stepId, attemptId: workerAttempt, grant };
         let broker: PerWorkerBrokerEndpoint<BrokerAuthority>;
@@ -236,7 +255,13 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         const preContext = { hostOS: subject.hostOS, workRoot: options.workRoot, policy: subject.policy, model: dispatch.model,
           ...(evidence ? { harness: evidence.harness, harnessVersion: evidence.harnessVersion, probeRevision: evidence.probeRevision,
             observed: evidence.observed } : {}) };
-        const outputSource: OutputSource = structuredRungOf(driver, { ...dispatch, schema: PROBE_SCHEMA }, evidence ? preContext : undefined) ?? "text";
+        let outputSource: OutputSource;
+        try {
+          outputSource = structuredRungOf(driver, { ...dispatch, schema: PROBE_SCHEMA }, evidence ? preContext : undefined) ?? "text";
+        } catch (err) {
+          try { broker.close(); } catch { /* never claimed */ }
+          return abandon(`the probe setup of worker ${side} failed: ${(err as Error).message}`);
+        }
         let outcome: LaunchOutcome;
         try {
           outcome = await options.launcher.establish({
@@ -259,7 +284,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
                 reason: `${outcome.reason}; the leases of ${held.join(", ")} could not be released (native cleanup unverified)` };
             }
             return prerequisites.length > 0
-              ? { opened: false, state: "unsupported", prerequisites: prerequisites as ProvisioningItemId[], reason: outcome.reason }
+              ? { opened: false, state: "unsupported", prerequisites, reason: outcome.reason }
               : { opened: false, state: "failed", reason: `an unsupported establishment named no provisioning prerequisite: ${outcome.reason}` };
           }
           return abandon(outcome.reason, outcome.state);
@@ -345,7 +370,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           attemptId, request, configurationDigest: probeConfigurationDigestOf(views.map((view) => view.issuance)),
           driver, driverContext, lifecycle,
           observer: { workerIdentity: "afw-supervisor", grantDigest: evidenceDigest(grantCanonicalString(SUPERVISOR_GRANT)) },
-          runStore: workRootRelative(registryRoot(options.workRoot)) ?? "runs",
+          runStore,
           workers, authorizedControls: [...request.controls], launcher: { kind: "production", revision: LAUNCHER_REVISION },
         });
       } catch (err) {

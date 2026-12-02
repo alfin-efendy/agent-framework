@@ -224,6 +224,12 @@ function option(options: unknown, dimension: "model" | "effort"): RpcObject | un
   return options.find(o => o && (names.includes(o.id) || names.includes(o.category)));
 }
 
+/** The model ids a terminal `session/prompt` reply reports: its `model` and its `_meta.model` extension. */
+function terminalModelsOf(terminal: RpcObject): string[] {
+  const candidates = [terminal.model, terminal._meta && typeof terminal._meta === "object" ? terminal._meta.model : undefined];
+  return candidates.filter((model): model is string => typeof model === "string" && model.trim() !== "");
+}
+
 export abstract class AcpStdioProtocol implements AcpTransport {
   readonly launch = "os-process" as const;
   readonly route: string;
@@ -314,10 +320,15 @@ export abstract class AcpStdioProtocol implements AcpTransport {
       // on its notifications or terminal extension must also agree with that binding.
       if (terminal.sessionId !== undefined && (typeof terminal.sessionId !== "string" || !terminal.sessionId)) throw new Error("Invalid terminal session identity.");
       const observed = conn.observedSession && conn.observedSession !== sessionId ? conn.observedSession : terminal.sessionId ?? conn.observedSession ?? sessionId;
-      // The model that answered: the peer's own report during this turn, else the session's
-      // confirmed configuration. Forwarded unchanged; the driver refuses a contradiction.
+      // The model that answered (reviews M3, RB-R02): every model the peer itself reported for
+      // THIS turn — its terminal reply (`model`, or the `_meta.model` extension) and its last
+      // `config_option_update` — else the session's confirmed configuration. Any reported model
+      // that contradicts the requested one is the one forwarded, so conflicting turn evidence
+      // always reaches the driver's typed mismatch check; agreeing evidence is forwarded as is.
       const confirmed = option(session.config, "model")?.currentValue;
-      const answering = conn.turnModel ?? (typeof confirmed === "string" && confirmed ? confirmed : undefined);
+      const reported = [...terminalModelsOf(terminal), ...(conn.turnModel !== undefined ? [conn.turnModel] : [])];
+      const answering = reported.find((model) => model !== req.model) ?? reported[0] ??
+        (typeof confirmed === "string" && confirmed ? confirmed : undefined);
       const identity = { sessionId: observed || sessionId, turnId: conn.lastResponseId, reportedChanges: [...conn.changes],
         ...(answering !== undefined ? { model: answering } : {}) };
       const accepted = descriptor?.accepted();

@@ -19,7 +19,10 @@ import * as path from "node:path";
 import { evidenceDigest, launchChallengeOf, loadFixture, type CapabilityRecord, type ProbeReport, type ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher } from "../src/boundary/index.ts";
 import { verifyProbeAttempt, type ProbeAttempt, type ProbeAttemptRequest } from "../src/contracts/index.ts";
-import { createProbeScopedDaemon, productionRouteResolver } from "../src/daemon.ts";
+import { buildProductionDrivers, createProbeScopedDaemon, productionRouteDriver, productionRouteResolver } from "../src/daemon.ts";
+import type { EstablishedConfinement } from "../src/boundary/os-launcher.ts";
+import type { ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { createProbeSessionFactory } from "../src/supervisor/probe-session.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
@@ -250,5 +253,114 @@ describe("CONTRACT-M1 consumer: confined assignments carry the supervisor's run-
       incarnations.push(assignment.runIncarnation!);
     }
     expect(incarnations[0]).not.toBe(incarnations[1]);
+  });
+});
+
+describe("RB-R01: the FULL issued assignment must equal the durable one before any driver dispatch", () => {
+  test("an establishment whose issued deadline alone differs dispatches nothing and is released accountably", async () => {
+    const fixture = confinedLauncher();
+    const driver = new ConfinedRecordingDriver(fixture.launcher, { x: { value: "never" } });
+    // The launcher returns a view whose ONLY difference is the issued deadline; the seam can
+    // still release the real establishment behind it (so the cleanup is observable).
+    const real = new Map<unknown, EstablishedConfinement>();
+    const seam: ConfinedWorkerLauncher = {
+      ...fixture.seam(),
+      launcher: {
+        establish: async (request) => {
+          const outcome = await fixture.launcher.establish(request);
+          if (!outcome.established) return outcome;
+          const spawn = { ...outcome.spawn, assignment: { ...outcome.spawn.assignment, deadlineAt: outcome.spawn.assignment.deadlineAt + 1 } };
+          const doctored = { ...outcome, spawn } as EstablishedConfinement;
+          real.set(doctored, outcome);
+          return doctored;
+        },
+        releaseUnopened: (confinement) => fixture.launcher.releaseUnopened(real.get(confinement) ?? confinement),
+      },
+    };
+    const workRoot = freshWorkRoot("wc-r01");
+    const runId = `run-wc-r01-${++unique}`;
+    const supervisor = new Supervisor({ workRoot, drivers: { confined: driver }, gitRunner: new RecordingGitRunner("c".repeat(40)),
+      hostOS: HOST, launcher: seam });
+    await expect(supervisor.run({ script: "async function run(){ return await agent('x'); }", scriptId: "r01", args: null,
+      driverId: "confined", callerGrant: WRITE, runId }, WRITE)).rejects.toMatchObject({ envelope: { code: "execution-boundary-failed" } });
+    expect(driver.dispatched).toHaveLength(0);
+    expect(fixture.opened).toHaveLength(0);
+    expect(fixture.releasedUnopened).toHaveLength(1);
+    const record = path.join(workRoot, "runs", runId, "confined", `${runId}-call-0.jsonl`);
+    expect(JSON.parse(readFileSync(record, "utf8").trim().split("\n")[0]!)).toMatchObject({ release: "unopened-released", after: "mismatched-establishment" });
+  });
+});
+
+describe("RB-R03: every setup failure after the first establishment goes through the accountable cleanup", () => {
+  test("a second-checkout collision releases the first worker (one confirmed release) and returns a typed failure", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    const workRoot = freshWorkRoot("wc-r03");
+    const original = fixture.launcher.establish.bind(fixture.launcher);
+    // After the FIRST establishment, something already occupies the second worker's checkout path.
+    const establish = spyOn(fixture.launcher, "establish").mockImplementation(async (request) => {
+      const outcome = await original(request);
+      const runId = request.assignment?.runId ?? "";
+      if (outcome.established && runId.endsWith("-a")) writeFileSync(path.join(workRoot, "worktrees", runId.slice(0, -2) + "-b"), "occupied");
+      return outcome;
+    });
+    try {
+      const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+        drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route, workRoot, hostOS: HOST });
+      const failed = await factory.openProbeAttempt(offlineRequest());
+      expect(failed).toMatchObject({ opened: false, state: "failed" });
+      expect((failed as { reason: string }).reason).toMatch(/probe setup of worker b failed/);
+      expect(fixture.releasedUnopened).toHaveLength(1);
+      // Both accounts are free again.
+      establish.mockRestore();
+      expect(await factory.openProbeAttempt(offlineRequest())).toMatchObject({ opened: true });
+    } finally { establish.mockRestore(); }
+  });
+});
+
+describe("RB-R04: the exact route binding is validated BEFORE provisioning is consulted", () => {
+  const stockFactory = (present: boolean, label: string) => {
+    const fixture = confinedLauncher();
+    const workRoot = freshWorkRoot(label);
+    const binary = path.join(workRoot, "harness-binary");
+    writeFileSync(binary, "pinned harness bytes");
+    return createProbeSessionFactory({
+      launcher: fixture.launcher, drivers: buildProductionDrivers({ launcher: fixture.launcher }),
+      route: productionRouteResolver((name) => present && name === "codex" ? binary : null),
+      routeDriver: (driverId, route) => productionRouteDriver(driverId, route, { launcher: fixture.launcher }),
+      workRoot, hostOS: HOST,
+    });
+  };
+
+  test("an app-server request carrying the exec mode fails identically with the binary present and absent", async () => {
+    const outcomes = [];
+    for (const present of [true, false]) {
+      outcomes.push(await stockFactory(present, `wc-r04-${present}`).openProbeAttempt(requestFor("codex-exec", "app-server", "exec", "codex")));
+    }
+    for (const outcome of outcomes) {
+      expect(outcome).toMatchObject({ opened: false, state: "failed" });
+      expect((outcome as { reason: string }).reason).toMatch(/does not match/);
+    }
+    expect((outcomes[0] as { reason: string }).reason).toBe((outcomes[1] as { reason: string }).reason);
+    // A VALID binding with the binary absent is still the honest provisioning prerequisite.
+    expect(await stockFactory(false, "wc-r04-valid").openProbeAttempt(requestFor("codex-exec", "app-server", "app-server", "codex")))
+      .toMatchObject({ opened: false, state: "unsupported", prerequisites: ["harness.codex.installed"] });
+  });
+});
+
+describe("the handed-off run store is the daemon's own (no fallback to a store it never used)", () => {
+  test("a work root outside the external work root is refused before any worker is established", async () => {
+    const fixture = confinedLauncher();
+    const establish = spyOn(fixture.launcher, "establish");
+    const outside = path.join(path.dirname(resolveWorkRoot().workRoot), `afw-probe-outside-${process.pid}-${++unique}`);
+    try {
+      const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+        drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
+        workRoot: outside, hostOS: HOST });
+      const outcome = await factory.openProbeAttempt(offlineRequest());
+      expect(outcome).toMatchObject({ opened: false, state: "failed" });
+      expect((outcome as { reason: string }).reason).toMatch(/run store must resolve inside the external work root/);
+      expect(establish).not.toHaveBeenCalled();
+      expect(existsSync(outside)).toBe(false);
+    } finally { establish.mockRestore(); }
   });
 });

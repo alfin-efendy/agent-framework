@@ -298,7 +298,7 @@ export function productionRouteResolver(
     const revision = executableRevisionOf(executable, which);
     if (!revision) {
       return { unavailable: [("harness." + harness + ".installed") as ProvisioningItemId, ...requires.routeItems],
-        reason: "the " + harness + " executable is not installed on this runner" };
+        reason: "the " + harness + " executable is not installed on this runner", route, tableRoute };
     }
     return { route, tableRoute, executable, executableRevision: revision, requires };
   };
@@ -315,7 +315,8 @@ export function productionRouteResolver(
     const launch = selected && launchOf(driver.id, selected);
     if (!launch) return undefined;
     if (NATIVE_ROUTE_TABLES[driver.id] && launch.requires.routeItems.length > 0) {
-      return { unavailable: [...launch.requires.routeItems], reason: "the " + launch.route + " route needs its configured peer" };
+      return { unavailable: [...launch.requires.routeItems], reason: "the " + launch.route + " route needs its configured peer",
+        route: launch.launch, tableRoute: launch.route };
     }
     return resolve(launch.launch, launch.route, launch.executable, launch.harness, launch.requires);
   };

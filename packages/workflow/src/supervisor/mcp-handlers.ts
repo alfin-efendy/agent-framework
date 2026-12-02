@@ -310,19 +310,38 @@ function liveReader(
   const connection = typeof request.readerGrant === "function" ? request.readerGrant : undefined;
   return {
     liveReaderGrant: () => {
-      const sources: (Grant | undefined)[] = [];
-      if (connection) sources.push(readerGrantOf(connection()));
-      if (resolve) sources.push(resolve(request));
-      if (sources.length === 0 || sources.some((grant) => grant === undefined)) return supervisor.resolvedGrantFallback();
-      return sources.length === 1 ? sources[0]! : intersectGrants(sources as Grant[]);
+      const grants: Grant[] = [];
+      if (connection) {
+        const live = readerGrantOf(connection());
+        if (!live) return supervisor.resolvedGrantFallback();
+        grants.push(live);
+      }
+      if (resolve) {
+        const composed = resolve(request);
+        if (!composed) return supervisor.resolvedGrantFallback();
+        grants.push(composed);
+      }
+      const [only, ...rest] = grants;
+      if (!only) return supervisor.resolvedGrantFallback();
+      return rest.length === 0 ? only : intersectGrants(grants);
     },
   };
 }
 
-/** A live connection grant as a runtime `Grant` (a fresh copy; never shared with the mount). */
+/**
+ * A live connection grant as a runtime `Grant` (a fresh copy; never shared with the mount).
+ * Each field is carried explicitly and checked by the return type, so a future shape
+ * divergence between the contract's reader grant and the runtime grant fails to compile.
+ */
 function readerGrantOf(live: SupervisorReaderGrant | undefined): Grant | undefined {
   if (!live || typeof live !== "object") return undefined;
-  return { ...live, tools: { allow: [...live.tools.allow], deny: [...live.tools.deny] } } as Grant;
+  const grant: Grant = {
+    level: live.level,
+    tools: { allow: [...live.tools.allow], deny: [...live.tools.deny] },
+    network: live.network,
+    ...(live.enforcement !== undefined ? { enforcement: live.enforcement } : {}),
+  };
+  return grant;
 }
 
 type ForwardWorkflow = (

@@ -29,6 +29,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
 import { isProvisioningItemId } from "@afw/schemas";
 import type { ProbeReport, ProvisioningItemId } from "@afw/schemas";
@@ -126,6 +127,13 @@ export interface ConfinedRoute {
 export interface ConfinedRouteUnavailable {
   readonly unavailable: readonly ProvisioningItemId[];
   readonly reason: string;
+  /**
+   * The selected route's launch mode and route-table key when the route itself resolved
+   * and only its provisioning is missing (review RB-R04), so a caller validates the exact
+   * route binding BEFORE reporting provisioning; absent when no route was selected.
+   */
+  readonly route?: string;
+  readonly tableRoute?: string;
 }
 
 /**
@@ -498,8 +506,9 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
       spawn.route !== resolved.route || spawn.executableRevision !== resolved.executableRevision ||
       spawn.executable !== resolved.executable || spawn.stepId !== request.stepId ||
       typeof spawn.checkout !== "string" || path.resolve(spawn.checkout) !== path.resolve(request.worktree.path) ||
-      !spawn.assignment || spawn.assignment.runId !== assignment.runId || spawn.assignment.opId !== assignment.opId ||
-      spawn.assignment.attemptId !== assignment.attemptId || spawn.assignment.inputDigest !== assignment.inputDigest ||
+      // The FULL issued assignment — every field, the deadline, branch, base, scope, checker
+      // and incarnation included — must equal the durable one (review RB-R01).
+      !spawn.assignment || !isDeepStrictEqual(spawn.assignment, assignment) ||
       spawn.egress.allow.length !== 1 || spawn.egress.allow[0] !== broker.endpoint ||
       grantCanonicalString(stepGrant) !== spawn.grantCanonical) {
     try { broker.close(); } catch { /* the launcher claimed it */ }

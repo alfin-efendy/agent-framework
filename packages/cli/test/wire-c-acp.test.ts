@@ -24,6 +24,8 @@ interface PeerScript {
   readonly confirmModel?: (requested: string) => string;
   /** The model the peer reports in its `config_option_update` during the turn, if any. */
   readonly turnModel?: string;
+  /** Fields the peer adds to its terminal `session/prompt` reply (a reported model, if any). */
+  readonly terminal?: Record<string, unknown>;
 }
 
 const options = (model: string, effort = "low") => [
@@ -60,7 +62,7 @@ async function dispatchAgainst(script: PeerScript) {
         const update = (value: unknown) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "session", update: value } });
         if (script.turnModel) update({ sessionUpdate: "config_option_update", configOptions: options(script.turnModel) });
         update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } });
-        reply({ stopReason: "end_turn" });
+        reply({ stopReason: "end_turn", ...(script.terminal ?? {}) });
       }
     }
   })();
@@ -101,4 +103,20 @@ test("set_config_option returns the ACTUAL confirmed values: a peer that ignores
   expect(settlement.observedModel).toBe("start-model");
   expect(methods).toContain("session/set_config_option");
   expect(methods).not.toContain("session/prompt");
+});
+
+test("RB-R02: a contradictory model reported ONLY in the terminal reply is forwarded and refused as setting-receipt-conflict", async () => {
+  for (const terminal of [{ model: "terminal-model" }, { _meta: { model: "terminal-model" } }]) {
+    const { settlement } = await dispatchAgainst({ initialModel: MODEL, terminal });
+    expect(settlement.outcome).toBe("failure");
+    expect(settlement.failure?.code).toBe("setting-receipt-conflict");
+    expect(settlement.observedModel).toBe("terminal-model");
+  }
+  // Conflicting turn evidence (the update agrees, the terminal reply contradicts) is refused too.
+  const conflicting = await dispatchAgainst({ initialModel: MODEL, turnModel: MODEL, terminal: { model: "terminal-model" } });
+  expect(conflicting.settlement).toMatchObject({ outcome: "failure", observedModel: "terminal-model" });
+  expect(conflicting.settlement.failure?.code).toBe("setting-receipt-conflict");
+  // The authorized control: a terminal reply naming the confirmed model settles with it observed.
+  const agreeing = await dispatchAgainst({ initialModel: MODEL, terminal: { model: MODEL } });
+  expect(agreeing.settlement).toMatchObject({ outcome: "value", value: "answer", observedModel: MODEL });
 });
