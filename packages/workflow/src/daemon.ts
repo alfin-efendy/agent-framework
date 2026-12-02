@@ -695,6 +695,8 @@ export async function createProbeScopedDaemon(
     ...(options.routeEvidence ? { evidence: options.routeEvidence } : {}),
     redactor: createRedactor({ secrets: [...(options.credentialSeeds ?? [])] }),
     workRoot: options.workRoot,
+    // Each probe run's registry entry names this daemon's control address.
+    controlAddress: daemon.endpoint.address,
     ...(options.repoDir !== undefined ? { repoDir: options.repoDir } : {}),
     hostOS: options.hostOS ?? (process.platform === "win32" ? "windows" : process.platform),
   });

@@ -23,7 +23,7 @@ import {
   bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../src/boundary/bootstrap-probe.ts";
-import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
+import { harnessName, routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import { fakeTemplate } from "../src/capability.ts";
 import type { ConfinedRoute, ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
@@ -86,7 +86,12 @@ export const trustedBootstrapRunner = {
           imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript:" + exercise.id + ":" + d.challenge), exitCode: 0 } } },
     };
     return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
-      profileDir: d.profile.directory, loadedComponents: [{ name: "harness", revision: "1.0.0" }],
+      // Exactly the issued profile's framework components and the pinned harness at its
+      // pinned revision (the launcher admits only that set, membership and cardinality).
+      profileDir: d.profile.directory, loadedComponents: [
+        ...(d.profile.components ?? []).map((name) => ({ name, revision: "1.0.0" })),
+        { name: harnessName(d.executable), revision: d.executableRevision },
+      ],
       probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
       trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
   },

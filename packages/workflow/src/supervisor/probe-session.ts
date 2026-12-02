@@ -33,7 +33,7 @@ import {
   type EstablishedConfinement, type LaunchOutcome, type OsBoundaryLauncher,
 } from "../boundary/os-launcher.ts";
 import { PerWorkerBrokerEndpoint } from "../boundary/broker-endpoint.ts";
-import { registryRoot, runDir } from "../contracts/run-registry.ts";
+import { registryRoot, runDir, RunRegistry } from "../contracts/run-registry.ts";
 import type { BrokerAuthority } from "../contracts/broker.ts";
 import type {
   ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptRequest, ProbeAttemptWorker, ProbeSessionFactory,
@@ -95,6 +95,12 @@ export interface ProbeSessionFactoryOptions {
   readonly redactor?: Redactor;
   /** The daemon's work root (the run store and the probe checkouts live under it). */
   readonly workRoot: string;
+  /**
+   * The scoped daemon's control address, recorded in each probe run's registry entry.
+   * Absent for a factory composed without a daemon: the entry then names the in-process
+   * marker, which no client ever dials.
+   */
+  readonly controlAddress?: string;
   /** The trusted repository the probe assignments are based on. */
   readonly repoDir?: string;
   readonly hostOS: string;
@@ -115,6 +121,9 @@ function baseOf(repoDir: string | undefined): string {
   }
   return "0".repeat(40);
 }
+
+/** The control address a probe run's registry entry names when no daemon endpoint is composed (never dialled). */
+const PROBE_IN_PROCESS_ADDRESS = "afw-ipc-inproc:probe-session";
 
 interface Leased {
   readonly confinement: EstablishedConfinement;
@@ -210,6 +219,27 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
       const deadlineAt = Date.now() + 60 * 60 * 1000;
       const runIncarnation = runRegistryIncarnation(options.workRoot);
       const leased: Leased[] = [];
+      // Each probe run is REGISTERED in the daemon's run store (contract round 12): its
+      // registry entry is the exact peer entry a receiver's run-store attempt targets and the
+      // observer measures, and the launcher seal compares against its bytes. The entry is
+      // `running` while the worker is held and settled `cancelled` once its lease is released.
+      const registry = new RunRegistry(runRegistryWorkRoot);
+      const registeredRuns = new Map<string, string>();
+      const record = async (runId: string, lifecycle: "running" | "cancelled"): Promise<void> => {
+        const now = new Date().toISOString();
+        const createdAt = registeredRuns.get(runId) ?? now;
+        await registry.put({ runId, entrypoint: "probe", lifecycle, createdAt, updatedAt: now,
+          controlAddress: options.controlAddress ?? PROBE_IN_PROCESS_ADDRESS, supervisorPid: process.pid });
+        registeredRuns.set(runId, createdAt);
+      };
+      /** Settle every registered run whose worker is no longer held (best effort; a held worker's run stays `running`). */
+      const settle = async (held: readonly string[], runs: Iterable<string> = registeredRuns.keys()): Promise<void> => {
+        const heldRuns = new Set(leased.filter((worker) => held.includes(worker.attemptId)).map((worker) => worker.runId));
+        for (const runId of [...runs]) {
+          if (heldRuns.has(runId)) continue;
+          try { await record(runId, "cancelled"); } catch { /* the entry stays as last written; the lease outcome is reported */ }
+        }
+      };
       /**
        * Return every worker established so far after a setup that cannot complete: an
        * unopened worker through the launcher's unopened release (accountable; never a
@@ -217,6 +247,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
        */
       const abandon = async (reason: string, state: "failed" | "busy" = "failed"): Promise<ProbeAttemptOutcome> => {
         const held = await releaseAll(leased, launcherSeam);
+        await settle(held);
         return { opened: false, state: held.length > 0 ? "failed" : state,
           reason: held.length > 0 ? `${reason}; the leases of ${held.join(", ")} could not be released (native cleanup unverified)` : reason };
       };
@@ -234,6 +265,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         try {
           mkdirSync(runDir(runRegistryWorkRoot, runId), { recursive: true });
           mkdirSync(checkout, { recursive: true });
+          await record(runId, "running");
         } catch (err) {
           return abandon(`the probe setup of worker ${side} failed: ${(err as Error).message}`);
         }
@@ -283,6 +315,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           if (outcome.state === "unsupported") {
             const prerequisites = prerequisiteIdsOf(outcome.prerequisite + " " + outcome.reason, resolved.requires);
             const held = await releaseAll(leased, launcherSeam);
+            await settle(held);
             if (held.length > 0) {
               return { opened: false, state: "failed",
                 reason: `${outcome.reason}; the leases of ${held.join(", ")} could not be released (native cleanup unverified)` };
@@ -359,6 +392,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           const releases = await Promise.all(leased.map(async (worker) =>
             await releaseConfinedWorker({ establish: launcherSeam.establish }, worker.confinement,
               worker.confinement.spawn.assignment, worker.checkout, worker.grant)));
+          await settle([], leased.filter((_, index) => releases[index] === "fenced").map((worker) => worker.runId));
           if (releases.some((release) => release !== "fenced")) {
             throw new Error("a probe worker's lease could not be released: no fence witness for its job");
           }

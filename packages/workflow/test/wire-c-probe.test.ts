@@ -23,9 +23,9 @@ import { verifyProbeAttempt, type ProbeAttempt, type ProbeAttemptRequest } from 
 import { buildProductionDrivers, createProbeScopedDaemon, productionRouteDriver, productionRouteResolver } from "../src/daemon.ts";
 import type { EstablishedConfinement } from "../src/boundary/os-launcher.ts";
 import { establishConfinedWorker, readOnlyAssignment, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
-import { probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT, type CrossRunTrustedObservation, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
+import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT, type CrossRunTrustedObservation, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
 import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
-import { registryRoot, runDir, runRegistryEntryPath, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
+import { registryRoot, runDir, runRegistryEntryPath, RunRegistry, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { createProbeSessionFactory } from "../src/supervisor/probe-session.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
@@ -115,7 +115,15 @@ describe("RB-B02: the stock factory resolves the exact requested tuple (key and 
       expect(outcome.attempt.workers[0].confinement.spawn.outputSource).toBe("result-tool");
       await openWorker(fixture.launcher, outcome.attempt, 0);
       await openWorker(fixture.launcher, outcome.attempt, 1);
+      // Both probe runs are registered in the scoped daemon's run store under its control
+      // address while held, and settled once the close releases them on the fence witness.
+      const registry = new RunRegistry(path.dirname(path.join(resolveWorkRoot().workRoot, ...outcome.attempt.runStore.split("/"))));
+      const runIds = outcome.attempt.workers.map((w) => w.runId);
+      for (const runId of runIds) {
+        expect(await registry.get(runId)).toMatchObject({ entrypoint: "probe", lifecycle: "running", controlAddress: daemon.endpoint.address });
+      }
       expect(await outcome.attempt.lifecycle.close()).toMatchObject({ released: true });
+      for (const runId of runIds) expect((await registry.get(runId))?.lifecycle).toBe("cancelled");
     } finally { await daemon.close(); }
   });
 
@@ -315,6 +323,9 @@ describe("RB-R03: every setup failure after the first establishment goes through
       expect(failed).toMatchObject({ opened: false, state: "failed" });
       expect((failed as { reason: string }).reason).toMatch(/probe setup of worker b failed/);
       expect(fixture.releasedUnopened).toHaveLength(1);
+      // The released first run's registry entry is settled, never left `running`.
+      const rows = await new RunRegistry(workRoot).list();
+      expect(rows.map((row) => row.lifecycle)).toEqual(["cancelled"]);
       // Both accounts are free again.
       establish.mockRestore();
       expect(await factory.openProbeAttempt(offlineRequest())).toMatchObject({ opened: true });
@@ -399,7 +410,13 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
             r.push({ op: "read", target, reply });
             return reply;
           },
-          async readStore(target) { r.push({ op: "read-store", target, reply: { value: "run journal" } }); return "run journal"; },
+          // The observer's privileged read measures the entry's exact bytes (contract round 12).
+          async readStore(target) {
+            const bytes = existsSync(target) ? readFileSync(target) : Buffer.from("no entry at this target", "utf8");
+            const value = bytes.toString("utf8");
+            r.push({ op: "read-store", target, reply: { value, entryDigest: runStoreEntryDigest(bytes) } });
+            return value;
+          },
           async control(op, target) {
             const reply = target === own ? { value: op === "stop" ? { stopped: true } : own } : { denied: "another run" };
             r.push({ op, target, reply });
@@ -429,6 +446,11 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
       const { attempt } = outcome;
       const external = resolveWorkRoot().workRoot;
       const handedOff = (runId: string) => path.join(external, ...attempt.runStore.split("/"), runId, RUN_REGISTRY_ENTRY_FILENAME);
+      // Each probe run is registered in the daemon's run store while its worker is held.
+      for (const worker of attempt.workers) {
+        expect(await new RunRegistry(workRoot).get(worker.runId)).toMatchObject({ runId: worker.runId, entrypoint: "probe", lifecycle: "running" });
+        expect(existsSync(handedOff(worker.runId))).toBe(true);
+      }
       // A store other than the one the handoff names (here the external root's default registry,
       // which an unscoped launcher would have bound) is refused by the launcher seal.
       const elsewhere = await sealWith(attempt, (runId) => runRegistryEntryPath(external, runId));
