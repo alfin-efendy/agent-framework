@@ -859,7 +859,7 @@ the runner, and the policy from the probe policy label.
 | sessionResume plus recoveryMapping | same session, unique prior turn; per key/handle lookup trial across reconnect | a session id alone → not recovery |
 | mcpInjectionScope | two concurrent brokers; own tool discovered and invoked; peer and stale attempts denied; shared configuration inspected | discovery only → not observed; peer success → fail |
 | enforcement | allowed plus prohibited per permission, with the denying layer receipted | hook-only → not `os-sandbox` |
-| executionBoundary plus cross-run | production bootstrap; two live workers with positive controls | dead endpoint, missing control or test launcher → fail |
+| executionBoundary plus cross-run | production bootstrap; two live workers with positive controls; the harness-stage denials repeated by the harness worker in a witnessed harness turn | dead endpoint, missing control or test launcher → fail; denials performed by the staged probe program (the launcher-owned no-model exercise) → the weaker value with the exact limitation recorded, never the stronger one |
 | interaction / hostChat | question delivered and authenticated answer resumes the operation; card plus host delivery receipt | otherwise observed `false` (`*-unavailable`) |
 | credentialSource / billingPrincipal | category bound to the route; unauthorized fallback refused before any prompt | unknown stays unknown |
 
@@ -885,19 +885,27 @@ is `unsupported` and the exit is 3.
 |---|---|---|---|
 | `detached-client-{cli,mcp,library}` | real | **pass** | — |
 | `narrowed-grant-receiver`: attested read-only succeeds; no evidence → zero dispatch; independently enforced endpoint; conflicting minima; tool-only vs OS minimum; untested claim refused | real | **pass** | — |
-| `narrowed-grant-os-denial`: a matching observed OS denial admits the OS-required step; the worker write is OS-denied | real | unsupported | `os.*`, one exercised harness |
-| `writers-two-harnesses`: independent checkouts, refs, scopes and pinned checkers; candidate → full-diff and payload check → receipt → CAS of that exact commit | real | unsupported | `os.*`, two declared harnesses exercised in GATE-2, `operator.live-spend-consent` |
+| `narrowed-grant-os-denial`: a matching observed OS denial admits the OS-required step; the worker write is OS-denied | real | unsupported | `os.*`, one exercised harness whose route carries the stronger executionBoundary value (`probe.harness-turn`), `operator.live-spend-consent` |
+| `writers-two-harnesses`: independent checkouts, refs, scopes and pinned checkers; candidate → full-diff and payload check → receipt → CAS of that exact commit | real | unsupported | `os.*`, two declared harnesses exercised in GATE-2 with the stronger executionBoundary value (`probe.harness-turn`), `operator.live-spend-consent` |
 | `git-admin-denied`: both workers' writes to the shared git common directory are denied, verified by the observer | real | unsupported | `os.*` |
 | `cross-run-denials`: §7.2 with positive controls | real | unsupported | `os.*` |
 | `negative-writers`: failing checker; unexpected in-checkout file; refs at base; denied candidates inspected after takeover | real | unsupported | as for the writers |
 | `interrupt-race-resumers`: a cut at each publication boundary; two concurrent `afw resume`; one publication, zero redispatch | real | unsupported | as for the writers |
 | `exact-two-commit-merge`: `afw merge` of exactly the two ids; introduced commits and the full tree compared; the failed payload, extra file and every unverified change absent | real | unsupported | as for the writers |
-| `cross-model-live` and `same-family-rejected-live`: identities observed from the transport | real | unsupported | `os.*`, two declared harnesses of different families |
+| `cross-model-live` and `same-family-rejected-live`: identities observed from the transport | real | unsupported | `os.*`, two declared harnesses of different families whose routes carry the stronger executionBoundary value (`probe.harness-turn`), `operator.live-spend-consent` |
 | `commit-service-rehearsal` (not required): the same writer, negative, race and merge sequence with recording writers and real git through the live supervisor loop | rehearsal | pass | never counts |
 | `cross-model-rehearsal` (not required): the pattern through the real supervisor with stamped recording identities | rehearsal | pass | never counts |
 
 GATE-3 passes only if every `real` leg passes. Today the detached and receiver legs pass and the
-others are honest `unsupported`, so GATE-3 is `unsupported` and the exit is 3. Withholding the
+others are honest `unsupported`, so GATE-3 is `unsupported` and the exit is 3. The seven legs that
+depend on harness-worker confinement — `narrowed-grant-os-denial`, `writers-two-harnesses`,
+`negative-writers`, `interrupt-race-resumers`, `exact-two-commit-merge`, `cross-model-live` and
+`same-family-rejected-live` — additionally derive the exact prerequisite `probe.harness-turn` from
+the verified routes: they pass only when every selected route carries the stronger executionBoundary
+value (harness-worker denials in a witnessed harness turn) and `operator.live-spend-consent` is
+present; a candidate whose probes carry only probe-program denials therefore finalizes with exit 3,
+never 0. The two OS-only legs, `git-admin-denied` and `cross-run-denials`, are harness-independent
+and need no route. Withholding the
 confinement-dependent legs follows spec §15 exactly. A missing implementation, failed denial or
 mismatched receipt on a provisioned runner fails the gate.
 
