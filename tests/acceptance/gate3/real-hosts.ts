@@ -19,8 +19,10 @@ import { gate3CommitServiceFactory } from "./cutting.ts";
 import { PRODUCER_LABEL, REVIEWER_LABEL, type CrossModelHost, type CrossModelVariant } from "./cross-model.ts";
 import { gate3CheckerRunner } from "./fixtures/scoped.ts";
 import type { CrossModelPair } from "./plan.ts";
-import { createScene, readJournal, sceneCli, WRITER_GRANT, type SceneSpec } from "./rehearsal/scene.ts";
-import type { SequenceHost } from "./sequence.ts";
+import { productionRace, type ProductionRaceChildren } from "./race.ts";
+import { createScene, readJournal, sceneCli, WRITER_GRANT, type ComposedScene, type SceneSpec } from "./rehearsal/scene.ts";
+import type { CutPlan } from "./cutting.ts";
+import type { SequenceHost, WriterRoute } from "./sequence.ts";
 
 /** Where the real scenes live: `<work root>/suites/gate-3/<revision>/scenes`. */
 function scenesRoot(ctx: Phase1Context): string {
@@ -71,28 +73,62 @@ export function exactRouteResolver(selected: readonly RouteOutcome[]): NonNullab
   };
 }
 
-/** The production sequence host over the selected writer pair. */
-export function realSequenceHost(ctx: Phase1Context, pair: readonly [RouteOutcome, RouteOutcome], race?: SequenceHost["race"]): SequenceHost {
+/**
+ * The trusted route resolver that launches each driver on EXACTLY its selected writer route
+ * (driver, route-table name, launch mode): the form a race child receives in its request.
+ */
+export function exactWriterRouteResolver(routes: readonly WriterRoute[]): NonNullable<WorkflowDaemonOptions["routeResolver"]> {
+  const base = productionRouteResolver();
+  return (driver, request) => {
+    const resolved = base(driver, request);
+    const pick = routes.find((route) => route.driver === driver.id);
+    if (!pick || !resolved || !("executable" in resolved)) return resolved;
+    return { ...resolved, route: pick.mode, tableRoute: pick.route };
+  };
+}
+
+/**
+ * Compose the PRODUCTION daemon over a writer scene through the context's daemon factory
+ * (the provisioned launcher, the production drivers, the launcher's own fence) with the
+ * trusted writer options: the scratch scene repository, the hermetic git runner, the writer
+ * policy, the pinned-checker runner and the cutting commit-service factory on exactly the
+ * selected routes. The cut is applied as given: an in-process sequence passes a `fault` cut,
+ * a production race child the process `exit` cut. A production race child's entry calls
+ * this inside `runRaceChild` with its own composition's context.
+ */
+export async function composeProductionWriterScene(ctx: Phase1Context, routes: readonly WriterRoute[], scene: SceneSpec,
+  options: { readonly cut?: CutPlan } = {}): Promise<ComposedScene> {
+  const checker = gate3CheckerRunner();
+  const gitRunner = new HermeticGitRunner(path.join(scene.dir, "runner-git"));
+  const { daemon } = await ctx.daemonFactory({
+    gate: "GATE-3", scope: `writers-${scene.label}`,
+    options: {
+      workRoot: scene.workRoot, repoDir: scene.repo, gitRunner, projectPolicy: WRITER_GRANT, checkerRunner: checker,
+      routeResolver: exactWriterRouteResolver(routes),
+      commitServiceFactory: gate3CommitServiceFactory({ checker, ...(options.cut ? { cut: options.cut } : {}) }),
+    },
+  });
+  return { scene, daemon, cli: (caps) => sceneCli(scene, daemon, gitRunner, caps), close: () => daemon.close() };
+}
+
+/**
+ * The production sequence host over the selected writer pair. Its race runs ONLY over
+ * production race children (`productionRace` refuses a rehearsal or forged child); without
+ * them the race is recorded empty and the race leg fails while the other writer legs stand
+ * on their own evidence.
+ */
+export function realSequenceHost(ctx: Phase1Context, pair: readonly [RouteOutcome, RouteOutcome], children?: ProductionRaceChildren): SequenceHost {
   const harness = (r: RouteOutcome) => pinKeyOf(r.driver, r.route) ?? r.subject.harness;
+  const routes: readonly [WriterRoute, WriterRoute] = [{ ...selectedRoute(pair[0]), harness: harness(pair[0]) }, { ...selectedRoute(pair[1]), harness: harness(pair[1]) }];
+  const race = children ? productionRace(children) : undefined;
   return {
     source: "production",
     revision: ctx.revision,
-    routes: [{ ...selectedRoute(pair[0]), harness: harness(pair[0]) }, { ...selectedRoute(pair[1]), harness: harness(pair[1]) }],
+    routes,
     newScene: (label) => createScene(scenesRoot(ctx), label),
-    async compose(scene, options = {}) {
-      const checker = gate3CheckerRunner();
-      const gitRunner = new HermeticGitRunner(path.join(scene.dir, "runner-git"));
-      const { daemon } = await ctx.daemonFactory({
-        gate: "GATE-3", scope: `writers-${scene.label}`,
-        options: {
-          workRoot: scene.workRoot, repoDir: scene.repo, gitRunner, projectPolicy: WRITER_GRANT, checkerRunner: checker,
-          routeResolver: exactRouteResolver(pair),
-          // The in-process cut is the journal's interrupted path (a real process cut is the race runner's).
-          commitServiceFactory: gate3CommitServiceFactory({ checker, ...(options.cut ? { cut: { ...options.cut, action: "fault" as const } } : {}) }),
-        },
-      });
-      return { scene, daemon, cli: (caps) => sceneCli(scene, daemon, gitRunner, caps), close: () => daemon.close() };
-    },
+    // The in-process cut is the journal's interrupted path (a real process cut is the race children's).
+    compose: (scene, options = {}) => composeProductionWriterScene(ctx, routes, scene,
+      options.cut ? { cut: { ...options.cut, action: "fault" as const } } : {}),
     dispatches: (scene, writer) => journalDispatches(scene, (row) => row["prompt"] === writer.prompt),
     issuances: (_scene, assignment) => issuancesFor(ctx.workRoot, assignment),
     ...(race ? { race } : {}),

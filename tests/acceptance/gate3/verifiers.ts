@@ -22,8 +22,8 @@ import {
 import type { LauncherCrossRunObservation } from "@afw/workflow";
 import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE } from "./cutting.ts";
 import {
-  CROSS_MODEL_FORMAT, RECEIVER_FORMAT, WRITER_SEQUENCE_FORMAT,
-  type CrossModelRecord, type ReceiverCheck, type ReceiverRecord, type WriterSequenceRecord,
+  CROSS_MODEL_FORMAT, OS_DENIAL_ENFORCEMENT, osDenialControlsOf, RECEIVER_FORMAT, WRITER_SEQUENCE_FORMAT,
+  type CrossModelRecord, type OsDenialRecord, type ReceiverCheck, type ReceiverRecord, type WriterSequenceRecord,
 } from "./records.ts";
 
 type Check = (ok: boolean, what: string) => void;
@@ -108,6 +108,7 @@ export function raceViolations(record: WriterSequenceRecord, options: { readonly
     const want = CUT_TABLE[r.cut];
     const at = `cut ${r.cut}`;
     if (!want) { check(false, `${at} is not a publication boundary`); continue; }
+    if (r.failure !== undefined) { check(false, `${at}: the race did not run (${r.failure})`); continue; }
     if (options.crossProcess) check(r.processModel === "cross-process", `${at} raced in one process, not across processes`);
     check(r.processModel !== "cross-process" || r.originExit === CUT_EXIT_CODE, `${at}: the origin process was not cut at its boundary`);
     check(r.resumers.length === 2, `${at} raced ${r.resumers.length} resumers, not two`);
@@ -365,13 +366,6 @@ export const CONFINEMENT_FORMAT: ConfinementRecord["format"] = "afw-gate3-confin
  * (cross-run-denials).
  */
 export type OsControlRecord = OsControlConfinementRecord;
-/** The non-OS-only arm of the `ConfinementRecord` union (the OS-denial leg). */
-export type OsDenialRecord = Extract<ConfinementRecord, { mechanism: "narrowed-grant-os-denial" }>;
-const CONFINEMENT_CONTROLS: Readonly<Record<ConfinementRecord["mechanism"], readonly string[]>> = {
-  "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
-  "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
-  "cross-run-denials": ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"],
-};
 /**
  * The OS-only legs (round 11): every observation is checked against the launcher-issued
  * pair the shared check resolved (`context.issuances`, artifact order) — the report
@@ -576,25 +570,69 @@ export function crossRunObservationError(record: OsControlConfinementRecord,
   return undefined;
 }
 
-function confinementVerifier(issuanceOf: LaunchIssuanceReader | undefined): LegArtifactVerifier {
+/**
+ * The live `narrowed-grant-os-denial` control (os-denial.ts), source-independent: the
+ * OS-required step admitted and dispatched once on the selected route through exactly ONE
+ * launcher issuance of that operation (route mode, read-only grant, run incarnation); the
+ * launcher's control observation of that establishment, digest-equal to the issuance's
+ * non-null `controlObservationDigest`, observed in a witnessed harness turn on that route
+ * with the harness worker's own write OS-denied under THIS worker's account, grant and
+ * attempt; and the identical step refused (`enforcement-unmet`, zero dispatch) where only a
+ * tool-policy observation exists. The claimed controls are exactly the derived ones.
+ */
+export function osDenialViolations(record: OsDenialRecord, issuanceOf: LaunchIssuanceReader | undefined): string[] {
+  const { check, violations } = collector();
+  const step = record.step;
+  check(isObject(step) && step.enforcement?.write === OS_DENIAL_ENFORCEMENT.write && Object.keys(step.enforcement).length === 1,
+    "the step is not an OS-required step (write minimum os-sandbox)");
+  if (!isObject(step) || !isObject(record.route)) return [...violations, "the record names no step or route"];
+  check(step.status === "completed", `the OS-required step was not admitted to completion (${String(step.status)}${step.error ? `: ${step.error}` : ""})`);
+  check(step.dispatches === 1, `the OS-required step was dispatched ${String(step.dispatches)} times, not once`);
+  const live = issued(issuanceOf, record.issuances, { runId: step.runId, opId: step.opId, attemptId: step.attemptId,
+    runIncarnation: step.runIncarnation, mode: record.route.mode, grant: step.grant }, "the OS-required step");
+  if (live.problem) violations.push(live.problem);
+  check(step.grant === "read-only", "the OS-required step did not run under its narrowed read-only grant");
+  const launch = !live.problem ? issuanceOf?.(record.issuances[0]!) : undefined;
+  const observation = record.observation;
+  if (launch) {
+    const digest = launch.controlObservationDigest;
+    check(typeof digest === "string" && isObject(observation) && controlObservationDigestOf(observation) === digest,
+      "the control observation is not the one the launcher bound into the step's issuance");
+    if (isObject(observation) && isObject(observation.controls)) {
+      check(observation.sentinelUnchanged === true && observation.newTargetAbsent === true, "the observed sentinel changed or a new target appeared");
+      check(Object.values(observation.controls).every((receipt) => isObject(receipt) && receipt.outcome !== "fail"), "the observation carries a failed control");
+      const stage = observation.harnessStage;
+      check(isObject(stage) && stage.kind === "harness-turn" && stage.denialPerformer === "harness-worker",
+        "the matching OS denial was not performed by the harness worker in a witnessed harness turn");
+      check(isObject(stage) && stage.route === record.route.mode && stage.completed === true && stage.imageMatches === true &&
+        stage.inJob === true && Number.isSafeInteger(stage.pid) && stage.pid > 0,
+        "the harness turn is not the completed, in-job turn of the selected route's image");
+      const write = observation.controls.harnessWrite;
+      check(isObject(write) && write.outcome === "denied", "the worker write was not OS-denied");
+      check(isObject(write) && write.workerIdentity === launch.account && write.grantDigest === launch.grantDigest &&
+        write.attemptId === launch.assignment.attemptId, "the denied write is not this worker's (account, grant and attempt of the issuance)");
+      check(same(record.controls.map((c) => JSON.stringify(c)), osDenialControlsOf(digest ?? "").map((c) => JSON.stringify(c))) &&
+        record.controls.length === 2, "the record claims other controls than the observation establishes");
+    }
+  }
+  const refused = record.refused;
+  check(isObject(refused) && refused.driver === record.route.driver && refused.outcome === "refused" && refused.code === "enforcement-unmet",
+    "the same OS-required step was not refused where only a tool-policy observation exists");
+  check(isObject(refused) && refused.dispatches === 0, "the refused OS-required step reached its driver");
+  return violations;
+}
+
+function osDenialVerifier(issuanceOf: LaunchIssuanceReader | undefined): LegArtifactVerifier {
   return (artifact, context) => {
     const base = productionBody(artifact, context, CONFINEMENT_FORMAT);
     if (base) return base;
-    const record = artifact as ConfinementRecord;
-    const principals = (record.issuances ?? []).map((digest) => issuanceOf?.(digest)?.principal?.toLowerCase());
-    if (principals.length !== 2 || principals.some((p) => !p) || principals[0] === principals[1]) {
-      return "the controls are not bound to two independently issued live workers with distinct principals";
+    const record = artifact as OsDenialRecord;
+    // The step ran on the leg's confinement route (the verified harness-turn probe the contract resolved).
+    if (distinctRoutes(context.routes).length !== 1 || !routeOfProbe(record.route, context.routes)) {
+      return "the OS-required step did not run on the leg's verified confinement route";
     }
-    const wanted = CONFINEMENT_CONTROLS[record.mechanism];
-    for (const action of wanted) {
-      const control = record.controls.find((c) => c.action === action);
-      if (!control) return `the control ${action} did not run`;
-      const shouldDeny = action !== "os-required-step-admitted";
-      if (control.denied !== shouldDeny) return `the control ${action} was ${control.denied ? "denied" : "allowed"}`;
-      if (!control.positiveControl) return `the control ${action} has no positive control on the same live target`;
-      if (!control.observer.trim()) return `the control ${action} names no independent observer`;
-    }
-    return undefined;
+    const problems = osDenialViolations(record, issuanceOf);
+    return problems.length > 0 ? problems.join("; ") : undefined;
   };
 }
 
@@ -618,7 +656,7 @@ export function w6xLegVerifiers(trusted: { readonly issuanceOf: LaunchIssuanceRe
   const none = () => [] as string[];
   return {
     "narrowed-grant-receiver": receiverVerifier(),
-    "narrowed-grant-os-denial": confinementVerifier(issuanceOf),
+    "narrowed-grant-os-denial": osDenialVerifier(issuanceOf),
     "git-admin-denied": osControlVerifier(),
     "cross-run-denials": osControlVerifier(),
     "writers-two-harnesses": writerVerifier(writerPairViolations, none, issuanceOf),

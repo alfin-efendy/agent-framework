@@ -10,8 +10,9 @@
 //   cross-model-live,         real; withheld on the exact prerequisites, else the pattern
 //   same-family-rejected-live       runs on the selected different-family pair
 //   narrowed-grant-os-denial  real; withheld on the exact prerequisites, else the live
-//                                   controls run on a declared exercised route through the
-//                                   seam Round C composes over the provisioned launcher
+//                                   control (os-denial.ts) runs on the selected verified
+//                                   harness-turn route through the production daemon and
+//                                   the launcher's own issuance and bound observation
 //   git-admin-denied,         real OS-only legs (plan 1.1, RB-N03): withheld only on missing
 //   cross-run-denials               os.* items; the launcher-owned probe program observes the
 //                                   two live workers independently of any harness, so they
@@ -26,7 +27,7 @@
 
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import type { LaunchIssuanceRecord, LegEvidence, OsControlConfinementRecord } from "@afw/schemas";
+import type { ControlObservation, LaunchIssuanceRecord, LegEvidence, OsControlConfinementRecord } from "@afw/schemas";
 import type { LauncherCrossRunObservation } from "@afw/workflow";
 import {
   formatPrerequisiteReason, gateEvidenceDir, isOsOnlyConfinementLeg, readLauncherIssuance,
@@ -38,6 +39,8 @@ import {
   CONFINED_LEGS, confinementEvidence, CROSS_MODEL_LEGS, gate3LegPrerequisites, gate3Plan, probeRouteEvidence, WRITER_LEGS,
   type ConfinedLeg, type CrossModelLeg, type Gate3Plan, type WriterLeg,
 } from "./plan.ts";
+import { realOsDenialHost, runOsDenialControl } from "./os-denial.ts";
+import { productionRaceRefusal, type ProductionRaceChildren } from "./race.ts";
 import { realCrossModelHost, realSequenceHost } from "./real-hosts.ts";
 import { ReceiverRecorder, receiverDaemonOptions, runReceiverChecks } from "./receiver.ts";
 import {
@@ -45,7 +48,7 @@ import {
 } from "./records.ts";
 import { rehearsalSequenceHost } from "./rehearsal/host.ts";
 import { createScene } from "./rehearsal/scene.ts";
-import { runWriterSequence, type SequenceHost } from "./sequence.ts";
+import { runWriterSequence } from "./sequence.ts";
 import {
   crossModelLiveViolations, mergeViolations, negativeWriterViolations, raceViolations, receiverViolations, sameFamilyViolations,
   crossRunObservationError, substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, type OsControlRecord,
@@ -63,19 +66,33 @@ export interface OsControlOutcome {
 
 /** Seams Round C composes on the provisioned runner (absent: those legs FAIL when they must run). */
 export interface Gate3Seams {
-  /** The cross-process race of the PRODUCTION daemon: the origin and the two resumers as daemon processes. */
-  readonly race?: SequenceHost["race"];
   /**
-   * The live confinement controls of a confined leg over the provisioned launcher. The
-   * OS-denial leg runs on its selected route; the OS-only legs receive no route (the
-   * launcher-owned probe program is their harness-independent observer) and the
-   * `osControlAttempt` to establish BOTH workers with (`LaunchRequest.osControlAttempt`:
-   * the report revision, a fresh attempt nonce and the ORDERED worker-id pair); their record
-   * carries that nonce and lists the issuances in that order.
+   * The PRODUCTION race children (`race.ts`: `productionRaceChildren({ entry, env })`): child
+   * processes of the composition's entry module that compose the REAL daemon and run
+   * `runRaceChild` with `composeProductionWriterScene`. A rehearsal race child does not
+   * type-check here and is refused at run time (every writer leg fails before any dispatch);
+   * absent, the race is recorded empty and only `interrupt-race-resumers` fails.
+   */
+  readonly race?: ProductionRaceChildren;
+  /**
+   * The live controls of the two OS-only legs over the provisioned launcher. The providers call
+   * it ONLY for `git-admin-denied` and `cross-run-denials`, with no route (the launcher-owned
+   * probe program is their harness-independent observer) and the `osControlAttempt` to establish
+   * BOTH workers with (`LaunchRequest.osControlAttempt`: the report revision, a fresh attempt
+   * nonce and the ORDERED worker-id pair); their record carries that nonce and lists the
+   * issuances in that order. The OS-denial leg runs its own live control (os-denial.ts) and
+   * never calls this seam; the parameter types are unchanged for the existing compositions.
    */
   readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome | undefined,
     osControlAttempt?: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] }) =>
     Promise<ConfinementRecord | OsControlOutcome>;
+  /**
+   * The launcher's control observation bound into a supervisor-admitted worker's issuance
+   * (the W6-OSB-B primitive `readLauncherControlObservation(issuanceDigest, workRoot)`; see
+   * os-denial.ts `NEEDS_CONTROL_OBSERVATION`). The live `narrowed-grant-os-denial` control
+   * needs it; absent, that leg fails before any dispatch on a provisioned runner.
+   */
+  readonly controlObservationOf?: (issuanceDigest: string) => ControlObservation | undefined;
 }
 
 const fail = (name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg => ({ name, kind, outcome: "fail", reason });
@@ -131,6 +148,10 @@ function writerLeg(name: WriterLeg, seams: Gate3Seams): LegProvider {
   return realLeg(name, async (ctx, plan) => {
     const pair = plan.writerPair;
     if (!pair) return fail(name, "real", "no two declared harnesses were exercised in GATE-2 although no prerequisite is missing");
+    // Without production race children the race leg fails up front (no paid race); a race seam
+    // that is not a minted PRODUCTION child is refused by `productionRace` inside the host, so
+    // every writer leg fails before any paid dispatch.
+    if (name === "interrupt-race-resumers" && seams.race === undefined) return fail(name, "real", productionRaceRefusal(undefined)!);
     const state = sharedOf(ctx);
     state.writers ??= runWriterSequence(realSequenceHost(ctx, pair, seams.race), "writer-sequence");
     const record = await state.writers;
@@ -153,32 +174,51 @@ function crossModelLeg(name: CrossModelLeg): LegProvider {
 /**
  * The confined legs. The OS-only legs (the contract's `OS_ONLY_CONFINEMENT_LEGS`) are
  * observed by the launcher-owned probe program with two live workers: they get no route
- * and carry only their own artifact (round 9); the OS-denial leg runs on a selected route.
+ * and carry only their own artifact (round 9). The OS-denial leg runs its live control on
+ * the selected verified harness-turn route (os-denial.ts).
  */
 function confinedLeg(name: ConfinedLeg, seams: Gate3Seams): LegProvider {
   return realLeg(name, async (ctx, plan) => {
-    const osOnly = isOsOnlyConfinementLeg(name);
-    const route = osOnly ? undefined : plan.confinedRoute;
-    if (!route && !osOnly) return fail(name, "real", "no declared harness was exercised in GATE-2 although no prerequisite is missing");
+    if (!isOsOnlyConfinementLeg(name)) return osDenialLeg(ctx, plan, seams);
     if (!seams.confinement) return fail(name, "real", `the live ${name} controls are not composed over the provisioned launcher`);
     const id = randomUUID();
-    const attempt = osOnly
-      ? { revision: ctx.revision, nonce: `gate3-${name}-${id}`, workerIds: [`${name}-worker-a-${id}`, `${name}-worker-b-${id}`] as const }
-      : undefined;
-    const outcome = await seams.confinement(ctx, name, route, attempt);
+    const attempt = { revision: ctx.revision, nonce: `gate3-${name}-${id}`, workerIds: [`${name}-worker-a-${id}`, `${name}-worker-b-${id}`] as const };
+    const outcome = await seams.confinement(ctx, name, undefined, attempt);
     const record: ConfinementRecord = "record" in outcome ? outcome.record : outcome;
     const observations = "record" in outcome ? outcome.observations : undefined;
-    if (attempt && (record as Partial<OsControlRecord>).attemptNonce !== attempt.nonce) {
+    if ((record as Partial<OsControlRecord>).attemptNonce !== attempt.nonce) {
       return fail(name, "real", "the OS control record does not carry this attempt's nonce");
     }
-    const issued = osOnly ? record.issuances.map((digest) => readLauncherIssuance(digest, ctx.workRoot)) : [];
+    const issued = record.issuances.map((digest) => readLauncherIssuance(digest, ctx.workRoot));
     const pair = issued.length === 2 && issued.every(Boolean) ? issued as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord] : undefined;
     const identity = pair && name === "cross-run-denials"
       ? crossRunObservationError(record as OsControlConfinementRecord, pair, observations, ctx.workRoot) : undefined;
     const problem = identity ?? w6xLegVerifiers({ issuanceOf: (digest) => readLauncherIssuance(digest, ctx.workRoot) })[name](record,
       { revision: ctx.revision, leg: name, routes: [], ...(pair ? { issuances: pair } : {}) });
-    return evidenced(ctx, name, record, [], route, problem ? [problem] : []);
+    return evidenced(ctx, name, record, [], undefined, problem ? [problem] : []);
   });
+}
+
+/**
+ * The live OS-denial control on the selected verified harness-turn route: the production
+ * daemon admits the OS-required step on its confined launch and the launcher's bound
+ * observation shows the harness worker's write OS-denied; the same step is refused where
+ * only a tool-policy observation exists. Without the launcher's observation primitive the
+ * leg fails BEFORE any dispatch with the exact missing piece.
+ */
+async function osDenialLeg(ctx: Phase1Context, plan: Gate3Plan, seams: Gate3Seams): Promise<Phase1Leg> {
+  const name = "narrowed-grant-os-denial";
+  const route = plan.confinedRoute;
+  if (!route) return fail(name, "real", "no declared harness was exercised in GATE-2 although no prerequisite is missing");
+  let record;
+  try {
+    record = await runOsDenialControl(realOsDenialHost(ctx, route, seams.controlObservationOf));
+  } catch (error) {
+    return fail(name, "real", error instanceof Error ? error.message : String(error));
+  }
+  const problem = w6xLegVerifiers({ issuanceOf: (digest) => readLauncherIssuance(digest, ctx.workRoot) })[name](record,
+    { revision: ctx.revision, leg: name, routes: [route.report] });
+  return evidenced(ctx, name, record, [], route, problem ? [problem] : []);
 }
 
 /** The receiver leg: always runs (no provisioning prerequisite), through the production receiver. */

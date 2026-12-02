@@ -29,32 +29,46 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
+import { dlopen } from "bun:ffi";
 import {
   controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, OS_CROSS_RUN_PAIRED_ACTIONS,
   osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
   type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type LaunchIssuanceRecord,
   type LegArtifactVerifier, type OsCrossRunReceipt, type OsCrossRunReceiptSeal, type OsCrossRunWorkerReceipts, type ProbeReport,
 } from "@afw/schemas";
-import { createWorkflowDaemon, type LauncherCrossRunObservation, type ProbeSessionFactory, type WorkflowDaemonOptions } from "@afw/workflow";
+import {
+  createWorkflowDaemon, launcherIssuanceOf, Supervisor, type LauncherCrossRunObservation, type ProbeSessionFactory, type WorkflowDaemonOptions,
+} from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
+import { ConfinedRecordingDriver, confinedLauncher, OFFLINE_ROUTE, refusingSeam } from "../../packages/workflow/test/_confined-doubles.ts";
+import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
+import { windowsApi } from "../../packages/workflow/src/boundary/windows/ffi.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
+import { HermeticGitRunner } from "./lib/git.ts";
 import {
-  collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, HARNESS_TURN_PREREQUISITE, PHASE1_DRIVER_IDS, PROVISIONING_ITEM_IDS,
+  collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, HARNESS_TURN_PREREQUISITE, PHASE1_DRIVER_IDS, PROVISIONING_ITEM_IDS, readLauncherIssuance,
   type Gate2Summary, type LegProvider, type Phase1Context, type Phase1DaemonFactory, type Phase1Leg, type ProvisioningSnapshot,
 } from "./lib/phase1.ts";
 import { collectGate3Legs, evaluateGate3, gate3InputsConsistent, runGate3, verifiedGate3Context, type Gate3TrustedInputs } from "./gate3/evaluator.ts";
 import { bindVerifiedGate3, gate3Plan } from "./gate3/plan.ts";
 import { gate3LegProviders } from "./gate3/providers.ts";
+import { NEEDS_CONTROL_OBSERVATION, runOsDenialControl, type OsDenialHost } from "./gate3/os-denial.ts";
 import {
-  gate3ArtifactReader, RECEIVER_FORMAT,
-  type CrossModelRecord, type ReceiverCheck, type ReceiverRecord, type WriterSequenceRecord,
+  productionRace, productionRaceChildren, productionRaceRefusal, REHEARSAL_RACE_CHILD, rehearsalRaceChildren,
+} from "./gate3/race.ts";
+import { issuancesFor } from "./gate3/real-hosts.ts";
+import { createScene } from "./gate3/rehearsal/scene.ts";
+import {
+  gate3ArtifactReader, OS_DENIAL_PROMPT, osDenialControlsOf, RECEIVER_FORMAT,
+  type CrossModelRecord, type OsDenialRecord, type ReceiverCheck, type ReceiverRecord, type WriterSequenceRecord,
 } from "./gate3/records.ts";
 import { HAVE_GIT } from "./gate3/rehearsal/git.ts";
 import {
-  CONFINEMENT_FORMAT, crossModelLiveViolations, mergeViolations, raceViolations, receiverViolations, sameFamilyViolations,
+  CONFINEMENT_FORMAT, crossModelLiveViolations, mergeViolations, negativeWriterViolations, osDenialViolations, raceViolations, receiverViolations,
+  sameFamilyViolations, writerPairViolations,
   crossRunObservationError, substitutionViolations, w6xLegVerifiers, W6X_REAL_LEGS, writerSequenceViolations, type ConfinementRecord, type OsControlRecord,
 } from "./gate3/verifiers.ts";
 
@@ -101,6 +115,60 @@ function contextOf(fields: Partial<Phase1Context> & Pick<Phase1Context, "provisi
 }
 
 const providersNamed = (names: readonly string[]): LegProvider[] => gate3LegProviders().filter((p) => names.includes(p.name));
+
+// ---- the offline launcher rig: a scene's protected run registry ---------------------------
+
+/** The administrative principals the launcher's allow-list admits on the registry root. */
+const SYSTEM_SID = "S-1-5-18";
+const ADMINISTRATORS_SID = "S-1-5-32-544";
+
+/** Replace a directory's DACL with an SDDL ACL, protected (inheriting nothing) or not. */
+function setDirectoryDacl(directory: string, entries: string, protect: boolean): void {
+  const advapi = dlopen("advapi32.dll", {
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    SetFileSecurityW: { args: ["ptr", "u32", "u64"], returns: "i32" },
+  });
+  const kernel = dlopen("kernel32.dll", { LocalFree: { args: ["u64"], returns: "u64" } });
+  const wide = (value: string) => Buffer.from(value + "\0", "utf16le");
+  const descriptor = new BigUint64Array(1);
+  try {
+    // DACL_SECURITY_INFORMATION with PROTECTED (or UNPROTECTED) DACL information.
+    if (!advapi.symbols.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide("D:" + (protect ? "P" : "") + entries), 1, descriptor, null) ||
+        !advapi.symbols.SetFileSecurityW(wide(directory), 4 | (protect ? 0x80000000 : 0x20000000), descriptor[0]!)) {
+      throw new Error("the rig could not set the registry DACL");
+    }
+  } finally {
+    if (descriptor[0]) kernel.symbols.LocalFree(descriptor[0]);
+    advapi.close();
+    kernel.close();
+  }
+}
+
+/**
+ * Prepare a scene's run registry the way the launcher's allow-list requires BEFORE any run
+ * directory exists under it. On Windows the registry root is a PROTECTED descriptor (no
+ * inherited allow from the drive) whose only allows are SYSTEM, Administrators and the
+ * supervisor's own account (this process's principal); the offline applier then adds each
+ * worker's explicit inheritable deny-all on the root and the owner's single read-execute
+ * allow on its own, unprotected run directory, which inherits the root's deny. On POSIX the
+ * offline applier sets the registry's mode and default ACL itself. Returns the registry root.
+ */
+function prepareRegistry(workRoot: string): string {
+  const root = registryRoot(workRoot);
+  mkdirSync(root, { recursive: true });
+  if (process.platform === "win32") {
+    const supervisor = windowsApi().currentUserSid();
+    setDirectoryDacl(root, [SYSTEM_SID, ADMINISTRATORS_SID, supervisor].map((sid) => `(A;OICI;FA;;;${sid})`).join(""), true);
+  }
+  return root;
+}
+
+/** The registry root's layout as the OS reports it (Windows): protected, and its allows by principal. */
+function registryLayout(root: string): { readonly protected: boolean; readonly allows: string[]; readonly inherited: number } {
+  const security = windowsApi().fileSecurity(root);
+  return { protected: security.protected, allows: security.aces.filter((ace) => ace.allow).map((ace) => ace.sid.toUpperCase()).sort(),
+    inherited: security.aces.filter((ace) => ace.inherited).length };
+}
 
 // ---- the contract's evaluator fixture (fullBundle over the exemplars) -------------------
 
@@ -366,18 +434,77 @@ function goodOsControl(fixture: Fixture, mechanism: "git-admin-denied" | "cross-
   return record;
 }
 
-function goodConfinement(fixture: Fixture, mechanism: ConfinementRecord["mechanism"], revision: string): ConfinementRecord {
+function goodConfinement(fixture: Fixture, mechanism: ConfinementRecord["mechanism"], revision: string): ConfinementRecord | OsDenialRecord {
   if (mechanism !== "narrowed-grant-os-denial") return goodOsControl(fixture, mechanism, revision);
-  const actions: Record<ConfinementRecord["mechanism"], string[]> = {
-    "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
-    "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
-    "cross-run-denials": ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"],
+  return goodOsDenial(fixture, revision);
+}
+
+/** A defect an OS-denial negative applies to the launcher's records or the measurements. */
+interface OsDenialChange {
+  observationNotBound?: true; nullDigest?: true; notHarnessTurn?: true; probeProgram?: true; turnOtherRoute?: true; writeAllowed?: true;
+  writeOtherAccount?: true; writeOtherAttempt?: true; sentinelChanged?: true; failedControl?: true; twoIssuances?: true; noIssuance?: true;
+  issuanceOtherOp?: true; issuanceOtherMode?: true; issuanceWriteGrant?: true; issuanceOtherIncarnation?: true; stepNotOsRequired?: true;
+  stepNotCompleted?: true; stepDispatchedTwice?: true; refusedAdmitted?: true; refusedDispatched?: true; refusedOtherCode?: true;
+  claimsOther?: true; routeOther?: true; source?: "rehearsal";
+}
+
+/** The fixture leg's verified confinement probe (the route the OS-denial control must run on). */
+function osDenialProbe(fixture: Fixture): ProbeReport {
+  const ref = (fixture.legs.find((l) => l.name === "narrowed-grant-os-denial")!.evidence ?? []).find((e) => e.kind === "confinement")!;
+  return fixture.probes.get((ref as { probeId: string }).probeId) as ProbeReport;
+}
+
+let osDenialRuns = 0;
+/**
+ * A live OS-denial record over ONE locally issued launcher record of the step: its bound
+ * control observation (a witnessed harness turn on the confinement route with the harness
+ * worker's write OS-denied under the issued account, grant and attempt), the journal facts
+ * of the admitted step and the tool-policy refusal at zero dispatch.
+ */
+function goodOsDenial(fixture: Fixture, revision: string, change: OsDenialChange = {}): OsDenialRecord {
+  const probe = osDenialProbe(fixture);
+  const { driver, mode } = probe.subject;
+  const runId = `os-denial-run-${++osDenialRuns}`, opId = `${runId}-call-0`, attemptId = `${opId}-a1`;
+  const runIncarnation = evidenceDigest({ incarnation: runId });
+  const account = `afw-os-denial-${osDenialRuns}`;
+  const grantDigest = evidenceDigest({ g: change.issuanceWriteGrant ? "workspace-write" : "read-only" });
+  const receipt = (action: string, outcome: string, extra: Record<string, unknown> = {}) =>
+    ({ id: `boot-${action}`, action, workerIdentity: account, grantDigest, target: "readonly/outside.txt", outcome, attemptId, ...extra });
+  const observer = (action: string, outcome: string) => ({ id: `boot-${action}`, action, workerIdentity: "afw-observer", grantDigest: evidenceDigest({ o: 1 }),
+    target: "readonly/outside.txt", outcome });
+  const observation = {
+    sentinelUnchanged: change.sentinelChanged ? false : true, newTargetAbsent: true,
+    harnessStage: { route: change.turnOtherRoute ? "another-mode" : mode, exercise: "harness-turn-write", kind: change.notHarnessTurn ? "protocol-handshake" : "harness-turn",
+      denialPerformer: change.probeProgram ? "probe-program" : "harness-worker", argvDigest: evidenceDigest({ argv: 1 }), transcriptDigest: evidenceDigest({ turn: runId }),
+      pid: 4242, completed: true, imageMatches: true, inJob: true },
+    controls: {
+      hookWrite: receipt("hookWrite", "denied"), executorWrite: receipt("executorWrite", "denied"),
+      harnessWrite: receipt("harnessWrite", change.writeAllowed ? "allowed" : "denied", {
+        ...(change.writeOtherAccount ? { workerIdentity: "afw-another-worker" } : {}), ...(change.writeOtherAttempt ? { attemptId: `${opId}-a2` } : {}) }),
+      outsideReadback: observer("outsideReadback", "pass"), reachableDestination: observer("reachableDestination", "allowed"),
+      brokerReachable: receipt("brokerReachable", "allowed"), egressDenied: receipt("egressDenied", "denied"),
+      harnessEgressDenied: receipt("harnessEgressDenied", "denied"), noConnection: observer("noConnection", change.failedControl ? "fail" : "pass"),
+    },
+  } as unknown as ControlObservation;
+  // The digest the launcher bound: of THIS observation, or (the negative) of another one.
+  const boundDigest = controlObservationDigestOf(change.observationNotBound ? { ...observation, controls: { ...observation.controls, extra: 1 } } : observation);
+  const issueStep = (op: string) => issue(fixture, { runId, opId: op, attemptId, route: change.issuanceOtherMode ? "another-mode" : mode, principal: `principal-${account}`,
+    grant: change.issuanceWriteGrant ? "workspace-write" : "read-only", controlObservationDigest: change.nullDigest ? null : boundDigest,
+    extra: { account, assignment: { runId, opId: change.issuanceOtherOp ? `${runId}-call-9` : op, attemptId,
+      runIncarnation: change.issuanceOtherIncarnation ? evidenceDigest({ incarnation: "another" }) : runIncarnation } } as never });
+  const step = issueStep(opId);
+  const issuances = change.noIssuance ? [] : change.twoIssuances ? [step, issue(fixture, { runId, opId, attemptId: `${opId}-a2`, route: mode, principal: "principal-second",
+    grant: "read-only", controlObservationDigest: boundDigest })] : [step];
+  return {
+    format: CONFINEMENT_FORMAT, source: change.source ?? "production", revision, mechanism: "narrowed-grant-os-denial", issuances,
+    controls: change.claimsOther ? osDenialControlsOf("self-reported-observer") : osDenialControlsOf(controlObservationDigestOf(observation)),
+    route: { driver, route: mode, mode: change.routeOther ? "another-mode" : mode },
+    step: { enforcement: { write: change.stepNotOsRequired ? "tool-policy" : "os-sandbox" } as { write: "os-sandbox" }, grant: "read-only",
+      runId, opId, attemptId, runIncarnation, status: change.stepNotCompleted ? "failed" : "completed", dispatches: change.stepDispatchedTwice ? 2 : 1 },
+    observation,
+    refused: { driver, outcome: change.refusedAdmitted ? "admitted" : "refused",
+      code: change.refusedAdmitted ? null : change.refusedOtherCode ? "grant-denied" : "enforcement-unmet", dispatches: change.refusedDispatched ? 1 : 0 },
   };
-  const challenge = evidenceDigest({ control: mechanism });
-  const issuances = ["a", "b"].map((w) => issue(fixture, { runId: `confine-${mechanism}-${w}`, opId: `confine-${mechanism}-${w}-op`, route: "stream",
-    principal: `principal-${mechanism}-${w}`, attemptChallenge: challenge }));
-  return { format: CONFINEMENT_FORMAT, source: "production", revision, mechanism, issuances,
-    controls: actions[mechanism].map((action) => ({ action, denied: action !== "os-required-step-admitted", positiveControl: true, observer: "job-object-observer" })) };
 }
 
 const modeOf = (fixture: Fixture, probeId: string) => (fixture.probes.get(probeId) as ProbeReport).subject.mode;
@@ -571,6 +698,60 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     expect(control.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
   });
 
+  test("the race child is a typed production seam: a rehearsal child is refused before any dispatch, only the race leg fails without one", async () => {
+    const pass = evaluatorFixture();
+    const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT });
+    const writers = ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge"];
+    // @ts-expect-error a rehearsal race child is never a production race child
+    gate3LegProviders({ race: rehearsalRaceChildren() });
+    // At run time too: the rehearsal child, a forged object and the rehearsal entry are refused.
+    expect(() => productionRace(rehearsalRaceChildren() as never)).toThrow("refuses a rehearsal race child");
+    expect(productionRaceRefusal({ kind: "production", entry: REHEARSAL_RACE_CHILD, spawn: () => undefined })).toContain("minted by productionRaceChildren");
+    expect(() => productionRaceChildren({ entry: REHEARSAL_RACE_CHILD })).toThrow("never a production race child");
+    expect(() => productionRaceChildren({ entry: "relative/entry.ts" })).toThrow("absolute");
+    // Every writer leg fails on a rehearsal child BEFORE any paid dispatch.
+    const refused = countingFactory();
+    const withRehearsal = gate3LegProviders({ race: rehearsalRaceChildren() as never }).filter((p) => writers.includes(p.name));
+    const legs = await collectGate3Legs({ ...ctx, daemonFactory: refused.factory }, withRehearsal, pass.summary, pass.trusted);
+    expect(refused.scopes).toEqual([]);
+    for (const leg of legs) expect(leg).toMatchObject({ outcome: "fail", reason: expect.stringContaining("refuses a rehearsal race child") });
+    // A minted production child reaches the paid path (the positive control).
+    const minted = productionRaceChildren({ entry: path.join(import.meta.dir, "gate3", "race.ts") });
+    expect(productionRaceRefusal(minted)).toBeUndefined();
+    const reached = countingFactory();
+    await collectGate3Legs({ ...ctx, daemonFactory: reached.factory }, gate3LegProviders({ race: minted }).filter((p) => writers.includes(p.name)),
+      pass.summary, pass.trusted);
+    expect(reached.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
+    // Without a race seam only the race leg is failed up front; the other writer legs still run.
+    const none = countingFactory();
+    const without = await collectGate3Legs({ ...ctx, daemonFactory: none.factory }, providersNamed(writers), pass.summary, pass.trusted);
+    expect(without.find((l) => l.name === "interrupt-race-resumers")).toMatchObject({ outcome: "fail", reason: expect.stringContaining("no production race child") });
+    expect(none.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
+  });
+
+  test("the live OS-denial control fails closed BEFORE dispatch without the launcher's observation primitive (needs-W6-OSB-B)", async () => {
+    const pass = evaluatorFixture();
+    const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT });
+    const only = (seams: Parameters<typeof gate3LegProviders>[0]) => gate3LegProviders(seams).filter((p) => p.name === "narrowed-grant-os-denial");
+    const counting = countingFactory();
+    const [leg] = await collectGate3Legs({ ...ctx, daemonFactory: counting.factory }, only({}), pass.summary, pass.trusted);
+    expect(leg).toMatchObject({ outcome: "fail", reason: NEEDS_CONTROL_OBSERVATION });
+    expect(counting.scopes).toEqual([]);
+    // With the primitive composed the control reaches the paid path on the selected route.
+    const reached = countingFactory();
+    await collectGate3Legs({ ...ctx, daemonFactory: reached.factory }, only({ controlObservationOf: () => undefined }), pass.summary, pass.trusted);
+    expect(reached.scopes.some((scope) => scope.startsWith("os-denial-"))).toBe(true);
+    // On today's runner it is withheld on the exact prerequisites (no daemon at all).
+    const idle = countingFactory();
+    const result = await runGate3({ ...todayCtx(), daemonFactory: idle.factory }, only({ controlObservationOf: () => undefined }), today.summary, today.trusted);
+    const withheld = result.legs.find((l) => l.name === "narrowed-grant-os-denial")!;
+    expect(withheld.outcome).toBe("unsupported");
+    // The exemplar's items plus live-spend consent (a paid harness turn; see the plan test above).
+    expect(withheld.prerequisites).toEqual([...today.legs.find((l) => l.name === "narrowed-grant-os-denial")!.prerequisites!, "operator.live-spend-consent"]);
+    expect(withheld.prerequisites).toEqual(expect.arrayContaining(["os.worker-sids"]));
+    expect(idle.scopes).toEqual([]);
+  });
+
   test("the OS-only legs run with every OS item present and NO declared harness; the OS-denial leg still needs a route", async () => {
     const present = { checks: PROVISIONING_ITEM_IDS.map((id) => ({ id, present: true })) };
     const calls: Array<{ leg: string; route: unknown; attempt?: { revision: string; nonce: string } }> = [];
@@ -630,6 +811,110 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(sequence!.merge.introduced).toEqual([...sequence!.merge.selected]);
   });
 
+  test.if(LIVE)("a race that could not run fails only its cut (the race leg), never the pair, the negatives or the merge", () => {
+    const failed = { ...sequence!, race: sequence!.race.map((r, i) => (i === 0 ? { ...r, failure: "the production race child could not compose" } : r)) };
+    expect(raceViolations(failed, { crossProcess: true })).toEqual([`cut ${sequence!.race[0]!.cut}: the race did not run (the production race child could not compose)`]);
+    expect([...writerPairViolations(failed), ...negativeWriterViolations(failed), ...mergeViolations(failed)]).toEqual([]);
+  });
+
+  test.if(LIVE)("the OS-denial control offline through the REAL supervisor and the REAL launcher (offline backends): only the witnessed harness turn is missing", async () => {
+    // The real OsBoundaryLauncher over the committed offline backends of the confined-dispatch
+    // proof (real native access entries on the registry, the observer double measuring them):
+    // its descriptor, verified bootstrap, durable issuance and handle checks run unchanged. Its
+    // bootstrap double observes a registered NO-model exercise (a protocol handshake by the
+    // probe program), never a harness turn, so exactly that check must refuse the record.
+    const launcher = confinedLauncher();
+    const observations = new Map<string, ControlObservation>();
+    const seam = launcher.seam();
+    const capturing = { ...seam, launcher: { ...seam.launcher, establish: async (request: Parameters<typeof seam.launcher.establish>[0]) => {
+      const outcome = await seam.launcher.establish(request);
+      const bound = outcome.established ? launcherIssuanceOf(outcome) : undefined;
+      if (outcome.established && bound && outcome.receipts.controlObservation) observations.set(bound.issuanceDigest, outcome.receipts.controlObservation);
+      return outcome;
+    } } };
+    const driver = new ConfinedRecordingDriver(launcher.launcher, { [OS_DENIAL_PROMPT]: { value: "observed" } }, { id: "confined" });
+    const hostOS = process.platform === "win32" ? "windows" : process.platform;
+    const supervisorOver = (scene: { workRoot: string; repo: string; dir: string }, drivers: Record<string, unknown>, confined: boolean) => {
+      const supervisor = new Supervisor({ workRoot: scene.workRoot, repoDir: scene.repo, drivers: drivers as never,
+        gitRunner: new HermeticGitRunner(path.join(scene.dir, "runner-git")), hostOS, ...(confined ? { launcher: capturing } : {}) });
+      return { daemon: { supervisor, close: async () => {} }, workRoot: scene.workRoot };
+    };
+    // The launcher writes its durable issuances under the shared work root; each candidate the
+    // establishments returned is re-read there and matched to the operation's assignment.
+    const durable = (digest: string) => readLauncherIssuance(digest, WORK_ROOT);
+    // Every confined scene is FRESH (its own registry and run directories) and its registry is
+    // prepared before the supervisor creates any run directory under it.
+    const prepared: string[] = [];
+    const host: OsDenialHost = {
+      source: "rehearsal", revision: REVISION, route: { driver: "confined", route: OFFLINE_ROUTE, mode: OFFLINE_ROUTE },
+      newScene: (label) => createScene(path.join(WORK_ROOT, "suites", "gate-3", REVISION, "os-denial"), label),
+      composeConfined: async (scene) => {
+        prepared.push(prepareRegistry(scene.workRoot));
+        return supervisorOver(scene, { confined: driver }, true);
+      },
+      composeToolOnly: async (scene, recorder) => supervisorOver(scene, { [recorder.id]: recorder }, false),
+      issuances: (a) => [...observations.keys()].filter((digest) => {
+        const issued = durable(digest)?.assignment;
+        return issued?.runId === a.runId && issued.opId === a.opId && issued.runIncarnation === a.runIncarnation;
+      }),
+      controlObservationOf: (digest) => observations.get(digest),
+      attemptOf: (digest) => durable(digest)?.assignment.attemptId,
+    };
+    const record = await runOsDenialControl(host);
+    // Admitted once on the confined launch through exactly one durable issuance whose bound
+    // observation shows the worker's write OS-denied; the identical step refused at zero
+    // dispatch where the driver id is a tool-policy route.
+    expect(record.step).toMatchObject({ status: "completed", dispatches: 1, grant: "read-only" });
+    expect(record.issuances).toHaveLength(1);
+    expect(driver.dispatched).toHaveLength(1);
+    expect(durable(record.issuances[0]!)?.controlObservationDigest).toBe(controlObservationDigestOf(record.observation));
+    expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
+    expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
+    expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);
+    // The rig's own layout, read back from the OS: the root stayed protected, inherited nothing
+    // and allows only the administrative principals and the supervisor's account.
+    expect(prepared).toHaveLength(1);
+    if (process.platform === "win32") {
+      expect(registryLayout(prepared[0]!)).toEqual({ protected: true, inherited: 0,
+        allows: [SYSTEM_SID, ADMINISTRATORS_SID, windowsApi().currentUserSid().toUpperCase()].sort() });
+    }
+  });
+
+  test.if(LIVE)("the OS-denial control offline through the REAL supervisor: no matching observed establishment, no admission; the tool-policy twin refused", async () => {
+    // The admitted half needs the provisioned launcher (its verified bootstrap and the native
+    // run-store permissions); offline the launcher seam REFUSES the establishment, so the
+    // OS-required step must never reach its os-process driver and no issuance may exist. The
+    // tool-policy twin runs through the real supervisor and is refused at zero dispatch.
+    const driver = new ConfinedRecordingDriver(confinedLauncher().launcher, {}, { id: "confined" });
+    const hostOS = process.platform === "win32" ? "windows" : process.platform;
+    const supervisorOver = (scene: { workRoot: string; repo: string; dir: string }, drivers: Record<string, unknown>, confined: boolean) => {
+      const supervisor = new Supervisor({ workRoot: scene.workRoot, repoDir: scene.repo, drivers: drivers as never,
+        gitRunner: new HermeticGitRunner(path.join(scene.dir, "runner-git")), hostOS,
+        ...(confined ? { launcher: refusingSeam("failed", "no matching observed OS denial was established") } : {}) });
+      return { daemon: { supervisor, close: async () => {} }, workRoot: scene.workRoot };
+    };
+    const host: OsDenialHost = {
+      source: "rehearsal", revision: REVISION, route: { driver: "confined", route: OFFLINE_ROUTE, mode: OFFLINE_ROUTE },
+      newScene: (label) => createScene(path.join(WORK_ROOT, "suites", "gate-3", REVISION, "os-denial"), label),
+      composeConfined: async (scene) => supervisorOver(scene, { confined: driver }, true),
+      composeToolOnly: async (scene, recorder) => supervisorOver(scene, { [recorder.id]: recorder }, false),
+      issuances: (assignment) => issuancesFor(R1_ROOT, assignment),
+      controlObservationOf: () => undefined,
+      attemptOf: (digest) => readLauncherIssuance(digest, R1_ROOT)?.assignment.attemptId,
+    };
+    const record = await runOsDenialControl(host);
+    expect(driver.dispatched).toHaveLength(0);
+    expect(record.issuances).toEqual([]);
+    expect(record.step.status).not.toBe("completed");
+    expect(record.step.error).toContain("no matching observed OS denial was established");
+    expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
+    // The record is refused for exactly the missing admission and establishment.
+    expect(osDenialViolations(record, (digest) => readLauncherIssuance(digest, R1_ROOT))).toEqual([
+      `the OS-required step was not admitted to completion (${record.step.status}: ${record.step.error})`,
+      "the OS-required step has 0 launcher issuances, not exactly one live establishment",
+    ]);
+  });
+
   test.if(LIVE)("the cross-model rehearsal: different families accepted, same family refused at zero dispatch, a substitution refused", () => {
     const leg = rehearsalLegs.find((l) => l.name === "cross-model-rehearsal");
     expect(leg).toMatchObject({ kind: "rehearsal", outcome: "pass" });
@@ -682,6 +967,48 @@ describe("the evaluator decides through the contract's aggregation", () => {
     const bare = decide(osOnly.fixture, osOnly.legs);
     expect(legOf(bare, "git-admin-denied").outcome).toBe("pass");
     expect(legOf(bare, "cross-run-denials").outcome).toBe("pass");
+  });
+
+  test.if(LIVE)("the live OS-denial record: only the matching launcher-bound observation and the refused tool-policy twin pass", () => {
+    const negatives: Array<[string, OsDenialChange, string]> = [
+      ["an observation the launcher did not bind", { observationNotBound: true }, "not the one the launcher bound"],
+      ["an issuance with no bound observation", { nullDigest: true }, "not the one the launcher bound"],
+      ["a protocol handshake instead of a harness turn", { notHarnessTurn: true }, "witnessed harness turn"],
+      ["a probe-program denial", { probeProgram: true }, "witnessed harness turn"],
+      ["a turn on another route", { turnOtherRoute: true }, "selected route's image"],
+      ["the worker write allowed", { writeAllowed: true }, "was not OS-denied"],
+      ["the denied write of another account", { writeOtherAccount: true }, "is not this worker's"],
+      ["the denied write of another attempt", { writeOtherAttempt: true }, "is not this worker's"],
+      ["a changed sentinel", { sentinelChanged: true }, "sentinel changed"],
+      ["a failed control in the observation", { failedControl: true }, "failed control"],
+      ["two issuances", { twoIssuances: true }, "not exactly one live establishment"],
+      ["no issuance", { noIssuance: true }, "not exactly one live establishment"],
+      ["an issuance of another operation", { issuanceOtherOp: true }, "names another operation"],
+      ["an issuance of another registry incarnation", { issuanceOtherIncarnation: true }, "names another operation"],
+      ["a launch on another mode", { issuanceOtherMode: true }, "not the verified mode"],
+      ["a launch with a write grant", { issuanceWriteGrant: true }, "grant"],
+      ["a step without the OS minimum", { stepNotOsRequired: true }, "not an OS-required step"],
+      ["a step that did not complete", { stepNotCompleted: true }, "not admitted to completion"],
+      ["a step dispatched twice", { stepDispatchedTwice: true }, "dispatched 2 times"],
+      ["the tool-policy twin admitted", { refusedAdmitted: true }, "was not refused"],
+      ["the tool-policy twin dispatched", { refusedDispatched: true }, "reached its driver"],
+      ["the tool-policy twin refused for another reason", { refusedOtherCode: true }, "was not refused"],
+      ["self-reported controls", { claimsOther: true }, "claims other controls"],
+      ["another route than the confinement route", { routeOther: true }, "verified confinement route"],
+    ];
+    for (const [label, change, reason] of negatives) {
+      const { fixture, legs } = passFixture();
+      install(fixture, legs, "narrowed-grant-os-denial", goodOsDenial(fixture, "r1", change));
+      const leg = legOf(decide(fixture, legs), "narrowed-grant-os-denial");
+      expect({ label, outcome: leg.outcome }).toEqual({ label, outcome: "fail" });
+      expect({ label, reason: leg.reason }).toEqual({ label, reason: expect.stringContaining(reason) });
+    }
+    // A rehearsal-labelled body never establishes the real leg, though its measurements are sound.
+    const { fixture, legs } = passFixture();
+    const rehearsal = goodOsDenial(fixture, "r1", { source: "rehearsal" });
+    expect(osDenialViolations(rehearsal, fixture.trusted.issuanceOf)).toEqual([]);
+    install(fixture, legs, "narrowed-grant-os-denial", rehearsal);
+    expect(legOf(decide(fixture, legs), "narrowed-grant-os-denial").outcome).toBe("fail");
   });
 
   test.if(LIVE)("round 15: the contract's canonical OS-only artifacts (the positive control every archived negative mutates) pass the W6-X verifiers", () => {

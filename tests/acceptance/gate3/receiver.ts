@@ -40,7 +40,8 @@ const MARKER = "gate3-receiver-wrote.txt";
 
 /** The operator's recording driver: counts dispatches per prompt and records the effective grant. */
 export class ReceiverRecorder implements AgentDriver {
-  readonly id = RECEIVER_DRIVER_ID;
+  /** The public driver id it is registered behind (the OS-denial control registers it under the route's driver id). */
+  constructor(readonly id: string = RECEIVER_DRIVER_ID) {}
   readonly version = "1.0.0";
   readonly launch = "in-process" as const;
   readonly dispatches = new Map<string, number>();

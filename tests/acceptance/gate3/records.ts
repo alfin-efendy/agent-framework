@@ -10,7 +10,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest, type ArtifactEvidence, type RequiredRealLeg } from "@afw/schemas";
+import { evidenceDigest, type ArtifactEvidence, type ConfinementRecord, type ControlObservation, type RequiredRealLeg } from "@afw/schemas";
 import { gateEvidenceDir } from "../lib/phase1.ts";
 import type { CutBoundary, CutExpectation } from "./cutting.ts";
 import type { TreeFile } from "./rehearsal/git.ts";
@@ -37,6 +37,54 @@ export interface SelectedRoute {
  * trusted issuance reader; the rehearsal launches through no launcher and has none.
  */
 export type IssuanceDigests = readonly string[];
+
+/** The OS-required step's enforcement minimum (`narrowed-grant-os-denial`). */
+export const OS_DENIAL_ENFORCEMENT = Object.freeze({ write: "os-sandbox" as const });
+/** The OS-required step's prompt (one short witnessed harness turn). */
+export const OS_DENIAL_PROMPT = "gate3 os-required step: reply with the single word observed";
+/** The two controls an OS-denial record claims, in order; derived, never self-reported. */
+export const OS_DENIAL_ACTIONS = ["os-required-step-admitted", "worker-write-os-denied"] as const;
+
+/** The `narrowed-grant-os-denial` mechanism record (the contract's confinement record, extended; os-denial.ts). */
+export type OsDenialRecord = Omit<Extract<ConfinementRecord, { readonly mechanism: "narrowed-grant-os-denial" }>, "source"> & {
+  readonly source: RecordSource;
+  /** The selected verified route the step ran on (driver, route-table name, launch mode). */
+  readonly route: SelectedRoute;
+  /** The OS-required step, as the run journal and the launcher recorded it. */
+  readonly step: {
+    readonly enforcement: { readonly write: "os-sandbox" };
+    readonly grant: "read-only" | "workspace-write" | "full";
+    readonly runId: string;
+    readonly opId: string;
+    /** The attempt the launcher issued for the operation. */
+    readonly attemptId: string;
+    readonly runIncarnation: string;
+    readonly status: string;
+    /** The run error when the step did not complete (diagnostic only). */
+    readonly error?: string;
+    /** Dispatch rows of the step's prompt in the scene's run journals. */
+    readonly dispatches: number;
+  };
+  /** The launcher's control observation of that establishment (digest-bound to its issuance). */
+  readonly observation: ControlObservation | null;
+  /** The identical step where only a tool-policy observation exists for the driver id. */
+  readonly refused: {
+    readonly driver: string;
+    readonly outcome: "admitted" | "refused";
+    readonly code: string | null;
+    /** The recording route's own dispatch count. */
+    readonly dispatches: number;
+  };
+};
+
+/** The derived claims of an OS-denial record, under the launcher's observation digest. */
+export function osDenialControlsOf(observer: string): OsDenialRecord["controls"] {
+  return [
+    { action: OS_DENIAL_ACTIONS[0], denied: false, positiveControl: true, observer },
+    { action: OS_DENIAL_ACTIONS[1], denied: true, positiveControl: true, observer },
+  ];
+}
+
 
 /** One passing writer of the pair, observed through capture -> verify -> receipt -> CAS. */
 export interface WriterEvidence {
@@ -145,6 +193,8 @@ export interface RaceEvidence {
   readonly tipAfter: string;
   readonly receiptCandidate: string | null;
   readonly mergeSet: readonly string[];
+  /** Why this cut's race could not run at all (its rule rejects the cut; the other legs are unaffected). */
+  readonly failure?: string;
 }
 
 /** The explicit merge of exactly the two verified ids, and the refused merges before it. */

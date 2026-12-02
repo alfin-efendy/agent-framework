@@ -16,11 +16,10 @@
 //                         an unverified change and an extra ancestor; the introduced commits
 //                         and the full tree are compared with the checked diffs on the base.
 
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import * as path from "node:path";
 import type { RunResult } from "@afw/workflow";
-import { childEnv } from "../lib/env.ts";
-import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE, type CutBoundary, type CutPlan } from "./cutting.ts";
+import { CUT_BOUNDARIES, CUT_TABLE, type CutBoundary, type CutPlan } from "./cutting.ts";
 import {
   EXTRA_ANCESTOR_FILE, pairScript, singleWriterScript, STRAY_FILE, UNVERIFIED_FILE,
   WRITER_ALPHA, WRITER_BETA, WRITER_DELTA, WRITER_EPSILON, WRITER_GAMMA, type WriterSpec,
@@ -64,7 +63,11 @@ export interface SequenceHost {
   dispatches(scene: SceneSpec, writer: WriterSpec, runId: string, opId: string): number;
   /** The launcher issuance digests established for an operation (none without a launcher). */
   issuances(scene: SceneSpec, assignment: { readonly runId: string; readonly opId: string; readonly runIncarnation?: string }): string[];
-  /** Interrupt a passing writer at `cut` and race two resumers; undefined when no race runner is composed. */
+  /**
+   * Interrupt a passing writer at `cut` and race two resumers; undefined when no race runner is
+   * composed. The rehearsal races rehearsal children; a real host races ONLY production children
+   * (`race.ts`: `productionRace`), so a rehearsal child never produces a real race record.
+   */
   readonly race?: (scene: SceneSpec, cut: CutBoundary, route: WriterRoute) => Promise<RaceRun>;
 }
 
@@ -237,8 +240,25 @@ const RACE_ATTEMPTS = 3;
 
 async function raceCut(host: SequenceHost, cut: CutBoundary): Promise<RaceEvidence> {
   let evidence: RaceEvidence | undefined;
-  for (let attempt = 1; attempt <= RACE_ATTEMPTS && !evidence?.contended; attempt++) evidence = await raceOnce(host, cut, attempt);
+  let attempt = 0;
+  try {
+    for (attempt = 1; attempt <= RACE_ATTEMPTS && !evidence?.contended; attempt++) evidence = await raceOnce(host, cut, attempt);
+  } catch (error) {
+    // A race that could not run is recorded as THIS cut's failure (its rule rejects it), so a
+    // race fault fails only the race leg, never the writer pair, the negatives or the merge.
+    return failedRace(cut, attempt, error instanceof Error ? error.message : String(error));
+  }
   return evidence!;
+}
+
+/** The record of a cut whose race could not run (every measurement empty, the failure named). */
+function failedRace(cut: CutBoundary, attempts: number, failure: string): RaceEvidence {
+  return {
+    cut, expected: CUT_TABLE[cut], processModel: "cross-process", originExit: null, originStatus: "", originPid: null,
+    runId: "", opId: "", resumers: [], contended: false, attempts, issuances: [], observedStatus: "", repeatStatus: "",
+    dispatches: 0, originPromotions: 0, recoveryPromotions: 0, receipts: 0, publications: 0, settles: 0,
+    base: "", tipBefore: "", tipAfter: "", receiptCandidate: null, mergeSet: [], failure,
+  };
 }
 
 async function raceOnce(host: SequenceHost, cut: CutBoundary, attempts: number): Promise<RaceEvidence> {
@@ -358,63 +378,4 @@ export async function runWriterSequence(host: SequenceHost, mechanism: string): 
     await racing.catch(() => undefined);
     await composed.close();
   }
-}
-
-// ---- the cross-process race runner (child supervisor processes) -------------------------
-
-const CHILD = path.join(import.meta.dir, "rehearsal", "child.ts");
-
-async function waitFor(file: string, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!existsSync(file)) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path.basename(file)}`);
-    await Bun.sleep(10);
-  }
-}
-
-function spawnChild(scene: SceneSpec, request: Record<string, unknown>) {
-  const child = Bun.spawn([process.execPath, CHILD], { stdin: "pipe", stdout: "ignore", stderr: "pipe", env: childEnv(), cwd: scene.dir });
-  child.stdin.write(JSON.stringify({ ...request, scene: scene.dir }));
-  child.stdin.end();
-  return child;
-}
-
-/**
- * Race two resumers across PROCESSES: the origin supervisor process is cut (hard exit)
- * at its boundary, then two fresh supervisor processes compose the same scene and run
- * `afw resume` after a common start signal, contending for the run lock.
- */
-export async function crossProcessRace(scene: SceneSpec, cut: CutBoundary, route: WriterRoute): Promise<RaceRun> {
-  const raceDir = path.join(scene.dir, "race");
-  mkdirSync(raceDir, { recursive: true });
-  const origin = spawnChild(scene, { mode: "origin", script: singleWriterScript(WRITER_EPSILON, route.driver), driverId: route.driver,
-    cut: { boundary: cut, action: "exit" } satisfies CutPlan });
-  const originExit = await origin.exited;
-  const handoffFile = path.join(raceDir, "handoff.json");
-  if (!existsSync(handoffFile)) throw new Error(`the origin created no run (exit ${originExit}): ${await new Response(origin.stderr).text()}`);
-  const handoff = JSON.parse(readFileSync(handoffFile, "utf8")) as { runId: string; capability: string };
-  rmSync(handoffFile, { force: true });
-  const originFile = path.join(raceDir, "origin.json");
-  const originStatus = existsSync(originFile) ? (JSON.parse(readFileSync(originFile, "utf8")) as { status: string }).status
-    : originExit === CUT_EXIT_CODE ? "cut" : `exit ${originExit}`;
-  const opId = (() => {
-    const dir = path.join(scene.workRoot, "runs", handoff.runId, "commits");
-    return existsSync(dir) ? readdirSync(dir)[0] : undefined;
-  })();
-  const branch = opId ? assignmentOf(scene, handoff.runId, opId)?.branch ?? "" : "";
-  const before = { tip: branch ? refTip(scene.repo, scene.dir, `refs/heads/${branch}`) : "", moves: branch ? refMoves(scene.repo, scene.dir, branch) : 0 };
-  const resumers = [0, 1].map((index) => spawnChild(scene, { mode: "resume", index, runId: handoff.runId, capability: handoff.capability }));
-  try {
-    await Promise.all([0, 1].map((index) => waitFor(path.join(raceDir, `ready-${index}`), 120_000)));
-  } finally {
-    writeFileSync(path.join(raceDir, "go"), "go", "utf8");
-  }
-  await Promise.all(resumers.map((r) => r.exited));
-  const outcomes = [0, 1].map((index) => {
-    const file = path.join(raceDir, `resume-${index}.json`);
-    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as { code: number; out: string; err: string; pid?: number; startedAt?: number; endedAt?: number }
-      : { code: -1, out: "", err: "the resumer wrote no outcome" };
-  });
-  return { processModel: "cross-process", runId: handoff.runId, capability: handoff.capability, originExit, originStatus,
-    originPid: origin.pid ?? null, resumers: outcomes, before };
 }

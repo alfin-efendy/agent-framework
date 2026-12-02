@@ -1,9 +1,10 @@
 // The REHEARSAL's sequence host: recording writers on two distinct writer routes, real
 // git, the production daemon composition and the live supervisor loop; the race runs
-// in separate supervisor processes. Its records are `source: "rehearsal"` and never
-// count toward a real leg.
+// in separate supervisor processes (the REHEARSAL race children). Its records are
+// `source: "rehearsal"` and never count toward a real leg.
 
-import { crossProcessRace, type SequenceHost } from "../sequence.ts";
+import { crossProcessRace, rehearsalRaceChildren } from "../race.ts";
+import type { SequenceHost } from "../sequence.ts";
 import { composeScene, createScene, REHEARSAL_WRITERS } from "./scene.ts";
 import { readDispatchLog } from "./writers.ts";
 
@@ -22,6 +23,6 @@ export function rehearsalSequenceHost(root: string, revision: string): SequenceH
     dispatches: (scene, writer) => readDispatchLog(scene.dispatchLog).filter((entry) => entry.prompt === writer.prompt).length,
     // The recording writers launch through no launcher: a rehearsal has no issuance (and never counts).
     issuances: () => [],
-    race: crossProcessRace,
+    race: crossProcessRace(rehearsalRaceChildren()),
   };
 }
