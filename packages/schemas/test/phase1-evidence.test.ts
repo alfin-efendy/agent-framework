@@ -15,12 +15,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, loadFixture, mintReviewReceipt,
+  checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, gate3SelectionPrerequisites, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, trailerFamiliesOf, validate, validateGateReportCandidate, validateGateReportCandidateShape,
   verifyCapabilityEvidence, verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyHarnessToolsEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ConfinementRecord, type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
-  type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
+  type Gate3EvidenceContext, type Gate3ExercisedRoute, type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import unsupportedFixture from "../test-fixtures/gate-report/phase1-unsupported.json";
@@ -34,6 +34,40 @@ type Report = Record<string, any>;
 const clone = <T>(value: T): T => structuredClone(value);
 const PASS = passFixture as Report;
 const UNSUPPORTED = unsupportedFixture as Report;
+
+test("W67C-005 derives a harness-turn prerequisite at each declared selection threshold", () => {
+  const narrowed = "narrowed-grant-os-denial";
+  const writers = ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge"];
+  const models = ["cross-model-live", "same-family-rejected-live"];
+  const turn = "probe.harness-turn";
+  const family = "selection.distinct-model-families";
+  const route = (probeId: string, harness: Gate3ExercisedRoute["harness"], model: string,
+    family: ModelFamily, harnessWorkerDenials?: boolean): Gate3ExercisedRoute =>
+    ({ probeId, harness, model, family, ...(harnessWorkerDenials !== undefined && { harnessWorkerDenials }),
+      driver: "codex-exec", route: "app-server", digest: evidenceDigest(probeId) });
+  const a = route("a", "codex", "first-model", "openai", true);
+  const b = route("b", "claude", "second-model", "openai", true);
+  const c = route("c", "claude", "third-model", "anthropic", true);
+  const result = (leg: string, ...routes: Gate3ExercisedRoute[]) => {
+    const context: Gate3EvidenceContext = { revision: "fixture", declaredHarnesses: ["codex", "claude"], familyResolution: true,
+      exercised: new Map(routes.map(entry => [entry.probeId, entry])) };
+    return gate3SelectionPrerequisites(leg, context);
+  };
+  for (const leg of [narrowed, ...writers, ...models]) expect(result(leg)).toContain(turn);
+  expect(result("git-admin-denied")).toEqual([]);
+  expect(result(narrowed, route("weak", "codex", "first-model", "openai"), { ...c, harness: "agy" })).toEqual([turn]);
+  expect(result(narrowed, a)).toEqual([]);
+  for (const leg of writers) {
+    expect(result(leg, a, { ...c, harness: a.harness })).toEqual([turn]);
+    expect(result(leg, a, c)).toEqual([]);
+  }
+  for (const leg of models) {
+    expect(result(leg, a, { ...b, model: a.model })).toContain(turn);
+    expect(result(leg, a, { ...c, harnessWorkerDenials: false })).toContain(turn);
+    expect(result(leg, a, b, { ...c, harnessWorkerDenials: false })).toEqual([family]);
+    expect(result(leg, a, c)).toEqual([]);
+  }
+});
 
 test("CONTRACT-M3 peer checkout reads validate and are required for two opted-in workers", () => {
   const probe = clone(probeGood) as Report;

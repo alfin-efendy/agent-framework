@@ -87,6 +87,7 @@ export const RUNNER_PROVISIONING_ITEMS = [
   "os.worker-credential-refs",
   "os.process-creation-right",
   "os.egress-rule-group",
+  "os.run-registry-protected",
 ] as const;
 
 /** The per-harness item suffixes, in canonical order. `auth` maps to `auth-required`. */
@@ -107,7 +108,7 @@ export const ROUTE_PROVISIONING_ITEMS = [
 
 /** Derived from the verified route selection, never declared or produced by host detection. */
 export const DISTINCT_MODEL_FAMILIES = "selection.distinct-model-families";
-/** A verified GATE-2 selection still needs denials performed by the harness worker. */
+/** The required selection needs enough verified harness-worker denials. */
 export const HARNESS_TURN_PREREQUISITE = "probe.harness-turn";
 const GATE3_DERIVED_PREREQUISITES = [DISTINCT_MODEL_FAMILIES, HARNESS_TURN_PREREQUISITE] as const;
 
@@ -1275,9 +1276,11 @@ export function gate3SelectionOf(context: Gate3EvidenceContext): Gate3Selection 
 function gate3Selection(context: Gate3EvidenceContext, requireHarnessWorker: boolean): Gate3Selection {
   const declared = [...context.exercised.values()].filter(r =>
     context.declaredHarnesses.includes(r.harness) && (!requireHarnessWorker || r.harnessWorkerDenials === true));
+  const knownFamilies = declared.filter(r => isModelFamily(r.family));
   return {
     writerPair: new Set(declared.map((r) => r.harness)).size >= 2,
-    crossModelPair: new Set(declared.map((r) => r.family).filter(isModelFamily)).size >= 2,
+    crossModelPair: new Set(knownFamilies.map((r) => r.family)).size >= 2 &&
+      new Set(knownFamilies.map((r) => r.model)).size >= 2,
     confinedRoute: declared.length > 0,
   };
 }
@@ -1313,13 +1316,20 @@ export function gate3PrerequisiteAdmissible(legName: string, id: ProvisioningIte
 
 /** The exact prerequisites derived from verified routes and their resolved families. */
 export function gate3SelectionPrerequisites(legName: string, context: Gate3EvidenceContext): ProvisioningItemId[] {
+  if (!requiresHarnessTurn(legName)) return [];
   const ids: ProvisioningItemId[] = [];
-  const selection = gate3Selection(context, false);
-  if (CROSS_MODEL_LEGS.includes(legName) && (context.familyResolution || context.exercised.size === 0) && !selection.crossModelPair) {
-    ids.push(DISTINCT_MODEL_FAMILIES);
-  }
-  if (requiresHarnessTurn(legName) && !selectionAvailable(legName, gate3SelectionOf(context)) &&
-      [...context.exercised.values()].some(route => route.harnessWorkerDenials === false && context.declaredHarnesses.includes(route.harness))) {
+  const strong = gate3SelectionOf(context);
+  if (CROSS_MODEL_LEGS.includes(legName)) {
+    const verifiedModels = new Set([...context.exercised.values()]
+      .filter(route => route.harnessWorkerDenials === true && context.declaredHarnesses.includes(route.harness))
+      .map(route => route.model));
+    const enoughTurns = verifiedModels.size >= 2;
+    const familiesAvailable = enoughTurns ? strong.crossModelPair : gate3Selection(context, false).crossModelPair;
+    if ((context.familyResolution || context.exercised.size === 0 || enoughTurns) && !familiesAvailable) {
+      ids.push(DISTINCT_MODEL_FAMILIES);
+    }
+    if (!enoughTurns) ids.push(HARNESS_TURN_PREREQUISITE);
+  } else if (!selectionAvailable(legName, strong)) {
     ids.push(HARNESS_TURN_PREREQUISITE);
   }
   return ids;

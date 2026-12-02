@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:c66ba3ee35bbcdb022f8032d3c0f7624fcf4ff237f02eb133840bd6523acca9d",
+  "evidenceDigest": "sha-256:0bfc68879e20f00123c689830c99afb32353b48df292f975b86207d2c02b74e1",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,8 +76,8 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:c66ba3ee35bbcdb022f8032d3c0f7624fcf4ff237f02eb133840bd6523acca9d",
-    "receiptDigest": "sha-256:fed087c5908a60010318c5a17dd3991204668daac1ca4a2200df0a4ee029c708"
+    "boundEvidenceDigest": "sha-256:0bfc68879e20f00123c689830c99afb32353b48df292f975b86207d2c02b74e1",
+    "receiptDigest": "sha-256:eb956c3747d41dcd4a71ee71d3d2946253c4a4da9e911e798c0df09fff18ea3e"
   },
   "phase": "phase-1",
   "gates": [
@@ -2023,6 +2023,10 @@
       },
       {
         "id": "os.egress-rule-group",
+        "present": true
+      },
+      {
+        "id": "os.run-registry-protected",
         "present": true
       },
       {

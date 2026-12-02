@@ -58,7 +58,7 @@ function accepts(base: Report, mutate: (r: Report) => void): void {
 
 const PASS = passFixture as Report;
 const UNSUPPORTED = unsupportedFixture as Report;
-const OS_ITEMS: ProvisioningItemId[] = ["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group"];
+const OS_ITEMS: ProvisioningItemId[] = ["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group", "os.run-registry-protected"];
 
 describe("the Phase-0 report shape is preserved byte-for-byte", () => {
   test("the Phase-0 branch, its check and its review definitions are unchanged", () => {
@@ -402,6 +402,12 @@ describe("the vocabulary constants and the schema enums are one source", () => {
 });
 
 describe("the provisioning vocabulary rules", () => {
+  test("a Windows route is withheld when the run registry is the only missing runner item", () => {
+    const id = "os.run-registry-protected";
+    expect(parseProvisioningDeclaration(JSON.stringify({ items: [id] })).items).toEqual([id]);
+    expect(isCanonicalPrerequisiteList(["os.egress-rule-group", id, "operator.live-spend-consent"])).toBe(true);
+    expect(isCanonicalPrerequisiteList([id, "os.egress-rule-group"])).toBe(false);
+  });
   test("canonical order, prerequisite state and the exact reason", () => {
     expect(canonicalPrerequisites(["operator.live-spend-consent", "os.worker-sids", "harness.agy.installed"]))
       .toEqual(["os.worker-sids", "harness.agy.installed", "operator.live-spend-consent"]);

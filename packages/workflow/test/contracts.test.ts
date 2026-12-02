@@ -749,8 +749,9 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
           { kind: "artifact", mechanism: row.name, source: "production", path: `suites/gate-3/r1/${row.name}.json`, digest: evidenceDigest(row.name) },
         ] });
       } else {
-        const prerequisites = row.name === "narrowed-grant-os-denial" ? ["operator.harness-provisioning"] as const
-          : ["operator.live-spend-consent", "operator.harness-provisioning"] as const;
+        const prerequisites = row.name === "narrowed-grant-os-denial"
+          ? ["operator.harness-provisioning", "probe.harness-turn"] as const
+          : ["operator.live-spend-consent", "operator.harness-provisioning", "probe.harness-turn"] as const;
         Object.assign(row, { prerequisites, reason: formatPrerequisiteReason(prerequisites) });
       }
     }
@@ -762,7 +763,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     }
     for (const name of ["writers-two-harnesses", "cross-model-live"]) {
       expect(result.legs.find(l => l.name === name)).toMatchObject({
-        outcome: "unsupported", prerequisites: ["operator.live-spend-consent", "operator.harness-provisioning"],
+        outcome: "unsupported", prerequisites: ["operator.live-spend-consent", "operator.harness-provisioning", "probe.harness-turn"],
       });
     }
     const relabelled = gate3Of(report);
