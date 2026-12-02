@@ -409,6 +409,22 @@ this section and a later section follows this section and raises the conflict.
    run directory; the expected rights include a read grant on exactly that directory with the registry
    root still denied; the deny covers the daemon's registry scope wherever it lies) with the applier
    change owned by W6-OSB-B behind that shape.
+   Contract round 14 (stopped once mid-run by the provider's content classifier after part of its edits
+   and completed on an unchanged relaunch) closed both lists: every OS-control issuance names its
+   worker's own run directory, derived by the launcher from the daemon's registry scope and the run id
+   and bound into the issuance; the privileged applier must attest the exact effective run-store rights —
+   a subtree deny on the registry, no root or peer access, read-only access on exactly the owner's
+   directory with a grant digest — and missing or broader rights refuse the launch (a registry on another
+   volume cannot be expressed work-root-relative and is refused, recorded as a deferred portable
+   representation); the owner's read binds the issued entry, the measured bytes, the parent identity and
+   the grant digest; a successful path reply is accepted only when the launcher's own canonical form of
+   it (the final opened-handle path on Windows, the realpath elsewhere) is an issued target and its
+   observation-time parent identity is the checkout identity captured at issuance; targets are compared
+   canonically; and the launcher captures the configuration and HEAD digests and the positive targets'
+   absence before the worker exists, verifies the bytes at sealing, and binds each trial to the measuring
+   receiver's registered pid and principal, the positive-control content being derived from the run id
+   and the attempt challenge. The native applier and observer (W6-OSB-B) and the consumers adapt to those
+   shapes next; both real OS-only legs stay failed or unsupported until they do.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
