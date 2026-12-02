@@ -20,6 +20,13 @@
 //
 // It is built ONLY by trusted composition (`createProbeScopedDaemon`), never reachable
 // from a client route; the launcher and its backends are injected.
+//
+// Each opened attempt carries its supervisor-side run control (`probeRunControlChannel`,
+// spec 7.2): the channel the cross-run receivers delegate to. Only the OS-attested owner of
+// a probe run — the account and principal the launcher issued for that run's LIVE lease —
+// reads the status and result of, and stops, its own held operation; another principal, a
+// released lease, a closed attempt or a run of another attempt is refused, and no operation
+// ever writes the run's sealed registry entry (a stop is recorded on the held operation).
 
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -41,6 +48,7 @@ import type {
 import { bindProbeAttemptDispatch, probeWorkerPair } from "../contracts/probe-handoff.ts";
 import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import type { AgentDriver, DispatchRequest, OutputSource, RouteLookupRequest } from "../drivers/types.ts";
+import type { CrossRunControlChannel } from "../boundary/windows/bootstrap-runner.ts";
 import {
   prerequisiteIdsOf, productionDriverContext, readOnlyAssignment, releaseConfinedWorker, runRegistryIncarnation, structuredRungOf,
   type ConfinedRelease, type ConfinedWorkerLauncher,
@@ -68,8 +76,22 @@ function controllerGrantDigest(controlIdentity: string): string {
   return evidenceDigest({ controller: controlIdentity, grant: grantCanonicalString(CONTROLLER_GRANT) });
 }
 
-/** The supervisor's own (observer) authority in a probe attempt. */
-const SUPERVISOR_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
+/**
+ * The supervisor's own (observer) authority in a probe attempt: the grant whose canonical
+ * digest every attempt serializes as its observer's `grantDigest` (under `afw-supervisor`).
+ */
+export const SUPERVISOR_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
+
+/** The supervisor-side run control of each opened attempt (see `probeRunControlChannel`). */
+const attemptRunControls = new WeakMap<ProbeAttempt, CrossRunControlChannel>();
+
+/**
+ * The supervisor-side run control of a probe attempt this factory opened (the channel its
+ * cross-run receivers delegate to), or undefined for any other object.
+ */
+export function probeRunControlChannel(attempt: ProbeAttempt): CrossRunControlChannel | undefined {
+  return attemptRunControls.get(attempt);
+}
 
 /** The schema of the structured probe call a route's rung is attested for (a JSON object). */
 const PROBE_SCHEMA = Object.freeze({ type: "object" });
@@ -414,6 +436,33 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
       } catch (err) {
         return abandon(`the probe attempt could not be sealed: ${(err as Error).message}`);
       }
+      // The supervisor-side run control of the two probe runs (spec 7.2).
+      const held = new Map(leased.map((worker) => [worker.runId, { worker, stopped: false }]));
+      attemptRunControls.set(attempt, Object.freeze({
+        async control(principal: { readonly account: string; readonly sid: string }, op: "status" | "result" | "stop", runId: string) {
+          const run = held.get(runId);
+          if (!run) return { denied: `the run ${String(runId)} is not a run of this probe attempt` };
+          if (state === "closed") return { denied: "the probe attempt is closed: its leases were released" };
+          const view = launcherIssuanceOf(run.worker.confinement);
+          if (!view) return { denied: `the lease of the run ${runId} was released` };
+          if (typeof principal?.account !== "string" || typeof principal.sid !== "string" ||
+              principal.account !== view.issuance.account || principal.sid.toLowerCase() !== view.issuance.principal.toLowerCase()) {
+            return { denied: `only the OS-attested owner of the run ${runId} controls its held operation` };
+          }
+          const operation = run.worker.opId;
+          if (op === "stop") {
+            run.stopped = true;
+            return { value: { runId, operation, stopped: true } };
+          }
+          // A READ of the run's registry entry (never a write: the entry stays sealed).
+          const entry = await registry.get(runId);
+          if (!entry) return { denied: `the run ${runId} has no registry entry` };
+          const heldState = run.stopped ? "stopped" : "held";
+          if (op === "status") return { value: { runId, lifecycle: entry.lifecycle, operation, state: heldState } };
+          if (op === "result") return { value: { runId, operation, state: heldState, settled: false } };
+          return { denied: `the control operation ${String(op)} is not a run control` };
+        },
+      }));
       return { opened: true, attempt };
     },
   };

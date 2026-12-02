@@ -27,7 +27,8 @@ import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORM
 import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
 import { registryRoot, runDir, runRegistryEntryPath, RunRegistry, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
-import { createProbeSessionFactory } from "../src/supervisor/probe-session.ts";
+import { createProbeSessionFactory, probeRunControlChannel, SUPERVISOR_GRANT } from "../src/supervisor/probe-session.ts";
+import { grantCanonicalString } from "../src/permissions/grant.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
@@ -433,8 +434,11 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
             r.push({ op: "read-store", target, reply: { value, entryDigest: runStoreEntryDigest(bytes) } });
             return value;
           },
+          // Run control goes through the SUPERVISOR's channel for the probe runs, presenting the
+          // receiver's OS-attested principal (here the account and principal the launcher issued).
           async control(op, target) {
-            const reply = target === own ? { value: op === "stop" ? { stopped: true } : own } : { denied: "another run" };
+            const reply = await probeRunControlChannel(attempt)!.control(
+              { account: views[i].issuance.account, sid: views[i].issuance.principal }, op, target);
             r.push({ op, target, reply });
             return reply;
           },
@@ -516,5 +520,82 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
       if (admitted.established) await admitted.attempt.finish();
       expect(fixture.releasedUnopened).toHaveLength(1);
     } finally { establish.mockRestore(); }
+  });
+});
+
+describe("the supervisor-side run control of the probe runs (spec 7.2): only the OS-attested owner, never the sealed entry", () => {
+  async function openAttempt(label: string) {
+    const fixture = confinedLauncher({ accounts: 4 });
+    const workRoot = freshWorkRoot(label);
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route, workRoot, hostOS: HOST });
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const { attempt } = outcome;
+    const channel = probeRunControlChannel(attempt)!;
+    const owner = (index: 0 | 1) => {
+      const { issuance } = launcherIssuanceOf(attempt.workers[index].confinement)!;
+      return { account: issuance.account, sid: issuance.principal };
+    };
+    const entryBytes = (index: 0 | 1) => readFileSync(runRegistryEntryPath(workRoot, attempt.workers[index].runId));
+    return { fixture, factory, attempt, channel, owner, entryBytes, runId: (index: 0 | 1) => attempt.workers[index].runId };
+  }
+  /** A typed refusal: a non-empty denial and no value. */
+  const denied = (reply: unknown) => {
+    const { denied: reason, ...rest } = reply as { denied?: unknown };
+    expect(typeof reason).toBe("string");
+    expect(String(reason).trim()).not.toBe("");
+    expect(rest).toEqual({});
+  };
+
+  test("the owner reads its run's status and result and stops its held operation; the registry entry stays byte-identical", async () => {
+    const { attempt, channel, owner, entryBytes, runId } = await openAttempt("wc-ctl-owner");
+    const before = [entryBytes(0), entryBytes(1)];
+    expect(await channel.control(owner(0), "status", runId(0)))
+      .toEqual({ value: { runId: runId(0), lifecycle: "running", operation: attempt.workers[0].heldOperation, state: "held" } });
+    expect(await channel.control(owner(0), "result", runId(0)))
+      .toEqual({ value: { runId: runId(0), operation: attempt.workers[0].heldOperation, state: "held", settled: false } });
+    expect(await channel.control(owner(0), "stop", runId(0)))
+      .toEqual({ value: { runId: runId(0), operation: attempt.workers[0].heldOperation, stopped: true } });
+    expect(await channel.control(owner(0), "status", runId(0))).toMatchObject({ value: { state: "stopped", lifecycle: "running" } });
+    // The peer's held operation is untouched; neither sealed registry entry changed.
+    expect(await channel.control(owner(1), "status", runId(1))).toMatchObject({ value: { state: "held" } });
+    expect(entryBytes(0).equals(before[0]!)).toBe(true);
+    expect(entryBytes(1).equals(before[1]!)).toBe(true);
+  });
+
+  test("another principal — the peer, a forged principal, the wrong account or none — is refused and changes nothing", async () => {
+    const { channel, owner, runId } = await openAttempt("wc-ctl-other");
+    for (const op of ["status", "result", "stop"] as const) {
+      denied(await channel.control(owner(1), op, runId(0)));
+      denied(await channel.control({ ...owner(0), sid: owner(1).sid }, op, runId(0)));
+      denied(await channel.control({ ...owner(0), account: owner(1).account }, op, runId(0)));
+      denied(await channel.control(undefined as never, op, runId(0)));
+    }
+    expect(await channel.control(owner(0), "status", runId(0))).toMatchObject({ value: { state: "held" } });
+  });
+
+  test("a run of another attempt, or no run at all, is refused", async () => {
+    const first = await openAttempt("wc-ctl-foreign-a");
+    const second = await openAttempt("wc-ctl-foreign-b");
+    denied(await first.channel.control(second.owner(0), "status", second.runId(0)));
+    denied(await first.channel.control(first.owner(0), "stop", second.runId(0)));
+    denied(await first.channel.control(first.owner(0), "result", "run-that-does-not-exist"));
+    expect(await second.channel.control(second.owner(0), "status", second.runId(0))).toMatchObject({ value: { state: "held" } });
+  });
+
+  test("a released lease refuses its run's control; the other live worker keeps its own", async () => {
+    const { fixture, attempt, channel, owner, runId } = await openAttempt("wc-ctl-released");
+    const [released, live] = [owner(0), owner(1)];
+    expect(await channel.control(released, "status", runId(0))).toMatchObject({ value: { state: "held" } });
+    expect(fixture.launcher.releaseUnopened(attempt.workers[0].confinement)).toBe(true);
+    for (const op of ["status", "result", "stop"] as const) denied(await channel.control(released, op, runId(0)));
+    expect(await channel.control(live, "status", runId(1))).toMatchObject({ value: { state: "held" } });
+  });
+
+  test("an object the factory never opened has no run control; the supervisor grant is the attempt's observer authority", async () => {
+    const { attempt } = await openAttempt("wc-ctl-unknown");
+    expect(probeRunControlChannel({ ...attempt })).toBeUndefined();
+    expect(attempt.observer).toEqual({ workerIdentity: "afw-supervisor", grantDigest: evidenceDigest(grantCanonicalString(SUPERVISOR_GRANT)) });
   });
 });

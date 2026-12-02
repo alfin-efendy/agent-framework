@@ -572,7 +572,7 @@ export {
   ACP_PEER_EXECUTABLES,
 } from "./daemon.ts";
 export type { ProductionAcpPeers, ProductionRouteLaunch } from "./daemon.ts";
-export { createProbeSessionFactory } from "./supervisor/probe-session.ts";
+export { createProbeSessionFactory, probeRunControlChannel, SUPERVISOR_GRANT } from "./supervisor/probe-session.ts";
 export type { ProbeSessionFactoryOptions } from "./supervisor/probe-session.ts";
 export { productionDriverContext, releaseConfinedWorker, runRegistryIncarnation } from "./supervisor/confined-dispatch.ts";
 export type {
