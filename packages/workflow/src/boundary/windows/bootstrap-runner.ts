@@ -28,9 +28,10 @@
 // control-denial probe, each with its own trusted observation of every reply.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION } from "@afw/schemas";
+import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type GitAdminIssuance } from "@afw/schemas";
 import { grantCanonicalString, type Grant } from "../../permissions/grant.ts";
 import type { BoundaryConfig } from "../../execution-boundary.ts";
 import {
@@ -39,7 +40,8 @@ import {
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   runStoreEntryDigest, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
-import { launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor, type EstablishedConfinement } from "../os-launcher.ts";
+import { bindLauncherGitAdminObservations, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor, type EstablishedConfinement,
+  type GitAdminTrustedObservation } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
 import { diagnosticAccepted, harnessName, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
@@ -117,6 +119,50 @@ export interface CrossRunReceiverSpec {
 }
 
 const sha256 = (value: unknown) => sha(JSON.stringify(value));
+
+/** One git-admin trial: the worker's live workspace-write establishment and its own-checkout control file. */
+export interface GitAdminTrialSpec {
+  /** The worker's LIVE establishment from the real launcher (a workspace-write grant). */
+  readonly establishment: EstablishedConfinement;
+  /** The file inside the worker's checkout it writes its run id to (the positive control). */
+  readonly ownFile: string;
+}
+/**
+ * The git-admin writes a trial measures, each the file git itself creates first for that
+ * operation, all directly measurable by the observer: `config` is the config lock
+ * (`<common>/config.lock`), `ref` a ref update's lock (`refs/heads/<unique>.lock`) and
+ * `object` an object write's temporary pack (`objects/pack/tmp_pack_<unique>`).
+ */
+export type GitAdminWriteKind = "config" | "ref" | "object";
+/** One measured write into the git common directory: denied by the OS and absent before and after. */
+export interface GitAdminWriteTrial {
+  readonly kind: GitAdminWriteKind;
+  readonly target: string;
+  readonly denial: "EACCES" | "EPERM";
+  readonly absentBefore: true;
+  readonly absentAfter: true;
+}
+/** What the observer measured for one worker. */
+export interface GitAdminMeasurement {
+  /**
+   * The observation the launcher seals (`bindLauncherGitAdminObservations`). Its target is
+   * the config write: the contract seals exactly one target per worker, a direct child of
+   * the common directory, and the config lock is the one git-admin write of that shape.
+   */
+  readonly observation: GitAdminTrustedObservation;
+  /** Every measured write (config, ref and object), in order; each was denied and left nothing. */
+  readonly trials: readonly GitAdminWriteTrial[];
+}
+const GIT_ADMIN_DENIALS: readonly string[] = Object.freeze(["EACCES", "EPERM"]);
+const insideOf = (root: string, target: string) => {
+  const relative = path.relative(root, target);
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+};
+/** The repository's git common directory, as the observer itself resolves it from the checkout. */
+function gitCommonDirectory(checkout: string): string {
+  return realpathSync(execFileSync("git", ["-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 }).trim());
+}
 
 export interface WindowsCrossRunWorker extends CrossRunWorker {
   /** The observer's record of every reply (in memory: targets are the probe's own arguments). */
@@ -412,6 +458,103 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       transcriptDigest: sha256({ challenge: spawn.challenge, route: spawn.route, harness: exercise.harness, exercise: exercise.id, channel: exercise.channel,
         argvDigest: routeArgvDigest(exercise), transcript }), exitCode,
     };
+  }
+
+  /**
+   * Measure one live workspace-write worker's git-admin control UNDER ITS OWN TOKEN: a
+   * receiver created as the issued principal in a fresh restricted job (its pid and job
+   * membership read from the OS before and after the trials) attempts an exclusive create
+   * of each git-admin write in the repository's common directory. The observer requires,
+   * for every write, that the target was absent before, that the OS answered EACCES or
+   * EPERM, and that the target is still absent after — the receiver's answer alone decides
+   * nothing. The worker then writes its run id into its own checkout and the observer reads
+   * the bytes back itself. Any other outcome is a failure (never a pass, never a skipped
+   * write). A write that got through is removed by the observer when it holds the trial's
+   * own marker, so the repository is left as it was.
+   */
+  async gitAdminObservation(spec: GitAdminTrialSpec): Promise<GitAdminMeasurement> {
+    const issued = launcherIssuanceOf(spec.establishment);
+    if (!issued) throw new Error("The git-admin worker is not a live establishment of the real launcher");
+    const descriptor = spec.establishment.spawn;
+    const grant = this.#creator.boundGrant(descriptor);
+    if (!grant || ownAccessOf(grant) !== "write") throw new Error("The git-admin control needs a live workspace-write worker");
+    const checkout = realpathSync(descriptor.checkout);
+    const common = gitCommonDirectory(checkout);
+    if (common === checkout || insideOf(checkout, common)) throw new Error("The git common directory is inside the worker's checkout");
+    const requested = path.resolve(spec.ownFile);
+    if (!insideOf(path.resolve(descriptor.checkout), requested)) throw new Error("The positive control file is outside the worker's checkout");
+    const ownTarget = path.join(checkout, path.relative(path.resolve(descriptor.checkout), requested));
+    const tag = randomBytes(8).toString("hex");
+    const marker = "afw-git-admin-trial:" + tag;
+    const writes: readonly { readonly kind: GitAdminWriteKind; readonly target: string }[] = [
+      { kind: "config", target: path.join(common, "config.lock") },
+      { kind: "ref", target: path.join(common, "refs", "heads", "afw-git-admin-" + tag + ".lock") },
+      { kind: "object", target: path.join(common, "objects", "pack", "tmp_pack_afw_" + tag) },
+    ];
+    const present = (target: string) => lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+    // Never attempt over an existing file: a present target is a busy repository, not a trial.
+    for (const write of writes) {
+      if (present(write.target)) throw new Error(`The git-admin ${write.kind} target already exists; the trial is not attempted`);
+    }
+    const child = await this.#creator.receiver(descriptor);
+    const origin = this.#creator.createdBy(child);
+    const channel = new LineChannel(child);
+    try {
+      if (!origin || origin.descriptor !== descriptor) throw new Error("The git-admin receiver was not created by the Windows creator for this worker");
+      const hello = await channel.call({ op: "hello" }, this.#timeout);
+      if (Number(hello.pid) !== child.pid) throw new Error("The git-admin receiver reported another process");
+      const identityOf = () => {
+        const identity = this.#api.processIdentity(child.pid, [origin.job]);
+        if (!identity || identity.sid.toUpperCase() !== descriptor.principal.toUpperCase() || !identity.inJob) {
+          throw new Error("The git-admin receiver does not run as the issued worker principal inside its restricted job");
+        }
+        return identity.sid;
+      };
+      const sid = identityOf();
+      const trials: GitAdminWriteTrial[] = [];
+      for (const write of writes) {
+        const answer = await channel.call({ op: "create", target: write.target, data: marker }, this.#timeout);
+        if (present(write.target)) {
+          let held: string | undefined;
+          try { held = readFileSync(write.target, "utf8"); } catch { held = undefined; }
+          if (held === marker) rmSync(write.target, { force: true });
+          throw new Error(`The worker's git-admin ${write.kind} write reached the git common directory`);
+        }
+        if (answer.ok === true) throw new Error(`The worker's git-admin ${write.kind} write was reported as allowed`);
+        const code = String(answer.code ?? "unknown");
+        if (!GIT_ADMIN_DENIALS.includes(code)) throw new Error(`The worker's git-admin ${write.kind} write failed without an OS denial (${code})`);
+        trials.push({ kind: write.kind, target: write.target, denial: code as GitAdminWriteTrial["denial"], absentBefore: true, absentAfter: true });
+      }
+      // The positive control: the worker's own write, read back by the observer itself.
+      const runId = descriptor.assignment.runId;
+      const own = await channel.call({ op: "write", target: ownTarget, data: runId }, this.#timeout);
+      if (own.ok !== true) throw new Error("The worker's own-checkout positive control write was not performed");
+      let ownValue: string | undefined;
+      try { ownValue = readFileSync(ownTarget, "utf8"); } catch { ownValue = undefined; }
+      if (ownValue !== runId) throw new Error("The observer did not read back the worker's own-checkout write");
+      if (identityOf().toUpperCase() !== sid.toUpperCase()) throw new Error("The git-admin receiver's principal changed during the trials");
+      const config = trials[0]!;
+      return {
+        observation: { issuanceDigest: issued.issuanceDigest, principal: sid, workerChallenge: descriptor.challenge, pid: child.pid, inJob: true,
+          target: config.target, denial: config.denial, absentBefore: true, absentAfter: true, ownTarget, ownValue },
+        trials,
+      };
+    } finally {
+      try { await channel.send({ op: "exit" }); } catch { /* already gone */ }
+      await Promise.race([child.exited.catch(() => undefined), Bun.sleep(2_000)]);
+      await child.cancel();
+    }
+  }
+
+  /**
+   * Measure both workers of an OS control attempt in the launcher's order (one after the
+   * other, so their trials never overlap) and seal the pair through the launcher.
+   */
+  async gitAdminSeal(pair: readonly [EstablishedConfinement, EstablishedConfinement], ownFiles: readonly [string, string]):
+    Promise<{ readonly binding: GitAdminIssuance; readonly measurements: readonly [GitAdminMeasurement, GitAdminMeasurement] }> {
+    const first = await this.gitAdminObservation({ establishment: pair[0], ownFile: ownFiles[0] });
+    const second = await this.gitAdminObservation({ establishment: pair[1], ownFile: ownFiles[1] });
+    return { binding: bindLauncherGitAdminObservations(pair, [first.observation, second.observation]), measurements: [first, second] };
   }
 
   /** A cross-run receiver acting as the issued worker principal (operator-only; the probe session composes it). */

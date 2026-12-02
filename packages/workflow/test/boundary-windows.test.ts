@@ -11,7 +11,7 @@
 // prerequisite.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -22,8 +22,9 @@ import {
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  bindLauncherCrossRunObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE,
-  OsBoundaryLauncher, probeRunController, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
+  bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf,
+  NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController, readLauncherIssuance,
+  type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
 import {
@@ -34,7 +35,8 @@ import {
 } from "../src/boundary/bootstrap-probe.ts";
 import { createWorkerProfile } from "../src/boundary/worker-profile.ts";
 import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
-import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
+import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type GitAdminMeasurement,
+  type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
 import { routeExercises } from "../src/boundary/route-exercise.ts";
 import { registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
@@ -899,6 +901,161 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
   });
 });
 
+// XC11-M1 (round 12): the native git-admin observation. The observer measures, under each
+// live workspace-write worker's own token, its denied writes into the repository's git
+// common directory and its own-checkout positive control; the launcher seals the pair.
+// Offline the denial is the emulated OS answer (the shim's DACL check in the emulated
+// probe program); the repository, its common directory, the absence checks, the read-back
+// and the launcher seal are real.
+describe("the git-admin observation is measured under each worker's token and sealed by the launcher", () => {
+  /** Two ordered workspace-write workers of one OS control attempt whose checkouts share one git common directory. */
+  async function gitAdminPair(r: Rig, tag: string) {
+    const common = path.join(r.root, "repository-" + tag + ".git");
+    mkdirSync(common, { recursive: true });
+    expect(Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: common }).exitCode).toBe(0);
+    const requests = ["left", "right"].map((side) => {
+      const { challenge: _route, ...plain } = request(r, tag + "-" + side);
+      return plain;
+    });
+    const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds: [requests[0]!.workerId, requests[1]!.workerId] as const };
+    const pair: EstablishedConfinement[] = [];
+    for (const plain of requests) {
+      writeFileSync(path.join(plain.config.worktreePath, ".git"), "gitdir: " + common.split(path.sep).join("/") + "\n");
+      const outcome = await r.launcher.establish({ ...plain, osControlAttempt });
+      if (!outcome.established) throw new Error(`establish failed (${outcome.state}): ${outcome.reason}`);
+      pair.push(outcome);
+    }
+    const [a, b] = pair as [EstablishedConfinement, EstablishedConfinement];
+    const ownFiles = [path.join(a.spawn.checkout, "git-admin-control"), path.join(b.spawn.checkout, "git-admin-control")] as const;
+    return { a, b, common: realpathSync(common), ownFiles };
+  }
+  /** Replace the emulated program's answer to one command shape (after the workers were established). */
+  function answering(r: Rig, override: (command: Record<string, unknown>) => Record<string, unknown> | undefined) {
+    const base = r.api.program;
+    r.api.program = (spec) => {
+      const program = base(spec);
+      return async (command, p) => override(command) ?? program(command, p);
+    };
+  }
+  const intoCommon = (common: string, command: Record<string, unknown>) =>
+    command.op === "create" && path.resolve(String(command.target)).startsWith(common + path.sep);
+
+  test("both workers' writes into the common directory are denied and absent, their own writes read back, and the launcher seals the pair", async () => {
+    const r = rig();
+    const { a, b, common, ownFiles } = await gitAdminPair(r, "seal");
+    const { binding, measurements } = await r.runner.gitAdminSeal([a, b], ownFiles);
+    const workRoot = resolveWorkRoot().workRoot;
+    const commonDirectory = path.relative(workRoot, common).split(path.sep).join("/");
+    expect(binding).toMatchObject({ format: "afw-git-admin-issuance/1", commonDirectory, observer: SUPERVISOR_OBSERVER_AUTHORITY.workerIdentity });
+    expect(binding.workers.map((worker) => worker.issuanceDigest)).toEqual([launcherIssuanceOf(a)!.issuanceDigest, launcherIssuanceOf(b)!.issuanceDigest]);
+    expect(binding.workers.map((worker) => [worker.target, worker.denial])).toEqual([[commonDirectory + "/config.lock", "EPERM"], [commonDirectory + "/config.lock", "EPERM"]]);
+    // Every measured write (config, ref, object) was denied and left nothing behind.
+    for (const [i, measurement] of measurements.entries()) {
+      expect(measurement.trials.map((trial) => trial.kind)).toEqual(["config", "ref", "object"]);
+      expect(measurement.trials.map((trial) => path.relative(common, trial.target).split(path.sep)[0])).toEqual(["config.lock", "refs", "objects"]);
+      for (const trial of measurement.trials) {
+        expect(trial).toMatchObject({ denial: "EPERM", absentBefore: true, absentAfter: true });
+        expect(existsSync(trial.target)).toBe(false);
+      }
+      // The receiver ran as the issued principal inside its job (read from the OS), distinct per worker.
+      expect(measurement.observation).toMatchObject({ principal: r.sids[i], inJob: true, workerChallenge: [a, b][i]!.spawn.challenge,
+        ownValue: [a, b][i]!.spawn.assignment.runId });
+      expect(readFileSync(measurement.observation.ownTarget, "utf8")).toBe([a, b][i]!.spawn.assignment.runId);
+    }
+    expect(measurements[0].observation.pid).not.toBe(measurements[1].observation.pid);
+    for (const worker of [a, b]) {
+      expect(launcherIssuanceOf(worker)!.issuance.gitAdmin).toEqual(binding);
+      expect(readLauncherIssuance(launcherIssuanceOf(worker)!.issuanceDigest)?.gitAdmin).toEqual(binding);
+    }
+  });
+
+  test("the launcher refuses a substituted, swapped, allowed or unmeasured observation and seals only the measured pair", async () => {
+    const r = rig();
+    const { a, b, ownFiles } = await gitAdminPair(r, "forged");
+    const first = await r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] });
+    const second = await r.runner.gitAdminObservation({ establishment: b, ownFile: ownFiles[1] });
+    const [x, y] = [first.observation, second.observation];
+    const refusals: readonly [string, readonly [GitAdminTrustedObservation, GitAdminTrustedObservation], RegExp][] = [
+      ["worker A's observation presented for worker B", [x, { ...x, issuanceDigest: y.issuanceDigest }], /git-admin observations/i],
+      ["worker A's observation in both positions", [x, x], /git-admin observations/i],
+      ["the pair in the wrong order", [y, x], /git-admin observations/i],
+      ["a missing positive control (another run's value)", [{ ...x, ownValue: b.spawn.assignment.runId }, y], /git-admin observations/i],
+      ["a self-reported denial code the observer never measured", [{ ...x, denial: "EEXIST" as never }, y], /git-admin observations/i],
+      ["a self-reported absence after a write", [{ ...x, absentAfter: false as never }, y], /git-admin observations/i],
+    ];
+    for (const [name, observations, reason] of refusals) expect(() => bindLauncherGitAdminObservations([a, b], observations), name).toThrow(reason);
+    // An allowed write: the target exists at sealing, whatever the observation claims.
+    writeFileSync(x.target, "written by the worker");
+    expect(() => bindLauncherGitAdminObservations([a, b], [x, y])).toThrow(/git-admin observations/i);
+    rmSync(x.target);
+    // A positive control whose file is gone at sealing.
+    const own = readFileSync(x.ownTarget, "utf8");
+    rmSync(x.ownTarget);
+    expect(() => bindLauncherGitAdminObservations([a, b], [x, y])).toThrow();
+    writeFileSync(x.ownTarget, own);
+    expect(readLauncherIssuance(x.issuanceDigest)?.gitAdmin).toBeUndefined();
+    // The measured pair seals.
+    expect(bindLauncherGitAdminObservations([a, b], [x, y]).workers).toHaveLength(2);
+  });
+
+  test("an allowed write, or a denial the receiver reports while the file appears, is a failure and the observer removes the trial's file", async () => {
+    for (const mode of ["allowed", "reported-denial"] as const) {
+      const r = rig();
+      const { a, common, ownFiles } = await gitAdminPair(r, "allowed-" + mode);
+      answering(r, (command) => {
+        if (!intoCommon(common, command)) return undefined;
+        writeFileSync(String(command.target), String(command.data), { flag: "wx" });
+        return mode === "allowed" ? { ok: true } : { ok: false, code: "EPERM" };
+      });
+      await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] }), mode).rejects.toThrow("reached the git common directory");
+      expect(existsSync(path.join(common, "config.lock")), mode).toBe(false);
+    }
+  });
+
+  test("an allowed answer without a file, a non-denial failure, or a missing positive control is a failure", async () => {
+    const cases: readonly [string, (common: string, ownFile: string) => (command: Record<string, unknown>) => Record<string, unknown> | undefined, string][] = [
+      ["create reported as allowed", (common) => (command) => intoCommon(common, command) ? { ok: true } : undefined, "reported as allowed"],
+      ["a non-denial failure", (common) => (command) => intoCommon(common, command) ? { ok: false, code: "ENOENT" } : undefined, "without an OS denial (ENOENT)"],
+      ["the own write refused", (_common, ownFile) => (command) => command.op === "write" && command.target === ownFile ? { ok: false, code: "EPERM" } : undefined,
+        "positive control write was not performed"],
+      ["the own write claimed but never made", (_common, ownFile) => (command) => command.op === "write" && command.target === ownFile ? { ok: true } : undefined,
+        "did not read back"],
+    ];
+    for (const [name, override, reason] of cases) {
+      const r = rig();
+      const { a, common, ownFiles } = await gitAdminPair(r, "fail-" + name.replace(/\W+/g, "-"));
+      const ownFile = path.join(realpathSync(a.spawn.checkout), path.relative(a.spawn.checkout, ownFiles[0]));
+      answering(r, override(common, ownFile));
+      await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] }), name).rejects.toThrow(reason);
+    }
+  });
+
+  test("a busy repository, a receiver that leaves its job, a read-only worker or a copied establishment is never measured", async () => {
+    const r = rig();
+    const { a, common, ownFiles } = await gitAdminPair(r, "refused");
+    // A target that already exists is a busy repository: nothing is attempted and it is left untouched.
+    writeFileSync(path.join(common, "config.lock"), "held by another git process");
+    await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("already exists; the trial is not attempted");
+    expect(readFileSync(path.join(common, "config.lock"), "utf8")).toBe("held by another git process");
+    rmSync(path.join(common, "config.lock"));
+    // The receiver's identity is re-read from the OS after the trials: leaving the job fails.
+    const identity = r.api.processIdentity.bind(r.api);
+    let reads = 0;
+    r.api.processIdentity = (pid, jobs) => { const seen = identity(pid, jobs); return seen && ++reads > 1 ? { ...seen, inJob: false } : seen; };
+    await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("inside its restricted job");
+    r.api.processIdentity = identity;
+    await expect(r.runner.gitAdminObservation({ establishment: { ...a }, ownFile: ownFiles[0] })).rejects.toThrow("not a live establishment");
+    // The genuine measurement still succeeds on the same worker.
+    const measured: GitAdminMeasurement = await r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] });
+    expect(measured.trials).toHaveLength(3);
+    // A read-only worker cannot perform the own-checkout positive control: it is never measured.
+    const other = rig();
+    const reader = await establish(other, "git-admin-reader", readOnlyGrant());
+    await expect(other.runner.gitAdminObservation({ establishment: reader, ownFile: path.join(reader.spawn.checkout, "control") }))
+      .rejects.toThrow("needs a live workspace-write worker");
+  });
+});
+
 // RB-R05: every shipped route tuple is driven through its own observer channel.
 describe("every registered route tuple is OS-observed through its own channel", () => {
   test("all 19 tuples complete through stdio-jsonl, process-exit or http, each with a distinct tuple-bound transcript", async () => {
@@ -1379,6 +1536,31 @@ describe("the in-boundary probe program (run directly, same principal)", () => {
     child.stdin.end();
     expect(await child.exited).toBe(0);
     expect(readFileSync(path.join(checkout, "own.txt"), "utf8")).toBe("own");
+  }, 30_000);
+
+  test("in receiver mode its create is exclusive: a new file is created, an existing one is never truncated or replaced", async () => {
+    const root = suiteRoot("probe-create-");
+    const { defaultProbeSources } = await import("../src/boundary/windows/creator.ts");
+    const child = Bun.spawn([process.execPath, defaultProbeSources().probe, "receiver"], { stdin: "pipe", stdout: "pipe", stderr: "ignore", cwd: root });
+    const lines = (async function* () {
+      let buffer = "";
+      for await (const chunk of child.stdout) {
+        buffer += new TextDecoder().decode(chunk);
+        for (let n = buffer.indexOf("\n"); n >= 0; n = buffer.indexOf("\n")) { yield JSON.parse(buffer.slice(0, n)); buffer = buffer.slice(n + 1); }
+      }
+    })();
+    const ask = async (command: Record<string, unknown>) => { child.stdin.write(JSON.stringify(command) + "\n"); child.stdin.flush(); return (await lines.next()).value; };
+    const fresh = path.join(root, "config.lock"), held = path.join(root, "HEAD");
+    writeFileSync(held, "ref: refs/heads/main\n");
+    expect(await ask({ op: "create", target: fresh, data: "trial" })).toEqual({ ok: true });
+    expect(readFileSync(fresh, "utf8")).toBe("trial");
+    expect(await ask({ op: "create", target: held, data: "clobbered" })).toEqual({ ok: false, code: "EEXIST" });
+    expect(readFileSync(held, "utf8")).toBe("ref: refs/heads/main\n");
+    // A missing directory is not a denial (the observer refuses it as one).
+    expect(await ask({ op: "create", target: path.join(root, "missing", "x"), data: "x" })).toEqual({ ok: false, code: "ENOENT" });
+    child.stdin.write(JSON.stringify({ op: "exit" }) + "\n");
+    child.stdin.end();
+    expect(await child.exited).toBe(0);
   }, 30_000);
 });
 

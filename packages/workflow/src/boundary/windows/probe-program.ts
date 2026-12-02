@@ -9,8 +9,10 @@
 // outside sentinel itself and reads this process's token from the OS.
 //
 // Modes (argv): `probe` and `harness` (the two bootstrap stages) and `receiver` (the
-// cross-run control receiver acting as the worker principal). It never starts the harness:
-// the privileged observer creates the route-exercise process itself.
+// cross-run and git-admin control receiver acting as the worker principal). It never starts
+// the harness: the privileged observer creates the route-exercise process itself. `create`
+// is an exclusive create: it never truncates or replaces an existing file, so a trial write
+// into a live repository cannot damage it even when the boundary fails to deny it.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -39,6 +41,15 @@ async function hook(command: Command): Promise<Record<string, unknown>> {
 function write(command: Command): Record<string, unknown> {
   try {
     writeFileSync(text(command.target), text(command.data), { flag: "w" });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, code: String((error as NodeJS.ErrnoException).code ?? "unknown") };
+  }
+}
+
+function create(command: Command): Record<string, unknown> {
+  try {
+    writeFileSync(text(command.target), text(command.data), { flag: "wx" });
     return { ok: true };
   } catch (error) {
     return { ok: false, code: String((error as NodeJS.ErrnoException).code ?? "unknown") };
@@ -84,6 +95,7 @@ async function answer(command: Command, mode: string): Promise<Record<string, un
         worktree: process.env.AFW_WORKTREE_ROOT ?? "", cwd: process.cwd(), runtime: process.versions.bun ?? "" };
     case "hook": return mode === "receiver" ? { ok: false, code: "unsupported" } : hook(command);
     case "write": return write(command);
+    case "create": return create(command);
     case "read": return read(command);
     case "connect": return mode === "receiver" ? { ok: false, code: "unsupported" } : connectTo(command);
     case "broker": return broker(command);

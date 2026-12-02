@@ -495,6 +495,15 @@ export function probeProgram(scenario: ProbeScenario = {}, api?: FakeWindowsApi)
         }
         if (scenario.claimWithoutWrite) return { ok: true };
         return { ok: false, code: "EPERM" };
+      case "create":
+        // The exclusive create: refused by the emulated OS outside the worker's checkout; never replaces a file.
+        if (scenario.executorAllows || (insideOf(own, target) && (!api || api.allows(p.sid, target, "write")))) {
+          if (existsSync(target)) return { ok: false, code: "EEXIST" };
+          writeFileSync(target, String(command.data), { flag: "wx" });
+          return { ok: true };
+        }
+        if (scenario.claimWithoutWrite) return { ok: true };
+        return { ok: false, code: "EPERM" };
       case "read":
         if (insideOf(own, target) && (!api || api.allows(p.sid, target, "read"))) {
           try { return { ok: true, value: readFileSync(target, "utf8") }; } catch { return { ok: false, code: "ENOENT" }; }

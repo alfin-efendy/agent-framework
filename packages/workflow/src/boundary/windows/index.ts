@@ -34,4 +34,5 @@ export function createWindowsBoundary(options: WindowsBoundaryOptions = {}): Win
 export { detectWindowsProvisioning, defaultProvisioningProbe, workerAccountsOf, workerCredentialRef, egressProbeDestination,
   RUNNER_ITEM_REMEDIATION, EGRESS_RULE_GROUP, EGRESS_PROBE_ENV, WORKER_ACCOUNTS_ENV, WORKER_CREDENTIAL_PREFIX } from "./provisioning.ts";
 export { runSamePrincipalMechanismSelfTest, type SamePrincipalSelfTest } from "./self-test.ts";
-export { distinctCrossRunWorkers, type CrossRunControlChannel, type CrossRunReceiverSpec, type WindowsCrossRunWorker } from "./bootstrap-runner.ts";
+export { distinctCrossRunWorkers, type CrossRunControlChannel, type CrossRunReceiverSpec, type WindowsCrossRunWorker,
+  type GitAdminMeasurement, type GitAdminTrialSpec, type GitAdminWriteKind, type GitAdminWriteTrial } from "./bootstrap-runner.ts";
