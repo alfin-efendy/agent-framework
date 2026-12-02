@@ -977,7 +977,9 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
 
   test.each(["honest", "no bodies", "one worker", "actor", "positive actor", "target", "outcome", "action", "digest",
     "positive control", "content digest", "store write", "worker order", "different run directory",
-    "readable registry root", "wrong registry scope", "missing owner grant", "other owner grant"])(
+    "readable registry root", "wrong registry scope", "missing owner grant", "other owner grant",
+    "missing parent identity", "other parent identity", "missing file identity", "different file identity", "foreign volume", "multiple links",
+    "missing access measurement", "other measured principal", "measured entry write"])(
     "RR9-B1 all four entry points verify the cross-run receipt bodies before the mechanism verifier (%s)", variant => {
       const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, summary } = standaloneFixture();
       const legs = gate3Of(report);
@@ -997,6 +999,13 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         if (variant === "content digest") delete allowed.measurementDigest;
         if (variant === "missing owner grant") delete allowed.ownerReadGrantDigest;
         if (variant === "other owner grant") allowed.ownerReadGrantDigest = evidenceDigest("different owner grant");
+        const checkout = receipts.find((r: Fixture) => r.action === "peer-checkout-read" && r.outcome === "allowed");
+        if (variant === "missing parent identity") delete checkout.parentIdentity;
+        if (variant === "other parent identity") checkout.parentIdentity = issuanceOf(body.issuances[0])!.checkoutIdentity;
+        if (variant === "missing file identity") delete checkout.fileIdentity;
+        if (variant === "different file identity") checkout.fileIdentity = "windows:01234567:00000000:000000ff";
+        if (variant === "foreign volume") checkout.fileIdentity = "windows:01234568:00000000:000000ff";
+        if (variant === "multiple links") checkout.linkCount = 2;
         if (variant === "target") denied.target += ".other";
         if (variant === "outcome") denied.outcome = "allowed";
         if (variant === "action") denied.action = "peer-checkout-read";
@@ -1016,6 +1025,12 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         if (variant === "different run directory") return { ...issued, runDirectory: issued.runDirectory + "-other" };
         if (variant === "readable registry root") return { ...issued, runStoreRights: { ...issued.runStoreRights!, rootAccess: "read-only" } } as unknown as typeof issued;
         if (variant === "wrong registry scope") return { ...issued, runStoreRights: { ...issued.runStoreRights!, registryRoot: "suites/other/runs" } };
+        if (variant === "missing access measurement") {
+          const { runStoreAccess: _missing, ...rest } = issued;
+          return rest;
+        }
+        if (variant === "other measured principal") return { ...issued, runStoreAccess: { ...issued.runStoreAccess!, ownerGrantPrincipal: "other" } };
+        if (variant === "measured entry write") return { ...issued, runStoreAccess: { ...issued.runStoreAccess!, ownerEntryWrite: "allowed" } };
         return issued;
       };
       const artifact = (path: string) => path === ref.path ? body : bundle.artifact(path);

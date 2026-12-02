@@ -208,8 +208,8 @@ export type {
 // launcher-owned bootstrap + cross-run control-denial probe, the trusted fence
 // witness, and the verified worker profile.
 export * from "./boundary/index.ts";
-export { controlDirectoryIdentity } from "./boundary/os-launcher.ts";
-export type { LauncherCrossRunObservation, LauncherCrossRunObservedReply } from "./boundary/os-launcher.ts";
+export { controlDirectoryIdentity, controlFileIdentityFromHandle, inspectControlFile } from "./boundary/os-launcher.ts";
+export type { ControlFileIdentity, LauncherCrossRunObservation, LauncherCrossRunObservedReply, RunStoreAccessTargets } from "./boundary/os-launcher.ts";
 
 // Worktree.
 export { WorktreeManager } from "./worktree.ts";
@@ -522,3 +522,82 @@ export type { ResolvedRouting } from "./supervisor/precedence.ts";
 // The production composition root: the detached daemon (spec 8.1/8.4).
 export { createWorkflowDaemon, PRODUCTION_DRIVER_IDS } from "./daemon.ts";
 export type { WorkflowDaemon, WorkflowDaemonOptions } from "./daemon.ts";
+
+// --- Phase-1 Round C: the trusted composition surface of the gate wiring -------------
+// Trusted composition only (the gate's wiring and the `afw daemon` entry); none of
+// these is reachable from a client route, and no test double is exported. The Windows
+// confinement composition (`boundary/windows/index.ts`) is deliberately NOT re-exported
+// here: the wiring and the daemon entry import it directly, so the bun:ffi binding never
+// becomes part of this barrel's import graph.
+
+// The shipped route tables and the route enumerator over them (spec 3.2, 12.2).
+export {
+  CLAUDE_CLI_ROUTES,
+  CODEX_EXEC_ROUTES,
+  AGY_CLI_ROUTES,
+  PI_RPC_ROUTES,
+  COPILOT_ROUTES,
+  ACP_GENERIC_PEER_ROUTES,
+  ACP_GENERIC_ONLY_PEERS,
+  ACP_FALLBACK_PEERS,
+  piRouteMode,
+  selectedRouteRowOf,
+  driverRouteEnumerator,
+  driverRouteTables,
+  listDriverRoutes,
+} from "./drivers/index.ts";
+export type { DriverRouteRow } from "./drivers/index.ts";
+
+// The trusted routing configuration and the concrete model-family resolver (spec 11).
+export {
+  ROUTING_LABEL_PATTERN,
+  isRoutingLabel,
+  OBSERVED_MODEL_PATTERN,
+  isObservedModelId,
+  TrustedModelFamilyResolver,
+  createModelFamilyResolver,
+} from "./routing/index.ts";
+export type { TrustedRouteLabel, TrustedModelRouting } from "./routing/index.ts";
+
+// The probe-scoped production daemon, its attempt-bound probe sessions and the
+// production route resolution (plan phase-1-wave-6-7 section 1.1 item 8).
+export {
+  createProbeScopedDaemon,
+  buildProductionDrivers,
+  productionRouteDriver,
+  productionRouteLaunches,
+  productionRouteResolver,
+  executableRevisionOf,
+  committedPinnedModels,
+  ACP_PEER_EXECUTABLES,
+} from "./daemon.ts";
+export type { ProductionAcpPeers, ProductionRouteLaunch } from "./daemon.ts";
+export { createProbeSessionFactory } from "./supervisor/probe-session.ts";
+export type { ProbeSessionFactoryOptions } from "./supervisor/probe-session.ts";
+export { productionDriverContext, releaseConfinedWorker, runRegistryIncarnation } from "./supervisor/confined-dispatch.ts";
+export type {
+  ConfinedWorkerLauncher,
+  ConfinedRoute,
+  ConfinedRouteUnavailable,
+  ConfinedRouteEvidence,
+  ConfinedRelease,
+} from "./supervisor/confined-dispatch.ts";
+export type { SupervisorMcpFamilyOptions } from "./supervisor/mcp-handlers.ts";
+
+// The review receipt verified against the runtime's own journal, and the merge journal view.
+export { JournalReviewVerifier } from "./supervisor/review-receipt.ts";
+export { MergeJournalView } from "./commit-service.ts";
+
+// The launcher-owned route exercises and their judges (the bootstrap's harness stage).
+export {
+  routeExerciseOf,
+  routeArgvDigest,
+  exercisedRoutes,
+  routeExercises,
+  exerciseCoverageError,
+  diagnosticAccepted,
+  httpListeningUrl,
+  httpHandshakeAccepted,
+} from "./boundary/route-exercise.ts";
+export type { RouteExercise, RouteExerciseKind, RouteExerciseChannel, RouteExerciseStep } from "./boundary/route-exercise.ts";
+export type { ReadReceipt } from "./execution-boundary.ts";

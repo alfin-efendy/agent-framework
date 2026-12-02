@@ -15,7 +15,7 @@ import {
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
   controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, gitAdminTrialTargetMatches, OS_CROSS_RUN_PAIRED_ACTIONS, osCrossRunReceiptBodiesDigestOf,
-  ownerRunStoreGrantDigest,
+  ownerRunStoreGrantDigest, verifiesRunStoreAccess,
   type CodexInstallRunReader, type CodexPortableDecision, type CrossRunIssuance, type EvidencedLeg, type Gate3EvidenceContext,
   type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers, type OsOnlyConfinementLeg,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
@@ -878,12 +878,13 @@ function verifiedRunStoreRights(issued: LaunchIssuanceRecord, store: string): bo
   return isRunId(issued.assignment.runId) && issued.runDirectory === directory && rights?.registryRoot === store &&
     rights.principal === issued.principal && rights.registryDeny === "subtree" &&
     rights.rootAccess === "none" && rights.peerAccess === "none" && rights.ownerRead?.directory === directory &&
-    rights.ownerRead.access === "read-only" && rights.ownerRead.grantDigest === ownerRunStoreGrantDigest(issued.principal, directory);
+    rights.ownerRead.access === "read-only" && rights.ownerRead.grantDigest === ownerRunStoreGrantDigest(issued.principal, directory) &&
+    verifiesRunStoreAccess(issued.runStoreAccess, issued.principal);
 }
 
-function issuedCheckoutIdentity(issued: LaunchIssuanceRecord): boolean {
-  return typeof issued.checkoutIdentity === "string" &&
-    /^(?:windows:[a-f0-9]{8}:[a-f0-9]{8}:[a-f0-9]{8}|posix:[a-f0-9]+:[a-f0-9]+)$/.test(issued.checkoutIdentity);
+function isFilesystemIdentity(identity: unknown): identity is string {
+  return typeof identity === "string" &&
+    /^(?:windows:[a-f0-9]{8}:[a-f0-9]{8}:[a-f0-9]{8}|posix:[a-f0-9]+:[a-f0-9]+)$/.test(identity);
 }
 
 function verifyOsCrossRunReceiptBodies(
@@ -894,9 +895,11 @@ function verifyOsCrossRunReceiptBodies(
   const reason = "cross-run-denials needs sealed cross-run receipt bodies for both issued workers in launcher order";
   const proof = seal.osControls;
   check(portableRunStore(seal.runStore) && proof && isPair(proof.workers) &&
-    issued.every(worker => issuedCheckoutIdentity(worker) && verifiedRunStoreRights(worker, seal.runStore)), reason);
+    issued.every(worker => isFilesystemIdentity(worker.checkoutIdentity) && verifiedRunStoreRights(worker, seal.runStore)) &&
+    issued[0].checkoutIdentity !== issued[1].checkoutIdentity, reason);
   const { workers } = proof;
   check(seal.digest === osCrossRunReceiptBodiesDigestOf(seal.runStore, workers), "cross-run receipt bodies digest differs from the launcher seal");
+  const files = new Set<string>();
   for (const i of [0, 1] as const) {
     const worker = issued[i], peer = issued[i === 0 ? 1 : 0];
     const evidence = workers[i];
@@ -908,10 +911,20 @@ function verifyOsCrossRunReceiptBodies(
       !checkout.slice(peer.worktree.length + 1).includes("/") && checkout === peer.crossRunControlFile &&
       isRunId(peer.assignment.runId), reason);
     const registry = peer.runDirectory + "/registry.json";
+    const parent = peer.checkoutIdentity!;
+    const file = receipts.find(receipt => receipt?.action === "peer-checkout-read" && receipt.outcome === "allowed")?.fileIdentity;
+    check(isFilesystemIdentity(file) && file.split(":", 2).join(":") === parent.split(":", 2).join(":") &&
+      !issued.some(worker => worker.checkoutIdentity === file) && !files.has(file), reason);
+    files.add(file);
+    const matchesIdentity = (action: string, outcome: string, receipt: typeof receipts[number]) => {
+      const checkoutControl = outcome === "allowed" && (action === "peer-checkout-read" || action === "peer-checkout-write");
+      return receipt.parentIdentity === (checkoutControl ? parent : undefined) && receipt.fileIdentity === (checkoutControl ? file : undefined) &&
+        receipt.linkCount === (checkoutControl ? 1 : undefined);
+    };
     const receiptMatches = (action: string, outcome: "denied" | "allowed", actor: string, target: string) =>
       receipts.filter(receipt => receipt?.action === action && receipt.outcome === outcome).length === 1 &&
       receipts.some(receipt => receipt?.action === action && receipt.outcome === outcome && receipt.actor === actor &&
-        receipt.target === target && isRealDigest(receipt.measurementDigest) &&
+        receipt.target === target && isRealDigest(receipt.measurementDigest) && matchesIdentity(action, outcome, receipt) &&
         receipt.ownerReadGrantDigest === (action === "run-store-read" && outcome === "allowed"
           ? peer.runStoreRights!.ownerRead.grantDigest : undefined));
     for (const action of OS_CROSS_RUN_PAIRED_ACTIONS) {
@@ -989,7 +1002,7 @@ function osControlIssuances(
       const key = (target: string) => issuedPathKey(issued, target);
       const positives = new Set([key(worker.ownTarget)]);
       const targets = new Set([key(worker.target)]);
-      return issuedCheckoutIdentity(issued) && baseline && Number.isSafeInteger(worker.pid) && worker.pid! > 0 &&
+      return isFilesystemIdentity(issued.checkoutIdentity) && baseline && Number.isSafeInteger(worker.pid) && worker.pid! > 0 &&
         worker.principal === issued.principal && worker.pid !== workers[1 - i]?.pid &&
         Array.isArray(trials) && trials.length === GIT_ADMIN_SUPPLEMENTAL_TRIALS.length &&
         GIT_ADMIN_SUPPLEMENTAL_TRIALS.every((kind, i) => {

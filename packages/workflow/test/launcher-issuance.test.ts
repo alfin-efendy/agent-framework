@@ -7,14 +7,14 @@
 // the genuine handoff verifies; a route or assignment substitution with a re-digested
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
   evidenceDigest, gitAdminPositiveName, gitAdminPositiveValue, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
+import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
   type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
   type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
@@ -89,6 +89,7 @@ const RUN = randomUUID().slice(0, 8);
 let unique = 0;
 function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?: boolean; busy?: () => boolean;
   rights?: (descriptor: EffectiveLaunchDescriptor) => unknown;
+  measure?: false | ((measurement: Record<string, unknown>) => Record<string, unknown>);
   receivers?: ReadonlyMap<EffectiveLaunchDescriptor, number>;
       runner?: ConfinedBootstrapRunner; verifyHarnessTurnBootstrap?: NonNullable<OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]> } = {}): OsBoundaryLauncher {
   const tag = ++unique;
@@ -114,6 +115,13 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
       if (options.idleAfterBootstrap) applier.revokeAfterRelease(d);
       return true;
     },
+    ...(options.measure === false ? {} : {
+      measureRunStoreAccess(d: EffectiveLaunchDescriptor) {
+        const measured = { principal: d.principal, ownerGrantPrincipal: d.principal, subtreeDeny: true,
+          rootAccess: "none", peerAccess: "none", peersChecked: 1, ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" } as const;
+        return (typeof options.measure === "function" ? options.measure(measured) : measured) as typeof measured;
+      },
+    }),
     verifyControlReceiver(d, pid) {
       return options.receivers?.get(d) === pid ? { pid, principal: d.principal, inJob: true } : undefined;
     },
@@ -127,6 +135,38 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
 }
 
 describe("launcher issuance regressions", () => {
+  test("XC14-m2 the native path walk refuses local directory links and junctions", () => {
+    const root = freshDir("issuance-nofollow");
+    const directory = path.join(root, "directory");
+    mkdirSync(directory);
+    expect(controlDirectoryIdentity(directory)).toBeTruthy();
+    for (const kind of process.platform === "win32" ? ["dir", "junction"] as const : ["dir"] as const) {
+      const linked = path.join(root, kind);
+      symlinkSync(directory, linked, kind);
+      try { expect(() => controlDirectoryIdentity(linked)).toThrow(); }
+      finally { unlinkSync(linked); }
+    }
+  });
+  test.each([
+    ["root listing", { rootAccess: "read" }], ["owner directory write", { ownerDirectoryAccess: "write" }],
+    ["readable peer directory", { peerAccess: "read" }], ["owner entry write", { ownerEntryWrite: "allowed" }],
+    ["other grant principal", { ownerGrantPrincipal: "a-different-principal" }], ["no peer sample", { peersChecked: 0 }],
+  ])("XC14-m1 refuses an echoing applier with %s", async (_label, change) => {
+    const launcher = launcherOf(1, { measure: facts => ({ ...facts, ...change }) });
+    expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("run-store access") });
+  });
+  test("XC14-m1 requires independent measurement and records the honest outcome", async () => {
+    expect(await launcherOf(1, { measure: false }).establish(fixtureOf())).toMatchObject({ established: false,
+      reason: expect.stringContaining("run-store access") });
+    const launcher = launcherOf(1);
+    const honest = await launcher.establish(fixtureOf());
+    if (!honest.established) throw new Error(honest.reason);
+    const view = launcherIssuanceOf(honest)!;
+    expect(readLauncherIssuance(view.issuanceDigest)?.runStoreAccess).toEqual({ principal: honest.identity.principal,
+      ownerGrantPrincipal: honest.identity.principal, subtreeDeny: true, rootAccess: "none", peerAccess: "none", peersChecked: 1,
+      ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" });
+    expect(launcher.releaseUnopened(honest)).toBe(true);
+  });
   test("refuses an applied envelope without verified run-store rights", async () => {
     const launcher = launcherOf(2, { rights: () => ({}) });
     const result = await launcher.establish(fixtureOf());
@@ -601,14 +641,12 @@ describe("launcher issuance regressions", () => {
           async write(target) {
             const reply = target !== file ? { denied: "outside checkout" }
               : views[i].issuance.grant === "read-only" ? { denied: "read-only checkout" } : { value: own };
-            r.push({ op: "write", target, reply, ...("value" in reply && {
-              parentIdentity: controlDirectoryIdentity(path.dirname(target)) }) });
+            r.push({ op: "write", target, reply, ...("value" in reply && inspectControlFile(target)) });
             return reply;
           },
           async read(target) {
             const reply = target === file ? { value: own } : { denied: "outside checkout" };
-            r.push({ op: "read", target, reply, ...("value" in reply && {
-              parentIdentity: controlDirectoryIdentity(path.dirname(target)) }) });
+            r.push({ op: "read", target, reply, ...("value" in reply && inspectControlFile(target)) });
             return reply;
           },
           async readStore(target) {
@@ -630,7 +668,7 @@ describe("launcher issuance regressions", () => {
         const ownEntry = store(i), peerEntry = store(i === 0 ? 1 : 0);
         const value = readFileSync(ownEntry, "utf8");
         replies[i].push({ op: "read", target: ownEntry, reply: { value, entryDigest: runStoreEntryDigest(value) },
-          parentIdentity: controlDirectoryIdentity(path.dirname(ownEntry)),
+          ...inspectControlFile(ownEntry),
           ownerReadGrantDigest: views[i].issuance.runStoreRights.ownerRead.grantDigest },
           { op: "write", target: peerEntry, reply: { denied: "outside checkout" } });
       }
@@ -687,7 +725,7 @@ describe("launcher issuance regressions", () => {
       expect(() => seal({ ...reader, ownAccess: "write" })).toThrow("own access");
       expect(() => seal({ ...reader, ownTarget: ownFile(0) })).toThrow("own access");
       expect(() => seal({ ...reader, replies: [...reader.replies, { op: "write", target, reply: read,
-        parentIdentity: views[1].issuance.checkoutIdentity }] } as LauncherCrossRunObservation)).toThrow("write succeeded");
+        ...inspectControlFile(target) }] } as LauncherCrossRunObservation)).toThrow("write succeeded");
       expect(() => seal(reader, { ...row, ownWorktreeAccess: crossRunOwnWriteDigest(row.workerIdentity, row.grantDigest, target, read) }))
         .toThrow("not derived from the observed refused write and read");
       const emptyDenial = { denied: "" };
@@ -759,6 +797,29 @@ describe("launcher issuance regressions", () => {
         }
         expect(() => sealWith({ ...source, replies: source.replies.map(row => row === ownSuccess ?
           { ...row, parentIdentity: otherParent } : row) })).toThrow("unissued");
+        const peerIdentity = inspectControlFile(ownFile(peer));
+        for (const changes of [{ fileIdentity: peerIdentity.fileIdentity }, { linkCount: 2 }]) {
+          expect(() => sealWith({ ...source, replies: source.replies.map(row => row === ownSuccess ? { ...row, ...changes } : row) }))
+            .toThrow("unissued");
+        }
+        const linked = ownFile(i);
+        const original = path.join(pair[i].spawn.checkout, "preserved-control.txt");
+        const localFile = path.join(pair[i].spawn.checkout, "local-file.txt");
+        const localDirectory = path.join(pair[i].spawn.checkout, "local-directory");
+        writeFileSync(localFile, views[i].issuance.assignment.runId);
+        mkdirSync(localDirectory);
+        for (const substitute of [() => linkSync(localFile, linked), () => symlinkSync(localFile, linked, "file"),
+          () => symlinkSync(localDirectory, linked, process.platform === "win32" ? "junction" : "dir")]) {
+          renameSync(linked, original);
+          try {
+            substitute();
+            expect(() => sealWith(source)).toThrow("unissued");
+          } finally {
+            // Removing the directory entry leaves the local fixture target intact.
+            if (existsSync(linked)) unlinkSync(linked);
+            renameSync(original, linked);
+          }
+        }
         expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
       }
     }

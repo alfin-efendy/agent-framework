@@ -144,6 +144,8 @@ export {
   ownerRunStoreGrantDigest,
   type GitAdminIssuanceBaseline,
   type RunStoreRights,
+  type RunStoreAccessMeasurement,
+  verifiesRunStoreAccess,
   gate3ArtifactPrefix,
   isGate3ArtifactPath,
   CODEX_DECISION_FORMAT,

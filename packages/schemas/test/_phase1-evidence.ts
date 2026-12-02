@@ -232,6 +232,9 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
               runStoreRights: { registryRoot: boot.runStore, principal: record.principal, registryDeny: "subtree" as const,
                 rootAccess: "none" as const, peerAccess: "none" as const, ownerRead: {
                   directory, access: "read-only" as const, grantDigest: ownerRunStoreGrantDigest(record.principal, directory) } },
+              runStoreAccess: { principal: record.principal, ownerGrantPrincipal: record.principal, subtreeDeny: true,
+                rootAccess: "none" as const, peerAccess: "none" as const, peersChecked: 1,
+                ownerDirectoryAccess: "read-only" as const, ownerEntryWrite: "denied" as const },
               ...(ref.mechanism === "git-admin-denied" && { grant: "workspace-write" as const, gitCommonDirectory: commonDirectory, gitAdminBaseline }),
               osControlWorker: { workerId: workerIds[i]!, workerIds },
               controlObservationDigest: controlObservationDigestOf(observations[i]!),
@@ -256,6 +259,8 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
                 action, outcome, target, actor: outcome === "denied" ? worker.principal : peer.principal,
                 measurementDigest: evidenceDigest([worker.assignment.runId, action, outcome, target]),
                 ...(action === "run-store-read" && outcome === "allowed" && { ownerReadGrantDigest: peer.runStoreRights.ownerRead.grantDigest }),
+                ...(action.startsWith("peer-checkout-") && outcome === "allowed" && { parentIdentity: peer.checkoutIdentity,
+                  fileIdentity: "windows:01234567:00000000:0000001" + (i + 1), linkCount: 1 }),
               });
               return { issuanceDigest: i === 0 ? left : right, receipts: [
                 ...OS_CROSS_RUN_PAIRED_ACTIONS.flatMap(action => {

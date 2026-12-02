@@ -1472,6 +1472,8 @@ export interface LaunchIssuanceRecord {
   readonly crossRunControlFile?: string;
   readonly runDirectory?: string;
   readonly runStoreRights?: RunStoreRights;
+  /** Independent effective-access measurement taken before issuance. */
+  readonly runStoreAccess?: RunStoreAccessMeasurement;
   /** Git common directory resolved under the external work root before the OS-control worker starts. */
   readonly gitCommonDirectory?: string;
   readonly gitAdminBaseline?: GitAdminIssuanceBaseline;
@@ -1492,6 +1494,24 @@ export interface RunStoreRights {
   readonly rootAccess: "none";
   readonly peerAccess: "none";
   readonly ownerRead: { readonly directory: string; readonly access: "read-only"; readonly grantDigest: string };
+}
+
+/** Native worker-token or worker-uid observations for the issued registry layout. */
+export interface RunStoreAccessMeasurement {
+  readonly principal: string;
+  readonly ownerGrantPrincipal: string;
+  readonly subtreeDeny: boolean;
+  readonly rootAccess: "none" | "read" | "write";
+  readonly peerAccess: "none" | "read" | "write";
+  readonly peersChecked: number;
+  readonly ownerDirectoryAccess: "none" | "read-only" | "write";
+  readonly ownerEntryWrite: "denied" | "allowed";
+}
+
+export function verifiesRunStoreAccess(measured: RunStoreAccessMeasurement | undefined, principal: string): boolean {
+  return !!measured && measured.principal === principal && measured.ownerGrantPrincipal === principal && measured.subtreeDeny === true &&
+    measured.rootAccess === "none" && measured.peerAccess === "none" && Number.isSafeInteger(measured.peersChecked) &&
+    measured.peersChecked > 0 && measured.ownerDirectoryAccess === "read-only" && measured.ownerEntryWrite === "denied";
 }
 
 export function ownerRunStoreGrantDigest(principal: string, directory: string): string {
@@ -1540,6 +1560,10 @@ export interface OsCrossRunReceipt {
   readonly measurementDigest: string;
   /** The verified, exact owner-read grant on an allowed registry read. */
   readonly ownerReadGrantDigest?: string;
+  /** Native identities measured on the open file and its parent for allowed checkout controls. */
+  readonly parentIdentity?: string;
+  readonly fileIdentity?: string;
+  readonly linkCount?: number;
 }
 
 export interface OsCrossRunWorkerReceipts {
