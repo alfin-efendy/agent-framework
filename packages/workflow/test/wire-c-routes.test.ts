@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
   diagnosticAccepted, exerciseCoverageError, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf, routeExercises,
@@ -19,6 +19,7 @@ import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
 import { PiRpcDriver } from "../src/drivers/pi-rpc.ts";
 import { CopilotDriver } from "../src/drivers/copilot.ts";
 import { readOnlyAssignment, launchRefusal } from "../src/supervisor/confined-dispatch.ts";
+import { runDir } from "../src/contracts/run-registry.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
@@ -120,10 +121,17 @@ describe("every shipped route has its own model-free exercise (D, RB-M10)", () =
   });
 });
 
-/** Establish one worker through the REAL launcher for an exact (route, executable) tuple. */
+/**
+ * Establish one worker through the REAL launcher for an exact (route, executable) tuple, under
+ * its own scoped run registry (its run directory created first, as the supervisor does) and a
+ * checkout separate from that registry.
+ */
 async function establishTuple(fixture: ReturnType<typeof confinedLauncher>, route: string, executable: string, label: string) {
   const workRoot = freshWorkRoot(label);
   const runId = `run-${label}`;
+  const checkout = path.join(workRoot, "checkout");
+  mkdirSync(checkout, { recursive: true });
+  mkdirSync(runDir(workRoot, runId), { recursive: true });
   const opId = `${runId}-op`;
   const attemptId = `${opId}-a1`;
   const workerId = `afw-w-${label}-${Math.random().toString(16).slice(2, 10)}`;
@@ -133,9 +141,10 @@ async function establishTuple(fixture: ReturnType<typeof confinedLauncher>, rout
     inputDigest: sha(label), deadlineAt: Date.now() + 60_000, runIncarnation: sha(workRoot) });
   const outcome = await fixture.launcher.establish({
     workerId, assignment, stepId: "s", broker, route, executable, executableRevision: OFFLINE_REVISION, outputSource: "text",
-    config: { grant: WRITE, worktreePath: workRoot, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: "afw-job-" + label },
+    runRegistryWorkRoot: workRoot,
+    config: { grant: WRITE, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: "afw-job-" + label },
   });
-  return { outcome, req: { opId, runId, attemptId, stepId: "s", grant: WRITE, worktree: { path: workRoot, baseCommit: "c".repeat(40), owner: runId } } };
+  return { outcome, req: { opId, runId, attemptId, stepId: "s", grant: WRITE, worktree: { path: checkout, baseCommit: "c".repeat(40), owner: runId } } };
 }
 
 describe("the exercise KIND is recorded through the launcher's trusted harness-stage evidence", () => {

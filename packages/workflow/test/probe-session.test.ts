@@ -141,7 +141,9 @@ describe("the probe session factory (production side of the handoff)", () => {
   });
 
   test("two accounts that resolve to ONE principal never yield an attempt: the second worker cannot lease a distinct principal", async () => {
-    const fixture = confinedLauncher({ accounts: 2, principal: () => "s-1-5-21-shared-principal" });
+    // Both accounts resolve to ONE well-formed native principal (a SID on Windows, a uid on Linux).
+    const shared = process.platform === "win32" ? "S-1-5-21-1999999999-2999999999-1000-4242" : "424242";
+    const fixture = confinedLauncher({ accounts: 2, principal: () => shared });
     const request = requestOf();
     const outcome = await factoryOver(fixture).openProbeAttempt(request);
     expect(outcome).toMatchObject({ opened: false, state: "busy" });

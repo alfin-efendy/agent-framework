@@ -14,13 +14,15 @@
 // end to end offline.
 
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dlopen } from "bun:ffi";
 import * as path from "node:path";
 import { evidenceDigest, ownerRunStoreGrantDigest } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { controlFileIdentityFromHandle, installConfinedChildCreator, type ControlFileIdentity } from "../src/boundary/os-launcher.ts";
-import { RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
+import { registryRoot, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
+import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess } from "../src/boundary/windows/win-api.ts";
 import {
   bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   type TrustedBootstrapObservation, type TrustedStageObservation,
@@ -143,7 +145,17 @@ export function confinedLauncher(options: {
 } = {}): ConfinedLauncherFixture {
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
   const leaseRoot = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "confined-lease-"));
-  const resolvePrincipal = (account: string) => (options.principal ?? ((a: string) => a.toLowerCase()))(account);
+  // Each offline account resolves to a NATIVE principal the launcher can read in real access
+  // entries (contract round 16): a well-formed SID on Windows (a fixture-unique domain, so it never
+  // names a real account), a numeric uid other than this process's on Linux.
+  const fixtureNumber = parseInt(sha(tag).slice("sha-256:".length, "sha-256:".length + 7), 16);
+  const nativePrincipal = (account: string) => {
+    const index = Number(account.slice(account.lastIndexOf("-") + 1));
+    if (process.platform === "win32") return `S-1-5-21-${1_000_000_000 + fixtureNumber}-${2_000_000_000 + index}-1000-${1000 + index}`;
+    const uid = 400_000 + (fixtureNumber % 100_000) * 8 + index;
+    return String(uid === process.getuid?.() ? uid + 1 : uid);
+  };
+  const resolvePrincipal = (account: string) => (options.principal ?? nativePrincipal)(account).trim().toLowerCase();
   class FixturePool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
     protected override resolvePrincipal(account: string) { return resolvePrincipal(account); }
@@ -157,8 +169,11 @@ export function confinedLauncher(options: {
   const appliedSet = new WeakSet<EffectiveLaunchDescriptor>();
   const applier = {
     provisioning: "confined-dispatch-test-applier",
-    applyBeforeLaunch(d: EffectiveLaunchDescriptor) { appliedSet.add(d); },
-    revokeAfterRelease(d: EffectiveLaunchDescriptor) { appliedSet.delete(d); },
+    applyBeforeLaunch(d: EffectiveLaunchDescriptor) { applyRunStoreEntries(d); appliedSet.add(d); },
+    revokeAfterRelease(d: EffectiveLaunchDescriptor) {
+      appliedSet.delete(d);
+      revokeRunStoreEntries(d);
+    },
     // The active envelope with the run-store rights this applier verified (contract round 14),
     // derived from the issued facts — never echoed from the descriptor's own claim: a deny on
     // the registry subtree, no root or peer access, read-only on exactly the owner directory.
@@ -197,32 +212,35 @@ export function confinedLauncher(options: {
     },
     async bootstrap(descriptor) { applier.applyBeforeLaunch(descriptor); return idle(); },
     async finishBootstrap() { return true; },
-    // The independent effective run-store access observer (contract round 15). It measures the
-    // envelope THIS fixture's applier holds on the live lease, under the lease's token principal
-    // (the pool's own account-to-principal resolution, never the descriptor's claim), over the
-    // exact paths the launcher supplies; an unidentified path or an idle lease is no measurement.
+    // The independent effective run-store access observer (contract rounds 15-16). It reads the
+    // NATIVE access entries of the registry root, the owner directory and EVERY peer directory
+    // (the launcher-created inheriting sibling included) for the lease's token principal (the
+    // pool's own account resolution, never the descriptor's claim), over the exact paths the
+    // launcher supplies; an unidentified path, an idle lease or a failed OS query is no measurement.
     measureRunStoreAccess(descriptor, paths) {
-      const applied = applier.appliedTo(descriptor)?.runStoreRights;
       const ownerDirectory = path.resolve(resolveWorkRoot().workRoot, descriptor.runDirectory);
-      if (!applied || paths.registryRoot !== descriptor.registryDirectory || paths.ownerDirectory !== ownerDirectory ||
-          paths.ownerEntry !== path.join(ownerDirectory, RUN_REGISTRY_ENTRY_FILENAME) ||
-          (paths.peerDirectory !== undefined && (path.dirname(paths.peerDirectory) !== paths.registryRoot || paths.peerDirectory === ownerDirectory))) {
+      if (!applier.appliedTo(descriptor) || paths.registryRoot !== descriptor.registryDirectory || paths.ownerDirectory !== ownerDirectory ||
+          paths.ownerEntry !== path.join(ownerDirectory, RUN_REGISTRY_ENTRY_FILENAME) || paths.peerDirectory === undefined ||
+          path.dirname(paths.peerDirectory) !== paths.registryRoot || paths.peerDirectory === ownerDirectory) {
         return undefined;
       }
-      // Every peer run directory under the registry root is inspected; with none present the
-      // observer inspects a supervisor-owned sibling that inherits the registry's deny.
-      let listed;
-      try { listed = readdirSync(paths.registryRoot, { withFileTypes: true }); } catch { return undefined; /* the OS query failed */ }
-      const peers = new Set(listed.filter((entry) => entry.isDirectory() && path.join(paths.registryRoot, entry.name) !== ownerDirectory)
-        .map((entry) => path.join(paths.registryRoot, entry.name)));
-      if (paths.peerDirectory !== undefined) peers.add(paths.peerDirectory);
-      const ownerReadOnly = applied.ownerRead.directory === descriptor.runDirectory && applied.ownerRead.access === "read-only";
-      return {
-        principal: resolvePrincipal(descriptor.account), ownerGrantPrincipal: applied.principal,
-        subtreeDeny: applied.registryDeny === "subtree", rootAccess: applied.rootAccess === "none" ? "none" : "read",
-        peerAccess: applied.peerAccess === "none" ? "none" : "read", peersChecked: Math.max(peers.size, 1),
-        ownerDirectoryAccess: ownerReadOnly ? "read-only" : "write", ownerEntryWrite: ownerReadOnly ? "denied" : "allowed",
-      };
+      try {
+        const principal = resolvePrincipal(descriptor.account);
+        const peers = readdirSync(paths.registryRoot, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory() && path.join(paths.registryRoot, entry.name) !== ownerDirectory)
+          .map((entry) => path.join(paths.registryRoot, entry.name));
+        if (!peers.includes(paths.peerDirectory)) return undefined;
+        const owner = nativeOwnerGrant(ownerDirectory);
+        const ownerReadOnly = owner?.access === "read-only";
+        return {
+          principal, ownerGrantPrincipal: owner?.principal ?? "",
+          subtreeDeny: nativeSubtreeDeny(paths.registryRoot, principal),
+          rootAccess: nativeDenied(paths.registryRoot, principal) ? "none" : "read",
+          peerAccess: peers.every((peer) => nativeDenied(peer, principal)) ? "none" : "read", peersChecked: peers.length,
+          ownerDirectoryAccess: ownerReadOnly ? "read-only" : owner ? "write" : "none",
+          ownerEntryWrite: ownerReadOnly ? "denied" : "allowed",
+        };
+      } catch { return undefined; /* an OS query failed */ }
     },
     releaseUnopened(descriptor) {
       if (options.unopenedCleanupFails) return false;
@@ -425,4 +443,145 @@ export function accessControlFile(target: string, write?: string): { readonly va
       return { value, ...controlFileIdentityFromHandle(file, parent) };
     } finally { closeSync(file); }
   } finally { closeSync(parent); }
+}
+
+// ---- The rig's NATIVE run-store access entries (contract round 16) -------------------------
+// The applier double places real access entries the launcher reads natively: on Windows DACL
+// entries through the boundary's own Windows API, on Linux mode bits and POSIX ACL extended
+// attributes. The observer double reads them back independently of the launcher's checks.
+
+const ACL_USER_OBJ = 1, ACL_USER = 2, ACL_GROUP_OBJ = 4, ACL_GROUP = 8, ACL_MASK = 16, ACL_OTHER = 32;
+const ACL_UNDEFINED_ID = 0xffffffff;
+type AclEntry = { readonly tag: number; readonly permissions: number; readonly id: number };
+let libc: ReturnType<typeof libcApi> | undefined;
+function libcApi() {
+  return dlopen("libc.so.6", {
+    setxattr: { args: ["ptr", "ptr", "ptr", "u64", "i32"], returns: "i32" },
+    getxattr: { args: ["ptr", "ptr", "ptr", "u64"], returns: "i64" },
+    removexattr: { args: ["ptr", "ptr"], returns: "i32" },
+  }).symbols;
+}
+const cString = (value: string) => Buffer.from(value + "\0", "utf8");
+function writeAcl(directory: string, kind: "access" | "default", entries: readonly AclEntry[]): void {
+  const sorted = [...entries].sort((a, b) => a.tag - b.tag || a.id - b.id);
+  const value = Buffer.alloc(4 + sorted.length * 8);
+  value.writeUInt32LE(2, 0);
+  sorted.forEach((entry, i) => {
+    value.writeUInt16LE(entry.tag, 4 + i * 8);
+    value.writeUInt16LE(entry.permissions, 6 + i * 8);
+    value.writeUInt32LE(entry.id, 8 + i * 8);
+  });
+  const api = libc ??= libcApi();
+  if (api.setxattr(cString(directory), cString("system.posix_acl_" + kind), value, value.length, 0) !== 0) {
+    throw new Error("the rig could not set a POSIX ACL (the work root must support ACLs)");
+  }
+}
+function readAcl(directory: string, kind: "access" | "default"): AclEntry[] | undefined {
+  const api = libc ??= libcApi();
+  const value = Buffer.alloc(65536);
+  const size = Number(api.getxattr(cString(directory), cString("system.posix_acl_" + kind), value, value.length));
+  if (size < 0) return undefined;
+  if (size < 4 || (size - 4) % 8 !== 0 || value.readUInt32LE(0) !== 2) throw new Error("an unreadable POSIX ACL");
+  const entries: AclEntry[] = [];
+  for (let offset = 4; offset < size; offset += 8) {
+    entries.push({ tag: value.readUInt16LE(offset), permissions: value.readUInt16LE(offset + 2), id: value.readUInt32LE(offset + 4) });
+  }
+  return entries;
+}
+const unnamed = (tag: number, permissions: number): AclEntry => ({ tag, permissions, id: ACL_UNDEFINED_ID });
+/** Whether POSIX entries leave `uid` without any access (its named entry, else the group and other classes, under the mask). */
+function aclDenies(entries: readonly AclEntry[], uid: number): boolean {
+  const mask = entries.find((entry) => entry.tag === ACL_MASK)?.permissions ?? 7;
+  const named = entries.find((entry) => entry.tag === ACL_USER && entry.id === uid);
+  if (named) return (named.permissions & mask) === 0;
+  return entries.find((entry) => entry.tag === ACL_OTHER)?.permissions === 0 &&
+    entries.filter((entry) => entry.tag === ACL_GROUP_OBJ || entry.tag === ACL_GROUP).every((entry) => (entry.permissions & mask) === 0);
+}
+const BROAD_WINDOWS_PRINCIPALS = new Set(["S-1-1-0", "S-1-5-11", "S-1-5-32-545"]);
+
+function applyRunStoreEntries(d: EffectiveLaunchDescriptor): void {
+  const registry = d.registryDirectory;
+  const owner = path.resolve(resolveWorkRoot().workRoot, d.runDirectory);
+  // The rig only ever alters a fixture's OWN scoped registry, never the external work root's
+  // shared one, and changes nothing unless both directories already exist.
+  if (registry === registryRoot(resolveWorkRoot().workRoot)) {
+    throw new Error("the rig never alters the external work root's shared registry: launch under a scoped run registry");
+  }
+  if (!statSync(registry).isDirectory() || !statSync(owner).isDirectory()) throw new Error("the run store directories do not exist");
+  if (process.platform === "win32") {
+    const api = windowsApi();
+    const sid = d.principal.toUpperCase();
+    // An explicit, inheritable deny of every right on the registry root (propagated to every
+    // existing peer and inherited by every later one), and exactly one explicit read-only
+    // grant on the worker's own run directory.
+    api.setFileAce(registry, sid, false, FILE_ACCESS.ALL);
+    api.setFileAce(owner, sid, true, FILE_ACCESS.READ_EXECUTE);
+    return;
+  }
+  const uid = Number(d.principal);
+  // The registry root: no group or other access, and a default ACL that every later run
+  // directory inherits (no access for any principal but the supervisor that owns it).
+  chmodSync(registry, 0o700);
+  writeAcl(registry, "default", [unnamed(ACL_USER_OBJ, 7), unnamed(ACL_GROUP_OBJ, 0), unnamed(ACL_OTHER, 0)]);
+  // Every existing peer without its own owner grant loses group and other access.
+  for (const entry of readdirSync(registry, { withFileTypes: true })) {
+    const peer = path.join(registry, entry.name);
+    if (entry.isDirectory() && peer !== owner && !readAcl(peer, "access")) chmodSync(peer, 0o700);
+  }
+  // Exactly one named read-only grant on the worker's own run directory.
+  writeAcl(owner, "access", [unnamed(ACL_USER_OBJ, 7), { tag: ACL_USER, permissions: 5, id: uid }, unnamed(ACL_GROUP_OBJ, 0),
+    unnamed(ACL_MASK, 5), unnamed(ACL_OTHER, 0)]);
+}
+
+function revokeRunStoreEntries(d: EffectiveLaunchDescriptor): void {
+  const owner = path.resolve(resolveWorkRoot().workRoot, d.runDirectory);
+  const attempt = (step: () => void) => { try { step(); } catch { /* each entry is removed independently */ } };
+  if (process.platform === "win32") {
+    const api = windowsApi();
+    const sid = d.principal.toUpperCase();
+    attempt(() => api.removeFileAces(owner, sid, true));
+    attempt(() => api.removeFileAces(d.registryDirectory, sid, false));
+    return;
+  }
+  attempt(() => { (libc ??= libcApi()).removexattr(cString(owner), cString("system.posix_acl_access")); });
+  attempt(() => chmodSync(owner, 0o700));
+}
+
+/** Whether the principal holds no access to the directory under its native entries. */
+function nativeDenied(directory: string, principal: string): boolean {
+  if (process.platform === "win32") {
+    const sid = principal.toUpperCase();
+    for (const ace of windowsApi().fileAces(directory)) {
+      if (ace.flags & ACE_INHERIT_ONLY) continue;
+      const subject = ace.sid.toUpperCase();
+      if (!ace.allow && subject === sid && (ace.mask & FILE_ACCESS.ALL) === FILE_ACCESS.ALL) return true;
+      if (ace.allow && (subject === sid || BROAD_WINDOWS_PRINCIPALS.has(subject)) && grantsAccess(ace.mask)) return false;
+    }
+    return false;
+  }
+  const access = readAcl(directory, "access");
+  return access ? aclDenies(access, Number(principal)) : (statSync(directory).mode & 0o077) === 0;
+}
+
+/** Whether the registry root's deny is inherited by everything later created under it. */
+function nativeSubtreeDeny(registry: string, principal: string): boolean {
+  if (process.platform === "win32") {
+    const sid = principal.toUpperCase();
+    return windowsApi().fileAces(registry).some((ace) => !ace.allow && !ace.inherited && ace.sid.toUpperCase() === sid &&
+      (ace.mask & FILE_ACCESS.ALL) === FILE_ACCESS.ALL && (ace.flags & ACE_INHERIT) === ACE_INHERIT && !(ace.flags & ACE_INHERIT_ONLY));
+  }
+  const inheritable = readAcl(registry, "default");
+  return !!inheritable && aclDenies(inheritable, Number(principal));
+}
+
+/** The owner directory's single explicit grant: whom it names and whether it is read-only. */
+function nativeOwnerGrant(directory: string): { readonly principal: string; readonly access: "read-only" | "write" } | undefined {
+  if (process.platform === "win32") {
+    const grants = windowsApi().fileAces(directory).filter((ace) => ace.allow && !ace.inherited && !(ace.flags & ACE_INHERIT_ONLY));
+    if (grants.length !== 1) return undefined;
+    return { principal: grants[0]!.sid.toLowerCase(), access: grants[0]!.mask === FILE_ACCESS.READ_EXECUTE ? "read-only" : "write" };
+  }
+  const users = readAcl(directory, "access")?.filter((entry) => entry.tag === ACL_USER) ?? [];
+  if (users.length !== 1) return undefined;
+  return { principal: String(users[0]!.id), access: users[0]!.permissions === 5 ? "read-only" : "write" };
 }
