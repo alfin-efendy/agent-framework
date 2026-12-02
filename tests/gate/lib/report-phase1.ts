@@ -242,6 +242,8 @@ export interface CandidateParts {
   readonly pins: Record<string, unknown>;
   readonly provisioning: ProvisioningSnapshot;
   readonly routeInventoryDigest: string;
+  /** The digest of the bound conformance artifact (`conformanceDigestOf`). */
+  readonly inventoryConformanceDigest: string;
   readonly gates: readonly [Phase1Gate, Phase1Gate, Phase1Gate];
   readonly drivers: Phase1Candidate["drivers"];
   readonly inventory: readonly Phase1InventoryItem[];
@@ -259,6 +261,7 @@ export function assembleCandidate(parts: CandidateParts): Phase1Candidate {
     phase: "phase-1" as const,
     provisioning: structuredClone(parts.provisioning),
     routeInventoryDigest: parts.routeInventoryDigest,
+    inventoryConformanceDigest: parts.inventoryConformanceDigest,
     gates: [...parts.gates] as Phase1Candidate["gates"],
     drivers: parts.drivers,
     inventory: [...parts.inventory] as Phase1Candidate["inventory"],
@@ -319,7 +322,7 @@ export interface Phase1EvidenceBundle {
   readonly gate3Artifacts: Readonly<Record<string, unknown>>;
   /** The codex-native portable-route decision and its conformance result, when one exists. */
   readonly codex: { readonly decision: unknown; readonly conformance: unknown } | null;
-  /** The revision-specific conformance artifact (verified tally, or why the run produced none); its digest names the GATE-2 binding leg. */
+  /** The revision-specific conformance artifact (verified tally, or why the run produced none); its digest is the candidate's `inventoryConformanceDigest`. */
   readonly inventoryConformance: InventoryConformanceArtifact;
 }
 
@@ -393,17 +396,19 @@ export function parseEvidenceBundle(raw: unknown): Phase1EvidenceBundle {
 
 /**
  * The independent evidence a candidate is validated against (assembly AND finalize):
- * the trusted route inventory, runner tuple, launcher issuance, mechanism verifiers and
- * install-run reader at the revision, plus the bundled reports, records, registry,
- * artifacts and codex decision (each re-verified by the contract against digests the
- * candidate binds).
+ * the trusted route inventory, runner tuple (passed unchanged, with its family resolver),
+ * the ONE revision-bound provisioning snapshot, launcher issuance, mechanism verifiers
+ * and install-run reader at the revision, plus the bundled reports, records, registry,
+ * artifacts, conformance artifact and codex decision (each re-verified by the contract
+ * against digests the candidate binds).
  */
 export function candidateEvidenceOf(bundle: Phase1EvidenceBundle, trusted: TrustedGateInputs, revision: string): Phase1CandidateEvidence {
   const artifacts = bundle.gate3Artifacts;
   return {
     routeInventory: trusted.routeInventory(revision),
     runner: trusted.runnerTuple(revision),
-    bundle: { probeReports: bundle.probeReports, records: bundle.records, registry: bundle.registry },
+    provisioning: trusted.provisioningSnapshot(revision),
+    bundle: { probeReports: bundle.probeReports, records: bundle.records, registry: bundle.registry, inventoryConformance: bundle.inventoryConformance },
     launcherIssuance: trusted.launcherIssuance,
     gate3Artifacts: {
       artifact: (relative: string) => (Object.hasOwn(artifacts, relative) ? artifacts[relative] : undefined),

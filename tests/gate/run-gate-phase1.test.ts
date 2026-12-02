@@ -22,9 +22,14 @@ import {
   REQUIRED_REAL_LEGS,
   RUNNER_PROVISIONING_ITEMS,
   THIRD_FAMILY_UNAVAILABLE,
+  HARNESS_TURN_PREREQUISITE,
+  PROBE_PROGRAM_BOUNDARY_LIMITATION,
   canonicalPrerequisites,
+  gate3SelectionPrerequisites,
+  isOsOnlyConfinementLeg,
   controlObservationDigestOf,
   controlObservationOf,
+  crossRunReceiptBodiesDigestOf,
   crossRunResultsDigestOf,
   evidenceDigest,
   formatPrerequisiteReason,
@@ -160,6 +165,10 @@ interface WorldOptions {
   readonly runnerFamilies?: Readonly<Record<string, ModelFamily>> | null;
   /** Called inside the tagged conformance run (e.g. to move HEAD while it runs). */
   readonly onConformance?: () => void;
+  /** Detection items the GATE-2 SUMMARY reports differently from the trusted snapshot (the summary stays internally consistent). */
+  readonly substituteSummaryDetection?: Partial<Record<ProvisioningItemId, boolean>>;
+  /** Exercised probes record probe-program denials with the limitation (the weaker value); GATE-3 withholds the harness-dependent legs. */
+  readonly limitedProbes?: boolean;
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -190,13 +199,19 @@ function buildWorld(options: WorldOptions = {}): World {
   const present = new Map<ProvisioningItemId, boolean>(PROVISIONING_ITEM_IDS.map((id) => [id, false]));
   present.set("os.windows-host", true);
   if (scenario === "pass") for (const id of RUNNER_PROVISIONING_ITEMS) present.set(id, true);
+  if (scenario === "pass") present.set("operator.live-spend-consent", true);
   for (const check of pinChecks(pins)) present.set(check.id, check.present);
   for (const h of ["claude", "opencode"] as const) {
     present.set(`harness.${h}.installed`, true);
     present.set(`harness.${h}.auth`, true);
   }
   for (const [id, value] of Object.entries(options.detection ?? {})) present.set(id as ProvisioningItemId, value as boolean);
-  const provisioning = { checks: [...present].map(([id, p]) => ({ id, present: p })) };
+  // The ONE independent, revision-bound snapshot the trusted inputs carry ...
+  const trustedSnapshot = provisioningSnapshotOf({ checks: [...present].map(([id, p]) => ({ id, present: p })) }, declaration);
+  // ... and the GATE-2 summary's own detection (equal unless a test substitutes a coherent alternative).
+  const summaryPresent = new Map(present);
+  for (const [id, value] of Object.entries(options.substituteSummaryDetection ?? {})) summaryPresent.set(id as ProvisioningItemId, value as boolean);
+  const provisioning = { checks: [...summaryPresent].map(([id, p]) => ({ id, present: p })) };
   const snapshot = provisioningSnapshotOf(provisioning, declaration);
   const entries = routeEntries();
   const inventory = { revision: REV, drivers: entries };
@@ -223,6 +238,11 @@ function buildWorld(options: WorldOptions = {}): World {
     const boundary = probe.dimensions.executionBoundary.value;
     // The harness-stage transcript is the route's own (round 8: bootstrap and boundary carry the same record).
     probe.bootstrap.harnessStage.route = route;
+    if (options.limitedProbes) {
+      probe.bootstrap.harnessStage.denialPerformer = "probe-program";
+      probe.bootstrap.harnessStage.kind = "protocol-handshake";
+      boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
+    }
     if (driver === "claude-cli") options.mutateClaudeProbe?.(probe);
     boundary.harnessStage = clone(probe.bootstrap.harnessStage);
     const controlDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
@@ -256,6 +276,9 @@ function buildWorld(options: WorldOptions = {}): World {
       format: "afw-cross-run-issuance/1", attemptChallenge: challenge,
       workers: [0, 1].map((i) => ({ issuanceDigest: workers[i].issuanceDigest, observationDigest: evidenceDigest([driver, route, "receiver", i]) })) as unknown as CrossRunIssuance["workers"],
       readPeerCheckout: false, resultsDigest: crossRunResultsDigestOf(boundary.crossRunControlDenial),
+      // Round 9: the launcher seals the canonical cross-run receipt bodies and the run-store target.
+      receiptBodies: { runStore: probe.bootstrap.runStore,
+        digest: crossRunReceiptBodiesDigestOf(boundary.crossRunControlDenial, probe.receipts, probe.bootstrap.workers, probe.bootstrap.runStore) },
     };
     for (const worker of workers) issuances.set(worker.issuanceDigest, { ...issuances.get(worker.issuanceDigest)!, crossRun });
     const record = clone(recordGood);
@@ -328,6 +351,7 @@ function buildWorld(options: WorldOptions = {}): World {
     (artifact: unknown) => (artifact as Json)?.completed === true ? undefined : "the mechanism did not complete"]));
   const trusted: TrustedGateInputs = {
     routeInventory: (revision) => ({ revision, drivers: entries }),
+    provisioningSnapshot: (revision) => ({ revision, snapshot: clone(trustedSnapshot) }),
     runnerTuple: (revision) => ({ revision, host: HOST, hostOS: "windows", policy: POLICY, pins,
       ...(runnerFamilies ? { modelFamilies: { familyOfObservedModel: (model: string) => runnerFamilies[model] } } : {}) }),
     codexPortableDecision: async () => undefined,
@@ -344,7 +368,10 @@ function buildWorld(options: WorldOptions = {}): World {
   };
 
   const artifactRef = (name: string) => {
-    const body = { source: "production", revision: REV, mechanism: name, completed: true };
+    // Round 9: an OS-only leg's artifact names the two launcher-issued workers of one OS control exercise.
+    const osWorkers = isOsOnlyConfinementLeg(name) && exercisedDrivers.has("claude-cli")
+      ? { issuances: (drivers["claude-cli"].routes[0]!.report as Json).launch.workers.map((w: Json) => w.issuanceDigest) } : {};
+    const body = { source: "production", revision: REV, mechanism: name, completed: true, ...osWorkers };
     const ref = `suites/gate-3/${REV}/${name}.json`;
     artifacts.set(ref, body);
     return { kind: "artifact" as const, mechanism: name as never, path: ref, digest: evidenceDigest(body), source: "production" as const };
@@ -367,7 +394,8 @@ function buildWorld(options: WorldOptions = {}): World {
   const gate3Legs = (): Phase1Leg[] => [
     ...REQUIRED_REAL_LEGS.map((name): Phase1Leg => {
       const req = REQUIRED_LEG_EVIDENCE[name];
-      if (scenario === "withheld" && req.confinement) return { name, kind: "real", outcome: "unsupported", prerequisites: [...osMissing] };
+      // Round 9: the two OS-only legs need the provisioned OS envelope but no confinement reference.
+      if (scenario === "withheld" && (req.confinement || isOsOnlyConfinementLeg(name))) return { name, kind: "real", outcome: "unsupported", prerequisites: [...osMissing] };
       const evidence = [
         ...(req.confinement ? [confinementRef("claude-cli")] : []),
         ...(req.probeRoutes === 2 ? [routeRef("claude-cli"), routeRef("opencode")] : []),
@@ -398,8 +426,14 @@ function buildWorld(options: WorldOptions = {}): World {
       return options.gate2Run ? options.gate2Run(run) : run;
     },
     runGate3: async (gate2) => {
-      const context = gate3EvidenceContextFromSummary(gate2, trusted.launcherIssuance, trusted.runnerTuple(REV), trusted.routeInventory(REV), snapshot);
+      const context = gate3EvidenceContextFromSummary(gate2, trusted.launcherIssuance, trusted.runnerTuple(REV), trusted.routeInventory(REV), trusted.provisioningSnapshot(REV));
       let legs = gate3Legs();
+      if (options.limitedProbes) {
+        legs = legs.map((leg) => {
+          const derived = leg.kind === "real" ? gate3SelectionPrerequisites(leg.name, context) : [];
+          return derived.length > 0 ? { name: leg.name, kind: "real", outcome: "unsupported", prerequisites: derived, reason: formatPrerequisiteReason(derived) } : leg;
+        });
+      }
       legs = options.gate3Legs?.(legs) ?? legs;
       const result = aggregatePhase1("GATE-3", legs, declaration, {
         snapshot, gate3: context, gate3Artifacts: { artifact: (p) => artifacts.get(p), verifiers: verifiers as never },
@@ -630,6 +664,15 @@ describe("exit matrix — structural (exit 2, nothing written)", () => {
     const { world, exec } = await pass1({ deps: { readSourceState: () => ({ head: REV, dirty }) }, onConformance: () => { dirty = ["?? late.txt"]; } });
     expect(exec.code).toBe(2);
     expect(world.files.size).toBe(0);
+  });
+
+  test("an internally consistent substituted GATE-2 summary, with the trusted snapshot held fixed, exits 2 before publication (RB-M11)", async () => {
+    let conformanceRan = false;
+    const { world, exec } = await pass1({ substituteSummaryDetection: { "operator.harness-provisioning": true }, onConformance: () => { conformanceRan = true; } });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/not bound to the independent provisioning snapshot: the reported provisioning differs from the independent provisioning snapshot/);
+    expect(world.files.size).toBe(0);
+    expect(conformanceRan).toBe(false);
   });
 
   test("a candidate that would carry the physical work root is structural", async () => {
@@ -910,6 +953,22 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     world.files.set(exec.bundleFile!, JSON.stringify(bundle));
     const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
     expect(fin.code).toBe(2);
+    // Round 10: the contract's own conformance binding refuses an offlineValidated flag the bound tally does not support.
+    expect(fin.structural).toMatch(/tally disagrees with offlineValidated for hermes-loader/);
+  });
+
+  test("a hand-set implemented flag (which the contract cannot see) is refused by the re-derivation from HEAD's build registry", async () => {
+    const { world, exec } = await pass1({ implemented: { "hermes-validator": false } });
+    expect(exec.code).toBe(1);
+    const candidate = JSON.parse(world.files.get(exec.candidateFile!)!);
+    candidate.inventory.find((i: Json) => i.name === "hermes-validator").implemented = true;
+    candidate.evidenceDigest = candidateDigestOf(candidate);
+    world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    bundle.evidenceDigest = candidate.evidenceDigest;
+    world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
+    expect(fin.code).toBe(2);
     expect(fin.structural).toMatch(/hand-set or stale flag/);
   });
 
@@ -954,20 +1013,56 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     world.files.set(exec.bundleFile!, JSON.stringify(bundle));
     const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, receipt));
     expect(fin.code).toBe(2);
-    expect(fin.structural).toMatch(/not the one the candidate binds \(a substituted tally\)/);
+    expect(fin.structural).toMatch(/fails re-verification: .*the inventory conformance digest differs from the bundled artifact/);
     expect(fin.reportFile).toBeUndefined();
   });
 
-  test("the candidate binds the conformance artifact through one GATE-2 binding leg; a failed run fails it", async () => {
-    const { exec } = await pass1({ scenario: "pass" });
-    const bindings = exec.candidate!.gates.find((g) => g.id === "GATE-2")!.legs.filter((l) => l.name.startsWith("inventory-conformance:"));
-    expect(bindings).toHaveLength(1);
-    expect(bindings[0]).toMatchObject({ kind: "deliverable", outcome: "pass" });
-    expect(bindings[0]!.name).toMatch(/^inventory-conformance:sha-256:[a-f0-9]{64}$/);
+  test("the candidate publishes inventoryConformanceDigest over the bundled artifact; no leg carries the binding", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    expect(exec.candidate!.inventoryConformanceDigest).toBe(evidenceDigest(bundle.inventoryConformance));
+    expect(bundle.inventoryConformance).toMatchObject({ format: "afw-inventory-conformance/1", revision: REV, completed: true });
+    for (const gate of exec.candidate!.gates) expect(gate.legs.some((l) => l.name.startsWith("inventory-conformance:"))).toBe(false);
     const crashed = await pass1({ scenario: "pass", runners: { runInventoryConformance: async () => { throw new Error("the run crashed"); } } });
     expect(crashed.exec.code).toBe(1);
-    const failed = crashed.exec.candidate!.gates.find((g) => g.id === "GATE-2")!.legs.filter((l) => l.name.startsWith("inventory-conformance:"));
-    expect(failed).toMatchObject([{ outcome: "fail" }]);
+    const crashedBundle = JSON.parse(crashed.world.files.get(crashed.exec.bundleFile!)!);
+    expect(crashedBundle.inventoryConformance).toMatchObject({ completed: false });
+    expect(crashed.exec.candidate!.inventoryConformanceDigest).toBe(evidenceDigest(crashedBundle.inventoryConformance));
+    expect(legOf(crashed.exec.candidate!, "GATE-2", INVENTORY_LEG)!.outcome).toBe("fail");
+  });
+
+  test("the legacy digest-bearing inventory-conformance leg from a runner is refused by the contract (structural)", async () => {
+    const { world, exec } = await pass1({ gate2Legs: (legs) => [...legs, { name: `inventory-conformance:${evidenceDigest("x")}`, kind: "deliverable", outcome: "pass" }] });
+    expect(exec.code).toBe(2);
+    expect(exec.structural).toMatch(/belongs in inventoryConformanceDigest/);
+    expect(world.files.size).toBe(0);
+  });
+
+  test("a candidate whose provisioning is not the independent snapshot is structural at finalize (RB-M11)", async () => {
+    const { world, exec } = await pass1();
+    const moved = provisioningSnapshotOf({ checks: (JSON.parse(world.files.get(exec.candidateFile!)!).provisioning.detection as Json[])
+      .map((d) => ({ id: d.id, present: d.id === "operator.harness-provisioning" ? !d.present : d.present })) }, { items: [], harnesses: [] });
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!), {
+      trusted: { ...world.trusted, provisioningSnapshot: (revision) => ({ revision, snapshot: moved }) },
+    }));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/not bound to the independent provisioning snapshot/);
+    expect(fin.written).toEqual([]);
+  });
+
+  test("a limited bundle (probe-program denials only) finalizes with exit 3, never 0: the harness-dependent legs are withheld on probe.harness-turn", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:unsupported"]);
+    expect(exec.code).toBe(3);
+    for (const name of ["narrowed-grant-os-denial", "writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"]) {
+      expect(legOf(exec.candidate!, "GATE-3", name)).toMatchObject({ outcome: "unsupported", prerequisites: [HARNESS_TURN_PREREQUISITE] });
+    }
+    expect(legOf(exec.candidate!, "GATE-3", "git-admin-denied")!.outcome).toBe("pass");
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(3);
+    const report = JSON.parse(world.files.get(fin.reportFile!)!);
+    expect(report.aggregateUnsupported).toBe(true);
   });
 
   test("a candidate that already carries a review is structural", async () => {

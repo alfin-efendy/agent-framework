@@ -18,8 +18,11 @@
 // receipt through the contract, exit through `phase1GateExit`, and write the signed
 // `gate-report.json` only for an accepted review with no failing gate.
 //
-// The provisioning context is the contract's `provisioningSnapshotOf` over the GATE-2
-// summary; GATE-3 is taken exactly as its runner returned it (never re-aggregated);
+// The provisioning context is the ONE independent revision-bound snapshot
+// (`trusted.provisioningSnapshot`): the GATE-2 summary must agree with it before
+// assembly and the candidate must carry it at finalize (structural otherwise). The
+// conformance artifact is bound by the candidate's `inventoryConformanceDigest`.
+// GATE-3 is taken exactly as its runner returned it (never re-aggregated);
 // GATE-2 receives the executor's derived `inventory` leg (a runner-supplied failing
 // inventory leg is never laundered) and is aggregated by the contract's
 // `aggregatePhase1`. A reported failure is never structural, and a structural fault is
@@ -38,9 +41,9 @@ import {
   isGate3ArtifactPath,
   phase1GateExit,
   probeLeg,
-  provisioningSnapshotOf,
   routeInventoryDigest,
   validate,
+  verifyBoundProvisioningSnapshot,
   validateGateReportCandidate,
   type Phase1CandidateEvidence,
   type Phase1FixtureEvidence,
@@ -55,6 +58,7 @@ import {
   printableEvidencePath,
   redactWorkRoot,
   toReportGate,
+  verifyGate2SummaryProvisioning,
   type Gate2Run,
   type GateRunners,
   type LinuxEvidenceSource,
@@ -65,10 +69,8 @@ import {
 } from "../../acceptance/lib/phase1.ts";
 import { assertWorkflows } from "./ci-config.ts";
 import {
-  INVENTORY_CONFORMANCE_LEG_PREFIX,
   conformanceArtifactOf,
-  conformanceLegName,
-  conformanceLegOf,
+  conformanceDigestOf,
   conformanceOfArtifact,
   deriveInventory,
   inventoryConformanceOf,
@@ -268,17 +270,6 @@ export function finalInventoryLeg(derived: Phase1Leg, supplied: readonly Phase1L
   return { name: INVENTORY_LEG, kind: "deliverable", outcome: "fail", reason: `the GATE-2 runner's inventory leg did not pass: ${failed.reason ?? failed.outcome}` };
 }
 
-/**
- * The final conformance binding leg: the executor's, except that a failing
- * runner-supplied binding leg is kept failing (a failure is never laundered).
- */
-export function finalBindingLeg(derived: Phase1Leg, supplied: readonly Phase1Leg[]): Phase1Leg {
-  if (derived.outcome !== "pass") return derived;
-  const failed = supplied.find((leg) => leg.outcome !== "pass");
-  if (!failed) return derived;
-  return { name: derived.name, kind: "deliverable", outcome: "fail", reason: `the GATE-2 runner's conformance binding leg did not pass: ${failed.reason ?? failed.outcome}` };
-}
-
 function routeOfProbeLeg(summary: Gate2Run["summary"]): (legName: string) => { driver: string; route: string; subjectHarness: string } | undefined {
   const map = new Map<string, { driver: string; route: string; subjectHarness: string }>();
   for (const driver of PHASE1_DRIVER_IDS) {
@@ -417,13 +408,19 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
     return fault(`a GATE-2 probe subject carries another policy label: ${message(error)}`);
   }
 
-  // 5. The provisioning context (the contract's snapshot) and the trusted inputs.
+  // 5. The provisioning context: the ONE independently produced revision-bound snapshot
+  //    (`trusted.provisioningSnapshot`); the GATE-2 summary must agree with it before
+  //    anything is assembled (`verifyGate2SummaryProvisioning`), and it drives the rest.
   let snapshot: ProvisioningSnapshot;
+  try {
+    snapshot = verifyGate2SummaryProvisioning(gate2.summary, runners.trusted.provisioningSnapshot(revision));
+  } catch (error) {
+    return fault(`the GATE-2 summary is not bound to the independent provisioning snapshot: ${message(error)}`);
+  }
   let pins: Record<string, unknown>;
   let host: string;
   let inventoryDigest: string;
   try {
-    snapshot = provisioningSnapshotOf(gate2.summary.provisioning, gate2.summary.declaration);
     const runner = runners.trusted.runnerTuple(revision);
     host = runner.host;
     inventoryDigest = routeInventoryDigest(runners.trusted.routeInventory(revision));
@@ -464,16 +461,12 @@ export async function executePhase1Gate(deps: Phase1GateDeps): Promise<Phase1Gat
   let bundleText: string;
   try {
     const supplied = gate2.result.legs.filter((leg) => leg.name === INVENTORY_LEG);
-    const suppliedBindings = gate2.result.legs.filter((leg) => leg.name.startsWith(INVENTORY_CONFORMANCE_LEG_PREFIX));
-    const legs = [
-      ...gate2.result.legs.filter((leg) => leg.name !== INVENTORY_LEG && !leg.name.startsWith(INVENTORY_CONFORMANCE_LEG_PREFIX)),
-      finalInventoryLeg(inventory.leg, supplied),
-      finalBindingLeg(conformanceLegOf(conformanceArtifact), suppliedBindings),
-    ];
-    const finalGate2 = aggregatePhase1("GATE-2", legs, gate2.summary.declaration, { snapshot, routeOf: routeOfProbeLeg(gate2.summary) });
+    const legs = [...gate2.result.legs.filter((leg) => leg.name !== INVENTORY_LEG), finalInventoryLeg(inventory.leg, supplied)];
+    const finalGate2 = aggregatePhase1("GATE-2", legs, snapshot.declaration, { snapshot, routeOf: routeOfProbeLeg(gate2.summary) });
     const drivers = driverInventoryOf(gate2.summary, finalGate2.legs);
     candidate = assembleCandidate({
       revision, host, pins, provisioning: snapshot, routeInventoryDigest: inventoryDigest,
+      inventoryConformanceDigest: conformanceDigestOf(conformanceArtifact),
       gates: [toReportGate(gate1.result), toReportGate(finalGate2), toReportGate(gate3)],
       drivers, inventory: inventory.items, gate1Evidence: gate1.evidence,
     });
@@ -603,6 +596,12 @@ export async function finalizePhase1Gate(deps: Phase1FinalizeDeps): Promise<Phas
     if (raw.revision !== head) throw new StructuralError(`the candidate was built for revision ${String(raw.revision)}, not HEAD ${head}`);
     if (raw.evidenceDigest !== candidateDigestOf(raw)) throw new StructuralError("the candidate's evidence digest does not recompute (edited after pass 1)");
     candidate = raw as unknown as Phase1Candidate;
+    // The candidate's provisioning must be the ONE independent snapshot for HEAD.
+    try {
+      verifyBoundProvisioningSnapshot(head, deps.trusted.provisioningSnapshot(head), candidate.provisioning as unknown as ProvisioningSnapshot);
+    } catch (error) {
+      throw new StructuralError(`the candidate is not bound to the independent provisioning snapshot: ${message(error)}`);
+    }
     const bundle = parseEvidenceBundle(readJson(read, path.join(path.dirname(deps.candidateFile), EVIDENCE_BUNDLE_FILE), "evidence bundle"));
     if (bundle.revision !== candidate.revision || bundle.evidenceDigest !== candidate.evidenceDigest) {
       throw new StructuralError("the evidence bundle belongs to another candidate (revision or digest)");
@@ -610,13 +609,8 @@ export async function finalizePhase1Gate(deps: Phase1FinalizeDeps): Promise<Phas
     evidence = candidateEvidenceOf(bundle, deps.trusted, head);
     const validation = validateGateReportCandidate(candidate, evidence);
     if (!validation.ok) throw new StructuralError(`the bundled evidence fails re-verification: ${formatErrors(validation.errors)}`);
-    // The conformance artifact is bound into the candidate digest by the binding leg's name.
-    const binding = conformanceLegName(bundle.inventoryConformance);
-    const bindings = (candidate.gates.find((gate) => gate.id === "GATE-2")?.legs ?? []).filter((leg) => leg.name.startsWith(INVENTORY_CONFORMANCE_LEG_PREFIX));
-    if (bindings.length !== 1 || bindings[0]!.name !== binding) {
-      throw new StructuralError("the bundled inventory conformance artifact is not the one the candidate binds (a substituted tally)");
-    }
-    if (bindings[0]!.outcome === "pass" && !bundle.inventoryConformance.completed) throw new StructuralError("the conformance binding leg passes for an incomplete run");
+    // The contract verified `inventoryConformanceDigest` against the bundled artifact; the
+    // inventory is then re-derived from that bound artifact and HEAD's build registry.
     derived = deriveInventory({
       revision: head, implemented: deps.implementedInventory(), conformance: conformanceOfArtifact(bundle.inventoryConformance),
       snapshot: candidate.provisioning as unknown as ProvisioningSnapshot, pins: candidate.pins,

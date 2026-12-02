@@ -27,10 +27,9 @@ import {
 import { collectLegs, type InventoryTally } from "../acceptance/lib/phase1.ts";
 import {
   INVENTORY_CONFORMANCE_FORMAT,
-  INVENTORY_CONFORMANCE_LEG_PREFIX,
   INVENTORY_LIVE_HOST,
   conformanceArtifactOf,
-  conformanceLegOf,
+  conformanceDigestOf,
   conformanceRunProblem,
   launchedTestFiles,
   parseConformanceArtifact,
@@ -324,15 +323,14 @@ describe("conformance completion evidence (RB-M08) and the bound artifact (RB-M0
     expect(conformanceRunProblem({ launched: ["dir/a.test.ts"], xml, console: "", status: 1 })).toMatch(/without a recorded failing test/);
   });
 
-  test("the artifact parses strictly, binds its revision and names the binding leg by its digest", () => {
+  test("the artifact parses strictly, binds its revision, and its digest (the candidate's inventoryConformanceDigest) moves with any count", () => {
     const artifact = conformanceArtifactOf(REV, { ok: true, tally: goodTally() });
     expect(parseConformanceArtifact(structuredClone(artifact))).toEqual(artifact);
-    const leg = conformanceLegOf(artifact);
-    expect(leg).toEqual({ name: `${INVENTORY_CONFORMANCE_LEG_PREFIX}${evidenceDigest(artifact)}`, kind: "deliverable", outcome: "pass" });
+    expect(conformanceDigestOf(artifact)).toBe(evidenceDigest(artifact));
     const bumped = conformanceArtifactOf(REV, { ok: true, tally: goodTally({ hermes: { passed: 4, failed: 0 } }) });
-    expect(conformanceLegOf(bumped).name).not.toBe(leg.name);
+    expect(conformanceDigestOf(bumped)).not.toBe(conformanceDigestOf(artifact));
     const failed = conformanceArtifactOf(REV, { ok: false, error: "the run crashed" });
-    expect(conformanceLegOf(failed)).toMatchObject({ kind: "deliverable", outcome: "fail" });
+    expect(failed).toEqual({ format: INVENTORY_CONFORMANCE_FORMAT, revision: REV, completed: false, error: "the run crashed" });
     for (const bad of [{ ...artifact, extra: 1 }, { ...artifact, format: "x" }, { ...artifact, tally: { pi: { passed: 1, failed: 0 } } },
       { format: INVENTORY_CONFORMANCE_FORMAT, revision: REV, completed: false, error: "" }, null]) {
       expect(() => parseConformanceArtifact(bad)).toThrow();

@@ -175,11 +175,13 @@ describe("the candidate digest and the signed report", () => {
     const gate = (id: string, outcome: string) => ({ id, outcome, evidenceLevel: "local-verified", legs: [{ name: "l", kind: "real", outcome }] }) as never;
     const parts = {
       revision: REV, host: "h", pins: {}, provisioning: { declaration: { items: [], harnesses: [] }, detection: [] }, routeInventoryDigest: "d",
+      inventoryConformanceDigest: evidenceDigest({ conformance: "artifact" }),
       drivers: {} as never, inventory: [], gate1Evidence: {} as never,
     };
     const withheld = assembleCandidate({ ...parts, gates: [gate("GATE-1", "pass"), gate("GATE-2", "unsupported"), gate("GATE-3", "pass")] });
     expect(withheld.aggregateUnsupported).toBe(true);
     expect(withheld.workRoot).toBe("<AFW_WORK_ROOT>");
+    expect(withheld.inventoryConformanceDigest).toBe(evidenceDigest({ conformance: "artifact" }));
     expect(withheld.evidenceDigest).toBe(candidateDigestOf(withheld));
     const failed = assembleCandidate({ ...parts, gates: [gate("GATE-1", "fail"), gate("GATE-2", "unsupported"), gate("GATE-3", "pass")] });
     expect(failed.aggregateUnsupported).toBe(false);

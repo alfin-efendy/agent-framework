@@ -262,14 +262,11 @@ export function runInventoryConformanceSuites(run: InventoryConformanceRun): Rec
 // ---- The bound conformance artifact -------------------------------------------------------
 
 export const INVENTORY_CONFORMANCE_FORMAT = "afw-inventory-conformance/1" as const;
-/** The GATE-2 deliverable leg that binds the conformance artifact's digest into the candidate. */
-export const INVENTORY_CONFORMANCE_LEG_PREFIX = "inventory-conformance:";
-
 /**
  * The revision-specific conformance artifact: the verified tally (all 21 items, integer
- * counts, from a complete run) or why the run produced none. Its digest is bound into
- * the candidate through the name of the GATE-2 `inventory-conformance:<digest>` leg, so
- * a substituted count changes the candidate digest and stales the review.
+ * counts, from a complete run) or why the run produced none. Its digest is the
+ * candidate's `inventoryConformanceDigest` (contract round 10), so a substituted count
+ * no longer matches the candidate and the contract refuses it.
  */
 export type InventoryConformanceArtifact =
   | { readonly format: typeof INVENTORY_CONFORMANCE_FORMAT; readonly revision: string; readonly completed: true; readonly tally: Readonly<Record<InventoryItemName, InventoryTally>> }
@@ -305,17 +302,9 @@ export function conformanceOfArtifact(artifact: InventoryConformanceArtifact): I
   return artifact.completed ? { ok: true, tally: artifact.tally } : { ok: false, error: artifact.error };
 }
 
-/** The leg name that binds an artifact: the prefix plus its evidence digest. */
-export function conformanceLegName(artifact: InventoryConformanceArtifact): string {
-  return `${INVENTORY_CONFORMANCE_LEG_PREFIX}${evidenceDigest(artifact)}`;
-}
-
-/** The binding leg: a deliverable that passes only for a completed run. */
-export function conformanceLegOf(artifact: InventoryConformanceArtifact): Phase1Leg {
-  const name = conformanceLegName(artifact);
-  return artifact.completed
-    ? { name, kind: "deliverable", outcome: "pass" }
-    : { name, kind: "deliverable", outcome: "fail", reason: `the tagged inventory conformance run produced no verified tally: ${artifact.error}` };
+/** The artifact's digest: the candidate's `inventoryConformanceDigest`. */
+export function conformanceDigestOf(artifact: InventoryConformanceArtifact): string {
+  return evidenceDigest(artifact);
 }
 
 // ---- The derivation ---------------------------------------------------------------------
