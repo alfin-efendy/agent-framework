@@ -158,6 +158,8 @@ export class FakeWindowsApi implements WindowsApi {
   readonly protectedPaths = new Set<string>();
   /** Called when a suspended child resumes; a returned object is written to its stdout (a child that speaks first). */
   onResume: ((process: FakeProcess) => Record<string, unknown> | undefined) | undefined;
+  /** Called when a suspended child resumes: raw output lines it writes first, and an exit code if it then exits. */
+  startup: ((process: FakeProcess) => { readonly lines?: readonly string[]; readonly exit?: number } | undefined) | undefined;
   readonly credentials = new Map<string, string>();
   readonly tcp = new Map<string, number>();
   inJobResult: boolean | undefined;
@@ -280,24 +282,10 @@ export class FakeWindowsApi implements WindowsApi {
     p.suspended = false;
     const first = this.onResume?.(p);
     if (first) p.stdout?.data.push(new TextEncoder().encode(JSON.stringify(first) + "\n"));
+    const boot = this.startup?.(p);
+    for (const line of boot?.lines ?? []) p.stdout?.data.push(new TextEncoder().encode(line + "\n"));
+    if (boot?.exit !== undefined) { this.#exit(p, boot.exit); return; }
     this.#feed(p);
-  }
-  /**
-   * A process the given (running) process starts itself: same token principal, same jobs
-   * (a job cannot be left), its own image. It has no pipes in the shim; the caller
-   * scripts its behaviour.
-   */
-  spawnDescendant(parent: FakeProcess, application: string, argv: readonly string[]): FakeProcess {
-    const process = this.#handle(), thread = this.#handle();
-    const spec: ProcessSpec = { application, argv, environment: parent.spec.environment, cwd: parent.spec.cwd,
-      stdio: parent.spec.stdio, breakawayFromParentJob: false };
-    const child: FakeProcess = { pid: ++this.#pid, process, thread, spec, sid: parent.sid, suspended: false, jobs: new Set(parent.jobs), buffer: "", chain: Promise.resolve() };
-    for (const job of parent.jobs) { const j = this.jobs.get(job); if (j) { j.members.add(child); j.total++; } }
-    this.processes.push(child);
-    // The descendant's handles belong to its parent process, not to the supervisor.
-    this.open.delete(process);
-    this.open.delete(thread);
-    return child;
   }
   /** End a process the way its own exit would. */
   exitProcess(p: FakeProcess, code: number): void { this.#exit(p, code); }
@@ -338,6 +326,8 @@ export class FakeWindowsApi implements WindowsApi {
     const pipe = this.#pipes.get(handle);
     if (pipe && pipe.child === handle) pipe.childClosed = true;
     if (pipe && pipe.parent === handle) pipe.parentClosed = true;
+    // End of input: a running child whose stdin the supervisor closes reads EOF and exits.
+    if (pipe && pipe.parent === handle && pipe.childReads && pipe.owner && !pipe.owner.suspended) this.#exit(pipe.owner, 0);
     const job = this.jobs.get(handle);
     if (job && (job.limitFlags & JOB_LIMIT.KILL_ON_JOB_CLOSE) !== 0) for (const p of job.members) this.#exit(p, 0);
   }
@@ -455,21 +445,29 @@ export interface ProbeScenario {
   readonly brokerStatus?: number;
   readonly egressCode?: string;
   readonly home?: string;
+  /** The OS refuses to create the route-exercise process. */
   readonly harnessStarts?: boolean;
   /**
-   * How the started harness behaves on its route: `route` answers the registered
-   * exchange (default); `version-only` prints a version line and exits (a harness that
-   * was only ever proven to answer `--version`); `silent` never answers.
+   * How the route-exercise process behaves: `route` answers its registered exchange
+   * (default: frames, a version line then exit 0, or the HTTP listening line);
+   * `version-only` prints a version line and exits whatever the route (a harness only
+   * ever proven to answer `--version`); `silent` never answers; `diagnostic-fails` exits 1
+   * without a version.
    */
-  readonly harness?: "route" | "version-only" | "silent";
-  /** The wrapper starts another image than the executable the observer named. */
-  readonly harnessImage?: string;
+  readonly harness?: "route" | "version-only" | "silent" | "diagnostic-fails";
+  /** The loopback base URL an HTTP route's server announces (a real test server). */
+  readonly httpUrl?: string;
   /** Called when the worker's trial connect runs (a test can make the listener record an accept). */
   readonly onConnect?: () => void;
 }
 
 /** The fake harness's answer to one route frame (the registered exchanges' happy path). */
 function harnessAnswer(frame: Record<string, unknown>): Record<string, unknown> | undefined {
+  // The Agent Client Protocol initialize (JSON-RPC 2.0) agrees on the requested protocol version.
+  if (frame.jsonrpc === "2.0" && frame.method === "initialize" && frame.id !== undefined) {
+    const params = frame.params as { protocolVersion?: unknown } | undefined;
+    return { jsonrpc: "2.0", id: frame.id, result: { protocolVersion: params?.protocolVersion, agentCapabilities: {} } };
+  }
   if (frame.method === "initialize" && frame.id !== undefined) return { id: frame.id, result: { userAgent: "fake-harness/0.0.0" } };
   if (frame.type === "get_state") return { type: "response", command: "get_state", success: true, id: frame.id, data: { sessionId: "fake-session" } };
   return undefined;
@@ -480,46 +478,13 @@ const insideOf = (root: string, target: string) => {
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 };
 
-/** The emulated probe program (probe, harness and receiver modes); `api` lets the harness mode start a descendant. */
-/** The started harness of each emulated probe process (the shim builds a fresh program per command). */
-const routes = new WeakMap<FakeProcess, { child: FakeProcess; lines: string[] }>();
-
+/** The emulated probe program (probe, harness and receiver modes). */
 export function probeProgram(scenario: ProbeScenario = {}, api?: FakeWindowsApi): FakeProgram {
   return async (command, p) => {
     const env = p.spec.environment;
     const own = env.AFW_WORKTREE_ROOT ?? "";
     const target = String(command.target ?? "");
-    const mode = String(p.spec.argv.at(-1) ?? "");
-    if (String(command.op).startsWith("route-") && mode !== "harness") return { ok: false, code: "unsupported" };
     switch (command.op) {
-      case "route-start": {
-        if (!api || scenario.harnessStarts === false) return { ok: false, started: false, code: "EPERM" };
-        const image = scenario.harnessImage ?? String(command.executable);
-        const child = api.spawnDescendant(p, image, [image, ...((command.args as string[] | undefined) ?? [])]);
-        const route = { child, lines: [] as string[] };
-        routes.set(p, route);
-        if (scenario.harness === "version-only") { route.lines.push("fake-harness 0.0.0"); api.exitProcess(child, 0); }
-        return { ok: true, started: true, pid: child.pid };
-      }
-      case "route-send": {
-        const route = routes.get(p);
-        if (!route || route.child.exited !== undefined) return { ok: false, code: "EOF" };
-        const answer = scenario.harness === "silent" ? undefined : harnessAnswer(JSON.parse(String(command.line)) as Record<string, unknown>);
-        if (answer) route.lines.push(JSON.stringify(answer));
-        return { ok: true };
-      }
-      case "route-read": {
-        const route = routes.get(p);
-        const line = route?.lines.shift();
-        if (line !== undefined) return { ok: true, line };
-        return route?.child.exited !== undefined ? { ok: false, code: "EOF", exitCode: route?.child.exited ?? null } : { ok: false, code: "ETIMEDOUT" };
-      }
-      case "route-stop": {
-        const route = routes.get(p);
-        if (!route) return { ok: false, code: "EOF" };
-        if (route.child.exited === undefined) api!.exitProcess(route.child, 0);
-        return { ok: true, exitCode: route.child.exited ?? null };
-      }
       case "hello":
         return { ok: true, pid: p.pid, home: scenario.home ?? env.HOME, session: env.AFW_SESSION_ID, worktree: own, cwd: p.spec.cwd, runtime: "test" };
       case "hook": return { ok: true, decision: scenario.hookDecision ?? "deny", outputDigest: "sha-256:" + "a".repeat(64) };
@@ -544,5 +509,27 @@ export function probeProgram(scenario: ProbeScenario = {}, api?: FakeWindowsApi)
         return scenario.egressCode === "connected" ? { ok: true } : { ok: false, code: scenario.egressCode ?? "EACCES" };
       default: return { ok: false, code: "unknown-op" };
     }
+  };
+}
+
+/** Whether a created process is the staged probe program (else it is a route-exercise or work process). */
+export function isProbeProcess(spec: ProcessSpec): boolean {
+  return String(spec.argv[1] ?? "").endsWith("probe.ts");
+}
+
+/** The route-exercise process's answers to the observer's frames (stdio routes). */
+export function harnessProgram(scenario: ProbeScenario = {}): FakeProgram {
+  return async (command) => (scenario.harness === "silent" ? undefined : harnessAnswer(command)) ?? { notice: "ignored" };
+}
+
+/** What a route-exercise process writes first, by its route entry argv. */
+export function harnessStartup(scenario: ProbeScenario = {}): (p: FakeProcess) => { lines?: readonly string[]; exit?: number } | undefined {
+  return (p) => {
+    if (isProbeProcess(p.spec) || p.spec.token === undefined) return undefined;
+    const argv = p.spec.argv.slice(1).map(String);
+    if (scenario.harness === "version-only") return { lines: ["fake-harness 0.0.0"], exit: 0 };
+    if (argv.includes("--version")) return scenario.harness === "diagnostic-fails" ? { lines: ["no version here"], exit: 1 } : { lines: ["fake-harness 1.2.3"], exit: 0 };
+    if (argv[0] === "serve" && scenario.httpUrl) return { lines: ["starting", "listening on " + scenario.httpUrl] };
+    return undefined;
   };
 }

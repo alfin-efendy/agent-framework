@@ -237,6 +237,70 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return this.#spawn(session, label, this.#runtime, [this.#runtime, session.staged!.probe, "receiver"]);
   }
 
+  /**
+   * The selected route's exercise process: the PINNED executable with the route entry
+   * argv, created SUSPENDED under the worker token in the LIVE harness-stage job (beside
+   * the probe), with the sanitized environment and the checkout as its working
+   * directory. Once the OS confirms the job assignment, `observe(pid)` runs while the
+   * process is still suspended (the observer reads its principal, job membership and
+   * image from the OS); only then is it resumed. Its `cancel()` ends this process only.
+   */
+  async exercise(descriptor: EffectiveLaunchDescriptor, argv: readonly string[], observe: (pid: number) => void): Promise<ObservedProcess> {
+    const session = this.#session(descriptor);
+    const stage = session.jobs.get(stageLabel("harness"));
+    if (!stage || stage.closed) throw new Error("The harness stage job is not live");
+    const application = this.pinnedExecutable(descriptor);
+    return this.#spawnInto(session, stage, application, [application, ...argv.map(String)], observe);
+  }
+
+  #spawnInto(session: Session, stage: LiveJob, application: string, argv: readonly string[], observe: (pid: number) => void): ObservedProcess {
+    const api = this.#api;
+    if (session.released || session.token === undefined) throw new Error("The worker lease was released");
+    const opened: WinHandle[] = [];
+    const close = (handle: WinHandle) => { const index = opened.indexOf(handle); if (index >= 0) opened.splice(index, 1); api.closeHandle(handle); };
+    let created: { process: WinHandle; thread: WinHandle; pid: number } | undefined;
+    let confirmed = false;
+    try {
+      const stdin = api.createPipe(true);
+      opened.push(stdin.parent, stdin.child);
+      const stdout = api.createPipe(false);
+      opened.push(stdout.parent, stdout.child);
+      const stderr = api.createPipe(false);
+      opened.push(stderr.parent, stderr.child);
+      created = api.createProcess({
+        token: session.token, application, argv, environment: this.#workerEnvironment(session.descriptor), cwd: session.descriptor.checkout,
+        stdio: [stdin.child, stdout.child, stderr.child], breakawayFromParentJob: api.selfInJob(),
+      });
+      opened.push(created.process, created.thread);
+      close(stdin.child);
+      close(stdout.child);
+      close(stderr.child);
+      api.assignToJob(stage.handle, created.process);
+      if (!api.inJob(created.process, stage.handle)) throw new Error("The OS did not confirm the job assignment");
+      confirmed = true;
+      observe(created.pid);
+      api.resumeThread(created.thread);
+      close(created.thread);
+      const child = confinedProcess(api, { process: created.process, pid: created.pid, stdin: stdin.parent, stdout: stdout.parent, stderr: stderr.parent,
+        job: stage.handle }, undefined, { cancel: "process" });
+      this.#own.set(child, { descriptor: session.descriptor, label: "exercise:harness", job: stage.handle });
+      opened.length = 0;
+      return child;
+    } catch (error) {
+      if (created !== undefined) {
+        // In the stage job it is ended directly (and the stage job's own end covers it);
+        // outside a confirmed job its exit must be confirmed or its handles are retained.
+        if (confirmed) { try { api.terminateProcess(created.process, 1); } catch { /* the stage job end covers it */ } }
+        else if (!this.#terminateConfirmed(created.process)) {
+          for (const handle of [created.process, created.thread]) { const index = opened.indexOf(handle); if (index >= 0) opened.splice(index, 1); }
+          session.orphans.push({ process: created.process, handles: [created.thread, created.process] });
+        }
+      }
+      for (const handle of opened.reverse()) { try { api.closeHandle(handle); } catch { /* best effort */ } }
+      throw error;
+    }
+  }
+
   /** The live job of the worker's created child for an assignment (the fence observer reads it). */
   createdJob(assignment: OperationAssignment): { readonly descriptor: EffectiveLaunchDescriptor; readonly job: WinHandle } | undefined {
     for (const session of this.#sessions.values()) {

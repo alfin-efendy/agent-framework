@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { evidenceDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence } from "@afw/schemas";
+import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
@@ -108,6 +108,14 @@ export interface TrustedHarnessExercise {
    */
   readonly denialPerformer?: "probe-program" | "harness-worker";
   readonly limitation?: string;
+  /**
+   * The derived prerequisite a stronger (harness-worker) value would need: a real,
+   * consent-gated harness turn (`HARNESS_TURN_PREREQUISITE`, which also requires
+   * operator live-spend consent). Recorded with a probe-program performer; never satisfied here.
+   */
+  readonly turnPrerequisite?: typeof HARNESS_TURN_PREREQUISITE;
+  /** The registered exercise's channel the observer drove (`stdio-jsonl`, `process-exit` or `http`). */
+  readonly channel?: string;
   /** The digest of the route entry argv the observer chose (`routeArgvDigest`). */
   readonly argvDigest: string;
   /** The harness process, and what the OBSERVER read about it from the OS. */
@@ -123,6 +131,20 @@ export interface TrustedHarnessExercise {
   readonly transcriptDigest: string;
   readonly exitCode: number | null;
 }
+
+/**
+ * The harness exercise the Windows observer records (the weaker contract value): a
+ * registered route exercise of canonical kind, whose stage denials the staged probe
+ * program performed, with the exact limitation and the prerequisite of the stronger value.
+ * The stronger `harness-turn` record is the launcher's typed `TrustedHarnessTurnExercise`,
+ * which this observer never produces.
+ */
+export type ProbeProgramHarnessExercise = TrustedHarnessExercise & {
+  readonly kind: "protocol-handshake" | "diagnostic";
+  readonly denialPerformer: "probe-program";
+  readonly limitation: typeof PROBE_PROGRAM_BOUNDARY_LIMITATION;
+  readonly turnPrerequisite: typeof HARNESS_TURN_PREREQUISITE;
+};
 
 /** The launcher-owned trusted observation a bootstrap's control results derive from. */
 export interface TrustedBootstrapObservation {
@@ -260,6 +282,12 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   }
   if (h.limitation !== undefined && h.limitation !== PROBE_PROGRAM_BOUNDARY_LIMITATION) {
     return "the harness stage records another limitation for its probe-program denials";
+  }
+  if (h.channel !== undefined && h.channel !== (exercise as { readonly channel?: string }).channel) {
+    return "the harness stage records another channel than its registered exercise";
+  }
+  if (h.turnPrerequisite !== undefined && h.turnPrerequisite !== HARNESS_TURN_PREREQUISITE) {
+    return "the harness stage records another prerequisite for a harness turn";
   }
   if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || pids.has(h.pid) || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||
       h.inJob !== true || h.imageMatches !== true) {

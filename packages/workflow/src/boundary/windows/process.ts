@@ -28,7 +28,16 @@ export interface ObservedProcess extends ConfinedProcess {
   readonly pid: number;
 }
 
-export function confinedProcess(api: WindowsApi, handles: ProcessHandles, onSettled?: (exitCode: number) => void): ObservedProcess {
+/**
+ * `cancel` scope: `job` (the default) terminates the WHOLE restricted job; `process` ends
+ * this process only (a route-exercise process sharing a live stage job with the probe).
+ */
+export interface ConfinedProcessOptions {
+  readonly cancel?: "job" | "process";
+}
+
+export function confinedProcess(api: WindowsApi, handles: ProcessHandles, onSettled?: (exitCode: number) => void,
+  options: ConfinedProcessOptions = {}): ObservedProcess {
   const queue: Uint8Array[] = [];
   let ended = false;
   let failure: Error | undefined;
@@ -117,6 +126,10 @@ export function confinedProcess(api: WindowsApi, handles: ProcessHandles, onSett
     exited,
     async cancel() {
       if (closed) return;
+      if (options.cancel === "process") {
+        try { api.terminateProcess(handles.process, 1); } catch { /* the process already ended */ }
+        return;
+      }
       try { api.terminateJob(handles.job, 1); } catch { /* the job already ended */ }
     },
   };
@@ -162,5 +175,44 @@ export class LineChannel {
   async call(message: Record<string, unknown>, timeoutMs = 30_000): Promise<Record<string, unknown>> {
     await this.send(message);
     return this.next(timeoutMs);
+  }
+}
+
+/** Read raw text lines from a confined child (a harness's own output, never parsed here). */
+export class LineReader {
+  readonly #iterator: AsyncIterator<Uint8Array>;
+  readonly #decoder = new TextDecoder();
+  #buffer = "";
+  #ended = false;
+  constructor(child: ConfinedProcess) {
+    this.#iterator = child.stdout[Symbol.asyncIterator]();
+  }
+  /** The next line (without its line ending), `eof` once the output is closed, or `timeout`. */
+  async next(timeoutMs: number): Promise<string | "eof" | "timeout"> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    for (;;) {
+      const newline = this.#buffer.indexOf("\n");
+      if (newline >= 0) {
+        const line = this.#buffer.slice(0, newline).replace(/\r$/, "");
+        this.#buffer = this.#buffer.slice(newline + 1);
+        return line;
+      }
+      if (this.#ended) {
+        if (this.#buffer) { const rest = this.#buffer; this.#buffer = ""; return rest.replace(/\r$/, ""); }
+        return "eof";
+      }
+      if (this.#buffer.length > 1 << 20) throw new Error("The harness output line exceeds the size limit");
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return "timeout";
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const result = await Promise.race([
+        this.#iterator.next(),
+        new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), remaining); }),
+      ]);
+      clearTimeout(timer);
+      if (result === "timeout") return "timeout";
+      if (result.done) { this.#ended = true; continue; }
+      this.#buffer += this.#decoder.decode(result.value, { stream: true });
+    }
   }
 }

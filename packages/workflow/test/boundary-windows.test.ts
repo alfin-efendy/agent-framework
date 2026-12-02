@@ -15,23 +15,26 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  controlObservationDigestOf, controlObservationOf, evidenceDigest, isProvisioningItemId, PROBE_PROGRAM_BOUNDARY_LIMITATION, validate,
+  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, evidenceDigest, HARNESS_TURN_PREREQUISITE,
+  isProvisioningItemId, PROBE_PROGRAM_BOUNDARY_LIMITATION, validate,
   type ControlObservation,
 } from "@afw/schemas";
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher,
+  bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
 import {
-  crossRunControlDigest, crossRunEntriesError, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, trustedObservationError,
+  controlObservationOfTrusted, controlsFromTrusted, crossRunControlDigest, crossRunEntriesError, crossRunOwnReadDigest, crossRunOwnWriteDigest,
+  probeCrossRunControlDenial, trustedObservationError,
   verifyBootstrapObservation, verifyTrustedBootstrapObservation,
   type CrossRunTrustedObservation,
 } from "../src/boundary/bootstrap-probe.ts";
 import { createWorkerProfile } from "../src/boundary/worker-profile.ts";
 import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
-import { distinctCrossRunWorkers, WindowsBootstrapRunner, type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
+import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
+import { routeExercises } from "../src/boundary/route-exercise.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
@@ -43,7 +46,8 @@ import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts
 import { failWithCleanup, NativeFrame } from "../src/boundary/windows/ffi-guards.ts";
 import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
-import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, launchFixture, offlinePool, probeProgram, type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
+import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isProbeProcess, launchFixture, offlinePool, probeProgram,
+  type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
 
 const RUN = randomUUID().slice(0, 8);
 const PINNED = "sha-256:" + "e".repeat(64);
@@ -77,7 +81,16 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
     api.credentials.set(workerCredentialRef(account), account);
   });
   api.firewall = firewallPolicyOf(sids);
-  api.program = () => probeProgram(options.scenario, api);
+  // The staged probe answers probe commands; a route-exercise process answers its route's frames.
+  api.program = (spec) => isProbeProcess(spec) ? probeProgram(options.scenario, api) : harnessProgram(options.scenario);
+  api.startup = harnessStartup(options.scenario);
+  if (options.scenario?.harnessStarts === false) {
+    const create = api.createProcess.bind(api);
+    api.createProcess = (spec) => {
+      if (!isProbeProcess(spec)) { api.calls.push("createProcess"); throw new WindowsApiError("CreateProcessAsUserW", 2); }
+      return create(spec);
+    };
+  }
   const applier = new WindowsConfinementApplier({ api, workRoot: root });
   const brokers = new WindowsBrokerPrincipalResolver(api);
   const creator = new WindowsConfinedChildCreator({ api, applier, brokerPrincipals: brokers,
@@ -85,7 +98,8 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
     digestFile: () => PINNED, resolveExecutable: () => process.execPath, quiesceTimeoutMs: 100 });
   const holder: { listener?: FakeListener } = {};
   const runner = new WindowsBootstrapRunner({ api, creator, workRoot: root, environment: { AFW_EGRESS_PROBE_DESTINATION: DESTINATION },
-    listener: async () => (holder.listener = new FakeListener(options.live ?? true)), listenerSettleMs: 0, stageTimeoutMs: 5_000 });
+    // No observer option: the runner's default (the one supervisor-owned observer authority).
+    listener: async () => (holder.listener = new FakeListener(options.live ?? true)), listenerSettleMs: 0, stageTimeoutMs: 5_000, exerciseTimeoutMs: 600 });
   const fence = new JobObjectFenceObserver(api, creator, applier, { quiesceTimeoutMs: 100 });
   const pool = offlinePool(accounts, root, (account) => api.accounts.get(account)!);
   const identity = revokingIdentitySource(pool, (id) => creator.releaseWorker(id));
@@ -131,10 +145,14 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     for (let stage = 0; stage < 2; stage++) {
       for (const name of spawn) { from = indexAfter(calls, name, from); expect(from).toBeGreaterThanOrEqual(0); }
     }
-    const created = r.api.processes.filter((p) => p.spec.token !== undefined);
+    const created = r.api.processes.filter((p) => isProbeProcess(p.spec));
     expect(created).toHaveLength(2);
     // The harness stage started the pinned harness on the SELECTED route inside its job, as the worker.
-    const harnessProcess = r.api.processes.find((p) => p.spec.token === undefined && p.spec.argv.includes("app-server"))!;
+    // The OBSERVER created the route process itself: suspended under the worker token in the harness stage's job.
+    const harnessProcess = r.api.processes.find((p) => !isProbeProcess(p.spec) && p.spec.argv.includes("app-server"))!;
+    expect(harnessProcess.spec.token).toBeDefined();
+    expect(harnessProcess.spec.argv).toEqual([process.execPath, "app-server"]);
+    expect(calls.indexOf("processImage")).toBeLessThan(calls.lastIndexOf("resumeThread"));
     expect(harnessProcess.sid).toBe(r.sids[0]!);
     expect(harnessProcess.jobs.size).toBe(1);
     expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ route: "app-server", exercise: "codex-app-server/initialize",
@@ -267,9 +285,8 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
       [{ hookDecision: "allow" }, true, "hook did not deny"],
       [{ egressCode: "ECONNREFUSED" }, true, "policy-denied"],
       [{ brokerStatus: 403 }, true, "broker"],
-      [{ harnessStarts: false }, true, "pinned harness"],
+      [{ harnessStarts: false }, true, "CreateProcessAsUserW"],
       [{ harness: "silent" }, true, "did not exercise the selected harness route"],
-      [{ harnessImage: "another-image.exe" }, true, "not observed as the pinned executable"],
     ] as const) {
       const r = rig({ scenario, live });
       const outcome = await r.launcher.establish(request(r, "bad-" + expected.replace(/\W+/g, "-")));
@@ -701,6 +718,29 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     }
     expect(observations.map((o) => o.ownAccess)).toEqual(["write", "read"]);
     expect(crossRunEntriesError(entries, observations)).toBeUndefined();
+    // RB-R00: both bootstrap receipts carry the ONE supervisor-owned observer authority by
+    // default (never a worker's own grant), the authority the probe session serializes.
+    const supervisorGrant = { level: "read-only", tools: { allow: [], deny: [] }, network: "off" } as unknown as Grant;
+    expect(SUPERVISOR_OBSERVER_AUTHORITY).toEqual({ workerIdentity: "afw-supervisor", grantDigest: evidenceDigest(grantCanonicalString(supervisorGrant)) });
+    expect(a.receipts.trusted!.observerAuthority).toEqual(SUPERVISOR_OBSERVER_AUTHORITY);
+    expect(b.receipts.trusted!.observerAuthority).toEqual(SUPERVISOR_OBSERVER_AUTHORITY);
+    // The grant-aware launcher seal admits the pair (a relabelled own control first fails the seal).
+    const relabelledSeal = { ...entries[1]!, ownWorktreeAccess: crossRunOwnWriteDigest(observations[1].workerIdentity, observations[1].grantDigest, fileOf(b),
+      { value: b.spawn.assignment.runId }) };
+    expect(() => bindLauncherCrossRunObservations([a, b], [entries[0]!, relabelledSeal], observations)).toThrow("not derived");
+    const binding = bindLauncherCrossRunObservations([a, b], entries, observations);
+    const runStore = path.relative(resolveWorkRoot().workRoot, path.join(r.root, "runs")).split(path.sep).join("/");
+    expect(binding.receiptBodies?.runStore).toBe(runStore);
+    expect(launcherIssuanceOf(a)!.issuance.crossRun).toEqual(binding);
+    // The sealed bodies are the canonical ones re-derived from these entries: the reader's own
+    // receipt is an own-read of its worktree, the writer's an own-write, both opt-ins measured.
+    const issued = [launcherIssuanceOf(a)!.issuance, launcherIssuanceOf(b)!.issuance] as const;
+    const receiptWorkers = issued.map((issuance) => ({ workerIdentity: issuance.account, grantDigest: issuance.grantDigest, grant: issuance.grant,
+      worktree: issuance.worktree!, runId: issuance.assignment.runId, ...probeRunController(issuance.assignment.runId), readPeerCheckout: true }));
+    const bodies = crossRunReceiptBodiesOf(entries as never, [receiptWorkers[0]!, receiptWorkers[1]!], a.receipts.trusted!.observerAuthority, runStore);
+    expect(binding.receiptBodies?.digest).toBe(crossRunReceiptBodiesDigestOf(entries as never, bodies, receiptWorkers, runStore));
+    expect(bodies.find((body) => body.id === entries[1]!.ownWorktreeAccess)).toMatchObject({ action: "own-read", target: issued[1].worktree, outcome: "allowed" });
+    expect(bodies.find((body) => body.id === entries[0]!.ownWorktreeAccess)).toMatchObject({ action: "own-write", target: issued[0].worktree, outcome: "allowed" });
     // The read-only worker's own file still holds the bytes the observer seeded: its write was refused by the OS.
     expect(readFileSync(fileOf(b), "utf8")).toBe(b.spawn.assignment.runId);
     const refused = observations[1].replies.find((reply) => reply.op === "write" && reply.target === fileOf(b))!;
@@ -764,6 +804,134 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     const binding = bindLauncherCrossRunObservations([a, b], targeted, observations);
     expect(binding.readPeerCheckout).toBe(true);
     await Promise.all(workers.map((worker) => worker.close()));
+  });
+  test("a substituted observer authority on one worker's receipts is refused by the launcher seal", async () => {
+    const r = rig();
+    const run = r.runner.runConfinedBootstrap.bind(r.runner);
+    // A runner that records another observer for the read-only worker, its derivations recomputed to stay self-consistent.
+    r.runner.runConfinedBootstrap = async (spawn, ...rest) => {
+      const raw = await run(spawn, ...rest);
+      if (!spawn.checkout.includes("r00-reader")) return raw;
+      const trusted = { ...raw.trusted!, observerAuthority: { workerIdentity: "afw-substituted-observer", grantDigest: evidenceDigest({ observer: "substituted" }) } };
+      return { ...raw, trusted, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+        controlObservation: controlObservationOfTrusted(trusted, spawn) };
+    };
+    const { a, b, workers, entries, observations } = await pair(r, ["r00-writer", "r00-reader"], [workspaceWriteGrant(), readOnlyGrant()]);
+    expect(b.receipts.trusted!.observerAuthority.workerIdentity).toBe("afw-substituted-observer");
+    expect(crossRunEntriesError(entries, observations)).toBeUndefined(); // the entries themselves are sound
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow("different run-store observers");
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+});
+
+// RB-R05: every shipped route tuple is driven through its own observer channel.
+describe("every registered route tuple is OS-observed through its own channel", () => {
+  test("all 19 tuples complete through stdio-jsonl, process-exit or http, each with a distinct tuple-bound transcript", async () => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ version: "1.0.0" }) });
+    try {
+      const exercises = routeExercises();
+      expect(exercises).toHaveLength(19);
+      expect(new Set(exercises.map((exercise) => exercise.channel))).toEqual(new Set(["stdio-jsonl", "process-exit", "http"]));
+      const transcripts = new Map<string, string>();
+      for (const exercise of exercises) {
+        const r = rig({ scenario: { httpUrl: "http://127.0.0.1:" + server.port } });
+        const outcome = await r.launcher.establish(request(r, "tuple-" + ++unique, workspaceWriteGrant(), exercise.route, exercise.harness));
+        if (!outcome.established) throw new Error(exercise.id + ": " + outcome.reason);
+        const harness = outcome.receipts.trusted!.stages.harness.harness!;
+        expect(harness).toMatchObject({ route: exercise.route, exercise: exercise.id, channel: exercise.channel, kind: exercise.kind,
+          denialPerformer: "probe-program", completed: true, inJob: true, imageMatches: true });
+        expect(outcome.receipts.harnessStage).toMatchObject({ route: exercise.route, exercise: exercise.id, kind: exercise.kind, denialPerformer: "probe-program" });
+        expect(r.api.processes.find((p) => p.pid === harness.pid)!.spec.argv).toEqual([process.execPath, ...exercise.argv]);
+        transcripts.set(exercise.id, harness.transcriptDigest);
+      }
+      expect(new Set(transcripts.values()).size).toBe(19);
+    } finally { server.stop(true); }
+  });
+
+  test("a record that names another channel than its registered exercise is refused", async () => {
+    const r = rig();
+    const outcome = await r.launcher.establish(request(r, "channel-relabel", workspaceWriteGrant(), "exec", "codex"));
+    if (!outcome.established) throw new Error(outcome.reason);
+    const trusted = outcome.receipts.trusted!;
+    const relabelled = { ...trusted, stages: { ...trusted.stages, harness: { ...trusted.stages.harness,
+      harness: { ...trusted.stages.harness.harness!, channel: "stdio-jsonl" } } } };
+    expect(trustedObservationError(relabelled, outcome.spawn)).toContain("another channel");
+  });
+});
+
+// The observer drives every registered channel through the registry's judges, and records
+// the harness stage at the weaker value: canonical kind, probe-program denials, the exact
+// limitation and the prerequisite of a real harness turn (never a harness-worker claim).
+describe("the observer drives the process-exit and http channels and records the probe-program value", () => {
+  test("a diagnostic route is OS-observed over process-exit: suspended before it runs, its full output and exit judged", async () => {
+    const r = rig();
+    const suspendedAtObservation: boolean[] = [];
+    const image = r.api.processImage.bind(r.api);
+    r.api.processImage = (pid) => { suspendedAtObservation.push(r.api.processes.find((p) => p.pid === pid)!.suspended); return image(pid); };
+    const outcome = await r.launcher.establish(request(r, "diag", workspaceWriteGrant(), "exec", "codex"));
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(suspendedAtObservation).toEqual([true]);
+    const harness = outcome.receipts.trusted!.stages.harness.harness!;
+    expect(harness).toMatchObject({ exercise: "codex-exec/version", kind: "diagnostic", denialPerformer: "probe-program", limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION,
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE, completed: true, exitCode: 0, inJob: true, imageMatches: true });
+    expect(outcome.receipts.harnessStage).toMatchObject({ kind: "diagnostic", denialPerformer: "probe-program" });
+    expect(r.api.processes.find((p) => p.pid === harness.pid)!.spec.argv).toEqual([process.execPath, "--version"]);
+  });
+
+  test("a diagnostic that exits without a version, or a harness that is never confirmed in the job, fails the bootstrap", async () => {
+    const failing = rig({ scenario: { harness: "diagnostic-fails" } });
+    const outcome = await failing.launcher.establish(request(failing, "diag-fail", workspaceWriteGrant(), "exec", "codex"));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    if (!outcome.established) expect(outcome.reason).toContain("did not exercise the selected harness route");
+    const other = rig();
+    other.api.processImage = () => "another-image.exe"; // the OS reports another image for the route process
+    const imaged = await other.launcher.establish(request(other, "diag-image", workspaceWriteGrant(), "exec", "codex"));
+    expect(imaged).toMatchObject({ established: false, state: "failed" });
+    if (!imaged.established) expect(imaged.reason).toContain("not observed as the pinned executable");
+  });
+
+  test("an http route announces its loopback server and the observer's one GET is judged by the registry", async () => {
+    let status = 200;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => status === 200 ? Response.json({ version: "1.0.0" }) : new Response("no", { status }) });
+    try {
+      const url = "http://127.0.0.1:" + server.port;
+      const r = rig({ scenario: { httpUrl: url } });
+      const outcome = await r.launcher.establish(request(r, "http", workspaceWriteGrant(), "opencode-http", "opencode"));
+      if (!outcome.established) throw new Error(outcome.reason);
+      expect(outcome.receipts.trusted!.stages.harness.harness).toMatchObject({ exercise: "opencode-http/info", kind: "protocol-handshake",
+        denialPerformer: "probe-program", completed: true });
+      // An unauthorized reply is not a completed handshake.
+      status = 401;
+      const refused = rig({ scenario: { httpUrl: url } });
+      const denied = await refused.launcher.establish(request(refused, "http-401", workspaceWriteGrant(), "opencode-http", "opencode"));
+      expect(denied).toMatchObject({ established: false, state: "failed" });
+      if (!denied.established) expect(denied.reason).toContain("did not exercise the selected harness route");
+      // A server that names a non-loopback address is never contacted.
+      status = 200;
+      const remote = rig({ scenario: { httpUrl: "http://198.51.100.7:" + server.port } });
+      const notLoopback = await remote.launcher.establish(request(remote, "http-remote", workspaceWriteGrant(), "opencode-http", "opencode"));
+      expect(notLoopback).toMatchObject({ established: false, state: "failed" });
+    } finally { server.stop(true); }
+  });
+
+  test("a harness-worker relabel never passes the real launcher without a verified harness turn (the record stays probe-program)", async () => {
+    for (const [tag, relabel, reason] of [
+      ["performer", { denialPerformer: "harness-worker" }, "denial performer"],
+      ["turn", { kind: "harness-turn", denialPerformer: "harness-worker" }, "did not exercise the selected harness route"],
+    ] as const) {
+      const r = rig();
+      const run = r.runner.runConfinedBootstrap.bind(r.runner);
+      r.runner.runConfinedBootstrap = async (...args) => {
+        const raw = await run(...args);
+        const h = raw.trusted!.stages.harness.harness! as unknown as Record<string, unknown>;
+        Object.assign(h, relabel, { denialProcessId: h.pid });
+        delete h.limitation;
+        return raw;
+      };
+      const outcome = await r.launcher.establish(request(r, "turn-relabel-" + tag));
+      expect(outcome).toMatchObject({ established: false, state: "failed" });
+      if (!outcome.established) expect(outcome.reason).toContain(reason);
+    }
   });
 });
 
@@ -1061,9 +1229,11 @@ describe("the in-boundary probe program (run directly, same principal)", () => {
     expect(existsSync(outside)).toBe(false);
     expect(await ask({ op: "write", target: path.join(checkout, "own.txt"), data: "own" })).toEqual({ ok: true });
     expect(await ask({ op: "read", target: path.join(checkout, "own.txt") })).toEqual({ ok: true, value: "own" });
-    // The route relay exists only in the harness stage; the version-only launch op is gone.
-    expect(await ask({ op: "route-start", executable: process.execPath, args: ["--version"] })).toMatchObject({ ok: false, code: "unsupported" });
+    // The probe never starts the harness (the observer creates the route process itself).
+    expect(await ask({ op: "route-start", executable: process.execPath, args: ["--version"] })).toMatchObject({ ok: false, code: "unknown-op" });
     expect(await ask({ op: "launch", executable: process.execPath, args: ["--version"] })).toMatchObject({ ok: false, code: "unknown-op" });
+    // The broker reach answers (here an unreachable endpoint: a failed reach, never a crash).
+    expect(await ask({ op: "broker", endpoint: "127.0.0.1:1", id: "probe-check" })).toMatchObject({ ok: false, status: 0 });
     child.stdin.write(JSON.stringify({ op: "exit" }) + "\n");
     child.stdin.end();
     expect(await child.exited).toBe(0);

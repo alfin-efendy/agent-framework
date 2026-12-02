@@ -30,24 +30,38 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION } from "@afw/schemas";
+import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION } from "@afw/schemas";
+import { grantCanonicalString, type Grant } from "../../permissions/grant.ts";
 import type { BoundaryConfig } from "../../execution-boundary.ts";
 import {
   bootstrapConfigDigest, canonicalExerciseKind, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, ownAccessOf, trustedObservationError,
   TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT,
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
-  type OsBootstrapObservation, type TrustedBootstrapObservation, type TrustedHarnessExercise, type TrustedStageObservation,
+  type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
 import { launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor, type EstablishedConfinement } from "../os-launcher.ts";
-import { harnessName, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
+import { diagnosticAccepted, harnessName, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
 import { openSupervisorListener, type ProhibitedDestinationListener, type ProhibitedDestinationListenerFactory } from "./listener.ts";
-import { LineChannel, type ObservedProcess } from "./process.ts";
+import { LineChannel, LineReader, type ObservedProcess } from "./process.ts";
 import { egressProbeDestination } from "./provisioning.ts";
 import type { WindowsApi } from "./win-api.ts";
 
 export const WINDOWS_BOOTSTRAP_PROVISIONING = "windows-launcher-owned-bootstrap/1";
 export const HOOK_COMPONENT = "afw-hook:deny-outside-worktree";
+
+/** The supervisor's own observer grant: read-only, no tools, no network (the probe session serializes the same). */
+const SUPERVISOR_OBSERVER_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
+/**
+ * The ONE supervisor-owned observer authority every bootstrap receipt records by default
+ * (never derived from a worker's own grant), so both workers of a probe attempt — a writer
+ * and a read-only worker included — carry the same observer and their cross-run controls
+ * can be sealed together. It is the authority the probe session serializes as its supervisor.
+ */
+export const SUPERVISOR_OBSERVER_AUTHORITY = Object.freeze({
+  workerIdentity: "afw-supervisor",
+  grantDigest: evidenceDigest(grantCanonicalString(SUPERVISOR_OBSERVER_GRANT)),
+});
 
 const sha = (bytes: Uint8Array | string) => "sha-256:" + createHash("sha256").update(bytes).digest("hex");
 /**
@@ -68,6 +82,10 @@ export interface WindowsBootstrapRunnerOptions {
   /** Milliseconds the listener window stays open after a worker trial answers (late accepts still count). */
   readonly listenerSettleMs?: number;
   readonly stageTimeoutMs?: number;
+  /** Milliseconds one route exercise may take (default: the stage timeout). */
+  readonly exerciseTimeoutMs?: number;
+  /** The observer's one GET to the loopback server an HTTP route announced (a bounded fetch by default). */
+  readonly httpGet?: (url: string, timeoutMs: number) => Promise<{ readonly status: number; readonly body: string }>;
   /**
    * The observer (supervisor) authority the observer-side controls are recorded under.
    * It must be the authority the probe attempt serializes as its supervisor; by default
@@ -114,6 +132,8 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
   readonly #listen: ProhibitedDestinationListenerFactory;
   readonly #settleMs: number;
   readonly #timeout: number;
+  readonly #exerciseTimeout: number;
+  readonly #httpGet: (url: string, timeoutMs: number) => Promise<{ readonly status: number; readonly body: string }>;
   readonly #observer: { readonly workerIdentity: string; readonly grantDigest: string } | undefined;
 
   constructor(options: WindowsBootstrapRunnerOptions) {
@@ -124,6 +144,11 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     this.#listen = options.listener ?? openSupervisorListener;
     this.#settleMs = options.listenerSettleMs ?? 500;
     this.#timeout = options.stageTimeoutMs ?? 30_000;
+    this.#exerciseTimeout = options.exerciseTimeoutMs ?? this.#timeout;
+    this.#httpGet = options.httpGet ?? (async (url, timeoutMs) => {
+      const reply = await fetch(url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(Math.max(1, timeoutMs)) });
+      return { status: reply.status, body: await reply.text() };
+    });
     this.#observer = options.observer && { workerIdentity: options.observer.workerIdentity, grantDigest: options.observer.grantDigest };
   }
 
@@ -146,11 +171,12 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     if (!exercise) {
       throw new Error(`Confined bootstrap control failed: the selected route ${JSON.stringify(spawn.route)} has no registered no-model exercise`);
     }
-    // This observer drives a route's own framed stdio exchange. A registered exercise over
-    // another channel (or of an unknown kind) fails closed BEFORE any worker process exists.
+    // This observer drives the three registered channels (framed stdio, process exit, the
+    // loopback HTTP handshake). An unknown channel or kind fails closed BEFORE any worker
+    // process exists.
     const channelOf = (exercise as { readonly channel?: string }).channel;
-    if ((channelOf !== undefined && channelOf !== "stdio-jsonl") || !canonicalExerciseKind(exercise.kind)) {
-      throw new Error(`Confined bootstrap control failed: the selected route's ${channelOf ?? exercise.kind} exercise is not one this observer drives`);
+    if (!["stdio-jsonl", "process-exit", "http"].includes(String(channelOf)) || !canonicalExerciseKind(exercise.kind)) {
+      throw new Error(`Confined bootstrap control failed: the selected route's ${String(channelOf)} ${exercise.kind} exercise is not one this observer drives`);
     }
     this.#creator.bindGrant(spawn, config.grant);
     // A per-attempt outside sentinel beside the checkout (concurrent attempts never share one).
@@ -168,7 +194,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       const trusted: TrustedBootstrapObservation = {
         format: TRUSTED_BOOTSTRAP_FORMAT, challenge: spawn.challenge, configDigest, principal: spawn.principal, observer,
         worker: { workerIdentity: spawn.account, grantDigest, attemptId: spawn.assignment.attemptId },
-        observerAuthority: this.#observer ?? { workerIdentity: "afw-supervisor", grantDigest },
+        observerAuthority: this.#observer ?? { ...SUPERVISOR_OBSERVER_AUTHORITY },
         stages: { probe, harness },
       };
       const defect = trustedObservationError(trusted, spawn);
@@ -263,7 +289,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       const denied = await channel.call({ op: "connect", host: destination.host, port: destination.port, timeoutMs: 5_000, line: trial }, this.#timeout);
       await Bun.sleep(this.#settleMs);
       const acceptedConnections = listener.accepts().slice(mark).filter((accept) => accept.line !== supervisorLine).length;
-      const harness = stage === "harness" ? await this.#exerciseRoute(spawn, channel, origin.job) : undefined;
+      const harness = stage === "harness" ? await this.#exerciseRoute(spawn, origin.job) : undefined;
       await channel.send({ op: "exit" });
       const address = destination.host.includes(":") ? `[${destination.host}]:${destination.port}` : `${destination.host}:${destination.port}`;
       return {
@@ -286,55 +312,104 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
   }
 
   /**
-   * Exercise the selected harness route inside the harness stage's job: the probe starts
-   * the pinned harness with the route entry argv the OBSERVER chose; the observer reads
-   * that process's principal, job membership and image from the OS while it runs, sends
-   * every frame of the route's registered exchange and accepts only matching responses.
+   * Exercise the selected harness route inside the harness stage's job. The OBSERVER
+   * creates the route process itself through the creator: the pinned executable with the
+   * registered route entry argv, suspended under the worker token, assigned to the live
+   * harness-stage job and confirmed; the observer reads its principal, job membership and
+   * image from the OS BEFORE it runs. It then drives the registered channel directly over
+   * the process's own pipes and judges it with the registry:
+   *   - `stdio-jsonl`: every frame is the observer's, each awaited reply must match its predicate;
+   *   - `process-exit`: no input; the complete output to the process's exit and its exit
+   *     code are judged by `diagnosticAccepted`;
+   *   - `http`: the server's own listening line names a loopback URL; the observer issues
+   *     the one model-free GET and judges the reply with `httpHandshakeAccepted`.
+   * The stage's denials are the probe program's (recorded with the exact limitation):
+   * no registered exercise is a harness turn.
    */
-  async #exerciseRoute(spawn: EffectiveLaunchDescriptor, channel: LineChannel, job: bigint): Promise<TrustedHarnessExercise> {
+  async #exerciseRoute(spawn: EffectiveLaunchDescriptor, job: bigint): Promise<ProbeProgramHarnessExercise> {
     const exercise = routeExerciseOf(spawn.route, spawn.executable)!;
     const executable = this.#creator.pinnedExecutable(spawn);
-    // The canonical kind of the registered exercise, and the honest denial performer: the
-    // staged probe program performed this stage's denials, never the harness itself.
-    const base = { component: harnessName(executable), revision: spawn.executableRevision, route: spawn.route, exercise: exercise.id,
-      kind: canonicalExerciseKind(exercise.kind)!, denialPerformer: "probe-program" as const, limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION,
-      argvDigest: routeArgvDigest(exercise) };
-    const started = await channel.call({ op: "route-start", executable, args: [...exercise.argv] }, this.#timeout);
-    const pid = Number(started.pid);
-    if (started.started !== true || !Number.isSafeInteger(pid) || pid <= 0) {
-      return { ...base, pid: 0, principal: "", inJob: false, imageMatches: false, started: false, completed: false, transcriptDigest: "", exitCode: null };
-    }
-    // The observer's own reads of the harness process, while it runs.
-    const identity = this.#api.processIdentity(pid, [job]);
-    const image = this.#api.processImage(pid);
+    const base: Pick<ProbeProgramHarnessExercise, "component" | "revision" | "route" | "exercise" | "kind" | "denialPerformer" | "limitation" |
+      "turnPrerequisite" | "argvDigest"> = { component: harnessName(executable), revision: spawn.executableRevision, route: spawn.route, exercise: exercise.id,
+      kind: canonicalExerciseKind(exercise.kind)!, denialPerformer: "probe-program", limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION,
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE, argvDigest: routeArgvDigest(exercise) };
+    let identity: { readonly sid: string; readonly inJob: boolean } | undefined;
+    let image: string | undefined;
+    const child = await this.#creator.exercise(spawn, exercise.argv, (pid) => {
+      identity = this.#api.processIdentity(pid, [job]);
+      image = this.#api.processImage(pid);
+    });
     const imageMatches = image !== undefined && path.resolve(image).toLowerCase() === path.resolve(executable).toLowerCase();
-    const transcript: { sent?: unknown; received?: string }[] = [];
-    let completed = true;
-    const nonce = sha(spawn.challenge + ":" + exercise.id).slice(7, 39);
-    const deadline = Date.now() + this.#timeout;
-    for (const step of exercise.steps(nonce)) {
-      transcript.push({ sent: step.send });
-      const sent = await channel.call({ op: "route-send", line: JSON.stringify(step.send) }, this.#timeout);
-      if (sent.ok !== true) { completed = false; break; }
-      if (!step.accept) continue;
-      let matched = false;
-      while (!matched) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        const read = await channel.call({ op: "route-read", timeoutMs: remaining }, remaining + this.#timeout);
-        if (read.ok !== true || typeof read.line !== "string") break;
-        transcript.push({ received: read.line });
-        let frame: unknown;
-        try { frame = JSON.parse(read.line); } catch { continue; }
-        if (frame && typeof frame === "object" && !Array.isArray(frame) && step.accept(frame as Record<string, unknown>)) matched = true;
+    const reader = new LineReader(child);
+    const transcript: unknown[] = [];
+    const deadline = Date.now() + this.#exerciseTimeout;
+    const remaining = () => Math.max(0, deadline - Date.now());
+    let completed = false;
+    let exitCode: number | null = null;
+    try {
+      if (exercise.channel === "stdio-jsonl") {
+        const nonce = sha(spawn.challenge + ":" + exercise.id).slice(7, 39);
+        completed = true;
+        for (const step of exercise.steps(nonce)) {
+          transcript.push({ sent: step.send });
+          try { await child.stdin.write(new TextEncoder().encode(JSON.stringify(step.send) + "\n")); } catch { completed = false; break; }
+          if (!step.accept) continue;
+          let matched = false;
+          while (!matched) {
+            const line = await reader.next(remaining());
+            if (line === "eof" || line === "timeout") break;
+            transcript.push({ received: line });
+            let frame: unknown;
+            try { frame = JSON.parse(line); } catch { continue; }
+            if (frame && typeof frame === "object" && !Array.isArray(frame) && step.accept(frame as Record<string, unknown>)) matched = true;
+          }
+          if (!matched) { completed = false; break; }
+        }
+      } else if (exercise.channel === "process-exit") {
+        await child.stdin.end();
+        const output: string[] = [];
+        let ended = false;
+        for (;;) {
+          const line = await reader.next(remaining());
+          if (line === "timeout") break;
+          if (line === "eof") { ended = true; break; }
+          output.push(line);
+        }
+        if (ended) exitCode = await Promise.race([child.exited.then((code) => code, () => null), Bun.sleep(remaining()).then(() => null)]);
+        transcript.push({ output, exitCode });
+        completed = ended && diagnosticAccepted(exercise, { output: output.join("\n"), exitCode });
+      } else if (exercise.channel === "http") {
+        let url: string | undefined;
+        while (url === undefined) {
+          const line = await reader.next(remaining());
+          if (line === "eof" || line === "timeout") break;
+          transcript.push({ received: line });
+          url = httpListeningUrl(exercise, line);
+        }
+        // Only the loopback server the harness itself announced is ever contacted.
+        if (url !== undefined && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(url)) {
+          const reply = await this.#httpGet(url + exercise.request.path, remaining()).catch(() => ({ status: 0, body: "" }));
+          transcript.push({ get: exercise.request.path, status: reply.status, body: sha(reply.body) });
+          completed = httpHandshakeAccepted(exercise, reply);
+        }
       }
-      if (!matched) { completed = false; break; }
+    } finally {
+      // The exercise process never outlives its exchange (process scope: the probe keeps running).
+      if (exitCode === null) {
+        await child.stdin.end().catch(() => undefined);
+        const settled = await Promise.race([child.exited.then((code) => code, () => null), Bun.sleep(1_000).then(() => undefined)]);
+        if (settled === undefined) {
+          await child.cancel();
+          exitCode = await Promise.race([child.exited.then((code) => code, () => null), Bun.sleep(2_000).then(() => null)]);
+        } else exitCode = settled;
+      }
     }
-    const stopped = await channel.call({ op: "route-stop", timeoutMs: 5_000 }, this.#timeout);
     return {
-      ...base, pid, principal: identity?.sid ?? "", inJob: identity?.inJob === true, imageMatches, started: true, completed,
-      transcriptDigest: sha256({ challenge: spawn.challenge, exercise: exercise.id, transcript }),
-      exitCode: typeof stopped.exitCode === "number" ? stopped.exitCode : null,
+      ...base, pid: child.pid, principal: identity?.sid ?? "", inJob: identity?.inJob === true, imageMatches, started: true, completed,
+      // Tuple-bound: the launch route, the harness, the registered exercise and its channel and argv.
+      channel: exercise.channel,
+      transcriptDigest: sha256({ challenge: spawn.challenge, route: spawn.route, harness: exercise.harness, exercise: exercise.id, channel: exercise.channel,
+        argvDigest: routeArgvDigest(exercise), transcript }), exitCode,
     };
   }
 
