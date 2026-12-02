@@ -302,6 +302,23 @@ this section and a later section follows this section and raises the conflict.
    snapshot — routed to the units' owners, with the three contract items (exact action
    multiplicity, one independent revision-bound provisioning snapshot in the trusted gate inputs,
    the OS-only legs) as contract round 9.
+   A third binding decision closes the harness-stage question: an exercised GATE-2 report whose
+   harness stage records probe-program denials with the exact limitation is **valid and
+   exercised**, with its executionBoundary dimension at the **weaker** value; the stronger value
+   needs harness-worker denials performed in a witnessed harness turn; the GATE-3 real legs that
+   depend on harness-worker confinement derive the exact prerequisite `probe.harness-turn` and
+   require the stronger value and live-spend consent for a pass — so a candidate whose probes carry
+   only probe-program denials finalizes with exit 3, never 0, while the offline GATE-2 rehearsal and
+   an honest limited GATE-2 pass stay possible (contract round 10). Because contract rounds 4–10
+   were produced by the reviewing family itself, the independent check of rounds 9–10 is run by the
+   other family (an Anthropic read-only cross-check beside the OpenAI re-review); it found that the
+   two OS-only legs still accepted stale, control-less issuances and that the harness-turn launcher
+   path skipped the launcher's own checks — contract round 11 — before the chain is pushed. The
+   Round-B runtime units (W6-XMV-B, W6-WIRE-B/C, W6-OSB-B, W6-EMIT-B) received their own cross-family
+   review, whose findings (one shared supervisor-owned observer authority for the mixed-grant pair;
+   the full issued assignment compared before any driver dispatch; the terminal-only ACP model; a
+   stranded lease on a second-checkout failure; route key, mode and version validated before
+   provisioning) go back to their owners before Round C.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
