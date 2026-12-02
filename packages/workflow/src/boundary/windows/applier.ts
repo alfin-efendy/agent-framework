@@ -31,7 +31,7 @@
 //
 // It never reads or stores a credential. Errors name the failed step, never a path.
 
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { evidenceDigest, ownerRunStoreGrantDigest, type RunStoreRights } from "@afw/schemas";
@@ -93,22 +93,45 @@ const strictlyInside = (root: string, candidate: string) => {
 };
 const insideOrSame = (root: string, candidate: string) => path.resolve(root) === path.resolve(candidate) || strictlyInside(root, candidate);
 
-/** The shared git common directory of a checkout (undefined when the checkout is not a git worktree). */
+/**
+ * A git administrative reference that names a LOCAL path: on Windows neither rooted without a
+ * drive (`\\...` UNC, `\\.\\` device or pipe, `\\?\\` namespace, `/...`) nor a drive-relative
+ * `X:name`; never a NUL. Anything else is refused before it is touched.
+ */
+export function localGitReference(reference: string): boolean {
+  if (!reference || reference.includes("\0")) return false;
+  if (process.platform !== "win32") return true;
+  return !/^[\\/]/.test(reference) && (!/^[a-z]:/i.test(reference) || /^[a-z]:[\\/]/i.test(reference));
+}
+
+/**
+ * The shared git common directory of a checkout (undefined when the checkout is not a git
+ * worktree). The marker, the administrative directory and its `commondir` file are each
+ * inspected without following a link, and every reference must be a local path
+ * (`localGitReference`): a gitfile naming a pipe, a share or a device is refused before
+ * anything it names is opened (fail closed).
+ */
 export function gitCommonDirOf(checkout: string): string | undefined {
   const marker = path.join(checkout, ".git");
-  let stat;
-  try { stat = statSync(marker); } catch { return undefined; }
+  const stat = lstatSync(marker, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (stat.isSymbolicLink()) throw new Error("The checkout's git marker is a link");
   if (stat.isDirectory()) return marker;
+  if (!stat.isFile()) throw new Error("The checkout's git marker is not a regular file");
   const text = readFileSync(marker, "utf8");
   const match = /^gitdir:\s*(.+?)\s*$/m.exec(text);
   if (!match) return undefined;
+  if (!localGitReference(match[1]!)) throw new Error("The checkout's git reference is not a local path");
   const gitdir = path.resolve(checkout, match[1]!);
-  try {
-    const common = readFileSync(path.join(gitdir, "commondir"), "utf8").trim();
-    return path.resolve(gitdir, common);
-  } catch {
-    return gitdir;
-  }
+  const admin = lstatSync(gitdir, { throwIfNoEntry: false });
+  if (!admin || admin.isSymbolicLink() || !admin.isDirectory()) throw new Error("The checkout's git administrative directory is not a local directory");
+  const pointer = path.join(gitdir, "commondir");
+  const common = lstatSync(pointer, { throwIfNoEntry: false });
+  if (!common) return gitdir;
+  if (common.isSymbolicLink() || !common.isFile()) throw new Error("The checkout's commondir pointer is not a regular file");
+  const reference = readFileSync(pointer, "utf8").trim();
+  if (!localGitReference(reference)) throw new Error("The checkout's git common reference is not a local path");
+  return path.resolve(gitdir, reference);
 }
 
 export class WindowsConfinementApplier implements ConfinementApplier {
@@ -138,7 +161,8 @@ export class WindowsConfinementApplier implements ConfinementApplier {
     for (const target of targets) mkdirSync(target, { recursive: true });
     const common = gitCommonDirOf(checkout);
     if (common !== undefined) {
-      if (!existsSync(common)) throw new Error("The checkout's shared git common directory is missing");
+      const found = lstatSync(common, { throwIfNoEntry: false });
+      if (!found || found.isSymbolicLink() || !found.isDirectory()) throw new Error("The checkout's shared git common directory is missing");
       targets.push(common);
     }
     return targets;

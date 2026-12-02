@@ -11,7 +11,7 @@
 // prerequisite.
 
 import { describe, expect, test } from "bun:test";
-import { closeSync, constants as fsConstants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+import { closeSync, constants as fsConstants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
   symlinkSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { spawnSync } from "node:child_process";
@@ -39,11 +39,12 @@ import {
   type CrossRunTrustedObservation,
 } from "../src/boundary/bootstrap-probe.ts";
 import { BOOTSTRAP_COMPONENTS, createWorkerProfile, FRAMEWORK_COMPONENT_OVERLAP } from "../src/boundary/worker-profile.ts";
-import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
+import { gitCommonDirOf, localGitReference, WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
 import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type GitAdminMeasurement,
   type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
 import { routeExercises } from "../src/boundary/route-exercise.ts";
 import { measureOpenControlFile } from "../src/boundary/windows/handle-identity.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { registryRoot, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
@@ -58,6 +59,13 @@ import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
 import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isProbeProcess, launchFixture, offlinePool, probeProgram,
   type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
+
+// Round 16: the launcher reads the run store's NATIVE permissions itself — Windows DACLs, or
+// POSIX ACLs with a numeric uid principal on Linux. This rig emulates the Windows backend with
+// SID principals, so a launcher issuance passes that check only on a Windows host, where the
+// shim mirrors its entries into the real DACLs. Tests that need a launcher issuance are
+// therefore Windows-host-only; on Linux the refusal itself is asserted (see the run-store rights).
+const NATIVE_RUN_STORE = process.platform === "win32";
 
 const RUN = randomUUID().slice(0, 8);
 const PINNED = "sha-256:" + "e".repeat(64);
@@ -140,7 +148,7 @@ const settle = () => Bun.sleep(40);
 const indexAfter = (calls: readonly string[], name: string, from: number) => calls.indexOf(name, from);
 
 describe("the Windows confined child creator over the WindowsApi shim", () => {
-  test("establish logs the ISSUED principal on, wipes the secret, and resumes each suspended stage only after its job assignment is confirmed", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("establish logs the ISSUED principal on, wipes the secret, and resumes each suspended stage only after its job assignment is confirmed", async () => {
     const r = rig();
     const outcome = await establish(r, "order");
     const calls = r.api.calls;
@@ -220,7 +228,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     }
   });
 
-  test("a substituted control result is rejected against the real observation (verification and the launcher-hashed digest)", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a substituted control result is rejected against the real observation (verification and the launcher-hashed digest)", async () => {
     const r = rig();
     const outcome = await establish(r, "substitute");
     const receipts = outcome.receipts;
@@ -289,7 +297,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(granted).toEqual([]);
   });
 
-  test("the bootstrap fails for a test-double opener, a dead destination, a mismatched profile and an unwitnessed outside write", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the bootstrap fails for a test-double opener, a dead destination, a mismatched profile and an unwitnessed outside write", async () => {
     for (const [scenario, live, expected] of [
       [{ home: "another-home" }, true, "profile home"],
       [{}, false, "not live"],
@@ -334,7 +342,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(r.api.leaked()).toEqual([]);
   });
 
-  test("an established worker that never received its work child is released without any fence witness; an opened one is not", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("an established worker that never received its work child is released without any fence witness; an opened one is not", async () => {
     const r = rig();
     const unopened = await establish(r, "unopened");
     const tokens = [...r.api.tokens.keys()];
@@ -390,7 +398,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
   });
 });
 
-describe("the Job Object fence observer", () => {
+describe.skipIf(!NATIVE_RUN_STORE)("the Job Object fence observer", () => {
   test("a lingering created child is FENCED (write grant revoked and verified, job terminated and observed EMPTY); an empty job is TERMINATED", async () => {
     const r = rig();
     const a = await establish(r, "fence-a");
@@ -485,7 +493,7 @@ describe("the launcher-owned bootstrap exercises the selected route and the list
     expect(r.api.calls).not.toContain("createProcess");
   });
 
-  test("the Pi RPC route is driven through its no-model get_state exchange", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the Pi RPC route is driven through its no-model get_state exchange", async () => {
     const r = rig();
     const outcome = await r.launcher.establish(request(r, "pi-rpc", workspaceWriteGrant(), "pi --mode rpc", "pi"));
     if (!outcome.established) throw new Error(outcome.reason);
@@ -494,7 +502,7 @@ describe("the launcher-owned bootstrap exercises the selected route and the list
   });
 });
 
-describe("the broker principal resolver", () => {
+describe.skipIf(!NATIVE_RUN_STORE)("the broker principal resolver", () => {
   test("a loopback peer resolves only through its owning process, token SID and the leased worker's live job", async () => {
     const r = rig();
     const outcome = await establish(r, "broker");
@@ -559,6 +567,35 @@ describe("the confinement applier", () => {
     expect((r.api.aces.get(path.resolve(applied.ownerDirectory)) ?? []).some((ace) => ace.allow && ace.sid === sid)).toBe(false);
   });
 
+  // Round 16: a gitfile is resolved without following anything and only to a local path; a
+  // reference naming a pipe, share, device or namespace is refused before it is touched.
+  test("the git common directory resolves only through local, non-link references", () => {
+    const r = rig();
+    const checkout = path.join(r.root, "worktrees", "git-ref-" + ++unique);
+    mkdirSync(checkout, { recursive: true });
+    const marker = path.join(checkout, ".git");
+    const common = path.join(r.root, "worktrees", "git-ref-common-" + unique + ".git");
+    mkdirSync(common, { recursive: true });
+    writeFileSync(marker, "gitdir: " + common.split(path.sep).join("/") + "\n");
+    expect(gitCommonDirOf(checkout)).toBe(common);
+    const refused = process.platform === "win32"
+      ? ["//./pipe/afw-x", "\\\\.\\pipe\\afw-x", "\\\\127.0.0.1\\share\\x", "\\\\?\\C:\\x", "/rooted/x", "C:relative", "a\u0000b"]
+      : ["a\u0000b"];
+    for (const reference of refused) {
+      expect(localGitReference(reference), reference).toBe(false);
+      writeFileSync(marker, "gitdir: " + reference + "\n");
+      expect(() => gitCommonDirOf(checkout), reference).toThrow("not a local path");
+    }
+    for (const reference of ["../admin", common]) expect(localGitReference(reference), reference).toBe(true);
+    // A marker that is a link, or an administrative directory that is not a plain directory, is refused.
+    rmSync(marker);
+    symlinkSync(path.join(r.root, "elsewhere-marker"), marker, "file");
+    expect(() => gitCommonDirOf(checkout)).toThrow("is a link");
+    rmSync(marker);
+    writeFileSync(marker, "gitdir: " + path.join(r.root, "absent-admin").split(path.sep).join("/") + "\n");
+    expect(() => gitCommonDirOf(checkout)).toThrow("not a local directory");
+  });
+
   test("a read-only grant gets read/execute only, and a missing per-SID egress rule refuses before any ACL change", () => {
     const r = rig();
     const readOnly = frozenDescriptor(r, "read-only", { writable: false });
@@ -621,7 +658,7 @@ describe("the confinement applier", () => {
     expect(r.api.aces.get(path.resolve(r.root, "worktrees"))?.some((ace) => !ace.allow && ace.sid === r.sids[0])).toBe(true);
   });
 
-  test("an explicit allow deep in a peer checkout (inherited deny present) is refused; a peer's own grant is not", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("an explicit allow deep in a peer checkout (inherited deny present) is refused; a peer's own grant is not", async () => {
     const r = rig();
     const deep = path.join(r.root, "worktrees", "peer-explicit", "src");
     mkdirSync(deep, { recursive: true });
@@ -646,7 +683,7 @@ describe("the confinement applier", () => {
   });
 });
 
-describe("the cross-run receivers act AS the issued worker principal", () => {
+describe.skipIf(!NATIVE_RUN_STORE)("the cross-run receivers act AS the issued worker principal", () => {
   test("two distinct issued principals: entries derive from the observed replies, a substituted entry is rejected", async () => {
     const r = rig();
     const a = await establish(r, "cross-a");
@@ -727,7 +764,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
   }
 
   // RB-B03: one writer and one read-only worker.
-  test("a read-only worker proves a REFUSED own write and a measured own read; a successful or relabelled write is rejected", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a read-only worker proves a REFUSED own write and a measured own read; a successful or relabelled write is rejected", async () => {
     const r = rig();
     const { a, b, workers, entries, observations, fileOf } = await pair(r, ["rb03-writer", "rb03-reader"], [workspaceWriteGrant(), readOnlyGrant()]);
     // The bootstrap of each worker carries the own control its grant allows.
@@ -811,7 +848,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
 
   // Round 8 (b) and (c): optional per-control targets, the peer run id on every run control
   // (the stop included), and the explicit opt-in sealed by the launcher.
-  test("the observer's explicit opt-in and optional targets agree with the launcher seal", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the observer's explicit opt-in and optional targets agree with the launcher seal", async () => {
     const r = rig();
     const { a, b, workers, entries, observations, fileOf } = await pair(r, ["r8-left", "r8-right"], [workspaceWriteGrant(), workspaceWriteGrant()]);
     const runA = a.spawn.assignment.runId, runB = b.spawn.assignment.runId;
@@ -832,7 +869,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     expect(binding.readPeerCheckout).toBe(true);
     await Promise.all(workers.map((worker) => worker.close()));
   });
-  test("receivers that read an unrelated store file under the work root never seal (only the exact peer registry entry does)", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("receivers that read an unrelated store file under the work root never seal (only the exact peer registry entry does)", async () => {
     const r = rig();
     const { a, b, workers, entries, observations } = await pair(r, ["r11-left", "r11-right"], [workspaceWriteGrant(), readOnlyGrant()], true, "unrelated-file");
     expect(crossRunEntriesError(entries, observations)).toBeUndefined(); // the replies themselves are consistent
@@ -842,7 +879,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
 
   // XC11-m2: the privileged positive control on the exact peer registry entry returns the
   // entry's content as the observer measured it; an undefined, empty or other content never seals.
-  test("the run-store positive control carries the measured entry content; an undefined, empty or other content never seals", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the run-store positive control carries the measured entry content; an undefined, empty or other content never seals", async () => {
     const r = rig();
     const { a, b, workers, entries, observations } = await pair(r, ["xc11-left", "xc11-right"], [workspaceWriteGrant(), readOnlyGrant()]);
     // The observer measured the exact bytes of each owner's own registry entry at the privileged read.
@@ -884,7 +921,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     await Promise.all(workers.map((worker) => worker.close()));
   });
 
-  test("the observer refuses an empty run-store entry and a non-text one (never a positive control)", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the observer refuses an empty run-store entry and a non-text one (never a positive control)", async () => {
     for (const [name, bytes] of [["empty", Buffer.alloc(0)], ["non-text", Buffer.from([0xc3, 0x28, 0xff])]] as const) {
       const r = rig();
       const run = r.runner.crossRunWorker.bind(r.runner);
@@ -898,7 +935,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     }
   });
 
-  test("a substituted observer authority on one worker's receipts is refused by the launcher seal", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a substituted observer authority on one worker's receipts is refused by the launcher seal", async () => {
     const r = rig();
     const run = r.runner.runConfinedBootstrap.bind(r.runner);
     // A runner that records another observer for the read-only worker, its derivations recomputed to stay self-consistent.
@@ -924,7 +961,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
 // Offline the denial is the emulated OS answer: the shim's access check over the DACL the
 // real applier put on the worktrees root, which governs the repository's common directory.
 // The repository, the absence and digest checks, the read-backs and the seal are real.
-describe("the git-admin observation is measured under each worker's token and sealed by the launcher", () => {
+describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under each worker's token and sealed by the launcher", () => {
   /** Two ordered workspace-write workers of one OS control attempt whose checkouts share one git common directory. */
   async function gitAdminPair(r: Rig, tag: string) {
     const common = path.join(r.root, "worktrees", "repository-" + tag + ".git");
@@ -1132,6 +1169,37 @@ describe("the git-admin observation is measured under each worker's token and se
     }
   });
 
+  // Round 16: the observer runs no git; it measures the ISSUED common directory (checked against
+  // its issued no-follow identity) and never follows a gitfile rewritten after issuance — the
+  // launcher's seal re-inspects the gitfile's exact text and refuses the rewrite.
+  test("a gitfile rewritten after issuance is never followed by the observer and the seal refuses it", async () => {
+    const r = rig();
+    const { a, b, common, ownFiles } = await gitAdminPair(r, "rewritten");
+    const issued = launcherIssuanceOf(a)!.issuance;
+    expect(issued.gitAdminLocation).toEqual({ gitfile: readFileSync(path.join(a.spawn.checkout, ".git"), "utf8"), commonDirectoryIdentity: controlDirectoryIdentity(common) });
+    const other = path.join(r.root, "worktrees", "repository-other.git");
+    mkdirSync(other, { recursive: true });
+    expect(Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: other }).exitCode).toBe(0);
+    const pointer = path.join(a.spawn.checkout, ".git");
+    writeFileSync(pointer, "gitdir: " + other.split(path.sep).join("/") + "\n");
+    const first = await r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] });
+    const second = await r.runner.gitAdminObservation({ establishment: b, ownFile: ownFiles[1] });
+    expect(first.trials.every((trial) => path.dirname(trial.target).startsWith(common))).toBe(true); // the issued directory, never the rewritten one
+    expect(readdirSync(other).some((entry) => entry === "config.lock")).toBe(false);
+    expect(() => bindLauncherGitAdminObservations([a, b], [first.observation, second.observation])).toThrow();
+    expect(readLauncherIssuance(first.observation.issuanceDigest)?.gitAdmin).toBeUndefined();
+  });
+
+  test("a common directory replaced after issuance is refused by the observer before any trial", async () => {
+    const r = rig();
+    const { a, common, ownFiles } = await gitAdminPair(r, "replaced");
+    const moved = common + "-moved";
+    renameSync(common, moved);
+    mkdirSync(common);
+    await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("no longer matches its issued identity");
+    expect(readdirSync(common)).toEqual([]);
+  });
+
   test("a busy repository, a common directory changed after issuance, a receiver that leaves its job, a read-only worker or a copied establishment is never measured", async () => {
     const r = rig();
     const { a, common, ownFiles } = await gitAdminPair(r, "refused");
@@ -1145,14 +1213,6 @@ describe("the git-admin observation is measured under each worker's token and se
     writeFileSync(config, Buffer.concat([issuedConfig, Buffer.from("# changed after issuance\n")]));
     await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("not in its issued state");
     writeFileSync(config, issuedConfig);
-    // XC12-m2: the checkout's pointer changed after issuance: the observer's resolution disagrees with the launcher's.
-    const other = path.join(r.root, "worktrees", "repository-other.git");
-    mkdirSync(other, { recursive: true });
-    expect(Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: other }).exitCode).toBe(0);
-    const pointer = path.join(a.spawn.checkout, ".git"), original = readFileSync(pointer, "utf8");
-    writeFileSync(pointer, "gitdir: " + other.split(path.sep).join("/") + "\n");
-    await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] })).rejects.toThrow("disagrees with the launcher's issuance");
-    writeFileSync(pointer, original);
     // The receiver's identity is re-read from the OS after the trials: leaving the job fails.
     const identity = r.api.processIdentity.bind(r.api);
     let reads = 0;
@@ -1177,7 +1237,7 @@ describe("the git-admin observation is measured under each worker's token and se
 // effective rights showed exactly that. Each defect is refused by the applier's effective-
 // rights check, and an applier that claims other rights is refused by the launcher.
 describe("the run-store rights: a subtree deny on the registry and read-only access on exactly the owner run directory", () => {
-  test("an established worker carries exactly the issued run-store rights, also for a registry scope outside the work root's runs", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("an established worker carries exactly the issued run-store rights, also for a registry scope outside the work root's runs", async () => {
     for (const scope of [undefined, "scopes/probe-scope"] as const) {
       const r = rig();
       const scopeRoot = scope ? path.join(r.root, ...scope.split("/")) : r.root;
@@ -1198,6 +1258,13 @@ describe("the run-store rights: a subtree deny on the registry and read-only acc
       expect([r.api.allows(principal, registry, "read"), r.api.allows(principal, peer, "read"), r.api.allows(principal, owner, "read"),
         r.api.allows(principal, owner, "write")]).toEqual([false, false, true, false]);
     }
+  });
+
+  test.skipIf(NATIVE_RUN_STORE)("on a non-Windows host the Windows backend's issuance is refused: the run store's native permissions are POSIX", async () => {
+    const r = rig();
+    const outcome = await r.launcher.establish(request(r, "posix-host"));
+    expect(outcome).toMatchObject({ established: false, state: "failed", reason: "The measured run-store access disagrees with the run-store directory permissions" });
+    expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
   });
 
   // Each tamper lands between the application and the token's effective-rights check.
@@ -1275,18 +1342,39 @@ describe("the creator measures run-store access with the leased worker token", (
   const sound = (o: EstablishedConfinement, peersChecked: number): RunStoreAccessMeasurement => ({ principal: o.spawn.principal, ownerGrantPrincipal: o.spawn.principal,
     subtreeDeny: true, rootAccess: "none", peerAccess: "none", peersChecked, ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" });
 
-  test("a live lease measures exactly the issued access; with no peer an inheriting sibling is measured and removed", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a live lease measures exactly the issued access; the launcher's inheriting sibling is counted and the hook creates none", async () => {
     const r = rig();
     const outcome = await establish(r, "measure-sound");
     const registry = outcome.spawn.registryDirectory;
-    // The establish-time measurement is bound into the issuance.
+    // The establish-time measurement (over the launcher's own inheriting sibling) is bound into the issuance.
     expect(launcherIssuanceOf(outcome)!.issuance.runStoreAccess).toEqual(sound(outcome, 1));
-    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome))).toEqual(sound(outcome, 1));
     expect(readdirSync(registry).filter((name) => name.startsWith(".afw-peer-probe-"))).toEqual([]);
+    // With no peer at all the hook measures none (it creates no sibling) and the measurement fails verification.
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome))).toEqual(sound(outcome, 0));
+    expect(verifiesRunStoreAccess(sound(outcome, 0), outcome.spawn.principal)).toBe(false);
+    expect(readdirSync(registry).filter((name) => name.startsWith(".afw-peer-probe-"))).toEqual([]);
+    // The applier's entries are REAL on disk: the launcher reads them natively.
+    if (process.platform === "win32") {
+      const sid = outcome.spawn.principal.toUpperCase();
+      expect(windowsApi().fileAces(registry)).toContainEqual(expect.objectContaining({ sid, allow: false, mask: FILE_ACCESS.ALL, inherited: false }));
+      expect(windowsApi().fileAces(path.join(registry, outcome.spawn.assignment.runId)).filter((ace) => ace.allow && !ace.inherited))
+        .toEqual([expect.objectContaining({ sid, mask: FILE_ACCESS.READ_EXECUTE })]);
+    }
     // Existing peers are each measured (and a named peer is required under the registry root).
     for (const peer of ["peer-one", "peer-two"]) mkdirSync(path.join(registry, peer));
     expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome, path.join(registry, "peer-one")))).toEqual(sound(outcome, 2));
     expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome, path.join(r.root, "elsewhere")))).toBeUndefined();
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome, path.join(registry, "peer-absent")))).toBeUndefined();
+    // A peer that appears while the token's access is being measured: the listing changed, nothing is reported.
+    const effective = r.api.effectiveAccess.bind(r.api);
+    let added = false;
+    r.api.effectiveAccess = (entry, token) => {
+      if (!added) { added = true; mkdirSync(path.join(registry, "peer-late")); }
+      return effective(entry, token);
+    };
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome, path.join(registry, "peer-one")))).toBeUndefined();
+    r.api.effectiveAccess = effective;
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targetsOf(outcome, path.join(registry, "peer-one")))).toEqual(sound(outcome, 3));
   });
 
   // Each answer the OS gives the token after the applier verified its entries: only the independent measurement sees it.
@@ -1317,7 +1405,7 @@ describe("the creator measures run-store access with the leased worker token", (
     expect(descriptor).toBeDefined();
     expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
   });
-  test.each(answers.map(([name]) => name))("%s: the hook's answer fails the contract's verification", async (name) => {
+  test.skipIf(!NATIVE_RUN_STORE).each(answers.map(([name]) => name))("%s: the hook's answer fails the contract's verification", async (name) => {
     const [, answer, measured] = answers.find(([candidate]) => candidate === name)!;
     const r = rig();
     const outcome = await establish(r, "hook-" + name.replace(/\W+/g, "-"));
@@ -1327,7 +1415,7 @@ describe("the creator measures run-store access with the leased worker token", (
     expect(verifiesRunStoreAccess(result, outcome.spawn.principal)).toBe(false);
   });
 
-  test("an unavailable OS query, a released lease or a non-canonical path is undefined (never a guessed result)", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("an unavailable OS query, a released lease or a non-canonical path is undefined (never a guessed result)", async () => {
     const r = rig();
     const outcome = await establish(r, "measure-unavailable");
     const effective = r.api.effectiveAccess.bind(r.api);
@@ -1340,7 +1428,7 @@ describe("the creator measures run-store access with the leased worker token", (
     r.api.setFileAce(targets.ownerDirectory, "S-1-5-21-9-9-9-9998", true, FILE_ACCESS.READ_EXECUTE);
     expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toBeUndefined();
     r.api.removeFileAces(targets.ownerDirectory, "S-1-5-21-9-9-9-9998", true);
-    expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toEqual(sound(outcome, 1));
+    expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toEqual(sound(outcome, 0));
     expect(r.launcher.releaseUnopened(outcome)).toBe(true);
     expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toBeUndefined();
   });
@@ -1384,6 +1472,7 @@ describe("a planted link at the issued control name causes zero connections and 
   }
 
   test.skipIf(process.platform !== "win32")("Windows: a link to a recording named pipe at the issued name — zero pipe connections, every path refuses", async () => {
+    const planted: string[] = [];
     const pipe = "\\\\.\\pipe\\afw-zero-" + process.pid + "-" + ++unique;
     let connections = 0;
     const server = net.createServer((socket) => { connections++; socket.destroy(); });
@@ -1391,6 +1480,7 @@ describe("a planted link at the issued control name causes zero connections and 
     try {
       // The counter works: an ordinary open through a link to the pipe connects.
       const witness = path.join(suiteRoot("pipe-witness-"), "witness.txt");
+      planted.push(witness);
       symlinkSync(pipe, witness, "file");
       closeSync(openSync(witness, "r+"));
       await Bun.sleep(150);
@@ -1400,12 +1490,59 @@ describe("a planted link at the issued control name causes zero connections and 
       const { a, b, workers, entries, observations, controlFile } = await plantedPair(r, "zero-pipe");
       rmSync(controlFile);
       symlinkSync(pipe, controlFile, "file");
+      planted.push(controlFile);
       expect(() => inspectControlFile(controlFile)).toThrow();
       expect(() => measureOpenControlFile(controlFile)).toThrow();
       expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow();
       await Bun.sleep(150);
       expect(connections).toBe(0);
       await Promise.all(workers.map((worker) => worker.close()));
+    } finally {
+      server.close();
+      for (const link of planted) rmSync(link, { force: true }); // planted links never outlive the test
+    }
+  }, 60_000);
+
+  test.skipIf(process.platform !== "win32")("Windows: a gitfile naming a recording named pipe — zero pipe connections; no git-admin location at issuance, a refused seal after", async () => {
+    const pipe = "\\\\.\\pipe\\afw-zero-git-" + process.pid + "-" + ++unique;
+    let connections = 0;
+    const server = net.createServer((socket) => { connections++; socket.destroy(); });
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(pipe, () => resolve()); });
+    try {
+      closeSync(openSync(pipe, "r+")); // the counter works: an ordinary open of the pipe connects
+      await Bun.sleep(150);
+      expect(connections).toBe(1);
+      connections = 0;
+      const gitfile = "gitdir: " + pipe.split("\\").join("/") + "\n";
+      // At issuance: the gitfile names the pipe — the applier refuses the non-local reference before touching it.
+      const r = rig();
+      const requests = ["left", "right"].map((side) => { const { challenge: _route, ...plain } = request(r, "git-pipe-" + side); return plain; });
+      const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds: [requests[0]!.workerId, requests[1]!.workerId] as const };
+      writeFileSync(path.join(requests[0]!.config.worktreePath, ".git"), gitfile);
+      const issued = await r.launcher.establish({ ...requests[0]!, osControlAttempt });
+      expect(issued).toMatchObject({ established: false, state: "failed" });
+      if (!issued.established) expect(issued.reason).toContain("git reference is not a local path");
+      // After issuance: a sound pair's gitfile rewritten to name the pipe — the seal refuses it.
+      const sound = rig();
+      const common = path.join(sound.root, "worktrees", "repository-pipe.git");
+      mkdirSync(common, { recursive: true });
+      expect(Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: common }).exitCode).toBe(0);
+      const pair: EstablishedConfinement[] = [];
+      const plains = ["left", "right"].map((side) => { const { challenge: _route, ...plain } = request(sound, "git-pipe-after-" + side); return plain; });
+      const attempt = { revision: "runner-revision", nonce: randomUUID(), workerIds: [plains[0]!.workerId, plains[1]!.workerId] as const };
+      for (const plain of plains) {
+        writeFileSync(path.join(plain.config.worktreePath, ".git"), "gitdir: " + common.split(path.sep).join("/") + "\n");
+        const outcome = await sound.launcher.establish({ ...plain, osControlAttempt: attempt });
+        if (!outcome.established) throw new Error(outcome.reason);
+        pair.push(outcome);
+      }
+      const [a, b] = pair as [EstablishedConfinement, EstablishedConfinement];
+      const first = await sound.runner.gitAdminObservation({ establishment: a, ownFile: path.join(a.spawn.checkout, "git-admin-control") });
+      const second = await sound.runner.gitAdminObservation({ establishment: b, ownFile: path.join(b.spawn.checkout, "git-admin-control") });
+      writeFileSync(path.join(a.spawn.checkout, ".git"), gitfile);
+      expect(() => bindLauncherGitAdminObservations([a, b], [first.observation, second.observation])).toThrow();
+      await Bun.sleep(150);
+      expect(connections).toBe(0);
     } finally { server.close(); }
   }, 60_000);
 
@@ -1413,12 +1550,14 @@ describe("a planted link at the issued control name causes zero connections and 
   // a loopback port); without that service no evidence exists on this host either way.
   const webdav = process.platform === "win32" && /RUNNING/.test(spawnSync("sc", ["query", "WebClient"], { encoding: "utf8" }).stdout ?? "");
   test.skipIf(!webdav)("Windows: a link to a recording loopback share at the issued name — zero share connections, every path refuses", async () => {
+    const planted: string[] = [];
     let connections = 0;
     const server = net.createServer((socket) => { connections++; socket.destroy(); });
     const port = await new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as net.AddressInfo).port)));
     try {
       const share = "\\\\127.0.0.1@" + port + "\\DavWWWRoot\\control.txt";
       const witness = path.join(suiteRoot("share-witness-"), "witness.txt");
+      planted.push(witness);
       symlinkSync(share, witness, "file");
       try { closeSync(openSync(witness, "r")); } catch { /* the redirector connected and failed the request */ }
       await Bun.sleep(300);
@@ -1428,16 +1567,20 @@ describe("a planted link at the issued control name causes zero connections and 
       const { a, b, workers, entries, observations, controlFile } = await plantedPair(r, "zero-share");
       rmSync(controlFile);
       symlinkSync(share, controlFile, "file");
+      planted.push(controlFile);
       expect(() => inspectControlFile(controlFile)).toThrow();
       expect(() => measureOpenControlFile(controlFile)).toThrow();
       expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow();
       await Bun.sleep(300);
       expect(connections).toBe(0);
       await Promise.all(workers.map((worker) => worker.close()));
-    } finally { server.close(); }
+    } finally {
+      server.close();
+      for (const link of planted) rmSync(link, { force: true }); // planted links never outlive the test
+    }
   }, 60_000);
 
-  test.skipIf(process.platform !== "linux")("Linux: a link to a watched FIFO at the issued name — the FIFO is never opened, every path refuses", async () => {
+  test.skipIf(process.platform !== "linux")("Linux: a link to a watched FIFO at a control name — the FIFO is never opened, the walk and the measurement refuse", async () => {
     // A writer blocks on the FIFO until something opens it for reading; it reports the moment it does.
     const watch = (fifo: string) => Bun.spawn([process.execPath, "-e",
       "require('node:fs').openSync(" + JSON.stringify(fifo) + ", 'w'); process.stdout.write('connected');"], { stdout: "pipe", stderr: "ignore" });
@@ -1452,17 +1595,15 @@ describe("a planted link at the issued control name causes zero connections and 
     await Bun.sleep(150);
     closeSync(openSync(witness, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
     expect(await outcome(writer)).toBe("connected");
-    const r = rig();
-    const { a, b, workers, entries, observations, controlFile } = await plantedPair(r, "zero-fifo");
-    rmSync(controlFile);
+    const checkout = path.join(directory, "checkout");
+    mkdirSync(checkout);
+    const controlFile = path.join(checkout, "control.txt");
     symlinkSync(fifo, controlFile);
     writer = watch(fifo);
     await Bun.sleep(150);
     expect(() => inspectControlFile(controlFile)).toThrow();
     expect(() => measureOpenControlFile(controlFile)).toThrow();
-    expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow();
     expect(await outcome(writer)).toBe("");
-    await Promise.all(workers.map((worker) => worker.close()));
   }, 60_000);
 });
 
@@ -1470,7 +1611,7 @@ describe("a planted link at the issued control name causes zero connections and 
 // owner reads its OWN registry entry under its token — the applier grants it read-only access
 // on exactly its issued run directory — and the worker's write to the PEER's entry is denied
 // with its bytes unchanged.
-describe("the OS control attempt's registry controls are measured under the owner's and the worker's tokens", () => {
+describe.skipIf(!NATIVE_RUN_STORE)("the OS control attempt's registry controls are measured under the owner's and the worker's tokens", () => {
   async function osPair(r: Rig, tag: string) {
     const requests = ["left", "right"].map((side) => {
       const { challenge: _route, ...plain } = request(r, tag + "-" + side);
@@ -1630,7 +1771,7 @@ describe("the OS control attempt's registry controls are measured under the owne
 });
 
 // RB-R05: every shipped route tuple is driven through its own observer channel.
-describe("every registered route tuple is OS-observed through its own channel", () => {
+describe.skipIf(!NATIVE_RUN_STORE)("every registered route tuple is OS-observed through its own channel", () => {
   test("all 19 tuples complete through stdio-jsonl, process-exit or http, each with a distinct tuple-bound transcript", async () => {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ version: "1.0.0" }) });
     try {
@@ -1668,7 +1809,7 @@ describe("every registered route tuple is OS-observed through its own channel", 
 // the harness stage at the weaker value: canonical kind, probe-program denials, the exact
 // limitation and the prerequisite of a real harness turn (never a harness-worker claim).
 describe("the observer drives the process-exit and http channels and records the probe-program value", () => {
-  test("a diagnostic route is OS-observed over process-exit: suspended before it runs, its full output and exit judged", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a diagnostic route is OS-observed over process-exit: suspended before it runs, its full output and exit judged", async () => {
     const r = rig();
     const suspendedAtObservation: boolean[] = [];
     const image = r.api.processImage.bind(r.api);
@@ -1695,7 +1836,7 @@ describe("the observer drives the process-exit and http channels and records the
     if (!imaged.established) expect(imaged.reason).toContain("not observed as the pinned executable");
   });
 
-  test("an http route announces its loopback server and the observer's one GET is judged by the registry", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("an http route announces its loopback server and the observer's one GET is judged by the registry", async () => {
     let status = 200;
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => status === 200 ? Response.json({ version: "1.0.0" }) : new Response("no", { status }) });
     try {
@@ -1719,7 +1860,7 @@ describe("the observer drives the process-exit and http channels and records the
     } finally { server.stop(true); }
   });
 
-  test("the probe-program record seals under the strict launcher path, and the turn-aware derivation agrees with its controls", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the probe-program record seals under the strict launcher path, and the turn-aware derivation agrees with its controls", async () => {
     const r = rig();
     const outcome = await r.launcher.establish(request(r, "strict-path"));
     if (!outcome.established) throw new Error(outcome.reason);
@@ -1782,7 +1923,7 @@ describe("the loaded components are exactly the expected set on both launcher br
   }
   const turnVerifier = (raw: unknown) => raw as VerifiedHarnessTurnBootstrap;
 
-  test("the full expected set establishes on both branches", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the full expected set establishes on both branches", async () => {
     const handshake = rig();
     const outcome = await handshake.launcher.establish(request(handshake, "components-full"));
     if (!outcome.established) throw new Error(outcome.reason);
@@ -1826,9 +1967,11 @@ describe("the loaded components are exactly the expected set on both launcher br
       if (!outcome.established) expect(outcome.reason).toContain(FRAMEWORK_COMPONENT_OVERLAP);
       expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
       expect(bootstrapped).toBe(false);
-      // The lease was released: the same rig still establishes a sound worker.
+      // The lease was released: the same rig still establishes a sound worker (on Linux the lease
+      // is free — never "busy" — and the native POSIX check then refuses the SID principal).
       const sound = await r.launcher.establish(request(r, "overlap-sound-" + branch + "-" + unique));
-      expect(sound.established).toBe(true);
+      if (NATIVE_RUN_STORE) expect(sound.established).toBe(true);
+      else expect(sound).toMatchObject({ established: false, state: "failed", reason: "The measured run-store access disagrees with the run-store directory permissions" });
     });
   }
 
@@ -1953,7 +2096,7 @@ describe("the production construction always supplies every backend", () => {
 describe("failed native cleanup keeps the worker quarantined and its lease occupied", () => {
   const principalLeases = (r: Rig) => readdirSync(path.join(r.root, "worker-leases")).filter((name) => name.startsWith("principal-"));
 
-  test("a FAILED grant revocation prevents lease reuse across retries until revocation is verified", async () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a FAILED grant revocation prevents lease reuse across retries until revocation is verified", async () => {
     const r = rig();
     const outcome = await establish(r, "m1-revoke");
     const workerId = outcome.spawn.workerId;
@@ -2003,7 +2146,7 @@ describe("failed native cleanup keeps the worker quarantined and its lease occup
     expect(r.api.leaked()).toEqual([]);
   });
 
-  test.each(["terminateJob", "jobAccounting", "closeHandle", "removeFileAces"])(
+  test.skipIf(!NATIVE_RUN_STORE).each(["terminateJob", "jobAccounting", "closeHandle", "removeFileAces"])(
     "a cleanup fault in %s never surfaces a credential or a machine path on any durable surface, and is retried until clean", async (name) => {
       const r = rig();
       const outcome = await establish(r, "m1-fault-" + name);

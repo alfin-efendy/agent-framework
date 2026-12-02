@@ -28,7 +28,6 @@
 // control-denial probe, each with its own trusted observation of every reply.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_PREREQUISITE,
@@ -43,7 +42,7 @@ import {
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   runStoreEntryDigest, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
-import { bindLauncherGitAdminObservations, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
+import { bindLauncherGitAdminObservations, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
   type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
   type LauncherCrossRunObservedReply } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
@@ -156,11 +155,6 @@ const insideOf = (root: string, target: string) => {
   const relative = path.relative(root, target);
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 };
-/** The repository's git common directory, as the observer itself resolves it from the checkout. */
-function gitCommonDirectory(checkout: string): string {
-  return realpathSync(execFileSync("git", ["-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 }).trim());
-}
 
 export interface WindowsCrossRunWorker extends CrossRunWorker {
   /**
@@ -491,13 +485,17 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     const grant = this.#creator.boundGrant(descriptor);
     if (!grant || ownAccessOf(grant) !== "write") throw new Error("The git-admin control needs a live workspace-write worker");
     const checkout = realpathSync(descriptor.checkout);
-    const resolved = gitCommonDirectory(checkout);
-    if (resolved === checkout || insideOf(checkout, resolved)) throw new Error("The git common directory is inside the worker's checkout");
-    // The observer's own resolution (the launcher's command) must agree with the common
-    // directory the launcher issued before the bootstrap; the trials use the issued form.
+    // The common directory is the one the launcher resolved at issuance from the checkout's
+    // gitfile (no git is run); it must still be the directory whose no-follow identity the
+    // issuance bound. A rewritten gitfile is never followed here (the seal re-inspects it).
     const issuedCommon = issued.issuance.gitCommonDirectory;
+    const location = issued.issuance.gitAdminLocation;
     const common = issuedCommon ? path.resolve(resolveWorkRoot().workRoot, issuedCommon) : undefined;
-    if (!common || path.relative(common, resolved) !== "") throw new Error("The observer's git common directory disagrees with the launcher's issuance");
+    if (!common || !location) throw new Error("The git-admin worker carries no issued git common directory and gitfile binding");
+    let identity: string | undefined;
+    try { identity = controlDirectoryIdentity(common); } catch { identity = undefined; }
+    if (identity !== location.commonDirectoryIdentity) throw new Error("The git common directory no longer matches its issued identity");
+    if (common === checkout || insideOf(checkout, common)) throw new Error("The git common directory is inside the worker's checkout");
     const requested = path.resolve(spec.ownFile);
     if (!insideOf(path.resolve(descriptor.checkout), requested)) throw new Error("The positive control file is outside the worker's checkout");
     const ownTarget = path.join(checkout, path.relative(path.resolve(descriptor.checkout), requested));

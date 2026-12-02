@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { PerWorkerBrokerEndpoint, PooledIdentitySource } from "../src/boundary/index.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 export { InProcessPolicyBoundary as TestDoubleBoundary } from "../src/execution-boundary.ts";
@@ -389,7 +390,16 @@ export class FakeWindowsApi implements WindowsApi {
     }
     return [...own, ...inherited];
   }
+  /**
+   * On a Windows host every explicit entry the shim places or removes is also written to the
+   * REAL DACL of the same path, so the launcher's own native permission reads (round 16) see
+   * exactly the entries the emulated applier placed. The shim's emulation stays its own.
+   */
+  #native(change: (api: ReturnType<typeof windowsApi>) => void) {
+    if (process.platform === "win32") change(windowsApi());
+  }
   setFileAce(target: string, sid: string, allow: boolean, mask: number) {
+    this.#native((api) => api.setFileAce(path.resolve(target), sid.toUpperCase(), allow, mask));
     this.#call("setFileAce");
     const key = path.resolve(target);
     const list = (this.aces.get(key) ?? []).filter((ace) => !(allow && ace.allow && !ace.inherited && ace.sid.toUpperCase() === sid.toUpperCase()));
@@ -397,6 +407,7 @@ export class FakeWindowsApi implements WindowsApi {
     this.aces.set(key, list);
   }
   removeFileAces(target: string, sid: string, allow: boolean) {
+    this.#native((api) => api.removeFileAces(path.resolve(target), sid, allow));
     this.#call("removeFileAces");
     const key = path.resolve(target);
     this.aces.set(key, (this.aces.get(key) ?? []).filter((ace) => ace.inherited || ace.allow !== allow || ace.sid.toUpperCase() !== sid.toUpperCase()));

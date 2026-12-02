@@ -28,8 +28,8 @@
 // `releaseWorker` retries exactly what is left and throws, and the identity lease is
 // kept (the principal can never be leased again while state survives).
 
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { repoRoot } from "../../../../../scripts/env-bootstrap.ts";
@@ -37,7 +37,8 @@ import type { BrokerAuthority } from "../../contracts/broker.ts";
 import type { OperationAssignment } from "../../contracts/commit-service.ts";
 import type { Grant } from "../../permissions/grant.ts";
 import type { RunStoreAccessMeasurement } from "@afw/schemas";
-import type { ConfinedChildCreator, ConfinedProcess, EffectiveLaunchDescriptor, RunStoreAccessTargets } from "../os-launcher.ts";
+import { controlDirectoryIdentity, type ConfinedChildCreator, type ConfinedProcess, type EffectiveLaunchDescriptor,
+  type RunStoreAccessTargets } from "../os-launcher.ts";
 import type { WindowsConfinementApplier } from "./applier.ts";
 import { confinedProcess, type ObservedProcess } from "./process.ts";
 import { workerCredentialRef } from "./provisioning.ts";
@@ -265,13 +266,15 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * The independent run-store access measurement, taken with the LEASED WORKER TOKEN of this
    * live lease: the token's principal, the principal of the owner directory's explicit read
    * grant, the registry root's explicit subtree deny for that principal, and the token's
-   * effective access (an access check over each object's DACL) to the registry root, every
-   * peer run directory (or a supervisor-owned sibling that inherits the root's entries when
-   * none exists), the owner directory, and the owner entry (creation rights on the owner
-   * directory when the entry is absent). Every path is checked as a local, canonical,
-   * non-link path first. Undefined when the lease has no token, a path cannot be identified
-   * that way, the grant is not exactly one explicit allow, or any OS query fails — never a
-   * guessed result.
+   * effective access (an access check over each object's DACL) to the registry root, EVERY
+   * peer run directory (the launcher-selected sample and the launcher's own inheriting
+   * sibling included; the hook creates none), the owner directory, and the owner entry
+   * (creation rights on the owner directory when the entry is absent). Every path is checked
+   * as a local, canonical, non-link path first, and the peer listing (names and directory
+   * identities) must be the same after the measurement as before it. Undefined when the lease
+   * has no token, a path cannot be identified that way, the selected peer is not listed, the
+   * listing changed, the grant is not exactly one explicit allow, or any OS query fails —
+   * never a guessed result. With no peer at all it reports `peersChecked: 0`.
    */
   measureRunStoreAccess(descriptor: EffectiveLaunchDescriptor, paths: RunStoreAccessTargets): RunStoreAccessMeasurement | undefined {
     const session = this.#sessions.get(descriptor);
@@ -280,7 +283,6 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     const { registryRoot, ownerDirectory, ownerEntry, peerDirectory } = paths;
     const canonical = (target: string) => typeof target === "string" && path.isAbsolute(target) && path.normalize(target) === target;
     const plainDirectory = (target: string) => { const stat = lstatSync(target, { throwIfNoEntry: false }); return !!stat && stat.isDirectory() && !stat.isSymbolicLink(); };
-    let probe: string | undefined;
     try {
       if (![registryRoot, ownerDirectory, ownerEntry].every(canonical) || (peerDirectory !== undefined && !canonical(peerDirectory)) ||
           path.dirname(ownerDirectory) !== registryRoot || path.dirname(ownerEntry) !== ownerDirectory ||
@@ -292,23 +294,23 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
       const grants = api.fileAces(ownerDirectory).filter((ace) => ace.allow && !ace.inherited);
       if (grants.length !== 1) return undefined;
       const grantPrincipal = grants[0]!.sid.toUpperCase() === descriptor.principal.toUpperCase() ? descriptor.principal : grants[0]!.sid;
+      // The peer census: every directory beside the owner, each identified without following a link.
+      const census = () => {
+        const listed = new Map<string, string>();
+        for (const child of readdirSync(registryRoot, { withFileTypes: true })) {
+          const candidate = path.join(registryRoot, child.name);
+          if (candidate === ownerDirectory || !(child.isDirectory() || child.isSymbolicLink())) continue;
+          if (child.isSymbolicLink()) throw new Error("The registry holds a redirected entry");
+          listed.set(candidate, controlDirectoryIdentity(candidate));
+        }
+        return listed;
+      };
+      const before = census();
+      if (peerDirectory !== undefined && !before.has(peerDirectory)) return undefined;
+      const peers = new Set(before.keys());
       const subtreeDeny = api.fileAces(registryRoot).some((ace) => !ace.allow && !ace.inherited && ace.sid.toUpperCase() === sid.toUpperCase() &&
         (ace.mask & FILE_ACCESS.ALL) === FILE_ACCESS.ALL && (ace.flags & ACE_INHERIT) === ACE_INHERIT);
       const rootAccess = accessLevel(api.effectiveAccess(registryRoot, token));
-      const peers = new Set<string>();
-      for (const child of readdirSync(registryRoot, { withFileTypes: true })) {
-        const candidate = path.join(registryRoot, child.name);
-        if (candidate !== ownerDirectory && (child.isDirectory() || child.isSymbolicLink())) peers.add(candidate);
-      }
-      if (peerDirectory !== undefined) {
-        if (path.dirname(peerDirectory) !== registryRoot || peerDirectory === ownerDirectory || !plainDirectory(peerDirectory)) return undefined;
-        peers.add(peerDirectory);
-      }
-      if (peers.size === 0) {
-        probe = path.join(registryRoot, ".afw-peer-probe-" + randomBytes(8).toString("hex"));
-        mkdirSync(probe);
-        peers.add(probe);
-      }
       let peerAccess: "none" | "read" | "write" = "none";
       for (const peer of peers) {
         const level = accessLevel(api.effectiveAccess(peer, token));
@@ -317,12 +319,11 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
       const owner = accessLevel(api.effectiveAccess(ownerDirectory, token));
       const ownerEntryWrite = entry ? (api.effectiveAccess(ownerEntry, token) & FILE_ACCESS.WRITE_BITS) !== 0
         : (api.effectiveAccess(ownerDirectory, token) & FILE_ADD_FILE) !== 0;
+      if (!isDeepStrictEqual(before, census())) return undefined;
       return Object.freeze({ principal: subject, ownerGrantPrincipal: grantPrincipal, subtreeDeny, rootAccess, peerAccess, peersChecked: peers.size,
         ownerDirectoryAccess: owner === "read" ? "read-only" as const : owner, ownerEntryWrite: ownerEntryWrite ? "allowed" as const : "denied" as const });
     } catch {
       return undefined;
-    } finally {
-      if (probe !== undefined) { try { rmdirSync(probe); } catch { /* the inheriting sibling stays empty */ } }
     }
   }
 
