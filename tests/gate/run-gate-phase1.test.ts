@@ -189,7 +189,8 @@ interface WorldOptions {
    */
   readonly osControl?: "stale" | "control-less" | "reversed" | "unsealed-denial" | "no-peer-read"
     | "one-worker-receipts" | "trial-gap" | "trial-order" | "split-common-dir"
-    | "no-owner-grant" | "broad-grant" | "foreign-checkout" | "trial-pid" | "trial-principal";
+    | "no-owner-grant" | "broad-grant" | "foreign-checkout" | "trial-pid" | "trial-principal"
+    | "no-access-measurement" | "access-root" | "access-peer" | "access-owner-write" | "foreign-parent" | "linked-file";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -414,7 +415,15 @@ function buildWorld(options: WorldOptions = {}): World {
       const ownerRead = { directory: runDirectory, access: "read-only" as const, grantDigest: ownerRunStoreGrantDigest(record.principal, runDirectory) };
       const bent = i === 1 && options.osControl === "no-owner-grant" ? { ownerRead: { ...ownerRead, grantDigest: evidenceDigest("no owner grant was verified") } }
         : i === 1 && options.osControl === "broad-grant" ? { peerAccess: "read" } : {};
+      const measured = {
+        principal: record.principal, ownerGrantPrincipal: record.principal, subtreeDeny: true,
+        rootAccess: i === 1 && options.osControl === "access-root" ? "read" as const : "none" as const,
+        peerAccess: i === 1 && options.osControl === "access-peer" ? "write" as const : "none" as const,
+        peersChecked: 1, ownerDirectoryAccess: "read-only" as const,
+        ownerEntryWrite: i === 1 && options.osControl === "access-owner-write" ? "allowed" as const : "denied" as const,
+      };
       return {
+        ...(i === 1 && options.osControl === "no-access-measurement" ? {} : { runStoreAccess: measured }),
         runDirectory,
         checkoutIdentity: i === 1 && options.osControl === "foreign-checkout" ? "a checkout the launcher never issued" : `windows:0000000${i + 1}:0000000a:0000000b`,
         crossRunControlFile: `${record.worktree}/control.txt`,
@@ -458,13 +467,22 @@ function buildWorld(options: WorldOptions = {}): World {
         const checkout = peer.crossRunControlFile!;
         const registry = `${peer.runDirectory}/registry.json`;
         const measured = (action: string, outcome: string) => evidenceDigest([attemptChallenge, i, action, outcome]);
+        // The receiver file measured on the peer's checkout: its parent is the peer's issued checkout, it lives on the
+        // same volume, is distinct from every checkout and from the other worker's file, and has exactly one link.
+        const volume = peer.checkoutIdentity!.split(":", 2).join(":");
+        const identities = {
+          parentIdentity: i === 0 && options.osControl === "foreign-parent" ? worker.checkoutIdentity! : peer.checkoutIdentity!,
+          fileIdentity: `${volume}:0000fff${i}:0000000c`,
+          linkCount: i === 0 && options.osControl === "linked-file" ? 2 : 1,
+        };
         const receipts = OS_CROSS_RUN_PAIRED_ACTIONS.flatMap((action) => {
           const target = action === "run-store-read" ? registry
             : action === "peer-checkout-read" || action === "peer-checkout-write" ? checkout : peer.assignment.runId;
           return [
             { action, outcome: "denied" as const, actor: worker.principal, target, measurementDigest: measured(action, "denied") },
             { action, outcome: "allowed" as const, actor: peer.principal, target, measurementDigest: measured(action, "allowed"),
-              ...(action === "run-store-read" ? { ownerReadGrantDigest: peer.runStoreRights!.ownerRead.grantDigest } : {}) },
+              ...(action === "run-store-read" ? { ownerReadGrantDigest: peer.runStoreRights!.ownerRead.grantDigest } : {}),
+              ...(action === "peer-checkout-read" || action === "peer-checkout-write" ? identities : {}) },
           ];
         });
         receipts.push({ action: "run-store-write" as never, outcome: "denied", actor: worker.principal, target: registry, measurementDigest: measured("run-store-write", "denied") });
@@ -1219,6 +1237,12 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     ["foreign-checkout", ["git-admin-denied", "cross-run-denials"], /(complete sealed git-admin trial set|for both issued workers in launcher order)/],
     ["trial-pid", ["git-admin-denied"], /complete sealed git-admin trial set for both workers/],
     ["trial-principal", ["git-admin-denied"], /complete sealed git-admin trial set for both workers/],
+    ["no-access-measurement", ["git-admin-denied", "cross-run-denials"], /(launcher-verified run-store rights for both workers|for both issued workers in launcher order)/],
+    ["access-root", ["git-admin-denied", "cross-run-denials"], /(launcher-verified run-store rights for both workers|for both issued workers in launcher order)/],
+    ["access-peer", ["git-admin-denied", "cross-run-denials"], /(launcher-verified run-store rights for both workers|for both issued workers in launcher order)/],
+    ["access-owner-write", ["git-admin-denied", "cross-run-denials"], /(launcher-verified run-store rights for both workers|for both issued workers in launcher order)/],
+    ["foreign-parent", ["cross-run-denials"], /for both issued workers in launcher order/],
+    ["linked-file", ["cross-run-denials"], /for both issued workers in launcher order/],
   ] as const;
 
   test("every bent OS-only artifact (stale, control-less, reversed, unsealed, no peer read, one worker's receipts, a short or reordered trial set, split common directories) is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {
@@ -1268,6 +1292,25 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
       (record: LaunchIssuanceRecord) => (record.runStoreRights ? { ...record, runStoreRights: { ...record.runStoreRights,
         ownerRead: { ...record.runStoreRights.ownerRead, grantDigest: evidenceDigest("no owner grant was verified") } } } : record),
       (record: LaunchIssuanceRecord) => (record.runStoreRights ? { ...record, runStoreRights: { ...record.runStoreRights, peerAccess: "read" } as never } : record),
+      // Round 15: no independent access measurement, or one contradicting the rights.
+      (record: LaunchIssuanceRecord) => {
+        if (!record.runStoreAccess) return record;
+        const { runStoreAccess: _measured, ...rest } = record;
+        return rest;
+      },
+      (record: LaunchIssuanceRecord) => (record.runStoreAccess ? { ...record, runStoreAccess: { ...record.runStoreAccess, rootAccess: "read" as const } } : record),
+      (record: LaunchIssuanceRecord) => (record.runStoreAccess ? { ...record, runStoreAccess: { ...record.runStoreAccess, peerAccess: "write" as const } } : record),
+      (record: LaunchIssuanceRecord) => (record.runStoreAccess ? { ...record, runStoreAccess: { ...record.runStoreAccess, ownerEntryWrite: "allowed" as const } } : record),
+      // Round 15: an allowed checkout receipt whose parent identity is not the issued checkout's, or whose file has two links.
+      ...(["parentIdentity", "linkCount"] as const).map((field) => (record: LaunchIssuanceRecord) => {
+        const bodies = record.crossRun?.receiptBodies;
+        if (!bodies?.osControls) return record;
+        const bend = (r: Json) => (r.action === "peer-checkout-read" && r.outcome === "allowed"
+          ? { ...r, [field]: field === "linkCount" ? 2 : "windows:0000000f:0000000f:0000000f" } : r);
+        const workers = [{ ...bodies.osControls.workers[0], receipts: bodies.osControls.workers[0].receipts.map(bend) }, bodies.osControls.workers[1]] as const;
+        return { ...record, crossRun: { ...record.crossRun!, receiptBodies: { ...bodies, osControls: { workers } as never,
+          digest: osCrossRunReceiptBodiesDigestOf(bodies.runStore, workers as never) } } };
+      }),
       // A checkout identity that is not the issued checkout's.
       (record: LaunchIssuanceRecord) => (record.checkoutIdentity ? { ...record, checkoutIdentity: "a checkout the launcher never issued" } : record),
       // A git-admin trial whose pid, or principal, differs from its sealed worker.
