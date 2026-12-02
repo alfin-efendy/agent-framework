@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { evidenceDigest, type ArtifactEvidence, type ConfinementRecord, type ControlObservation, type RequiredRealLeg } from "@afw/schemas";
 import { gateEvidenceDir } from "../lib/phase1.ts";
 import type { CutBoundary, CutExpectation } from "./cutting.ts";
-import type { TreeFile } from "./rehearsal/git.ts";
+import type { TreeFile } from "./scene-git.ts";
 
 export type RecordSource = "production" | "rehearsal";
 

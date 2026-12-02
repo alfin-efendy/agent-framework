@@ -27,8 +27,8 @@ import * as path from "node:path";
 import { childEnv } from "../lib/env.ts";
 import { CUT_EXIT_CODE, type CutBoundary, type CutPlan } from "./cutting.ts";
 import { singleWriterScript, WRITER_EPSILON } from "./fixtures/scoped.ts";
-import { refMoves, refTip } from "./rehearsal/git.ts";
-import { assignmentOf, loadScene, WRITER_GRANT, type ComposedScene, type SceneSpec } from "./rehearsal/scene.ts";
+import { refMoves, refTip } from "./scene-git.ts";
+import { assignmentOf, loadScene, WRITER_GRANT, type ComposedScene, type SceneSpec } from "./scene.ts";
 import type { RaceRun, WriterRoute } from "./sequence.ts";
 
 /** The request a race child process receives on stdin. */

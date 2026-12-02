@@ -47,7 +47,7 @@ import {
   writeProductionArtifact, writeRehearsalArtifact, type CrossModelRecord, type WriterSequenceRecord,
 } from "./records.ts";
 import { rehearsalSequenceHost } from "./rehearsal/host.ts";
-import { createScene } from "./rehearsal/scene.ts";
+import { createScene } from "./scene.ts";
 import { runWriterSequence } from "./sequence.ts";
 import {
   crossModelLiveViolations, mergeViolations, negativeWriterViolations, raceViolations, receiverViolations, sameFamilyViolations,
@@ -87,10 +87,10 @@ export interface Gate3Seams {
     osControlAttempt?: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] }) =>
     Promise<ConfinementRecord | OsControlOutcome>;
   /**
-   * The launcher's control observation bound into a supervisor-admitted worker's issuance
-   * (the W6-OSB-B primitive `readLauncherControlObservation(issuanceDigest, workRoot)`; see
-   * os-denial.ts `NEEDS_CONTROL_OBSERVATION`). The live `narrowed-grant-os-denial` control
-   * needs it; absent, that leg fails before any dispatch on a provisioned runner.
+   * The launcher's control observation bound into a supervisor-admitted worker's issuance: the
+   * launcher's own reader, `(digest) => readLauncherControlObservation(digest, workRoot)` (contract
+   * round 19; os-denial.ts `NEEDS_CONTROL_OBSERVATION`). The live `narrowed-grant-os-denial`
+   * control needs it; absent, that leg fails before any dispatch on a provisioned runner.
    */
   readonly controlObservationOf?: (issuanceDigest: string) => ControlObservation | undefined;
 }

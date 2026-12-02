@@ -39,7 +39,8 @@ import {
   type LegArtifactVerifier, type OsCrossRunReceipt, type OsCrossRunReceiptSeal, type OsCrossRunWorkerReceipts, type ProbeReport,
 } from "@afw/schemas";
 import {
-  createWorkflowDaemon, launcherIssuanceOf, Supervisor, type LauncherCrossRunObservation, type ProbeSessionFactory, type WorkflowDaemonOptions,
+  createWorkflowDaemon, launcherIssuanceOf, readLauncherControlObservation, Supervisor,
+  type LauncherCrossRunObservation, type ProbeSessionFactory, type WorkflowDaemonOptions,
 } from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
@@ -61,12 +62,12 @@ import {
   productionRace, productionRaceChildren, productionRaceRefusal, REHEARSAL_RACE_CHILD, rehearsalRaceChildren,
 } from "./gate3/race.ts";
 import { issuancesFor } from "./gate3/real-hosts.ts";
-import { createScene } from "./gate3/rehearsal/scene.ts";
+import { createScene } from "./gate3/scene.ts";
 import {
   gate3ArtifactReader, OS_DENIAL_PROMPT, osDenialControlsOf, RECEIVER_FORMAT,
   type CrossModelRecord, type OsDenialRecord, type ReceiverCheck, type ReceiverRecord, type WriterSequenceRecord,
 } from "./gate3/records.ts";
-import { HAVE_GIT } from "./gate3/rehearsal/git.ts";
+import { HAVE_GIT } from "./gate3/scene-git.ts";
 import {
   CONFINEMENT_FORMAT, crossModelLiveViolations, mergeViolations, negativeWriterViolations, osDenialViolations, raceViolations, receiverViolations,
   sameFamilyViolations, writerPairViolations,
@@ -764,7 +765,7 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     expect(none.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
   });
 
-  test("the live OS-denial control fails closed BEFORE dispatch without the launcher's observation primitive (needs-W6-OSB-B)", async () => {
+  test("the live OS-denial control fails closed BEFORE dispatch until the composition wires the launcher's observation reader (needs-W67-INT)", async () => {
     const pass = evaluatorFixture();
     const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT });
     const only = (seams: Parameters<typeof gate3LegProviders>[0]) => gate3LegProviders(seams).filter((p) => p.name === "narrowed-grant-os-denial");
@@ -892,7 +893,8 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
         const issued = durable(digest)?.assignment;
         return issued?.runId === a.runId && issued.opId === a.opId && issued.runIncarnation === a.runIncarnation;
       }),
-      controlObservationOf: (digest) => observations.get(digest),
+      // The launcher's own durable primitive (round 19), exactly as the production composition wires it.
+      controlObservationOf: (digest) => readLauncherControlObservation(digest, WORK_ROOT),
       attemptOf: (digest) => durable(digest)?.assignment.attemptId,
     };
     const record = await runOsDenialControl(host);
@@ -903,6 +905,8 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(record.issuances).toHaveLength(1);
     expect(driver.dispatched).toHaveLength(1);
     expect(durable(record.issuances[0]!)?.controlObservationDigest).toBe(controlObservationDigestOf(record.observation));
+    // The durable observation the primitive returned is the one the live establishment bound.
+    expect(record.observation).toEqual(observations.get(record.issuances[0]!)!);
     expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
     expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
     expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);

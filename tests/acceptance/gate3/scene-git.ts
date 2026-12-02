@@ -1,4 +1,5 @@
-// Real git for the GATE-3 writer sequence (spec 7.3, 7.4, 15 GATE-3).
+// Real git for the GATE-3 writer sequence (spec 7.3, 7.4, 15 GATE-3), shared by the real legs
+// and the rehearsal (a production module: no rehearsal dependency).
 //
 // The sequence inspects every outcome from git itself, independently of the
 // supervisor's journal: refs, reflogs (every ref move), commit parents, trees and the
@@ -10,7 +11,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { minimalHostEnv } from "../../lib/env.ts";
+import { minimalHostEnv } from "../lib/env.ts";
 
 /** The hermetic author identity of trusted test-side commits (the address is assembled). */
 const AUTHOR = { name: "afw-gate3", email: ["afw-gate3", "localhost"].join("@") } as const;

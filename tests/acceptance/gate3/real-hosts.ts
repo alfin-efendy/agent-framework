@@ -20,7 +20,7 @@ import { PRODUCER_LABEL, REVIEWER_LABEL, type CrossModelHost, type CrossModelVar
 import { gate3CheckerRunner } from "./fixtures/scoped.ts";
 import type { CrossModelPair } from "./plan.ts";
 import { productionRace, type ProductionRaceChildren } from "./race.ts";
-import { createScene, readJournal, sceneCli, WRITER_GRANT, type ComposedScene, type SceneSpec } from "./rehearsal/scene.ts";
+import { createScene, readJournal, sceneCli, WRITER_GRANT, type ComposedScene, type SceneSpec } from "./scene.ts";
 import type { CutPlan } from "./cutting.ts";
 import type { SequenceHost, WriterRoute } from "./sequence.ts";
 

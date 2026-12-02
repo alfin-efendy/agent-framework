@@ -27,11 +27,11 @@ import {
 import {
   appliedDiffTree, changedPaths, git, introducedCommits, parentsOf, refMoves, refTip, treeFiles, treeOf, unverifiedCommit,
   type TreeFile,
-} from "./rehearsal/git.ts";
+} from "./scene-git.ts";
 import {
   assignmentOf, commitJournalFile, readJournal, runJournalFile, sceneScratch, WRITER_GRANT,
   type ComposedScene, type SceneSpec,
-} from "./rehearsal/scene.ts";
+} from "./scene.ts";
 import {
   WRITER_SEQUENCE_FORMAT, type MergeEvidence, type NegativeEvidence, type RaceEvidence, type RecordSource,
   type WriterEvidence, type WriterSequenceRecord,

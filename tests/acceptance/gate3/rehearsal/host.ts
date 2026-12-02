@@ -5,7 +5,8 @@
 
 import { crossProcessRace, rehearsalRaceChildren } from "../race.ts";
 import type { SequenceHost } from "../sequence.ts";
-import { composeScene, createScene, REHEARSAL_WRITERS } from "./scene.ts";
+import { createScene } from "../scene.ts";
+import { composeScene, REHEARSAL_WRITERS } from "./scene.ts";
 import { readDispatchLog } from "./writers.ts";
 
 export function rehearsalSequenceHost(root: string, revision: string): SequenceHost {

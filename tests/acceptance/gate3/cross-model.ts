@@ -25,9 +25,9 @@ import {
 import type { CapabilityRecord } from "@afw/schemas";
 import { createModelFamilyResolver } from "../../../packages/workflow/src/routing/index.ts";
 import { HermeticGitRunner } from "../lib/git.ts";
-import { createScene, WRITER_GRANT } from "./rehearsal/scene.ts";
+import { createScene, WRITER_GRANT } from "./scene.ts";
 import { runRegistryIncarnation } from "../../../packages/workflow/src/supervisor/confined-dispatch.ts";
-import { readJournal } from "./rehearsal/scene.ts";
+import { readJournal } from "./scene.ts";
 import { CROSS_MODEL_FORMAT, type CrossModelRecord, type CrossModelRole, type RecordSource, type SelectedRoute } from "./records.ts";
 
 /** The shipped pattern, relative to the repository root. */

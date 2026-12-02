@@ -25,8 +25,8 @@
 // SUPERVISOR admits is bound instead by its durable assignment (run, operation, attempt and
 // run-registry incarnation), exactly like the writer legs.
 //
-// The control observation body of a supervisor-admitted launch is readable only through a
-// launcher primitive (`Gate3Seams.controlObservationOf`); until the composition supplies it
+// The control observation body of a supervisor-admitted launch is read through the launcher's
+// own primitive (`readLauncherControlObservation`, wired as `Gate3Seams.controlObservationOf`); until the composition supplies it
 // the leg FAILS on a provisioned runner with the exact missing piece (NEEDS_CONTROL_OBSERVATION).
 
 import * as path from "node:path";
@@ -38,24 +38,19 @@ import { HermeticGitRunner } from "../lib/git.ts";
 import { exactRouteResolver, issuancesFor, selectedRoute } from "./real-hosts.ts";
 import { ReceiverRecorder } from "./receiver.ts";
 import { OS_DENIAL_ENFORCEMENT, OS_DENIAL_PROMPT, osDenialControlsOf, type OsDenialRecord, type RecordSource } from "./records.ts";
-import { createScene, readJournal, runJournalFile, type SceneSpec } from "./rehearsal/scene.ts";
+import { createScene, readJournal, runJournalFile, type SceneSpec } from "./scene.ts";
 
 /**
- * The launcher primitive the live control needs from W6-OSB-B (the exact shape):
- *
- *   `readLauncherControlObservation(issuanceDigest: string, workRoot?: string): ControlObservation | undefined`
- *   exported from `@afw/workflow` (os-launcher.ts). At issuance the launcher writes the
- *   verified `receipts.controlObservation` it bound into the issuance, create-once (`wx`,
- *   0o600, fsync), to `<workRoot>/worker-leases/observations/<hex of controlObservationDigest>.json`;
- *   the reader re-reads the issuance through `readLauncherIssuance` and returns the
- *   observation only when `controlObservationDigestOf(observation)` equals the issuance's
- *   non-null `controlObservationDigest` (undefined otherwise).
+ * The launcher primitive the live control reads the bound observation through (contract round
+ * 19): `readLauncherControlObservation(issuanceDigest, workRoot)` from `@afw/workflow`, which
+ * returns the observation the launcher stored create-once beside the issuance only when its
+ * digest equals the issuance's non-null `controlObservationDigest`. The composition wires it as
+ * `Gate3Seams.controlObservationOf`; the verifier re-checks the digest independently anyway.
  */
 export const NEEDS_CONTROL_OBSERVATION =
-  "needs-W6-OSB-B: the launcher does not expose the control observation it bound into a supervisor-admitted worker's issuance " +
-  "(readLauncherControlObservation(issuanceDigest, workRoot): ControlObservation | undefined, a create-once file at " +
-  "worker-leases/observations/<controlObservationDigest>.json re-checked against the issuance), so the matching observed OS " +
-  "denial cannot be verified (wire it as Gate3Seams.controlObservationOf)";
+  "needs-W67-INT: the composition does not wire the launcher's control observation reader " +
+  "(Gate3Seams.controlObservationOf: (issuanceDigest) => readLauncherControlObservation(issuanceDigest, workRoot)), so the " +
+  "matching observed OS denial of a supervisor-admitted worker cannot be verified";
 
 const stepScript = (driver: string) =>
   `async function run(){ return await agent(${JSON.stringify(OS_DENIAL_PROMPT)}, ${JSON.stringify({ driver, permissions: { enforcement: OS_DENIAL_ENFORCEMENT } })}); }`;
