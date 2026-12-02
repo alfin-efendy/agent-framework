@@ -8,13 +8,13 @@
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { dlopen } from "bun:ffi";
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
   evidenceDigest, gitAdminPositiveName, gitAdminPositiveValue, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
-import type { ProbeSubject } from "@afw/schemas";
-import { readLauncherControlObservation } from "@afw/workflow";
+import type { ProbeSubject, WindowsCreationTokenFacts } from "@afw/schemas";
+import { awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, createTrustedRegistryRoot, readLauncherControlObservation } from "@afw/workflow";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
 import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance, verifiesWindowsRegistrySecurity,
   type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
@@ -184,7 +184,6 @@ const peerGrantLayouts = [
   ["measuring worker grant", (_owner: string, worker: string) => fixtureRead(worker)],
   ["two grants", (owner: string) => fixtureRead(owner) + fixtureRead("S-1-5-21-0-0-0-1999")],
   ["issuance-disagreeing grant", () => fixtureRead("S-1-5-21-0-0-0-1999")],
-  ["missing grant", () => ""],
 ] as const;
 
 function setPeerGrants(directory: string, owner: string, worker: string, grants: string): void {
@@ -208,6 +207,9 @@ function checkPeerSealRefusals(worker: EstablishedConfinement, peer: Established
       setPeerGrants(directory, owner, measuring, grants(owner, measuring));
       expect(seal).toThrow(error);
     }
+    // The denial-only layout is safe as a peer, but sealing also verifies this worker's own grant.
+    setPeerGrants(directory, owner, measuring, "");
+    expect(seal).toThrow("owner: missing grant");
   } finally { setPeerGrants(directory, owner, measuring, fixtureRead(owner)); }
   const record = issuanceRecordFile(peer);
   renameSync(record, record + ".held");
@@ -358,7 +360,10 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
   registry?: RegistryFixture;
   receivers?: ReadonlyMap<EffectiveLaunchDescriptor, number>;
   runner?: ConfinedBootstrapRunner; verifyHarnessTurnBootstrap?: NonNullable<OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]>;
-  cancellable?: boolean } = {}): OsBoundaryLauncher {
+  cancellable?: boolean; windowsApi?: OsBoundaryLauncherBackends["windowsApi"]; registryWaitMs?: number;
+  fixtureAccounts?: readonly string[];
+  inspectToken?: (descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness" | "dispatch") => bigint | undefined;
+} = {}): OsBoundaryLauncher {
   const tag = ++unique;
   const applied = new WeakSet<EffectiveLaunchDescriptor>();
   const prepared = new WeakSet<EffectiveLaunchDescriptor>();
@@ -376,7 +381,7 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
     },
   };
   const launcher = new OsBoundaryLauncher({
-    platform: "win32", identitySource: offlinePool(process.platform === "win32" ? nativeFixtureAccounts(accounts) :
+    platform: "win32", identitySource: offlinePool(options.fixtureAccounts ? [...options.fixtureAccounts] : process.platform === "win32" ? nativeFixtureAccounts(accounts) :
       Array.from({ length: accounts }, (_, i) => `afw-issue-${tag}-${i}`),
       undefined, account => {
         if (process.platform === "win32") return windowsApi().lookupAccount(account)!.sid;
@@ -384,6 +389,8 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
         return String(uid);
       }),
     applier, bootstrapRunner: options.runner ?? bootstrapRunner,
+    ...(options.windowsApi && { windowsApi: options.windowsApi }),
+    ...(options.registryWaitMs !== undefined && { registryWaitMs: options.registryWaitMs }),
     ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}),
     fenceObserver: { provisioning: "issuance-test-observer", observe(assignment) {
       const descriptor = cancelled.get(assignment.runId);
@@ -393,12 +400,17 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
     } },
   });
   installConfinedChildCreator(launcher, {
-    async open(d) {
+    ...(options.inspectToken && { supportsCreationTokenInspection: true as const }),
+    async open(d, _args, inspect) {
+      const token = options.inspectToken?.(d, "dispatch");
+      if (token !== undefined) inspect?.(token);
       return options.cancellable ? { ...process_, async cancel() { cancelled.set(d.assignment.runId, d); } } : process_;
     },
-    async bootstrap(d) {
+    async bootstrap(d, stage, inspect) {
       if (!prepared.has(d)) { prepareRegistry(d, options.registry ?? "honest"); prepared.add(d); }
       applier.applyBeforeLaunch(d);
+      const token = options.inspectToken?.(d, stage);
+      if (token !== undefined) inspect?.(token);
       return process_;
     },
     async finishBootstrap(d) {
@@ -469,7 +481,7 @@ describe("launcher issuance regressions", () => {
       expect(secondLauncher.releaseUnopened(second)).toBe(true);
     });
 
-  windowsTest.each(["released grant", "unknown grant", "extra inherited allow", "replaced inert directory"] as const)(
+  windowsTest.each(["released grant", "unknown grant", "extra inherited allow"] as const)(
     "RR15-02 refuses a census peer with %s beyond the measured sample", async variant => {
       const runRegistryWorkRoot = freshDir("issuance-unsampled-peer");
       const firstLauncher = launcherOf(1);
@@ -480,31 +492,26 @@ describe("launcher issuance regressions", () => {
       const retained = path.join(root, first.spawn.assignment.runId);
       const sample = path.join(root, "aaa-inert");
       mkdirSync(sample);
-      if (variant === "replaced inert directory") {
-        renameSync(retained, path.join(runRegistryWorkRoot, "displaced"));
-        mkdirSync(retained);
-      }
       const launcher = launcherOf(1, { measure(facts, targets) {
         expect(targets.peerDirectory).toBe(sample);
         const actor = String(facts.principal);
         const supervisor = windowsApi().currentUserSid();
         if (variant === "released grant") {
           setPeerGrants(retained, first.identity.principal, actor, fixtureRead(first.identity.principal));
-        } else if (variant !== "replaced inert directory") {
+        } else {
           setFixtureDacl(retained, fixtureDeny(actor) + fixtureAdmin(supervisor) +
             (variant === "unknown grant" ? "" : fixtureAdmin("BU")));
           if (variant === "unknown grant") {
             // Retain the terminal directory and use an already enumerated run with no issuance.
             const unissued = path.join(root, "zzz-unissued");
-            windowsApi().setFileAce(unissued, actor, true, FILE_ACCESS.READ_EXECUTE);
+            windowsApi().setFileAce(unissued, first.identity.principal, true, FILE_ACCESS.READ_EXECUTE);
           }
         }
         return facts;
       } });
       if (variant === "unknown grant") mkdirSync(path.join(root, "zzz-unissued"));
       const reason = variant === "released grant" ? "peer grant on a released or sealed issuance"
-        : variant === "unknown grant" ? "peer grant without a durable live issuance"
-        : variant === "replaced inert directory" ? "peer issuance directory identity mismatch" : "extra inherited allow";
+        : variant === "unknown grant" ? "peer grant without a durable live issuance" : "extra inherited allow";
       expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot })).toMatchObject({
         established: false, reason: expect.stringContaining(reason),
       });
@@ -645,6 +652,7 @@ describe("launcher issuance regressions", () => {
     }
   });
 
+  // The round-20 isolated measurement was 12.28 s for both rows, and a loaded row exceeded Bun's 5 s default.
   windowsTest.each([true, false])("two launcher processes serialize the same protected registry (shared directory %s)", async shared => {
     const root = freshDir("issuance-process-lock");
     mkdirSync(path.join(root, "race"));
@@ -688,7 +696,7 @@ describe("launcher issuance regressions", () => {
       if (first.exitCode === null) first.kill();
       if (second?.exitCode === null) second.kill();
     }
-  });
+  }, 45_000);
 
   windowsTest("XC16-m1 publishing a peer reference cannot leave an issuance on failure", async () => {
     const previous = process.env.AFW_WORK_ROOT;
@@ -976,6 +984,252 @@ describe("launcher issuance regressions", () => {
       assignment: { ...fixture.assignment, runIncarnation: sha(fixture.workerId) } };
   };
   const leaseDirectory = () => path.join(resolveWorkRoot().workRoot, "worker-leases");
+  async function duringSiblingBootstrap<T>(scope: string, pair: readonly EstablishedConfinement[], check: () => Promise<T>): Promise<T> {
+    if (process.platform !== "win32") return check();
+    const unused = nativeFixtureAccounts(4).find(account => pair.every(worker => worker.identity.account !== account));
+    if (!unused) throw new Error("A third distinct fixture account is required");
+    const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
+    const sibling = launcherOf(1, { fixtureAccounts: [unused], runner: { ...bootstrapRunner,
+      runConfinedBootstrap(d, config, digest, open) {
+        return bootstrapRunner.runConfinedBootstrap(d, config, digest, async stage => {
+          const child = await open(stage);
+          if (stage === "probe") { entered.resolve(); await proceed.promise; }
+          return child;
+        });
+      },
+    } });
+    const pending = sibling.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    const blocked = Symbol();
+    let result: Promise<T> | undefined;
+    try {
+      await Promise.race([entered.promise, pending.then(() => { throw new Error("The sibling did not enter bootstrap"); })]);
+      result = check();
+      expect(await Promise.race([result, Bun.sleep(100).then(() => blocked)])).toBe(blocked);
+    } finally {
+      proceed.resolve();
+      const issued = await pending;
+      if (!issued.established) throw new Error(issued.reason);
+      if (result) await Promise.allSettled([result]);
+      expect(sibling.releaseUnopened(issued)).toBe(true);
+    }
+    return result!;
+  }
+  test("the exported registry creator refuses an existing directory", () => {
+    const scope = freshDir("existing-registry");
+    mkdirSync(registryRoot(scope));
+    expect(() => createTrustedRegistryRoot(registryRoot(scope))).toThrow(/already exists/i);
+    expect(readdirSync(registryRoot(scope))).toEqual([]);
+  });
+
+  test("the exported registry creator refuses a redirected parent without creating the registry", () => {
+    const scope = freshDir("redirected-registry");
+    const target = freshDir("registry-link-target");
+    const link = path.join(scope, "link");
+    symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+    try {
+      expect(() => createTrustedRegistryRoot(path.join(link, "runs"))).toThrow();
+      expect(existsSync(registryRoot(target))).toBe(false);
+    } finally { unlinkSync(link); }
+  });
+
+  windowsTest("a scope root altered after creation is refused at issuance", async () => {
+    const fixture = fixtureOf();
+    const root = registryRoot(fixture.runRegistryWorkRoot);
+    createTrustedRegistryRoot(root);
+    setFixtureDacl(root, fixtureAdmin(windowsApi().currentUserSid(), false), false, true);
+    expect(await launcherOf(1).establish(fixture)).toMatchObject({ established: false, reason: "root: unprotected root" });
+  });
+
+  windowsTest.each(["group", "non-user", "unresolved"] as const)("the composed resolver refuses a %s account", async kind => {
+    const launcher = launcherOf(1, { windowsApi: { lookupAccount(account) {
+      if (kind === "unresolved") return undefined;
+      return { sid: kind === "group" ? "S-1-5-32-545" : windowsApi().lookupAccount(account)!.sid, user: false };
+    } } });
+    expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining(
+      kind === "unresolved" ? "account does not resolve" : "not the resolved user account") });
+  });
+
+  windowsTest("a later resolver substitution cannot change the established launcher's account checks", async () => {
+    const nativeLookup = (account: string) => windowsApi().lookupAccount(account);
+    let unavailable = false;
+    const api = { lookupAccount: (account: string) => unavailable ? undefined : nativeLookup(account) };
+    const launcher = launcherOf(2, { windowsApi: api });
+    const worker = await launcher.establish(fixtureOf());
+    if (!worker.established) throw new Error(worker.reason);
+    const { issuanceDigest } = launcherIssuanceOf(worker)!;
+    try {
+      unavailable = true;
+      api.lookupAccount = nativeLookup;
+      expect(launcher.readIssuance(issuanceDigest)).toBeUndefined();
+      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("does not resolve") });
+    } finally { expect(launcher.releaseUnopened(worker)).toBe(true); }
+  });
+
+  windowsTest("released issuances and refused and throwing registry walks leave the issuance store removable", async () => {
+    const previous = process.env.AFW_WORK_ROOT!;
+    process.env.AFW_WORK_ROOT = freshDir("issuance-close-handles");
+    const store = leaseDirectory();
+    try {
+      const launcher = launcherOf(1);
+      const worker = await launcher.establish(fixtureOf());
+      if (!worker.established) throw new Error(worker.reason);
+      const record = launcherIssuanceOf(worker)!;
+      expect(launcher.readIssuance(record.issuanceDigest)?.principal).toBe(worker.identity.principal);
+      expect(() => renameSync(issuanceRecordFile(worker).replace(/\.json$/, ".live"), path.join(store, "retained"))).toThrow();
+      expect(launcher.releaseUnopened(worker)).toBe(true);
+      const observations = path.join(store, "observations");
+      setFixtureDacl(observations, fixtureAdmin(windowsApi().currentUserSid(), false), false, true);
+      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("unprotected issuance store") });
+      setFixtureDacl(observations, fixtureAdmin(windowsApi().currentUserSid(), false), true);
+      const redirected = path.join(observations, "redirected");
+      symlinkSync(store, redirected, "junction");
+      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringMatching(/redirected|safely/) });
+      unlinkSync(redirected);
+      const index = path.join(store, "issuances", "run-directories");
+      const throwing = launcherOf(1, { measure(facts) {
+        renameSync(index, index + "-saved");
+        writeFileSync(index, "fixture path collision");
+        return facts;
+      } });
+      expect(await throwing.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringMatching(/ENOTDIR|ENOENT/) });
+      rmSync(store, { recursive: true });
+      expect(existsSync(store)).toBe(false);
+    } finally { process.env.AFW_WORK_ROOT = previous; }
+  });
+
+  windowsTest("a waiting establishment distinguishes a live holder from an unheld stale lock", async () => {
+    const scope = freshDir("busy-registry");
+    const root = registryRoot(scope);
+    createTrustedRegistryRoot(root);
+    const lock = path.join(root, ".afw-establishment.lock");
+    const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
+    const holder = launcherOf(1, { runner: { ...bootstrapRunner,
+      runConfinedBootstrap(d, config, digest, open) {
+        return bootstrapRunner.runConfinedBootstrap(d, config, digest, async stage => {
+          const child = await open(stage);
+          if (stage === "probe") { entered.resolve(); await proceed.promise; }
+          return child;
+        });
+      },
+    } });
+    const pending = holder.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    const launcher = launcherOf(1, { registryWaitMs: 80 });
+    try {
+      await Promise.race([entered.promise, pending.then(() => { throw new Error("The holder did not enter bootstrap"); })]);
+      const blocked = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+      expect(blocked).toMatchObject({ established: false, state: "busy", reason: expect.stringContaining("holder: launcher process " + process.pid) });
+      if (blocked.established) launcher.releaseUnopened(blocked);
+    } finally {
+      proceed.resolve();
+      const issued = await pending;
+      if (!issued.established) throw new Error(issued.reason);
+      expect(holder.releaseUnopened(issued)).toBe(true);
+    }
+    writeFileSync(lock, "an unheld lock");
+    try {
+      expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope })).toMatchObject({ established: false,
+        state: "failed", reason: expect.stringContaining("verify it offline") });
+      expect(readFileSync(lock, "utf8")).toBe("an unheld lock");
+    } finally { unlinkSync(lock); }
+  });
+
+  windowsTest.each(["released with deleted account", "recreated without a grant", "live without a grant", "live with deleted account"] as const)(
+    "the registry census classifies a peer %s before resolving its old record", async scenario => {
+      const scope = freshDir("retired-peer");
+      const accountApi = windowsApi();
+      let removed: string | undefined;
+      const lookup = { lookupAccount(account: string) { return account === removed ? undefined : accountApi.lookupAccount(account); } };
+      const earlier = launcherOf(1, { windowsApi: lookup });
+      const launcher = launcherOf(1, { windowsApi: lookup });
+      const old = await earlier.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+      if (!old.established) throw new Error(old.reason);
+      const oldIdentity = launcherIssuanceOf(old)!.issuance.runDirectoryIdentity;
+      try {
+        if (!scenario.startsWith("live")) expect(earlier.releaseUnopened(old)).toBe(true);
+        if (scenario === "recreated without a grant") {
+          const directory = path.join(old.spawn.registryDirectory, old.spawn.assignment.runId);
+          renameSync(directory, path.join(scope, "retired"));
+          mkdirSync(directory);
+          expect(controlDirectoryIdentity(directory)).not.toBe(oldIdentity);
+        } else if (scenario === "live without a grant") {
+          windowsApi().removeFileAces(path.join(old.spawn.registryDirectory, old.spawn.assignment.runId), old.identity.principal, true);
+          await expect(dispatchFixture(earlier, old.spawn)).rejects.toThrow("owner: missing grant");
+        } else { removed = old.identity.account; }
+        const newer = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+        if (scenario === "live with deleted account") {
+          expect(newer).toMatchObject({ established: false, reason: expect.stringContaining("peer issuance account does not resolve") });
+        } else {
+          if (!newer.established) throw new Error(newer.reason);
+          expect(launcher.releaseUnopened(newer)).toBe(true);
+        }
+      } finally { if (scenario.startsWith("live")) expect(earlier.releaseUnopened(old)).toBe(true); }
+    });
+
+  windowsTest.each(["honest", "hook only", "missing callback", "missing report", "SID", "groups", "privileges", "integrity", "dispatch"] as const)(
+    "creation-time token inspection handles %s facts", async scenario => {
+      const tokenFacts = (sid: string): WindowsCreationTokenFacts => ({ accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192",
+        groups: [{ sid: "S-1-5-32-545", attributes: 7 }], privileges: [{ luid: "0000000000000017", attributes: 3 }] });
+      const tokens = new Map<bigint, WindowsCreationTokenFacts>();
+      let token = 0n;
+      const launcher = launcherOf(1, {
+        windowsApi: { lookupAccount: account => windowsApi().lookupAccount(account), readCreationToken: handle => tokens.get(handle)! },
+        ...(scenario !== "hook only" && { inspectToken(d: EffectiveLaunchDescriptor, stage: "probe" | "harness" | "dispatch") {
+          if (scenario === "missing callback" && stage === "harness") return undefined;
+          const facts = tokenFacts(d.principal);
+          tokens.set(++token, scenario === "dispatch" && stage === "dispatch" ? { ...facts, integritySid: "S-1-16-12288" } : facts);
+          return token;
+        } }),
+        runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open) {
+          const report = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open);
+          const facts = tokenFacts(d.principal);
+          const disagreement: Partial<WindowsCreationTokenFacts> = {
+            ...(scenario === "SID" && { accountSid: "S-1-5-21-0-0-0-1393" }),
+            ...(scenario === "groups" && { groups: [{ sid: "S-1-5-32-545", attributes: 1 }] }),
+            ...(scenario === "privileges" && { privileges: [] }),
+            ...(scenario === "integrity" && { integritySid: "S-1-16-12288" }),
+          };
+          Object.assign(report.trusted.stages.probe.hook, { tokenFacts: facts });
+          if (scenario !== "missing report") Object.assign(report.trusted.stages.harness.hook, { tokenFacts: { ...facts, ...disagreement } });
+          return { ...report, probe: controlsFromTrusted(report.trusted, "probe"), harness: controlsFromTrusted(report.trusted, "harness"),
+            controlObservation: controlObservationOfTrusted(report.trusted, d) };
+        } },
+      });
+      const fixture = fixtureOf();
+      const before = new Set(issuanceFiles());
+      const outcome = await launcher.establish(fixture);
+      if (scenario !== "honest" && scenario !== "hook only" && scenario !== "dispatch") {
+        try { expect(outcome).toMatchObject({ established: false, reason: expect.stringContaining("creation-time token") }); }
+        finally { if (outcome.established) launcher.releaseUnopened(outcome); }
+        expectNoDurableIssuance(fixture, before);
+        return;
+      }
+      if (!outcome.established) throw new Error(outcome.reason);
+      try {
+        const { issuanceDigest } = launcherIssuanceOf(outcome)!;
+        const facts = tokenFacts(outcome.identity.principal);
+        expect(launcher.readIssuance(issuanceDigest)?.creationToken).toEqual(scenario === "hook only"
+          ? { source: "hook-reported-only", probe: facts, harness: facts } : { source: "native", facts });
+        if (scenario === "dispatch") await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow("differs from the issued worker token");
+      } finally {
+        // No child was created when the creator's before-resume inspection threw.
+        expect(launcher.releaseUnopened(outcome)).toBe(true);
+      }
+    });
+
+  windowsTest("the default creation-time query refuses the actual supervisor token as a worker token", async () => {
+    const kernel = dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" } });
+    const security = dlopen("advapi32.dll", { OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" } });
+    const token = new BigUint64Array(1);
+    try {
+      expect(security.symbols.OpenProcessToken(kernel.symbols.GetCurrentProcess(), 8 /* TOKEN_QUERY */, token)).not.toBe(0);
+      const launcher = launcherOf(1, { inspectToken: () => token[0]! });
+      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: "The native creation-time token differs from the issued worker token" });
+    } finally {
+      if (token[0]) kernel.symbols.CloseHandle(token[0]);
+      security.close();
+      kernel.close();
+    }
+  });
   function issuanceFiles(): string[] {
     const issuances = path.join(leaseDirectory(), "issuances");
     return existsSync(issuances) ? readdirSync(issuances).filter(file => file.endsWith(".json")) : [];
@@ -1321,11 +1575,13 @@ describe("launcher issuance regressions", () => {
     }
   });
 
-  test("XC11-M1 git-admin seals the observed denial and positive control for both live issued workers", async () => {
+  test("an exported scope root admits issuance, git-admin sealing and dispatch with a sibling in bootstrap", async () => {
     const receivers = new Map<EffectiveLaunchDescriptor, number>();
-    const launcher = launcherOf(2, { receivers });
+    const launcher = launcherOf(2, { receivers, cancellable: true });
     const commonDirectory = freshDir("issuance-git-admin");
     const registryScope = freshDir("issuance-git-registry");
+    createTrustedRegistryRoot(registryRoot(registryScope));
+    preparedRegistryRoots.add(registryRoot(registryScope));
     const admin = path.join(commonDirectory, "worktrees", "second");
     expect(Bun.spawnSync(["git", "init", "--bare"], { cwd: commonDirectory }).exitCode).toBe(0);
     mkdirSync(path.join(commonDirectory, "objects", "ab"), { recursive: true });
@@ -1459,13 +1715,16 @@ describe("launcher issuance regressions", () => {
     expect(readLauncherIssuance(first.issuanceDigest)?.gitAdmin).toBeUndefined();
     checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherGitAdminObservations(pair, [first, second]),
       "run-store");
-    const seal = bindLauncherGitAdminObservations(pair, [first, second]);
+    const [seal, child] = await duringSiblingBootstrap(registryScope, pair, () => Promise.all([
+      awaitLauncherGitAdminSeal(pair, [first, second]), dispatchFixture(launcher, pair[0].spawn),
+    ]));
     expect(seal.workers.map(worker => worker.issuanceDigest)).toEqual([first.issuanceDigest, second.issuanceDigest]);
     for (const [i, worker] of pair.entries()) {
       expect(launcherIssuanceOf(worker)?.issuance.gitAdmin).toEqual(seal);
       expect(readLauncherIssuance(observations[i]!.issuanceDigest)?.gitAdmin).toEqual(seal);
     }
-    expect(launcher.releaseUnopened(pair[0])).toBe(true);
+    await child.cancel();
+    expect(await pair[0].fenceSource.observe(pair[0].spawn.assignment)).toMatchObject({ observation: "terminated" });
     expect(() => bindLauncherGitAdminObservations(pair, [first, second])).toThrow("two live ordered workspace-write issuances");
     expect(launcher.releaseUnopened(pair[1])).toBe(true);
   });
@@ -1473,11 +1732,13 @@ describe("launcher issuance regressions", () => {
   test.each([
     ["workspace-write", "route"], ["read-only", "route"],
     ["workspace-write", "OS control"], ["read-only", "OS control"],
-  ] as const)("CONTRACT-M4 and RR9-M1 seal a writer and a %s worker under both live launcher issuances (%s)", async (peerGrant, exercise) => {
+  ] as const)("CONTRACT-M4 and RR9-M1 seal cross-run controls for a writer and a %s worker in a trusted scope (%s)", async (peerGrant, exercise) => {
     const launcher = launcherOf();
     const request = requestOf();
     const workRoot = resolveWorkRoot().workRoot;
     const registryScope = freshDir("issuance-pair-registry");
+    createTrustedRegistryRoot(registryRoot(registryScope));
+    preparedRegistryRoots.add(registryRoot(registryScope));
     const osOnly = exercise === "OS control";
     const workerIds = [`issuance-${RUN}-os-left-${++unique}`, `issuance-${RUN}-os-right-${++unique}`] as const;
     const osControlAttempt = { revision: request.revision, nonce: request.nonce, workerIds };
@@ -1693,7 +1954,7 @@ describe("launcher issuance regressions", () => {
     }
     checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations),
       "run-store");
-    const binding = bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations);
+    const binding = await duringSiblingBootstrap(registryScope, pair, () => awaitLauncherCrossRunSeal(pair, [withTarget, entries[1]!], observations));
     expect(binding.readPeerCheckout).toBe(true);
     if (osOnly) {
       const measured = binding.receiptBodies?.osControls?.workers;

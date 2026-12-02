@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:3e15adbf8ed82829132d555782e4f3046f6b15098d38dcd9c26faeac21dbbe78",
+  "evidenceDigest": "sha-256:0918d9f4b25a9b6a2a7f177683ddd0be4030b92f2ae388df49bd42a45aee7d5f",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,7 +76,7 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:3e15adbf8ed82829132d555782e4f3046f6b15098d38dcd9c26faeac21dbbe78",
+    "boundEvidenceDigest": "sha-256:0918d9f4b25a9b6a2a7f177683ddd0be4030b92f2ae388df49bd42a45aee7d5f",
     "receiptDigest": "sha-256:86149874a90e47a84751fb7f22c51e829380eec7518775ca6dc97165e762f38f"
   },
   "phase": "phase-1",
@@ -148,14 +148,15 @@
           "name": "runner-provisioning",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
             "os.worker-credential-refs",
             "os.process-creation-right",
             "os.egress-rule-group",
-            "os.run-registry-protected"
+            "os.run-registry-protected",
+            "os.issuance-store-protected"
           ]
         },
         {
@@ -172,7 +173,7 @@
           "name": "probe:claude-cli/stream",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.claude.model-pinned, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.claude.model-pinned, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -180,6 +181,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.claude.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -188,7 +190,7 @@
           "name": "probe:codex-exec/exec",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -196,6 +198,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
             "operator.live-spend-consent"
@@ -205,7 +208,7 @@
           "name": "probe:codex-exec/app-server",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -213,6 +216,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
             "operator.live-spend-consent"
@@ -222,7 +226,7 @@
           "name": "probe:agy-cli/stream",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned, harness.agy.auth, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned, harness.agy.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -230,6 +234,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.agy.installed",
             "harness.agy.version-pinned",
             "harness.agy.model-pinned",
@@ -241,7 +246,7 @@
           "name": "probe:opencode/acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.opencode.model-pinned, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.opencode.model-pinned, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -249,6 +254,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -257,7 +263,7 @@
           "name": "probe:opencode/standalone",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.opencode.model-pinned, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.opencode.model-pinned, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -265,6 +271,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -273,7 +280,7 @@
           "name": "probe:opencode/http",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.opencode.model-pinned, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.opencode.model-pinned, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -281,6 +288,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -289,7 +297,7 @@
           "name": "probe:opencode/free-model",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.opencode.model-pinned",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.opencode.model-pinned",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -297,6 +305,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned"
           ]
         },
@@ -304,7 +313,7 @@
           "name": "probe:pi-rpc/rpc",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -312,6 +321,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
@@ -323,7 +333,7 @@
           "name": "probe:pi-rpc/json",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -331,6 +341,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
@@ -342,7 +353,7 @@
           "name": "probe:pi-rpc/acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, route.pi-acp.peer, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, route.pi-acp.peer, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -350,6 +361,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
@@ -362,7 +374,7 @@
           "name": "probe:hermes/acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -370,6 +382,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
             "harness.hermes.model-pinned",
@@ -381,7 +394,7 @@
           "name": "probe:hermes/oneshot",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -389,6 +402,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
             "harness.hermes.model-pinned",
@@ -400,7 +414,7 @@
           "name": "probe:copilot/json",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned, harness.copilot.auth, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned, harness.copilot.auth, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -408,6 +422,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.copilot.installed",
             "harness.copilot.version-pinned",
             "harness.copilot.model-pinned",
@@ -419,7 +434,7 @@
           "name": "probe:acp-generic/claude-agent-acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.claude.model-pinned, route.acp-generic.claude-agent-acp.peer, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.claude.model-pinned, route.acp-generic.claude-agent-acp.peer, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -427,6 +442,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.claude.model-pinned",
             "route.acp-generic.claude-agent-acp.peer",
             "operator.live-spend-consent"
@@ -436,7 +452,7 @@
           "name": "probe:acp-generic/codex-acp",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.codex.version-pinned, harness.codex.model-pinned, route.acp-generic.codex-acp.peer, operator.live-spend-consent",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.codex.version-pinned, harness.codex.model-pinned, route.acp-generic.codex-acp.peer, operator.live-spend-consent",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -444,6 +460,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
             "route.acp-generic.codex-acp.peer",
@@ -518,7 +535,7 @@
           "name": "narrowed-grant-os-denial",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -526,6 +543,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "probe.harness-turn"
           ]
         },
@@ -533,7 +551,7 @@
           "name": "writers-two-harnesses",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -541,6 +559,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -549,35 +568,7 @@
           "name": "git-admin-denied",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected",
-          "prerequisites": [
-            "os.worker-accounts",
-            "os.worker-sids",
-            "os.worker-credential-refs",
-            "os.process-creation-right",
-            "os.egress-rule-group",
-            "os.run-registry-protected"
-          ]
-        },
-        {
-          "name": "cross-run-denials",
-          "kind": "real",
-          "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected",
-          "prerequisites": [
-            "os.worker-accounts",
-            "os.worker-sids",
-            "os.worker-credential-refs",
-            "os.process-creation-right",
-            "os.egress-rule-group",
-            "os.run-registry-protected"
-          ]
-        },
-        {
-          "name": "negative-writers",
-          "kind": "real",
-          "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -585,6 +576,37 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected"
+          ]
+        },
+        {
+          "name": "cross-run-denials",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "os.run-registry-protected",
+            "os.issuance-store-protected"
+          ]
+        },
+        {
+          "name": "negative-writers",
+          "kind": "real",
+          "outcome": "unsupported",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
+          "prerequisites": [
+            "os.worker-accounts",
+            "os.worker-sids",
+            "os.worker-credential-refs",
+            "os.process-creation-right",
+            "os.egress-rule-group",
+            "os.run-registry-protected",
+            "os.issuance-store-protected",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -593,7 +615,7 @@
           "name": "interrupt-race-resumers",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -601,6 +623,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -609,7 +632,7 @@
           "name": "exact-two-commit-merge",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -617,6 +640,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -625,7 +649,7 @@
           "name": "cross-model-live",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -633,6 +657,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -641,7 +666,7 @@
           "name": "same-family-rejected-live",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -649,6 +674,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -671,7 +697,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.claude.model-pinned, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.claude.model-pinned, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -701,6 +727,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.claude.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -711,7 +738,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.codex.version-pinned, harness.codex.model-pinned, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -741,6 +768,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
             "operator.live-spend-consent"
@@ -773,6 +801,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
             "operator.live-spend-consent"
@@ -784,7 +813,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned, harness.agy.auth, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.agy.installed, harness.agy.version-pinned, harness.agy.model-pinned, harness.agy.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -814,6 +843,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.agy.installed",
             "harness.agy.version-pinned",
             "harness.agy.model-pinned",
@@ -827,7 +857,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.opencode.model-pinned, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.opencode.model-pinned, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -857,6 +887,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -888,6 +919,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -919,6 +951,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned",
             "operator.live-spend-consent"
           ]
@@ -952,6 +985,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.opencode.model-pinned"
           ]
         }
@@ -961,7 +995,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.pi.installed, harness.pi.version-pinned, harness.pi.model-pinned, harness.pi.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -991,6 +1025,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
@@ -1025,6 +1060,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
@@ -1061,6 +1097,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.pi.installed",
             "harness.pi.version-pinned",
             "harness.pi.model-pinned",
@@ -1075,7 +1112,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.hermes.installed, harness.hermes.version-pinned, harness.hermes.model-pinned, harness.hermes.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -1105,6 +1142,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
             "harness.hermes.model-pinned",
@@ -1139,6 +1177,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.hermes.installed",
             "harness.hermes.version-pinned",
             "harness.hermes.model-pinned",
@@ -1152,7 +1191,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned, harness.copilot.auth, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.copilot.installed, harness.copilot.version-pinned, harness.copilot.model-pinned, harness.copilot.auth, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -1182,6 +1221,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.copilot.installed",
             "harness.copilot.version-pinned",
             "harness.copilot.model-pinned",
@@ -1195,7 +1235,7 @@
       "delivered": true,
       "probe": {
         "state": "unsupported",
-        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, harness.claude.model-pinned, route.acp-generic.claude-agent-acp.peer, operator.live-spend-consent"
+        "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, harness.claude.model-pinned, route.acp-generic.claude-agent-acp.peer, operator.live-spend-consent"
       },
       "routes": [
         {
@@ -1227,6 +1267,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.claude.model-pinned",
             "route.acp-generic.claude-agent-acp.peer",
             "operator.live-spend-consent"
@@ -1261,6 +1302,7 @@
             "os.process-creation-right",
             "os.egress-rule-group",
             "os.run-registry-protected",
+            "os.issuance-store-protected",
             "harness.codex.version-pinned",
             "harness.codex.model-pinned",
             "route.acp-generic.codex-acp.peer",
@@ -2241,6 +2283,10 @@
       },
       {
         "id": "os.run-registry-protected",
+        "present": false
+      },
+      {
+        "id": "os.issuance-store-protected",
         "present": false
       },
       {

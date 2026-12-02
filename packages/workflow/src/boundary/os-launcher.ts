@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { dlopen, read, type Pointer } from "bun:ffi";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest,
+import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest, isWindowsCreationTokenFacts,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, gitAdminTrialTargetMatches, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf,
   ownerRunStoreGrantDigest, verifiesRunStoreAccess, type GitAdminIssuanceBaseline, type RunStoreAccessMeasurement, type RunStoreRights,
   type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type GitAdminTrialKind,
   type GitAdminTrialPositiveControl, type GitAdminWorkerIssuance, type HarnessStageEvidence,
-  type LaunchIssuanceRecord, type OsCrossRunReceipt, type OsCrossRunWorkerReceipts } from "@afw/schemas";
+  type IssuedCreationToken, type LaunchIssuanceRecord, type OsCrossRunReceipt, type OsCrossRunWorkerReceipts, type WindowsCreationTokenFacts } from "@afw/schemas";
 import { repoRoot, resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
@@ -28,7 +28,7 @@ import { refuseTransport, TransportBoundaryError } from "./refusal.ts";
 import { routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
 import { windowsApi } from "./windows/ffi.ts";
 import { NativeFrame } from "./windows/ffi-guards.ts";
-import { ACE_INHERIT, FILE_ACCESS } from "./windows/win-api.ts";
+import { ACE_INHERIT, FILE_ACCESS, type WinHandle, type WindowsApi } from "./windows/win-api.ts";
 
 export const LAUNCHER_REVISION = "afw-os-launcher/2";
 export const CONFINED_CREATION_PREREQUISITE =
@@ -93,13 +93,22 @@ export interface ConfinedProcess {
   readonly exited: Promise<number>;
   cancel(): Promise<void>;
 }
+/** Called synchronously once with a borrowed TOKEN_QUERY-only handle for the suspended child.
+ * A throwing inspection aborts creation before the creator resumes the child. The creator owns the handle. */
+export type InspectCreationToken = (token: WinHandle) => void;
+type BootstrapStage = "probe" | "harness";
+export interface CreationTokenHookReport {
+  readonly tokenFacts?: WindowsCreationTokenFacts;
+}
+type BootstrapTokenReports = { readonly stages: Record<BootstrapStage, { readonly hook: CreationTokenHookReport }> };
 /** Implemented by the designated runner's privileged process creator in Wave 6.
  * It creates the exact executable in the bound job, checkout and sanitized home.
  * It owns applying confinement before any child runs and revoking it after native cleanup.
  * It must keep the executable revision pinned and observe the whole job independently. */
 export interface ConfinedChildCreator {
-  open(descriptor: EffectiveLaunchDescriptor, args: readonly string[]): Promise<ConfinedProcess>;
-  bootstrap(descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness"): Promise<ConfinedProcess>;
+  readonly supportsCreationTokenInspection?: true;
+  open(descriptor: EffectiveLaunchDescriptor, args: readonly string[], inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess>;
+  bootstrap(descriptor: EffectiveLaunchDescriptor, stage: BootstrapStage, inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess>;
   /** Observe exit or revoke all rights on any probe descendants before lease reuse. */
   finishBootstrap(descriptor: EffectiveLaunchDescriptor): Promise<boolean>;
   /** Verify that no worker or receiver job is live and revoke the unopened session. */
@@ -125,6 +134,7 @@ export interface RunStoreAccessTargets {
 }
 /** The collector's report-ready bootstrap results accompany the verified OS observation. */
 export type LauncherBootstrapObservation = OsBootstrapObservation & {
+  readonly trusted?: TrustedBootstrapObservation & BootstrapTokenReports;
   readonly controlObservation?: ControlObservation;
   readonly harnessStage?: HarnessStageEvidence;
 };
@@ -140,7 +150,7 @@ export type TrustedHarnessTurnExercise = Omit<TrustedHarnessExercise, "kind" | "
 
 export type VerifiedHarnessTurnBootstrap = OsBootstrapObservation & {
   readonly controlObservation: ControlObservation;
-  readonly trusted: TrustedBootstrapObservation & {
+  readonly trusted: TrustedBootstrapObservation & BootstrapTokenReports & {
     readonly stages: { readonly harness: { readonly harness: TrustedHarnessTurnExercise } };
   };
 };
@@ -267,6 +277,13 @@ export interface OsBoundaryLauncherBackends {
   readonly verifyHarnessTurnBootstrap?: (raw: unknown, descriptor: EffectiveLaunchDescriptor) => VerifiedHarnessTurnBootstrap;
   readonly fenceObserver?: ProcessFenceObserver;
   readonly platform?: string;
+  /** Maximum time to wait for a busy registry or issuance-store lock. */
+  readonly registryWaitMs?: number;
+  /** The same account API used by the composed Windows creator and identity source. */
+  readonly windowsApi?: Pick<WindowsApi, "lookupAccount"> & {
+    /** Optional native query implementation on the composed API. Defaults to the launcher query. */
+    readCreationToken?(token: WinHandle): WindowsCreationTokenFacts;
+  };
 }
 
 function requireIssuanceComponents(observation: Partial<OsBootstrapObservation> | null | undefined, descriptor: EffectiveLaunchDescriptor): void {
@@ -345,6 +362,8 @@ export interface LauncherIssuance extends LaunchIssuanceRecord {
 const issuances = new WeakMap<EstablishedConfinement, {
   readonly issuance: LauncherIssuance; readonly issuanceDigest: string;
   readonly workRoot: string;
+  readonly registry: RegistryLockTarget | undefined;
+  readonly registryWaitMs: number;
   readonly verifyControlReceiver?: ConfinedChildCreator["verifyControlReceiver"];
   readonly runStoreRightsError: (peerDirectory: string) => string | undefined;
   readonly state: { live: boolean; crossRun?: CrossRunIssuance; gitAdmin?: GitAdminIssuance };
@@ -391,6 +410,7 @@ function windowsPathApi() {
     GetFileType: { args: ["u64"], returns: "u32" },
     QueryDosDeviceW: { args: ["ptr", "ptr", "u32"], returns: "u32" },
     ReadFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     CloseHandle: { args: ["u64"], returns: "i32" },
     LocalFree: { args: ["u64"], returns: "u64" },
   }).symbols;
@@ -405,8 +425,10 @@ let relativeOpenApi: ReturnType<typeof windowsRelativeOpenApi> | undefined;
 function linuxPathApi() {
   return dlopen("libc.so.6", {
     openat: { args: ["i32", "ptr", "i32"], returns: "i32" },
+    mkdirat: { args: ["i32", "ptr", "u32"], returns: "i32" },
     listxattr: { args: ["ptr", "ptr", "u64"], returns: "i64" },
     getxattr: { args: ["ptr", "ptr", "ptr", "u64"], returns: "i64" },
+    setxattr: { args: ["ptr", "ptr", "ptr", "u64", "i32"], returns: "i32" },
   }).symbols;
 }
 let linuxApi: ReturnType<typeof linuxPathApi> | undefined;
@@ -429,6 +451,9 @@ interface PathInspection {
 type OpenDirectoryVisitor = (directory: string, info: PathInspection, handle?: bigint) => void;
 
 const identityVolume = (identity: string) => identity.split(":", 2).join(":");
+class RegistryRootExistsError extends Error {
+  constructor() { super("The registry root already exists"); }
+}
 
 function windowsInfo(handle: bigint): Omit<PathInspection, "path"> {
   const api = pathApi ??= windowsPathApi();
@@ -452,7 +477,8 @@ function windowsFinalPath(handle: bigint, flags = 0): string {
   return windowsLocalPath(resolved.slice(4));
 }
 
-function openWindowsComponent(parent: bigint, component: string, read: boolean, security: boolean): bigint {
+function openWindowsComponent(parent: bigint, component: string, read: boolean, security: boolean,
+  createDirectoryWith?: bigint): bigint {
   const api = relativeOpenApi ??= windowsRelativeOpenApi();
   const frame = new NativeFrame();
   const name = Buffer.from(component, "utf16le");
@@ -464,6 +490,7 @@ function openWindowsComponent(parent: bigint, component: string, read: boolean, 
   attributes.writeBigUInt64LE(parent, 8);
   attributes.writeBigUInt64LE(frame.address(unicode), 16);
   attributes.writeUInt32LE(0x1040, 24); // OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE
+  if (createDirectoryWith !== undefined) attributes.writeBigUInt64LE(createDirectoryWith, 32);
   attributes.writeBigUInt64LE(frame.address(qos), 40);
   qos.writeUInt32LE(qos.length, 0);
   qos.writeUInt32LE(1, 4); // SecurityIdentification
@@ -473,8 +500,16 @@ function openWindowsComponent(parent: bigint, component: string, read: boolean, 
   // FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT.
   try {
     const access = 0x100080 | (read ? 1 : 0) | (security ? 0x20000 /* READ_CONTROL */ : 0);
-    const status = api.NtCreateFile(handle, access, attributes, Buffer.alloc(16), null, 0, 3, 1, 0x204020, null, 0);
-    if (status < 0 || !handle[0]) throw new Error("The local path component could not be opened safely");
+    const create = createDirectoryWith !== undefined;
+    const status = api.NtCreateFile(handle, access, attributes, Buffer.alloc(16), null, 0, 3,
+      create ? 2 /* FILE_CREATE */ : 1 /* FILE_OPEN */, create ? 0x204021 : 0x204020, null, 0);
+    if (status < 0 || !handle[0]) {
+      if (handle[0]) (pathApi ??= windowsPathApi()).CloseHandle(handle[0]);
+      if (create && (status >>> 0) === 0xc0000035 /* STATUS_OBJECT_NAME_COLLISION */) {
+        throw new RegistryRootExistsError();
+      }
+      throw new Error("The local path component could not be opened safely");
+    }
     return handle[0];
   } finally { frame.release(); }
 }
@@ -598,6 +633,7 @@ function windowsSecurityApi() {
     GetSecurityInfo: { args: ["u64", "u32", "u32", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
     GetSecurityDescriptorControl: { args: ["u64", "ptr", "ptr"], returns: "i32" },
     GetAce: { args: ["u64", "u32", "ptr"], returns: "i32" },
+    GetTokenInformation: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
     IsValidSid: { args: ["u64"], returns: "i32" },
   }).symbols;
 }
@@ -619,6 +655,59 @@ function windowsSid(pointer: Pointer): string {
     .reduce((value, byte) => value * 256 + byte, 0);
   const subAuthorities = Array.from({ length: read.u8(pointer, 1) }, (_, index) => read.u32(pointer, 8 + index * 4));
   return ["S", read.u8(pointer, 0), authority, ...subAuthorities].join("-");
+}
+
+function readWindowsCreationToken(token: WinHandle): WindowsCreationTokenFacts {
+  if (process.platform !== "win32") throw new Error("Creation-time token inspection requires Windows");
+  const api = securityApi ??= windowsSecurityApi();
+  const query = (kind: number) => {
+    const size = new Uint32Array(1);
+    api.GetTokenInformation(token, kind, null, 0, size);
+    if (size[0]! < 4 || size[0]! > 1_048_576) throw new Error("The suspended worker token could not be sized");
+    const data = Buffer.alloc(size[0]!);
+    if (!api.GetTokenInformation(token, kind, data, data.length, size)) throw new Error("The suspended worker token could not be read");
+    return data;
+  };
+  const sid = (data: Buffer, offset: number) => {
+    const pointer = data.readBigUInt64LE(offset);
+    if (!pointer || !api.IsValidSid(pointer)) throw new Error("The suspended worker token has an invalid SID");
+    return windowsSid(Number(pointer) as Pointer);
+  };
+  const rows = <T>(data: Buffer, offset: number, stride: number, row: (data: Buffer, offset: number) => T): T[] => {
+    const count = data.readUInt32LE(0);
+    if (offset + count * stride > data.length) throw new Error("The suspended worker token list is incomplete");
+    return Array.from({ length: count }, (_, i) => row(data, offset + i * stride));
+  };
+  return {
+    accountSid: sid(query(1 /* TokenUser */), 0),
+    groups: rows(query(2 /* TokenGroups */), 8, 16, (data, at) => ({ sid: sid(data, at), attributes: data.readUInt32LE(at + 8) })),
+    privileges: rows(query(3 /* TokenPrivileges */), 4, 12, (data, at) => ({
+      luid: data.readBigUInt64LE(at).toString(16).padStart(16, "0"), attributes: data.readUInt32LE(at + 8),
+    })),
+    integritySid: sid(query(25 /* TokenIntegrityLevel */), 0),
+  };
+}
+
+function canonicalTokenFacts(value: unknown): WindowsCreationTokenFacts | undefined {
+  if (!isWindowsCreationTokenFacts(value)) return undefined;
+  const { accountSid, groups, privileges, integritySid } = value;
+  const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  return { accountSid, integritySid,
+    groups: groups.map(({ sid, attributes }) => ({ sid, attributes })).sort((a, b) => order(a.sid, b.sid) || a.attributes - b.attributes),
+    privileges: privileges.map(({ luid, attributes }) => ({ luid, attributes })).sort((a, b) => order(a.luid, b.luid) || a.attributes - b.attributes),
+  };
+}
+
+function issueCreationToken(receipts: LauncherBootstrapObservation, inspected: ReadonlyMap<BootstrapStage, WindowsCreationTokenFacts>,
+  supported: boolean): IssuedCreationToken {
+  const probe = canonicalTokenFacts(receipts.trusted?.stages.probe.hook.tokenFacts);
+  const harness = canonicalTokenFacts(receipts.trusted?.stages.harness.hook.tokenFacts);
+  if (!supported) return { source: "hook-reported-only", ...(probe && { probe }), ...(harness && { harness }) };
+  if (!probe || !harness || !isDeepStrictEqual(probe, inspected.get("probe")) ||
+      !isDeepStrictEqual(harness, inspected.get("harness")) || !isDeepStrictEqual(probe, harness)) {
+    throw new Error("The native creation-time token differs from the hook report or issued worker token");
+  }
+  return { source: "native", facts: inspected.get("probe")! };
 }
 
 function windowsDirectorySecurity(handle: bigint): WindowsRegistrySecurity | undefined {
@@ -773,13 +862,80 @@ function requireWindowsLayout(security: WindowsRegistrySecurity, role: RegistryD
   if (error) throw new Error(role + ": " + error);
 }
 
+/** Create a daemon's registry before any run is registered. The parent must already exist. */
+export function createTrustedRegistryRoot(directory: string): void {
+  if (!path.isAbsolute(directory) || path.normalize(directory) !== directory ||
+      directory === path.dirname(directory) || containsObservedPath(repoRoot(), directory)) {
+    throw new Error("The registry root must be a canonical directory outside the repository");
+  }
+  const parent = path.dirname(directory);
+  const name = path.basename(directory);
+  readLocalDirectory(parent, (local, info, parentHandle) => {
+    if (lstatSync(path.join(local, name), { throwIfNoEntry: false })) throw new RegistryRootExistsError();
+    if (parentHandle !== undefined) {
+      const api = securityApi ??= windowsSecurityApi();
+      const kernel = pathApi ??= windowsPathApi();
+      const supervisor = windowsApi().currentUserSid();
+      const descriptor = new BigUint64Array(1);
+      const sddl = "O:" + supervisor + "D:P" + [...administrativeWindowsSids(supervisor)].map(sid => "(A;OICI;FA;;;" + sid + ")").join("");
+      if (!api.ConvertStringSecurityDescriptorToSecurityDescriptorW(windowsWide(sddl), 1, descriptor, null)) {
+        throw new Error("The trusted directory descriptor could not be created");
+      }
+      try {
+        const child = openWindowsComponent(parentHandle, name, false, true, descriptor[0]!);
+        try {
+          const identity = windowsInfo(child).identity;
+          readLocalDirectory(directory, (_local, found, handle) => {
+            if (found.identity !== identity || found.parentIdentity !== info.identity) throw new Error("The registry root parent or identity changed");
+            const security = verifiedWindowsSecurity(handle, "root");
+            if (security.ownerSid !== supervisor.toUpperCase()) throw new Error("The registry root owner is not the supervisor");
+            requireWindowsLayout(security, "root", undefined, supervisor);
+          }, true);
+        } finally { kernel.CloseHandle(child); }
+      } finally { kernel.LocalFree(descriptor[0]!); }
+      return;
+    }
+    const api = linuxApi ??= linuxPathApi();
+    const parentFd = Number(path.basename(local));
+    if (api.mkdirat(parentFd, Buffer.from(name + "\0"), 0o700) !== 0) throw new Error("The registry root could not be created once");
+    const child = api.openat(parentFd, Buffer.from(name + "\0"), 0x280000 /* O_PATH | O_CLOEXEC */ | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+    if (child < 0) throw new Error("The created registry root could not be opened safely");
+    try {
+      const fdPath = "/proc/self/fd/" + child;
+      const identity = posixInfo(child).identity;
+      // A minimal ACL clears any named entries inherited from the parent.
+      const acl = Buffer.alloc(28, 0xff);
+      acl.writeUInt32LE(2);
+      for (const [index, tag] of [1, 4, 32].entries()) {
+        acl.writeUInt16LE(tag, 4 + index * 8);
+        acl.writeUInt16LE(index === 0 ? 7 : 0, 6 + index * 8);
+      }
+      const target = Buffer.from(fdPath + "\0");
+      for (const kind of ["access", "default"]) {
+        if (api.setxattr(target, Buffer.from("system.posix_acl_" + kind + "\0"), acl, acl.length, 0) !== 0) {
+          throw new Error("The registry root ACL could not be set");
+        }
+      }
+      chmodSync(fdPath, 0o700);
+      readLocalDirectory(directory, (opened, found) => {
+        if (found.identity !== identity || found.parentIdentity !== info.identity) throw new Error("The registry root parent or identity changed");
+        const { uid, mode } = statSync(opened);
+        const worker = uid === 1 ? 2 : 1;
+        if (uid !== process.geteuid?.() || (mode & 0o7777) !== 0o700 || !posixDirectoryPermits(opened, "root", String(worker))) {
+          throw new Error("The created registry root permissions differ from the admitted layout");
+        }
+      });
+    } finally { closeSync(child); }
+  });
+}
+
 function withRunStoreDiagnostics<T>(check: () => T): T {
   try { return check(); }
   catch (error) { throw new Error("The measured run-store access disagrees with the run-store directory permissions: " + (error as Error).message); }
 }
 
 function verifyRegistryPermissions(registry: string, owner: string, peers: ReadonlyMap<string, string>,
-  principal: string, workRoot: string, temporaryPeer?: string, ownerIdentity?: string): void {
+  principal: string, workRoot: string, lookup: LookupWindowsAccount, temporaryPeer?: string, ownerIdentity?: string): void {
   withRunStoreDiagnostics(() => {
     if (process.platform !== "win32") {
       if (!posixDirectoryPermits(registry, "root", principal) || !posixDirectoryPermits(owner, "owner", principal)) {
@@ -814,17 +970,18 @@ function verifyRegistryPermissions(registry: string, owner: string, peers: Reado
       readLocalDirectory(peer, (_directory, info, handle) => {
         if (info.identity !== identity) throw new Error("peer directory identity changed during verification");
         const role = peer === temporaryPeer ? "probe" : "peer";
-        const issuance = role === "peer" ? readPeerRunIssuance(workRoot, peer, identity) : undefined;
         const security = verifiedWindowsSecurity(handle, role);
-        const layout = windowsRegistrySecurityError(security, role, principal, supervisor, issuance?.live ? issuance.record.principal : undefined);
-        if (layout === "extra allow or invalid read-only grant" && !issuance?.live && role === "peer") {
-          const admins = administrativeWindowsSids(supervisor);
-          const grants = security.aces.filter(ace => ace.type === 0 && ace.sid !== undefined && !admins.has(ace.sid));
-          if (grants.length === 1 && grants[0]?.flags === ACE_INHERIT && grants[0].mask === FILE_ACCESS.READ_EXECUTE) {
-            throw new Error(issuance ? "peer grant on a released or sealed issuance" : "peer grant without a durable live issuance");
-          }
+        const layout = windowsRegistrySecurityError(security, role, principal, supervisor);
+        if (!layout) return; // Denial-only directories have no live grant to authenticate.
+        const admins = administrativeWindowsSids(supervisor);
+        const grants = security.aces.filter(ace => ace.type === 0 && ace.sid !== undefined && !admins.has(ace.sid));
+        const grantee = grants.length === 1 ? grants[0]?.sid : undefined;
+        if (role !== "peer" || !grantee || windowsRegistrySecurityError(security, role, principal, supervisor, grantee)) {
+          throw new Error(role + ": " + layout);
         }
-        if (layout) throw new Error(role + ": " + layout);
+        const issuance = readPeerRunIssuance(workRoot, peer, identity, lookup);
+        if (!issuance?.live) throw new Error(issuance ? "peer grant on a released or sealed issuance" : "peer grant without a durable live issuance");
+        requireWindowsLayout(security, role, principal, supervisor, issuance.record.principal);
       }, true);
     }
   });
@@ -841,7 +998,7 @@ function writeRunIssuanceReference(workRoot: string, directory: string, digest: 
   }
 }
 
-function readPeerRunIssuance(workRoot: string, peer: string, identity: string):
+function readPeerRunIssuance(workRoot: string, peer: string, identity: string, lookup: LookupWindowsAccount):
   { readonly record: LauncherIssuance; readonly live: boolean } | undefined {
   const directory = registryRelative(workRoot, peer);
   const reference = runIssuanceFile(workRoot, directory);
@@ -862,14 +1019,17 @@ function readPeerRunIssuance(workRoot: string, peer: string, identity: string):
       !isDeepStrictEqual(record.runStoreRights, runStoreRightsOf(workRoot, path.dirname(peer), peer, record.principal))) {
     throw new Error("peer issuance does not match its assigned directory and grant");
   }
-  requireWindowsIssuanceAccount(record.account, record.principal, "peer issuance");
+  requireWindowsIssuanceAccount(record.account, record.principal, "peer issuance", lookup);
   return { record, live };
 }
 
-function requireWindowsIssuanceAccount(account: string, principal: string, subject: string): void {
+type LookupWindowsAccount = WindowsApi["lookupAccount"];
+const nativeAccountLookup: LookupWindowsAccount = account => windowsApi().lookupAccount(account);
+
+function requireWindowsIssuanceAccount(account: string, principal: string, subject: string, lookup: LookupWindowsAccount): void {
   const sid = principal.toUpperCase();
   if (!windowsAccountSid.test(sid)) throw new Error(subject + " principal is not a specific account SID");
-  const resolved = windowsApi().lookupAccount(account);
+  const resolved = lookup(account);
   if (!resolved) throw new Error(subject + " account does not resolve");
   if (!resolved.user || resolved.sid.toUpperCase() !== sid) throw new Error(subject + " principal is not the resolved user account");
 }
@@ -1091,11 +1251,15 @@ function readBaseLauncherIssuance(issuanceDigest: string, workRoot: string, noFo
 
 /** Read the launcher's durable issuance record by its digest (verified against the digest; undefined when absent or altered). */
 export function readLauncherIssuance(issuanceDigest: string, workRoot: string = resolveWorkRoot().workRoot): LauncherIssuance | undefined {
+  return readIssuance(issuanceDigest, workRoot, nativeAccountLookup);
+}
+
+function readIssuance(issuanceDigest: string, workRoot: string, lookup: LookupWindowsAccount): LauncherIssuance | undefined {
   const issued = readBaseLauncherIssuance(issuanceDigest, workRoot);
   if (issued && process.platform === "win32") {
     try {
       verifyWindowsIssuanceStore(workRoot, windowsApi().currentUserSid());
-      requireWindowsIssuanceAccount(issued.account, issued.principal, "worker issuance");
+      requireWindowsIssuanceAccount(issued.account, issued.principal, "worker issuance", lookup);
     } catch { return undefined; }
   }
   if (!issued?.attemptChallenge) return issued;
@@ -1123,8 +1287,12 @@ function writeControlObservation(workRoot: string, digest: string, observation: 
 
 /** Read the verified control body bound to a durable issuance. Historical issuances may have no body. */
 export function readLauncherControlObservation(issuanceDigest: string, workRoot: string = resolveWorkRoot().workRoot): ControlObservation | undefined {
+  return readIssuedControlObservation(issuanceDigest, workRoot, nativeAccountLookup);
+}
+
+function readIssuedControlObservation(issuanceDigest: string, workRoot: string, lookup: LookupWindowsAccount): ControlObservation | undefined {
   try {
-    const digest = readLauncherIssuance(issuanceDigest, workRoot)?.controlObservationDigest;
+    const digest = readIssuance(issuanceDigest, workRoot, lookup)?.controlObservationDigest;
     if (isRealDigest(digest)) return readControlObservationFile(controlObservationFile(workRoot, digest), digest);
   } catch { /* An invalid issuance cannot authorize an observation body. */ }
   return undefined;
@@ -1132,6 +1300,21 @@ export function readLauncherControlObservation(issuanceDigest: string, workRoot:
 
 /** Seal the observer's two git-admin trials while both workspace-write establishments are live. */
 export function bindLauncherGitAdminObservations(
+  confinements: readonly [EstablishedConfinement, EstablishedConfinement],
+  observations: readonly [GitAdminTrustedObservation, GitAdminTrustedObservation],
+): GitAdminIssuance {
+  return sealWithRegistry(confinements, () => sealGitAdminObservations(confinements, observations));
+}
+
+/** Wait for an in-progress establishment before reading the git-admin census. */
+export function awaitLauncherGitAdminSeal(
+  confinements: readonly [EstablishedConfinement, EstablishedConfinement],
+  observations: readonly [GitAdminTrustedObservation, GitAdminTrustedObservation],
+): Promise<GitAdminIssuance> {
+  return sealWithRegistryWait(confinements, () => sealGitAdminObservations(confinements, observations));
+}
+
+function sealGitAdminObservations(
   confinements: readonly [EstablishedConfinement, EstablishedConfinement],
   observations: readonly [GitAdminTrustedObservation, GitAdminTrustedObservation],
 ): GitAdminIssuance {
@@ -1268,6 +1451,23 @@ function osCrossRunWorkerReceipts(
  * replies. Both issuance lookups resolve the same attachment.
  */
 export function bindLauncherCrossRunObservations(
+  confinements: readonly [EstablishedConfinement, EstablishedConfinement],
+  entries: readonly LauncherCrossRunControlEntry[],
+  observations: readonly [LauncherCrossRunObservation, LauncherCrossRunObservation],
+): CrossRunIssuance {
+  return sealWithRegistry(confinements, () => sealCrossRunObservations(confinements, entries, observations));
+}
+
+/** Wait for an in-progress establishment before reading the cross-run census. */
+export function awaitLauncherCrossRunSeal(
+  confinements: readonly [EstablishedConfinement, EstablishedConfinement],
+  entries: readonly LauncherCrossRunControlEntry[],
+  observations: readonly [LauncherCrossRunObservation, LauncherCrossRunObservation],
+): Promise<CrossRunIssuance> {
+  return sealWithRegistryWait(confinements, () => sealCrossRunObservations(confinements, entries, observations));
+}
+
+function sealCrossRunObservations(
   confinements: readonly [EstablishedConfinement, EstablishedConfinement],
   entries: readonly LauncherCrossRunControlEntry[],
   observations: readonly [LauncherCrossRunObservation, LauncherCrossRunObservation],
@@ -1471,17 +1671,28 @@ export async function observeIssuedFence(source: WriterFenceSource | undefined, 
 
 const invalidWindowsHandle = 0xffffffffffffffffn;
 const registryEstablishmentLock = (registry: string) => path.join(registry, ".afw-establishment.lock");
+const defaultRegistryWaitMs = 60_000;
+class RegistryBusyError extends Error {}
 
 /** CREATE_NEW, exclusive and DELETE_ON_CLOSE. The kernel releases the entry on exit,
  * including a crash. A pre-existing entry is never taken over or removed. */
-function tryWindowsExclusiveFile(file: string): (() => void) | undefined {
+function tryWindowsExclusiveFile(file: string, recordHolder = false): (() => void) | undefined {
   const api = pathApi ??= windowsPathApi();
-  const handle = api.CreateFileW(windowsWide(file), 0x10000 /* DELETE */, 0, null, 1 /* CREATE_NEW */,
+  const handle = api.CreateFileW(windowsWide(file), recordHolder ? 0x40010000 /* GENERIC_WRITE | DELETE */ : 0x10000,
+    recordHolder ? 1 /* SHARE_READ for lock diagnostics */ : 0, null, 1 /* CREATE_NEW */,
     0x04200000 /* DELETE_ON_CLOSE | OPEN_REPARSE_POINT */, null);
   if (handle === invalidWindowsHandle) {
     const code = api.GetLastError();
     if (code === 80 || code === 183 || code === 32 || (code === 5 && lstatSync(file, { throwIfNoEntry: false }))) return undefined;
     throw new Error("The exclusive launcher file could not be created (Windows error " + code + ")");
+  }
+  if (recordHolder) {
+    const pid = Buffer.from(String(process.pid));
+    const written = new Uint32Array(1);
+    if (!api.WriteFile(handle, pid, pid.length, written, null) || written[0] !== pid.length) {
+      api.CloseHandle(handle);
+      throw new Error("The registry lock holder could not be recorded");
+    }
   }
   return () => {
     if (!api.CloseHandle(handle)) throw new Error("The exclusive launcher file could not be closed");
@@ -1502,14 +1713,106 @@ function hasWindowsLiveIssuance(file: string): boolean {
   throw new Error("The issuance lease could not be checked (Windows error " + code + ")");
 }
 
-async function awaitWindowsExclusiveFile(file: string, description: string): Promise<() => void> {
-  const until = Date.now() + 20_000;
-  do {
-    const leave = tryWindowsExclusiveFile(file);
-    if (leave) return leave;
-    await Bun.sleep(20);
-  } while (Date.now() < until);
-  throw new Error(description + " is held. If the file remains after all launcher processes exit, verify it offline before removing it.");
+function windowsLockContention(file: string, description: string): RegistryBusyError | undefined {
+  const api = pathApi ??= windowsPathApi();
+  const filename = windowsWide(file);
+  // An existing unheld file permits a write handle. A live holder shares reads only.
+  const probe = api.CreateFileW(filename, 0x40000000 /* GENERIC_WRITE */, 7, null, 3, 0x00200000, null);
+  if (probe !== invalidWindowsHandle) {
+    api.CloseHandle(probe);
+    throw new Error(description + " is stale. If the file remains after all launcher processes exit, verify it offline before removing it.");
+  }
+  const code = api.GetLastError();
+  if (code === 2) return undefined; // Holder closed the file between create and observation.
+  if (code !== 32 && code !== 5) throw new Error(description + " could not be checked (Windows error " + code + ")");
+  let holder = "unidentified Windows process";
+  const reader = api.CreateFileW(filename, 0x80000000 /* GENERIC_READ */, 7, null, 3, 0x00200000, null);
+  if (reader !== invalidWindowsHandle) {
+    try {
+      const data = Buffer.alloc(16), size = new Uint32Array(1);
+      if (api.ReadFile(reader, data, data.length, size, null)) {
+        const pid = data.toString("ascii", 0, size[0]);
+        if (/^[1-9]\d{0,9}$/.test(pid)) holder = "launcher process " + pid;
+      }
+    } finally { api.CloseHandle(reader); }
+  }
+  return new RegistryBusyError(description + " reports registry busy (holder: " + holder + ")");
+}
+
+function tryRegistryLock(file: string, description: string): (() => void) | RegistryBusyError | undefined {
+  return tryWindowsExclusiveFile(file, true) ?? windowsLockContention(file, description);
+}
+
+async function awaitWindowsExclusiveFile(file: string, description: string, until: number): Promise<() => void> {
+  for (;;) {
+    const result = tryRegistryLock(file, description);
+    if (typeof result === "function") return result;
+    if (Date.now() >= until) {
+      throw result ?? new RegistryBusyError(description + " reports registry busy (holder changed during acquisition)");
+    }
+    await Bun.sleep(Math.min(20, Math.max(1, until - Date.now())));
+  }
+}
+
+type RegistryLockTarget = { readonly directory: string; readonly identity: string; readonly supervisor: string };
+function verifyRegistryLockTarget(target: RegistryLockTarget): void {
+  withRunStoreDiagnostics(() => readLocalDirectory(target.directory, (_directory, info, handle) => {
+    if (info.identity !== target.identity) throw new Error("root directory identity changed while acquiring the establishment lock");
+    requireWindowsLayout(verifiedWindowsSecurity(handle, "root"), "root", undefined, target.supervisor);
+  }, true));
+}
+
+function checkedRegistryLock(target: RegistryLockTarget, unlock: () => void): () => void {
+  try { verifyRegistryLockTarget(target); return unlock; }
+  catch (error) { unlock(); throw error; }
+}
+
+const registryLockDescription = "The run registry establishment lock";
+
+async function awaitRegistryLock(target: RegistryLockTarget, until: number): Promise<() => void> {
+  verifyRegistryLockTarget(target);
+  return checkedRegistryLock(target, await awaitWindowsExclusiveFile(registryEstablishmentLock(target.directory), registryLockDescription, until));
+}
+
+function sealRegistryTargets(confinements: readonly [EstablishedConfinement, EstablishedConfinement]): RegistryLockTarget[] {
+  const [first, second] = confinements.map(worker => issuances.get(worker));
+  if (!first?.state.live || !second?.state.live || !first.registry || !second.registry) return [];
+  const a = first.registry, b = second.registry;
+  if (a.directory === b.directory) {
+    if (a.identity !== b.identity) throw new Error("The issued registry identities differ");
+    return [a];
+  }
+  return a.directory < b.directory ? [a, b] : [b, a];
+}
+
+function sealWithRegistry<T>(confinements: readonly [EstablishedConfinement, EstablishedConfinement], seal: () => T): T {
+  const unlocks: (() => void)[] = [];
+  try {
+    for (const target of sealRegistryTargets(confinements)) {
+      verifyRegistryLockTarget(target);
+      const result = tryRegistryLock(registryEstablishmentLock(target.directory), registryLockDescription);
+      if (typeof result !== "function") throw result ?? new RegistryBusyError(registryLockDescription + " reports registry busy (holder changed during acquisition)");
+      unlocks.push(checkedRegistryLock(target, result));
+    }
+    return seal();
+  } finally { unlockRegistryTargets(unlocks); }
+}
+
+async function sealWithRegistryWait<T>(confinements: readonly [EstablishedConfinement, EstablishedConfinement], seal: () => T): Promise<T> {
+  const unlocks: (() => void)[] = [];
+  const until = Date.now() + Math.min(...confinements.map(worker => issuances.get(worker)?.registryWaitMs ?? defaultRegistryWaitMs));
+  try {
+    for (const target of sealRegistryTargets(confinements)) unlocks.push(await awaitRegistryLock(target, until));
+    return seal();
+  } finally { unlockRegistryTargets(unlocks); }
+}
+
+function unlockRegistryTargets(unlocks: (() => void)[]): void {
+  let failure: unknown;
+  for (const unlock of unlocks.reverse()) {
+    try { unlock(); } catch (error) { failure ??= error; }
+  }
+  if (failure) throw failure;
 }
 
 function windowsIssuanceStoreDirectories(workRoot: string): readonly string[] {
@@ -1537,13 +1840,13 @@ function verifyWindowsIssuanceStore(workRoot: string, supervisor: string, princi
   walk(windowsIssuanceStoreDirectories(workRoot)[0]!);
 }
 
-async function prepareWindowsIssuanceStore(workRoot: string, supervisor: string, principal?: string): Promise<void> {
+async function prepareWindowsIssuanceStore(workRoot: string, supervisor: string, until: number, principal?: string): Promise<void> {
   const directories = windowsIssuanceStoreDirectories(workRoot);
   const store = directories[0]!;
   createTrustedWindowsDirectory(store, supervisor);
   readLocalDirectory(store, (_local, _info, handle) =>
     requireWindowsLayout(verifiedWindowsSecurity(handle, "issuance store"), "issuance store", undefined, supervisor), true);
-  const unlock = await awaitWindowsExclusiveFile(path.join(store, ".afw-store.lock"), "The issuance store lock");
+  const unlock = await awaitWindowsExclusiveFile(path.join(store, ".afw-store.lock"), "The issuance store lock", until);
   try {
     verifyWindowsIssuanceStore(workRoot, supervisor, principal, true);
     for (const dir of directories.slice(1)) createTrustedWindowsDirectory(dir, supervisor);
@@ -1552,11 +1855,16 @@ async function prepareWindowsIssuanceStore(workRoot: string, supervisor: string,
 }
 
 type Handle = { descriptor: EffectiveLaunchDescriptor; workRoot: string; runDirectoryIdentity: string | undefined;
-  started: boolean; childCreated: boolean; release(): void };
+  registry: RegistryLockTarget | undefined; creationToken: IssuedCreationToken;
+  started: boolean; opening: boolean; childCreated: boolean; release(): void };
 export class OsBoundaryLauncher {
   private readonly identities: WorkerIdentitySource;
   private readonly platform: string;
   readonly #handles = new WeakMap<ConfinementSpawn, Handle>();
+  readonly #lookupAccount: LookupWindowsAccount;
+  readonly #readCreationToken: (token: WinHandle) => WindowsCreationTokenFacts;
+  readonly #registryWaitMs: number;
+  #canInspectToken = false;
   // Only the runner integration may install the child creator. A caller-supplied
   // policy applier or bootstrap result can never enable native process creation.
   #creator?: ConfinedChildCreator;
@@ -1564,12 +1872,47 @@ export class OsBoundaryLauncher {
     installCreator = (launcher, creator) => {
       if (launcher.#creator) throw new Error("This launcher already holds its confined child creator");
       launcher.#creator = creator;
+      launcher.#canInspectToken = creator.supportsCreationTokenInspection === true;
     };
   }
 
   constructor(private readonly backends: OsBoundaryLauncherBackends = {}) {
     this.identities = backends.identitySource ?? defaultIdentitySource();
     this.platform = backends.platform ?? process.platform;
+    const api = backends.windowsApi;
+    this.#lookupAccount = api ? api.lookupAccount.bind(api) : nativeAccountLookup;
+    this.#readCreationToken = api?.readCreationToken?.bind(api) ?? readWindowsCreationToken;
+    this.#registryWaitMs = backends.registryWaitMs ?? defaultRegistryWaitMs;
+    if (!Number.isSafeInteger(this.#registryWaitMs) || this.#registryWaitMs < 0) throw new Error("Invalid registry wait budget");
+  }
+
+  #tokenInspection(principal: string, expected?: WindowsCreationTokenFacts) {
+    let active = true, called = false, accepted: WindowsCreationTokenFacts | undefined;
+    const inspect: InspectCreationToken = token => {
+      if (!active || called) {
+        accepted = undefined;
+        throw new Error("The confined creator repeated or delayed creation-time token inspection");
+      }
+      called = true;
+      const facts = canonicalTokenFacts(this.#readCreationToken(token));
+      if (!facts || facts.accountSid !== principal.toUpperCase() || (expected && !isDeepStrictEqual(facts, expected))) {
+        throw new Error("The native creation-time token differs from the issued worker token");
+      }
+      accepted = facts;
+    };
+    return { inspect, close() { active = false; }, require() {
+      if (!accepted) throw new Error("The confined creator did not complete creation-time token inspection");
+      return accepted;
+    } };
+  }
+
+  /** Verify a durable issuance through this launcher's original account API. */
+  readIssuance(digest: string, workRoot = resolveWorkRoot().workRoot): LauncherIssuance | undefined {
+    return readIssuance(digest, workRoot, this.#lookupAccount);
+  }
+
+  readControlObservation(digest: string, workRoot = resolveWorkRoot().workRoot): ControlObservation | undefined {
+    return readIssuedControlObservation(digest, workRoot, this.#lookupAccount);
   }
   private missing(): string | undefined {
     if (!["win32", "windows"].includes(this.platform)) return NON_WINDOWS_BACKEND_PREREQUISITE;
@@ -1611,7 +1954,7 @@ export class OsBoundaryLauncher {
       if (measured.peersChecked !== peers.size || !isDeepStrictEqual(peers, observed)) {
         throw new Error("The measured run-store peer count disagrees with the launcher registry listing");
       }
-      verifyRegistryPermissions(registry, ownerDirectory, peers, descriptor.principal, workRoot, sibling, ownerIdentity);
+      verifyRegistryPermissions(registry, ownerDirectory, peers, descriptor.principal, workRoot, this.#lookupAccount, sibling, ownerIdentity);
       const { principal, ownerGrantPrincipal, subtreeDeny, rootAccess, peerAccess, peersChecked, ownerDirectoryAccess, ownerEntryWrite } = measured;
       return Object.freeze({ principal, ownerGrantPrincipal, subtreeDeny, rootAccess, peerAccess, peersChecked, ownerDirectoryAccess, ownerEntryWrite });
     } finally {
@@ -1626,6 +1969,8 @@ export class OsBoundaryLauncher {
     }
     if (missing && missing !== CONFINED_CREATION_PREREQUISITE) return refused("unsupported", missing);
     const { workerId, assignment, stepId, executable, executableRevision, route, config } = request;
+    const deadline = assignment?.deadlineAt;
+    const until = Math.min(Date.now() + this.#registryWaitMs, typeof deadline === "number" && Number.isFinite(deadline) ? deadline : Infinity);
     const osAttempt = request.osControlAttempt;
     if (osAttempt && (typeof osAttempt.revision !== "string" || !osAttempt.revision.trim() ||
         typeof osAttempt.nonce !== "string" || !osAttempt.nonce.trim() || request.challenge !== undefined)) {
@@ -1656,11 +2001,11 @@ export class OsBoundaryLauncher {
       workRoot = resolveWorkRoot().workRoot;
       if (process.platform === "win32" && this.#creator) {
         supervisor = windowsApi().currentUserSid();
-        await prepareWindowsIssuanceStore(workRoot, supervisor);
+        await prepareWindowsIssuanceStore(workRoot, supervisor, until);
       }
     } catch (err) {
       releaseBroker();
-      return refused("failed", (err as Error).message);
+      return refused(err instanceof RegistryBusyError ? "busy" : "failed", (err as Error).message);
     }
     let identity: WorkerIdentity;
     try { identity = this.identities.allocate(workerId); }
@@ -1673,6 +2018,7 @@ export class OsBoundaryLauncher {
     let probeMayBeLive = false;
     let createdDescriptor: EffectiveLaunchDescriptor | undefined;
     let leaveRegistry: (() => void) | undefined;
+    let registry: RegistryLockTarget | undefined;
     let leaveLiveIssuance: (() => void) | undefined;
     const release = () => { this.identities.release(workerId); releaseBroker(); };
     try {
@@ -1683,23 +2029,23 @@ export class OsBoundaryLauncher {
       if (containsObservedPath(repoRoot(), registryDirectory)) throw new Error("The assigned run registry must be outside the repository");
       const runStoreEntry = runRegistryEntryPath(runRegistryWorkRoot, assignment.runId);
       if (supervisor) {
-        requireWindowsIssuanceAccount(identity.account, identity.principal, "worker issuance");
+        requireWindowsIssuanceAccount(identity.account, identity.principal, "worker issuance", this.#lookupAccount);
         // Validate trust before creating a lock, then recheck the same directory after waiting.
-        createTrustedWindowsDirectory(registryDirectory, supervisor);
+        if (!lstatSync(registryDirectory, { throwIfNoEntry: false })) {
+          try { createTrustedRegistryRoot(registryDirectory); }
+          catch (error) { if (!(error instanceof RegistryRootExistsError)) throw error; }
+        }
         const rootIdentity = readLocalDirectory(registryDirectory, (_directory, info, handle) => {
           requireWindowsLayout(verifiedWindowsSecurity(handle, "root"), "root", undefined, supervisor);
           return info.identity;
         }, true);
-        leaveRegistry = await awaitWindowsExclusiveFile(registryEstablishmentLock(registryDirectory), "The run registry establishment lock");
-        readLocalDirectory(registryDirectory, (_directory, info, handle) => {
-          if (info.identity !== rootIdentity) throw new Error("root directory identity changed while acquiring the establishment lock");
-          requireWindowsLayout(verifiedWindowsSecurity(handle, "root"), "root", undefined, supervisor);
-        }, true);
-        await prepareWindowsIssuanceStore(workRoot, supervisor, identity.principal);
+        registry = { directory: registryDirectory, identity: rootIdentity, supervisor };
+        leaveRegistry = await awaitRegistryLock(registry, until);
+        await prepareWindowsIssuanceStore(workRoot, supervisor, until, identity.principal);
         const ownerDirectory = path.dirname(runStoreEntry);
         if (lstatSync(ownerDirectory, { throwIfNoEntry: false })) {
           const ownerIdentity = controlDirectoryIdentity(ownerDirectory);
-          if (readPeerRunIssuance(workRoot, ownerDirectory, ownerIdentity)?.live) {
+          if (readPeerRunIssuance(workRoot, ownerDirectory, ownerIdentity, this.#lookupAccount)?.live) {
             throw new Error("The assigned directory already has a live launcher issuance");
           }
         }
@@ -1748,6 +2094,7 @@ export class OsBoundaryLauncher {
         readLocalDirectory(directory, () => undefined);
       }
       const observedStages = new Set<"probe" | "harness">();
+      const inspectedTokens = new Map<BootstrapStage, WindowsCreationTokenFacts>();
       let collecting = true;
       const openBootstrap = async (stage: "probe" | "harness") => {
         if (!this.#creator) refuseTransport("launcher-boundary-unprovisioned", CONFINED_CREATION_PREREQUISITE);
@@ -1755,7 +2102,11 @@ export class OsBoundaryLauncher {
         observedStages.add(stage);
         probeMayBeLive = true;
         createdDescriptor = descriptor;
-        const child = await this.#creator.bootstrap(descriptor, stage);
+        const inspection = this.#canInspectToken ? this.#tokenInspection(descriptor.principal) : undefined;
+        let child: ConfinedProcess;
+        try { child = await this.#creator.bootstrap(descriptor, stage, inspection?.inspect); }
+        finally { inspection?.close(); }
+        if (inspection) inspectedTokens.set(stage, inspection.require());
         const applied = this.backends.applier?.appliedTo?.(descriptor);
         if (!applied) throw new Error("The confined creator did not apply the worker envelope");
         if (!appliedRunStoreRights(applied, descriptor)) throw new Error("The worker envelope does not establish the issued run-store rights");
@@ -1774,6 +2125,7 @@ export class OsBoundaryLauncher {
       const receipts = immutable(verifyLauncherBootstrap(raw, descriptor, this.backends.verifyHarnessTurnBootstrap));
       if (!this.#creator || !this.backends.fenceObserver) return refused("unsupported", missing ?? CONFINED_CREATION_PREREQUISITE);
       if (!observedStages.has("probe") || !observedStages.has("harness")) return refused("failed", "Both controls must use the confined child creator");
+      const creationToken = immutable(issueCreationToken(receipts, inspectedTokens, this.#canInspectToken));
       const applied = this.backends.applier?.appliedTo?.(descriptor);
       if (!applied) throw new Error("The worker envelope is idle after bootstrap cleanup");
       if (!appliedRunStoreRights(applied, descriptor)) throw new Error("The worker envelope does not establish the issued run-store rights");
@@ -1802,7 +2154,8 @@ export class OsBoundaryLauncher {
         admissions.delete(descriptor);
         release();
       };
-      const handle: Handle = { descriptor, workRoot, runDirectoryIdentity, started: false, childCreated: false, release: close };
+      const handle: Handle = { descriptor, workRoot, runDirectoryIdentity, registry, creationToken,
+        started: false, opening: false, childCreated: false, release: close };
       const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, close);
       const observe = async (a: OperationAssignment) => handle.childCreated ? observed.observe(a) : undefined;
       const fenceSource: WriterFenceSource = Object.freeze({ observe });
@@ -1823,6 +2176,7 @@ export class OsBoundaryLauncher {
       const { controlObservation } = receipts;
       const controlObservationDigest = controlObservation ? controlObservationDigestOf(controlObservation) : null;
       const issuance: LauncherIssuance = immutable({
+        creationToken,
         launcherRevision: descriptor.launcherRevision, assignment: descriptor.assignment, stepId, route, account: identity.account,
         principal: identity.principal, attemptChallenge, workerChallenge: challenge,
         ...(osControlWorker && { osControlWorker }),
@@ -1847,7 +2201,7 @@ export class OsBoundaryLauncher {
       writeIssuanceFile(issuanceFile(workRoot, issuanceDigest), JSON.stringify(issuance));
       const outcome: EstablishedConfinement = { established: true, boundary, identity, profile, receipts, fenceSource, spawn: descriptor };
       const creator = this.#creator;
-      issuances.set(outcome, { issuance, issuanceDigest, workRoot, state: issuanceState,
+      issuances.set(outcome, { issuance, issuanceDigest, workRoot, registry, registryWaitMs: this.#registryWaitMs, state: issuanceState,
         runStoreRightsError: peerDirectory => {
           try {
             this.#measureRunStoreAccess(descriptor, workRoot, runDirectoryIdentity, peerDirectory);
@@ -1869,7 +2223,7 @@ export class OsBoundaryLauncher {
       if (!this.#creator && err instanceof TransportBoundaryError && err.envelope.code === "launcher-boundary-unprovisioned") {
         return refused("unsupported", CONFINED_CREATION_PREREQUISITE);
       }
-      return refused("failed", (err as Error).message);
+      return refused(err instanceof RegistryBusyError ? "busy" : "failed", (err as Error).message);
     } finally {
       try {
         if (!established) {
@@ -1883,7 +2237,7 @@ export class OsBoundaryLauncher {
   /** Release a lease before a work child is started. Native cleanup must succeed before the lease is reusable. */
   releaseUnopened(confinement: EstablishedConfinement): boolean {
     const handle = this.#handles.get(confinement.spawn);
-    if (!handle || !launcherIssuanceOf(confinement) || handle.started || handle.childCreated) return false;
+    if (!handle || !launcherIssuanceOf(confinement) || handle.opening || handle.childCreated) return false;
     if (!this.#cleanUnopened(handle.descriptor)) return false;
     handle.release();
     return true;
@@ -1931,13 +2285,35 @@ export class OsBoundaryLauncher {
         command !== d.executable || mode !== d.route || outputSource !== d.outputSource) {
       refuseTransport("launcher-unconfined-refused", "The confined creator and the exact bound executable, route and output source are required");
     }
-    try { this.#measureRunStoreAccess(d, handle.workRoot, handle.runDirectoryIdentity); }
+    let unlock: (() => void) | undefined;
+    try {
+      if (handle.registry) {
+        const until = Date.now() + Math.min(this.#registryWaitMs, req.timeoutMs ?? this.#registryWaitMs);
+        unlock = await awaitRegistryLock(handle.registry, until);
+        this.handle(req);
+      }
+      this.#measureRunStoreAccess(d, handle.workRoot, handle.runDirectoryIdentity);
+      if (d.piBrokerDigest) this.requirePiBroker(req, d.egress.allow[0]!);
+      handle.started = true;
+    }
     catch (error) { refuseTransport("launcher-unconfined-refused",
       "The issued worker's effective run-store access could not be verified: " + (error as Error).message); }
-    if (d.piBrokerDigest) this.requirePiBroker(req, d.egress.allow[0]!);
-    handle.started = true;
-    const child = await this.#creator.open(d, args);
-    handle.childCreated = true;
+    finally { unlock?.(); }
+    const inspection = handle.creationToken.source === "native" ? this.#tokenInspection(d.principal, handle.creationToken.facts) : undefined;
+    let child: ConfinedProcess;
+    handle.opening = true;
+    try {
+      child = await this.#creator.open(d, args, inspection?.inspect);
+      handle.childCreated = true;
+    } finally {
+      handle.opening = false;
+      inspection?.close();
+    }
+    try { inspection?.require(); }
+    catch (error) {
+      await child.cancel();
+      refuseTransport("launcher-unconfined-refused", (error as Error).message);
+    }
     return child;
   }
 }

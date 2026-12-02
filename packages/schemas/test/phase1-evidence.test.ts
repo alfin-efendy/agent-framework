@@ -15,11 +15,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, gate3SelectionPrerequisites, loadFixture, mintReviewReceipt,
+  checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, gate3LegArtifactError, gate3SelectionPrerequisites, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, trailerFamiliesOf, validate, validateGateReportCandidate, validateGateReportCandidateShape,
   verifyCapabilityEvidence, verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyHarnessToolsEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type ConfinementRecord, type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
+  type ConfinementRecord, type EvidencedLeg, type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
   type Gate3EvidenceContext, type Gate3ExercisedRoute, type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -950,6 +950,28 @@ describe("finalize verifies every GATE-3 reference against its genuine probe rep
     }
     expect(() => verifyLegEvidence(report as never, bundle, verifiers, issuanceOf, expected, runner, candidateEvidence.provisioning)).not.toThrow();
     expect([...seen].sort()).toEqual(["cross-run-denials", "git-admin-denied"]);
+  });
+
+  test.each(["hook-reported-only", "absent"] as const)("OS-only legs refuse %s creation-time token evidence", source => {
+    const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
+    const read: typeof issuanceOf = digest => {
+      const issued = issuanceOf(digest);
+      if (!issued?.osControlWorker) return issued;
+      const { creationToken, ...rest } = issued;
+      return source === "absent" ? rest : { ...rest, creationToken: { source,
+        ...(creationToken?.source === "native" && { probe: creationToken.facts }) } };
+    };
+    const evidence = { ...candidateEvidence, launcherIssuance: read };
+    const { independentVerification: _review, ...candidate } = report;
+    expect(validateGateReportCandidate(candidate, candidateEvidence).ok).toBe(true);
+    for (const name of ["git-admin-denied", "cross-run-denials"]) {
+      expect(gate3LegArtifactError(leg(report, "GATE-3", name) as EvidencedLeg, report.revision, new Map(bundle.probeReports.map(probe => [probe.probeId, probe])),
+        evidence.gate3Artifacts, read)).toContain("needs native creation-time token evidence");
+    }
+    expect(() => verifyLegEvidence(report as never, bundle, evidence.gate3Artifacts.verifiers, read, expected, runner,
+      evidence.provisioning)).toThrow("needs native creation-time token evidence");
+    expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain("needs native creation-time token evidence");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
   });
 
   test("a confinement reference binds the route's production bootstrap and its two workers", () => {

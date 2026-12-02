@@ -58,7 +58,7 @@ function accepts(base: Report, mutate: (r: Report) => void): void {
 
 const PASS = passFixture as Report;
 const UNSUPPORTED = unsupportedFixture as Report;
-const OS_ITEMS: ProvisioningItemId[] = ["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group", "os.run-registry-protected"];
+const OS_ITEMS: ProvisioningItemId[] = ["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group", "os.run-registry-protected", "os.issuance-store-protected"];
 
 describe("the Phase-0 report shape is preserved byte-for-byte", () => {
   test("the Phase-0 branch, its check and its review definitions are unchanged", () => {
@@ -407,6 +407,12 @@ describe("the provisioning vocabulary rules", () => {
     expect(parseProvisioningDeclaration(JSON.stringify({ items: [id] })).items).toEqual([id]);
     expect(isCanonicalPrerequisiteList(["os.egress-rule-group", id, "operator.live-spend-consent"])).toBe(true);
     expect(isCanonicalPrerequisiteList([id, "os.egress-rule-group"])).toBe(false);
+  });
+  test("the protected issuance store is a canonical Windows provisioning prerequisite", () => {
+    const id = "os.issuance-store-protected";
+    expect(parseProvisioningDeclaration(JSON.stringify({ items: [id] })).items).toEqual([id]);
+    expect(isCanonicalPrerequisiteList(["os.run-registry-protected", id, "operator.live-spend-consent"])).toBe(true);
+    expect(isCanonicalPrerequisiteList([id, "os.run-registry-protected"])).toBe(false);
   });
   test("canonical order, prerequisite state and the exact reason", () => {
     expect(canonicalPrerequisites(["operator.live-spend-consent", "os.worker-sids", "harness.agy.installed"]))

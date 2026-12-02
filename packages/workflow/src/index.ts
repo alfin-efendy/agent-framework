@@ -285,7 +285,10 @@ export {
   probeWorkerPair,
   bindLauncherCrossRunObservations,
   bindLauncherGitAdminObservations,
+  awaitLauncherCrossRunSeal,
+  awaitLauncherGitAdminSeal,
   controlObservationOfHarnessTurn,
+  createTrustedRegistryRoot,
   probeRunController,
   readOnlyLaunchAssignment,
   launcherIssuanceOf,
@@ -358,6 +361,7 @@ export type {
   CrossRunControlEntry,
   ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
   ProbeHandoffVerdict, IssuanceView, IssuanceOf, LauncherIssuance,
+  CreationTokenHookReport, InspectCreationToken,
   TrustedHarnessTurnExercise, VerifiedHarnessTurnBootstrap,
   IpcMergeParams, IpcMergeReply, IpcMergeRefusalCode,
   IpcPresentation, IpcAuthority, IpcVerification, IpcRequestChannel, IpcRequestContext,
@@ -603,3 +607,4 @@ export {
 } from "./boundary/route-exercise.ts";
 export type { RouteExercise, RouteExerciseKind, RouteExerciseChannel, RouteExerciseStep } from "./boundary/route-exercise.ts";
 export type { ReadReceipt } from "./execution-boundary.ts";
+

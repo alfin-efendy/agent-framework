@@ -269,6 +269,8 @@ export type {
   LaunchWorkerBinding,
   ProbeLaunchBinding,
   LaunchIssuanceRecord,
+  IssuedCreationToken,
+  WindowsCreationTokenFacts,
   OsControlWorkerBinding,
   LaunchIssuanceReader,
   CodexPortableConformance,
@@ -282,6 +284,7 @@ export type {
 } from "@afw/schemas";
 export {
   verifyProbeAttempt, isVerifiedProbeAttempt, probeHandoffDigest, launcherIssuedSpawn, probeLaunchBindingOf, launcherIssuanceOf,
+  awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, createTrustedRegistryRoot,
   readLauncherControlObservation, readLauncherIssuance, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn,
 } from "@afw/workflow";
 export type {

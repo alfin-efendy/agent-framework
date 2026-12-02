@@ -88,6 +88,7 @@ export const RUNNER_PROVISIONING_ITEMS = [
   "os.process-creation-right",
   "os.egress-rule-group",
   "os.run-registry-protected",
+  "os.issuance-store-protected",
 ] as const;
 
 /** The per-harness item suffixes, in canonical order. `auth` maps to `auth-required`. */
@@ -1461,7 +1462,32 @@ export interface OsControlWorkerBinding {
  * The confined creator owns applying the OS envelope before launching and revoking
  * it after native cleanup. The launcher verifies the applied state before admission.
  */
+export interface WindowsCreationTokenFacts {
+  readonly accountSid: string;
+  readonly groups: readonly { readonly sid: string; readonly attributes: number }[];
+  /** The raw privilege LUID and its attributes, including privileges which are disabled. */
+  readonly privileges: readonly { readonly luid: string; readonly attributes: number }[];
+  readonly integritySid: string;
+}
+
+export type IssuedCreationToken =
+  | { readonly source: "native"; readonly facts: WindowsCreationTokenFacts }
+  | { readonly source: "hook-reported-only"; readonly probe?: WindowsCreationTokenFacts; readonly harness?: WindowsCreationTokenFacts };
+
+export function isWindowsCreationTokenFacts(value: unknown): value is WindowsCreationTokenFacts {
+  if (!value || typeof value !== "object") return false;
+  const facts = value as Partial<WindowsCreationTokenFacts>;
+  const sid = (text: unknown) => typeof text === "string" && /^S-1-\d+(?:-\d+)+$/.test(text);
+  const flags = (bits: number) => Number.isInteger(bits) && bits >= 0 && bits <= 0xffffffff;
+  return typeof facts.accountSid === "string" && /^S-1-5-21-(?:\d+-){3}\d+$/.test(facts.accountSid) &&
+    typeof facts.integritySid === "string" && /^S-1-16-\d+$/.test(facts.integritySid) &&
+    Array.isArray(facts.groups) && facts.groups.every(g => g && sid(g.sid) && flags(g.attributes)) &&
+    Array.isArray(facts.privileges) && facts.privileges.every(p => p && typeof p.luid === "string" && /^[0-9a-f]{16}$/.test(p.luid) && flags(p.attributes));
+}
+
 export interface LaunchIssuanceRecord {
+  /** Absent on historical records. Only an independently inspected token is native evidence. */
+  readonly creationToken?: IssuedCreationToken;
   /** Launcher version for route launches, or the report revision for an OS-only gate attempt. */
   readonly launcherRevision: string;
   readonly route: string;

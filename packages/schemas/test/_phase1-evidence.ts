@@ -219,6 +219,7 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
           const commonDirectory = "suites/os-control-repo/.git";
           const issued = records.map(({ crossRun: _binding, ...record }, i) => {
             const directory = boot.runStore + "/" + record.assignment.runId;
+            const principal = "S-1-5-21-0-0-0-" + (1201 + i);
             const gitAdminBaseline: GitAdminIssuanceBaseline = {
               content: { "config-write": evidenceDigest("config"), "head-write": evidenceDigest("HEAD") },
               absentPositiveTargets: { "ref-create": record.worktree + "/positive-ref-create", "object-create": record.worktree + "/positive-object-create",
@@ -226,13 +227,15 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
                 "hook-create": record.worktree + "/positive-hook-create" },
             };
             return {
-              ...record, launcherRevision: report.revision, attemptChallenge,
+              ...record, launcherRevision: report.revision, attemptChallenge, principal,
+              creationToken: { source: "native" as const, facts: { accountSid: principal, integritySid: "S-1-16-8192",
+                groups: [{ sid: "S-1-5-32-545", attributes: 7 }], privileges: [{ luid: "0000000000000017", attributes: 3 }] } },
               checkoutIdentity: "windows:01234567:00000000:0000000" + (i + 1),
               crossRunControlFile: record.worktree + "/control.txt", runDirectory: directory,
-              runStoreRights: { registryRoot: boot.runStore, principal: record.principal, registryDeny: "subtree" as const,
+              runStoreRights: { registryRoot: boot.runStore, principal, registryDeny: "subtree" as const,
                 rootAccess: "none" as const, peerAccess: "none" as const, ownerRead: {
-                  directory, access: "read-only" as const, grantDigest: ownerRunStoreGrantDigest(record.principal, directory) } },
-              runStoreAccess: { principal: record.principal, ownerGrantPrincipal: record.principal, subtreeDeny: true,
+                  directory, access: "read-only" as const, grantDigest: ownerRunStoreGrantDigest(principal, directory) } },
+              runStoreAccess: { principal, ownerGrantPrincipal: principal, subtreeDeny: true,
                 rootAccess: "none" as const, peerAccess: "none" as const, peersChecked: 1,
                 ownerDirectoryAccess: "read-only" as const, ownerEntryWrite: "denied" as const },
               ...(ref.mechanism === "git-admin-denied" && { grant: "workspace-write" as const, gitCommonDirectory: commonDirectory, gitAdminBaseline }),
@@ -243,7 +246,7 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
           body.issuances = issued.map(evidenceDigest);
           body.format = "afw-gate3-confinement/1";
           body.controls = osConfinementControlsOf(ref.mechanism, observer);
-          body.principals = records.map(record => record.principal);
+          body.principals = issued.map(record => record.principal);
           body.controlObservations = observations;
           const [left, right] = body.issuances as [string, string];
           if (ref.mechanism === "cross-run-denials") {
