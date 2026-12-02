@@ -64,7 +64,7 @@ export interface Gate3Seams {
    */
   readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome | undefined,
     osControlAttempt?: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] }) =>
-    Promise<ConfinementRecord | OsControlRecord>;
+    Promise<ConfinementRecord>;
 }
 
 const fail = (name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg => ({ name, kind, outcome: "fail", reason });

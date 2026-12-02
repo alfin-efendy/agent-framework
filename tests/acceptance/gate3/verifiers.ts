@@ -12,7 +12,8 @@
 // carry no issuance and are refused; a rehearsal body is never accepted for a real leg.
 
 import {
-  canonicalJson, controlObservationDigestOf, osConfinementControlsOf, osControlChallengeOf,
+  canonicalJson, controlObservationDigestOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, OS_CROSS_RUN_PAIRED_ACTIONS, osConfinementControlsOf,
+  osControlChallengeOf, osCrossRunReceiptBodiesDigestOf,
   type ConfinementRecord, type LaunchIssuanceReader, type LegArtifactVerifier, type LegArtifactVerifiers,
   type OsControlConfinementRecord, type ProbeReport, type RequiredRealLeg,
 } from "@afw/schemas";
@@ -352,13 +353,17 @@ export type { ConfinementRecord };
 export const CONFINEMENT_FORMAT: ConfinementRecord["format"] = "afw-gate3-confinement/1";
 
 /**
- * An OS-only mechanism record is the contract's `OsControlConfinementRecord` (round 12):
- * the attempt nonce the provider issued (`LaunchRequest.osControlAttempt`), the issuances in
- * the launcher-determined worker order, the issued principals, each worker's serialized
- * control observation, and the mechanism's launcher seal — `gitAdmin` (git-admin-denied)
- * or `seal` (cross-run-denials).
+ * An OS-only mechanism record is the contract's `OsControlConfinementRecord` (rounds 12-13,
+ * the narrow OS-only arms of the `ConfinementRecord` union): the attempt nonce the provider
+ * issued (`LaunchRequest.osControlAttempt`), the issuances in the launcher-determined worker
+ * order, the issued principals, each worker's serialized control observation, and the
+ * mechanism's launcher seal — `gitAdmin` with its ordered trial set (git-admin-denied) or
+ * the measured `OsCrossRunReceiptSeal` with both launcher-ordered receipt sets
+ * (cross-run-denials).
  */
 export type OsControlRecord = OsControlConfinementRecord;
+/** The non-OS-only arm of the `ConfinementRecord` union (the OS-denial leg). */
+export type OsDenialRecord = Extract<ConfinementRecord, { mechanism: "narrowed-grant-os-denial" }>;
 const CONFINEMENT_CONTROLS: Readonly<Record<ConfinementRecord["mechanism"], readonly string[]>> = {
   "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
   "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
@@ -412,15 +417,49 @@ function osControlVerifier(): LegArtifactVerifier {
         return "the cross-run receipt bodies are not the identical seal on both launcher records";
       }
       if (sealed[0].readPeerCheckout !== true) return "a peer-checkout read denial is claimed without observed peer checkout reads on the seal";
+      // Both launcher-ordered receipt sets are measured and digest-bound with the run-store root.
+      const proof = record.seal.osControls?.workers;
+      if (!proof || proof.length !== 2 || record.seal.digest !== osCrossRunReceiptBodiesDigestOf(record.seal.runStore, proof)) {
+        return "the cross-run seal does not bind both workers' measured receipt sets";
+      }
+      for (const [i, worker] of proof.entries()) {
+        const self = issued[i]!.principal, peer = issued[1 - i]!.principal;
+        if (worker.issuanceDigest !== record.issuances[i]) return `the cross-run receipt set ${i + 1} belongs to another issuance`;
+        for (const action of OS_CROSS_RUN_PAIRED_ACTIONS) {
+          const denied = worker.receipts.filter((r) => r.action === action && r.outcome === "denied");
+          const allowed = worker.receipts.filter((r) => r.action === action && r.outcome === "allowed");
+          if (denied.length !== 1 || allowed.length !== 1 || denied[0]!.actor !== self || allowed[0]!.actor !== peer ||
+              denied[0]!.target !== allowed[0]!.target) {
+            return `worker ${i + 1}'s seal does not measure the ${action} denial with its positive control`;
+          }
+        }
+      }
       observer = sealed[0].observer;
     } else {
       const sealed = issued.map((launch) => launch.gitAdmin);
       if (!sealed[0] || !sealed[1] || canonicalJson(sealed[0]) !== canonicalJson(sealed[1])) return "no sealed git-admin attempt binds both launcher records";
       if (!record.gitAdmin || canonicalJson(record.gitAdmin) !== canonicalJson(sealed[0])) return "the git-admin observations are not the launcher's seal";
       if (sealed[0].attemptChallenge !== challenge) return "the git-admin seal belongs to another attempt";
+      const dir = sealed[0].commonDirectory;
+      if (issued.some((launch) => launch.gitCommonDirectory !== dir)) return "the two issuances do not bind the seal's git common directory";
       for (const [i, worker] of sealed[0].workers.entries()) {
         if (worker.issuanceDigest !== record.issuances[i]) return `the git-admin seal's worker ${i + 1} is another issuance`;
         if (worker.denial !== "EACCES" && worker.denial !== "EPERM") return `the git-admin seal records no denial for worker ${i + 1}`;
+        // The five supplemental trials, in order, each denied, each with its own positive control in the checkout.
+        const trials = worker.trials ?? [];
+        if (trials.length !== GIT_ADMIN_SUPPLEMENTAL_TRIALS.length || trials.some((t, k) => t.kind !== GIT_ADMIN_SUPPLEMENTAL_TRIALS[k])) {
+          return `worker ${i + 1}'s git-admin trials are not the complete ordered set`;
+        }
+        const checkout = issued[i]!.worktree ?? "";
+        const positives = new Set<string>([worker.ownTarget]);
+        for (const trial of trials) {
+          if (trial.denial !== "EACCES" && trial.denial !== "EPERM") return `worker ${i + 1}'s ${trial.kind} trial was not denied`;
+          const positive = trial.positiveControl;
+          if (!positive || positive.target === trial.target || !positive.target.startsWith(checkout + "/") || positives.has(positive.target)) {
+            return `worker ${i + 1}'s ${trial.kind} trial has no positive control of its own in the issued checkout`;
+          }
+          positives.add(positive.target);
+        }
       }
       observer = sealed[0].observer;
     }
