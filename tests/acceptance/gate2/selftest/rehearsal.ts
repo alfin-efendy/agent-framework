@@ -340,9 +340,9 @@ type PosixEntry = readonly [tag: number, permissions: number, id: number];
 const POSIX = { USER_OBJ: 1, USER: 2, GROUP_OBJ: 4, GROUP: 8, MASK: 16, OTHER: 32 } as const;
 
 /** Write a POSIX ACL (version 2 xattr form) naming exactly `users` with read and execute, every other class empty. */
-function writePosixAcl(directory: string, kind: "access" | "default", users: readonly number[]): void {
+function writePosixAcl(directory: string, kind: "access" | "default", users: readonly number[], other = 0): void {
   const entries: PosixEntry[] = [[POSIX.USER_OBJ, 7, 0xffffffff], ...users.map((uid): PosixEntry => [POSIX.USER, 5, uid]),
-    [POSIX.GROUP_OBJ, 0, 0xffffffff], [POSIX.MASK, users.length > 0 ? 5 : 0, 0xffffffff], [POSIX.OTHER, 0, 0xffffffff]];
+    [POSIX.GROUP_OBJ, 0, 0xffffffff], [POSIX.MASK, users.length > 0 ? 5 : 0, 0xffffffff], [POSIX.OTHER, other, 0xffffffff]];
   const acl = Buffer.alloc(4 + entries.length * 8);
   acl.writeUInt32LE(2, 0);
   entries.forEach(([tag, permissions, id], i) => {
@@ -422,7 +422,12 @@ export function provisionRegistryRoot(root: string): void {
   } finally { for (const pointer of held) kernel.LocalFree(pointer); }
 }
 
-/** A known-bad native rig: the registry root carries no deny for the issued principal. */
+/**
+ * A known-bad native rig: the registry root carries no deny for the issued principal. On
+ * Windows the (protected) root lacks the worker's explicit inheritable deny-all; on Linux
+ * the root's mode and default ACL leave the worker access (the provisioned deny-all default
+ * ACL is replaced, and the mode opens the root to others).
+ */
 export type AclDefect = "missing-deny";
 
 /**
@@ -442,7 +447,14 @@ function applyRunStoreAcl(d: EffectiveLaunchDescriptor, defect?: AclDefect): voi
     api.setFileAce(owner, d.principal, true, FILE_ACCESS.READ_EXECUTE);
     return;
   }
-  if (defect !== "missing-deny") provisionRegistryRoot(d.registryDirectory);
+  if (defect === "missing-deny") {
+    // The scope's root was provisioned with the deny-all default ACL and mode 0700 before any
+    // run: the defect REPLACES that, so the root really no longer denies the worker.
+    writePosixAcl(d.registryDirectory, "default", [], 5);
+    chmodSync(d.registryDirectory, 0o705);
+  } else {
+    provisionRegistryRoot(d.registryDirectory);
+  }
   writePosixAcl(owner, "access", [Number(d.principal)]);
 }
 
