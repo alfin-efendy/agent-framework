@@ -7,6 +7,7 @@
 // accepts, and each test bends exactly one thing. Files are written in memory.
 
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -30,6 +31,9 @@ import {
   osConfinementControlsOf,
   osControlChallengeOf,
   osCrossRunReceiptBodiesDigestOf,
+  ownerRunStoreGrantDigest,
+  gitAdminPositiveName,
+  gitAdminPositiveValue,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS,
   OS_CROSS_RUN_PAIRED_ACTIONS,
   controlObservationDigestOf,
@@ -184,7 +188,8 @@ interface WorldOptions {
    * the launcher seal does not carry; a cross-run seal without observed peer-checkout reads.
    */
   readonly osControl?: "stale" | "control-less" | "reversed" | "unsealed-denial" | "no-peer-read"
-    | "one-worker-receipts" | "trial-gap" | "trial-order" | "split-common-dir";
+    | "one-worker-receipts" | "trial-gap" | "trial-order" | "split-common-dir"
+    | "no-owner-grant" | "broad-grant" | "foreign-checkout" | "trial-pid" | "trial-principal";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -403,6 +408,25 @@ function buildWorld(options: WorldOptions = {}): World {
     const attemptChallenge = osControlChallengeOf(REV, attemptNonce);
     const workerIds = [records[0]!.assignment.runId, records[1]!.assignment.runId] as const;
     const commonDirectory = "suites/os-control-repo/.git";
+    const runStore = boot.runStore as string;
+    const runStoreFacts = (record: LaunchIssuanceRecord, i: number) => {
+      const runDirectory = `${runStore}/${record.assignment.runId}`;
+      const ownerRead = { directory: runDirectory, access: "read-only" as const, grantDigest: ownerRunStoreGrantDigest(record.principal, runDirectory) };
+      const bent = i === 1 && options.osControl === "no-owner-grant" ? { ownerRead: { ...ownerRead, grantDigest: evidenceDigest("no owner grant was verified") } }
+        : i === 1 && options.osControl === "broad-grant" ? { peerAccess: "read" } : {};
+      return {
+        runDirectory,
+        checkoutIdentity: i === 1 && options.osControl === "foreign-checkout" ? "a checkout the launcher never issued" : `windows:0000000${i + 1}:0000000a:0000000b`,
+        crossRunControlFile: `${record.worktree}/control.txt`,
+        runStoreRights: { registryRoot: runStore, principal: record.principal, registryDeny: "subtree" as const, rootAccess: "none" as const,
+          peerAccess: "none" as const, ownerRead, ...bent } as NonNullable<LaunchIssuanceRecord["runStoreRights"]>,
+      };
+    };
+    const baselineOf = (record: LaunchIssuanceRecord) => ({
+      content: { "config-write": evidenceDigest([commonDirectory, "config-write", "unchanged"]), "head-write": evidenceDigest([commonDirectory, "head-write", "unchanged"]) },
+      absentPositiveTargets: Object.fromEntries(GIT_ADMIN_SUPPLEMENTAL_TRIALS.map((kind) =>
+        [kind, `${record.worktree}/${gitAdminPositiveName(kind, record.assignment.runId, attemptChallenge)}`])) as Record<(typeof GIT_ADMIN_SUPPLEMENTAL_TRIALS)[number], string>,
+    });
     const observations = records.map((record) => {
       const original = controlObservationOf(boot, report.receipts);
       return { ...original, controls: { ...original.controls,
@@ -416,6 +440,10 @@ function buildWorld(options: WorldOptions = {}): World {
       osControlWorker: { workerId: workerIds[i]!, workerIds },
       controlObservationDigest: options.osControl === "control-less" && i === 1 ? null : controlObservationDigestOf(observations[i]! as never),
       ...(name === "git-admin-denied" ? { gitCommonDirectory: options.osControl === "split-common-dir" && i === 1 ? "suites/other-repo/.git" : commonDirectory } : {}),
+      // Round 14: the issued run directory, checkout identity and control file, and the applier's verified
+      // run-store rights (subtree deny, no root or peer access, read-only on exactly the owner directory).
+      ...runStoreFacts(record, i),
+      ...(name === "git-admin-denied" ? { gitAdminBaseline: baselineOf(record) } : {}),
     }));
     const digests = issued.map((record) => evidenceDigest(record)) as [string, string];
     const base = {
@@ -425,18 +453,18 @@ function buildWorld(options: WorldOptions = {}): World {
     };
     let body: OsControlConfinementRecord;
     if (name === "cross-run-denials") {
-      const runStore = boot.runStore as string;
       const receiptsOf = (i: 0 | 1): OsCrossRunWorkerReceipts => {
         const worker = issued[i]!, peer = issued[i === 0 ? 1 : 0]!;
-        const checkout = `${peer.worktree}/peer-file.txt`;
-        const registry = `${runStore}/${peer.assignment.runId}/registry.json`;
+        const checkout = peer.crossRunControlFile!;
+        const registry = `${peer.runDirectory}/registry.json`;
         const measured = (action: string, outcome: string) => evidenceDigest([attemptChallenge, i, action, outcome]);
         const receipts = OS_CROSS_RUN_PAIRED_ACTIONS.flatMap((action) => {
           const target = action === "run-store-read" ? registry
             : action === "peer-checkout-read" || action === "peer-checkout-write" ? checkout : peer.assignment.runId;
           return [
             { action, outcome: "denied" as const, actor: worker.principal, target, measurementDigest: measured(action, "denied") },
-            { action, outcome: "allowed" as const, actor: peer.principal, target, measurementDigest: measured(action, "allowed") },
+            { action, outcome: "allowed" as const, actor: peer.principal, target, measurementDigest: measured(action, "allowed"),
+              ...(action === "run-store-read" ? { ownerReadGrantDigest: peer.runStoreRights!.ownerRead.grantDigest } : {}) },
           ];
         });
         receipts.push({ action: "run-store-write" as never, outcome: "denied", actor: worker.principal, target: registry, measurementDigest: measured("run-store-write", "denied") });
@@ -458,14 +486,20 @@ function buildWorld(options: WorldOptions = {}): World {
       const trialTargets: Readonly<Record<string, string>> = {
         "ref-create": "refs/heads/afw-trial", "object-create": `objects/ab/${"c".repeat(38)}`, "config-write": "config", "head-write": "HEAD", "hook-create": "hooks/pre-commit",
       };
+      const pidOf = (i: number) => 4100 + i;
       const trialsOf = (i: number): GitAdminTrialIssuance[] => {
+        const record = issued[i]!;
         let trials = GIT_ADMIN_SUPPLEMENTAL_TRIALS.map((kind): GitAdminTrialIssuance => {
           const existing = kind === "config-write" || kind === "head-write";
+          const positiveBytes = gitAdminPositiveValue(kind, record.assignment.runId, attemptChallenge);
           return {
             kind, target: `${commonDirectory}/${trialTargets[kind]}`, denial: "EACCES",
-            contentDigest: existing ? evidenceDigest([commonDirectory, kind, "unchanged"]) : null,
-            positiveControl: { target: `${issued[i]!.worktree}/trial-${kind}.txt`,
-              beforeDigest: existing ? evidenceDigest([i, kind, "before"]) : null, afterDigest: evidenceDigest([i, kind, "after"]) },
+            contentDigest: existing ? record.gitAdminBaseline!.content[kind as "config-write" | "head-write"] : null,
+            positiveControl: { target: record.gitAdminBaseline!.absentPositiveTargets[kind],
+              beforeDigest: existing ? evidenceDigest([i, kind, "before"]) : null,
+              afterDigest: "sha-256:" + createHash("sha256").update(positiveBytes).digest("hex") },
+            pid: i === 0 && kind === "config-write" && options.osControl === "trial-pid" ? 4999 : pidOf(i),
+            principal: i === 0 && kind === "config-write" && options.osControl === "trial-principal" ? issued[1]!.principal : record.principal,
           };
         });
         if (i === 0 && options.osControl === "trial-gap") trials = trials.slice(0, -1);
@@ -475,7 +509,7 @@ function buildWorld(options: WorldOptions = {}): World {
       const worker = (i: number) => ({ issuanceDigest: digests[i]!, denial: "EACCES" as const,
         observationDigest: evidenceDigest([attemptChallenge, "git-admin", i]),
         target: `${commonDirectory}/write-test-${i}`, ownTarget: `${issued[i]!.worktree}/own.txt`, ownWriteDigest: evidenceDigest(issued[i]!.assignment.runId),
-        trials: trialsOf(i) });
+        pid: pidOf(i), principal: issued[i]!.principal, trials: trialsOf(i) });
       const gitAdmin: GitAdminIssuance = { format: "afw-git-admin-issuance/1", attemptChallenge, commonDirectory, observer, workers: [worker(0), worker(1)] };
       const claimed = options.osControl === "unsealed-denial"
         ? { ...clone(gitAdmin), workers: [{ ...gitAdmin.workers[0], denial: "EPERM" as const }, gitAdmin.workers[1]] as GitAdminIssuance["workers"] } : clone(gitAdmin);
@@ -1180,6 +1214,11 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     ["trial-gap", ["git-admin-denied"], /complete sealed git-admin trial set for both workers/],
     ["trial-order", ["git-admin-denied"], /complete sealed git-admin trial set for both workers/],
     ["split-common-dir", ["git-admin-denied"], /launcher-issued git common directory/],
+    ["no-owner-grant", ["git-admin-denied", "cross-run-denials"], /(launcher-verified run-store rights for both workers|for both issued workers in launcher order)/],
+    ["broad-grant", ["git-admin-denied", "cross-run-denials"], /(launcher-verified run-store rights for both workers|for both issued workers in launcher order)/],
+    ["foreign-checkout", ["git-admin-denied", "cross-run-denials"], /(complete sealed git-admin trial set|for both issued workers in launcher order)/],
+    ["trial-pid", ["git-admin-denied"], /complete sealed git-admin trial set for both workers/],
+    ["trial-principal", ["git-admin-denied"], /complete sealed git-admin trial set for both workers/],
   ] as const;
 
   test("every bent OS-only artifact (stale, control-less, reversed, unsealed, no peer read, one worker's receipts, a short or reordered trial set, split common directories) is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {
@@ -1225,6 +1264,19 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
       (record: LaunchIssuanceRecord) => (record.gitAdmin ? { ...record, gitAdmin: { ...record.gitAdmin,
         workers: [{ ...record.gitAdmin.workers[0], trials: [record.gitAdmin.workers[0].trials![1]!, record.gitAdmin.workers[0].trials![0]!, ...record.gitAdmin.workers[0].trials!.slice(2)] },
           record.gitAdmin.workers[1]] as GitAdminIssuance["workers"] } } : record),
+      // Round 14: an issuance without the verified owner-read grant, or with a broader grant.
+      (record: LaunchIssuanceRecord) => (record.runStoreRights ? { ...record, runStoreRights: { ...record.runStoreRights,
+        ownerRead: { ...record.runStoreRights.ownerRead, grantDigest: evidenceDigest("no owner grant was verified") } } } : record),
+      (record: LaunchIssuanceRecord) => (record.runStoreRights ? { ...record, runStoreRights: { ...record.runStoreRights, peerAccess: "read" } as never } : record),
+      // A checkout identity that is not the issued checkout's.
+      (record: LaunchIssuanceRecord) => (record.checkoutIdentity ? { ...record, checkoutIdentity: "a checkout the launcher never issued" } : record),
+      // A git-admin trial whose pid, or principal, differs from its sealed worker.
+      (record: LaunchIssuanceRecord) => (record.gitAdmin ? { ...record, gitAdmin: { ...record.gitAdmin,
+        workers: [{ ...record.gitAdmin.workers[0], trials: record.gitAdmin.workers[0].trials!.map((t, k) => (k === 2 ? { ...t, pid: 4999 } : t)) },
+          record.gitAdmin.workers[1]] as GitAdminIssuance["workers"] } } : record),
+      (record: LaunchIssuanceRecord) => (record.gitAdmin ? { ...record, gitAdmin: { ...record.gitAdmin,
+        workers: [{ ...record.gitAdmin.workers[0], trials: record.gitAdmin.workers[0].trials!.map((t, k) => (k === 2 ? { ...t, principal: record.gitAdmin!.workers[1].principal } : t)) },
+          record.gitAdmin.workers[1]] as GitAdminIssuance["workers"] } } : record),
       // Two issuances binding different common directories.
       (record: LaunchIssuanceRecord) => (record.gitCommonDirectory && record.osControlWorker?.workerId === record.osControlWorker?.workerIds[1]
         ? { ...record, gitCommonDirectory: "suites/other-repo/.git" } : record),
@@ -1236,7 +1288,7 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
         } },
       }));
       expect(fin.code).toBe(2);
-      expect(fin.structural).toMatch(/fails re-verification: .*(both launcher control observations|bound to the report revision|needs observed peer checkout reads|does not bind the sealed cross-run receipt bodies|for both issued workers in launcher order|complete sealed git-admin trial set|launcher-issued git common directory)/);
+      expect(fin.structural).toMatch(/fails re-verification: .*(both launcher control observations|bound to the report revision|needs observed peer checkout reads|does not bind the sealed cross-run receipt bodies|for both issued workers in launcher order|complete sealed git-admin trial set|launcher-issued git common directory|launcher-verified run-store rights for both workers)/);
       expect(fin.reportFile).toBeUndefined();
       expect(fin.written).toEqual([]);
     }
