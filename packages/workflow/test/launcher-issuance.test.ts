@@ -10,7 +10,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf,
+import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
   evidenceDigest, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
@@ -208,18 +208,19 @@ describe("launcher issuance regressions", () => {
   });
 
   for (const branch of ["protocol-handshake", "harness-turn"] as const) {
-    test.each(["full set", "empty list", "missing component", "extra component", "duplicate component"] as const)(
+    test.each(["full set", "empty list", "missing component", "extra component", "duplicate component", "inherited name collision"] as const)(
       `RR8-M1 the ${branch} issues only for the expected loaded component set (%s)`, async (substitution) => {
-        const fixture = { ...fixtureOf(), inherited: { plugins: ["afw-probe"] } };
+        const collision = substitution === "inherited name collision";
+        const fixture = { ...fixtureOf(), inherited: collision
+          ? { plugins: ["afw-probe", "bun"], hooks: ["afw-hook:deny-outside-worktree"] } : { plugins: ["outside-profile"] } };
         const launcher = launcherOf(1, {
           runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
             const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
             const { trusted, loadedComponents } = baseline;
-            expect(loadedComponents.map(component => component.name)).not.toContain("afw-probe");
-            expect(loadedComponents.length).toBeGreaterThan(1);
+            expect(loadedComponents.map(component => component.name)).not.toContain("outside-profile");
             if (substitution === "empty list") loadedComponents.length = 0;
             if (substitution === "missing component") loadedComponents.shift();
-            if (substitution === "extra component") loadedComponents.push({ name: "afw-probe", revision: "1.0.0" });
+            if (substitution === "extra component") loadedComponents.push({ name: "outside-profile", revision: "1.0.0" });
             if (substitution === "duplicate component") loadedComponents.push({ ...loadedComponents[0]! });
             if (branch === "protocol-handshake") return baseline;
             const harness = trusted.stages.harness.harness!;
@@ -233,7 +234,9 @@ describe("launcher issuance regressions", () => {
         const previous = new Set(issuanceFiles());
         const outcome = await launcher.establish(fixture);
         if (substitution !== "full set") {
-          expect(outcome).toMatchObject({ established: false, reason: expect.stringContaining("Launcher issuance requires the expected loaded component set") });
+          const reason = collision ? "Inherited configuration overlaps a framework bootstrap component"
+            : "Launcher issuance requires the expected loaded component set";
+          expect(outcome).toMatchObject({ established: false, reason: expect.stringContaining(reason) });
           expectNoDurableIssuance(fixture, previous);
           return;
         }
@@ -378,6 +381,7 @@ describe("launcher issuance regressions", () => {
     const launcher = launcherOf(2);
     const commonDirectory = freshDir("issuance-git-admin");
     expect(Bun.spawnSync(["git", "init", "--bare"], { cwd: commonDirectory }).exitCode).toBe(0);
+    mkdirSync(path.join(commonDirectory, "objects", "ab"), { recursive: true });
     const requests = [fixtureOf(), fixtureOf()];
     const workerIds = [requests[0]!.workerId, requests[1]!.workerId] as const;
     const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds };
@@ -393,12 +397,55 @@ describe("launcher issuance regressions", () => {
       workerChallenge: worker.spawn.challenge, pid: i + 1, inJob: true,
       target: path.join(commonDirectory, "probe-write-" + i), denial: "EACCES", absentBefore: true, absentAfter: true,
       ownTarget: path.join(worker.spawn.checkout, "own.txt"), ownValue: worker.spawn.assignment.runId,
+      trials: GIT_ADMIN_SUPPLEMENTAL_TRIALS.map(kind => {
+        const relative = { "ref-create": "refs/heads/trial-" + i, "object-create": "objects/ab/" + String(i).repeat(38),
+          "config-write": "config", "head-write": "HEAD", "hook-create": "hooks/trial-" + i }[kind];
+        const target = path.join(commonDirectory, relative);
+        const digest = kind === "config-write" || kind === "head-write" ? runStoreEntryDigest(readFileSync(target)) : null;
+        const ownTarget = path.join(worker.spawn.checkout, "positive-" + kind);
+        const after = "authorized control of " + kind;
+        writeFileSync(ownTarget, after);
+        return { kind, target, denial: "EACCES", beforeDigest: digest, afterDigest: digest,
+          positiveControl: { target: ownTarget, beforeDigest: digest === null ? null : sha("before"), afterDigest: sha(after) } };
+      }),
     }));
     const [first, second] = [observations[0]!, observations[1]!] as const;
     for (const observation of observations) writeFileSync(observation.ownTarget, observation.ownValue);
     expect(() => bindLauncherGitAdminObservations(pair, [{ ...first, ownValue: "other-run" }, second])).toThrow("git-admin observations");
     expect(() => bindLauncherGitAdminObservations(pair, [{ ...first, target: path.join(pair[0].spawn.checkout, "denial") }, second])).toThrow("git-admin observations");
     expect(() => bindLauncherGitAdminObservations(pair, [second, first])).toThrow("git-admin observations");
+    const decoy = freshDir("issuance-git-decoy");
+    expect(Bun.spawnSync(["git", "init", "--bare"], { cwd: decoy }).exitCode).toBe(0);
+    mkdirSync(path.join(decoy, "objects", "ab"), { recursive: true });
+    const pointAt = (directory: string) => pair.forEach(worker =>
+      writeFileSync(path.join(worker.spawn.checkout, ".git"), "gitdir: " + directory.split(path.sep).join("/") + "\n"));
+    pointAt(decoy);
+    try {
+      const retarget = (source: GitAdminTrustedObservation): GitAdminTrustedObservation => ({
+        ...source, target: path.join(decoy, path.basename(source.target)),
+        trials: source.trials!.map(trial => {
+          const target = path.join(decoy, path.relative(commonDirectory, trial.target));
+          const digest = trial.beforeDigest === null ? null : runStoreEntryDigest(readFileSync(target));
+          return { ...trial, target, beforeDigest: digest, afterDigest: digest };
+        }),
+      });
+      expect(() => bindLauncherGitAdminObservations(pair, [retarget(first), retarget(second)])).toThrow("launcher-issued git common directory");
+    } finally { pointAt(commonDirectory); }
+    for (const i of [0, 1] as const) {
+      const source = observations[i]!;
+      const { trials, ...topLevelOnly } = source;
+      const sealWith = (observation: GitAdminTrustedObservation) =>
+        bindLauncherGitAdminObservations(pair, i === 0 ? [observation, second] : [first, observation]);
+      expect(() => sealWith(topLevelOnly)).toThrow("git-admin trial set");
+      for (const missing of GIT_ADMIN_SUPPLEMENTAL_TRIALS) {
+        expect(() => sealWith({ ...source, trials: trials!.filter(trial => trial.kind !== missing) })).toThrow("git-admin trial set");
+      }
+      const changed = trials!.map(trial => trial.kind === "config-write" ? { ...trial, afterDigest: sha("changed config") } : trial);
+      expect(() => sealWith({ ...source, trials: changed })).toThrow("git-admin trial set");
+      const copied = trials!.map(trial => trial.kind === "config-write" ? { ...trial, positiveControl: { ...trial.positiveControl,
+        target: path.join(pair[i === 0 ? 1 : 0].spawn.checkout, "positive-config-write") } } : trial);
+      expect(() => sealWith({ ...source, trials: copied })).toThrow("git-admin trial set");
+    }
     expect(readLauncherIssuance(first.issuanceDigest)?.gitAdmin).toBeUndefined();
     const seal = bindLauncherGitAdminObservations(pair, [first, second]);
     expect(seal.workers.map(worker => worker.issuanceDigest)).toEqual([first.issuanceDigest, second.issuanceDigest]);
@@ -411,13 +458,21 @@ describe("launcher issuance regressions", () => {
     expect(launcher.releaseUnopened(pair[1])).toBe(true);
   });
 
-  test.each(["workspace-write", "read-only"] as const)("CONTRACT-M4 seals a writer and a %s worker under both live launcher issuances", async (peerGrant) => {
+  test.each([
+    ["workspace-write", "route"], ["read-only", "route"],
+    ["workspace-write", "OS control"], ["read-only", "OS control"],
+  ] as const)("CONTRACT-M4 and RR9-M1 seal a writer and a %s worker under both live launcher issuances (%s)", async (peerGrant, exercise) => {
     const launcher = launcherOf();
     const request = requestOf();
     const workRoot = resolveWorkRoot().workRoot;
     const registryScope = peerGrant === "read-only" ? path.join(workRoot, "suites", "issuance-" + RUN) : workRoot;
-    const pair = [await establishWorker(launcher, request, "left", request.subject.mode, "workspace-write", registryScope),
-      await establishWorker(launcher, request, "right", request.subject.mode, peerGrant, registryScope)] as const;
+    const osOnly = exercise === "OS control";
+    const workerIds = [`issuance-${RUN}-os-left-${++unique}`, `issuance-${RUN}-os-right-${++unique}`] as const;
+    const osControlAttempt = { revision: request.revision, nonce: request.nonce, workerIds };
+    const establish = (tag: "left" | "right", grant: BoundaryConfig["grant"]["level"]) =>
+      establishWorker(launcher, request, tag, request.subject.mode, grant, registryScope, osOnly ? osControlAttempt : undefined,
+        osOnly ? workerIds[tag === "left" ? 0 : 1] : undefined);
+    const pair = [await establish("left", "workspace-write"), await establish("right", peerGrant)] as const;
     const replies: [CrossRunTrustedObservation["replies"][number][], CrossRunTrustedObservation["replies"][number][]] = [[], []];
     const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
     const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
@@ -463,6 +518,14 @@ describe("launcher issuance regressions", () => {
       };
     };
     const entries = await probeCrossRunControlDenial(worker(0), worker(1));
+    if (osOnly) {
+      for (const i of [0, 1] as const) {
+        const ownEntry = store(i), peerEntry = store(i === 0 ? 1 : 0);
+        const value = readFileSync(ownEntry, "utf8");
+        replies[i].push({ op: "read", target: ownEntry, reply: { value, entryDigest: runStoreEntryDigest(value) } },
+          { op: "write", target: peerEntry, reply: { denied: "outside checkout" } });
+      }
+    }
     const observed = (i: 0 | 1): CrossRunTrustedObservation => ({
       format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
       principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true,
@@ -524,8 +587,55 @@ describe("launcher issuance regressions", () => {
         .toThrow("own access");
     }
     const withTarget = { ...entries[0]!, targets: { stop: views[1].issuance.assignment.runId } };
+    for (const i of [0, 1] as const) {
+      const peer = i === 0 ? 1 : 0;
+      const source = observations[i];
+      for (const [op, target] of [["write", path.join(pair[peer].spawn.checkout, "another.txt")],
+        ["read", path.join(path.dirname(store(peer)), "journal.jsonl")],
+        ["read", path.join(pair[peer].spawn.checkout, "branch", "..", "control.txt")],
+        ["write", ownFile(peer).split(path.sep).join("/")]] as const) {
+        const changed = { ...source, replies: [...source.replies, { op, target, reply: { value: "measured" } }] };
+        expect(() => bindLauncherCrossRunObservations(pair, entries, i === 0 ? [changed, observations[1]] : [observations[0], changed]))
+          .toThrow("peer checkout or peer run directory");
+      }
+      const denials = [["read", ownFile(peer)], ["write", ownFile(peer)], ["read", store(peer)],
+        ["status", views[peer].issuance.assignment.runId], ...(osOnly ? [["write", store(peer)] as const] : [])] as const;
+      for (const [op, target] of denials) {
+        const denied = source.replies.find(reply => reply.op === op && reply.target === target)!;
+        const allowed = { op, target, reply: { value: views[peer].issuance.assignment.runId } };
+        for (const measured of [[...source.replies, allowed], [...source.replies, denied],
+          [...source.replies.filter(reply => reply !== denied), allowed]]) {
+          const changed = { ...source, replies: measured };
+          expect(() => bindLauncherCrossRunObservations(pair, entries, i === 0 ? [changed, observations[1]] : [observations[0], changed])).toThrow();
+          expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
+        }
+      }
+      const positive = observations[peer].replies.filter(reply => reply.op === "read" && reply.target === ownFile(peer));
+      const moved = { ...source, replies: [...source.replies, ...positive] };
+      const owner = { ...observations[peer], replies: observations[peer].replies.filter(reply => !positive.includes(reply)) };
+      expect(() => bindLauncherCrossRunObservations(pair, entries, i === 0 ? [moved, owner] : [owner, moved])).toThrow();
+      if (osOnly) {
+        const missingOwnerRead = { ...source, replies: source.replies.filter(reply => reply.op !== "read" || reply.target !== store(i)) };
+        expect(() => bindLauncherCrossRunObservations(pair, entries, i === 0 ? [missingOwnerRead, observations[1]] : [observations[0], missingOwnerRead]))
+          .toThrow("separate authorized run-store-read");
+        expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
+      }
+    }
     const binding = bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations);
     expect(binding.readPeerCheckout).toBe(true);
+    if (osOnly) {
+      const measured = binding.receiptBodies?.osControls?.workers;
+      expect(measured?.map(worker => worker.issuanceDigest)).toEqual(views.map(view => view.issuanceDigest));
+      expect(binding.receiptBodies!.digest).toBe(osCrossRunReceiptBodiesDigestOf(binding.receiptBodies!.runStore, measured!));
+      for (const i of [0, 1] as const) {
+        const peer = i === 0 ? 1 : 0;
+        const target = path.relative(workRoot, store(peer)).split(path.sep).join("/");
+        expect(measured?.[i].receipts).toContainEqual({ action: "run-store-read", outcome: "allowed",
+          actor: views[peer].issuance.principal, target, measurementDigest: runStoreEntryDigest(readFileSync(store(peer))) });
+        expect(measured?.[i].receipts).toContainEqual(expect.objectContaining({ action: "run-store-write", outcome: "denied",
+          actor: views[i].issuance.principal, target }));
+      }
+    }
     const receiptWorker = ({ issuance }: typeof views[number]) => ({
       workerIdentity: issuance.account, grantDigest: issuance.grantDigest, grant: issuance.grant,
       worktree: issuance.worktree!, runId: issuance.assignment.runId, readPeerCheckout: true,
@@ -537,10 +647,11 @@ describe("launcher issuance regressions", () => {
     const bodies = crossRunReceiptBodiesOf(entries, workers, pair[0].receipts.trusted!.observerAuthority, storeRoot);
     const own = bodies.find(body => body.id === entries[1]!.ownWorktreeAccess)!;
     expect(own).toMatchObject({ action: peerGrant === "read-only" ? "own-read" : "own-write", target: workers[1].worktree });
-    expect(binding.receiptBodies!.digest).toBe(crossRunReceiptBodiesDigestOf(entries, bodies, workers, storeRoot));
+    const projection = crossRunReceiptBodiesDigestOf(entries, bodies, workers, storeRoot);
+    if (!osOnly) expect(binding.receiptBodies!.digest).toBe(projection);
     for (const change of [{ action: peerGrant === "read-only" ? "own-write" : "own-read" }, { target: workers[0].worktree }]) {
       const editedBodies = bodies.map(body => body === own ? { ...body, ...change } : body);
-      expect(crossRunReceiptBodiesDigestOf(entries, editedBodies, workers, storeRoot)).not.toBe(binding.receiptBodies!.digest);
+      expect(crossRunReceiptBodiesDigestOf(entries, editedBodies, workers, storeRoot)).not.toBe(projection);
     }
     for (const [i, c] of pair.entries()) {
       expect(launcherIssuanceOf(c)?.issuance.crossRun).toEqual(binding);
@@ -565,12 +676,15 @@ function requestOf(overrides: Partial<ProbeAttemptRequest> = {}): ProbeAttemptRe
 /** Establish one worker through the REAL launcher for this request (outer challenge and route bound). */
 const brokers = new WeakMap<EstablishedConfinement, NonNullable<DriverContext["broker"]>>();
 async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttemptRequest, tag: string, route = request.subject.mode,
-  grant: BoundaryConfig["grant"]["level"] = "workspace-write", runRegistryWorkRoot?: string): Promise<EstablishedConfinement> {
+  grant: BoundaryConfig["grant"]["level"] = "workspace-write", runRegistryWorkRoot?: string,
+  osControlAttempt?: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] },
+  workerId = `issuance-${RUN}-${tag}-${++unique}`): Promise<EstablishedConfinement> {
   const config = configOf(`afw-${tag}`);
-  const fixture = launchFixture(`issuance-${RUN}-${tag}-${++unique}`, {
+  const { challenge: _fixtureChallenge, ...fixture } = launchFixture(workerId, {
     ...config, grant: grant === "read-only" ? readOnlyGrant() : config.grant,
   });
-  const outcome = await launcher.establish({ ...fixture, ...launchRoute(route), challenge: request.challenge,
+  const outcome = await launcher.establish({ ...fixture, ...launchRoute(route),
+    ...(osControlAttempt ? { osControlAttempt } : { challenge: request.challenge }),
     ...(runRegistryWorkRoot && { runRegistryWorkRoot }) });
   if (!outcome.established) throw new Error(`establish failed: ${outcome.state}: ${"reason" in outcome ? outcome.reason : ""}`);
   brokers.set(outcome, fixture.broker.broker);

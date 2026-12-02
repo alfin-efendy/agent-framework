@@ -19,7 +19,7 @@ import {
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, trailerFamiliesOf, validate, validateGateReportCandidate, validateGateReportCandidateShape,
   verifyCapabilityEvidence, verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyHarnessToolsEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
+  type ConfinementRecord, type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
   type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -889,6 +889,16 @@ describe("phase-specific review types (compile-time; Phase-0 JSON unchanged)", (
 // ---- Finalize: GATE-3 references against genuine probe reports ----------------------------
 
 describe("finalize verifies every GATE-3 reference against its genuine probe report and every artifact through its verifier", () => {
+  test("RR9-m1 OS-only mechanisms require their own complete confinement arms", () => {
+    const common = { format: "afw-gate3-confinement/1", source: "production", revision: "fixture", issuances: ["left", "right"], controls: [] } as const;
+    // @ts-expect-error OS-only records require the nonce and ordered launcher evidence.
+    const git: ConfinementRecord = { ...common, mechanism: "git-admin-denied" };
+    // @ts-expect-error OS-only records require the nonce and ordered launcher evidence.
+    const cross: ConfinementRecord = { ...common, mechanism: "cross-run-denials" };
+    const narrow: ConfinementRecord = { ...common, mechanism: "narrowed-grant-os-denial" };
+    expect([git.mechanism, cross.mechanism, narrow.mechanism]).toEqual(["git-admin-denied", "cross-run-denials", "narrowed-grant-os-denial"]);
+  });
+
   test("XC-B1 OS-only mechanism verifiers receive the trusted issuance records in launcher order", () => {
     const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
     const verifiers = { ...candidateEvidence.gate3Artifacts.verifiers };

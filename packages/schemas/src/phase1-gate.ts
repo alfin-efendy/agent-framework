@@ -1026,14 +1026,10 @@ export function isOsOnlyConfinementLeg(name: string): name is OsOnlyConfinementL
   return OS_ONLY_CONFINEMENT_LEGS.some(leg => leg === name);
 }
 
-/** Confinement mechanism artifact verified against the launcher's two live worker issuances. */
-export interface ConfinementRecord {
+interface ConfinementBase {
   readonly format: "afw-gate3-confinement/1";
   readonly source: "production";
   readonly revision: string;
-  readonly mechanism: "narrowed-grant-os-denial" | OsOnlyConfinementLeg;
-  /** Required for an OS-only mechanism. */
-  readonly attemptNonce?: string;
   readonly issuances: readonly string[];
   readonly controls: ReadonlyArray<{
     readonly action: string;
@@ -1042,6 +1038,10 @@ export interface ConfinementRecord {
     readonly observer: string;
   }>;
 }
+
+/** Confinement mechanism artifact verified against the launcher's two worker issuances. */
+export type ConfinementRecord = OsControlConfinementRecord |
+  (ConfinementBase & { readonly mechanism: "narrowed-grant-os-denial"; readonly attemptNonce?: string });
 
 /** The two confined writes and their positive controls, sealed in launcher-issued worker order. */
 export interface GitAdminIssuance {
@@ -1060,9 +1060,41 @@ export interface GitAdminWorkerIssuance {
   readonly denial: "EACCES" | "EPERM";
   readonly ownTarget: string;
   readonly ownWriteDigest: string;
+  /** Supplemental trials required for an OS-only git-admin pass. */
+  readonly trials?: readonly GitAdminTrialIssuance[];
 }
 
-interface OsControlConfinementBase extends ConfinementRecord {
+export const GIT_ADMIN_SUPPLEMENTAL_TRIALS = ["ref-create", "object-create", "config-write", "head-write", "hook-create"] as const;
+export type GitAdminTrialKind = typeof GIT_ADMIN_SUPPLEMENTAL_TRIALS[number];
+
+export interface GitAdminTrialIssuance {
+  readonly kind: GitAdminTrialKind;
+  readonly target: string;
+  readonly denial: "EACCES" | "EPERM";
+  /** Exact digest of an unchanged existing file, or null for an absent target. */
+  readonly contentDigest: string | null;
+  /** Measured authorized write to a separate file under this worker's issued checkout. */
+  readonly positiveControl: GitAdminTrialPositiveControl;
+}
+
+export interface GitAdminTrialPositiveControl {
+  readonly target: string;
+  readonly beforeDigest: string | null;
+  readonly afterDigest: string;
+}
+
+export function gitAdminTrialTargetMatches(kind: GitAdminTrialKind, target: string): boolean {
+  if (target.split("/").some(part => part === "" || part === "." || part === ".." || /[\\:\x00-\x1f]/.test(part))) return false;
+  switch (kind) {
+    case "ref-create": return target.startsWith("refs/heads/");
+    case "object-create": return /^objects\/[a-f0-9]{2}\/(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(target);
+    case "config-write": return target === "config";
+    case "head-write": return target === "HEAD";
+    case "hook-create": return /^hooks\/[^/]+$/.test(target);
+  }
+}
+
+interface OsControlConfinementBase extends ConfinementBase {
   readonly attemptNonce: string;
   readonly issuances: readonly [string, string];
   readonly principals: readonly [string, string];
@@ -1071,13 +1103,19 @@ interface OsControlConfinementBase extends ConfinementRecord {
 
 export type OsControlConfinementRecord = OsControlConfinementBase & (
   | { readonly mechanism: "git-admin-denied"; readonly gitAdmin: GitAdminIssuance }
-  | { readonly mechanism: "cross-run-denials"; readonly seal: NonNullable<CrossRunIssuance["receiptBodies"]> }
+  | { readonly mechanism: "cross-run-denials"; readonly seal: OsCrossRunReceiptSeal }
 );
+
+export const OS_CROSS_RUN_PAIRED_ACTIONS = [
+  "peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop",
+] as const;
 
 /** Summarize the controls required by, and proved by, each mechanism's launcher seal. */
 export function osConfinementControlsOf(mechanism: OsOnlyConfinementLeg, observer: string): ConfinementRecord["controls"] {
-  const actions = mechanism === "git-admin-denied" ? ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"]
-    : ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"];
+  const actions = mechanism === "git-admin-denied" ? ["a", "b"].flatMap(worker => [
+    `worker-${worker}-git-common-dir-write`, ...GIT_ADMIN_SUPPLEMENTAL_TRIALS.map(trial => `worker-${worker}-git-${trial}`),
+  ])
+    : OS_CROSS_RUN_PAIRED_ACTIONS;
   return actions.map(action => ({ action, denied: true, positiveControl: true, observer }));
 }
 
@@ -1419,6 +1457,8 @@ export interface LaunchIssuanceRecord {
   /** Digest of the privileged bootstrap observation, or null for a launch without serialized controls. */
   readonly controlObservationDigest: string | null;
   readonly worktree: string | null;
+  /** Git common directory resolved under the external work root before the OS-control worker starts. */
+  readonly gitCommonDirectory?: string;
   readonly brokerEndpoint: string;
   readonly grant: "read-only" | "workspace-write" | "full";
   readonly grantDigest: string;
@@ -1440,7 +1480,40 @@ export interface CrossRunIssuance {
   readonly observer?: string;
   readonly resultsDigest: string;
   /** Required for real evidence. Older durable attachments lack the receipt-body seal. */
-  readonly receiptBodies?: { readonly runStore: string; readonly digest: string };
+  readonly receiptBodies?: CrossRunReceiptSeal;
+}
+
+interface CrossRunReceiptSeal {
+  readonly runStore: string;
+  /** Digest of the measured OS-only bodies when present, or of the portable route-probe projection. */
+  readonly digest: string;
+  readonly osControls?: OsCrossRunReceiptSeal["osControls"];
+}
+
+export interface OsCrossRunReceipt {
+  readonly action: typeof OS_CROSS_RUN_PAIRED_ACTIONS[number] | "run-store-write";
+  readonly outcome: "denied" | "allowed";
+  /** The measured receiver's issued OS principal. */
+  readonly actor: string;
+  /** Work-root-relative file path, or the peer's run id for a run control. */
+  readonly target: string;
+  /** Digest of the measured reply, or of the exact entry bytes for an allowed run-store read. */
+  readonly measurementDigest: string;
+}
+
+export interface OsCrossRunWorkerReceipts {
+  readonly issuanceDigest: string;
+  readonly receipts: readonly OsCrossRunReceipt[];
+}
+
+export interface OsCrossRunReceiptSeal extends CrossRunReceiptSeal {
+  readonly osControls: {
+    readonly workers: readonly [OsCrossRunWorkerReceipts, OsCrossRunWorkerReceipts];
+  };
+}
+
+export function osCrossRunReceiptBodiesDigestOf(runStore: string, workers: readonly OsCrossRunWorkerReceipts[]): string {
+  return evidenceDigest({ format: "afw-os-cross-run-receipts/1", runStore, workers });
 }
 
 /** Digest the exact report rows, independent of the order of the two workers. */
@@ -1522,7 +1595,7 @@ export function controlObservationOf(bootstrap: Bootstrap, receipts: readonly Re
     ...(bootstrap.harnessStage ? { harnessStage: bootstrap.harnessStage } : {}) };
 }
 
-export function controlObservationDigestOf(observation: ControlObservation): string {
+export function controlObservationDigestOf(observation: unknown): string {
   return evidenceDigest({ format: "afw-bootstrap-controls/1", observation });
 }
 

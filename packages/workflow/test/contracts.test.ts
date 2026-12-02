@@ -612,12 +612,13 @@ describe("the Phase-1 acceptance library (tests/acceptance/lib/phase1.ts)", () =
     const binding = plan.slice(plan.indexOf("## 2."), plan.indexOf("## 4."));
     for (const id of PROVISIONING_ITEM_IDS.filter(item => item.startsWith("route.acp-generic."))) expect(binding).toContain(id);
     expect(binding).toContain("`selection.distinct-model-families` is derived for GATE-3 only");
-    expect(binding).toMatch(/`probe\.harness-turn` is derived for GATE-3 only[\s\S]*?harnessWorkerDenials[\s\S]*?live-spend consent/);
+    expect(binding).toMatch(/`probe\.harness-turn` is derived for GATE-3 only[\s\S]*?harnessWorkerDenials[\s\S]*?requires the stronger value and operator live-spend consent/);
     expect(binding).toContain("slots for all eight harnesses, including Cursor");
   });
   test("RR8-m1 the plan tables distinguish staged denials, harness-turn passes and OS-only legs", () => {
     const plan = readFileSync(new URL("../../../docs/plans/phase-1-wave-6-7.md", import.meta.url), "utf8");
     const section = (number: number) => plan.slice(plan.indexOf(`\n## ${number}.`), plan.indexOf(`\n## ${number + 1}.`));
+    expect(section(1)).toContain("with its executionBoundary dimension at the **weaker** value");
     const row = (number: number, label: string) => section(number).split("\n").find(line => line.startsWith(`| ${label}`))!;
     const [, , exercise, weaker] = row(5, "executionBoundary plus cross-run").split("|");
     expect(exercise).toMatch(/denials repeated by the harness worker in a witnessed harness turn/);
@@ -894,12 +895,30 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     ["git-admin-denied", "other seal", "sealed git-admin observations"],
     ["git-admin-denied", "read-only worker", "workspace-write issuances"],
     ["git-admin-denied", "copied bootstrap", "launcher bootstrap observations"],
+    ["git-admin-denied", "top-level create only", "complete sealed git-admin trial set"],
+    ["git-admin-denied", "one worker missing trials", "complete sealed git-admin trial set"],
+    ["git-admin-denied", "allowed supplemental write", "complete sealed git-admin trial set"],
+    ["git-admin-denied", "missing supplemental positive", "complete sealed git-admin trial set"],
+    ["git-admin-denied", "other common directory", "launcher-issued git common directory"],
+    ["git-admin-denied", "missing issued common directory", "launcher-issued git common directory"],
   ] as const)("XC11-M1 %s refuses %s at every gate stage", (name, substitution, reason) => {
     const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, summary } = standaloneFixture();
     const legs = gate3Of(report);
     const ref = legs.find(leg => leg.name === name)!.evidence!.find(ref => ref.kind === "artifact")!;
     const replacement = structuredClone(bundle.artifact(ref.path)!) as Fixture;
     const [left, right] = replacement.issuances as [string, string];
+    if (substitution === "top-level create only") for (const worker of replacement.gitAdmin.workers) delete worker.trials;
+    if (substitution === "one worker missing trials") replacement.gitAdmin.workers[1].trials.pop();
+    if (substitution === "allowed supplemental write") replacement.gitAdmin.workers[0].trials[1].denial = "allowed";
+    if (substitution === "missing supplemental positive") delete replacement.gitAdmin.workers[1].trials[0].positiveControl;
+    if (substitution === "other common directory") {
+      const original = replacement.gitAdmin.commonDirectory;
+      replacement.gitAdmin.commonDirectory = original + "-other";
+      for (const worker of replacement.gitAdmin.workers) {
+        worker.target = worker.target.replace(original + "/", replacement.gitAdmin.commonDirectory + "/");
+        for (const trial of worker.trials) trial.target = trial.target.replace(original + "/", replacement.gitAdmin.commonDirectory + "/");
+      }
+    }
     const issued = (digest: string) => {
       const record = issuanceOf(digest);
       if (!record || (digest !== left && digest !== right)) return record;
@@ -909,6 +928,14 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         return withoutSeal;
       }
       if (substitution === "read-only worker" && digest === right) return { ...record, grant: "read-only" as const };
+      if (substitution === "missing issued common directory" && digest === right) {
+        const { gitCommonDirectory: _directory, ...withoutDirectory } = record;
+        return withoutDirectory;
+      }
+      if (substitution === "top-level create only" || substitution === "one worker missing trials" ||
+          substitution === "allowed supplemental write" || substitution === "missing supplemental positive" || substitution === "other common directory") {
+        return { ...record, gitAdmin: replacement.gitAdmin };
+      }
       return record;
     };
     if (substitution === "allowed writes") for (const control of replacement.controls) control.denied = false;
@@ -932,6 +959,72 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
     expect(calls).toBe(0);
   });
+
+  test.each(["honest", "no bodies", "one worker", "actor", "positive actor", "target", "outcome", "action", "digest",
+    "positive control", "content digest", "store write", "worker order"])(
+    "RR9-B1 all four entry points verify the cross-run receipt bodies before the mechanism verifier (%s)", variant => {
+      const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, summary } = standaloneFixture();
+      const legs = gate3Of(report);
+      const ref = legs.find(leg => leg.name === "cross-run-denials")!.evidence!.find(ref => ref.kind === "artifact")!;
+      const body = structuredClone(bundle.artifact(ref.path)!) as Fixture;
+      const binding = structuredClone(issuanceOf(body.issuances[0])!.crossRun!) as Fixture;
+      const seal = binding.receiptBodies;
+      if (variant === "no bodies") delete seal.osControls;
+      if (seal.osControls) {
+        const { workers } = seal.osControls;
+        const receipts = workers[0].receipts;
+        const denied = receipts.find((r: Fixture) => r.action === "run-store-read" && r.outcome === "denied");
+        if (variant === "one worker") workers.pop();
+        if (variant === "actor") denied.actor = workers[1].receipts.find((r: Fixture) => r.outcome === "denied").actor;
+        const allowed = receipts.find((r: Fixture) => r.action === "run-store-read" && r.outcome === "allowed");
+        if (variant === "positive actor") allowed.actor = denied.actor;
+        if (variant === "content digest") delete allowed.measurementDigest;
+        if (variant === "target") denied.target += ".other";
+        if (variant === "outcome") denied.outcome = "allowed";
+        if (variant === "action") denied.action = "peer-checkout-read";
+        if (variant === "positive control") workers[0].receipts = receipts.filter((r: Fixture) =>
+          r.action !== "run-store-read" || r.outcome !== "allowed");
+        if (variant === "store write") workers[0].receipts = receipts.filter((r: Fixture) => r.action !== "run-store-write");
+        if (variant === "worker order") workers.reverse();
+        if (variant !== "honest") seal.digest = variant === "digest" ? evidenceDigest("different bodies")
+          : evidenceDigest({ format: "afw-os-cross-run-receipts/1", runStore: seal.runStore, workers });
+      }
+      body.seal = structuredClone(seal);
+      Object.assign(ref, { digest: evidenceDigest(body) });
+      const read: typeof issuanceOf = digest => {
+        const record = issuanceOf(digest);
+        return record && (body.issuances.includes(digest) ? { ...record, crossRun: binding as NonNullable<typeof record.crossRun> } : record);
+      };
+      const artifact = (path: string) => path === ref.path ? body : bundle.artifact(path);
+      let calls = 0;
+      const verifiers = { ...candidateEvidence.gate3Artifacts.verifiers, "cross-run-denials": () => { calls++; return undefined; } };
+      const gate3 = gate3EvidenceContextFromSummary(summary, read, runner, inventory, candidateEvidence.provisioning);
+      const gate3Artifacts = { artifact, verifiers };
+      const { independentVerification, evidenceDigest: _previous, ...original } = report;
+      const payload = { ...original, gates: original.gates.map((gate: Fixture) => gate.id === "GATE-3" ? { ...gate, legs } : gate) };
+      const candidate = { ...payload, evidenceDigest: evidenceDigest(payload) };
+      const newBundle = { ...bundle, artifact };
+      const evidence = { ...candidateEvidence, bundle: newBundle, launcherIssuance: read, gate3Artifacts };
+      const aggregate = aggregatePhase1("GATE-3", legs, undefined, { gate3, gate3Artifacts }).legs.find(leg => leg.name === "cross-run-denials")!;
+      const candidateResult = validateGateReportCandidate(candidate, evidence);
+      const verify = () => verifyLegEvidence({ ...candidate, independentVerification: { ...independentVerification,
+        boundEvidenceDigest: candidate.evidenceDigest } } as never, newBundle, verifiers, read, inventory, runner, evidence.provisioning);
+      const exit = phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence);
+      if (variant === "honest") {
+        expect(aggregate.outcome).toBe("pass");
+        expect(candidateResult.ok).toBe(true);
+        expect(verify).not.toThrow();
+        expect(exit).toEqual({ exit: 0 });
+        expect(calls).toBeGreaterThanOrEqual(4);
+      } else {
+        expect(aggregate).toMatchObject({ outcome: "fail", reason: expect.stringContaining("cross-run receipt bodies") });
+        expect(formatErrors(candidateResult.errors)).toContain("cross-run receipt bodies");
+        expect(verify).toThrow("cross-run receipt bodies");
+        expect(exit).toEqual({ exit: 2 });
+        expect(calls).toBe(0);
+      }
+    },
+  );
 
   test.each(["run-store", "controller", "read opt-in"] as const)("4a standalone GATE-3 refuses a substituted %s", field => {
     const { report, context } = standaloneFixture({ mutate: { "claude-cli": substituteCrossRunBody(field) } });

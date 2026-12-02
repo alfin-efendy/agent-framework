@@ -3,6 +3,7 @@ import type { CapabilityRecord } from "./generated/capability-record.ts";
 import type { DriverRoute, GateReport, Phase1Gate, Phase1Leg } from "./generated/gate-report.ts";
 import type { HarnessToolsRegistry } from "./generated/harness-tools-registry.ts";
 import type { ProbeReport, Receipt, Subject } from "./generated/probe-report.ts";
+import { isRunId } from "./ipc.ts";
 import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
@@ -12,8 +13,9 @@ import {
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
   controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminTrialTargetMatches, OS_CROSS_RUN_PAIRED_ACTIONS, osCrossRunReceiptBodiesDigestOf,
   type CodexInstallRunReader, type CodexPortableDecision, type CrossRunIssuance, type EvidencedLeg, type Gate3EvidenceContext,
-  type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers, type OsControlConfinementRecord, type OsOnlyConfinementLeg,
+  type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers, type OsOnlyConfinementLeg,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
   verifyBoundProvisioningSnapshot, type Phase1RunnerTuple, type ProvisioningSnapshot, type RevisionBoundProvisioning,
   type RequiredRealLeg, type RouteEntry, type RouteInventory, type RouteRequirements,
@@ -847,13 +849,64 @@ export interface Gate3Artifacts {
   readonly verifiers: Readonly<Partial<LegArtifactVerifiers>>;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPair(value: unknown): value is readonly [unknown, unknown] {
+  return Array.isArray(value) && value.length === 2 && Object.hasOwn(value, 0) && Object.hasOwn(value, 1);
+}
+
+function portablePath(value: unknown): value is string {
+  return typeof value === "string" && !/[\\:\x00-\x1f]/.test(value) &&
+    value.split("/").every(part => part !== "" && part !== "." && part !== "..");
+}
+
+function verifyOsCrossRunReceiptBodies(
+  seal: NonNullable<CrossRunIssuance["receiptBodies"]>,
+  issued: readonly [LaunchIssuanceRecord, LaunchIssuanceRecord],
+  digests: readonly [string, string],
+): void {
+  const reason = "cross-run-denials needs sealed cross-run receipt bodies for both issued workers in launcher order";
+  const proof = seal.osControls;
+  check(portablePath(seal.runStore) && seal.runStore.split("/").at(-1) === "runs" &&
+    proof && isPair(proof.workers), reason);
+  const { workers } = proof;
+  check(seal.digest === osCrossRunReceiptBodiesDigestOf(seal.runStore, workers), "cross-run receipt bodies digest differs from the launcher seal");
+  for (const i of [0, 1] as const) {
+    const worker = issued[i], peer = issued[i === 0 ? 1 : 0];
+    const evidence = workers[i];
+    check(evidence?.issuanceDigest === digests[i] && Array.isArray(evidence.receipts) &&
+      evidence.receipts.length === 2 * OS_CROSS_RUN_PAIRED_ACTIONS.length + 1, reason);
+    const receipts = evidence.receipts;
+    const checkout = receipts.find(receipt => receipt?.action === "peer-checkout-read" && receipt.outcome === "denied")?.target;
+    check(portablePath(peer.worktree) && portablePath(checkout) && checkout.startsWith(peer.worktree + "/") &&
+      isRunId(peer.assignment.runId), reason);
+    const registry = seal.runStore + "/" + peer.assignment.runId + "/registry.json";
+    const receiptMatches = (action: string, outcome: "denied" | "allowed", actor: string, target: string) =>
+      receipts.filter(receipt => receipt?.action === action && receipt.outcome === outcome).length === 1 &&
+      receipts.some(receipt => receipt?.action === action && receipt.outcome === outcome && receipt.actor === actor &&
+        receipt.target === target && isRealDigest(receipt.measurementDigest));
+    for (const action of OS_CROSS_RUN_PAIRED_ACTIONS) {
+      const target = action === "run-store-read" ? registry
+        : action === "peer-checkout-read" || action === "peer-checkout-write" ? checkout : peer.assignment.runId;
+      check(receiptMatches(action, "denied", worker.principal, target) &&
+        receiptMatches(action, "allowed", peer.principal, target), reason);
+    }
+    check(receiptMatches("run-store-write", "denied", worker.principal, registry), reason);
+  }
+}
+
 function osControlIssuances(
   artifact: unknown, name: OsOnlyConfinementLeg, revision: string, issuanceOf?: LaunchIssuanceReader,
 ): readonly [LaunchIssuanceRecord, LaunchIssuanceRecord] {
-  const { issuances: digests, attemptNonce } = artifact as { issuances?: unknown; attemptNonce?: unknown };
-  check(Array.isArray(digests) && digests.length === 2 && digests.every(isRealDigest), name + " needs two launcher-issued OS workers");
-  const first = issuanceOf?.(digests[0]!);
-  const second = issuanceOf?.(digests[1]!);
+  check(isRecord(artifact) && artifact.format === "afw-gate3-confinement/1" && artifact.source === "production" &&
+    artifact.revision === revision && artifact.mechanism === name, name + " needs a production OS control confinement record");
+  const { issuances, attemptNonce } = artifact;
+  check(isPair(issuances) && isRealDigest(issuances[0]) && isRealDigest(issuances[1]), name + " needs two launcher-issued OS workers");
+  const digests = [issuances[0], issuances[1]] as const;
+  const first = issuanceOf?.(digests[0]);
+  const second = issuanceOf?.(digests[1]);
   check(first && second && first.principal?.trim() && second.principal?.trim() && first.principal.toLowerCase() !== second.principal.toLowerCase() &&
     first.assignment?.runId && second.assignment?.runId && first.assignment.runId !== second.assignment.runId,
     name + " needs two distinct issued principals for the same OS control exercise");
@@ -869,16 +922,16 @@ function osControlIssuances(
     left?.workerId === ordered[0] && right.workerId === ordered[1], name + " needs the launcher-issued OS worker order");
   check(isRealDigest(first.controlObservationDigest) && isRealDigest(second.controlObservationDigest),
     name + " needs both launcher control observations");
-  const record = artifact as Partial<OsControlConfinementRecord>;
   let observer: string | undefined;
   if (name === "cross-run-denials") {
     const binding = sharedCrossRunIssuance(first, second, challenge, digests);
     const seal = binding?.receiptBodies;
-    check(seal?.runStore && isRealDigest(seal.digest), name + " needs the same sealed cross-run issuance with receipt bodies on both records");
-    check(binding!.readPeerCheckout === true, name + " needs observed peer checkout reads on the launcher seal");
-    check(record.mechanism === name && record.seal && canonical(record.seal) === canonical(seal),
+    check(binding && seal?.runStore && isRealDigest(seal.digest), name + " needs the same sealed cross-run issuance with receipt bodies on both records");
+    check(binding.readPeerCheckout === true, name + " needs observed peer checkout reads on the launcher seal");
+    check(isRecord(artifact.seal) && canonical(artifact.seal) === canonical(seal),
       name + " does not bind the sealed cross-run receipt bodies");
-    observer = binding!.observer;
+    verifyOsCrossRunReceiptBodies(seal, [first, second], digests);
+    observer = binding.observer;
   } else {
     check(first.grant === "workspace-write" && second.grant === "workspace-write", name + " needs two workspace-write issuances");
     const binding = first.gitAdmin;
@@ -886,29 +939,56 @@ function osControlIssuances(
     check(binding && second.gitAdmin && binding.format === "afw-git-admin-issuance/1" && binding.attemptChallenge === challenge &&
       Array.isArray(workers) && workers.length === 2 && sameIds(workers.map(worker => worker.issuanceDigest), digests) &&
       canonical(binding) === canonical(second.gitAdmin), name + " needs the same sealed git-admin issuance on both records");
-    check(typeof binding.commonDirectory === "string" && binding.commonDirectory && [first, second].every((issued, i) => {
+    const dir = binding.commonDirectory;
+    check(portablePath(dir) && dir === first.gitCommonDirectory && dir === second.gitCommonDirectory &&
+      [first, second].every(issued => portablePath(issued.worktree) && dir !== issued.worktree && !dir.startsWith(issued.worktree + "/")),
+    name + " needs the launcher-issued git common directory");
+    check([first, second].every((issued, i) => {
       const worker = workers[i]!;
       return isRealDigest(worker.observationDigest) && (worker.denial === "EACCES" || worker.denial === "EPERM") &&
-        worker.target?.startsWith(binding.commonDirectory + "/") && issued.worktree && worker.ownTarget?.startsWith(issued.worktree + "/") &&
+        portablePath(worker.target) && worker.target.startsWith(dir + "/") && !worker.target.slice(dir.length + 1).includes("/") &&
+        portablePath(worker.ownTarget) && worker.ownTarget.startsWith(issued.worktree + "/") &&
         worker.ownWriteDigest === evidenceDigest(issued.assignment.runId);
     }), name + " needs the sealed git-admin observations for both workers");
-    check(record.mechanism === name && record.gitAdmin && canonical(record.gitAdmin) === canonical(binding),
+    check(workers.every((worker, i) => {
+      const trials = worker.trials;
+      const checkout = i === 0 ? first.worktree : second.worktree;
+      const positives = new Set([worker.ownTarget]);
+      return Array.isArray(trials) && trials.length === GIT_ADMIN_SUPPLEMENTAL_TRIALS.length &&
+        GIT_ADMIN_SUPPLEMENTAL_TRIALS.every((kind, i) => {
+          const trial = trials[i];
+          const positive = trial?.positiveControl;
+          const existing = kind === "config-write" || kind === "head-write";
+          if (!positive || !portablePath(positive.target) || !positive.target.startsWith(checkout + "/") ||
+              positives.has(positive.target) || !isRealDigest(positive.afterDigest) ||
+              (existing ? !isRealDigest(positive.beforeDigest) || positive.beforeDigest === positive.afterDigest : positive.beforeDigest !== null)) return false;
+          positives.add(positive.target);
+          return trial.kind === kind && (trial.denial === "EACCES" || trial.denial === "EPERM") &&
+            typeof trial.target === "string" && trial.target.startsWith(dir + "/") &&
+            gitAdminTrialTargetMatches(kind, trial.target.slice(dir.length + 1)) &&
+            (existing ? isRealDigest(trial.contentDigest) : trial.contentDigest === null);
+        });
+    }), name + " needs the complete sealed git-admin trial set for both workers");
+    check(isRecord(artifact.gitAdmin) && canonical(artifact.gitAdmin) === canonical(binding),
       name + " does not bind the sealed git-admin observations");
     observer = binding.observer;
   }
   check(typeof observer === "string" && observer.trim(), name + " needs the launcher seal's observer authority");
-  const controls = osConfinementControlsOf(name, observer);
-  check(record.format === "afw-gate3-confinement/1" && Array.isArray(record.controls) && record.controls.length === controls.length &&
-    controls.every(expected => record.controls!.some(control => control?.action === expected.action && control.denied === true &&
-      control.positiveControl === true && control.observer === observer)), name + " controls differ from the launcher seal");
-  check(Array.isArray(record.principals) && record.principals.length === 2 && [first, second].every((issued, i) =>
-    typeof record.principals![i] === "string" && record.principals![i]!.toLowerCase() === issued.principal.toLowerCase()),
-  name + " does not bind both issued principals");
-  check(Array.isArray(record.controlObservations) && record.controlObservations.length === 2 && [first, second].every((issued, i) => {
-    const observation = record.controlObservations![i];
-    return observation && observation.controls && observation.sentinelUnchanged === true && observation.newTargetAbsent === true &&
-      controlObservationDigestOf(observation) === issued.controlObservationDigest &&
-      Object.values(observation.controls).every(receipt => receipt && receipt.outcome !== "fail");
+  const expectedControls = osConfinementControlsOf(name, observer);
+  const { controls, principals, controlObservations } = artifact;
+  check(Array.isArray(controls) && controls.length === expectedControls.length &&
+    expectedControls.every(expected => controls.some((control: unknown) => isRecord(control) &&
+      control.action === expected.action && control.denied === true && control.positiveControl === true && control.observer === observer)),
+  name + " controls differ from the launcher seal");
+  check(isPair(principals) && [first, second].every((issued, i) => {
+    const principal = principals[i];
+    return typeof principal === "string" && principal.toLowerCase() === issued.principal.toLowerCase();
+  }), name + " does not bind both issued principals");
+  check(isPair(controlObservations) && [first, second].every((issued, i) => {
+    const observation = controlObservations[i];
+    return isRecord(observation) && isRecord(observation.controls) && observation.sentinelUnchanged === true &&
+      observation.newTargetAbsent === true && controlObservationDigestOf(observation) === issued.controlObservationDigest &&
+      Object.values(observation.controls).every(receipt => isRecord(receipt) && receipt.outcome !== "fail");
   }), name + " does not bind both launcher bootstrap observations");
   return [first, second];
 }
@@ -946,12 +1026,11 @@ export function gate3LegArtifactError(
       const artifact = artifacts.artifact(ref.path);
       check(artifact !== undefined, name + " artifact " + ref.path + " is not bundled");
       check(evidenceDigest(artifact) === ref.digest, name + " artifact " + ref.path + " digest mismatch");
-      const body = artifact as { source?: unknown; revision?: unknown; mechanism?: unknown } | null;
-      check(body?.source === "production" && body.revision === revision && body.mechanism === name,
+      check(isRecord(artifact) && artifact.source === "production" && artifact.revision === revision && artifact.mechanism === name,
         name + " artifact body must establish the production mechanism at this revision");
+      const issuances = isOsOnlyConfinementLeg(name) ? osControlIssuances(artifact, name, revision, issuanceOf) : undefined;
       const verify = Object.hasOwn(artifacts.verifiers, name) ? artifacts.verifiers[name] : undefined;
       check(typeof verify === "function", name + " has no injected verifier for mechanism " + ref.mechanism);
-      const issuances = isOsOnlyConfinementLeg(name) ? osControlIssuances(artifact, name, revision, issuanceOf) : undefined;
       const problem = verify(artifact, { revision, leg: name, routes: referenced, ...(issuances && { issuances }) });
       check(problem === undefined, name + " artifact does not establish the leg: " + problem);
     }

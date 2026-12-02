@@ -351,6 +351,7 @@ export type {
   ConfinedRouteRequirements,
   CrossRunTrustedObservation,
   GitAdminTrustedObservation,
+  GitAdminTrialObservation,
   CrossRunControlEntry,
   ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
   ProbeHandoffVerdict, IssuanceView, IssuanceOf, LauncherIssuance,

@@ -1,8 +1,10 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
 import {
-  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
-  isOsOnlyConfinementLeg, osConfinementControlsOf, osControlChallengeOf, prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type CrossRunIssuance, type GitAdminIssuance, type HarnessId, type LaunchIssuanceRecord, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
+  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
+  GIT_ADMIN_SUPPLEMENTAL_TRIALS, isOsOnlyConfinementLeg, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, OS_CROSS_RUN_PAIRED_ACTIONS,
+  prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  type CrossRunIssuance, type GitAdminIssuance, type HarnessId, type LaunchIssuanceRecord, type OsCrossRunReceipt,
+  type OsCrossRunWorkerReceipts, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import codexDecision from "../test-fixtures/gate-report/phase1-codex-decision.json";
@@ -212,9 +214,10 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
             return { ...original, controls: { ...original.controls,
               executorWrite: { ...original.controls.executorWrite, workerIdentity: record.account, grantDigest: record.grantDigest } } };
           });
+          const commonDirectory = "suites/os-control-repo/.git";
           const issued = records.map(({ crossRun: _binding, ...record }, i) => ({
             ...record, launcherRevision: report.revision, attemptChallenge,
-            ...(ref.mechanism === "git-admin-denied" && { grant: "workspace-write" as const }),
+            ...(ref.mechanism === "git-admin-denied" && { grant: "workspace-write" as const, gitCommonDirectory: commonDirectory }),
             osControlWorker: { workerId: workerIds[i]!, workerIds },
             controlObservationDigest: controlObservationDigestOf(observations[i]!),
           }));
@@ -229,9 +232,25 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
             if (boundary.state !== "observed") throw new Error("OS control fixture needs observed cross-run controls");
             const rows = boundary.value.crossRunControlDenial.map((row, i) => ({ ...row,
               peerWorktreeRead: { denial: `os-control-${i}-read-denied`, positiveControl: `os-control-${i}-read-allowed` } }));
-            const workers = [{ ...boot.workers[0], readPeerCheckout: true }, { ...boot.workers[1], readPeerCheckout: true }] as const;
-            const receipts = crossRunReceiptBodiesOf(rows, workers, { workerIdentity: observer, grantDigest: boot.supervisorGrantDigest }, boot.runStore);
-            const receiptBodies = { runStore: boot.runStore, digest: crossRunReceiptBodiesDigestOf(rows, receipts, workers, boot.runStore) };
+            const forWorker = (i: 0 | 1): OsCrossRunWorkerReceipts => {
+              const worker = issued[i]!, peer = issued[i === 0 ? 1 : 0]!;
+              const checkout = peer.worktree + "/control.txt";
+              const registry = boot.runStore + "/" + peer.assignment.runId + "/registry.json";
+              const receipt = (action: OsCrossRunReceipt["action"], outcome: OsCrossRunReceipt["outcome"], target: string): OsCrossRunReceipt => ({
+                action, outcome, target, actor: outcome === "denied" ? worker.principal : peer.principal,
+                measurementDigest: evidenceDigest([worker.assignment.runId, action, outcome, target]),
+              });
+              return { issuanceDigest: i === 0 ? left : right, receipts: [
+                ...OS_CROSS_RUN_PAIRED_ACTIONS.flatMap(action => {
+                  const target = action === "run-store-read" ? registry : action.startsWith("peer-checkout-") ? checkout : peer.assignment.runId;
+                  return [receipt(action, "denied", target), receipt(action, "allowed", target)];
+                }),
+                receipt("run-store-write", "denied", registry),
+              ] };
+            };
+            const measured = [forWorker(0), forWorker(1)] as const;
+            const receiptBodies = { runStore: boot.runStore, osControls: { workers: measured },
+              digest: osCrossRunReceiptBodiesDigestOf(boot.runStore, measured) };
             const binding: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge, readPeerCheckout: true, observer,
               resultsDigest: crossRunResultsDigestOf(rows), receiptBodies, workers: [
               { issuanceDigest: left, observationDigest: evidenceDigest([attemptChallenge, left]) },
@@ -240,11 +259,22 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
             body.seal = clone(receiptBodies);
             for (const [i, record] of issued.entries()) issuances.set(body.issuances[i], { ...record, crossRun: binding });
           } else {
-            const commonDirectory = "suites/os-control-repo/.git";
-            const worker = (i: number, issuanceDigest: string) => ({ issuanceDigest, denial: "EACCES" as const,
-              observationDigest: evidenceDigest([attemptChallenge, "git-admin", i]),
-              target: commonDirectory + "/write-test-" + i, ownTarget: issued[i]!.worktree + "/own.txt",
-              ownWriteDigest: evidenceDigest(issued[i]!.assignment.runId) });
+            const worker = (i: number, issuanceDigest: string) => {
+              const targets = { "ref-create": "refs/heads/control-" + i, "object-create": "objects/ab/" + String(i).repeat(38),
+                "config-write": "config", "head-write": "HEAD", "hook-create": "hooks/control-" + i };
+              return { issuanceDigest, denial: "EACCES" as const,
+                observationDigest: evidenceDigest([attemptChallenge, "git-admin", i]),
+                target: commonDirectory + "/write-test-" + i, ownTarget: issued[i]!.worktree + "/own.txt",
+                ownWriteDigest: evidenceDigest(issued[i]!.assignment.runId),
+                trials: GIT_ADMIN_SUPPLEMENTAL_TRIALS.map(kind => {
+                  const existing = kind === "config-write" || kind === "head-write";
+                  return { kind, target: commonDirectory + "/" + targets[kind], denial: "EACCES" as const,
+                    contentDigest: existing ? evidenceDigest(targets[kind]) : null,
+                    positiveControl: { target: issued[i]!.worktree + "/positive-" + kind,
+                      beforeDigest: existing ? evidenceDigest([kind, "before"]) : null, afterDigest: evidenceDigest([kind, "after"]) } };
+                }),
+              };
+            };
             const gitAdmin: GitAdminIssuance = { format: "afw-git-admin-issuance/1", attemptChallenge, commonDirectory, observer,
               workers: [worker(0, left), worker(1, right)] };
             body.gitAdmin = clone(gitAdmin);
