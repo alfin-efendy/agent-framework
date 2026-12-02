@@ -182,4 +182,3 @@ export function runAdapter(adapter: string, event: unknown, env: Record<string, 
   if (result.status !== 0) throw new Error(`adapter exited ${String(result.status)}: ${result.stderr}`);
   return result.stdout;
 }
-
