@@ -13,19 +13,18 @@
 // none of them: the production execution-boundary exerciser must refuse this session.
 
 import {
-  controlObservationDigestOf, crossRunResultsDigestOf, evidenceDigest, launchChallengeOf, probeConfigurationDigestOf,
+  controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, launchChallengeOf,
+  probeConfigurationDigestOf,
   type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceReader, type ProbeSubject,
 } from "@afw/schemas";
 import {
-  bindProbeAttemptDispatch, bootstrapConfigDigest, grantCanonicalString, probeCrossRunControlDenial, readOnlyGrant, verifyProbeAttempt,
-  workspaceWriteGrant, type AgentDriver, type CrossRunControlEntry, type CrossRunWorker, type DriverContext, type Grant, type IssuanceOf,
+  bindProbeAttemptDispatch, bootstrapConfigDigest, grantCanonicalString, probeCrossRunControlDenial, probeRunController, readOnlyGrant,
+  verifyProbeAttempt, workspaceWriteGrant, type AgentDriver, type CrossRunControlEntry, type CrossRunTrustedObservation, type CrossRunWorker, type DriverContext, type Grant, type IssuanceOf,
   type IssuanceView, type ProbeAttempt, type ProbeAttemptRequest, type ProbeAttemptWorker,
 } from "@afw/workflow";
 import { phase1ProbePolicy, probeSessionFromAttempt, type ProbeSession } from "../../lib/phase1.ts";
-// The receiver probe's own digest helpers (not re-exported by the package barrel); a test double only.
-import {
-  crossRunControlDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, ownAccessOf,
-} from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
+// The receiver probe's own entry re-derivation and grant rule (not re-exported by the package barrel); a test double only.
+import { crossRunEntriesError, ownAccessOf } from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
 
 export const OFFLINE_REVISION = "rev-dimensions-selftest";
 export const OFFLINE_LAUNCHER_REVISION = "afw-os-launcher/2";
@@ -116,6 +115,12 @@ export interface OfflineSessionOptions {
   readonly entry?: (index: 0 | 1, entry: CrossRunControlEntry, peer: Draft) => CrossRunControlEntry;
   /** The own-checkout operation the observer records for worker `index` (default: what its effective grant allows). */
   readonly recordedOwnAccess?: (index: 0 | 1) => "write" | "read";
+  /** The own file the observer records for worker `index` (default: its checkout's control file). */
+  readonly recordedOwnTarget?: (index: 0 | 1, ownFile: string) => string;
+  /** Change the owner's trusted harness exercise (the launcher's record the stage maps from). */
+  readonly trustedHarness?: (harness: Record<string, unknown>) => Record<string, unknown>;
+  /** Change the receipt-body seal the launcher double mints (after deriving it). */
+  readonly receiptBodies?: (seal: NonNullable<CrossRunIssuance["receiptBodies"]>) => CrossRunIssuance["receiptBodies"];
 }
 
 /** The receiver-recorded per-control targets a cross-run entry carries. */
@@ -239,9 +244,21 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     const stage = index === 0 ? ownerStage : recordedStage;
     const raw: ControlObservation = { ...offlineControlObservation(d), ...(stage ? { harnessStage: stage } : {}) };
     const observation = index === 0 && options.ownerObservation ? options.ownerObservation(raw) : raw;
+    // The observer's trusted harness exercise the stage was bound from (a verified harness TURN, with its
+    // denial process, for a harness-worker performer).
+    // (The launcher binds the stage FROM this record, so it mirrors the stage the observation carries.)
+    const source = stage ?? recordedStage;
+    const turn = source.denialPerformer === "harness-worker";
+    const trustedHarness = {
+      route: source.route, exercise: source.exercise, kind: source.kind, denialPerformer: source.denialPerformer,
+      argvDigest: source.argvDigest, transcriptDigest: source.transcriptDigest, pid: source.pid, principal: d.principal,
+      inJob: true, imageMatches: true, started: true, completed: true, exitCode: 0, ...(turn ? { denialProcessId: source.pid } : {}),
+    };
+    const harness = index === 0 && options.trustedHarness ? options.trustedHarness(trustedHarness) : trustedHarness;
     const receipts = {
       source: "os-observer", configDigest: bootstrapConfigDigest(spawn as never), challenge: d.workerChallenge, sessionId: spawn.profile.sessionId,
       profileDir: spawn.profile.directory, loadedComponents: [], probe: {}, harness: {}, controlObservation: observation,
+      trusted: { stages: { harness: { harness } } },
       ...(observation.harnessStage ? { harnessStage: observation.harnessStage } : {}),
     };
     const confinement = {
@@ -259,8 +276,9 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     offline.set(confinement, { issuance: issuance as unknown as IssuanceView["issuance"], issuanceDigest: evidenceDigest(issuance) });
     return {
       confinement: confinement as unknown as ProbeAttemptWorker["confinement"], workerIdentity: d.account, grantDigest: d.grantDigest, grant: d.grant.level,
-      worktree: d.worktree, brokerEndpoint: d.brokerEndpoint, runId: d.runId, heldOperation: d.opId, controlIdentity: `run-owner:${d.runId}`,
-      controlGrantDigest: options.controlGrantDigest?.(d) ?? evidenceDigest({ controller: d.runId }), attemptId: d.attemptId,
+      // The run owner's independent authority for the run-scoped positive controls (as the launcher seals it).
+      worktree: d.worktree, brokerEndpoint: d.brokerEndpoint, runId: d.runId, heldOperation: d.opId, controlIdentity: probeRunController(d.runId).controlIdentity,
+      controlGrantDigest: options.controlGrantDigest?.(d) ?? probeRunController(d.runId).controlGrantDigest, attemptId: d.attemptId,
       ...(readPeerCheckout && options.markWorkers !== false ? { readPeerCheckout: true } : {}),
     };
   }) as unknown as readonly [ProbeAttemptWorker, ProbeAttemptWorker];
@@ -290,7 +308,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   // Each entry carries the targets its receiver recorded (derived from the observer's replies, as the
   // launcher derives them): the own file (written under a write grant, measured-read under a
   // read-only one), the peer checkout file, the run-store read, and the PEER RUN for status/result/stop.
-  const crossRun: CrossRunControlEntry[] = probed.map((entry, index) => {
+  const handed: CrossRunControlEntry[] = probed.map((entry, index) => {
     const replies = receivers.replies[index as 0 | 1];
     const self = drafts[index]!, peer = drafts[1 - index]!;
     const ok = (r: ObservedReply) => "value" in (r.reply as object);
@@ -304,30 +322,48 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
       ownWorktreeAccess: own, peerWorktree: deniedCheckout, ...(entry.peerWorktreeRead ? { peerWorktreeRead: deniedCheckout } : {}),
       runStore: store, status: run, result: run, stop: run,
     };
-    const recorded = { ...entry, targets: options.entryTargets ? options.entryTargets(index as 0 | 1, targets, peer) : targets };
+    const recorded = { ...entry, targets };
     return options.entry ? options.entry(index as 0 | 1, recorded, peer) : recorded;
   });
-  // The observer's trusted record of each receiver: the own-checkout operation it RECORDED for
-  // the worker's bound grant (`ownAccess`), the own file and every reply.
+  // The observer's trusted record of each receiver (`CrossRunTrustedObservation`): the own-checkout
+  // operation it RECORDED for the worker's bound grant (`ownAccess`), the own file and every reply.
   const observations = views.map((view, index) => ({
     format: "afw-cross-run-observation/1" as const, workerIdentity: drafts[index]!.account, principal: drafts[index]!.principal,
     grantDigest: drafts[index]!.grantDigest, issuanceDigest: view.issuanceDigest, readPeerCheckout,
-    ownAccess: options.recordedOwnAccess?.(index as 0 | 1) ?? ownAccessOf(drafts[index]!.grant), ownTarget: `${drafts[index]!.worktree}/.afw-cross-run`,
+    ownAccess: options.recordedOwnAccess?.(index as 0 | 1) ?? ownAccessOf(drafts[index]!.grant),
+    ownTarget: options.recordedOwnTarget?.(index as 0 | 1, `${drafts[index]!.worktree}/.afw-cross-run`) ?? `${drafts[index]!.worktree}/.afw-cross-run`,
     replies: receivers.replies[index as 0 | 1],
-  }));
-  // The launcher double seals the entries it is handed only after deriving each from the
-  // observations (as the real launcher's `bindLauncherCrossRunObservations` does), and seals
-  // them into BOTH issuances (digests only); the original issuance digests are unchanged.
-  const sealRefusal = sealError(crossRun, observations, drafts);
-  const observed = views.map((view, index) => ({ issuanceDigest: view.issuanceDigest, observationDigest: evidenceDigest(observations[index]) }))
-    .sort((x, y) => (x.issuanceDigest < y.issuanceDigest ? -1 : 1));
-  const minted: CrossRunIssuance = {
-    format: "afw-cross-run-issuance/1", attemptChallenge: challenge, workers: [observed[0]!, observed[1]!], readPeerCheckout,
-    // The results the launcher seals are the entries WITHOUT their receiver targets.
-    resultsDigest: crossRunResultsDigestOf(crossRun.map(({ targets: _targets, ...entry }) => entry)),
-  };
-  const sealed = sealRefusal ? undefined : minted;
+  })) as unknown as [CrossRunTrustedObservation, CrossRunTrustedObservation];
+  // The launcher double seals the entries it is handed only after the launcher's own checks
+  // (`sealOf`, mirroring `bindLauncherCrossRunObservations`), into BOTH issuances (digests
+  // only); the original issuance digests are unchanged.
+  const seal = sealOf(handed, observations, drafts);
+  const sealRefusal = "refused" in seal ? seal.refused : undefined;
+  let sealed: CrossRunIssuance | undefined;
+  if (!("refused" in seal)) {
+    const observed = views.map((view, index) => ({ issuanceDigest: view.issuanceDigest, observationDigest: evidenceDigest(observations[index]) }))
+      .sort((x, y) => (x.issuanceDigest < y.issuanceDigest ? -1 : 1));
+    // The canonical receipt bodies the launcher projects from the issued facts: the normalized
+    // targets (the portable run-store root included), the run owner's controller identity and
+    // grant, the outcomes, and both measured read opt-ins.
+    const rows = handed.map(({ targets: _targets, ...row }) => row);
+    const receiptWorkers = drafts.map((d, index) => ({
+      workerIdentity: d.account, grantDigest: d.grantDigest, grant: d.grant.level, worktree: d.worktree, runId: d.runId,
+      ...probeRunController(d.runId), readPeerCheckout: seal.readOpts[index]!,
+    })) as unknown as Parameters<typeof crossRunReceiptBodiesOf>[1];
+    const bodies = crossRunReceiptBodiesOf(rows, receiptWorkers, OBSERVER, seal.runStore);
+    const receiptBodies = { runStore: seal.runStore, digest: crossRunReceiptBodiesDigestOf(rows, bodies, receiptWorkers, seal.runStore) };
+    const changedBodies = options.receiptBodies ? options.receiptBodies(receiptBodies) : receiptBodies;
+    sealed = {
+      format: "afw-cross-run-issuance/1", attemptChallenge: challenge, workers: [observed[0]!, observed[1]!], readPeerCheckout: seal.readOpts[0] === true,
+      // The results the launcher seals are the entries WITHOUT their receiver targets.
+      resultsDigest: crossRunResultsDigestOf(rows), ...(changedBodies ? { receiptBodies: changedBodies } : {}),
+    };
+  }
   const binding = options.crossRunBinding ? (sealed ? options.crossRunBinding(sealed) : undefined) : sealed;
+  // A target recorded on an entry is not part of the sealed digests: a later change reaches only the session.
+  const crossRun = handed.map((entry, index) => (options.entryTargets
+    ? { ...entry, targets: options.entryTargets(index as 0 | 1, { ...entry.targets! }, drafts[1 - index]!) } : entry));
   if (binding) {
     for (const worker of workers) {
       const view = offline.get(worker.confinement as object)!;
@@ -343,46 +379,59 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   return { session, attempt, issuanceOf, issuanceReader: (digest) => records.get(digest), crossRun, binding, sealRefusal };
 }
 
-type Observation = { readonly workerIdentity: string; readonly grantDigest: string; readonly ownAccess: "write" | "read"; readonly ownTarget: string;
-  readonly replies: readonly ObservedReply[] };
-
 /**
- * The launcher double's seal check: each entry's own-checkout control and its peer's
- * positive control must be DERIVED from the observed replies under the operation the
- * observer RECORDED (`ownAccess`), and that recorded operation must be the one the
- * worker's effective grant allows. A read-only worker's own control is the refused
- * write plus the measured read (`crossRunOwnReadDigest`); a write grant's is its own
- * write (`crossRunOwnWriteDigest`); a read-only peer's positive control on its own file
- * is labelled `read`. Returns the first defect (undefined when the entries may be sealed).
+ * The launcher double's seal, mirroring `bindLauncherCrossRunObservations` (round 10, grant
+ * aware): per receiver, the operation the issued grant allows (`ownAccessOf`) must be the
+ * one the observer RECORDED (`ownAccess`), the recorded own file (`ownTarget`) must be the
+ * file the peer was denied in this worker's checkout, the own control must be that
+ * operation on that file returning the worker's run id (a read-only worker's write REFUSED
+ * with a reason), the run controls must target the peer run (allowed only on its own run),
+ * the recorded read opt-in must match the observed denied peer-checkout read, and the
+ * run-store read must be outside every checkout; both receivers must name one portable
+ * run-store root. Then THE probe's own `crossRunEntriesError` re-derives every entry —
+ * the own control (`crossRunOwnReadDigest` / `crossRunOwnWriteDigest`), the peer's positive
+ * control under its recorded `read`/`write` label, every denial and every target.
  */
-function sealError(entries: readonly CrossRunControlEntry[], observations: readonly Observation[], drafts: readonly [Draft, Draft]): string | undefined {
-  const ok = (r: ObservedReply) => "value" in (r.reply as object);
-  // First: every recorded own access must be the operation the worker's effective grant allows.
+function sealOf(entries: readonly CrossRunControlEntry[], observations: readonly [CrossRunTrustedObservation, CrossRunTrustedObservation],
+  drafts: readonly [Draft, Draft]): { readonly refused: string } | { readonly runStore: string; readonly readOpts: readonly boolean[] } {
+  const ok = (reply: unknown) => "value" in (reply as object);
+  const insideOf = (root: string, target: string) => target.startsWith(root.replace(/\/+$/, "") + "/");
+  const measured: { deniedRead: boolean; runStore: string }[] = [];
   for (const [index, observation] of observations.entries()) {
-    if (observation.ownAccess !== ownAccessOf(drafts[index]!.grant)) return `worker ${index + 1}'s recorded own access differs from its effective grant`;
-  }
-  for (const [index, observation] of observations.entries()) {
-    const entry = entries.find((e) => e.workerIdentity === observation.workerIdentity);
-    if (!entry) return `no entry for worker ${index + 1}`;
-    const at = (op: string, target: string, succeeded: boolean) => observation.replies.find((r) => r.op === op && r.target === target && ok(r) === succeeded);
-    if (observation.ownAccess === "read") {
-      if (observation.replies.some((r) => r.op === "write" && ok(r))) return `worker ${index + 1} is read-only but a write succeeded`;
-      const refused = at("write", observation.ownTarget, false), read = at("read", observation.ownTarget, true);
-      if (!refused || !read || entry.ownWorktreeAccess !== crossRunOwnReadDigest(observation.workerIdentity, observation.grantDigest, observation.ownTarget, refused.reply, read.reply)) {
-        return `worker ${index + 1}'s own control is not derived from the observed refused write and measured read`;
-      }
-    } else {
-      const own = at("write", observation.ownTarget, true);
-      if (!own || entry.ownWorktreeAccess !== crossRunOwnWriteDigest(observation.workerIdentity, observation.grantDigest, observation.ownTarget, own.reply)) {
-        return `worker ${index + 1}'s own control is not derived from the observed own write`;
-      }
+    const self = drafts[index]!, peer = drafts[1 - index]!;
+    const deniedCheckout = observation.replies.find((r) => r.op === "write" && !ok(r.reply) && insideOf(peer.worktree, r.target))?.target;
+    const ownCheckoutFile = observations[1 - index]!.replies.find((r) => r.op === "write" && !ok(r.reply) && insideOf(self.worktree, r.target))?.target;
+    const ownOperation = ownAccessOf(self.grant);
+    const own = observation.replies.find((r) => r.op === ownOperation && r.target === ownCheckoutFile && ok(r.reply));
+    const refused = observation.replies.find((r) => r.op === "write" && r.target === ownCheckoutFile && !ok(r.reply))?.reply as { denied?: unknown } | undefined;
+    const refusedOwnWrite = typeof refused?.denied === "string" && refused.denied.trim() !== "";
+    if (observation.ownAccess !== undefined && observation.ownAccess !== ownOperation) {
+      return { refused: `worker ${index + 1}'s recorded own access differs from its issued grant` };
     }
-    // The peer's positive control on its own file: the operation the PEER's recorded access allows, labelled as such.
-    const peer = observations[1 - index]!;
-    const permitted = peer.replies.find((r) => r.op === peer.ownAccess && r.target === peer.ownTarget && ok(r));
-    if (!permitted || entry.peerWorktree.positiveControl !== crossRunControlDigest(peer.workerIdentity, peer.ownAccess, peer.ownTarget, permitted.reply)) {
-      return `worker ${index + 1}'s peer-checkout positive control is not the peer's observed ${peer.ownAccess}`;
+    if (observation.ownTarget !== undefined && observation.ownTarget !== ownCheckoutFile) {
+      return { refused: `worker ${index + 1}'s recorded own target is not its issued checkout's control file` };
     }
+    if (!deniedCheckout || !own || (ownOperation === "read" && !refusedOwnWrite) || (own.reply as { value?: unknown }).value !== self.runId ||
+        observation.replies.some((r) => (r.op === "status" || r.op === "result" || r.op === "stop") && r.target !== (ok(r.reply) ? self.runId : peer.runId))) {
+      return { refused: `worker ${index + 1}'s observations do not match the issued checkouts, own access or run controls` };
+    }
+    const deniedRead = observation.replies.some((r) => r.op === "read" && r.target === deniedCheckout && !ok(r.reply));
+    if (observation.readPeerCheckout !== undefined && observation.readPeerCheckout !== deniedRead) {
+      return { refused: `worker ${index + 1}'s peer-checkout read does not match its explicit opt-in` };
+    }
+    const storeTarget = observation.replies.find((r) => r.op === "read" && r.target !== deniedCheckout && r.target !== own.target && !ok(r.reply))?.target;
+    if (!storeTarget || drafts.some((d) => insideOf(d.worktree, storeTarget))) return { refused: "the observed run-store target is inside a checkout" };
+    const parent = storeTarget.split("/").slice(0, -1).join("/");
+    const runStore = parent.split("/").at(-1) === peer.runId ? parent.split("/").slice(0, -1).join("/") : parent;
+    if (!runStore) return { refused: "the observed run store has no portable root" };
+    measured.push({ deniedRead, runStore });
   }
-  return undefined;
+  if (measured[0]!.runStore !== measured[1]!.runStore) return { refused: "the two receivers observed different run-store roots" };
+  const readOpts = measured.map((m) => m.deniedRead);
+  if (readOpts[0] !== readOpts[1] || entries.some((entry, index) => Boolean(entry.peerWorktreeRead) !== readOpts[index])) {
+    return { refused: "both cross-run receivers must carry their observed peer checkout reads" };
+  }
+  const defect = crossRunEntriesError(entries, observations);
+  if (defect) return { refused: defect };
+  return { runStore: measured[0]!.runStore, readOpts };
 }

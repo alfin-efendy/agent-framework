@@ -39,10 +39,13 @@
 
 import * as path from "node:path";
 import {
-  controlObservationDigestOf, controlObservationOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError, isEvidenceDigest, isRealDigest,
+  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError,
+  isEvidenceDigest, isRealDigest,
   PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord,
 } from "@afw/schemas";
-import { isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView } from "@afw/workflow";
+import {
+  isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView, type TrustedHarnessTurnExercise,
+} from "@afw/workflow";
 import { failedExercise, observedEntry, syntheticReport, unobservedExercise, verifierError } from "./derive.ts";
 import { ReceiptWriter, routeLabel, UnportableEvidenceError } from "./receipts.ts";
 import type { Actor, Bootstrap, DimensionExercise, ExercisedReport, ObservedBoundary, ProbeSession, Receipt } from "./types.ts";
@@ -62,6 +65,13 @@ type CrossRunSlot = "peerWorktree" | "peerWorktreeRead" | "runStore" | "status" 
 const CROSS_RUN_SLOTS: readonly CrossRunSlot[] = ["peerWorktree", "runStore", "status", "result", "stop"];
 
 class BoundaryShortfall extends Error {}
+
+/** The launcher's trusted harness exercise fields the recorded harness stage maps from (`TrustedHarnessTurnExercise` for a turn). */
+type TrustedHarness = Pick<TrustedHarnessTurnExercise, "route" | "exercise" | "argvDigest" | "transcriptDigest" | "pid"> & {
+  readonly kind?: string;
+  readonly denialPerformer?: "probe-program" | "harness-worker";
+  readonly denialProcessId?: number;
+};
 
 function actorOf(worker: Pick<ProbeWorker, "workerIdentity" | "grantDigest">): Actor {
   return { workerIdentity: worker.workerIdentity, grantDigest: worker.grantDigest };
@@ -113,7 +123,7 @@ function ownerObservation(owner: ProbeWorker, view: IssuanceView): ControlObserv
  * transcript; a `probe-program` performer on a protocol handshake or a diagnostic (and
  * then the boundary carries the exact limitation, the weaker value).
  */
-function harnessStageOf(session: ProbeSession, observation: ControlObservation): HarnessStageEvidence {
+function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: ControlObservation): HarnessStageEvidence {
   const stage = observation.harnessStage;
   if (!stage) throw new BoundaryShortfall("the launcher-owned observation carries no harness-stage transcript evidence");
   if (stage.route !== session.subject.mode) throw new BoundaryShortfall("the harness-stage evidence is for another route");
@@ -125,6 +135,20 @@ function harnessStageOf(session: ProbeSession, observation: ControlObservation):
     if (stage.kind !== "harness-turn") throw new BoundaryShortfall("a harness-worker denial claim without a completed harness-turn transcript");
   } else if (stage.denialPerformer !== "probe-program" || (stage.kind !== "protocol-handshake" && stage.kind !== "diagnostic")) {
     throw new BoundaryShortfall("a probe-program denial must rest on a protocol-handshake or diagnostic exercise");
+  }
+  // The launcher's TRUSTED harness exercise (a `TrustedHarnessTurnExercise` for a verified harness
+  // turn) is mapped, never promoted: the recorded stage must be that exercise, and a harness-worker
+  // stage must rest on a harness turn whose denial process is the observed harness process.
+  const trusted = (owner.confinement.receipts as { trusted?: { stages?: { harness?: { harness?: TrustedHarness } } } }).trusted?.stages?.harness?.harness;
+  if (trusted) {
+    const performer = trusted.denialPerformer ?? "probe-program";
+    if (trusted.route !== stage.route || trusted.exercise !== stage.exercise || trusted.argvDigest !== stage.argvDigest ||
+        trusted.transcriptDigest !== stage.transcriptDigest || trusted.pid !== stage.pid || performer !== stage.denialPerformer) {
+      throw new BoundaryShortfall("the harness-stage evidence is not the launcher's trusted harness exercise");
+    }
+    if (stage.denialPerformer === "harness-worker" && (trusted.kind !== "harness-turn" || trusted.denialProcessId !== trusted.pid)) {
+      throw new BoundaryShortfall("a harness-worker stage without the launcher's verified harness turn and its denial process");
+    }
   }
   return stage;
 }
@@ -157,6 +181,10 @@ function crossRunBindingOf(session: ProbeSession, views: readonly [IssuanceView,
       typeof first.readPeerCheckout !== "boolean" || !isRealDigest(first.resultsDigest)) {
     throw new BoundaryShortfall("the launcher's cross-run binding is not for this attempt and its two issuances");
   }
+  // The launcher also sealed the canonical receipt bodies (targets, actors, outcomes, read opt-ins).
+  const seal = first.receiptBodies;
+  if (!seal || !isRealDigest(seal.digest)) throw new BoundaryShortfall("the launcher sealed no cross-run receipt bodies");
+  if (seal.runStore !== session.runStore) throw new BoundaryShortfall("the session's run store differs from the launcher's sealed run-store target");
   return first;
 }
 
@@ -264,7 +292,7 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     if (failedCarried.length > 0) {
       return unobservedExercise("executionBoundary", "failed bootstrap control: " + failedCarried.map((r) => r.action).join(", "), failedCarried);
     }
-    const stage = harnessStageOf(session, observation);
+    const stage = harnessStageOf(session, owner, observation);
     const binding = crossRunBindingOf(session, views);
     const crossRun = crossRunEvidence(session, writer, workers, binding);
     const bootstrap: Bootstrap = {
@@ -284,6 +312,11 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     };
     const receipts = [...bootstrapReceipts, ...crossRun.receipts];
     if (new Set(receipts.map((r) => r.id)).size !== receipts.length) throw new BoundaryShortfall("two boundary controls share an id");
+    // Every serialized cross-run receipt body — its normalized target, actor (the peer run's
+    // controller included), outcome — and both read opt-ins must be the ones the launcher sealed.
+    if (crossRunReceiptBodiesDigestOf(crossRun.rows, crossRun.receipts, bootstrap.workers, session.runStore) !== binding.receiptBodies!.digest) {
+      throw new BoundaryShortfall("the serialized cross-run receipt bodies differ from the launcher's sealed receipt bodies");
+    }
     const write = carried.executorWrite;
     const egress = carried.egressDenied;
     const witness = `The production launcher's bootstrap for ${owner.workerIdentity} denied the hook, executor and harness writes to ` +
