@@ -20,15 +20,20 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import {
-  GateRegistryError, PHASE1_REGISTRY, isPhase1AcceptanceId, parseOnly, phase1GateRunners, report, validatePhase1Registry, validateRegistry,
-  type AcceptanceRun,
+  GateRegistryError, PHASE1_REGISTRY, isPhase1AcceptanceId, oneLineReason, parseOnly, phase1GateRunners, report, validatePhase1Registry,
+  validateRegistry, type AcceptanceRun,
 } from "./run.ts";
 import {
   aggregate, confinedWorkerUnsupported, CONFINED_WORKER_UNSUPPORTED, gateResult, pass, fail, unsupported, GATE_IDS, PHASE1_ACCEPTANCE_IDS,
   type GateModule,
 } from "./lib/types.ts";
-import { UNCOMPOSED_SEAMS, createPhase1Composition, isTrustedComposition, type Phase1Composition } from "./lib/phase1-wiring.ts";
+import {
+  InstrumentPrerequisiteMissing, MissingInstrumentImplementation, NEEDS_OS_CONTROL_RUN_CONTROL, PHASE1_RACE_CHILD_ENTRY,
+  PHASE1_RACE_REVISION_ENV, PRODUCTION_INSTRUMENTS, createPhase1Composition, instrumentSetProblem, isTrustedComposition,
+  opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstruments, type Phase1Composition,
+} from "./lib/phase1-wiring.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
+import { readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
 import gA from "./gates/g-a-install.ts";
 import gB from "./gates/g-b-cross-driver.ts";
 import gC from "./gates/g-c-worktree.ts";
@@ -203,20 +208,149 @@ describe("a Phase-1 assembler is reachable only through a composition the truste
     await expect(runners.runGate3({} as never)).rejects.toThrow(/trusted Phase-1 wiring/);
   });
 
-  test("the composition binds a full commit id only", () => {
-    expect(() => createPhase1Composition({ repoRoot: ".", workRoot: ".", revision: "HEAD" })).toThrow(/full commit id/);
+  test("a caller-supplied revision is refused: the composition binds the clean HEAD itself (no stale or foreign mint)", () => {
+    // The reviewers' laundering attempt: minting a branded composition for the parent revision.
+    expect(() => createPhase1Composition({ repoRoot: ".", workRoot: ".", revision: "f".repeat(40) } as never)).toThrow(/caller-supplied revision/);
   });
 });
 
-describe("a genuine composition (work root set)", () => {
-  const hasWorkRoot = Boolean(process.env.AFW_WORK_ROOT);
-  const compose = (): Phase1Composition => {
-    const repoRoot = resolvedRepoRoot();
-    const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
-    return createPhase1Composition({ repoRoot, workRoot: resolvedWorkRoot(), revision });
-  };
+describe("the production instrument set and detectors (no work root needed)", () => {
+  const instrumentKeys = [
+    "structuredOutput", "model", "effortLevels", "usageAccounting", "hardCallCap", "hostTurnFeed", "cancellation", "sessionResume",
+    "recoveryMapping", "mcpInjectionScope", "enforcement", "interaction", "hostChat", "routeBinding", "tools",
+  ];
 
-  test.if(hasWorkRoot)("is trusted, and the registry assembles every provider of both gates over it", () => {
+  test("the set is complete: one instrument per key of DimensionInstruments, never an empty set", () => {
+    const set = productionInstruments();
+    expect(Object.keys(set).sort()).toEqual([...instrumentKeys].sort());
+    expect(Object.keys(PRODUCTION_INSTRUMENTS).sort()).toEqual([...instrumentKeys].sort());
+    expect(instrumentSetProblem(set)).toBeUndefined();
+    expect(instrumentSetProblem({})).toMatch(/incomplete/);
+    const { model: _model, ...withoutModel } = set as Record<string, unknown>;
+    expect(instrumentSetProblem(withoutModel)).toMatch(/missing: model/);
+    expect(Object.isFrozen(set)).toBe(true);
+  });
+
+  test("a missing runner prerequisite and a missing implementation are reported distinctly, never a measured fact", async () => {
+    const set = productionInstruments() as unknown as Record<string, (session: unknown, plan: unknown) => Promise<unknown>>;
+    for (const key of instrumentKeys) {
+      const paid = PRODUCTION_INSTRUMENTS[key as keyof typeof PRODUCTION_INSTRUMENTS].paid;
+      const withoutConsent = set[key]!({ liveSpend: false, workers: [{}, {}] }, {});
+      if (paid) {
+        await expect(withoutConsent).rejects.toBeInstanceOf(InstrumentPrerequisiteMissing);
+        await expect(set[key]!({ liveSpend: false, workers: [{}, {}] }, {})).rejects.toThrow(/operator.live-spend-consent/);
+      } else {
+        await expect(withoutConsent).rejects.toBeInstanceOf(MissingInstrumentImplementation);
+      }
+      const withConsent = set[key]!({ liveSpend: true, workers: [{}, {}] }, {});
+      await expect(withConsent).rejects.toBeInstanceOf(MissingInstrumentImplementation);
+      await expect(set[key]!({ liveSpend: true, workers: [{}, {}] }, {})).rejects.toThrow(/missing implementation/);
+    }
+  });
+
+  test("operator harness provisioning is detected from the declared harnesses' own items", () => {
+    const report = (present: boolean) => ({ checks: (["installed", "version-pinned", "model-pinned", "auth"] as const)
+      .map((item) => ({ id: `harness.claude.${item}`, present })) }) as never;
+    expect(operatorHarnessProvisioning({ items: [], harnesses: [] }, report(true))).toBe(false);
+    expect(operatorHarnessProvisioning({ items: [], harnesses: ["claude"] } as never, report(true))).toBe(true);
+    expect(operatorHarnessProvisioning({ items: [], harnesses: ["claude"] } as never, report(false))).toBe(false);
+    expect(operatorHarnessProvisioning({ items: [], harnesses: ["claude", "codex"] } as never, report(true))).toBe(false);
+  });
+
+  test("free-model reachability is a live catalog check that is false without the harness (nothing spawned)", () => {
+    expect(opencodeFreeModelReachable({ workRoot: ".", pinnedModel: null, which: () => null })).toBe(false);
+  });
+
+  test("a structural refusal prints one line: the reason only, no stack and no machine path", () => {
+    const error = new Error("the checkout is dirty at C:/somewhere/repo/x.ts\n    at frame (C:/somewhere/repo/a.ts:1:1)");
+    const line = oneLineReason(error, { repoRoot: "C:/somewhere/repo", workRoot: "D:/work" });
+    expect(line).toBe("the checkout is dirty at <repo>/x.ts");
+    expect(oneLineReason(new Error("held in D:/work/suites"), { workRoot: "D:/work" })).toBe("held in <AFW_WORK_ROOT>/suites");
+  });
+
+  test("bun run gate prints a usage refusal as one line and exits 2 (no stack)", async () => {
+    const child = Bun.spawn([process.execPath, path.join(resolvedRepoRoot(), "scripts", "gate.ts"), "--phase", "7"],
+      { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    const [code, err] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(code).toBe(2);
+    expect(err).toContain("gate: usage error:");
+    expect(err).not.toMatch(/\n\s+at /);
+  });
+
+  test("bun run gate prints a structural refusal as ONE line with exit 2: no stack, no absolute checkout path", async () => {
+    const repoRoot = resolvedRepoRoot();
+    const child = Bun.spawn([process.execPath, path.join(repoRoot, "scripts", "gate.ts")], {
+      stdout: "pipe", stderr: "pipe", env: { ...process.env, AFW_WORK_ROOT: path.join(repoRoot, "no-such-work-root") },
+    });
+    const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(code).toBe(2);
+    expect(out).toBe("");
+    expect(err.trimEnd().split("\n")).toHaveLength(1);
+    expect(err).toStartWith("gate: ");
+    expect(err).toContain("<repo>");
+    for (const variant of [repoRoot, repoRoot.replace(/\\/g, "/")]) expect(err).not.toContain(variant);
+  });
+});
+
+describe("a genuine composition (work root set, clean HEAD)", () => {
+  const hasWorkRoot = Boolean(process.env.AFW_WORK_ROOT);
+  // A composition is minted only for a CLEAN checkout at HEAD: in a dirty development tree
+  // these checks are skipped (every gate and CI run uses a clean checkout).
+  const clean = (() => {
+    try { return sourceProblem(readGitSourceState(resolvedRepoRoot())) === undefined; } catch { return false; }
+  })();
+  const ready = hasWorkRoot && clean;
+  const compose = (): Phase1Composition => createPhase1Composition({ repoRoot: resolvedRepoRoot(), workRoot: resolvedWorkRoot() });
+
+  test.if(ready)("binds the clean HEAD it read itself and is not stale", () => {
+    const composition = compose();
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: resolvedRepoRoot(), encoding: "utf8" }).trim();
+    expect(composition.revision).toBe(head);
+    expect(composition.stale()).toBeUndefined();
+  });
+
+  test.if(ready)("its trusted data is deep-frozen: a mutated row never reaches a later trusted read", () => {
+    const composition = compose();
+    const first = composition.trusted.provisioningSnapshot(composition.revision);
+    const row = first.snapshot.detection[0]!;
+    const original = row.present;
+    (row as { present: boolean }).present = !original; // a copy: the caller may scribble on it
+    expect(composition.trusted.provisioningSnapshot(composition.revision).snapshot.detection[0]!.present).toBe(original);
+    const tuple = composition.trusted.runnerTuple(composition.revision);
+    expect(() => { (tuple.pins.harnesses as Record<string, unknown>)["claude"] = "x"; }).toThrow();
+    expect(() => { (composition.context.declaration.harnesses as string[]).push("claude"); }).toThrow();
+  }, 120_000);
+
+  test.if(ready)("its exercisers drive the production instruments: a missing measurement source FAILS the control, never unobserved", async () => {
+    const composition = compose();
+    const actor = (name: string) => ({ workerIdentity: name, grantDigest: "sha-256:" + "0".repeat(64) });
+    const session = {
+      workers: [actor("worker-a"), actor("worker-b")], observer: actor("observer"), liveSpend: true,
+      receiptId: (action: string) => "selftest/" + action, challenge: "selftest-challenge", configurationDigest: "sha-256:" + "1".repeat(64),
+      subject: { driver: "selftest", mode: "selftest", model: "selftest-model" },
+    } as never;
+    const exercise = await composition.context.exercisers!.dimensions.model.exercise(session);
+    // With an empty instrument set the dimension would read "no trusted model instrument is
+    // wired" with no failed control.
+    expect(exercise.entry.state).toBe("untested");
+    expect(JSON.stringify(exercise.entry)).toContain("failed control model-instrument");
+    expect(JSON.stringify(exercise.entry)).not.toContain("instrument is wired");
+    expect(exercise.receipts.map((receipt) => receipt.outcome)).toEqual(["fail"]);
+  });
+
+  test.if(ready)("its seams, callbacks and exercisers cannot be replaced after minting", () => {
+    const composition = compose();
+    const forged = async () => { throw new Error("a substituted double"); };
+    expect(() => { (composition.trusted as { provisioningSnapshot: unknown }).provisioningSnapshot = forged; }).toThrow(TypeError);
+    expect(() => { (composition.gate3Seams as { confinement: unknown }).confinement = forged; }).toThrow(TypeError);
+    expect(() => { (composition.gate2Options as { crossRunControls: unknown }).crossRunControls = forged; }).toThrow(TypeError);
+    expect(() => { (composition.context as { daemonFactory: unknown }).daemonFactory = forged; }).toThrow(TypeError);
+    expect(() => { (composition.context.exercisers!.dimensions as { model: unknown }).model = forged; }).toThrow(TypeError);
+    expect(() => { (composition.instruments as { model: unknown }).model = forged; }).toThrow(TypeError);
+    expect(composition.gate3Seams.confinement).not.toBe(forged);
+  });
+
+  test.if(ready)("is trusted, and the registry assembles every provider of both gates over it", () => {
     const composition = compose();
     expect(isTrustedComposition(composition)).toBe(true);
     const g2 = PHASE1_REGISTRY["GATE-2"].providers(composition);
@@ -237,26 +371,124 @@ describe("a genuine composition (work root set)", () => {
     expect(composition.context.launcherFactory()).toBe(composition.boundary.launcher);
   });
 
-  test.if(hasWorkRoot)("binds its provisioning snapshot to its own revision only", () => {
+  test.if(ready)("binds its provisioning snapshot to its own revision only", () => {
     const composition = compose();
     expect(() => composition.trusted.provisioningSnapshot("f".repeat(40))).toThrow(/bound to/);
   });
 
-  test.if(hasWorkRoot)("never composes a GATE-3 daemon outside a scratch scene repository", async () => {
+  test.if(ready)("never composes a GATE-3 daemon outside a scratch scene repository", async () => {
     const composition = compose();
     await expect(composition.context.daemonFactory({ gate: "GATE-3", scope: "no-scene" })).rejects.toThrow(/scratch scene repository/);
     await expect(composition.context.daemonFactory({
       gate: "GATE-3", scope: "project", options: { repoDir: composition.repoRoot, workRoot: path.join(composition.workRoot, "tmp") },
-    })).rejects.toThrow(/GATE-3 evidence directory/);
+    })).rejects.toThrow(/physically inside the GATE-3 scenes directory/);
+    // A sibling of `scenes/` under the same GATE-3 evidence directory is refused too, and so
+    // is a directory inside `scenes/` that is a junction to somewhere else.
+    const { mkdirSync, mkdtempSync, rmSync, symlinkSync } = await import("node:fs");
+    const gate3 = path.join(composition.workRoot, "suites", "gate-3", composition.revision);
+    const sibling = path.join(gate3, "not-scenes");
+    const scenes = path.join(gate3, "scenes");
+    mkdirSync(sibling, { recursive: true });
+    mkdirSync(scenes, { recursive: true });
+    const outside = mkdtempSync(path.join(composition.workRoot, "tmp", "afw-escape-"));
+    const link = path.join(scenes, `escape-${process.pid}`);
+    try {
+      await expect(composition.context.daemonFactory({
+        gate: "GATE-3", scope: "sibling", options: { repoDir: sibling, workRoot: sibling },
+      })).rejects.toThrow(/physically inside the GATE-3 scenes directory/);
+      symlinkSync(outside, link, "junction");
+      await expect(composition.context.daemonFactory({
+        gate: "GATE-3", scope: "junction", options: { repoDir: link, workRoot: link },
+      })).rejects.toThrow(/physically inside the GATE-3 scenes directory/);
+    } finally {
+      rmSync(link, { recursive: false, force: true });
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(sibling, { recursive: true, force: true });
+    }
   });
 
-  test.if(hasWorkRoot)("fails closed, with the exact missing piece, on the seams no unit exposes yet", async () => {
+  // The live seams are COMPOSED (the supervisor's probe run control, the boundary's receivers,
+  // the launcher's seals, the git-admin seal, the production race children). On a runner
+  // without the provisioned OS envelope every one of them refuses before measuring, sealing
+  // or recording anything, and none accepts a stand-in.
+  test.if(ready)("the GATE-2 cross-run controls refuse an attempt the composition's probe session factory did not open", async () => {
+    const composition = compose();
+    // A look-alike attempt with two workers (a rehearsal or substituted attempt) has no supervisor run control.
+    await expect(composition.gate2Options.crossRunControls!({ workers: [{}, {}], runStore: "runs" } as never))
+      .rejects.toThrow(/no supervisor-side run control/);
+  });
+
+  test.if(ready)("the confinement seam runs only the two OS-only legs, each bound to this revision's OS control attempt", async () => {
     const composition = compose();
     const confinement = composition.gate3Seams.confinement!;
-    await expect(confinement(composition.context, "git-admin-denied", undefined)).rejects.toThrow(UNCOMPOSED_SEAMS.gitAdmin);
-    await expect(confinement(composition.context, "cross-run-denials", undefined)).rejects.toThrow(UNCOMPOSED_SEAMS.crossRunControl);
-    await expect(confinement(composition.context, "narrowed-grant-os-denial", undefined)).rejects.toThrow(UNCOMPOSED_SEAMS.osDenial);
-    await expect(composition.gate2Options.crossRunControls!({ workers: [{}, {}] } as never)).rejects.toThrow(UNCOMPOSED_SEAMS.crossRunControl);
+    const attempt = { revision: composition.revision, nonce: "self-test", workerIds: ["self-test-a", "self-test-b"] as const };
+    await expect(confinement(composition.context, "narrowed-grant-os-denial", undefined, attempt)).rejects.toThrow(/only the two OS-only legs/);
+    await expect(confinement(composition.context, "git-admin-denied", undefined)).rejects.toThrow(/OS control attempt bound to this revision/);
+    await expect(confinement(composition.context, "git-admin-denied", undefined, { ...attempt, revision: "f".repeat(40) }))
+      .rejects.toThrow(/OS control attempt bound to this revision/);
+  });
+
+  test.if(ready)("cross-run-denials names its one missing piece before anything is established", async () => {
+    const composition = compose();
+    const attempt = { revision: composition.revision, nonce: "self-test", workerIds: ["self-test-a", "self-test-b"] as const };
+    await expect(composition.gate3Seams.confinement!(composition.context, "cross-run-denials", undefined, attempt))
+      .rejects.toThrow(NEEDS_OS_CONTROL_RUN_CONTROL);
+  });
+
+  test.if(ready)("git-admin-denied refuses without the provisioned OS envelope, naming the missing items, and creates nothing", async () => {
+    const composition = compose();
+    const { existsSync, readdirSync } = await import("node:fs");
+    const scenes = path.join(composition.workRoot, "suites", "gate-3", composition.revision, "scenes");
+    const listing = () => existsSync(scenes) ? readdirSync(scenes).filter((name) => name.startsWith("os-control-")).sort() : [];
+    const before = listing();
+    const attempt = { revision: composition.revision, nonce: "self-test", workerIds: ["self-test-a", "self-test-b"] as const };
+    const provisioned = composition.boundary.launcher.provisioned();
+    if (provisioned) return; // a provisioned runner establishes for real; this check is the unprovisioned refusal
+    await expect(composition.gate3Seams.confinement!(composition.context, "git-admin-denied", undefined, attempt))
+      .rejects.toThrow(/provisioned OS envelope is missing/);
+    // No scene, repository or worker was created, and no seal or record was produced.
+    expect(listing()).toEqual(before);
+  });
+
+  test.if(ready)("the race seam is a minted PRODUCTION race child running the wiring's own entry, never the rehearsal child", async () => {
+    const composition = compose();
+    const { productionRaceRefusal, productionRaceChildren, rehearsalRaceChildren, REHEARSAL_RACE_CHILD } = await import("./gate3/race.ts");
+    const race = composition.gate3Seams.race!;
+    expect(productionRaceRefusal(race)).toBeUndefined();
+    expect(race.entry).toBe(PHASE1_RACE_CHILD_ENTRY);
+    expect(productionRaceRefusal(rehearsalRaceChildren())).toMatch(/refuses a rehearsal race child/);
+    expect(() => productionRaceChildren({ entry: REHEARSAL_RACE_CHILD })).toThrow(/never a production race child/);
+  });
+
+  test.if(ready)("the race child entry refuses any revision but the clean HEAD (exit 2, nothing composed)", async () => {
+    const child = Bun.spawn([process.execPath, PHASE1_RACE_CHILD_ENTRY], {
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, [PHASE1_RACE_REVISION_ENV]: "0".repeat(40) },
+    });
+    child.stdin.end();
+    const [code, err] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(code).toBe(2);
+    expect(err).toContain("phase1 race child:");
+  });
+
+  test.if(ready)("the live OS-denial control binds to the launcher's own observation reader (none for an unknown issuance)", async () => {
+    const composition = compose();
+    const { NEEDS_CONTROL_OBSERVATION, realOsDenialHost, runOsDenialControl } = await import("./gate3/os-denial.ts");
+    const observationOf = composition.gate3Seams.controlObservationOf;
+    expect(typeof observationOf).toBe("function");
+    // No durable issuance carries this digest, so no observation body can be returned for it.
+    expect(observationOf!("sha-256:" + "0".repeat(64))).toBeUndefined();
+    expect(observationOf!("not-a-digest")).toBeUndefined();
+    // With the seam composed the control no longer stops on its missing piece: it proceeds to
+    // compose the confined daemon (refused here, so nothing is dispatched).
+    const route = { driver: "claude-cli", route: "stream", subject: { mode: "stream" } } as never;
+    let composed = 0;
+    const host = realOsDenialHost({ ...composition.context, daemonFactory: async () => { composed++; throw new Error("never composed"); } },
+      route, observationOf);
+    const outcome = runOsDenialControl(host);
+    await expect(outcome).rejects.toThrow("never composed");
+    await outcome.catch((error: Error) => expect(error.message).not.toContain(NEEDS_CONTROL_OBSERVATION));
+    expect(composed).toBe(1);
   });
 });
 
@@ -283,5 +515,83 @@ describe("the operator's trusted model table (shared by the daemon entry and the
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test.if(hasWorkRoot)("the generic ACP peer: absent is none; a configured fallback peer is read; anything else fails closed", async () => {
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+    const { readOperatorAcpGenericPeer, operatorAcpGenericPeerPath, ACP_GENERIC_PEER_FORMAT } = await import("../../packages/cli/src/cli.ts");
+    const { FALLBACK_ACP_PEERS } = await import("../../packages/cli/src/acp-transport.ts");
+    const base = path.join(resolvedWorkRoot(), "tmp");
+    mkdirSync(base, { recursive: true });
+    const root = mkdtempSync(path.join(base, "afw-acp-peer-"));
+    try {
+      expect(readOperatorAcpGenericPeer(root)).toBeUndefined();
+      mkdirSync(path.dirname(operatorAcpGenericPeerPath(root)), { recursive: true });
+      const write = (value: unknown) => writeFileSync(operatorAcpGenericPeerPath(root), JSON.stringify(value));
+      const known = Object.keys(FALLBACK_ACP_PEERS)[0]!;
+      write({ format: ACP_GENERIC_PEER_FORMAT, peer: known });
+      expect(readOperatorAcpGenericPeer(root)).toBe(known as never);
+      write({ format: ACP_GENERIC_PEER_FORMAT, peer: "no-such-peer" });
+      expect(() => readOperatorAcpGenericPeer(root)).toThrow();
+      write({ peer: known });
+      expect(() => readOperatorAcpGenericPeer(root)).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the Phase-1 import graph stays clear of offline fixtures, doubles and rehearsals", () => {
+  const roots = [
+    "tests/acceptance/run.ts", "scripts/gate.ts", "tests/acceptance/lib/phase1-wiring.ts", "tests/acceptance/gates/gate-2-probes.ts",
+    "tests/acceptance/gates/gate-3-cross-harness.ts", "tests/acceptance/lib/phase1-race-child.ts", "packages/cli/src/cli.ts",
+  ];
+  const rehearsal = (file: string) => file.startsWith("tests/acceptance/gate3/rehearsal/");
+  // The known edges into the GATE-3 rehearsal directory from PRODUCTION GATE-3 modules: shared
+  // scene and git helpers that still live in rehearsal modules (needs-W6-X: move them out of
+  // `gate3/rehearsal/`). A NEW flagged edge fails this test; the list only shrinks.
+  const KNOWN_REHEARSAL_HELPER_EDGES = [
+    "tests/acceptance/gate3/cross-model.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
+    "tests/acceptance/gate3/os-denial.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
+    "tests/acceptance/gate3/race.ts -> tests/acceptance/gate3/rehearsal/git.ts",
+    "tests/acceptance/gate3/race.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
+    "tests/acceptance/gate3/real-hosts.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
+    "tests/acceptance/gate3/sequence.ts -> tests/acceptance/gate3/rehearsal/git.ts",
+    "tests/acceptance/gate3/sequence.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
+  ];
+
+  test("the walker follows static runtime edges only and names fixture modules", async () => {
+    const { isFixtureModule, staticSpecifiers } = await import("./lib/import-graph.ts");
+    const source = [
+      `// a comment naming tests/acceptance/** must not hide the imports below`,
+      `import a from "./a.ts";`, `import type { B } from "./b.ts";`, `export { c } from "./c.ts";`, `export type { D } from "./d.ts";`,
+      `import "./e.ts";`, `const f = await import("./f.ts");`, `// import g from "./g.ts";`, `/* import h from "./h.ts"; */`,
+      `const s = 'import x from "./x.ts"';`, `const r = require("./r.ts");`, `export const used = [a, s, f, r];`,
+    ].join("\n");
+    expect(staticSpecifiers(source)).toEqual(["./a.ts", "./c.ts", "./e.ts"]);
+    // Workspace packages resolve through their own `exports` (conditional entries included).
+    const { walkImportGraph } = await import("./lib/import-graph.ts");
+    expect(walkImportGraph(resolvedRepoRoot(), ["tests/gate/attestation.test.ts"], () => true))
+      .toContainEqual({ from: "tests/gate/attestation.test.ts", to: "packages/schemas/src/index.ts" });
+    for (const file of ["packages/workflow/test/_boundary-doubles.ts", "tests/acceptance/lib/offline-provider.ts", "a/fake.ts", "a/stub-x.ts",
+      "tests/acceptance/gate2/selftest/rehearsal.ts", "tests/acceptance/gate3/rehearsal/scene.ts", "a/double.ts"]) {
+      expect(isFixtureModule(file)).toBe(true);
+    }
+    for (const file of ["tests/acceptance/lib/phase1-wiring.ts", "packages/workflow/src/daemon.ts"]) expect(isFixtureModule(file)).toBe(false);
+  });
+
+  test("no offline fixture, double, stub or rehearsal module is reachable outside the explicit boundaries", async () => {
+    const { isFixtureModule, walkImportGraph } = await import("./lib/import-graph.ts");
+    const edges = walkImportGraph(resolvedRepoRoot(), roots, (edge) => rehearsal(edge.to));
+    expect(edges.length).toBeGreaterThan(100);
+    // The Phase-0 gates (and their offline fixtures and capability probe) load only on the
+    // Phase-0 path; the GATE-1 fixture table only behind the runner's explicit dynamic
+    // GATE-1 boundary (`import("../conformance/runtime/run.ts")` in `run.ts`).
+    expect(edges.filter((edge) => edge.to.startsWith("tests/acceptance/gates/g-") || edge.to === "tests/acceptance/probe-capabilities.ts")).toEqual([]);
+    expect(edges.filter((edge) => edge.to.startsWith("tests/conformance/"))).toEqual([]);
+    // W6-X's rehearsal legs (`gate3/providers.ts`) are the one boundary allowed to reach the
+    // rehearsal modules; the rehearsal race child is reachable only through them.
+    const flagged = edges.filter((edge) => isFixtureModule(edge.to) && !(edge.from === "tests/acceptance/gate3/providers.ts" && rehearsal(edge.to)));
+    expect([...new Set(flagged.map((edge) => `${edge.from} -> ${edge.to}`))].sort()).toEqual(KNOWN_REHEARSAL_HELPER_EDGES);
   });
 });

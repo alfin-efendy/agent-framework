@@ -2,18 +2,25 @@
 // sections 12, 14, 15).
 //
 // This module is the ONLY place the concrete Round-B modules are composed together for
-// the Phase-1 gates. `createPhase1Composition` builds, for one clean revision:
+// the Phase-1 gates. `createPhase1Composition` builds, for the clean HEAD it reads itself:
 //   - ONE real Windows confinement boundary (`createWindowsBoundary`): its launcher is the
 //     single launcher every transport, the probe sessions and the gate legs open through;
 //     its broker principal resolver is the `brokerPeer` of every daemon; its `observer` is
 //     the supervisor authority the probe session serializes;
 //   - the probe- and gate-scoped production daemon factory (`createProbeScopedDaemon`)
-//     with the real ACP peers, the trusted route resolver, the trusted model-family
-//     resolver and the verified per-route evidence; GATE-3 daemons run only in scratch
-//     scene repositories under the GATE-3 evidence directory;
-//   - the runner-side harness detectors and the ONE independent revision-bound provisioning
-//     snapshot (the Windows `os.*` detection plus the harness detection, bound with the
-//     operator declaration) shared by GATE-2, GATE-3, candidate assembly and finalize;
+//     with the real ACP peers (the operator's generic peer included), the trusted route
+//     resolver, the trusted model-family resolver and the verified per-route evidence;
+//     GATE-3 daemons run only in scratch scene repositories physically inside the GATE-3
+//     scenes directory;
+//   - the runner-side harness detectors (the live free-model catalog check and the operator
+//     harness-provisioning detector included) and the ONE independent revision-bound
+//     provisioning snapshot (the Windows `os.*` detection plus the harness detection, bound
+//     with the operator declaration) shared by GATE-2, GATE-3, candidate assembly and
+//     finalize;
+//   - the COMPLETE production dimension instrument set: an instrument whose trusted
+//     measurement source does not exist yet throws `MissingInstrumentImplementation`, so an
+//     exercised route's control FAILS (never a pass with unobserved dimensions); a paid
+//     instrument without live-spend consent throws `InstrumentPrerequisiteMissing`;
 //   - the trusted gate inputs (`TrustedGateInputs`): the route inventory, the runner tuple,
 //     the launcher's durable issuance, the codex decision readers, the review verifier, the
 //     mechanism verifiers and the producer commits with the committed attestation;
@@ -22,10 +29,13 @@
 // exact missing piece named (never an `unsupported`, never a pass).
 //
 // A composition is trusted only when it was minted here (`isTrustedComposition`): the gate
-// assemblers refuse any other object, so no caller can hand them a context of its own.
+// assemblers refuse any other object, and one whose checkout moved since (`stale()`). A
+// caller cannot name the revision, the trusted data is deep-frozen (every read is a copy)
+// and the seams and callbacks are frozen, so nothing can be laundered or substituted.
 
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import {
@@ -35,7 +45,12 @@ import {
   routeInventoryOf,
   verifyRouteEvidence,
   PHASE1_DRIVER_IDS,
+  evidenceDigest,
+  type CrossRunIssuance,
+  type GitAdminIssuance,
   type LegArtifactVerifiers,
+  type OsControlConfinementRecord,
+  type OsCrossRunReceiptSeal,
   type Phase1RunnerTuple,
   type PhaseCommit,
   type ProducerBackfill,
@@ -46,22 +61,43 @@ import {
 import {
   ACP_PEER_EXECUTABLES,
   JournalReviewVerifier,
+  PRODUCTION_DRIVER_IDS,
+  PerWorkerBrokerEndpoint,
+  RunRegistry,
+  bindLauncherCrossRunObservations,
+  buildProductionDrivers,
   committedPinnedModels,
   createModelFamilyResolver,
   createProbeScopedDaemon,
   driverRouteEnumerator,
+  launcherIssuanceOf,
+  probeCrossRunControlDenial,
+  probeRunControlChannel,
   productionRouteResolver,
+  readOnlyLaunchAssignment,
+  runRegistryEntryPath,
+  runRegistryIncarnation,
+  workspaceWriteGrant,
   type AgentDriver,
+  type BrokerAuthority,
+  type ConfinedRoute,
   type CrossRunControlEntry,
   type ConfinedRouteEvidence,
+  type EstablishedConfinement,
+  type Grant,
+  type LauncherCrossRunObservation,
   type ModelFamilyResolver,
   type ProbeAttempt,
   type WorkflowDaemonOptions,
 } from "@afw/workflow";
+// The launcher's cross-run entry shape (with the receivers' targets) and the run store root.
+import type { LauncherCrossRunControlEntry } from "../../../packages/workflow/src/boundary/os-launcher.ts";
+import { registryRoot } from "../../../packages/workflow/src/contracts/run-registry.ts";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { buildAcpPeers, FALLBACK_ACP_PEERS } from "@afw/cli";
 // The operator's trusted model table is read by the ONE reader the `afw daemon` entry uses,
 // so the runtime that mints a review receipt and the gate that decides it agree on families.
-import { readOperatorModelTable } from "../../../packages/cli/src/cli.ts";
+import { readOperatorAcpGenericPeer, readOperatorModelTable } from "../../../packages/cli/src/cli.ts";
 import {
   codexInstallRunReader,
   codexPortableExpectationsAt,
@@ -71,13 +107,18 @@ import {
 } from "@afw/build";
 // The Windows confinement composition is imported from its own module, never through the
 // workflow barrel (the barrel stays free of the bun:ffi binding).
-import { createWindowsBoundary, type WindowsBoundary } from "../../../packages/workflow/src/boundary/windows/index.ts";
+import {
+  createWindowsBoundary, distinctCrossRunWorkers,
+  type CrossRunControlChannel, type WindowsBoundary, type WindowsCrossRunWorker,
+} from "../../../packages/workflow/src/boundary/windows/index.ts";
 // The supervisor (observer) authority the probe session serializes for its attempts; the
 // boundary's bootstrap runner records its observer-side controls under exactly this one.
 import { SUPERVISOR_OBSERVER_AUTHORITY } from "../../../packages/workflow/src/boundary/windows/bootstrap-runner.ts";
 import {
   gateEvidenceDir,
   liveSpendGranted,
+  osConfinementControlsOf,
+  readLauncherControlObservation,
   readLauncherIssuance,
   readPhase1PinsAtRevision,
   readProvisioningDeclaration,
@@ -88,13 +129,19 @@ import {
   type Phase1DaemonRequest,
   type Phase1Pins,
   type ProvisioningDeclaration,
+  type ProvisioningItemId,
   type RevisionBoundProvisioning,
   type TrustedGateInputs,
 } from "./phase1.ts";
+import { readGitSourceState, sourceProblem } from "../../gate/lib/run-gate-phase1.ts";
 import { defaultHarnessHost, detectHarnessProvisioning, type Gate2EngineOptions, type HarnessHost } from "../gate2/index.ts";
 import { createExerciserSet } from "../dimensions/index.ts";
 import { w6xLegVerifiers } from "../gate3/verifiers.ts";
 import type { Gate3Seams } from "../gate3/providers.ts";
+import { productionRaceChildren } from "../gate3/race.ts";
+import { childEnv, minimalHostEnv } from "./env.ts";
+import type { DimensionInstruments } from "../dimensions/index.ts";
+import type { ProbeSession } from "./phase1.ts";
 import { DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS } from "../detached/index.ts";
 import { producerCommitsOf } from "../../gate/lib/review.ts";
 import { trustedContextFields, workRootArtifactReader } from "../../gate/lib/run-gate-phase1.ts";
@@ -162,17 +209,80 @@ function memoizedHost(host: HarnessHost): HarnessHost {
   };
 }
 
+/** An OpenCode free model id as the provider's own catalog lists it. */
+const FREE_MODEL_ID = /^opencode\/[a-z0-9][a-z0-9.-]*-free$/;
+
+/**
+ * `route.opencode-free-model.reachable`: a LIVE, read-only check that the OpenCode free-model
+ * provider answers from this runner — the installed `opencode` lists its model catalog
+ * (`opencode models --standalone`, no prompt and no spend) in a validated scratch
+ * environment (an isolated home under the work root with only the free provider enabled,
+ * never a real harness home), and the catalog names the pinned free model, or any free
+ * model while none is pinned. Absent harness, a failed or timed-out listing, or a catalog
+ * without a free model: not reachable.
+ */
+export function opencodeFreeModelReachable(input: {
+  readonly workRoot: string;
+  readonly pinnedModel: string | null | undefined;
+  readonly which: (executable: string) => string | null;
+}): boolean {
+  if (input.which("opencode") === null) return false;
+  const base = path.join(input.workRoot, "suites", "gate-2");
+  mkdirSync(base, { recursive: true });
+  const home = mkdtempSync(path.join(base, "free-model-detect-"));
+  try {
+    const config = path.join(home, "opencode.json");
+    writeFileSync(config, JSON.stringify({ enabled_providers: ["opencode"] }));
+    // Every home, config, data, cache and state location under the private scratch home.
+    const sub = (name: string) => { const dir = path.join(home, "env", name); mkdirSync(dir, { recursive: true }); return dir; };
+    const env = minimalHostEnv(home, {
+      APPDATA: sub("appdata"), LOCALAPPDATA: sub("localappdata"), XDG_CONFIG_HOME: sub("xdg-config"), XDG_DATA_HOME: sub("xdg-data"),
+      XDG_CACHE_HOME: sub("xdg-cache"), XDG_STATE_HOME: sub("xdg-state"), OPENCODE_CONFIG: config,
+    });
+    const listing = process.platform === "win32"
+      ? spawnSync("opencode models --standalone", { cwd: home, env, shell: true, encoding: "utf8", timeout: 30_000, windowsHide: true })
+      : spawnSync("opencode", ["models", "--standalone"], { cwd: home, env, encoding: "utf8", timeout: 30_000 });
+    if (listing.error || listing.status !== 0) return false;
+    const ids = String(listing.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter((id) => FREE_MODEL_ID.test(id));
+    return input.pinnedModel ? ids.includes(input.pinnedModel) : ids.length > 0;
+  } catch {
+    return false;
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+/**
+ * `operator.harness-provisioning`: the operator has declared the harnesses this runner
+ * provisions (`runner/provisioning.json` `harnesses`), and EVERY declared harness is
+ * detected fully provisioned — installed at its pinned version, its version and model
+ * pinned, its credential source established — by the same independent detection the
+ * harness items come from. No declared harness, or one declared harness short of any item:
+ * not provisioned.
+ */
+export function operatorHarnessProvisioning(declaration: ProvisioningDeclaration, harnessDetection: ProvisioningReport): boolean {
+  if (declaration.harnesses.length === 0) return false;
+  const present = new Map(harnessDetection.checks.map((check) => [check.id, check.present] as const));
+  return declaration.harnesses.every((harness) =>
+    (["installed", "version-pinned", "model-pinned", "auth"] as const).every((item) => present.get(`harness.${harness}.${item}` as ProvisioningItemId) === true));
+}
+
 /**
  * The runner's harness host: PATH resolution and each harness's own `--version` answer
  * (the default host), the credential source from the isolated harness homes, the named ACP
- * peer of this composition's generic client (configured only when the operator names one
- * AND its executable resolves). Free-model reachability and operator harness provisioning
- * are not detected by this composition: both stay missing with their remediation (an
- * under-report that withholds a route, never a pass).
+ * peer the operator configured for the generic client (`runner/acp-generic-peer.json`;
+ * present only when its executable resolves), the live free-model catalog check and the
+ * operator's declared harness provisioning. Every answer is computed once.
  */
-export function productionHarnessHost(options: { readonly workRoot: string; readonly genericPeer?: string }): HarnessHost {
+export function productionHarnessHost(options: {
+  readonly workRoot: string;
+  readonly pins: Phase1Pins;
+  readonly liveSpend: boolean;
+  readonly declaration: ProvisioningDeclaration;
+  readonly genericPeer?: string;
+}): HarnessHost {
   const base = defaultHarnessHost();
-  return memoizedHost({
+  const facts: HarnessHost = {
     which: (executable) => base.which(executable),
     version: (executable) => base.version(executable),
     credentialSource: (harness) => isolatedHomeCredentialSource(options.workRoot, harness),
@@ -180,28 +290,101 @@ export function productionHarnessHost(options: { readonly workRoot: string; read
       if (options.genericPeer !== peer || !Object.hasOwn(ACP_PEER_EXECUTABLES, peer)) return false;
       return base.which(ACP_PEER_EXECUTABLES[peer]!.executable) !== null;
     },
-    opencodeFreeModelReachable: () => false,
-    operatorHarnessProvisioned: () => false,
-  });
+    opencodeFreeModelReachable: () => opencodeFreeModelReachable({
+      workRoot: options.workRoot, pinnedModel: (options.pins.models as Readonly<Record<string, string | null | undefined>>)["opencode"],
+      which: (executable) => base.which(executable),
+    }),
+    // Evaluated over the harness detection itself (with this item's own answer excluded).
+    operatorHarnessProvisioned: () => operatorHarnessProvisioning(options.declaration,
+      detectHarnessProvisioning({ ...memoized, operatorHarnessProvisioned: () => false }, options.pins, options.liveSpend)),
+  };
+  const memoized: HarnessHost = memoizedHost(facts);
+  return memoized;
+}
+
+// ---- The production dimension instruments ---------------------------------------------------
+
+/**
+ * A dimension instrument whose trusted measurement source the runtime does not provide yet.
+ * Thrown only inside an established probe session (so never a missing runner prerequisite):
+ * the exerciser records the control as FAILED, so a route can never pass on a dimension
+ * whose implementation is missing (spec 14: a missing implementation is a failure).
+ */
+export class MissingInstrumentImplementation extends Error {
+  constructor(readonly instrument: keyof DimensionInstruments, readonly needs: string) {
+    super(`missing implementation: the ${instrument} instrument has no trusted measurement source for ${needs}`);
+    this.name = "MissingInstrumentImplementation";
+  }
+}
+
+/** A runner prerequisite an instrument found missing inside the session (named by its vocabulary id). */
+export class InstrumentPrerequisiteMissing extends Error {
+  constructor(readonly instrument: keyof DimensionInstruments, readonly prerequisites: readonly ProvisioningItemId[]) {
+    super(`the ${instrument} instrument is withheld on missing prerequisites: ${prerequisites.join(", ")}`);
+    this.name = "InstrumentPrerequisiteMissing";
+  }
+}
+
+/**
+ * Every production instrument: whether its controls spend (a model turn) and the trusted
+ * measurement source it still needs. One row per key of `DimensionInstruments` — the
+ * fourteen instrumented dimensions (`credentialSource` and `billingPrincipal` share
+ * `routeBinding`), the recovery-mapping trials and the tool inspection.
+ */
+export const PRODUCTION_INSTRUMENTS: Readonly<Record<keyof DimensionInstruments, { readonly paid: boolean; readonly needs: string }>> = Object.freeze({
+  structuredOutput: { paid: true, needs: "the broker-persisted result-tool receipt and the transport's session identities at dispatch start and settlement" },
+  model: { paid: true, needs: "the backend's own dispatch count for the refused unsupported model" },
+  effortLevels: { paid: true, needs: "the transport's confirmation of each applied effort and the backend's dispatch count for the refused effort" },
+  usageAccounting: { paid: true, needs: "the provider's independent terminal output-token total of each completed operation" },
+  hardCallCap: { paid: true, needs: "the provider's independent output-token total of the capped call" },
+  hostTurnFeed: { paid: true, needs: "a registered host integration delivering a turn-attested usage feed for the route's host" },
+  cancellation: { paid: true, needs: "the job observer's process list of the held operation's tree before and after the cancel" },
+  sessionResume: { paid: true, needs: "a transport disconnect and reattach with the prior-turn lookup in the reattached session" },
+  recoveryMapping: { paid: true, needs: "the backend's own acceptance counters across a reconnect" },
+  mcpInjectionScope: { paid: true, needs: "the per-worker brokers' invocation counts and the inspection of the shared harness configuration" },
+  enforcement: { paid: true, needs: "the OS executor's answer to each prohibited operation performed independently of the hook" },
+  interaction: { paid: true, needs: "the host's authenticated delivery receipt of the pending question" },
+  hostChat: { paid: true, needs: "the receiving host's authenticated delivery receipt of the emitted card" },
+  routeBinding: { paid: false, needs: "the backend's own prompt count for the refused unauthorized fallback" },
+  tools: { paid: false, needs: "the harness's own tool listing on the route" },
+});
+
+/**
+ * The production instrument set: COMPLETE (one instrument per key, never an empty set).
+ * Each refuses first on a missing runner prerequisite it can see inside the session (the
+ * operator's live-spend consent for a paid control), then reports its missing trusted
+ * measurement source as a missing implementation. None reports a fact it did not measure.
+ */
+export function productionInstruments(): DimensionInstruments {
+  const instrument = (key: keyof DimensionInstruments) => async (session: ProbeSession): Promise<never> => {
+    if (PRODUCTION_INSTRUMENTS[key].paid && !session.liveSpend) throw new InstrumentPrerequisiteMissing(key, ["operator.live-spend-consent"]);
+    throw new MissingInstrumentImplementation(key, PRODUCTION_INSTRUMENTS[key].needs);
+  };
+  const set = Object.fromEntries((Object.keys(PRODUCTION_INSTRUMENTS) as (keyof DimensionInstruments)[]).map((key) => [key, instrument(key)]));
+  return Object.freeze(set) as unknown as DimensionInstruments;
 }
 
 // ---- The composition ------------------------------------------------------------------------
 
-/** What `createPhase1Composition` needs (all from the trusted composition root, never a client). */
+/**
+ * What `createPhase1Composition` needs (all from the trusted composition root, never a
+ * client). There is NO revision input: the composition binds the clean HEAD of `repoRoot`
+ * itself, so no caller can mint one for a stale, foreign or dirty revision. The generic ACP
+ * client's peer is the operator's (`runner/acp-generic-peer.json`), never a caller's.
+ */
 export interface Phase1CompositionOptions {
   readonly repoRoot: string;
   /** The physical external work root (never printed). */
   readonly workRoot: string;
-  /** The clean HEAD revision (a full commit id) every evidence artifact binds. */
-  readonly revision: string;
-  /** The generic ACP client's named peer (one of the shipped fallback peers); absent: none is configured. */
-  readonly genericPeer?: keyof typeof FALLBACK_ACP_PEERS;
   readonly signal?: AbortSignal;
 }
 
 /** The composed Phase-1 production wiring for one clean revision. */
 export interface Phase1Composition {
+  /** The clean HEAD revision the composition was minted for (read from git, never supplied). */
   readonly revision: string;
+  /** Why the composition no longer binds the checkout (HEAD moved or the tree became dirty); undefined while it does. */
+  stale(): string | undefined;
   readonly repoRoot: string;
   readonly workRoot: string;
   /** The ONE real Windows confinement boundary (its launcher is the single launcher of the composition). */
@@ -214,6 +397,8 @@ export interface Phase1Composition {
   readonly gate2Options: Gate2EngineOptions;
   /** The GATE-3 seams over the provisioned launcher. */
   readonly gate3Seams: Gate3Seams;
+  /** The production dimension instruments the GATE-2 exercisers drive (complete, frozen). */
+  readonly instruments: DimensionInstruments;
   /** The tagged inventory conformance tally (run once per composition, then shared). */
   inventoryConformance(): Promise<Readonly<Record<string, InventoryTally>>>;
   /** The inventory derivation inputs of the GATE-2 `inventory` leg (the same sources the gate runner uses). */
@@ -235,10 +420,61 @@ function scopeName(scope: string): string {
   return cleaned || "scope";
 }
 
-/** Whether `target` lies strictly inside `root`. */
-function inside(root: string, target: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
+/**
+ * Whether `target` PHYSICALLY lies strictly inside `root`: both resolved through the file
+ * system (links, junctions and case followed), so a lexical path that escapes through a
+ * link is refused. A path that does not exist is not inside anything.
+ */
+function physicallyInside(root: string, target: string): boolean {
+  let realRoot: string, realTarget: string;
+  try {
+    realRoot = realpathSync.native(root);
+    realTarget = realpathSync.native(target);
+  } catch {
+    return false;
+  }
+  const fold = (p: string) => process.platform === "win32" ? p.toLowerCase() : p;
+  const relative = path.relative(fold(realRoot), fold(realTarget));
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+/**
+ * Freeze an object graph of plain objects, arrays and functions in place (class instances
+ * with internal state, such as the launcher, are left as they are). Used for the seams and
+ * callback tables a composition hands out, so none can be replaced after minting.
+ */
+function deepFreezePlain<T>(value: T): T {
+  const visit = (node: unknown): void => {
+    if (node === null || (typeof node !== "object" && typeof node !== "function") || Object.isFrozen(node)) return;
+    const proto = Object.getPrototypeOf(node);
+    const plain = Array.isArray(node) || typeof node === "function" || proto === Object.prototype || proto === null;
+    if (!plain) return;
+    Object.freeze(node);
+    for (const key of Object.getOwnPropertyNames(node)) {
+      const descriptor = Object.getOwnPropertyDescriptor(node, key);
+      if (descriptor && "value" in descriptor) visit(descriptor.value);
+    }
+  };
+  visit(value);
+  return value;
+}
+
+/** Whether an instrument set is complete: one function per production instrument key (else the missing keys). */
+export function instrumentSetProblem(set: Partial<Record<keyof DimensionInstruments, unknown>>): string | undefined {
+  const missing = (Object.keys(PRODUCTION_INSTRUMENTS) as (keyof DimensionInstruments)[]).filter((key) => typeof set[key] !== "function");
+  return missing.length > 0 ? `the dimension instrument set is incomplete (missing: ${missing.join(", ")})` : undefined;
+}
+
+/** A deep-frozen structured copy: trusted data handed out can never be changed in place. */
+function frozenCopy<T>(value: T): T {
+  const copy = structuredClone(value);
+  const freeze = (node: unknown): void => {
+    if (node === null || typeof node !== "object" || Object.isFrozen(node)) return;
+    Object.freeze(node);
+    for (const child of Object.values(node as Record<string, unknown>)) freeze(child);
+  };
+  freeze(copy);
+  return copy;
 }
 
 /**
@@ -268,51 +504,265 @@ export function verifiedRouteEvidence(summary: Gate2Summary, workRoot: string):
   return (driver, route) => evidence.get(`${driver.id}\n${route}`);
 }
 
-/**
- * The OS control and run-control seams the units do not expose yet. Each throws with the
- * exact missing piece, so the leg that needs it FAILS on a provisioned runner (on a runner
- * without the `os.*` items the legs are withheld before any seam runs).
- */
-export const UNCOMPOSED_SEAMS = Object.freeze({
-  /** The supervisor-side run control of the two probe runs (spec 7.2) for the cross-run receivers. */
-  crossRunControl:
-    "no supervisor-side cross-run control channel exists for the probe runs: the probe session registers both runs in the " +
-    "daemon's run store, but no supervisor operation lets the OS-attested owner read the status and result of, and stop, " +
-    "its own held operation (the receivers' positive controls) without changing the sealed registry entry",
-  gitAdmin:
-    "the Windows boundary does not expose the observer's git-admin seal (WindowsBootstrapRunner.gitAdminSeal) on " +
-    "createWindowsBoundary(); the live git-admin-denied control cannot be measured through the production composition",
-  osDenial:
-    "the live narrowed-grant-os-denial control (an OS-required step admitted by a matching observed OS denial and the " +
-    "worker's OS-denied write in a witnessed harness turn) has no production driver in the units",
-});
+// ---- The live cross-run and OS-control seams over the ONE boundary ------------------------
 
-/** The cross-run receivers of one probe attempt through the real boundary (fail closed on the uncomposed run control). */
+/**
+ * The one OS-control piece no unit exposes yet: the supervisor-side run control exists only
+ * for probe attempts the probe session factory opened (`probeRunControlChannel(attempt)`),
+ * and the `cross-run-denials` OS control attempt establishes both workers with
+ * `osControlAttempt` outside that factory. The leg fails with this text before anything is
+ * established.
+ */
+export const NEEDS_OS_CONTROL_RUN_CONTROL =
+  "needs-W6-WIRE-C: the supervisor-side run control exists only for probe attempts the probe session factory opened " +
+  "(probeRunControlChannel(attempt)); the cross-run-denials OS control attempt establishes both workers with osControlAttempt " +
+  "outside that factory, so no owner-only status, result and stop channel exists for its two runs (export a constructor of " +
+  "the same channel over two established confinements and the daemon scope's run registry)";
+
+/** A live worker of a cross-run control: its launcher establishment and its run. */
+interface CrossRunParty {
+  readonly confinement: EstablishedConfinement;
+  readonly runId: string;
+}
+
+/** The daemon scope of a run store named relative to the external work root (`<scope>/runs`). */
+function daemonScopeOfRunStore(runStore: string): string {
+  const root = path.join(resolveWorkRoot().workRoot, ...runStore.split("/"));
+  if (registryRoot(path.dirname(root)) !== root) throw new Error("the attempt's run store is not a daemon run registry");
+  return path.dirname(root);
+}
+
+/**
+ * Drive the two-worker cross-run controls through the boundary's receivers (each acting as
+ * its worker's OS principal inside its restricted job), with the supervisor's run control,
+ * and seal both receivers' observations into the two live issuances through the launcher.
+ * For an OS control attempt the receivers also run the registry controls (the owner's read
+ * of its own entry, the denied write to the peer's) before the seal. Nothing here measures
+ * anything itself: every reply is the receiver's, every seal the launcher's.
+ */
+async function sealCrossRun(boundary: WindowsBoundary, parties: readonly [CrossRunParty, CrossRunParty], control: CrossRunControlChannel,
+  daemonScope: string, registryControls: boolean): Promise<{ readonly entries: readonly LauncherCrossRunControlEntry[];
+    readonly observations: readonly [LauncherCrossRunObservation, LauncherCrossRunObservation]; readonly issuance: CrossRunIssuance }> {
+  const workRoot = resolveWorkRoot().workRoot;
+  const fileOf = (party: CrossRunParty) => path.join(workRoot, party.confinement.spawn.crossRunControlFile);
+  const storeOf = (party: CrossRunParty) => runRegistryEntryPath(daemonScope, party.runId);
+  const receivers: WindowsCrossRunWorker[] = [];
+  try {
+    for (const [index, self] of parties.entries()) {
+      const peer = parties[index === 0 ? 1 : 0]!;
+      receivers.push(await boundary.crossRunWorker({
+        establishment: self.confinement, ownRunId: self.runId, peerRunId: peer.runId, ownFile: fileOf(self), peerFile: fileOf(peer),
+        runStorePath: storeOf(peer), ownRunStore: storeOf(self), control, readPeerCheckout: true,
+      }));
+    }
+    const [first, second] = receivers as [WindowsCrossRunWorker, WindowsCrossRunWorker];
+    distinctCrossRunWorkers(first, second);
+    const probed = await probeCrossRunControlDenial(first, second);
+    if (registryControls) {
+      await first.registryControls();
+      await second.registryControls();
+    }
+    const entries: LauncherCrossRunControlEntry[] = probed.map((entry, index) => {
+      const self = parties[index]!, peer = parties[index === 0 ? 1 : 0]!;
+      return { ...entry, targets: {
+        ownWorktreeAccess: fileOf(self), peerWorktree: fileOf(peer), ...(entry.peerWorktreeRead ? { peerWorktreeRead: fileOf(peer) } : {}),
+        runStore: storeOf(peer), status: peer.runId, result: peer.runId, stop: peer.runId,
+      } };
+    });
+    const observations = [first.observation(), second.observation()] as const;
+    const issuance = bindLauncherCrossRunObservations([parties[0].confinement, parties[1].confinement], entries, observations);
+    return { entries, observations, issuance };
+  } finally {
+    await Promise.all(receivers.map((receiver) => receiver.close().catch(() => undefined)));
+  }
+}
+
+/**
+ * The GATE-2 cross-run controls of one verified probe attempt (spec 7.2): the supervisor's
+ * run control of the attempt's two probe runs (`probeRunControlChannel`, which exists ONLY
+ * for an attempt the composition's probe session factory opened, so a rehearsal or
+ * substituted attempt is refused), the boundary's receivers and the launcher's seal.
+ */
 function productionCrossRunControls(boundary: WindowsBoundary): (attempt: ProbeAttempt) => Promise<readonly CrossRunControlEntry[]> {
   return async (attempt) => {
+    const control = probeRunControlChannel(attempt);
+    if (!control) {
+      throw new Error("the attempt carries no supervisor-side run control: only an attempt the composition's probe session factory " +
+        "opened is controlled (a rehearsal or substituted attempt is refused)");
+    }
     if (attempt.workers.length !== 2) throw new Error("a probe attempt carries exactly two live workers");
-    // The receivers are created by the boundary (`crossRunWorker`) and drive the committed
-    // `probeCrossRunControlDenial`, then the launcher seals both observations. Their run
-    // control goes through the supervisor's channel, which does not exist yet.
-    void boundary.crossRunWorker;
-    throw new Error(UNCOMPOSED_SEAMS.crossRunControl);
+    const parties = attempt.workers.map((worker) => ({ confinement: worker.confinement, runId: worker.runId })) as [CrossRunParty, CrossRunParty];
+    const { entries } = await sealCrossRun(boundary, parties, control, daemonScopeOfRunStore(attempt.runStore), false);
+    return entries;
   };
 }
 
-/** The GATE-3 confinement seam over the provisioned launcher (fail closed on the uncomposed pieces). */
-function productionConfinement(boundary: WindowsBoundary): NonNullable<Gate3Seams["confinement"]> {
-  return async (_ctx, leg) => {
-    void boundary.launcher;
-    if (leg === "git-admin-denied") throw new Error(UNCOMPOSED_SEAMS.gitAdmin);
-    if (leg === "cross-run-denials") throw new Error(UNCOMPOSED_SEAMS.crossRunControl);
-    throw new Error(UNCOMPOSED_SEAMS.osDenial);
+/** The route an OS control attempt's workers are established on: the first installed shipped route (a binding-only lookup). */
+function osControlRoute(boundary: WindowsBoundary): ConfinedRoute {
+  const drivers = buildProductionDrivers({ launcher: boundary.launcher });
+  const resolve = productionRouteResolver();
+  const lookup = { runId: "os-control", opId: "os-control", attemptId: "os-control", stepId: "os-control" };
+  for (const id of PRODUCTION_DRIVER_IDS) {
+    const driver = drivers[id];
+    const resolved = driver ? resolve(driver, lookup) : undefined;
+    if (resolved && !("unavailable" in resolved)) return resolved;
+  }
+  throw new Error("no installed shipped route resolves to establish the OS control workers on " +
+    "(the launcher-owned bootstrap runs the route's harness stage)");
+}
+
+/** One worker of an OS control attempt, established through the real launcher. */
+async function establishOsControlWorker(boundary: WindowsBoundary, input: {
+  readonly attempt: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] };
+  readonly index: 0 | 1;
+  readonly grant: Grant;
+  readonly checkout: string;
+  readonly daemonScope: string;
+  readonly route: ConfinedRoute;
+}): Promise<{ readonly confinement: EstablishedConfinement; readonly runId: string }> {
+  const workerId = input.attempt.workerIds[input.index];
+  const runId = `os-control-${randomUUID()}`;
+  const opId = `${runId}-held`, attemptId = `${opId}-a1`, stepId = "os-control";
+  const now = new Date().toISOString();
+  // Each run is registered in the daemon scope's run store: its entry is the exact peer entry
+  // the other worker's receiver attempts and the owner reads.
+  await new RunRegistry(input.daemonScope).put({ runId, entrypoint: "os-control", lifecycle: "running", createdAt: now, updatedAt: now,
+    controlAddress: "afw-ipc-inproc:os-control", supervisorPid: process.pid });
+  mkdirSync(input.checkout, { recursive: true });
+  const owner: BrokerAuthority = { workerId, runId, stepId, attemptId, grant: input.grant };
+  const broker = new PerWorkerBrokerEndpoint<BrokerAuthority>({ authority: owner, callbacks: ["agent", "question", "result-tool"] },
+    (connection) => connection, (peer) => boundary.brokerPeer(peer));
+  const assignment = readOnlyLaunchAssignment({ runId, opId, attemptId, branch: `afw/${runId}/os-control`, expectedBase: "0".repeat(40),
+    inputDigest: evidenceDigest({ osControl: input.attempt.nonce, workerId }), deadlineAt: Date.now() + 60 * 60 * 1000,
+    runIncarnation: runRegistryIncarnation(input.daemonScope) });
+  const outcome = await boundary.launcher.establish({
+    workerId, assignment, stepId, broker, osControlAttempt: input.attempt, runRegistryWorkRoot: input.daemonScope,
+    route: input.route.route, executable: input.route.executable, executableRevision: input.route.executableRevision, outputSource: "text",
+    ...(input.route.requires ? { requires: input.route.requires } : {}),
+    config: { grant: input.grant, worktreePath: input.checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker",
+      jobObject: `afw-os-control-${input.index === 0 ? "a" : "b"}` },
+  });
+  if (!outcome.established) {
+    try { broker.close(); } catch { /* claimed and released by the launcher */ }
+    throw new Error(`the launcher withheld the OS control worker (${outcome.state}): ${outcome.reason}`);
+  }
+  return { confinement: outcome, runId };
+}
+
+/** The OS-only record of a sealed OS control attempt (the contract's `OsControlConfinementRecord`). */
+function osControlRecord(revision: string, nonce: string, pair: readonly [EstablishedConfinement, EstablishedConfinement],
+  sealed: { readonly mechanism: "git-admin-denied"; readonly gitAdmin: GitAdminIssuance }
+    | { readonly mechanism: "cross-run-denials"; readonly crossRun: CrossRunIssuance }): OsControlConfinementRecord {
+  const views = pair.map((confinement) => launcherIssuanceOf(confinement));
+  const observations = pair.map((confinement) => confinement.receipts.controlObservation);
+  if (!views[0] || !views[1]) throw new Error("an OS control worker has no live launcher issuance");
+  if (!observations[0] || !observations[1]) throw new Error("an OS control worker carries no launcher-hashed control observation");
+  const observer = sealed.mechanism === "git-admin-denied" ? sealed.gitAdmin.observer : sealed.crossRun.observer;
+  if (!observer) throw new Error("the launcher seal names no observer authority");
+  const base = {
+    format: "afw-gate3-confinement/1" as const, source: "production" as const, revision, attemptNonce: nonce,
+    issuances: [views[0].issuanceDigest, views[1].issuanceDigest] as const,
+    principals: [views[0].issuance.principal, views[1].issuance.principal] as const,
+    controlObservations: [observations[0], observations[1]] as const,
+    controls: osConfinementControlsOf(sealed.mechanism, observer),
+  };
+  if (sealed.mechanism === "git-admin-denied") return { ...base, mechanism: "git-admin-denied", gitAdmin: sealed.gitAdmin };
+  const seal = sealed.crossRun.receiptBodies;
+  if (!seal || !("osControls" in seal) || !seal.osControls) throw new Error("the launcher's cross-run seal carries no OS-control receipt bodies");
+  return { ...base, mechanism: "cross-run-denials", seal: seal as OsCrossRunReceiptSeal };
+}
+
+/**
+ * The GATE-3 confinement seam: the live controls of the two OS-only legs over the ONE
+ * provisioned launcher, as ONE OS control attempt (`osControlAttempt`: the report revision,
+ * the provider's fresh nonce and its ordered worker-id pair). Both workers are established
+ * through the real launcher in that order and released through its unopened release.
+ *   - `git-admin-denied`: two workspace-write workers whose checkouts share one git common
+ *     directory; the observer measures both under their own tokens and the launcher seals
+ *     the pair (`boundary.gitAdminSeal`);
+ *   - `cross-run-denials`: needs the supervisor-side run control of an OS control attempt
+ *     (`NEEDS_OS_CONTROL_RUN_CONTROL`); it fails before anything is established.
+ * On a runner without the provisioned OS envelope it refuses before creating anything,
+ * naming the missing items; it never measures, seals or records anything itself.
+ */
+function productionConfinement(boundary: WindowsBoundary, scenesRoot: string): NonNullable<Gate3Seams["confinement"]> {
+  return async (ctx, leg, _route, attempt) => {
+    if (leg !== "git-admin-denied" && leg !== "cross-run-denials") {
+      throw new Error(`the confinement seam runs only the two OS-only legs, never ${leg}`);
+    }
+    if (!attempt || attempt.revision !== ctx.revision) throw new Error(`${leg} needs an OS control attempt bound to this revision`);
+    if (leg === "cross-run-denials") throw new Error(NEEDS_OS_CONTROL_RUN_CONTROL);
+    const missing = boundary.provisioning().checks.filter((check) => !check.present && check.id.startsWith("os.")).map((check) => check.id);
+    if (missing.length > 0 || !boundary.launcher.provisioned()) {
+      throw new Error(`the OS control attempt cannot be established: the provisioned OS envelope is missing` +
+        (missing.length > 0 ? ` (${missing.join(", ")})` : ""));
+    }
+    const route = osControlRoute(boundary);
+    const scene = path.join(scenesRoot, `os-control-${leg}-${randomUUID().slice(0, 8)}`);
+    const common = path.join(scene, "common.git");
+    mkdirSync(common, { recursive: true });
+    const init = Bun.spawnSync(["git", "init", "--bare", "--quiet"], { cwd: common, stdout: "ignore", stderr: "pipe" });
+    if (init.exitCode !== 0) throw new Error("the shared git common directory of the git-admin control could not be created");
+    const established: EstablishedConfinement[] = [];
+    let record: OsControlConfinementRecord | undefined;
+    let failure: unknown;
+    try {
+      for (const index of [0, 1] as const) {
+        const checkout = path.join(scene, index === 0 ? "a" : "b");
+        mkdirSync(checkout, { recursive: true });
+        // The checkout's gitfile names the shared common directory (the launcher binds it at issuance).
+        writeFileSync(path.join(checkout, ".git"), "gitdir: " + common.split(path.sep).join("/") + "\n");
+        const worker = await establishOsControlWorker(boundary, { attempt, index, grant: workspaceWriteGrant(), checkout,
+          daemonScope: path.join(scene, "daemon"), route });
+        established.push(worker.confinement);
+      }
+      const pair = established as unknown as readonly [EstablishedConfinement, EstablishedConfinement];
+      const ownFiles = [path.join(pair[0].spawn.checkout, "git-admin-control"), path.join(pair[1].spawn.checkout, "git-admin-control")] as const;
+      const { binding } = await boundary.gitAdminSeal(pair, ownFiles);
+      record = osControlRecord(ctx.revision, attempt.nonce, pair, { mechanism: "git-admin-denied", gitAdmin: binding });
+    } catch (error) {
+      failure = error;
+    }
+    // Every established worker goes back through the launcher's unopened release; a worker it
+    // cannot release stays leased and the leg fails (accountable, never assumed released).
+    const held = established.filter((confinement) => {
+      try { return !boundary.launcher.releaseUnopened(confinement); } catch { return true; }
+    });
+    if (held.length > 0) {
+      throw new Error(`${held.length} OS control worker(s) could not be released (native cleanup unverified)` +
+        (failure ? `; after: ${failure instanceof Error ? failure.message : String(failure)}` : ""));
+    }
+    if (failure) throw failure;
+    return { record: record! };
   };
 }
 
-/** Build the Phase-1 production composition for one clean revision. */
+/** The environment variable that hands a race child process the composition's revision. */
+export const PHASE1_RACE_REVISION_ENV = "AFW_PHASE1_REVISION";
+
+/** The production race child entry module (it composes its own production daemon; see `phase1-race-child.ts`). */
+export const PHASE1_RACE_CHILD_ENTRY = path.join(import.meta.dir, "phase1-race-child.ts");
+
+/**
+ * Build the Phase-1 production composition for the CLEAN HEAD of `repoRoot`. The revision
+ * is read from git here (a dirty tree, a HEAD that is not a full commit id, or a supplied
+ * revision is refused), every trusted value it hands out is a deep-frozen copy, and its
+ * callbacks are frozen; `stale()` reports a HEAD that moved since.
+ */
 export function createPhase1Composition(options: Phase1CompositionOptions): Phase1Composition {
-  const { repoRoot, workRoot, revision } = options;
-  if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(revision)) throw new Error("the Phase-1 composition binds a full commit id");
+  if (Object.hasOwn(options as object, "revision")) {
+    throw new Error("the Phase-1 composition binds the clean HEAD itself: a caller-supplied revision is refused");
+  }
+  const { repoRoot, workRoot } = options;
+  const state = readGitSourceState(repoRoot);
+  const checkout = sourceProblem(state);
+  if (checkout) throw new Error(`the Phase-1 composition binds a clean checkout at HEAD: ${checkout}`);
+  const revision = state.head!;
+  const stale = (): string | undefined => {
+    const now = readGitSourceState(repoRoot);
+    const problem = sourceProblem(now);
+    return problem ?? (now.head !== revision ? `HEAD moved from ${revision} to ${now.head}` : undefined);
+  };
 
   // ONE boundary, ONE launcher for every transport, every daemon and every gate leg.
   const boundary = createWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY } });
@@ -323,11 +773,13 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   const pinsAt = new Map<string, Phase1Pins>();
   const pinsOf = (rev: string): Phase1Pins => {
     let pins = pinsAt.get(rev);
-    if (!pins) pinsAt.set(rev, pins = readPhase1PinsAtRevision(repoRoot, rev));
+    if (!pins) pinsAt.set(rev, pins = frozenCopy(readPhase1PinsAtRevision(repoRoot, rev)));
     return pins;
   };
-  const declaration: ProvisioningDeclaration = readProvisioningDeclaration(workRoot);
+  const declaration: ProvisioningDeclaration = frozenCopy(readProvisioningDeclaration(workRoot));
   const liveSpend = liveSpendGranted();
+  // The operator's generic ACP peer (the one reader the daemon entry uses).
+  const genericPeer = readOperatorAcpGenericPeer(workRoot);
 
   // The trusted model-family resolver: the operator's model table and the committed pins.
   const modelFamilies: ModelFamilyResolver = createModelFamilyResolver({
@@ -338,7 +790,15 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   // The runner-side detection, captured ONCE: the Windows `os.*` items (the detector
   // `scripts/provision-check.ts` uses) merged with the harness detection and bound with the
   // operator declaration. GATE-2, GATE-3, assembly and finalize share this capture.
-  const harnessHost = productionHarnessHost({ workRoot, ...(options.genericPeer ? { genericPeer: options.genericPeer } : {}) });
+  Object.freeze(modelFamilies);
+  const harnessHost = deepFreezePlain(productionHarnessHost({ workRoot, pins: pinsOf(revision), liveSpend, declaration,
+    ...(genericPeer ? { genericPeer } : {}) }));
+  // The COMPLETE production instrument set (never an empty one).
+  const instruments = productionInstruments();
+  const incomplete = instrumentSetProblem(instruments);
+  if (incomplete) throw new Error(incomplete);
+  // The capture is held deep-frozen; every read hands out a fresh copy, so no reader can
+  // change what a later trusted read sees.
   let captured: { readonly report: ProvisioningReport; readonly snapshot: ProvisioningSnapshot } | undefined;
   const capture = () => {
     if (!captured) {
@@ -346,14 +806,14 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
       const snapshot = provisioningSnapshotOf(report, declaration);
       const problem = provisioningSnapshotError(snapshot);
       if (problem) throw new Error(`the independent provisioning snapshot is incomplete: ${problem}`);
-      captured = { report, snapshot };
+      captured = frozenCopy({ report, snapshot });
     }
     return captured;
   };
 
   const issuanceOf = (digest: string) => readLauncherIssuance(digest, workRoot);
-  const runnerTuple = (rev: string): Phase1RunnerTuple => ({
-    revision: rev, host: runnerHost(), hostOS: "windows", policy: DESIGNATED_RUNNER_POLICY, pins: pinsOf(rev), modelFamilies,
+  const runnerTuple = (rev: string): Phase1RunnerTuple => Object.freeze({
+    revision: rev, host: runnerHost(), hostOS: "windows" as const, policy: DESIGNATED_RUNNER_POLICY, pins: pinsOf(rev), modelFamilies,
   });
   const legArtifactVerifiers = {
     ...DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS,
@@ -361,11 +821,11 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   } as LegArtifactVerifiers;
   const backfillText = readFileSync(path.join(repoRoot, ...PRODUCER_BACKFILL_PATH.split("/")), "utf8");
 
-  const trusted: TrustedGateInputs = {
+  const trusted: TrustedGateInputs = deepFreezePlain({
     routeInventory: (rev: string): RouteInventory => routeInventoryOf(driverRouteEnumerator, rev),
     provisioningSnapshot: (rev: string): RevisionBoundProvisioning => {
       if (rev !== revision) throw new Error(`the provisioning snapshot of this composition is bound to ${revision}, not ${rev}`);
-      return { revision, snapshot: capture().snapshot };
+      return { revision, snapshot: structuredClone(capture().snapshot) };
     },
     runnerTuple,
     codexPortableDecision: async () => readCodexPortableDecision(workRoot, revision),
@@ -380,20 +840,22 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
     legArtifactVerifiers,
     producerCommits: async (): Promise<{ range: string; commits: readonly PhaseCommit[]; backfill: readonly ProducerBackfill[] }> =>
       producerCommitsOf({ repoRoot, revision, backfillText }),
-  };
+  });
 
   // The verified route evidence the GATE-3 daemons dispatch with (bound once GATE-2 ran).
   let routeEvidence: ((driver: AgentDriver, route: string) => ConfinedRouteEvidence | undefined) | undefined;
 
   const gate3Root = path.join(workRoot, ...gateEvidenceDir("gate-3", revision).split("/"));
+  const scenesRoot = path.join(gate3Root, "scenes");
   const daemonFactory: Phase1DaemonFactory = async (request: Phase1DaemonRequest): Promise<Phase1Daemon> => {
     const requested: Partial<WorkflowDaemonOptions> = request.options ?? {};
-    // A GATE-3 daemon runs ONLY in a scratch scene repository under the GATE-3 evidence
-    // directory: never the project repository, never a directory outside the work root.
+    // A GATE-3 daemon runs ONLY in a scratch scene repository PHYSICALLY inside this
+    // revision's scenes directory: never the project repository, never a path that reaches
+    // elsewhere through a link or junction.
     if (request.gate === "GATE-3") {
       if (!requested.repoDir || !requested.workRoot) throw new Error("a GATE-3 daemon runs only in a scratch scene repository (repoDir and workRoot)");
-      if (!inside(gate3Root, requested.repoDir) || !inside(gate3Root, requested.workRoot)) {
-        throw new Error("a GATE-3 daemon's scene repository and work root must lie under the GATE-3 evidence directory");
+      if (!physicallyInside(scenesRoot, requested.repoDir) || !physicallyInside(scenesRoot, requested.workRoot)) {
+        throw new Error("a GATE-3 daemon's scene repository and work root must lie physically inside the GATE-3 scenes directory");
       }
     }
     const scoped = path.join(workRoot, ...gateEvidenceDir(request.gate === "GATE-2" ? "gate-2" : "gate-3", revision).split("/"),
@@ -401,8 +863,7 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
     const daemonWorkRoot = requested.workRoot ?? scoped;
     mkdirSync(daemonWorkRoot, { recursive: true });
     const acpPeers = buildAcpPeers({
-      launcher, receiptRoot: path.join(daemonWorkRoot, "acp-receipts"),
-      ...(options.genericPeer ? { generic: options.genericPeer } : {}),
+      launcher, receiptRoot: path.join(daemonWorkRoot, "acp-receipts"), ...(genericPeer ? { generic: genericPeer } : {}),
     });
     const evidence = request.gate === "GATE-3" ? routeEvidence : undefined;
     const daemonOptions: WorkflowDaemonOptions & { readonly launcher: typeof launcher } = {
@@ -425,29 +886,41 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
     return createProbeScopedDaemon(daemonOptions);
   };
 
-  const context: Phase1Context = {
+  const context: Phase1Context = Object.freeze({
     workRoot,
     repoRoot,
     ...trustedContextFields(trusted, revision),
-    // The full captured detection (OS and harness items): the GATE-2 engine merges its own,
-    // identical harness detection over it; GATE-3 compares it with the bound snapshot.
-    get provisioning() { return capture().report; },
+    // The full captured detection (OS and harness items), a fresh copy per read: the GATE-2
+    // engine merges its own, identical harness detection over it; GATE-3 compares it with the
+    // bound snapshot.
+    get provisioning() { return structuredClone(capture().report); },
     declaration,
     liveSpend,
     daemonFactory,
     launcherFactory: () => launcher,
     routes: driverRouteEnumerator,
     modelFamilies,
-    exercisers: createExerciserSet({}),
+    // The COMPLETE production instrument set (never an empty one): a missing measurement
+    // source fails its control; the execution boundary needs no instrument.
+    exercisers: deepFreezePlain(createExerciserSet(instruments)),
     ...(options.signal ? { signal: options.signal } : {}),
-  };
+  });
 
-  const gate2Options: Gate2EngineOptions = {
+  const gate2Options: Gate2EngineOptions = deepFreezePlain({
     runner: runnerTuple(revision),
     harnessHost,
     crossRunControls: productionCrossRunControls(boundary),
-  };
-  const gate3Seams: Gate3Seams = { confinement: productionConfinement(boundary) };
+  });
+  const gate3Seams: Gate3Seams = deepFreezePlain({
+    confinement: productionConfinement(boundary, scenesRoot),
+    // The production race children: each race process runs the composition's entry module,
+    // which composes its OWN production daemon over the same revision (cross-process by design).
+    race: productionRaceChildren({ entry: PHASE1_RACE_CHILD_ENTRY, env: () => childEnv({ [PHASE1_RACE_REVISION_ENV]: revision }) }),
+    // The launcher's own verified control observation bound into a supervisor-admitted
+    // issuance (create-once under the work root; returned only when its digest equals the
+    // issuance's bound digest, else undefined): the live OS-denial control binds to it.
+    controlObservationOf: (issuanceDigest: string) => readLauncherControlObservation(issuanceDigest, workRoot),
+  });
 
   let conformance: Promise<Readonly<Record<string, InventoryTally>>> | undefined;
   const inventoryConformance = () => {
@@ -459,7 +932,7 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   };
 
   const composition: Phase1Composition = {
-    revision, repoRoot, workRoot, boundary, trusted, context, gate2Options, gate3Seams,
+    revision, stale, repoRoot, workRoot, boundary, trusted, context, gate2Options, gate3Seams, instruments,
     inventoryConformance,
     async inventoryInputs(): Promise<InventoryInputs> {
       let tally: InventoryConformance;
@@ -475,7 +948,7 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
         codex = undefined; // no readable decision: codex-native stays a deliverable (fail closed)
       }
       return {
-        revision, implemented: implementedInventory(), conformance: tally, snapshot: capture().snapshot,
+        revision, implemented: implementedInventory(), conformance: tally, snapshot: structuredClone(capture().snapshot),
         pins: committedPinsAt(repoRoot, revision), codex, codexInstallRun: trusted.codexInstallRun,
       };
     },

@@ -16,10 +16,19 @@
 import { createGate2Providers, gate2Exit, runGate2, Gate2SummaryUnavailable } from "../gate2/index.ts";
 import { inventoryLegProvider } from "../../gate/lib/inventory.ts";
 import type { Gate2Run, Gate2Summary, LegProvider, Phase1GateResult } from "../lib/phase1.ts";
-import { isTrustedComposition, type Phase1Composition } from "../lib/phase1-wiring.ts";
+import { instrumentSetProblem, isTrustedComposition, type Phase1Composition } from "../lib/phase1-wiring.ts";
 
+/**
+ * A composition minted by the trusted wiring, still bound to the clean HEAD it was minted
+ * for, whose dimension instrument set is complete (an incomplete set is never assembled:
+ * a dimension without its instrument would read as merely unobserved).
+ */
 function trusted(composition: Phase1Composition): Phase1Composition {
   if (!isTrustedComposition(composition)) throw new Error("GATE-2 runs only over a composition minted by the trusted Phase-1 wiring");
+  const stale = composition.stale();
+  if (stale) throw new Error(`GATE-2 refuses a composition that no longer binds the checkout: ${stale}`);
+  const incomplete = instrumentSetProblem(composition.instruments);
+  if (incomplete) throw new Error(`GATE-2 refuses to assemble: ${incomplete}`);
   return composition;
 }
 

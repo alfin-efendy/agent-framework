@@ -21,8 +21,11 @@ import { DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS, DETACHED_CLIENT_LEG_PROVIDERS }
 import type { Gate2Summary, LegProvider, Phase1GateResult } from "../lib/phase1.ts";
 import { gate3ArtifactsOf, isTrustedComposition, type Phase1Composition } from "../lib/phase1-wiring.ts";
 
+/** A composition minted by the trusted wiring and still bound to the clean HEAD it was minted for. */
 function trusted(composition: Phase1Composition): Phase1Composition {
   if (!isTrustedComposition(composition)) throw new Error("GATE-3 runs only over a composition minted by the trusted Phase-1 wiring");
+  const stale = composition.stale();
+  if (stale) throw new Error(`GATE-3 refuses a composition that no longer binds the checkout: ${stale}`);
   return composition;
 }
 
@@ -40,11 +43,15 @@ const gate3CrossHarness = Object.freeze({
     const c = trusted(composition);
     c.bindGate2Summary(summary);
     const revision = c.revision;
+    // The assembler's OWN trusted read of the one provisioning snapshot, bound to the
+    // revision it was minted for (never a snapshot the summary or a caller claims).
+    const provisioning = c.trusted.provisioningSnapshot(revision);
+    if (provisioning.revision !== revision) throw new Error(`the provisioning snapshot is bound to ${provisioning.revision}, not ${revision}`);
     return runGate3(c.context, gate3CrossHarness.providers(c), summary, {
       issuanceOf: c.trusted.launcherIssuance,
       runner: c.trusted.runnerTuple(revision),
       inventory: c.trusted.routeInventory(revision),
-      provisioning: c.trusted.provisioningSnapshot(revision),
+      provisioning,
       artifact: gate3ArtifactsOf(c),
       modelFamilies: c.trusted.modelFamilies,
       verifiers: DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS,

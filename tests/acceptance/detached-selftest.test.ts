@@ -80,6 +80,10 @@ mkdirSync(path.join(WORK, "tmp"), { recursive: true });
 const EVIDENCE = mkdtempSync(path.join(WORK, "tmp", "ds-"));
 const MUTANTS = path.join(REPO, "tests", "acceptance", "detached", "mutants");
 const LEG_MS = 150_000;
+// The budget of one bad-variation sweep (each mutation re-verifies the artifact). The MCP
+// creator's sweep is the slowest: 3.0 s and 3.7 s measured idle on the shared Windows
+// runner, 5.67 s under load (over bun's 5 s default). At least three times the slowest.
+const BAD_VARIATION_MS = 20_000;
 
 afterAll(() => {
   expect(removeTree(EVIDENCE)).toBe(true);
@@ -314,7 +318,7 @@ describe("THE detached-client verifier rejects every known-bad variation of each
       expect(verifyDetachedArtifact(base, { ...context, leg: mechanismOf(other) })).toBeDefined();
       expect(verifyDetachedArtifact(base, { ...context, routes: [{}] })).toBeDefined();
       expect(verifyDetachedArtifact(null, context)).toBeDefined();
-    });
+    }, BAD_VARIATION_MS);
   }
 
   test("an unreadable committed install fails the MCP artifact closed", () => {

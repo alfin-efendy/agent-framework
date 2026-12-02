@@ -217,6 +217,32 @@ function runsAuthenticatedGate(runText: string): boolean {
   return /\bbun run (?:acceptance|gate)(?![\w:-])/.test(runText);
 }
 
+/**
+ * The root scripts hosted CI may run: the OFFLINE ones only (the static checks, the GATE-1
+ * fixture table, the repository check and the typecheck). Every other root script is
+ * runner-bound — the exit gate, the acceptance suite, every `gate:*` but `gate:fixtures`
+ * (the Phase-0 gates, `gate:loader`, `gate:probes`, `gate:cross-harness`), the probes and
+ * `ci:tier1` (it includes the harness-dependent loader suite).
+ */
+export const HOSTED_CI_SCRIPTS: readonly string[] = Object.freeze(["ci:tier0", "gate:fixtures", "check:repo", "typecheck"]);
+
+/** The runner-bound entry files a hosted step must not run directly either. */
+const RUNNER_BOUND_ENTRIES = /\bbun (?:run )?(?:\.\/)?(scripts\/gate\.ts|tests\/acceptance\/(?:run|probe-capabilities|probe-codex)\.ts)(?![\w.-])/g;
+
+/** Every runner-bound invocation in hosted step bodies (empty when the steps are offline only). */
+export function hostedRunnerBoundInvocations(runText: string): string[] {
+  const found: string[] = [];
+  for (const match of runText.matchAll(/\bbun run ([A-Za-z0-9][\w:-]*)(?![\w:./-])/g)) {
+    if (!HOSTED_CI_SCRIPTS.includes(match[1]!)) found.push(`bun run ${match[1]}`);
+  }
+  for (const match of runText.matchAll(RUNNER_BOUND_ENTRIES)) found.push(match[0]);
+  for (const line of runText.split("\n")) {
+    // The harness-dependent loader suite, named directly or through the whole conformance tree.
+    if (/\bbun test\b/.test(line) && /(?:^|[\s'"=])(?:\.\/)?tests\/conformance(?:\/loader)?(?![\w/-])/.test(line)) found.push(line.trim());
+  }
+  return [...new Set(found)];
+}
+
 function onTriggers(doc: any): Record<string, any> {
   // The `yaml` parser keeps `on` as a string key under the core schema, but guard
   // for a YAML-1.1 boolean-true coercion too.
@@ -260,6 +286,9 @@ function checkCiWorkflow(raw: string, doc: any): string[] {
   }
   if (runsAuthenticatedGate(runText)) {
     f.push("ci.yml: must not run the authenticated acceptance/gate in hosted CI");
+  }
+  for (const invocation of hostedRunnerBoundInvocations(runText)) {
+    f.push(`ci.yml: hosted CI runs only the offline scripts (${HOSTED_CI_SCRIPTS.join(", ")}); runner-bound: ${invocation}`);
   }
 
   // No workflow-level path filters.
@@ -382,6 +411,20 @@ function selfTest(goodCi: string, goodCiDoc: any, goodNightly: string, goodNight
   f.push(...expectFail("ci-authenticated-gate-with-args", ciWith("bun run gate --linux-evidence evidence.json")));
   f.push(...expectFail("ci-authenticated-acceptance", ciWith("bun run acceptance")));
   f.push(...expectPass("ci-offline-gate-fixtures(good)", ciWith("bun run gate:fixtures --evidence-out evidence.json")));
+  // Every runner-bound root script, and the runner-bound entries named directly, are
+  // rejected in hosted CI; only the explicit offline allow-list passes.
+  for (const script of Object.keys(REQUIRED_SCRIPT_COMMANDS).filter((name) => !HOSTED_CI_SCRIPTS.includes(name))) {
+    f.push(...expectFail(`ci-runner-bound(${script})`, ciWith(`bun run ${script}`)));
+  }
+  for (const script of HOSTED_CI_SCRIPTS) f.push(...expectPass(`ci-offline(${script})(good)`, ciWith(`bun run ${script}`)));
+  f.push(...expectFail("ci-runner-bound(unlisted-script)", ciWith("bun run some-new-script")));
+  f.push(...expectFail("ci-runner-bound(gate-entry)", ciWith("bun run scripts/gate.ts --phase 1")));
+  f.push(...expectFail("ci-runner-bound(acceptance-entry)", ciWith("bun tests/acceptance/run.ts --only GATE-2")));
+  f.push(...expectFail("ci-runner-bound(probe-entry)", ciWith("bun run tests/acceptance/probe-codex.ts")));
+  f.push(...expectFail("ci-runner-bound(loader-suite)", ciWith("bun test tests/conformance/loader")));
+  f.push(...expectFail("ci-runner-bound(whole-conformance-tree)", ciWith("bun test tests/conformance")));
+  f.push(...expectPass("ci-offline-conformance-runtime(good)", ciWith("bun test tests/conformance/runtime")));
+  f.push(...expectPass("ci-offline-bootstrap-entry(good)", ciWith("AFW_WORK_ROOT=x bun run scripts/env-bootstrap-cli.ts --github-env")));
 
   // Nightly workflow: the real file passes; crafted defects are rejected.
   f.push(...expectPass("nightly(good)", checkNightlyWorkflow(goodNightly, goodNightlyDoc)));

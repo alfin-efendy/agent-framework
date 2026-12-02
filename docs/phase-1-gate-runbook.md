@@ -12,16 +12,32 @@ named provisioning item, or it fails.
 | Command | What it runs | Exit codes |
 |---|---|---|
 | `bun run gate:fixtures --evidence-out <file>` | GATE-1: the 49-row fixture table on this host, revision-bound evidence written outside the repository | 0 pass · 1 a row failed · 2 refused (dirty tree, wrong revision) |
-| `bun run gate:loader` | the loader conformance against the installed hosts (Claude Code, OpenCode, Codex and the Phase-1 hosts), each through a validated scratch environment | the test runner's code |
+| `bun run gate:fixtures` | the same table without evidence: a development check that does NOT inspect the tree and records nothing | 0 pass · 1 a row failed |
+| `bun run gate:loader` | the loader conformance against the installed hosts (Claude Code, OpenCode, Codex and the Phase-1 hosts), each through a validated scratch environment; it does NOT inspect the tree, and its last line prints the per-host report's physical path | the test runner's code |
 | `bun run gate:probes` | GATE-2 alone (`run.ts --only GATE-2`) | 0 pass · 1 fail · 3 withheld · 2 structural |
 | `bun run gate:cross-harness` | GATE-3 alone (`run.ts --only GATE-3`); it first runs the GATE-2 engine for the summary GATE-3 selects its routes from | 0 pass · 1 fail · 3 withheld · 2 structural |
 | `bun run gate --linux-evidence <file>` | the Phase-1 exit gate, pass 1: GATE-1, GATE-2 and GATE-3, then the unsigned candidate | see the exit matrix below |
 | `bun run gate --finalize <candidate> --review <receipt>` | pass 2: re-verify the candidate and consume the review receipt; re-runs no gate | see the exit matrix below |
 | `bun run gate --phase 0` | the Phase-0 architecture-proof gate (G-A…G-E), unchanged | the Phase-0 codes |
 
-Every Phase-1 command binds a **clean checkout at HEAD**: a dirty tree is refused with
-exit 2 before anything runs. All state lands under `AFW_WORK_ROOT`; reports print
-`<AFW_WORK_ROOT>`, never the physical path.
+The evidence-producing commands — `gate`, `gate:probes`, `gate:cross-harness` and
+`gate:fixtures --evidence-out` — bind a **clean checkout at HEAD**: a dirty tree (an
+untracked file included) is refused with exit 2 before anything runs. `gate:fixtures`
+without `--evidence-out` and `gate:loader` do not inspect the tree and produce no gate
+evidence. A structural refusal prints ONE line with its reason — no stack trace, with the
+checkout shown as `<repo>` and the work root as `<AFW_WORK_ROOT>`. All state lands under
+`AFW_WORK_ROOT`; the gate reports print `<AFW_WORK_ROOT>`, never the physical path (the
+loader suite's report line is the one exception above).
+
+`bun run ci:tier1` is `bun test packages servers plugins tests/conformance tests/gate
+tests/replay`, so it includes the live loader suite (`tests/conformance/loader`): on a
+host without the harnesses on `PATH` its three live tests fail by design (each requires a
+real live pass). Hosted CI never runs `ci:tier1`; it runs the offline suites one by one
+(the `run_suite` list in `.github/workflows/ci.yml`) and leaves the loader suite to the
+designated runner. On a CI-like host without harnesses, run that per-suite list.
+`bun run check:repo` rejects a hosted CI step that runs any root script outside the offline
+allow-list (`ci:tier0`, `gate:fixtures`, `check:repo`, `typecheck`), a runner-bound entry
+file directly, or the loader suite.
 
 Exit matrix of `bun run gate` (Phase 1):
 
@@ -36,11 +52,17 @@ Exit matrix of `bun run gate` (Phase 1):
 
 ## The composition
 
-`tests/acceptance/lib/phase1-wiring.ts` composes the gate for one clean revision; the
-acceptance runner's Phase-1 registry (`tests/acceptance/run.ts`) is the only way to reach
-the GATE-2 and GATE-3 assemblers (`tests/acceptance/gates/gate-2-probes.ts`,
+`tests/acceptance/lib/phase1-wiring.ts` composes the gate for the clean HEAD it reads
+itself (a caller cannot name a revision, so no composition can be minted for a stale or
+foreign one); the acceptance runner's Phase-1 registry (`tests/acceptance/run.ts`) is the
+only way to reach the GATE-2 and GATE-3 assemblers (`tests/acceptance/gates/gate-2-probes.ts`,
 `tests/acceptance/gates/gate-3-cross-harness.ts`), and both refuse any composition the
-wiring did not mint.
+wiring did not mint, and one whose HEAD moved or whose tree became dirty since. The
+composition's trusted data (the provisioning capture, the pins, the declaration) is
+deep-frozen and every read hands out a copy; its seams, callbacks and exercisers are
+frozen, so nothing can be substituted after minting. The Phase-0 gates and their offline
+fixtures load only on the Phase-0 path, the GATE-1 fixture table only behind the runner's
+explicit GATE-1 boundary.
 
 - **One launcher.** `createWindowsBoundary()` builds the real Windows confinement backends
   once; its launcher is the only launcher every production transport, the ACP peers, the
@@ -53,13 +75,43 @@ wiring did not mint.
   finalize all verify against that single snapshot. Finalize runs in its own process and
   captures again, so it must run under the same provisioning and consent as pass 1, or it
   is refused as structural.
-- **Scratch scenes only.** Every GATE-3 daemon runs in a scratch scene repository under
-  `<AFW_WORK_ROOT>/suites/gate-3/<revision>/scenes/`; a request without one, or one that
-  points anywhere else (the project repository included), is refused.
+- **Scratch scenes only.** Every GATE-3 daemon runs in a scratch scene repository
+  physically inside `<AFW_WORK_ROOT>/suites/gate-3/<revision>/scenes/` (links and
+  junctions resolved, case-folded on Windows); a request without one, or one that points
+  anywhere else — the project repository, or another directory under `gate-3/<revision>/`
+  — is refused.
 - **Trusted inputs.** The route inventory comes from the shipped route tables, the runner
   tuple from the committed pins at the revision, the launch bindings from the launcher's
   durable issuance records, the producer commits from git plus the committed attestation,
   and the review verification from the runtime's own journal.
+- **Live controls.** A GATE-2 probe attempt's cross-run controls run through the boundary's
+  receivers (each acting as its worker's OS principal) with the supervisor's run control of
+  that attempt's two probe runs, and the launcher seals both receivers' observations. The
+  `git-admin-denied` leg establishes two workspace-write workers as ONE OS control attempt
+  over a shared git common directory in a scratch scene and seals them through the
+  boundary's git-admin seal. The `interrupt-race-resumers` race runs as separate processes
+  of `tests/acceptance/lib/phase1-race-child.ts`, each composing its own production daemon
+  over the same revision. Every one of these refuses before measuring, sealing or recording
+  anything when the provisioned OS envelope is missing.
+- **Dimension instruments.** GATE-2 is assembled only over the COMPLETE production
+  instrument set (one instrument per instrumented dimension; an incomplete set is refused
+  before any probe). An instrument whose trusted measurement source does not exist yet
+  fails its control as a missing implementation, so an exercised route FAILS rather than
+  passing with unobserved dimensions; a paid instrument run without live-spend consent
+  reports the `operator.live-spend-consent` prerequisite instead. The execution boundary
+  needs no instrument.
+- **Detectors.** `route.opencode-free-model.reachable` is a live catalog check: the pinned
+  `opencode` lists its models in a scratch home under the work root with only the no-login
+  provider enabled, and the pinned free model (or, unpinned, any free model) must be
+  listed. `operator.harness-provisioning` is present when the declaration names at least
+  one harness and every declared harness is installed, version-pinned, model-pinned and
+  authenticated.
+- **OS-denial observation.** The `narrowed-grant-os-denial` control binds its admitted
+  step to the launcher's own verified control observation: the launcher stores it
+  create-once under the work root before it publishes the issuance, and the reader returns
+  it only when its digest equals the issuance's bound digest.
+- **Not composed yet** (fails closed with its exact missing piece on a provisioned
+  runner): the run control of an OS control attempt's two runs (`cross-run-denials`).
 
 ## Evidence and candidate layout
 
@@ -84,13 +136,13 @@ eight `drivers` with their `routes` (subject, probe id, revision, digest, outcom
 requirements), the 21-item `inventory`, `gate1Evidence` for Windows and Linux,
 `provisioning` (the declaration and the detection snapshot), `routeInventoryDigest`,
 `inventoryConformanceDigest`, `aggregateUnsupported` and `evidenceDigest`. Finalize adds the
-verification record (`phase1Verification`: reviewer family and observed identity, the
-producer families, the verdict, the bound revision and evidence digest, and the
-`receiptDigest` of the runtime-minted receipt).
+verification record in the report field `independentVerification` (reviewer family and
+observed identity, the producer families, the verdict, the bound revision and evidence
+digest, and the `receiptDigest` of the runtime-minted receipt).
 
 A withheld leg names only items of the closed provisioning vocabulary: the runner items
 `os.windows-host`, `os.worker-accounts`, `os.worker-sids`, `os.worker-credential-refs`,
-`os.process-creation-right`, `os.egress-rule-group`; per harness
+`os.process-creation-right`, `os.egress-rule-group`, `os.run-registry-protected`; per harness
 `harness.<h>.installed`, `.version-pinned`, `.model-pinned`, `.auth`; the route items
 `route.pi-acp.peer`, `route.opencode-free-model.reachable` and one
 `route.acp-generic.<peer>.peer` per named ACP peer; the operator items
@@ -123,7 +175,10 @@ reason is a failure.
    through the contract. Same family, unknown family, an identity/family mismatch, a stale
    revision or digest and a failed verdict are each rejected with their own reason.
    Without `--review` it reports `review.third-family-unavailable` (exit 3 when no gate
-   failed).
+   failed). The signed report goes to `gate-report.json` at the repository root unless
+   `--report <file>` names another place; that file is untracked, so the checkout is dirty
+   for every later evidence-producing command until it is committed or moved — pass
+   `--report <AFW_WORK_ROOT>/suites/gate/<revision>/gate-report.json` to keep the tree clean.
 
 ## Operator provisioning (what remains before a real pass)
 
@@ -133,6 +188,15 @@ reason is a failure.
   `bun run scripts/provision-check.ts` names exactly what is missing (exit 3 until all
   are present). `AFW_EGRESS_PROBE_DESTINATION` must name a non-loopback address of the
   runner that the egress rule group blocks for the workers.
+- **Run registry permissions** (`os.run-registry-protected`). Protect the run registry
+  root — the `runs` directory under the work root: disable its inheritance so that its only
+  allow entries are SYSTEM, Administrators and the runner account itself (no Users,
+  Authenticated Users or other allow); the applier adds each worker's explicit inheritable
+  deny-all, ordered before the allows. Detection reads that directory's native descriptor
+  and requires it protected (no inherited entry) with exactly those allows. Each run's
+  owner directory under it stays unprotected and carries exactly one read-execute allow,
+  for its owner. The launcher also cross-checks the run store's permissions against this
+  allow-list at issuance, at both seals and at dispatch.
 - **Loopback firewall.** A harness route whose launcher-owned exercise uses the `http`
   channel makes the observer issue ONE inbound loopback GET to the worker's own server;
   the runner's firewall must allow inbound loopback connections to the worker process
@@ -147,11 +211,18 @@ reason is a failure.
   `bun packages/build/src/codex-portable-cli.ts` on a clean checkout: it installs the
   committed portable root into a scratch Codex home, records the install run with a
   runner receipt and writes the decision under `<AFW_WORK_ROOT>/suites/codex-portable/<revision>/`.
+  The CLI itself refuses only a `targets/portable` that differs from HEAD; it does not
+  check the rest of the tree, so a clean checkout is the operator's responsibility.
   A portable-accepted decision exempts the native Codex root (`not-applicable`);
   otherwise the native root is required.
 - **Credential sources.** Each harness's credential source is recorded by source, never
   read: the API-key variable's presence or the config marker of the harness's isolated
   home under `<AFW_WORK_ROOT>/homes/` (bring your own login or key).
+- **Generic ACP peer.** `<AFW_WORK_ROOT>/runner/acp-generic-peer.json`
+  (`{ "format": "afw-acp-generic-peer/1", "peer": "<peer>" }`, the peer one of the named
+  fallback ACP peers) names the peer the generic ACP client drives. Both the `afw daemon`
+  entry and the gate read it; without it every `route.acp-generic.<peer>.peer` stays
+  missing, and a malformed file or an unknown peer is refused.
 - **Trusted model table.** `<AFW_WORK_ROOT>/runner/model-families.json`
   (`{ "format": "afw-model-families/1", "models": { "<model id>": "<family>" } }`) maps
   the pinned models and the reviewer's model to their families. Both the `afw daemon`
@@ -180,8 +251,9 @@ destination by a conditional update. The reply is `{ merged: true, destination, 
 or a typed refusal with its reason: `merge-unverified` (the selection is not exactly
 verified commits of the run on the expected base), `merge-destination-moved` (the
 destination is no longer at the expected integration base), `merge-extra-change` (the
-merge would bring in ancestors or changes beyond the selected verified commits) or
-`grant-denied` (the caller holds no receiver-derived write authority). `--base` is
+merge would bring in ancestors or changes beyond the selected verified commits),
+`merge-conflict` (the checked diffs do not apply together on the base) or `grant-denied`
+(the caller holds no receiver-derived write authority). `--base` is
 required when the destination branch does not exist yet.
 
 ## The install roots

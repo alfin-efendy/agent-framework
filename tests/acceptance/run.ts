@@ -28,7 +28,6 @@
 
 import * as path from "node:path";
 import { bootstrapEnv } from "../../scripts/env-bootstrap.ts";
-import { probeCapabilities } from "./probe-capabilities.ts";
 import {
   GATE_IDS, PHASE1_ACCEPTANCE_IDS,
   type GateContext, type GateId, type GateModule, type GateResult, type Outcome, type Phase1AcceptanceId,
@@ -36,18 +35,23 @@ import {
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { redactWorkRoot, type GateRunners, type Phase1GateResult } from "./lib/phase1.ts";
 import { createPhase1Composition, type Phase1Composition } from "./lib/phase1-wiring.ts";
-import { linuxEvidenceFromFile, readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
+import { linuxEvidenceFromFile } from "../gate/lib/run-gate-phase1.ts";
 
-import gA from "./gates/g-a-install.ts";
-import gB from "./gates/g-b-cross-driver.ts";
-import gC from "./gates/g-c-worktree.ts";
-import gD from "./gates/g-d-authority.ts";
-import gE from "./gates/g-e-replay.ts";
 import gate2Probes, { type Gate2ProbesModule } from "./gates/gate-2-probes.ts";
 import gate3CrossHarness, { type Gate3CrossHarnessModule } from "./gates/gate-3-cross-harness.ts";
 
-/** The five gate modules, imported explicitly (never discovered). */
-const MODULES: readonly GateModule[] = [gA, gB, gC, gD, gE];
+/**
+ * The five Phase-0 gate modules, imported explicitly (never discovered) — and only on the
+ * Phase-0 path: their offline fixtures and the capability probe never enter the Phase-1
+ * import graph.
+ */
+export async function phase0Modules(): Promise<readonly GateModule[]> {
+  const loaded = await Promise.all([
+    import("./gates/g-a-install.ts"), import("./gates/g-b-cross-driver.ts"), import("./gates/g-c-worktree.ts"),
+    import("./gates/g-d-authority.ts"), import("./gates/g-e-replay.ts"),
+  ]);
+  return loaded.map((module) => module.default);
+}
 
 /** The Phase-1 registry: exactly one module per Phase-1 acceptance id, imported explicitly. */
 export interface Phase1Registry {
@@ -105,11 +109,13 @@ export function phase1GateRunners(composition: Phase1Composition): GateRunners {
  */
 export function composePhase1(): Phase1Composition {
   bootstrapEnv();
-  const repoRoot = resolvedRepoRoot();
-  const state = readGitSourceState(repoRoot);
-  const problem = sourceProblem(state);
-  if (problem) throw new GateRegistryError(`Phase-1 evidence binds a clean checkout at HEAD: ${problem}`);
-  return createPhase1Composition({ repoRoot, workRoot: resolvedWorkRoot(), revision: state.head! });
+  // The composition reads and binds the clean HEAD itself; a dirty or detached-incomplete
+  // checkout is a structural refusal.
+  try {
+    return createPhase1Composition({ repoRoot: resolvedRepoRoot(), workRoot: resolvedWorkRoot() });
+  } catch (error) {
+    throw new GateRegistryError(error instanceof Error ? error.message : String(error));
+  }
 }
 
 /** A structural error in the gate registry (a missing or duplicate gate id). */
@@ -190,12 +196,14 @@ export interface AcceptanceRun {
  * result per selected id. Reused by `bun run gate` (task T12).
  */
 export async function runAcceptance(opts: { only?: GateId; liveModels?: boolean } = {}): Promise<AcceptanceRun> {
+  const MODULES = await phase0Modules();
   validateRegistry(MODULES);
 
   // Resolve and ensure the external work-root subtree (fails closed when unset,
   // inside the repo, or on the system drive). All generated state lands under it.
   bootstrapEnv();
 
+  const { probeCapabilities } = await import("./probe-capabilities.ts");
   const probe = await probeCapabilities();
   const ctx: GateContext = {
     workRoot: resolvedWorkRoot(),
@@ -355,6 +363,23 @@ export function reportPhase1(run: Phase1AcceptanceRun, workRoot: string): number
   return 0;
 }
 
+/**
+ * The one-line reason a Phase-1 refusal prints: the error's message only (never a stack),
+ * its first line, with the physical work root and the checkout shown as `<AFW_WORK_ROOT>`
+ * and `<repo>` — so a structural refusal names no absolute path of this machine.
+ */
+export function oneLineReason(error: unknown, roots: { readonly workRoot?: string; readonly repoRoot?: string }): string {
+  const message = error instanceof Error ? error.message : String(error);
+  let line = message.split(/\r?\n/)[0] ?? "";
+  if (roots.workRoot) line = redactWorkRoot(line, roots.workRoot);
+  if (roots.repoRoot) {
+    for (const variant of new Set([roots.repoRoot, roots.repoRoot.replace(/\\/g, "/"), roots.repoRoot.replace(/\//g, "\\")])) {
+      line = line.split(variant).join("<repo>");
+    }
+  }
+  return line;
+}
+
 /** `bun run acceptance` / `bun run gate:<check>` entry. */
 async function main(): Promise<void> {
   let only: GateId | Phase1AcceptanceId | undefined;
@@ -366,17 +391,18 @@ async function main(): Promise<void> {
   }
   if (isPhase1AcceptanceId(only)) {
     let composition: Phase1Composition;
+    const roots = { repoRoot: resolvedRepoRoot(), ...(process.env.AFW_WORK_ROOT ? { workRoot: process.env.AFW_WORK_ROOT } : {}) };
     try {
       composition = composePhase1();
     } catch (err) {
-      process.stderr.write(`acceptance: structural error: ${(err as Error).message}\n`);
+      process.stderr.write(`acceptance: structural error: ${oneLineReason(err, roots)}\n`);
       process.exit(2);
     }
     try {
       const run = await runPhase1Acceptance(only, composition);
       process.exit(reportPhase1(run, composition.workRoot));
     } catch (err) {
-      const message = redactWorkRoot((err as Error).stack ?? String(err), composition.workRoot);
+      const message = oneLineReason(err, { ...roots, workRoot: composition.workRoot });
       process.stderr.write(`acceptance: ${err instanceof GateRegistryError ? "structural error: " : ""}${message}\n`);
       process.exit(err instanceof GateRegistryError ? 2 : 1);
     }

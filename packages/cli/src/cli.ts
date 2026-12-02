@@ -19,7 +19,7 @@ import {
 // workflow barrel); `createWindowsBoundary()` is its only production construction.
 import { createWindowsBoundary } from "../../workflow/src/boundary/windows/index.ts";
 import { SUPERVISOR_OBSERVER_AUTHORITY } from "../../workflow/src/boundary/windows/bootstrap-runner.ts";
-import { buildAcpPeers } from "./acp-transport.ts";
+import { buildAcpPeers, FALLBACK_ACP_PEERS } from "./acp-transport.ts";
 import { bootstrapEnv, repoRoot } from "../../../scripts/env-bootstrap.ts";
 import { Cli, parseArgs } from "./runner.ts";
 import { readDaemonAddress } from "../../../scripts/daemon-address.ts";
@@ -177,6 +177,37 @@ export function readOperatorModelTable(workRoot: string): Readonly<Record<string
   return Object.freeze(table);
 }
 
+/** The format of the operator's generic ACP peer selection. */
+export const ACP_GENERIC_PEER_FORMAT = "afw-acp-generic-peer/1" as const;
+
+/** Where the operator names the generic ACP client's peer: outside the repository, under the work root. */
+export function operatorAcpGenericPeerPath(workRoot: string): string {
+  return path.join(workRoot, "runner", "acp-generic-peer.json");
+}
+
+/**
+ * Read the operator's generic ACP peer (`{ "format": "afw-acp-generic-peer/1", "peer":
+ * "<shipped named peer>" }`, spec 3.2): the one named peer the generic ACP client drives —
+ * one of the shipped fallback peers (`FALLBACK_ACP_PEERS`). Absent: undefined (no peer is
+ * configured, so every `route.acp-generic.<peer>.peer` item stays missing). Malformed, or
+ * naming a peer the composition does not ship: throws (fail closed). Holds a peer name only.
+ */
+export function readOperatorAcpGenericPeer(workRoot: string): keyof typeof FALLBACK_ACP_PEERS | undefined {
+  const file = operatorAcpGenericPeerPath(workRoot);
+  if (!existsSync(file)) return undefined;
+  const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("the operator's generic ACP peer is not a JSON object");
+  const record = raw as Record<string, unknown>;
+  if (record.format !== ACP_GENERIC_PEER_FORMAT || Object.keys(record).some((key) => key !== "format" && key !== "peer")) {
+    throw new Error(`the operator's generic ACP peer must be { "format": "${ACP_GENERIC_PEER_FORMAT}", "peer": "<name>" }`);
+  }
+  const peer = record.peer;
+  if (typeof peer !== "string" || !Object.hasOwn(FALLBACK_ACP_PEERS, peer)) {
+    throw new Error(`the operator's generic ACP peer names an unknown peer (known: ${Object.keys(FALLBACK_ACP_PEERS).join(", ")})`);
+  }
+  return peer as keyof typeof FALLBACK_ACP_PEERS;
+}
+
 /**
  * The production daemon's confined-execution composition (spec 7.2, 11, Decision 5; plan
  * phase-1-wave-6-7 section 8): ONE real Windows boundary whose launcher every production
@@ -193,7 +224,10 @@ function productionDaemonOptions(workRoot: string): Partial<WorkflowDaemonOption
   return {
     launcher: boundary.launcher,
     brokerPeer: boundary.brokerPeer,
-    acpPeers: buildAcpPeers({ launcher: boundary.launcher, receiptRoot: path.join(workRoot, "acp-receipts") }),
+    acpPeers: (() => {
+      const generic = readOperatorAcpGenericPeer(workRoot);
+      return buildAcpPeers({ launcher: boundary.launcher, receiptRoot: path.join(workRoot, "acp-receipts"), ...(generic ? { generic } : {}) });
+    })(),
     routeResolver: productionRouteResolver(),
     modelRouting: { models: readOperatorModelTable(workRoot) },
   };

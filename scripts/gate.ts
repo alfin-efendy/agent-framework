@@ -25,13 +25,12 @@
 // prints and exits.
 
 import * as path from "node:path";
-import { runAcceptance, composePhase1, phase1GateRunners } from "../tests/acceptance/run.ts";
+import { runAcceptance, composePhase1, oneLineReason, phase1GateRunners } from "../tests/acceptance/run.ts";
 import { repoRoot, resolveWorkRoot } from "./env-bootstrap.ts";
 import { executeGate } from "../tests/gate/lib/run-gate.ts";
 import { resolveReviewSource, readPhase1ReviewSource } from "../tests/gate/lib/review.ts";
-import { GateArgsError, parseGateArgs, type GateArgs } from "../tests/gate/lib/args.ts";
+import { parseGateArgs, type GateArgs } from "../tests/gate/lib/args.ts";
 import { executePhase1Gate, finalizePhase1Gate, trustedContextFields } from "../tests/gate/lib/run-gate-phase1.ts";
-import { redactWorkRoot } from "../tests/acceptance/lib/phase1.ts";
 import { implementedInventory } from "../packages/build/src/index.ts";
 
 /** The Phase-0 gate (G-A..G-E), unchanged. */
@@ -95,15 +94,15 @@ async function main(): Promise<void> {
   try {
     workRoot = resolveWorkRoot().workRoot;
   } catch (err) {
-    process.stderr.write(`gate: ${(err as Error).message}\n`);
+    process.stderr.write(`gate: ${oneLineReason(err, { repoRoot: root })}\n`);
     process.exit(2);
     return;
   }
   try {
     process.exit(args.phase === 0 ? await phase0(args, root, workRoot) : await phase1(args, root, workRoot));
   } catch (err) {
-    const message = err instanceof GateArgsError ? err.message : (err as Error).stack ?? String(err);
-    process.stderr.write(`gate: structural error: ${redactWorkRoot(message, workRoot)}\n`);
+    // One line with the reason: never a stack, never an absolute path of this machine.
+    process.stderr.write(`gate: structural error: ${oneLineReason(err, { repoRoot: root, workRoot })}\n`);
     process.exit(2);
   }
 }
