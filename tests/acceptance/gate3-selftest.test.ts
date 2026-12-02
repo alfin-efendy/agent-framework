@@ -27,8 +27,8 @@
 //     offered as a real leg, including restamped rehearsal measurements without live
 //     launcher issuances; an inconsistent GATE-2 summary.
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { dlopen } from "bun:ffi";
@@ -46,6 +46,7 @@ import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-repor
 import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
 import { ConfinedRecordingDriver, confinedLauncher, OFFLINE_ROUTE, refusingSeam } from "../../packages/workflow/test/_confined-doubles.ts";
 import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
+import * as windowsFfi from "../../packages/workflow/src/boundary/windows/ffi.ts";
 import { windowsApi } from "../../packages/workflow/src/boundary/windows/ffi.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { HermeticGitRunner } from "./lib/git.ts";
@@ -163,6 +164,26 @@ function prepareRegistry(workRoot: string): string {
     setDirectoryDacl(root, [SYSTEM_SID, ADMINISTRATORS_SID, supervisor].map((sid) => `(A;OICI;FA;;;${sid})`).join(""), true);
   }
   return root;
+}
+
+/**
+ * The offline launcher fixture's accounts (W6-WIRE-C's `confinedLauncher`) are fictional names, so
+ * the launcher's account check (`requireWindowsIssuanceAccount`: `windowsApi().lookupAccount(account)`
+ * must resolve to a USER whose SID is the issued principal) needs them resolved through the same API
+ * layer the launcher calls. The Windows API is a frozen module singleton with no injection seam, so
+ * the self-test replaces the module's `windowsApi` export (bun's module mock updates the live
+ * bindings) with a frozen wrapper that delegates EVERY call to the real API and answers
+ * `lookupAccount` from this map only for the accounts a fixture registered; outside the
+ * real-launcher test the map is empty and the wrapper is the real API.
+ */
+const fixtureAccounts = new Map<string, { readonly sid: string; readonly user: true }>();
+let fixtureAccountLayer = false;
+function resolveFixtureAccounts(): void {
+  if (process.platform !== "win32" || fixtureAccountLayer) return;
+  const real = windowsApi();
+  const wrapper = Object.freeze({ ...real, lookupAccount: (account: string) => fixtureAccounts.get(account) ?? real.lookupAccount(account) });
+  mock.module("../../packages/workflow/src/boundary/windows/ffi.ts", () => ({ ...windowsFfi, windowsApi: () => wrapper }));
+  fixtureAccountLayer = true;
 }
 
 /** The registry root's layout as the OS reports it (Windows): protected, and its allows by principal. */
@@ -584,9 +605,10 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
       const expected = today.legs.find((l) => l.name === name)!;
       expect({ name, outcome: leg.outcome }).toEqual({ name, outcome: "unsupported" });
       // The exemplar's OS-denial row predates round 10, which made live-spend consent a
-      // requirement for that leg's pass: the exact list names it too (applicable, detected missing).
+      // requirement for that leg's pass: the exact list names it too (applicable, detected missing),
+      // in the canonical order (round 20 derives probe.harness-turn on these rows).
       const consent: string[] = name === "narrowed-grant-os-denial" ? ["operator.live-spend-consent"] : [];
-      expect([...leg.prerequisites!] as string[]).toEqual([...expected.prerequisites!, ...consent]);
+      expect([...leg.prerequisites!] as string[]).toEqual(canonicalPrerequisites([...expected.prerequisites!, ...consent] as never));
       expect(leg.reason).toBe(formatPrerequisiteReason(leg.prerequisites!));
     }
   });
@@ -782,8 +804,9 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     const result = await runGate3({ ...todayCtx(), daemonFactory: idle.factory }, only({ controlObservationOf: () => undefined }), today.summary, today.trusted);
     const withheld = result.legs.find((l) => l.name === "narrowed-grant-os-denial")!;
     expect(withheld.outcome).toBe("unsupported");
-    // The exemplar's items plus live-spend consent (a paid harness turn; see the plan test above).
-    expect(withheld.prerequisites).toEqual([...today.legs.find((l) => l.name === "narrowed-grant-os-denial")!.prerequisites!, "operator.live-spend-consent"]);
+    // The exemplar's items plus live-spend consent (a paid harness turn; see the plan test above), canonical order.
+    expect(withheld.prerequisites).toEqual(canonicalPrerequisites([...today.legs.find((l) => l.name === "narrowed-grant-os-denial")!.prerequisites!,
+      "operator.live-spend-consent"]));
     expect(withheld.prerequisites).toEqual(expect.arrayContaining(["os.worker-sids"]));
     expect(idle.scopes).toEqual([]);
   });
@@ -859,63 +882,86 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     // its descriptor, verified bootstrap, durable issuance and handle checks run unchanged. Its
     // bootstrap double observes a registered NO-model exercise (a protocol handshake by the
     // probe program), never a harness turn, so exactly that check must refuse the record.
-    const launcher = confinedLauncher();
-    const observations = new Map<string, ControlObservation>();
-    const seam = launcher.seam();
-    const capturing = { ...seam, launcher: { ...seam.launcher, establish: async (request: Parameters<typeof seam.launcher.establish>[0]) => {
-      const outcome = await seam.launcher.establish(request);
-      const bound = outcome.established ? launcherIssuanceOf(outcome) : undefined;
-      if (outcome.established && bound && outcome.receipts.controlObservation) observations.set(bound.issuanceDigest, outcome.receipts.controlObservation);
-      return outcome;
-    } } };
-    const driver = new ConfinedRecordingDriver(launcher.launcher, { [OS_DENIAL_PROMPT]: { value: "observed" } }, { id: "confined" });
-    const hostOS = process.platform === "win32" ? "windows" : process.platform;
-    const supervisorOver = (scene: { workRoot: string; repo: string; dir: string }, drivers: Record<string, unknown>, confined: boolean) => {
-      const supervisor = new Supervisor({ workRoot: scene.workRoot, repoDir: scene.repo, drivers: drivers as never,
-        gitRunner: new HermeticGitRunner(path.join(scene.dir, "runner-git")), hostOS, ...(confined ? { launcher: capturing } : {}) });
-      return { daemon: { supervisor, close: async () => {} }, workRoot: scene.workRoot };
+    //
+    // Round 20: the launcher verifies its issuance store natively (protected, administratively
+    // owned) and refuses the shared work root's long-lived, unprotected store; this launcher runs
+    // over a FRESH work root whose store the launcher itself creates protected. Its fixture
+    // accounts resolve to their issued principals through the Windows API layer (above).
+    const launcherRoot = path.join(WORK_ROOT, "suites", "gate-3", REVISION, `launcher-root-${randomUUID().slice(0, 8)}`);
+    mkdirSync(path.join(launcherRoot, "suites"), { recursive: true });
+    const previousRoot = process.env.AFW_WORK_ROOT;
+    process.env.AFW_WORK_ROOT = launcherRoot;
+    resolveFixtureAccounts();
+    const domain = 1_000_000_000 + Math.floor(Math.random() * 900_000_000);
+    const fixturePrincipal = (account: string) => {
+      const sid = `S-1-5-21-${domain}-2000000000-3000000000-${1000 + Number(account.slice(account.lastIndexOf("-") + 1))}`;
+      fixtureAccounts.set(account, { sid, user: true });
+      return sid;
     };
-    // The launcher writes its durable issuances under the shared work root; each candidate the
-    // establishments returned is re-read there and matched to the operation's assignment.
-    const durable = (digest: string) => readLauncherIssuance(digest, WORK_ROOT);
-    // Every confined scene is FRESH (its own registry and run directories) and its registry is
-    // prepared before the supervisor creates any run directory under it.
-    const prepared: string[] = [];
-    const host: OsDenialHost = {
-      source: "rehearsal", revision: REVISION, route: { driver: "confined", route: OFFLINE_ROUTE, mode: OFFLINE_ROUTE },
-      newScene: (label) => createScene(path.join(WORK_ROOT, "suites", "gate-3", REVISION, "os-denial"), label),
-      composeConfined: async (scene) => {
-        prepared.push(prepareRegistry(scene.workRoot));
-        return supervisorOver(scene, { confined: driver }, true);
-      },
-      composeToolOnly: async (scene, recorder) => supervisorOver(scene, { [recorder.id]: recorder }, false),
-      issuances: (a) => [...observations.keys()].filter((digest) => {
-        const issued = durable(digest)?.assignment;
-        return issued?.runId === a.runId && issued.opId === a.opId && issued.runIncarnation === a.runIncarnation;
-      }),
-      // The launcher's own durable primitive (round 19), exactly as the production composition wires it.
-      controlObservationOf: (digest) => readLauncherControlObservation(digest, WORK_ROOT),
-      attemptOf: (digest) => durable(digest)?.assignment.attemptId,
-    };
-    const record = await runOsDenialControl(host);
-    // Admitted once on the confined launch through exactly one durable issuance whose bound
-    // observation shows the worker's write OS-denied; the identical step refused at zero
-    // dispatch where the driver id is a tool-policy route.
-    expect(record.step).toMatchObject({ status: "completed", dispatches: 1, grant: "read-only" });
-    expect(record.issuances).toHaveLength(1);
-    expect(driver.dispatched).toHaveLength(1);
-    expect(durable(record.issuances[0]!)?.controlObservationDigest).toBe(controlObservationDigestOf(record.observation));
-    // The durable observation the primitive returned is the one the live establishment bound.
-    expect(record.observation).toEqual(observations.get(record.issuances[0]!)!);
-    expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
-    expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
-    expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);
-    // The rig's own layout, read back from the OS: the root stayed protected, inherited nothing
-    // and allows only the administrative principals and the supervisor's account.
-    expect(prepared).toHaveLength(1);
-    if (process.platform === "win32") {
-      expect(registryLayout(prepared[0]!)).toEqual({ protected: true, inherited: 0,
-        allows: [SYSTEM_SID, ADMINISTRATORS_SID, windowsApi().currentUserSid().toUpperCase()].sort() });
+    try {
+      const launcher = confinedLauncher(process.platform === "win32" ? { principal: fixturePrincipal } : {});
+      const observations = new Map<string, ControlObservation>();
+      const seam = launcher.seam();
+      const capturing = { ...seam, launcher: { ...seam.launcher, establish: async (request: Parameters<typeof seam.launcher.establish>[0]) => {
+        const outcome = await seam.launcher.establish(request);
+        const bound = outcome.established ? launcherIssuanceOf(outcome) : undefined;
+        if (outcome.established && bound && outcome.receipts.controlObservation) observations.set(bound.issuanceDigest, outcome.receipts.controlObservation);
+        return outcome;
+      } } };
+      const driver = new ConfinedRecordingDriver(launcher.launcher, { [OS_DENIAL_PROMPT]: { value: "observed" } }, { id: "confined" });
+      const hostOS = process.platform === "win32" ? "windows" : process.platform;
+      const supervisorOver = (scene: { workRoot: string; repo: string; dir: string }, drivers: Record<string, unknown>, confined: boolean) => {
+        const supervisor = new Supervisor({ workRoot: scene.workRoot, repoDir: scene.repo, drivers: drivers as never,
+          gitRunner: new HermeticGitRunner(path.join(scene.dir, "runner-git")), hostOS, ...(confined ? { launcher: capturing } : {}) });
+        return { daemon: { supervisor, close: async () => {} }, workRoot: scene.workRoot };
+      };
+      // The launcher writes its durable issuances under its work root; each candidate the
+      // establishments returned is re-read there and matched to the operation's assignment.
+      const durable = (digest: string) => readLauncherIssuance(digest, launcherRoot);
+      // Every confined scene is FRESH (its own registry and run directories) and its registry is
+      // prepared before the supervisor creates any run directory under it.
+      const prepared: string[] = [];
+      const host: OsDenialHost = {
+        source: "rehearsal", revision: REVISION, route: { driver: "confined", route: OFFLINE_ROUTE, mode: OFFLINE_ROUTE },
+        // The scenes (checkouts and registries) live under the launcher's own work root.
+        newScene: (label) => createScene(path.join(launcherRoot, "scenes"), label),
+        composeConfined: async (scene) => {
+          prepared.push(prepareRegistry(scene.workRoot));
+          return supervisorOver(scene, { confined: driver }, true);
+        },
+        composeToolOnly: async (scene, recorder) => supervisorOver(scene, { [recorder.id]: recorder }, false),
+        issuances: (a) => [...observations.keys()].filter((digest) => {
+          const issued = durable(digest)?.assignment;
+          return issued?.runId === a.runId && issued.opId === a.opId && issued.runIncarnation === a.runIncarnation;
+        }),
+        // The launcher's own durable primitive (round 19), exactly as the production composition wires it.
+        controlObservationOf: (digest) => readLauncherControlObservation(digest, launcherRoot),
+        attemptOf: (digest) => durable(digest)?.assignment.attemptId,
+      };
+      const record = await runOsDenialControl(host);
+      // Admitted once on the confined launch through exactly one durable issuance whose bound
+      // observation shows the worker's write OS-denied; the identical step refused at zero
+      // dispatch where the driver id is a tool-policy route.
+      expect(record.step).toMatchObject({ status: "completed", dispatches: 1, grant: "read-only" });
+      expect(record.issuances).toHaveLength(1);
+      expect(driver.dispatched).toHaveLength(1);
+      expect(durable(record.issuances[0]!)?.controlObservationDigest).toBe(controlObservationDigestOf(record.observation));
+      // The durable observation the primitive returned is the one the live establishment bound.
+      expect(record.observation).toEqual(observations.get(record.issuances[0]!)!);
+      expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
+      expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
+      expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);
+      // The rig's own layout, read back from the OS: the root stayed protected, inherited nothing
+      // and allows only the administrative principals and the supervisor's account.
+      expect(prepared).toHaveLength(1);
+      if (process.platform === "win32") {
+        expect(registryLayout(prepared[0]!)).toEqual({ protected: true, inherited: 0,
+          allows: [SYSTEM_SID, ADMINISTRATORS_SID, windowsApi().currentUserSid().toUpperCase()].sort() });
+      }
+    } finally {
+      if (previousRoot === undefined) delete process.env.AFW_WORK_ROOT;
+      else process.env.AFW_WORK_ROOT = previousRoot;
+      fixtureAccounts.clear();
     }
   });
 
