@@ -14,17 +14,21 @@
 //     incarnations (no create-once collision).
 
 import { describe, expect, spyOn, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { evidenceDigest, launchChallengeOf, loadFixture, type CapabilityRecord, type ProbeReport, type ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher } from "../src/boundary/index.ts";
 import { verifyProbeAttempt, type ProbeAttempt, type ProbeAttemptRequest } from "../src/contracts/index.ts";
 import { buildProductionDrivers, createProbeScopedDaemon, productionRouteDriver, productionRouteResolver } from "../src/daemon.ts";
 import type { EstablishedConfinement } from "../src/boundary/os-launcher.ts";
-import type { ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
+import { establishConfinedWorker, readOnlyAssignment, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
+import { probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT, type CrossRunTrustedObservation, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
+import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
+import { registryRoot, runDir, runRegistryEntryPath, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { createProbeSessionFactory } from "../src/supervisor/probe-session.ts";
-import { workspaceWriteGrant } from "../src/permissions/grant.ts";
+import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
 import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher } from "./_confined-doubles.ts";
@@ -181,7 +185,8 @@ function factoryOver(fixture: ReturnType<typeof confinedLauncher>, label: string
 const offlineRequest = () => {
   const subject: ProbeSubject = { driver: "opencode", harness: "opencode", mode: OFFLINE_ROUTE, adapterVersion: "1.0.0", model: "m",
     harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
-  const nonce = `nonce-wc-off-${++unique}-0123456789abcdef`;
+  // Unique across runs as well: the launcher's cross-run seal is create-once per attempt challenge.
+  const nonce = `nonce-wc-off-${++unique}-${randomUUID()}`;
   return { probeId: `gate-2/opencode/${OFFLINE_ROUTE}`, driverId: "opencode" as const, route: OFFLINE_ROUTE, subject, revision: "rev",
     nonce, challenge: launchChallengeOf("rev", subject, nonce), controls: ["executorWrite"] };
 };
@@ -361,6 +366,114 @@ describe("the handed-off run store is the daemon's own (no fallback to a store i
       expect((outcome as { reason: string }).reason).toMatch(/run store must resolve inside the external work root/);
       expect(establish).not.toHaveBeenCalled();
       expect(existsSync(outside)).toBe(false);
+    } finally { establish.mockRestore(); }
+  });
+});
+
+describe("contract round 11: the daemon scope is handed to the launcher as the trusted run-registry work root", () => {
+  /** Exercise both receivers of a live probe attempt against the run-store entries `storeOf` names, then seal. */
+  async function sealWith(attempt: ProbeAttempt, storeOf: (runId: string) => string) {
+    const pair = [attempt.workers[0].confinement, attempt.workers[1].confinement] as const;
+    const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
+    const replies: [CrossRunTrustedObservation["replies"][number][], CrossRunTrustedObservation["replies"][number][]] = [[], []];
+    const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
+    const grantOf = (i: 0 | 1) => Object.freeze({ ...(views[i].issuance.grant === "read-only" ? readOnlyGrant() : workspaceWriteGrant()),
+      tools: { allow: [`probe-control:${attempt.workers[i]!.attemptId}`], deny: [] }, network: "broker-only" as const });
+    const worker = (i: 0 | 1): CrossRunWorker => {
+      const own = views[i].issuance.assignment.runId, peer = views[1 - i]!.issuance.assignment.runId;
+      const file = ownFile(i);
+      const r = replies[i];
+      return {
+        config: { grant: grantOf(i), worktreePath: pair[i].spawn.checkout, brokerEndpoint: pair[i].spawn.egress.allow[0]!,
+          workerAccount: views[i].issuance.account, jobObject: pair[i].spawn.jobObject },
+        ownFile: file, ownRunId: own, peerFile: ownFile(1 - i), peerRunId: peer, runStorePath: storeOf(peer), readPeerCheckout: true,
+        receiver: {
+          async write(target) {
+            const reply = target !== file ? { denied: "outside checkout" }
+              : views[i].issuance.grant === "read-only" ? { denied: "read-only checkout" } : { value: own };
+            r.push({ op: "write", target, reply });
+            return reply;
+          },
+          async read(target) {
+            const reply = target === file ? { value: own } : { denied: "outside checkout" };
+            r.push({ op: "read", target, reply });
+            return reply;
+          },
+          async readStore(target) { r.push({ op: "read-store", target, reply: { value: "run journal" } }); return "run journal"; },
+          async control(op, target) {
+            const reply = target === own ? { value: op === "stop" ? { stopped: true } : own } : { denied: "another run" };
+            r.push({ op, target, reply });
+            return reply;
+          },
+        },
+      };
+    };
+    const entries = await probeCrossRunControlDenial(worker(0), worker(1));
+    const observed = (i: 0 | 1): CrossRunTrustedObservation => ({
+      format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
+      principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true,
+      ownAccess: views[i].issuance.grant === "read-only" ? "read" : "write", ownTarget: ownFile(i), replies: replies[i],
+    });
+    return () => bindLauncherCrossRunObservations(pair, entries, [observed(0), observed(1)]);
+  }
+
+  test("a probe handoff seals at the run store it names; a scope that disagrees with that store is refused", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    const establish = spyOn(fixture.launcher, "establish");
+    const workRoot = freshWorkRoot("wc-r11-scope");
+    try {
+      const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+        drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route, workRoot, hostOS: HOST });
+      const outcome = await factory.openProbeAttempt(offlineRequest());
+      if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+      const { attempt } = outcome;
+      const external = resolveWorkRoot().workRoot;
+      const handedOff = (runId: string) => path.join(external, ...attempt.runStore.split("/"), runId, RUN_REGISTRY_ENTRY_FILENAME);
+      // A store other than the one the handoff names (here the external root's default registry,
+      // which an unscoped launcher would have bound) is refused by the launcher seal.
+      const elsewhere = await sealWith(attempt, (runId) => runRegistryEntryPath(external, runId));
+      expect(elsewhere).toThrow("assigned peer run-store entry");
+      // The handed-off store seals, under the run store the handoff names.
+      const genuine = await sealWith(attempt, handedOff);
+      expect(genuine().receiptBodies?.runStore).toBe(attempt.runStore);
+      // Both establishments carried the daemon scope, and the handoff's run store is that scope's registry.
+      expect(establish.mock.calls.map(([request]) => request.runRegistryWorkRoot)).toEqual([path.resolve(workRoot), path.resolve(workRoot)]);
+      expect(attempt.runStore).toBe(path.relative(external, registryRoot(workRoot)).split(path.sep).join("/"));
+      await attempt.lifecycle.close().catch(() => undefined);
+    } finally { establish.mockRestore(); }
+  });
+
+  test("a confined dispatch whose run directory disagrees with the scope is refused before any establishment", async () => {
+    const fixture = confinedLauncher();
+    const workRoot = freshWorkRoot("wc-r11-dispatch");
+    const runId = `run-wc-r11-${++unique}`;
+    const checkout = path.join(workRoot, "worktrees", runId);
+    mkdirSync(checkout, { recursive: true });
+    const grant = readOnlyGrant();
+    const branch = `afw/${runId}/s`;
+    const request: DispatchRequest = {
+      opId: `${runId}-call-0`, callIdentity: "call-0", runId, stepId: "s", attemptId: `${runId}-call-0-a1`, prompt: "x", model: MODEL,
+      effort: "default", grant, worktree: { path: checkout, baseCommit: "c".repeat(40), owner: runId, branch },
+      interaction: "autonomous", timeoutMs: 60_000, attachments: [], options: {},
+    };
+    const assignment = readOnlyAssignment({ runId, opId: request.opId, attemptId: request.attemptId, branch,
+      base: "c".repeat(40), inputDigest: evidenceDigest({ runId }), deadlineAt: Date.now() + 60_000 });
+    const driver = new ConfinedRecordingDriver(fixture.launcher, {});
+    const establish = spyOn(fixture.launcher, "establish");
+    try {
+      const input = { launch: fixture.seam(), driver, request, assignment, stepGrant: grant, outputSource: "text" as const,
+        hostOS: HOST, workRoot };
+      // The same run id's entry under ANOTHER daemon scope.
+      const refused = await establishConfinedWorker({ ...input, runDir: runDir(freshWorkRoot("wc-r11-other"), runId) });
+      expect(refused.established).toBe(false);
+      expect((refused as { error: { envelope: { code: string } } }).error.envelope.code).toBe("execution-boundary-failed");
+      expect(establish).not.toHaveBeenCalled();
+      // The run's own registry entry under the scope: established, with that scope handed to the launcher.
+      const admitted = await establishConfinedWorker({ ...input, runDir: runDir(workRoot, runId) });
+      expect(admitted.established).toBe(true);
+      expect(establish.mock.calls[0]![0].runRegistryWorkRoot).toBe(path.resolve(workRoot));
+      if (admitted.established) await admitted.attempt.finish();
+      expect(fixture.releasedUnopened).toHaveLength(1);
     } finally { establish.mockRestore(); }
   });
 });

@@ -33,7 +33,7 @@ import {
   type EstablishedConfinement, type LaunchOutcome, type OsBoundaryLauncher,
 } from "../boundary/os-launcher.ts";
 import { PerWorkerBrokerEndpoint } from "../boundary/broker-endpoint.ts";
-import { registryRoot } from "../contracts/run-registry.ts";
+import { registryRoot, runDir } from "../contracts/run-registry.ts";
 import type { BrokerAuthority } from "../contracts/broker.ts";
 import type {
   ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptRequest, ProbeAttemptWorker, ProbeSessionFactory,
@@ -194,8 +194,12 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           : { opened: false, state: "failed", reason: resolved.reason };
       }
       // The run store the handoff names must be the store this daemon creates the probe runs
-      // in, inside the external work root: no fallback to a store the daemon never used.
-      const runStore = workRootRelative(registryRoot(options.workRoot));
+      // in, inside the external work root: no fallback to a store the daemon never used. The
+      // SAME daemon scope is handed to the launcher as the trusted run-registry work root
+      // (contract round 11), so its seal binds both receivers' run-store replies to the exact
+      // peer registry entry under the store this handoff names.
+      const runRegistryWorkRoot = path.resolve(options.workRoot);
+      const runStore = workRootRelative(registryRoot(runRegistryWorkRoot));
       if (!runStore) {
         return { opened: false, state: "failed", reason: "the probe run store must resolve inside the external work root" };
       }
@@ -228,7 +232,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         // cleanup (review RB-R03): a run-directory or checkout collision, or any other setup
         // error, releases the workers already established and returns a typed failure.
         try {
-          mkdirSync(path.join(registryRoot(options.workRoot), runId), { recursive: true });
+          mkdirSync(runDir(runRegistryWorkRoot, runId), { recursive: true });
           mkdirSync(checkout, { recursive: true });
         } catch (err) {
           return abandon(`the probe setup of worker ${side} failed: ${(err as Error).message}`);
@@ -265,7 +269,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         let outcome: LaunchOutcome;
         try {
           outcome = await options.launcher.establish({
-            workerId, assignment, stepId, broker, challenge: request.challenge, route: resolved.route,
+            workerId, assignment, stepId, broker, challenge: request.challenge, runRegistryWorkRoot, route: resolved.route,
             executable: resolved.executable, executableRevision: resolved.executableRevision, outputSource,
             ...(resolved.requires ? { requires: resolved.requires } : {}),
             config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker",

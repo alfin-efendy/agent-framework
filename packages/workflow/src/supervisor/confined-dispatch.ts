@@ -39,7 +39,7 @@ import type {
   BrokerAuthority, BrokeredCallbackKind, BrokeredMount, BrokeredToolDescriptor, McpBrokerTransport,
 } from "../contracts/broker.ts";
 import { readOnlyLaunchAssignment, type OperationAssignment, type WriterFenceSource } from "../contracts/commit-service.ts";
-import { registryRoot } from "../contracts/run-registry.ts";
+import { registryRoot, runDir } from "../contracts/run-registry.ts";
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import {
   NON_WINDOWS_BACKEND_PREREQUISITE, observeIssuedFence,
@@ -461,6 +461,18 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
       "grant the required tool to the step, or select a route that does not require it",
       { route: resolved.route, driver: driver.id, fallback, tools: missingTools }) };
   }
+  // The run's directory must be its registry entry under the dispatch's daemon scope: the
+  // same scope is handed to the launcher as the trusted run-registry work root (contract
+  // round 11), so a run directory that disagrees with it is refused before any broker or
+  // worker exists — the launcher never binds a registry the run does not use.
+  const runRegistryWorkRoot = path.resolve(input.workRoot);
+  let registryEntry: string | undefined;
+  try { registryEntry = runDir(runRegistryWorkRoot, request.runId); } catch { registryEntry = undefined; }
+  if (!registryEntry || path.resolve(input.runDir) !== path.resolve(registryEntry)) {
+    return { established: false, error: refusal("execution-boundary-failed",
+      `the run directory of ${request.runId} is not its registry entry under the dispatch work root`,
+      "dispatch a confined worker only from the run's own registry entry", { state: "failed", driver: driver.id }) };
+  }
   const workerId = workerIdOf(request.attemptId);
   const owner: BrokerAuthority = {
     workerId, runId: request.runId, stepId: request.stepId, attemptId: request.attemptId, grant: stepGrant,
@@ -485,7 +497,7 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
         grant: stepGrant, worktreePath: path.resolve(request.worktree.path), brokerEndpoint: broker.endpoint,
         workerAccount: "afw-worker", jobObject: "afw-job-" + workerId,
       },
-      assignment, stepId: request.stepId, broker, route: resolved.route,
+      assignment, stepId: request.stepId, broker, runRegistryWorkRoot, route: resolved.route,
       executable: resolved.executable, executableRevision: resolved.executableRevision, outputSource: input.outputSource,
       ...(resolved.requires ? { requires: resolved.requires } : {}),
     });
