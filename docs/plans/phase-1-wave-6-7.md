@@ -365,7 +365,50 @@ this section and a later section follows this section and raises the conflict.
    bodies of the two reads it vouches for, the launcher sealed receiver evidence that recorded both a
    denial and a successful read of the same target by the same worker, and the broad confinement record
    type still admitted an OS-only mechanism without its attempt nonce — contract round 13, which also
-   takes the Anthropic cross-check's findings on round 12 when they land.
+   takes the Anthropic cross-check's findings on round 12 when they land. That cross-check confirmed
+   every round-12 closure and found that the real launcher sealed cross-run observations which also
+   recorded the denied access succeeding, that the git-admin seal held exactly one create trial per
+   worker so the "objects, refs or configuration" denial rested on a single file creation, that an
+   inherited configuration could remove the framework's own components from the expected set, and that
+   the common directory was read at sealing from the worker's own writable repository pointer. Contract
+   round 13 closed both lists in one pass: all four entry points verify both launcher-ordered receipt
+   sets — action, outcome, principal and exact target bound to the receipt-body digest, which also
+   covers the run-store root — before any mechanism verifier; each denied operation has exactly one
+   measured reply, the authorized registry read comes from the issued owner and its bytes are read
+   independently by the launcher, and no successful read or write anywhere under the peer checkout or
+   peer run directory seals in any spelling; the confinement record is a mechanism-discriminated union
+   with runtime guards; the git-admin seal carries the complete trial set — ref-create, object-create,
+   config-write, head-write and hook-create, each with its content digest and a separate positive
+   control with before and after digests, all paths work-root-relative; admission refuses an inherited
+   exclusion of a framework component (W6-OSB-B refuses it at profile creation as well); and the launcher
+   resolves the git common directory before bootstrap and binds it into the issuance. W7-GATE adapted
+   its synthetic world; W6-WIRE-C gave every real-git test in its suites an explicit timeout after the
+   orchestrator's CI-identical tier-1 run showed two of them exceeding the default budget on Windows;
+   W6-OSB-B folds its framework-component refusal into the observer's adaptation to the trial set — the
+   observer now measures all six git-admin trials against the issued common directory, each with its own
+   positive control, and the cross-run registry controls (the owner's read of its own entry, the denied
+   write to the peer's) — and W6-X adapts its fixtures; the third pair of independent checks runs on
+   round 13 — with one gap recorded honestly: the OpenAI re-review of round 13 was stopped twice mid-run
+   by that provider's content classifier on an unchanged, neutrally worded brief, so round 13 carries
+   only the Anthropic cross-check as its independent verdict plus the two families' earlier negative
+   suites re-run by the fixing pass; the brief is not reworded to avoid the classifier without the
+   operator's explicit decision. The Anthropic cross-check of round 13 confirmed every closure it named
+   — receipt sets, the discriminated record, the trial set, the common directory, the mandatory
+   components, the prior negatives, the fail-closed legs — and found one residual of the contradictory-
+   evidence finding: the launcher's check for a success under the peer checkout compared paths
+   lexically with a realpath fallback taken at sealing, so the same file spelled through a device prefix,
+   an administrative share, a trailing dot or a junction removed before sealing was still sealed and
+   finalized; with it, two minors — positive-control targets compared as case-sensitive strings, and no
+   launcher-owned baseline for the configuration and HEAD trials. Contract round 14 takes them with the
+   access gap below. The observer's work surfaced a completeness gap, not a soundness one: round 13
+   requires the
+   issued owner to read its own registry entry, but the shipped applier denies every worker all access to
+   the whole run store, so on a provisioned runner the OS-only cross-run leg fails closed and can never
+   pass; and when the daemon's registry scope lies outside the launcher's work root the applier's deny
+   does not cover it at all. Both go to contract round 14 (the issued descriptor carries the worker's own
+   run directory; the expected rights include a read grant on exactly that directory with the registry
+   root still denied; the deny covers the daemon's registry scope wherever it lies) with the applier
+   change owned by W6-OSB-B behind that shape.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
