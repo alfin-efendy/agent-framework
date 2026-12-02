@@ -14,11 +14,13 @@
 // end to end offline.
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { dlopen } from "bun:ffi";
 import * as path from "node:path";
 import { evidenceDigest, ownerRunStoreGrantDigest } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
-import { installConfinedChildCreator } from "../src/boundary/os-launcher.ts";
+import { controlFileIdentityFromHandle, installConfinedChildCreator, type ControlFileIdentity } from "../src/boundary/os-launcher.ts";
+import { RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import {
   bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   type TrustedBootstrapObservation, type TrustedStageObservation,
@@ -141,9 +143,10 @@ export function confinedLauncher(options: {
 } = {}): ConfinedLauncherFixture {
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
   const leaseRoot = mkdtempSync(path.join(resolveWorkRoot().workRoot, "suites", "confined-lease-"));
+  const resolvePrincipal = (account: string) => (options.principal ?? ((a: string) => a.toLowerCase()))(account);
   class FixturePool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
-    protected override resolvePrincipal(account: string) { return (options.principal ?? ((a: string) => a.toLowerCase()))(account); }
+    protected override resolvePrincipal(account: string) { return resolvePrincipal(account); }
   }
   const accounts = Array.from({ length: options.accounts ?? 4 }, (_, i) => `afw-cd-${tag}-${i}`);
   const created = new Map<string, EffectiveLaunchDescriptor>();
@@ -194,6 +197,33 @@ export function confinedLauncher(options: {
     },
     async bootstrap(descriptor) { applier.applyBeforeLaunch(descriptor); return idle(); },
     async finishBootstrap() { return true; },
+    // The independent effective run-store access observer (contract round 15). It measures the
+    // envelope THIS fixture's applier holds on the live lease, under the lease's token principal
+    // (the pool's own account-to-principal resolution, never the descriptor's claim), over the
+    // exact paths the launcher supplies; an unidentified path or an idle lease is no measurement.
+    measureRunStoreAccess(descriptor, paths) {
+      const applied = applier.appliedTo(descriptor)?.runStoreRights;
+      const ownerDirectory = path.resolve(resolveWorkRoot().workRoot, descriptor.runDirectory);
+      if (!applied || paths.registryRoot !== descriptor.registryDirectory || paths.ownerDirectory !== ownerDirectory ||
+          paths.ownerEntry !== path.join(ownerDirectory, RUN_REGISTRY_ENTRY_FILENAME) ||
+          (paths.peerDirectory !== undefined && (path.dirname(paths.peerDirectory) !== paths.registryRoot || paths.peerDirectory === ownerDirectory))) {
+        return undefined;
+      }
+      // Every peer run directory under the registry root is inspected; with none present the
+      // observer inspects a supervisor-owned sibling that inherits the registry's deny.
+      let listed;
+      try { listed = readdirSync(paths.registryRoot, { withFileTypes: true }); } catch { return undefined; /* the OS query failed */ }
+      const peers = new Set(listed.filter((entry) => entry.isDirectory() && path.join(paths.registryRoot, entry.name) !== ownerDirectory)
+        .map((entry) => path.join(paths.registryRoot, entry.name)));
+      if (paths.peerDirectory !== undefined) peers.add(paths.peerDirectory);
+      const ownerReadOnly = applied.ownerRead.directory === descriptor.runDirectory && applied.ownerRead.access === "read-only";
+      return {
+        principal: resolvePrincipal(descriptor.account), ownerGrantPrincipal: applied.principal,
+        subtreeDeny: applied.registryDeny === "subtree", rootAccess: applied.rootAccess === "none" ? "none" : "read",
+        peerAccess: applied.peerAccess === "none" ? "none" : "read", peersChecked: Math.max(peers.size, 1),
+        ownerDirectoryAccess: ownerReadOnly ? "read-only" : "write", ownerEntryWrite: ownerReadOnly ? "denied" : "allowed",
+      };
+    },
     releaseUnopened(descriptor) {
       if (options.unopenedCleanupFails) return false;
       applier.revokeAfterRelease(descriptor);
@@ -336,4 +366,63 @@ export async function liveParent(supervisor: ParentHost, held: ReturnType<typeof
   const credential = supervisor.childCredentialOf(runId);
   if (!credential) throw new Error("the live parent minted no child credential");
   return { runId, credential, finish: async () => { held.release(); return completion; } };
+}
+
+let kernel32: ReturnType<typeof kernel32Api> | undefined;
+function kernel32Api() {
+  return dlopen("kernel32.dll", {
+    CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "u64" },
+    ReadFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    SetEndOfFile: { args: ["u64"], returns: "i32" },
+    CloseHandle: { args: ["u64"], returns: "i32" },
+  }).symbols;
+}
+
+/**
+ * A receiver's access to a local control file the way a native receiver performs it (contract
+ * round 15): it holds the parent directory open, opens the file, reads or writes its bytes
+ * THROUGH that open file, and measures the identity from the still-open file handle (a Windows
+ * HANDLE or a Linux file descriptor) and the held parent with the launcher's
+ * `controlFileIdentityFromHandle` before closing both.
+ */
+export function accessControlFile(target: string, write?: string): { readonly value: string } & ControlFileIdentity {
+  if (process.platform === "win32") {
+    const api = kernel32 ??= kernel32Api();
+    const wide = (value: string) => Buffer.from(value + "\0", "utf16le");
+    const invalid = 0xffffffffffffffffn;
+    // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+    const parent = api.CreateFileW(wide(path.dirname(target)), 0x1 | 0x80, 7, null, 3, 0x02000000, null);
+    if (parent === invalid) throw new Error("the receiver could not open the control file's parent directory");
+    try {
+      // GENERIC_READ (| GENERIC_WRITE), share read/write/delete, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+      const file = api.CreateFileW(wide(target), 0x80000000 | (write === undefined ? 0 : 0x40000000), 7, null, 3, 0x80, null);
+      if (file === invalid) throw new Error("the receiver could not open the control file");
+      try {
+        const count = Buffer.alloc(4);
+        let value: string;
+        if (write !== undefined) {
+          const bytes = Buffer.from(write, "utf8");
+          if (!api.WriteFile(file, bytes, bytes.length, count, null) || count.readUInt32LE(0) !== bytes.length || !api.SetEndOfFile(file)) {
+            throw new Error("the receiver could not write the control file");
+          }
+          value = write;
+        } else {
+          const bytes = Buffer.alloc(64 * 1024);
+          if (!api.ReadFile(file, bytes, bytes.length, count, null)) throw new Error("the receiver could not read the control file");
+          value = bytes.subarray(0, count.readUInt32LE(0)).toString("utf8");
+        }
+        return { value, ...controlFileIdentityFromHandle(file, parent) };
+      } finally { api.CloseHandle(file); }
+    } finally { api.CloseHandle(parent); }
+  }
+  const parent = openSync(path.dirname(target), constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+  try {
+    const file = openSync(target, (write === undefined ? constants.O_RDONLY : constants.O_RDWR | constants.O_TRUNC) | (constants.O_NOFOLLOW ?? 0));
+    try {
+      if (write !== undefined) writeSync(file, write);
+      const value = write ?? readFileSync(file, "utf8");
+      return { value, ...controlFileIdentityFromHandle(file, parent) };
+    } finally { closeSync(file); }
+  } finally { closeSync(parent); }
 }

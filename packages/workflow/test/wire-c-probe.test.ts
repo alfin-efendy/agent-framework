@@ -21,7 +21,7 @@ import { evidenceDigest, launchChallengeOf, loadFixture, type CapabilityRecord, 
 import { OsBoundaryLauncher } from "../src/boundary/index.ts";
 import { verifyProbeAttempt, type ProbeAttempt, type ProbeAttemptRequest } from "../src/contracts/index.ts";
 import { buildProductionDrivers, createProbeScopedDaemon, productionRouteDriver, productionRouteResolver } from "../src/daemon.ts";
-import { controlDirectoryIdentity, type EstablishedConfinement, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply } from "../src/boundary/os-launcher.ts";
+import type { EstablishedConfinement, LauncherCrossRunObservation, LauncherCrossRunObservedReply } from "../src/boundary/os-launcher.ts";
 import { establishConfinedWorker, readOnlyAssignment, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
 import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
 import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
@@ -31,7 +31,7 @@ import { createProbeSessionFactory } from "../src/supervisor/probe-session.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
-import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher } from "./_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_ROUTE, accessControlFile, confinedLauncher } from "./_confined-doubles.ts";
 import { Supervisor, type DispatchRequest, type Grant } from "../src/index.ts";
 
 const HOST = process.platform === "win32" ? "windows" : "linux";
@@ -391,8 +391,8 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
     // privileged observer with the worker's run id (what a read-only worker measures).
     const ownFile = (i: number) => path.join(resolveWorkRoot().workRoot, pair[i]!.spawn.crossRunControlFile);
     for (const i of [0, 1] as const) writeFileSync(ownFile(i), views[i].issuance.assignment.runId);
-    // A successful path access carries the identity of the accessed path's parent, measured at observation time.
-    const parentOf = (target: string) => controlDirectoryIdentity(path.dirname(target));
+    // A successful path access carries the identities measured from the receiver's open file
+    // and its held parent directory (contract round 15), never from a path lookup.
     const grantOf = (i: 0 | 1) => Object.freeze({ ...(views[i].issuance.grant === "read-only" ? readOnlyGrant() : workspaceWriteGrant()),
       tools: { allow: [`probe-control:${attempt.workers[i]!.attemptId}`], deny: [] }, network: "broker-only" as const });
     const worker = (i: 0 | 1): CrossRunWorker => {
@@ -410,9 +410,9 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
               r.push({ op: "write", target, reply });
               return reply;
             }
-            writeFileSync(target, data);
-            const reply = { value: data };
-            r.push({ op: "write", target, reply, parentIdentity: parentOf(target) });
+            const { value, ...identity } = accessControlFile(target, data);
+            const reply = { value };
+            r.push({ op: "write", target, reply, ...identity });
             return reply;
           },
           async read(target) {
@@ -421,8 +421,9 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
               r.push({ op: "read", target, reply });
               return reply;
             }
-            const reply = { value: readFileSync(target, "utf8") };
-            r.push({ op: "read", target, reply, parentIdentity: parentOf(target) });
+            const { value, ...identity } = accessControlFile(target);
+            const reply = { value };
+            r.push({ op: "read", target, reply, ...identity });
             return reply;
           },
           // The observer's privileged read measures the entry's exact bytes (contract round 12).
@@ -505,8 +506,11 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
       expect(refused.established).toBe(false);
       expect((refused as { error: { envelope: { code: string } } }).error.envelope.code).toBe("execution-boundary-failed");
       expect(establish).not.toHaveBeenCalled();
-      // The run's own registry entry under the scope: established, with that scope handed to the launcher.
+      // The run's own registry entry under the scope (created before dispatch, as the supervisor
+      // does): established, with that scope handed to the launcher.
+      mkdirSync(runDir(workRoot, runId), { recursive: true });
       const admitted = await establishConfinedWorker({ ...input, runDir: runDir(workRoot, runId) });
+      if (!admitted.established) throw new Error(admitted.error.envelope.message);
       expect(admitted.established).toBe(true);
       expect(establish.mock.calls[0]![0].runRegistryWorkRoot).toBe(path.resolve(workRoot));
       if (admitted.established) await admitted.attempt.finish();
