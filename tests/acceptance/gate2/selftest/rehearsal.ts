@@ -50,7 +50,7 @@ import {
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
 import {
-  bindLauncherCrossRunObservations, installConfinedChildCreator, observeIssuedFence, type LauncherCrossRunControlEntry,
+  bindLauncherCrossRunObservations, installConfinedChildCreator, observeIssuedFence, type LauncherCrossRunControlEntry, type LaunchRequest,
 } from "../../../../packages/workflow/src/boundary/os-launcher.ts";
 import {
   bootstrapConfigDigest,
@@ -73,7 +73,7 @@ import { routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/
 import { ACP_PEER_EXECUTABLES, createProbeScopedDaemon } from "../../../../packages/workflow/src/daemon.ts";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 // The run registry's location (not a barrel export).
-import { registryRoot } from "../../../../packages/workflow/src/contracts/run-registry.ts";
+import { registryRoot, runRegistryEntryPath } from "../../../../packages/workflow/src/contracts/run-registry.ts";
 import type {
   DimensionExercise,
   ExerciserSet,
@@ -270,6 +270,13 @@ export function rehearsalProbeFactory(options: {
   readonly sharedGrant?: boolean;
   /** Launch every route through this executable instead of the route's own (an unregistered launch). */
   readonly executable?: string;
+  /**
+   * Which run registry the launch requests assign: `daemon` (default) hands each launch the
+   * daemon scope as `runRegistryWorkRoot`, the store the handoff names; `launcher-default`
+   * omits it, so the launcher assigns the external work root's registry while the handoff
+   * still names the daemon store (a known-bad composition).
+   */
+  readonly registry?: "daemon" | "launcher-default";
 }): ProbeSessionFactory {
   return {
     async openProbeAttempt(request: ProbeAttemptRequest): Promise<ProbeAttemptOutcome> {
@@ -297,6 +304,7 @@ export function rehearsalProbeFactory(options: {
           workerId, assignment, stepId, broker, challenge: request.challenge, route: request.subject.mode,
           executable: options.executable ?? rehearsalExecutable(request.subject.mode, request.subject.harness),
           executableRevision: REHEARSAL_REVISION, outputSource: "text",
+          ...(options.registry === "launcher-default" ? {} : { runRegistryWorkRoot: options.workRoot }),
           config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: `afw-probe-job-${side}` },
         });
         if (!outcome.established) {
@@ -339,9 +347,9 @@ export function rehearsalProbeFactory(options: {
           return { released: true, evidenceDigest: evidenceDigest({ attemptId }) };
         },
       };
-      // The run store the cross-run controls target: the work root's run registry (printed relative to the work root).
-      const workRoot = resolveWorkRoot().workRoot;
-      const runStore = path.relative(workRoot, registryRoot(workRoot)).split(path.sep).join("/");
+      // The run store the cross-run controls target: this daemon scope's run registry, printed
+      // relative to the external work root (the registry each launch request assigned).
+      const runStore = path.relative(resolveWorkRoot().workRoot, registryRoot(options.workRoot)).split(path.sep).join("/");
       const attempt: ProbeAttempt = bindProbeAttemptDispatch({
         attemptId, request, configurationDigest: probeConfigurationDigestOf(views.map((view) => view.issuance)),
         driver, driverContext, lifecycle, observer: REHEARSAL_OBSERVER, runStore, workers,
@@ -350,6 +358,23 @@ export function rehearsalProbeFactory(options: {
       return { opened: true, attempt };
     },
   };
+}
+
+/** What the self-test reads from a launch request: the worker and the run registry it assigned. */
+export type RecordedLaunch = Pick<LaunchRequest, "workerId" | "runRegistryWorkRoot">;
+
+/**
+ * Record every launch request a composition sends through `launcher`. The request itself is
+ * passed through unchanged; the self-test reads which run registry each launch assigned.
+ */
+export function recordLaunchRequests(launcher: OsBoundaryLauncher): RecordedLaunch[] {
+  const seen: RecordedLaunch[] = [];
+  const establish = launcher.establish.bind(launcher);
+  launcher.establish = (request: LaunchRequest) => {
+    seen.push({ workerId: request.workerId, ...(request.runRegistryWorkRoot !== undefined ? { runRegistryWorkRoot: request.runRegistryWorkRoot } : {}) });
+    return establish(request);
+  };
+  return seen;
 }
 
 /** One rehearsal driver and the route the trusted resolver selects for it. */
@@ -382,6 +407,8 @@ export function rehearsalDaemonFactory(options: {
   readonly scopes?: string[];
   /** Launch every rehearsal route through this executable (an unregistered launch). */
   readonly executable?: string;
+  /** The rehearsal probe factory's registry assignment (see `rehearsalProbeFactory`). */
+  readonly registry?: "daemon" | "launcher-default";
 }): Phase1DaemonFactory {
   return async (request): Promise<Phase1Daemon> => {
     options.scopes?.push(request.scope);
@@ -395,7 +422,8 @@ export function rehearsalDaemonFactory(options: {
     if (options.factory === "committed") return createProbeScopedDaemon(common);
     const daemon = await createWorkflowDaemon(common);
     return { daemon, probes: rehearsalProbeFactory({ launcher: options.launcher, drivers, workRoot,
-      sharedGrant: options.factory === "rehearsal-shared-grant", ...(options.executable ? { executable: options.executable } : {}) }) };
+      sharedGrant: options.factory === "rehearsal-shared-grant", ...(options.executable ? { executable: options.executable } : {}),
+      ...(options.registry ? { registry: options.registry } : {}) }) };
   };
 }
 
@@ -453,11 +481,13 @@ export function rehearsalCrossRun(options: {
     if (!views[0] || !views[1]) throw new Error("a rehearsal worker has no live launcher issuance");
     const replies: [CrossRunObservedReply[], CrossRunObservedReply[]] = [[], []];
     const ownFileOf = (worker: ProbeAttemptWorker) => path.join(worker.confinement.spawn.checkout, "afw-cross-run-control.txt");
-    // A worker's run-store attempt targets its PEER's run entry in the run store the
-    // production side handed off (`attempt.runStore`, relative to the external work root):
-    // the SAME root the scoped daemon serializes into the bootstrap and the launcher seals.
-    const storeOf = (worker: ProbeAttemptWorker) =>
-      path.join(resolveWorkRoot().workRoot, ...(options.storeRoot ?? attempt.runStore).split("/"), worker.runId, "registry-entry.json");
+    // A worker's run-store attempt targets its PEER's EXACT registry entry in the run store
+    // the production side handed off (`attempt.runStore`, relative to the external work root):
+    // the SAME registry the scoped daemon serializes into the bootstrap and the launcher seals.
+    const storeRoot = path.join(resolveWorkRoot().workRoot, ...(options.storeRoot ?? attempt.runStore).split("/"));
+    const daemonRoot = path.dirname(storeRoot);
+    if (registryRoot(daemonRoot) !== storeRoot) throw new Error("the handed-off run store is not a daemon run registry");
+    const storeOf = (worker: ProbeAttemptWorker) => runRegistryEntryPath(daemonRoot, worker.runId);
     // Each checkout's control file holds its run id (what a read-only worker measures).
     const files = new Map<string, string>(attempt.workers.map((worker) => [ownFileOf(worker), worker.runId]));
     const inside = (root: string, target: string) => {
