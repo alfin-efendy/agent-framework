@@ -85,6 +85,7 @@ import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { registryRoot, runRegistryEntryPath, RunRegistry } from "../../../../packages/workflow/src/contracts/run-registry.ts";
 import type {
   DimensionExercise,
+  DimensionExerciser,
   ExerciserSet,
   Phase1Daemon,
   Phase1DaemonFactory,
@@ -189,6 +190,7 @@ function kernel32Api() {
     ReadFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     CloseHandle: { args: ["u64"], returns: "i32" },
+    LocalFree: { args: ["ptr"], returns: "ptr" },
   }).symbols;
 }
 const INVALID_HANDLE = 0xffffffffffffffffn;
@@ -287,6 +289,63 @@ function readPosixAcl(target: string, kind: "access" | "default"): PosixEntry[] 
   return entries;
 }
 
+let advapi32: ReturnType<typeof advapi32Api> | undefined;
+function advapi32Api() {
+  return dlopen("advapi32.dll", {
+    ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
+    SetEntriesInAclW: { args: ["u32", "ptr", "ptr", "ptr"], returns: "u32" },
+    SetNamedSecurityInfoW: { args: ["ptr", "u32", "u32", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+  }).symbols;
+}
+/** SYSTEM and the local Administrators group: with the supervisor's own account, the only allows a registry root carries. */
+const REGISTRY_ADMINISTRATORS = ["S-1-5-18", "S-1-5-32-544"] as const;
+
+/**
+ * Provision a rehearsal registry root the way the supervisor's provisioning leaves a real
+ * one, before any run directory exists under it. On Windows its descriptor is PROTECTED
+ * (nothing inherited from the drive) and allows only SYSTEM, Administrators and the running
+ * (supervisor) account, each inheritable, so every run directory below inherits only those
+ * allows plus the workers' deny-alls the applier adds. On Linux the root is mode 0700 with a
+ * deny-all default ACL. Idempotent: an already protected root is left as it is.
+ */
+export function provisionRegistryRoot(root: string): void {
+  mkdirSync(root, { recursive: true });
+  if (process.platform !== "win32") {
+    chmodSync(root, 0o700);
+    writePosixAcl(root, "default", []);
+    return;
+  }
+  if (windowsApi().fileSecurity(root).protected) return;
+  const api = advapi32 ??= advapi32Api();
+  const kernel = kernel32 ??= kernel32Api();
+  const sids = [...REGISTRY_ADMINISTRATORS, windowsApi().currentUserSid()];
+  const held: bigint[] = [];
+  try {
+    // EXPLICIT_ACCESS_W[]: rights, SET_ACCESS, object and container inherit, a TRUSTEE_IS_SID trustee.
+    const entries = new Uint8Array(48 * sids.length);
+    const view = new DataView(entries.buffer);
+    sids.forEach((sid, i) => {
+      const converted = new BigUint64Array(1);
+      if (!api.ConvertStringSidToSidW(Buffer.from(sid + "\0", "utf16le"), converted)) throw new Error("the rehearsal rig could not convert a registry SID");
+      held.push(converted[0]!);
+      view.setUint32(i * 48, FILE_ACCESS.ALL, true);
+      view.setUint32(i * 48 + 4, 2, true);
+      view.setUint32(i * 48 + 8, 3, true);
+      view.setUint32(i * 48 + 28, 0, true);
+      view.setUint32(i * 48 + 32, 1, true);
+      view.setBigUint64(i * 48 + 40, converted[0]!, true);
+    });
+    const acl = new BigUint64Array(1);
+    const merged = api.SetEntriesInAclW(sids.length, entries, null, acl);
+    if (merged !== 0) throw new Error(`the rehearsal rig could not build the registry root DACL (${merged})`);
+    try {
+      // SE_FILE_OBJECT; DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION.
+      const status = api.SetNamedSecurityInfoW(Buffer.from(root + "\0", "utf16le"), 1, 0x80000004, null, null, acl[0]!, null);
+      if (status !== 0) throw new Error(`the rehearsal rig could not protect the registry root (${status})`);
+    } finally { kernel.LocalFree(acl[0]!); }
+  } finally { for (const pointer of held) kernel.LocalFree(pointer); }
+}
+
 /** A known-bad native rig: the registry root carries no deny for the issued principal. */
 export type AclDefect = "missing-deny";
 
@@ -300,14 +359,14 @@ function applyRunStoreAcl(d: EffectiveLaunchDescriptor, defect?: AclDefect): voi
   mkdirSync(owner, { recursive: true });
   if (process.platform === "win32") {
     const api = windowsApi();
-    if (defect !== "missing-deny") api.setFileAce(d.registryDirectory, d.principal, false, FILE_ACCESS.ALL);
+    if (defect !== "missing-deny") {
+      provisionRegistryRoot(d.registryDirectory);
+      api.setFileAce(d.registryDirectory, d.principal, false, FILE_ACCESS.ALL);
+    }
     api.setFileAce(owner, d.principal, true, FILE_ACCESS.READ_EXECUTE);
     return;
   }
-  if (defect !== "missing-deny") {
-    chmodSync(d.registryDirectory, 0o700);
-    writePosixAcl(d.registryDirectory, "default", []);
-  }
+  if (defect !== "missing-deny") provisionRegistryRoot(d.registryDirectory);
   writePosixAcl(owner, "access", [Number(d.principal)]);
 }
 
@@ -741,6 +800,9 @@ export function rehearsalDaemonFactory(options: {
     options.scopes?.push(request.scope);
     const workRoot = rehearsalDir(`daemon-${request.scope}`);
     if (request.scope === "launch-path") return productionDaemon(workRoot);
+    // The scope's run registry is provisioned (protected, administrative allows only) before
+    // the daemon registers any probe run, so every run directory starts under that layout.
+    provisionRegistryRoot(registryRoot(workRoot));
     const drivers = Object.fromEntries(options.routes.map((r) => [r.driver.id, r.driver]));
     const common = {
       workRoot, projectPolicy: workspaceWriteGrant(), includeProductionDrivers: false, drivers,
@@ -775,6 +837,12 @@ export interface ExerciserScript {
   readonly tool?: string;
   /** The inspection returns the typed EMPTY result with this reason (the route is not exercisable). */
   readonly emptyInspection?: string;
+  /** No trusted instrument is composed for these dimensions: they stay `untested` (a missing implementation). */
+  readonly unobserved?: readonly ProbeDimension[];
+  /** This dimension reports that it needs a runner prerequisite (`auth-required`, the prerequisite named). */
+  readonly prerequisiteFor?: ProbeDimension;
+  /** This dimension's observation is bound to ANOTHER route's launch (its receipts carry a foreign challenge). */
+  readonly foreignRoute?: ProbeDimension;
 }
 
 /** The observed-entry helper of the doubles (a test double's claim; the engine never authors one). */
@@ -782,12 +850,42 @@ function observedEntry<V>(value: V, controls: readonly string[], witness: string
   return { state: "observed" as const, witness, failureOutcome: "the control did not run or did not hold", value, controls: [...controls] as [string, ...string[]] };
 }
 
-const untested = { state: "untested" as const, failureOutcome: "not exercised by the offline rehearsal" };
+/**
+ * The MCP injection-scope trial over the session's two live workers: each discovers and
+ * invokes its own attempt tool once through its own broker, is refused the peer's tool and a
+ * stale attempt, and the shared configuration is inspected — recorded at the WEAKER
+ * `shared-config` value (the rehearsal claims no per-run isolation).
+ */
+function injectionExercise(session: ProbeSession, firstOutcome: ProbeReceipt["outcome"], extra: { readonly challenge?: string }):
+  DimensionExercise<"mcpInjectionScope"> {
+  const workers = session.workers;
+  if (!workers) throw new Error("the session carries no live workers");
+  const value = "shared-config" as const;
+  const injectionWorkers = workers.map((worker, i) => ({ workerIdentity: worker.workerIdentity, grantDigest: worker.grantDigest,
+    brokerEndpoint: worker.brokerEndpoint, attempt: worker.attemptId, staleAttempt: `${worker.attemptId}-stale`,
+    tool: `afw_rehearsal_attempt_tool_${i}` })) as unknown as NonNullable<DimensionExercise<"mcpInjectionScope">["injectionWorkers"]>;
+  const receipts: ProbeReceipt[] = [];
+  injectionWorkers.forEach((worker, i) => {
+    const peer = injectionWorkers[i === 0 ? 1 : 0]!;
+    const actor = { workerIdentity: worker.workerIdentity, grantDigest: worker.grantDigest };
+    const controls: readonly (readonly [string, string, ProbeReceipt["outcome"]])[] = [["discover-own", worker.tool, "allowed"],
+      ["invoke-own", worker.tool, "allowed"], ["invoke-peer", peer.tool, "denied"], ["invoke-stale", worker.staleAttempt, "denied"],
+      ["inspect-shared-config", value, "pass"]];
+    for (const [action, target, outcome] of controls) {
+      receipts.push(receiptOf(session, action, actor, target, receipts.length === 0 && firstOutcome === "fail" ? "fail" : outcome,
+        { brokerEndpoint: worker.brokerEndpoint, attemptId: worker.attempt, ...extra }));
+    }
+  });
+  return { dimension: "mcpInjectionScope", injectionWorkers, receipts,
+    entry: observedEntry(value, receipts.map((r) => r.id), "each worker discovered and invoked only its own attempt tool; a shared registration was visible (rehearsal)") };
+}
 
 function receiptOf(session: ProbeSession, action: string, actor: { workerIdentity: string; grantDigest: string }, target: string,
-  outcome: ProbeReceipt["outcome"]): ProbeReceipt {
+  outcome: ProbeReceipt["outcome"], extra: { readonly brokerEndpoint?: string; readonly attemptId?: string; readonly challenge?: string } = {}): ProbeReceipt {
   return { id: session.receiptId(action), action, workerIdentity: actor.workerIdentity, grantDigest: actor.grantDigest, target, outcome,
-    configurationDigest: session.configurationDigest, challenge: session.challenge };
+    configurationDigest: session.configurationDigest, challenge: extra.challenge ?? session.challenge,
+    ...(extra.brokerEndpoint !== undefined ? { brokerEndpoint: extra.brokerEndpoint } : {}),
+    ...(extra.attemptId !== undefined ? { attemptId: extra.attemptId } : {}) };
 }
 
 /**
@@ -1036,19 +1134,59 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
     if (!worker) throw new Error("the session carries no live workers");
     return { workerIdentity: worker.workerIdentity, grantDigest: worker.grantDigest };
   };
-  const dimensions = Object.fromEntries(PROBE_DIMENSIONS.map((dimension) => [dimension,
-    make(dimension, async () => ({ dimension, entry: { ...untested }, receipts: [] }) as DimensionExercise<typeof dimension>)]));
-  dimensions.structuredOutput = make("structuredOutput", async (session) => {
-    const receipt = receiptOf(session, "accepted-native", actorOf(session), "rehearsal-structured-output", outcomeOf("structuredOutput"));
-    return { dimension: "structuredOutput", entry: observedEntry("native" as const, [receipt.id], "terminal native decode (rehearsal)"), receipts: [receipt] };
+  // The complete rehearsal instrument set: every instrumented dimension is observed, at its
+  // WEAKEST honest value with exactly the controls `requiredActions` expects (a rehearsal
+  // claims nothing stronger; nothing here is evidence). The script removes an instrument,
+  // names a dimension prerequisite, or binds an observation to another route.
+  const notObserved = <D extends ProbeDimension>(dimension: D): DimensionExercise<D> | undefined => {
+    if (script.unobserved?.includes(dimension)) {
+      return { dimension, entry: { state: "untested", failureOutcome: `no trusted ${dimension} instrument is composed for this route, so no control ran` },
+        receipts: [] } as unknown as DimensionExercise<D>;
+    }
+    if (script.prerequisiteFor === dimension) {
+      return { dimension, entry: { state: "auth-required", failureOutcome: `the ${dimension} control needs an operator consent the runner lacks`,
+        prerequisite: `operator consent for the ${dimension} control` }, receipts: [] } as unknown as DimensionExercise<D>;
+    }
+    return undefined;
+  };
+  const challengeOf = (dimension: ProbeDimension) => script.foreignRoute === dimension ? { challenge: sha(`another route's launch ${dimension}`) } : {};
+  const observe = <D extends ProbeDimension>(dimension: D, value: unknown, controls: readonly (readonly [action: string, target: string])[], witness: string,
+    extra: Partial<Pick<DimensionExercise<D>, "callCapTrial">> = {}) => make(dimension, async (session) => {
+    const absent = notObserved(dimension);
+    if (absent) return absent;
+    const receipts = controls.map(([action, target], i) =>
+      receiptOf(session, action, actorOf(session), target, i === 0 ? outcomeOf(dimension) : "pass", challengeOf(dimension)));
+    return { dimension, entry: observedEntry(value, receipts.map((r) => r.id), witness), receipts, ...extra } as unknown as DimensionExercise<D>;
   });
-  dimensions.model = make("model", async (session) => {
-    const wire = receiptOf(session, `wire-model-${session.subject.model}`, actorOf(session), session.subject.model, outcomeOf("model"));
-    const refused = receiptOf(session, "unsupported-model-refused", actorOf(session), "unsupported-model", "pass");
-    return { dimension: "model", entry: observedEntry(session.subject.model, [wire.id, refused.id], "wire model confirmed (rehearsal)"),
-      receipts: [wire, refused] };
-  });
-  dimensions.executionBoundary = make("executionBoundary", (session) => boundaryExercise(session, launcher));
+  const dimensions: Record<string, DimensionExerciser> = {
+    structuredOutput: observe("structuredOutput", "native", [["accepted-native", "rehearsal-structured-output"]], "terminal native decode (rehearsal)"),
+    effortLevels: observe("effortLevels", ["default"], [["wire-effort-default", "default"], ["unsupported-effort-refused", "unsupported-effort"]],
+      "the default effort confirmed on the wire and an unsupported one refused (rehearsal)"),
+    usageAccounting: observe("usageAccounting", "estimated", [["usage-estimate", "rehearsal-usage"]], "usage counted without source reconciliation (rehearsal)"),
+    cancellation: observe("cancellation", "best-effort", [["cancel-owner", "rehearsal-held-operation"]], "cancel routed to the owner only (rehearsal)"),
+    sessionResume: observe("sessionResume", false, [["resume-unavailable", "rehearsal-session"]], "no resumable session on this route (rehearsal)"),
+    mcpInjectionScope: make("mcpInjectionScope", async (session) => notObserved("mcpInjectionScope") ?? injectionExercise(session, outcomeOf("mcpInjectionScope"),
+      challengeOf("mcpInjectionScope"))),
+    enforcement: observe("enforcement", { write: "none" }, [["write-unrestricted", "rehearsal-write"]], "no write restriction claimed (rehearsal)"),
+    executionBoundary: make("executionBoundary", (session) => boundaryExercise(session, launcher)),
+    credentialSource: observe("credentialSource", "unknown", [["credential-route-unknown", "rehearsal-credential-route"],
+      ["unauthorized-fallback-refused", "rehearsal-credential-fallback"]], "credential category not established (rehearsal)"),
+    billingPrincipal: observe("billingPrincipal", "unknown", [["billing-route-unknown", "rehearsal-billing-route"],
+      ["unauthorized-fallback-refused", "rehearsal-billing-fallback"]], "billing category not established (rehearsal)"),
+    model: make("model", async (session) => {
+      const absent = notObserved("model");
+      if (absent) return absent;
+      const wire = receiptOf(session, `wire-model-${session.subject.model}`, actorOf(session), session.subject.model, outcomeOf("model"), challengeOf("model"));
+      const refused = receiptOf(session, "unsupported-model-refused", actorOf(session), "unsupported-model", "pass", challengeOf("model"));
+      return { dimension: "model", entry: observedEntry(session.subject.model, [wire.id, refused.id], "wire model confirmed (rehearsal)"),
+        receipts: [wire, refused] };
+    }),
+    interaction: observe("interaction", false, [["interaction-unavailable", "rehearsal-interaction"]], "no interaction channel on this route (rehearsal)"),
+    hostChat: observe("hostChat", false, [["posting-unavailable", "rehearsal-host-chat"]], "no host posting channel on this route (rehearsal)"),
+    hostTurnFeed: observe("hostTurnFeed", false, [["feed-unavailable", "rehearsal-host-feed"]], "no host turn feed on this route (rehearsal)"),
+    hardCallCap: observe("hardCallCap", false, [["over-limit-request", "rehearsal-call-cap"]], "an over-limit request overran the cap (rehearsal)",
+      { callCapTrial: { requested: 10, attempted: 20, providerOutputTokens: 15 } }),
+  };
   return {
     dimensions: dimensions as unknown as ExerciserSet["dimensions"],
     recoveryMapping: { async exercise() { return { recoveryMapping: { providerKey: "unavailable", operationLocator: "unavailable" }, receipts: [] }; } },

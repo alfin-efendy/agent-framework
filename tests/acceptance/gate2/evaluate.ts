@@ -10,8 +10,12 @@
 //     only when the summary row is the shipped row, its link, report and derived record
 //     verify through the @afw/schemas verifiers (`verifyRouteEvidence`, which applies
 //     `verifyCapabilityEvidence` and `gate2ExercisedError`), the record is the mechanical
-//     derivation of its report, an exercised subject is the runner tuple, and no launch
-//     challenge or issuance is shared with another route;
+//     derivation of its report, an exercised subject is the runner tuple, EVERY
+//     instrumented dimension carries an observation (`unobservedDimensionsError`: an
+//     unobserved dimension is a missing implementation, or a named runner prerequisite —
+//     either way the route fails closed with the exact dimension ids, so the boundary and
+//     the bootstrap alone never pass), and no launch challenge or issuance is shared with
+//     another route;
 //   - a row of the trusted inventory with no summary row (a missing driver or route), and
 //     a summary row the shipped tables do not list, each FAIL;
 //   - the real `runner-provisioning` leg (`runnerProvisioningLegOf` on the bound snapshot);
@@ -59,7 +63,7 @@ import {
   type Phase1Leg,
   type RouteOutcome,
 } from "../lib/phase1.ts";
-import { deriveCapabilityRecord, UNPINNED } from "./assemble.ts";
+import { deriveCapabilityRecord, unobservedDimensionsError, UNPINNED } from "./assemble.ts";
 import { gate2EvidenceRoot, recordPathOf, reportPathOf } from "./evidence.ts";
 
 /** The trusted inputs the evaluator re-derives the legs from (never taken from the summary). */
@@ -216,6 +220,10 @@ function routeProblem(
       return "the capability record is not the mechanical derivation of its probe report";
     }
     if (probe.outcome === "exercised") {
+      // An exercised route needs an observation for EVERY instrumented dimension (a route
+      // with only the boundary and the bootstrap is a missing implementation, never a pass).
+      const unobserved = unobservedDimensionsError(probe.dimensions);
+      if (unobserved) return unobserved;
       const subjectProblem = exercisedSubjectError(probe.subject, driver, entry.route, trusted.runner.pins, trusted.runner.policy);
       if (subjectProblem) return subjectProblem;
       const launch = probe.launch!;

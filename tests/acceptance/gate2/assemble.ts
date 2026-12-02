@@ -147,6 +147,50 @@ function single<T>(values: readonly (T | undefined)[], name: string): { value?: 
  * another key, a repeated receipt id, any failed control (the report becomes `failed`
  * with that receipt), conflicting trial evidence, or no inspected tool.
  */
+/**
+ * The dimensions GATE-2 instruments on EVERY route: all fifteen probe-report dimensions
+ * (plan W6-DIM: one trusted exerciser per dimension; the execution boundary is derived from
+ * the launcher-owned facts, every other dimension needs its trusted instrument).
+ */
+export const GATE2_INSTRUMENTED_DIMENSIONS: readonly ProbeDimension[] = PROBE_DIMENSIONS;
+
+/** The probe-report states of a dimension that carries no observation (schema `$defs.unobserved`). */
+const UNOBSERVED_STATES: ReadonlySet<string> = new Set(["untested", "auth-required", "unsupported"]);
+
+/**
+ * Why a route's dimensions do not make it exercised (undefined when every instrumented
+ * dimension carries an observation from the composed instrument set). An exercised route
+ * needs an observation — the claimed or the weaker value — for every instrumented
+ * dimension; anything else fails closed and names the exact dimension ids:
+ * - `untested`: the composed instrument set produced no observation for it, which is a
+ *   MISSING IMPLEMENTATION (spec section 14: a failure, never `unsupported`);
+ * - `auth-required` / `unsupported`: the dimension needs a runner prerequisite, named.
+ */
+export function unobservedDimensionsError(dimensions: Partial<Exercised["dimensions"]> | undefined): string | undefined {
+  const missingImplementation: string[] = [];
+  const missingPrerequisite: string[] = [];
+  for (const dimension of GATE2_INSTRUMENTED_DIMENSIONS) {
+    const entry = dimensions?.[dimension] as { readonly state?: string; readonly failureOutcome?: string; readonly prerequisite?: string;
+      readonly witness?: unknown; readonly controls?: unknown } | undefined;
+    // An observation is recognised by its shape (no unobserved state, a witness and its
+    // controls); rule 2.4 keeps the observed state's name inside the record derivation.
+    if (entry?.state !== undefined && !UNOBSERVED_STATES.has(entry.state) && typeof entry.witness === "string" && entry.witness.trim() !== "" &&
+        Array.isArray(entry.controls) && entry.controls.length > 0) continue;
+    if (entry?.state === "auth-required" || entry?.state === "unsupported") {
+      missingPrerequisite.push(`${dimension} (${entry.state}: ${entry.prerequisite ?? "no prerequisite named"})`);
+    } else {
+      missingImplementation.push(`${dimension} (${entry?.failureOutcome ?? "no dimension entry"})`);
+    }
+  }
+  const ids = [...missingImplementation, ...missingPrerequisite].map((detail) => detail.slice(0, detail.indexOf(" (")));
+  if (ids.length === 0) return undefined;
+  return [
+    `the route is not exercised: ${ids.length} instrumented dimension(s) have no observation from the composed instrument set: ${ids.join(", ")}`,
+    ...(missingImplementation.length > 0 ? [`missing implementation (no trusted instrument observation): ${missingImplementation.join("; ")}`] : []),
+    ...(missingPrerequisite.length > 0 ? [`missing runner prerequisite: ${missingPrerequisite.join("; ")}`] : []),
+  ].join(" — ");
+}
+
 export function assembleExercised(input: {
   readonly probeId: string;
   readonly revision: string;
@@ -191,7 +235,17 @@ export function assembleExercised(input: {
   } catch (error) {
     return { ok: false, reason: `the route is not exercisable: ${(error as Error).message}` };
   }
+  // An observation counts for THIS route only: every receipt a dimension carries binds the
+  // session's challenge and configuration digest (an observation made for another route,
+  // or replayed from one, is refused here with its dimension named).
+  for (const item of items) {
+    if (item.receipts.some((r) => r.challenge !== input.launch.attemptChallenge || r.configurationDigest !== input.launch.configurationDigest)) {
+      return { ok: false, reason: `the ${item.dimension} observation is not bound to this route's launch (an observation for another route)` };
+    }
+  }
   const dimensions = Object.fromEntries(PROBE_DIMENSIONS.map((d) => [d, byDimension.get(d)!.entry])) as unknown as Exercised["dimensions"];
+  const unobserved = unobservedDimensionsError(dimensions);
+  if (unobserved) return { ok: false, reason: unobserved };
   const report = withDigest({
     probeId: input.probeId,
     revision: input.revision,

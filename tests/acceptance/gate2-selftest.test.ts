@@ -35,7 +35,7 @@ import {
   type RouteEnumerator,
 } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, readLauncherIssuance } from "@afw/workflow";
-import { collectLegs, gateEvidenceDir, type Gate2Summary, type LegProvider, type Phase1Leg, type RouteOutcome } from "./lib/phase1.ts";
+import { collectLegs, gateEvidenceDir, PROBE_DIMENSIONS, type Gate2Summary, type LegProvider, type Phase1Leg, type RouteOutcome } from "./lib/phase1.ts";
 import { repoRoot, resolveWorkRoot } from "../../scripts/env-bootstrap.ts";
 import { carriesMachinePath } from "./gate2/paths.ts";
 import {
@@ -101,6 +101,7 @@ import {
 import { driverRouteEnumerator } from "../../packages/workflow/src/drivers/route-enumerator.ts";
 import { routeExerciseOf } from "../../packages/workflow/src/boundary/route-exercise.ts";
 import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
+import { createExerciserSet } from "./dimensions/index.ts";
 
 const T = 60_000;
 const INVENTORY_STUB: LegProvider = {
@@ -523,7 +524,8 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect(record.structuredOutput).toBe("native");
     expect(record.model).toBe(report.subject.model);
     expect(canonicalJson(record.executionBoundary)).toBe(canonicalJson((report.dimensions.executionBoundary as { value: unknown }).value));
-    expect(Object.keys(record.witnesses ?? {}).sort()).toEqual(["executionBoundary", "model", "structuredOutput"]);
+    // The complete instrument set: every instrumented dimension is observed and witnessed.
+    expect(Object.keys(record.witnesses ?? {}).sort()).toEqual([...PROBE_DIMENSIONS].sort());
     expect(() => verifyCapabilityEvidence(record, report)).not.toThrow();
     // Unavailable: the prerequisite state everywhere; failed: no record.
     const claude = rowOf(run.summary, "claude-cli", "stream");
@@ -573,6 +575,46 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     const row = rowOf(summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("not exercisable: the route exposes no inspectable harness tool") } });
     expect(summary.registry.rows).toHaveLength(0);
+  }, T);
+
+  test("an EMPTY instrument set never yields an exercised route: every instrument-backed dimension is a missing implementation", async () => {
+    // The committed dimension exercisers over NO instrument (what a composition without the
+    // production instruments wires); only the execution boundary, which needs no
+    // instrument, and the tool inspection come from the rehearsal.
+    const setup = rehearsalSetup({ harnesses: ["codex"] });
+    const rehearsal = setup.ctx.exercisers!;
+    const empty = createExerciserSet({});
+    const ctx = { ...setup.ctx, exercisers: { ...empty, tools: rehearsal.tools,
+      dimensions: { ...empty.dimensions, executionBoundary: rehearsal.dimensions.executionBoundary } } };
+    const row = rowOf((await runGate2Engine(ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    const instrumented = PROBE_DIMENSIONS.filter((dimension) => dimension !== "executionBoundary");
+    expect(row.outcome).toBe("failed");
+    expect(reasonOf(row)).toContain(`${instrumented.length} instrumented dimension(s) have no observation from the composed instrument set: ${instrumented.join(", ")}`);
+    expect(reasonOf(row)).toContain("missing implementation (no trusted instrument observation)");
+    expect(reasonOf(row)).not.toContain("missing runner prerequisite");
+  }, T);
+
+  test("one missing instrument fails the route closed with that exact dimension id", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { unobserved: ["hostChat"] } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "1 instrumented dimension(s) have no observation from the composed instrument set: hostChat — missing implementation " +
+      "(no trusted instrument observation): hostChat (no trusted hostChat instrument is composed for this route") } });
+  }, T);
+
+  test("an observation bound to another route's launch is refused, naming its dimension", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { foreignRoute: "effortLevels" } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "the effortLevels observation is not bound to this route's launch (an observation for another route)") } });
+  }, T);
+
+  test("a dimension that needs a runner prerequisite fails closed, reported apart from a missing implementation", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { prerequisiteFor: "interaction" } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("failed");
+    expect(reasonOf(row)).toContain("missing runner prerequisite: interaction (auth-required: operator consent for the interaction control)");
+    expect(reasonOf(row)).not.toContain("missing implementation");
   }, T);
 
   test("an exerciser that throws, or no exerciser set, is a FAILED report — never unsupported", async () => {
@@ -882,6 +924,17 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     const extra = cloneSummary(good);
     (extra.drivers.copilot as unknown as { routes: unknown[] }).routes = [...extra.drivers.copilot.routes, { ...structuredClone(extra.drivers.copilot.routes[0]!), route: "phantom" }];
     expect(outcomeOf(extra, probeLeg("copilot", "phantom"))).toMatchObject({ outcome: "fail", reason: expect.stringContaining("does not") });
+  });
+
+  test("an exercised row with an unobserved instrumented dimension fails, naming the missing implementation", () => {
+    const bad = cloneSummary(good);
+    rebindReport(bad, "codex-exec", READY, (report) => {
+      const ids: string[] = report.dimensions.hostChat.controls;
+      report.receipts = report.receipts.filter((r: { id: string }) => !ids.includes(r.id));
+      report.dimensions.hostChat = { state: "untested", failureOutcome: "no trusted hostChat instrument is composed for this route, so no control ran" };
+    });
+    expect(outcomeOf(bad, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining(
+      "1 instrumented dimension(s) have no observation from the composed instrument set: hostChat — missing implementation") });
   });
 
   test("an observed dimension without its receipts fails", () => {

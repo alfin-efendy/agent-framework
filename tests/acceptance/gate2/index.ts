@@ -41,7 +41,9 @@ export {
   gate2Subject,
   probeIdOf,
   unavailableReport,
+  unobservedDimensionsError,
   GATE2_ENGINE_IDENTITY,
+  GATE2_INSTRUMENTED_DIMENSIONS,
   UNPINNED,
   type RouteExercise,
 } from "./assemble.ts";
