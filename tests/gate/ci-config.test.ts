@@ -101,6 +101,7 @@ describe("the narrowed hosted pattern admits only gate:fixtures", () => {
       "bun run gate:authority",
       "bun run gate:replay",
       "bun run gate:loader",
+      "bun run ci:loader",
       "bun run gate:fixtures-live",
       "bun run gate:fixturesx",
       "bun run acceptance",
@@ -255,12 +256,22 @@ describe("the nightly assertion FAILS on a synthetic nightly.yml regression", ()
 
 describe("the ci:tier1 assertion FAILS when the offline gate loses a directory", () => {
   test("ci:tier1 without tests/gate or tests/replay, or not a bun test run, is rejected", () => {
-    const script = "bun test packages servers plugins tests/conformance tests/gate tests/replay";
+    const script = "bun test packages servers plugins tests/conformance/runtime tests/conformance/targets tests/gate tests/replay";
     const withScript = (value: string) => mutate(PACKAGE, `"ci:tier1": "${script}"`, `"ci:tier1": "${value}"`);
+    expect(() => assertTier1Script(PACKAGE)).not.toThrow();
     expect(() => assertTier1Script(withScript(script.replace(" tests/gate", "")))).toThrow(CiConfigError);
     expect(() => assertTier1Script(withScript(script.replace(" tests/replay", "")))).toThrow(CiConfigError);
-    expect(() => assertTier1Script(withScript("bun test packages servers plugins tests/conformance"))).toThrow(CiConfigError);
+    expect(() => assertTier1Script(withScript(script.replace(" tests/conformance/targets", "")))).toThrow(CiConfigError);
+    expect(() => assertTier1Script(withScript("bun test packages servers plugins tests/conformance/runtime tests/conformance/targets"))).toThrow(CiConfigError);
     expect(() => assertTier1Script(withScript(`echo ${script}`))).toThrow(CiConfigError);
     expect(() => assertTier1Script("{")).toThrow(CiConfigError);
+  });
+
+  test("ci:tier1 that reaches the live loader suite (directly or through the whole conformance tree) is rejected", () => {
+    const script = "bun test packages servers plugins tests/conformance/runtime tests/conformance/targets tests/gate tests/replay";
+    const withScript = (value: string) => mutate(PACKAGE, `"ci:tier1": "${script}"`, `"ci:tier1": "${value}"`);
+    expect(() => assertTier1Script(withScript(`${script} tests/conformance/loader`))).toThrow(/live loader suite/);
+    expect(() => assertTier1Script(withScript(`${script} tests/conformance`))).toThrow(/live loader suite/);
+    expect(() => assertTier1Script(withScript(`${script} ./tests/conformance/`))).toThrow(/live loader suite/);
   });
 });

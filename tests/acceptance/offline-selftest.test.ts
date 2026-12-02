@@ -301,6 +301,10 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   })();
   const ready = hasWorkRoot && clean;
   const compose = (): Phase1Composition => createPhase1Composition({ repoRoot: resolvedRepoRoot(), workRoot: resolvedWorkRoot() });
+  // The budget of a test that reads the composition's provisioning capture (the native `os.*`
+  // detection walks the work root's registry and issuance store): 4.5 s to 5.9 s measured on the
+  // shared Windows runner under load, over bun's 5 s default. At least three times the slowest.
+  const CAPTURE_TEST_MS = 30_000;
 
   test.if(ready)("binds the clean HEAD it read itself and is not stale", () => {
     const composition = compose();
@@ -489,7 +493,7 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     await expect(outcome).rejects.toThrow("never composed");
     await outcome.catch((error: Error) => expect(error.message).not.toContain(NEEDS_CONTROL_OBSERVATION));
     expect(composed).toBe(1);
-  });
+  }, CAPTURE_TEST_MS);
 });
 
 describe("the operator's trusted model table (shared by the daemon entry and the gate wiring)", () => {
@@ -547,18 +551,10 @@ describe("the Phase-1 import graph stays clear of offline fixtures, doubles and 
     "tests/acceptance/gates/gate-3-cross-harness.ts", "tests/acceptance/lib/phase1-race-child.ts", "packages/cli/src/cli.ts",
   ];
   const rehearsal = (file: string) => file.startsWith("tests/acceptance/gate3/rehearsal/");
-  // The known edges into the GATE-3 rehearsal directory from PRODUCTION GATE-3 modules: shared
-  // scene and git helpers that still live in rehearsal modules (needs-W6-X: move them out of
-  // `gate3/rehearsal/`). A NEW flagged edge fails this test; the list only shrinks.
-  const KNOWN_REHEARSAL_HELPER_EDGES = [
-    "tests/acceptance/gate3/cross-model.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
-    "tests/acceptance/gate3/os-denial.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
-    "tests/acceptance/gate3/race.ts -> tests/acceptance/gate3/rehearsal/git.ts",
-    "tests/acceptance/gate3/race.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
-    "tests/acceptance/gate3/real-hosts.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
-    "tests/acceptance/gate3/sequence.ts -> tests/acceptance/gate3/rehearsal/git.ts",
-    "tests/acceptance/gate3/sequence.ts -> tests/acceptance/gate3/rehearsal/scene.ts",
-  ];
+  // No production GATE-3 module reaches a rehearsal module any more (the shared scene and
+  // hermetic-git helpers live in `gate3/scene.ts` and `gate3/scene-git.ts`): the ratchet is
+  // empty, and ANY flagged edge fails this test.
+  const KNOWN_REHEARSAL_HELPER_EDGES: string[] = [];
 
   test("the walker follows static runtime edges only and names fixture modules", async () => {
     const { isFixtureModule, staticSpecifiers } = await import("./lib/import-graph.ts");
@@ -574,7 +570,7 @@ describe("the Phase-1 import graph stays clear of offline fixtures, doubles and 
     expect(walkImportGraph(resolvedRepoRoot(), ["tests/gate/attestation.test.ts"], () => true))
       .toContainEqual({ from: "tests/gate/attestation.test.ts", to: "packages/schemas/src/index.ts" });
     for (const file of ["packages/workflow/test/_boundary-doubles.ts", "tests/acceptance/lib/offline-provider.ts", "a/fake.ts", "a/stub-x.ts",
-      "tests/acceptance/gate2/selftest/rehearsal.ts", "tests/acceptance/gate3/rehearsal/scene.ts", "a/double.ts"]) {
+      "tests/acceptance/gate2/selftest/rehearsal.ts", "tests/acceptance/gate3/rehearsal/host.ts", "a/double.ts"]) {
       expect(isFixtureModule(file)).toBe(true);
     }
     for (const file of ["tests/acceptance/lib/phase1-wiring.ts", "packages/workflow/src/daemon.ts"]) expect(isFixtureModule(file)).toBe(false);

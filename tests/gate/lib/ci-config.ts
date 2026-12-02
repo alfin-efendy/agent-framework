@@ -12,7 +12,8 @@
 // exactly once, on the designated self-hosted Windows runner, with the Linux GATE-1
 // evidence fetched from the CI run of the SAME commit, keeps the Phase-0 proof
 // on demand only, and that the root `ci:tier1` script covers `tests/gate` and
-// `tests/replay`. A regression in any of these fails the gate (structural).
+// `tests/replay` and never the live loader suite. A regression in any of these fails the
+// gate (structural).
 
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
@@ -55,8 +56,8 @@ export interface CiConfigChecks {
  * Match a hosted authenticated-acceptance / real-gate invocation (must NOT be in
  * ci.yml). Of the gate scripts only `gate:fixtures` is admitted: the bare `gate` (any
  * phase), `gate:probes`, `gate:cross-harness`, `gate:loader`, every Phase-0 `gate:*`
- * script, `acceptance`, the capability probes, and the runner entry points invoked
- * directly all stay forbidden.
+ * script, `acceptance`, the live loader suite (`ci:loader`), the capability probes, and
+ * the runner entry points invoked directly all stay forbidden.
  */
 const HOSTED_ACCEPTANCE = new RegExp(
   [
@@ -64,6 +65,7 @@ const HOSTED_ACCEPTANCE = new RegExp(
     String.raw`\bbun\s+run\s+gate(?![\w:-])`,
     String.raw`\bbun\s+run\s+gate:(?!fixtures(?![\w:-]))`,
     String.raw`\bbun\s+run\s+probe:`,
+    String.raw`\bbun\s+run\s+ci:loader(?![\w:-])`,
     String.raw`tests/acceptance/run\.ts`,
     String.raw`tests/acceptance/probe-[\w-]+\.ts`,
     String.raw`scripts/gate\.ts`,
@@ -367,9 +369,20 @@ export function assertAcceptanceGatedToNightly(nightlyText: string): void {
 }
 
 /** The directories the root `ci:tier1` script must cover (the offline Tier 1 gate). */
-export const TIER1_SCRIPT_DIRS = ["packages", "servers", "plugins", "tests/conformance", "tests/gate", "tests/replay"] as const;
+export const TIER1_SCRIPT_DIRS = [
+  "packages", "servers", "plugins", "tests/conformance/runtime", "tests/conformance/targets", "tests/gate", "tests/replay",
+] as const;
 
-/** Assert the root `ci:tier1` script runs `bun test` over every offline Tier 1 directory. */
+/**
+ * The arguments `ci:tier1` must never carry: the live loader suite (runner-bound, `ci:loader`)
+ * named directly or through the whole conformance tree.
+ */
+export const TIER1_FORBIDDEN_DIRS = ["tests/conformance", "tests/conformance/loader"] as const;
+
+/**
+ * Assert the root `ci:tier1` script runs `bun test` over every offline Tier 1 directory and
+ * never over the live loader suite.
+ */
 export function assertTier1Script(packageJsonText: string): void {
   let script: unknown;
   try {
@@ -380,9 +393,13 @@ export function assertTier1Script(packageJsonText: string): void {
   if (typeof script !== "string" || !/^bun test(?:\s|$)/.test(script)) {
     throw new CiConfigError("package.json must define ci:tier1 as a bun test run");
   }
-  const args = new Set(script.split(/\s+/).slice(2));
+  const args = new Set(script.split(/\s+/).slice(2).map((arg) => arg.replace(/^\.\//, "").replace(/\/+$/, "")));
   const missing = TIER1_SCRIPT_DIRS.filter((dir) => !args.has(dir));
   if (missing.length > 0) throw new CiConfigError(`ci:tier1 must cover ${missing.join(", ")} (the offline gate covers tests/gate and tests/replay)`);
+  const forbidden = TIER1_FORBIDDEN_DIRS.filter((dir) => args.has(dir));
+  if (forbidden.length > 0) {
+    throw new CiConfigError(`ci:tier1 must not run ${forbidden.join(", ")}: the live loader suite is runner-bound (ci:loader)`);
+  }
 }
 
 /** Read and assert both workflow files and the `ci:tier1` script from the repository. Throws on a regression. */

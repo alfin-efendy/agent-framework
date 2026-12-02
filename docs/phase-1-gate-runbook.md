@@ -13,7 +13,7 @@ named provisioning item, or it fails.
 |---|---|---|
 | `bun run gate:fixtures --evidence-out <file>` | GATE-1: the 49-row fixture table on this host, revision-bound evidence written outside the repository | 0 pass · 1 a row failed · 2 refused (dirty tree, wrong revision) |
 | `bun run gate:fixtures` | the same table without evidence: a development check that does NOT inspect the tree and records nothing | 0 pass · 1 a row failed |
-| `bun run gate:loader` | the loader conformance against the installed hosts (Claude Code, OpenCode, Codex and the Phase-1 hosts), each through a validated scratch environment; it does NOT inspect the tree, and its last line prints the per-host report's physical path | the test runner's code |
+| `bun run gate:loader` (also `bun run ci:loader`) | the live loader conformance against the installed hosts (Claude Code, OpenCode, Codex and the Phase-1 hosts), each through a validated scratch environment; runner-bound, and it does NOT inspect the tree | the test runner's code |
 | `bun run gate:probes` | GATE-2 alone (`run.ts --only GATE-2`) | 0 pass · 1 fail · 3 withheld · 2 structural |
 | `bun run gate:cross-harness` | GATE-3 alone (`run.ts --only GATE-3`); it first runs the GATE-2 engine for the summary GATE-3 selects its routes from | 0 pass · 1 fail · 3 withheld · 2 structural |
 | `bun run gate --linux-evidence <file>` | the Phase-1 exit gate, pass 1: GATE-1, GATE-2 and GATE-3, then the unsigned candidate | see the exit matrix below |
@@ -26,18 +26,20 @@ untracked file included) is refused with exit 2 before anything runs. `gate:fixt
 without `--evidence-out` and `gate:loader` do not inspect the tree and produce no gate
 evidence. A structural refusal prints ONE line with its reason — no stack trace, with the
 checkout shown as `<repo>` and the work root as `<AFW_WORK_ROOT>`. All state lands under
-`AFW_WORK_ROOT`; the gate reports print `<AFW_WORK_ROOT>`, never the physical path (the
-loader suite's report line is the one exception above).
+`AFW_WORK_ROOT`; the gate reports and the loader suite print `<AFW_WORK_ROOT>`, never the
+physical path.
 
-`bun run ci:tier1` is `bun test packages servers plugins tests/conformance tests/gate
-tests/replay`, so it includes the live loader suite (`tests/conformance/loader`): on a
-host without the harnesses on `PATH` its three live tests fail by design (each requires a
-real live pass). Hosted CI never runs `ci:tier1`; it runs the offline suites one by one
-(the `run_suite` list in `.github/workflows/ci.yml`) and leaves the loader suite to the
-designated runner. On a CI-like host without harnesses, run that per-suite list.
-`bun run check:repo` rejects a hosted CI step that runs any root script outside the offline
-allow-list (`ci:tier0`, `gate:fixtures`, `check:repo`, `typecheck`), a runner-bound entry
-file directly, or the loader suite.
+`bun run ci:tier1` is the offline Tier 1 gate: `bun test packages servers plugins
+tests/conformance/runtime tests/conformance/targets tests/gate tests/replay`. It never runs
+the live loader suite (`tests/conformance/loader`), whose live tests each require a real
+pass through an installed host; that suite is `bun run ci:loader` (the same command as
+`gate:loader`) and runs on the designated runner. Hosted CI runs the same offline suites one
+by one (the `run_suite` list in `.github/workflows/ci.yml`), so `ci:tier1` passes on a
+CI-like host without harnesses. `bun run check:repo` rejects a hosted CI step that runs any
+root script outside the offline allow-list (`ci:tier0`, `ci:tier1`, `gate:fixtures`,
+`check:repo`, `typecheck`) — `ci:loader` and `gate:loader` included — a runner-bound entry
+file directly, or the loader suite; and the CI-config assertion refuses a `ci:tier1` that
+reaches the loader suite again.
 
 Exit matrix of `bun run gate` (Phase 1):
 
@@ -142,7 +144,9 @@ digest, and the `receiptDigest` of the runtime-minted receipt).
 
 A withheld leg names only items of the closed provisioning vocabulary: the runner items
 `os.windows-host`, `os.worker-accounts`, `os.worker-sids`, `os.worker-credential-refs`,
-`os.process-creation-right`, `os.egress-rule-group`, `os.run-registry-protected`; per harness
+`os.process-creation-right`, `os.egress-rule-group`, `os.run-registry-protected`,
+`os.issuance-store-protected` (its id joins the vocabulary in the contract round after
+round 20; until then `provision-check` does not name it); per harness
 `harness.<h>.installed`, `.version-pinned`, `.model-pinned`, `.auth`; the route items
 `route.pi-acp.peer`, `route.opencode-free-model.reachable` and one
 `route.acp-generic.<peer>.peer` per named ACP peer; the operator items
@@ -197,6 +201,14 @@ reason is a failure.
   owner directory under it stays unprotected and carries exactly one read-execute allow,
   for its owner. The launcher also cross-checks the run store's permissions against this
   allow-list at issuance, at both seals and at dispatch.
+- **Issuance store permissions** (`os.issuance-store-protected`). The launcher verifies its
+  issuance store natively: `worker-leases` under the work root and every directory beneath
+  it must be protected with the run registry's layout — only SYSTEM, Administrators and the
+  runner account allowed, each worker's explicit inheritable deny-all, no inherited or
+  non-plain entry and no link. On an EXISTING work root an unprotected `worker-leases`
+  makes every issuance refuse until the operator protects it; on a fresh work root the
+  launcher creates it protected. The item's id joins the provisioning vocabulary in the
+  contract round after round 20; until then `provision-check` does not name it.
 - **Loopback firewall.** A harness route whose launcher-owned exercise uses the `http`
   channel makes the observer issue ONE inbound loopback GET to the worker's own server;
   the runner's firewall must allow inbound loopback connections to the worker process

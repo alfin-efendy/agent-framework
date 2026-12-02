@@ -55,6 +55,7 @@ import {
   runnerProvisioningLegOf,
   validate,
   type CrossRunIssuance,
+  type Gate3EvidenceContext,
   type GitAdminIssuance,
   type GitAdminTrialIssuance,
   type OsControlConfinementRecord,
@@ -563,11 +564,17 @@ function buildWorld(options: WorldOptions = {}): World {
   };
   const osMissing = RUNNER_PROVISIONING_ITEMS.filter((id) => present.get(id) !== true);
 
-  const gate3Legs = (): Phase1Leg[] => [
+  const gate3Legs = (context: Gate3EvidenceContext): Phase1Leg[] => [
     ...REQUIRED_REAL_LEGS.map((name): Phase1Leg => {
       const req = REQUIRED_LEG_EVIDENCE[name];
       // Round 9: the two OS-only legs need the provisioned OS envelope but no confinement reference.
-      if (scenario === "withheld" && (req.confinement || isOsOnlyConfinementLeg(name))) return { name, kind: "real", outcome: "unsupported", prerequisites: [...osMissing] };
+      // Round 20: a withheld leg also names every prerequisite the contract derives for it from
+      // the verified routes (`probe.harness-turn`, `selection.distinct-model-families`), beside
+      // the missing OS items, in canonical order — exactly what the GATE-3 planner records.
+      if (scenario === "withheld" && (req.confinement || isOsOnlyConfinementLeg(name))) {
+        return { name, kind: "real", outcome: "unsupported",
+          prerequisites: canonicalPrerequisites([...osMissing, ...gate3SelectionPrerequisites(name, context)]) };
+      }
       const evidence = [
         ...(req.confinement ? [confinementRef("claude-cli")] : []),
         ...(req.probeRoutes === 2 ? [routeRef("claude-cli"), routeRef("opencode")] : []),
@@ -599,7 +606,7 @@ function buildWorld(options: WorldOptions = {}): World {
     },
     runGate3: async (gate2) => {
       const context = gate3EvidenceContextFromSummary(gate2, trusted.launcherIssuance, trusted.runnerTuple(REV), trusted.routeInventory(REV), trusted.provisioningSnapshot(REV));
-      let legs = gate3Legs();
+      let legs = gate3Legs(context);
       if (options.limitedProbes) {
         legs = legs.map((leg) => {
           const derived = leg.kind === "real" ? gate3SelectionPrerequisites(leg.name, context) : [];

@@ -80,7 +80,8 @@ const REQUIRED_FILES = [
 const REQUIRED_SCRIPT_COMMANDS: Record<string, string> = {
   typecheck: "tsc --noEmit",
   "ci:tier0": "bun packages/checks/src/cli.ts all",
-  "ci:tier1": "bun test packages servers plugins tests/conformance tests/gate tests/replay",
+  "ci:tier1": "bun test packages servers plugins tests/conformance/runtime tests/conformance/targets tests/gate tests/replay",
+  "ci:loader": "bun test tests/conformance/loader",
   gate: "bun run scripts/gate.ts",
   "gate:install": "bun run tests/acceptance/run.ts --only G-A",
   "gate:cross-driver": "bun run tests/acceptance/run.ts --only G-B",
@@ -218,13 +219,13 @@ function runsAuthenticatedGate(runText: string): boolean {
 }
 
 /**
- * The root scripts hosted CI may run: the OFFLINE ones only (the static checks, the GATE-1
- * fixture table, the repository check and the typecheck). Every other root script is
- * runner-bound — the exit gate, the acceptance suite, every `gate:*` but `gate:fixtures`
- * (the Phase-0 gates, `gate:loader`, `gate:probes`, `gate:cross-harness`), the probes and
- * `ci:tier1` (it includes the harness-dependent loader suite).
+ * The root scripts hosted CI may run: the OFFLINE ones only (the static checks, the offline
+ * Tier 1 suites, the GATE-1 fixture table, the repository check and the typecheck). Every
+ * other root script is runner-bound — the exit gate, the acceptance suite, every `gate:*`
+ * but `gate:fixtures` (the Phase-0 gates, `gate:loader`, `gate:probes`,
+ * `gate:cross-harness`), the live loader suite `ci:loader` and the probes.
  */
-export const HOSTED_CI_SCRIPTS: readonly string[] = Object.freeze(["ci:tier0", "gate:fixtures", "check:repo", "typecheck"]);
+export const HOSTED_CI_SCRIPTS: readonly string[] = Object.freeze(["ci:tier0", "ci:tier1", "gate:fixtures", "check:repo", "typecheck"]);
 
 /** The runner-bound entry files a hosted step must not run directly either. */
 const RUNNER_BOUND_ENTRIES = /\bbun (?:run )?(?:\.\/)?(scripts\/gate\.ts|tests\/acceptance\/(?:run|probe-capabilities|probe-codex)\.ts)(?![\w.-])/g;
@@ -423,6 +424,17 @@ function selfTest(goodCi: string, goodCiDoc: any, goodNightly: string, goodNight
   f.push(...expectFail("ci-runner-bound(probe-entry)", ciWith("bun run tests/acceptance/probe-codex.ts")));
   f.push(...expectFail("ci-runner-bound(loader-suite)", ciWith("bun test tests/conformance/loader")));
   f.push(...expectFail("ci-runner-bound(whole-conformance-tree)", ciWith("bun test tests/conformance")));
+  // Every allow-listed script is itself offline: its agreed command runs nothing runner-bound
+  // (a re-widened ci:tier1 that reaches the loader suite again is caught here).
+  for (const script of HOSTED_CI_SCRIPTS) {
+    const inner = hostedRunnerBoundInvocations(REQUIRED_SCRIPT_COMMANDS[script] ?? "");
+    if (!(script in REQUIRED_SCRIPT_COMMANDS) || inner.length > 0) {
+      f.push(`self-test: the hosted allow-listed script ${script} is not offline (${inner.join("; ") || "no agreed command"})`);
+    }
+  }
+  if (hostedRunnerBoundInvocations("bun test packages servers plugins tests/conformance tests/gate tests/replay").length === 0) {
+    f.push("self-test: the pre-narrowing ci:tier1 command (the whole conformance tree) is not flagged as runner-bound");
+  }
   f.push(...expectPass("ci-offline-conformance-runtime(good)", ciWith("bun test tests/conformance/runtime")));
   f.push(...expectPass("ci-offline-bootstrap-entry(good)", ciWith("AFW_WORK_ROOT=x bun run scripts/env-bootstrap-cli.ts --github-env")));
 

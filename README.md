@@ -122,6 +122,7 @@ bun ci                 # frozen install from the committed bun.lock
 bun run check:repo     # repo-shape assertions (files, LF, licence, CI, scripts)
 bun run ci:tier0       # the always-on static checks (afw-checks all)
 bun run ci:tier1       # the offline package + conformance suites (no model calls)
+bun run ci:loader      # the live loader suite (installed harnesses; designated runner)
 bun run acceptance     # the five exit-gate checks (real harnesses; Windows runner)
 bun run gate           # the full gate report with the independent verification record
 ```

@@ -40,8 +40,9 @@ import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
 import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { Cli } from "@afw/cli";
+import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { workspaceWriteGrant } from "@afw/workflow";
 import {
   PLUGIN_SOURCE_DIR,
@@ -57,6 +58,11 @@ import { driveOpencode } from "./host-opencode.ts";
 /** The per-host outcomes, filled by the live drives in `beforeAll`. */
 const outcomes: Record<"claude" | "opencode", HostOutcome | undefined> = { claude: undefined, opencode: undefined };
 let reportPath = "";
+
+/** A path under the work root as every gate surface prints it: `<AFW_WORK_ROOT>/…`, never the physical path. */
+function shownUnderWorkRoot(file: string): string {
+  return `<AFW_WORK_ROOT>/${relative(resolveWorkRoot().workRoot, file).split(/[\\/]+/).join("/")}`;
+}
 /** The read-only drift-check result, computed FIRST in setup (before any install/execute). */
 let drift: { ok: boolean; out: string; code: number } = { ok: false, out: "", code: -1 };
 
@@ -146,12 +152,12 @@ describe("loader conformance proves the spec 5.2 loader contract from the real h
       console.log(`loader-conformance[${o.host}]: ${line}`);
     }
     // eslint-disable-next-line no-console
-    console.log(`loader-conformance: report=${reportPath}`);
+    console.log(`loader-conformance: report=${shownUnderWorkRoot(reportPath)}`);
   }, DRIVE_BUDGET_MS);
 
   afterAll(() => {
     // eslint-disable-next-line no-console
-    if (reportPath) console.log(`loader-conformance: per-host report at ${reportPath}`);
+    if (reportPath) console.log(`loader-conformance: per-host report at ${shownUnderWorkRoot(reportPath)}`);
   });
 
   test("afw build --check exits 0 on the committed roots FIRST (read-only; never regenerates)", () => {

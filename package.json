@@ -17,7 +17,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "ci:tier0": "bun packages/checks/src/cli.ts all",
-    "ci:tier1": "bun test packages servers plugins tests/conformance tests/gate tests/replay",
+    "ci:tier1": "bun test packages servers plugins tests/conformance/runtime tests/conformance/targets tests/gate tests/replay",
+    "ci:loader": "bun test tests/conformance/loader",
     "gate": "bun run scripts/gate.ts",
     "gate:install": "bun run tests/acceptance/run.ts --only G-A",
     "gate:cross-driver": "bun run tests/acceptance/run.ts --only G-B",
