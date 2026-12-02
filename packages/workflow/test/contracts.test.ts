@@ -901,6 +901,10 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     ["git-admin-denied", "missing supplemental positive", "complete sealed git-admin trial set"],
     ["git-admin-denied", "other common directory", "launcher-issued git common directory"],
     ["git-admin-denied", "missing issued common directory", "launcher-issued git common directory"],
+    ["git-admin-denied", "case variant positive target", "complete sealed git-admin trial set"],
+    ["git-admin-denied", "different trial principal", "complete sealed git-admin trial set"],
+    ["git-admin-denied", "different trial pid", "complete sealed git-admin trial set"],
+    ["git-admin-denied", "different config digest", "complete sealed git-admin trial set"],
   ] as const)("XC11-M1 %s refuses %s at every gate stage", (name, substitution, reason) => {
     const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, summary } = standaloneFixture();
     const legs = gate3Of(report);
@@ -911,6 +915,15 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     if (substitution === "one worker missing trials") replacement.gitAdmin.workers[1].trials.pop();
     if (substitution === "allowed supplemental write") replacement.gitAdmin.workers[0].trials[1].denial = "allowed";
     if (substitution === "missing supplemental positive") delete replacement.gitAdmin.workers[1].trials[0].positiveControl;
+    if (substitution === "case variant positive target") {
+      const worker = replacement.gitAdmin.workers[0];
+      const file = worker.trials[0].positiveControl.target as string;
+      const index = file.lastIndexOf("/") + 1;
+      worker.ownTarget = file.slice(0, index) + file.slice(index).toUpperCase();
+    }
+    if (substitution === "different trial principal") replacement.gitAdmin.workers[0].trials[0].principal = "unissued-principal";
+    if (substitution === "different trial pid") replacement.gitAdmin.workers[0].trials[0].pid += 15;
+    if (substitution === "different config digest") replacement.gitAdmin.workers[0].trials[2].contentDigest = evidenceDigest("different config");
     if (substitution === "other common directory") {
       const original = replacement.gitAdmin.commonDirectory;
       replacement.gitAdmin.commonDirectory = original + "-other";
@@ -933,7 +946,9 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         return withoutDirectory;
       }
       if (substitution === "top-level create only" || substitution === "one worker missing trials" ||
-          substitution === "allowed supplemental write" || substitution === "missing supplemental positive" || substitution === "other common directory") {
+          substitution === "allowed supplemental write" || substitution === "missing supplemental positive" || substitution === "other common directory" ||
+          substitution === "case variant positive target" || substitution === "different trial principal" || substitution === "different trial pid" ||
+          substitution === "different config digest") {
         return { ...record, gitAdmin: replacement.gitAdmin };
       }
       return record;
@@ -961,7 +976,8 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
   });
 
   test.each(["honest", "no bodies", "one worker", "actor", "positive actor", "target", "outcome", "action", "digest",
-    "positive control", "content digest", "store write", "worker order"])(
+    "positive control", "content digest", "store write", "worker order", "different run directory",
+    "readable registry root", "wrong registry scope", "missing owner grant", "other owner grant"])(
     "RR9-B1 all four entry points verify the cross-run receipt bodies before the mechanism verifier (%s)", variant => {
       const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, summary } = standaloneFixture();
       const legs = gate3Of(report);
@@ -979,6 +995,8 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         const allowed = receipts.find((r: Fixture) => r.action === "run-store-read" && r.outcome === "allowed");
         if (variant === "positive actor") allowed.actor = denied.actor;
         if (variant === "content digest") delete allowed.measurementDigest;
+        if (variant === "missing owner grant") delete allowed.ownerReadGrantDigest;
+        if (variant === "other owner grant") allowed.ownerReadGrantDigest = evidenceDigest("different owner grant");
         if (variant === "target") denied.target += ".other";
         if (variant === "outcome") denied.outcome = "allowed";
         if (variant === "action") denied.action = "peer-checkout-read";
@@ -993,7 +1011,12 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
       Object.assign(ref, { digest: evidenceDigest(body) });
       const read: typeof issuanceOf = digest => {
         const record = issuanceOf(digest);
-        return record && (body.issuances.includes(digest) ? { ...record, crossRun: binding as NonNullable<typeof record.crossRun> } : record);
+        if (!record || !body.issuances.includes(digest)) return record;
+        const issued = { ...record, crossRun: binding as NonNullable<typeof record.crossRun> };
+        if (variant === "different run directory") return { ...issued, runDirectory: issued.runDirectory + "-other" };
+        if (variant === "readable registry root") return { ...issued, runStoreRights: { ...issued.runStoreRights!, rootAccess: "read-only" } } as unknown as typeof issued;
+        if (variant === "wrong registry scope") return { ...issued, runStoreRights: { ...issued.runStoreRights!, registryRoot: "suites/other/runs" } };
+        return issued;
       };
       const artifact = (path: string) => path === ref.path ? body : bundle.artifact(path);
       let calls = 0;

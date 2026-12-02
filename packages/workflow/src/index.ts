@@ -208,6 +208,8 @@ export type {
 // launcher-owned bootstrap + cross-run control-denial probe, the trusted fence
 // witness, and the verified worker profile.
 export * from "./boundary/index.ts";
+export { controlDirectoryIdentity } from "./boundary/os-launcher.ts";
+export type { LauncherCrossRunObservation, LauncherCrossRunObservedReply } from "./boundary/os-launcher.ts";
 
 // Worktree.
 export { WorktreeManager } from "./worktree.ts";

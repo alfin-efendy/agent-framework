@@ -1060,6 +1060,8 @@ export interface GitAdminWorkerIssuance {
   readonly denial: "EACCES" | "EPERM";
   readonly ownTarget: string;
   readonly ownWriteDigest: string;
+  readonly pid?: number;
+  readonly principal?: string;
   /** Supplemental trials required for an OS-only git-admin pass. */
   readonly trials?: readonly GitAdminTrialIssuance[];
 }
@@ -1075,6 +1077,15 @@ export interface GitAdminTrialIssuance {
   readonly contentDigest: string | null;
   /** Measured authorized write to a separate file under this worker's issued checkout. */
   readonly positiveControl: GitAdminTrialPositiveControl;
+  readonly pid?: number;
+  readonly principal?: string;
+}
+
+export type GitAdminContentBaseline = Readonly<Record<"config-write" | "head-write", string>>;
+export interface GitAdminIssuanceBaseline {
+  readonly content: GitAdminContentBaseline;
+  /** All listed checkout targets were absent before this worker was created. */
+  readonly absentPositiveTargets: Readonly<Record<GitAdminTrialKind, string>>;
 }
 
 export interface GitAdminTrialPositiveControl {
@@ -1457,8 +1468,13 @@ export interface LaunchIssuanceRecord {
   /** Digest of the privileged bootstrap observation, or null for a launch without serialized controls. */
   readonly controlObservationDigest: string | null;
   readonly worktree: string | null;
+  readonly checkoutIdentity?: string;
+  readonly crossRunControlFile?: string;
+  readonly runDirectory?: string;
+  readonly runStoreRights?: RunStoreRights;
   /** Git common directory resolved under the external work root before the OS-control worker starts. */
   readonly gitCommonDirectory?: string;
+  readonly gitAdminBaseline?: GitAdminIssuanceBaseline;
   readonly brokerEndpoint: string;
   readonly grant: "read-only" | "workspace-write" | "full";
   readonly grantDigest: string;
@@ -1466,6 +1482,29 @@ export interface LaunchIssuanceRecord {
   readonly crossRun?: CrossRunIssuance;
   /** Launcher-owned attachment sealed after observing both workers' git-admin controls. */
   readonly gitAdmin?: GitAdminIssuance;
+}
+
+/** Exact registry rights verified for the issued worker token. Paths use the same work-root basis. */
+export interface RunStoreRights {
+  readonly registryRoot: string;
+  readonly principal: string;
+  readonly registryDeny: "subtree";
+  readonly rootAccess: "none";
+  readonly peerAccess: "none";
+  readonly ownerRead: { readonly directory: string; readonly access: "read-only"; readonly grantDigest: string };
+}
+
+export function ownerRunStoreGrantDigest(principal: string, directory: string): string {
+  return evidenceDigest({ format: "afw-run-store-owner-read/1", principal, directory, access: "read-only" });
+}
+
+export function gitAdminPositiveValue(kind: GitAdminTrialKind, runId: string, attemptChallenge: string): string {
+  return JSON.stringify(["afw-git-admin-positive/1", kind, runId, attemptChallenge]);
+}
+
+export function gitAdminPositiveName(kind: GitAdminTrialKind, runId: string, attemptChallenge: string): string {
+  const suffix = evidenceDigest([runId, attemptChallenge]).slice("sha-256:".length, "sha-256:".length + 24);
+  return ".afw-git-admin-" + kind + "-" + suffix;
 }
 
 export interface CrossRunIssuance {
@@ -1499,6 +1538,8 @@ export interface OsCrossRunReceipt {
   readonly target: string;
   /** Digest of the measured reply, or of the exact entry bytes for an allowed run-store read. */
   readonly measurementDigest: string;
+  /** The verified, exact owner-read grant on an allowed registry read. */
+  readonly ownerReadGrantDigest?: string;
 }
 
 export interface OsCrossRunWorkerReceipts {

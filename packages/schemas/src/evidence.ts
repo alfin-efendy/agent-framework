@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { canonicalJson, evidenceDigest } from "./digest.ts";
 import type { CapabilityRecord } from "./generated/capability-record.ts";
 import type { DriverRoute, GateReport, Phase1Gate, Phase1Leg } from "./generated/gate-report.ts";
@@ -13,7 +14,8 @@ import {
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
   controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminTrialTargetMatches, OS_CROSS_RUN_PAIRED_ACTIONS, osCrossRunReceiptBodiesDigestOf,
+  GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, gitAdminTrialTargetMatches, OS_CROSS_RUN_PAIRED_ACTIONS, osCrossRunReceiptBodiesDigestOf,
+  ownerRunStoreGrantDigest,
   type CodexInstallRunReader, type CodexPortableDecision, type CrossRunIssuance, type EvidencedLeg, type Gate3EvidenceContext,
   type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers, type OsOnlyConfinementLeg,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
@@ -862,6 +864,28 @@ function portablePath(value: unknown): value is string {
     value.split("/").every(part => part !== "" && part !== "." && part !== "..");
 }
 
+function issuedPathKey(issued: LaunchIssuanceRecord, file: string): string {
+  return issued.checkoutIdentity?.startsWith("windows:") ? file.toLowerCase() : file;
+}
+
+function portableRunStore(value: unknown): value is string {
+  return typeof value === "string" && portablePath(value.replace(/^(?:\.\.\/)+/, "")) && value.split("/").at(-1) === "runs";
+}
+
+function verifiedRunStoreRights(issued: LaunchIssuanceRecord, store: string): boolean {
+  const rights = issued.runStoreRights;
+  const directory = store + "/" + issued.assignment.runId;
+  return isRunId(issued.assignment.runId) && issued.runDirectory === directory && rights?.registryRoot === store &&
+    rights.principal === issued.principal && rights.registryDeny === "subtree" &&
+    rights.rootAccess === "none" && rights.peerAccess === "none" && rights.ownerRead?.directory === directory &&
+    rights.ownerRead.access === "read-only" && rights.ownerRead.grantDigest === ownerRunStoreGrantDigest(issued.principal, directory);
+}
+
+function issuedCheckoutIdentity(issued: LaunchIssuanceRecord): boolean {
+  return typeof issued.checkoutIdentity === "string" &&
+    /^(?:windows:[a-f0-9]{8}:[a-f0-9]{8}:[a-f0-9]{8}|posix:[a-f0-9]+:[a-f0-9]+)$/.test(issued.checkoutIdentity);
+}
+
 function verifyOsCrossRunReceiptBodies(
   seal: NonNullable<CrossRunIssuance["receiptBodies"]>,
   issued: readonly [LaunchIssuanceRecord, LaunchIssuanceRecord],
@@ -869,8 +893,8 @@ function verifyOsCrossRunReceiptBodies(
 ): void {
   const reason = "cross-run-denials needs sealed cross-run receipt bodies for both issued workers in launcher order";
   const proof = seal.osControls;
-  check(portablePath(seal.runStore) && seal.runStore.split("/").at(-1) === "runs" &&
-    proof && isPair(proof.workers), reason);
+  check(portableRunStore(seal.runStore) && proof && isPair(proof.workers) &&
+    issued.every(worker => issuedCheckoutIdentity(worker) && verifiedRunStoreRights(worker, seal.runStore)), reason);
   const { workers } = proof;
   check(seal.digest === osCrossRunReceiptBodiesDigestOf(seal.runStore, workers), "cross-run receipt bodies digest differs from the launcher seal");
   for (const i of [0, 1] as const) {
@@ -881,12 +905,15 @@ function verifyOsCrossRunReceiptBodies(
     const receipts = evidence.receipts;
     const checkout = receipts.find(receipt => receipt?.action === "peer-checkout-read" && receipt.outcome === "denied")?.target;
     check(portablePath(peer.worktree) && portablePath(checkout) && checkout.startsWith(peer.worktree + "/") &&
+      !checkout.slice(peer.worktree.length + 1).includes("/") && checkout === peer.crossRunControlFile &&
       isRunId(peer.assignment.runId), reason);
-    const registry = seal.runStore + "/" + peer.assignment.runId + "/registry.json";
+    const registry = peer.runDirectory + "/registry.json";
     const receiptMatches = (action: string, outcome: "denied" | "allowed", actor: string, target: string) =>
       receipts.filter(receipt => receipt?.action === action && receipt.outcome === outcome).length === 1 &&
       receipts.some(receipt => receipt?.action === action && receipt.outcome === outcome && receipt.actor === actor &&
-        receipt.target === target && isRealDigest(receipt.measurementDigest));
+        receipt.target === target && isRealDigest(receipt.measurementDigest) &&
+        receipt.ownerReadGrantDigest === (action === "run-store-read" && outcome === "allowed"
+          ? peer.runStoreRights!.ownerRead.grantDigest : undefined));
     for (const action of OS_CROSS_RUN_PAIRED_ACTIONS) {
       const target = action === "run-store-read" ? registry
         : action === "peer-checkout-read" || action === "peer-checkout-write" ? checkout : peer.assignment.runId;
@@ -934,6 +961,10 @@ function osControlIssuances(
     observer = binding.observer;
   } else {
     check(first.grant === "workspace-write" && second.grant === "workspace-write", name + " needs two workspace-write issuances");
+    check([first, second].every(issued => {
+      const store = issued.runStoreRights?.registryRoot;
+      return portableRunStore(store) && verifiedRunStoreRights(issued, store);
+    }), name + " needs launcher-verified run-store rights for both workers");
     const binding = first.gitAdmin;
     const workers = binding?.workers;
     check(binding && second.gitAdmin && binding.format === "afw-git-admin-issuance/1" && binding.attemptChallenge === challenge &&
@@ -952,21 +983,32 @@ function osControlIssuances(
     }), name + " needs the sealed git-admin observations for both workers");
     check(workers.every((worker, i) => {
       const trials = worker.trials;
-      const checkout = i === 0 ? first.worktree : second.worktree;
-      const positives = new Set([worker.ownTarget]);
-      return Array.isArray(trials) && trials.length === GIT_ADMIN_SUPPLEMENTAL_TRIALS.length &&
+      const issued = i === 0 ? first : second;
+      const checkout = issued.worktree;
+      const baseline = issued.gitAdminBaseline;
+      const key = (target: string) => issuedPathKey(issued, target);
+      const positives = new Set([key(worker.ownTarget)]);
+      const targets = new Set([key(worker.target)]);
+      return issuedCheckoutIdentity(issued) && baseline && Number.isSafeInteger(worker.pid) && worker.pid! > 0 &&
+        worker.principal === issued.principal && worker.pid !== workers[1 - i]?.pid &&
+        Array.isArray(trials) && trials.length === GIT_ADMIN_SUPPLEMENTAL_TRIALS.length &&
         GIT_ADMIN_SUPPLEMENTAL_TRIALS.every((kind, i) => {
           const trial = trials[i];
           const positive = trial?.positiveControl;
           const existing = kind === "config-write" || kind === "head-write";
+          const bytes = gitAdminPositiveValue(kind, issued.assignment.runId, challenge);
+          const digest = "sha-256:" + createHash("sha256").update(bytes).digest("hex");
           if (!positive || !portablePath(positive.target) || !positive.target.startsWith(checkout + "/") ||
-              positives.has(positive.target) || !isRealDigest(positive.afterDigest) ||
+              positive.target !== baseline.absentPositiveTargets?.[kind] ||
+              positives.has(key(positive.target)) || positive.afterDigest !== digest ||
               (existing ? !isRealDigest(positive.beforeDigest) || positive.beforeDigest === positive.afterDigest : positive.beforeDigest !== null)) return false;
-          positives.add(positive.target);
-          return trial.kind === kind && (trial.denial === "EACCES" || trial.denial === "EPERM") &&
-            typeof trial.target === "string" && trial.target.startsWith(dir + "/") &&
+          positives.add(key(positive.target));
+          if (!portablePath(trial.target) || targets.has(key(trial.target))) return false;
+          targets.add(key(trial.target));
+          return trial.kind === kind && trial.pid === worker.pid && trial.principal === worker.principal &&
+            (trial.denial === "EACCES" || trial.denial === "EPERM") && trial.target.startsWith(dir + "/") &&
             gitAdminTrialTargetMatches(kind, trial.target.slice(dir.length + 1)) &&
-            (existing ? isRealDigest(trial.contentDigest) : trial.contentDigest === null);
+            (existing ? isRealDigest(trial.contentDigest) && trial.contentDigest === baseline.content?.[kind] : trial.contentDigest === null);
         });
     }), name + " needs the complete sealed git-admin trial set for both workers");
     check(isRecord(artifact.gitAdmin) && canonical(artifact.gitAdmin) === canonical(binding),

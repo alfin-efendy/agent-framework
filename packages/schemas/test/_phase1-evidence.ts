@@ -1,7 +1,9 @@
 // Offline evidence built from the original contract fixtures for verifier tests.
+import { createHash } from "node:crypto";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
-  GIT_ADMIN_SUPPLEMENTAL_TRIALS, isOsOnlyConfinementLeg, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, OS_CROSS_RUN_PAIRED_ACTIONS,
+  GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, isOsOnlyConfinementLeg, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, OS_CROSS_RUN_PAIRED_ACTIONS,
+  ownerRunStoreGrantDigest, type GitAdminIssuanceBaseline,
   prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CrossRunIssuance, type GitAdminIssuance, type HarnessId, type LaunchIssuanceRecord, type OsCrossRunReceipt,
   type OsCrossRunWorkerReceipts, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
@@ -215,12 +217,26 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
               executorWrite: { ...original.controls.executorWrite, workerIdentity: record.account, grantDigest: record.grantDigest } } };
           });
           const commonDirectory = "suites/os-control-repo/.git";
-          const issued = records.map(({ crossRun: _binding, ...record }, i) => ({
-            ...record, launcherRevision: report.revision, attemptChallenge,
-            ...(ref.mechanism === "git-admin-denied" && { grant: "workspace-write" as const, gitCommonDirectory: commonDirectory }),
-            osControlWorker: { workerId: workerIds[i]!, workerIds },
-            controlObservationDigest: controlObservationDigestOf(observations[i]!),
-          }));
+          const issued = records.map(({ crossRun: _binding, ...record }, i) => {
+            const directory = boot.runStore + "/" + record.assignment.runId;
+            const gitAdminBaseline: GitAdminIssuanceBaseline = {
+              content: { "config-write": evidenceDigest("config"), "head-write": evidenceDigest("HEAD") },
+              absentPositiveTargets: { "ref-create": record.worktree + "/positive-ref-create", "object-create": record.worktree + "/positive-object-create",
+                "config-write": record.worktree + "/positive-config-write", "head-write": record.worktree + "/positive-head-write",
+                "hook-create": record.worktree + "/positive-hook-create" },
+            };
+            return {
+              ...record, launcherRevision: report.revision, attemptChallenge,
+              checkoutIdentity: "windows:01234567:00000000:0000000" + (i + 1),
+              crossRunControlFile: record.worktree + "/control.txt", runDirectory: directory,
+              runStoreRights: { registryRoot: boot.runStore, principal: record.principal, registryDeny: "subtree" as const,
+                rootAccess: "none" as const, peerAccess: "none" as const, ownerRead: {
+                  directory, access: "read-only" as const, grantDigest: ownerRunStoreGrantDigest(record.principal, directory) } },
+              ...(ref.mechanism === "git-admin-denied" && { grant: "workspace-write" as const, gitCommonDirectory: commonDirectory, gitAdminBaseline }),
+              osControlWorker: { workerId: workerIds[i]!, workerIds },
+              controlObservationDigest: controlObservationDigestOf(observations[i]!),
+            };
+          });
           body.issuances = issued.map(evidenceDigest);
           body.format = "afw-gate3-confinement/1";
           body.controls = osConfinementControlsOf(ref.mechanism, observer);
@@ -239,6 +255,7 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
               const receipt = (action: OsCrossRunReceipt["action"], outcome: OsCrossRunReceipt["outcome"], target: string): OsCrossRunReceipt => ({
                 action, outcome, target, actor: outcome === "denied" ? worker.principal : peer.principal,
                 measurementDigest: evidenceDigest([worker.assignment.runId, action, outcome, target]),
+                ...(action === "run-store-read" && outcome === "allowed" && { ownerReadGrantDigest: peer.runStoreRights.ownerRead.grantDigest }),
               });
               return { issuanceDigest: i === 0 ? left : right, receipts: [
                 ...OS_CROSS_RUN_PAIRED_ACTIONS.flatMap(action => {
@@ -266,12 +283,16 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
                 observationDigest: evidenceDigest([attemptChallenge, "git-admin", i]),
                 target: commonDirectory + "/write-test-" + i, ownTarget: issued[i]!.worktree + "/own.txt",
                 ownWriteDigest: evidenceDigest(issued[i]!.assignment.runId),
+                pid: i + 1, principal: issued[i]!.principal,
                 trials: GIT_ADMIN_SUPPLEMENTAL_TRIALS.map(kind => {
                   const existing = kind === "config-write" || kind === "head-write";
+                  const after = gitAdminPositiveValue(kind, issued[i]!.assignment.runId, attemptChallenge);
                   return { kind, target: commonDirectory + "/" + targets[kind], denial: "EACCES" as const,
                     contentDigest: existing ? evidenceDigest(targets[kind]) : null,
+                    pid: i + 1, principal: issued[i]!.principal,
                     positiveControl: { target: issued[i]!.worktree + "/positive-" + kind,
-                      beforeDigest: existing ? evidenceDigest([kind, "before"]) : null, afterDigest: evidenceDigest([kind, "after"]) } };
+                      beforeDigest: existing ? evidenceDigest([kind, "before"]) : null,
+                      afterDigest: "sha-256:" + createHash("sha256").update(after).digest("hex") } };
                 }),
               };
             };

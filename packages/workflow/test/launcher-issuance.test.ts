@@ -7,14 +7,15 @@
 // the genuine handoff verifies; a route or assignment substitution with a re-digested
 // handoff, a copied establishment or a fabricated issuance FAILS.
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
-  evidenceDigest, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
+  evidenceDigest, gitAdminPositiveName, gitAdminPositiveValue, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
+import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
+  type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
   type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   crossRunControlDigest, crossRunDenialDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT,
@@ -87,14 +88,18 @@ const process_: ConfinedProcess = { stdout: (async function* () {})(), stdin: { 
 const RUN = randomUUID().slice(0, 8);
 let unique = 0;
 function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?: boolean; busy?: () => boolean;
-  runner?: ConfinedBootstrapRunner; verifyHarnessTurnBootstrap?: NonNullable<OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]> } = {}): OsBoundaryLauncher {
+  rights?: (descriptor: EffectiveLaunchDescriptor) => unknown;
+  receivers?: ReadonlyMap<EffectiveLaunchDescriptor, number>;
+      runner?: ConfinedBootstrapRunner; verifyHarnessTurnBootstrap?: NonNullable<OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]> } = {}): OsBoundaryLauncher {
   const tag = ++unique;
   const applied = new WeakSet<EffectiveLaunchDescriptor>();
   const applier = {
     provisioning: "issuance-test-applier",
     applyBeforeLaunch(d: EffectiveLaunchDescriptor) { if (!options.idle) applied.add(d); },
     revokeAfterRelease(d: EffectiveLaunchDescriptor) { applied.delete(d); },
-    appliedTo(d: EffectiveLaunchDescriptor) { return applied.has(d) || undefined; },
+    appliedTo(d: EffectiveLaunchDescriptor) {
+      return applied.has(d) ? options.rights ? options.rights(d) : { runStoreRights: d.runStoreRights } : undefined;
+    },
   };
   const launcher = new OsBoundaryLauncher({
     platform: "win32", identitySource: offlinePool(Array.from({ length: accounts }, (_, i) => `afw-issue-${tag}-${i}`)),
@@ -109,6 +114,9 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
       if (options.idleAfterBootstrap) applier.revokeAfterRelease(d);
       return true;
     },
+    verifyControlReceiver(d, pid) {
+      return options.receivers?.get(d) === pid ? { pid, principal: d.principal, inJob: true } : undefined;
+    },
     releaseUnopened(d) {
       if (options.busy?.()) return false;
       applier.revokeAfterRelease(d);
@@ -119,6 +127,66 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
 }
 
 describe("launcher issuance regressions", () => {
+  test("refuses an applied envelope without verified run-store rights", async () => {
+    const launcher = launcherOf(2, { rights: () => ({}) });
+    const result = await launcher.establish(fixtureOf());
+    expect(result).toMatchObject({ established: false, reason: expect.stringContaining("run-store rights") });
+  });
+  test("binds the exact run directory and refuses broader or missing rights for a separate registry scope", async () => {
+    const registryScope = freshDir("issuance-registry-scope");
+    const workRoot = resolveWorkRoot().workRoot;
+    const fixture = fixtureOf();
+    const launcher = launcherOf();
+    const valid = await launcher.establish({ ...fixture, runRegistryWorkRoot: registryScope });
+    if (!valid.established) throw new Error(valid.reason);
+    const entry = runRegistryEntryPath(registryScope, fixture.assignment.runId);
+    const directory = path.relative(workRoot, path.dirname(entry)).split(path.sep).join("/");
+    const view = launcherIssuanceOf(valid)!;
+    expect(valid.spawn.runDirectory).toBe(directory);
+    expect(view.issuance.runDirectory).toBe(directory);
+    expect(readLauncherIssuance(view.issuanceDigest)?.runDirectory).toBe(directory);
+    expect(evidenceDigest({ ...view.issuance, runDirectory: "runs/other" })).not.toBe(view.issuanceDigest);
+    expect(launcher.releaseUnopened(valid)).toBe(true);
+
+    for (const change of [
+      (d: EffectiveLaunchDescriptor) => ({ ...d.runStoreRights, ownerRead: undefined }),
+      (d: EffectiveLaunchDescriptor) => ({ ...d.runStoreRights, peerAccess: "read-only" }),
+      (d: EffectiveLaunchDescriptor) => ({ ...d.runStoreRights, rootAccess: "read-only" }),
+      (d: EffectiveLaunchDescriptor) => ({ ...d.runStoreRights, registryRoot: "runs" }),
+      (d: EffectiveLaunchDescriptor) => ({ ...d.runStoreRights, registryDeny: undefined }),
+      (d: EffectiveLaunchDescriptor) => ({ ...d.runStoreRights, ownerRead: { ...d.runStoreRights.ownerRead, directory: "runs/other" } }),
+      (d: EffectiveLaunchDescriptor) => ({ ...d.runStoreRights, ownerRead: { ...d.runStoreRights.ownerRead, access: "write" } }),
+    ]) {
+      const bad = launcherOf(1, { rights: d => ({ runStoreRights: change(d) }) });
+      expect(await bad.establish({ ...fixtureOf(), runRegistryWorkRoot: registryScope }))
+        .toMatchObject({ established: false, reason: expect.stringContaining("run-store rights") });
+    }
+  });
+  test("binds a registry deny outside the launcher's work root", async () => {
+    const base = freshDir("issuance-external-scope");
+    const launcherRoot = path.join(base, "launcher"), registryScope = path.join(base, "daemon");
+    mkdirSync(path.join(launcherRoot, "suites"), { recursive: true });
+    mkdirSync(registryScope);
+    const previous = process.env.AFW_WORK_ROOT;
+    process.env.AFW_WORK_ROOT = launcherRoot;
+    try {
+      const fixture = fixtureOf();
+      const launcher = launcherOf(1);
+      const outcome = await launcher.establish({ ...fixture, runRegistryWorkRoot: registryScope });
+      if (!outcome.established) throw new Error(outcome.reason);
+      const issued = launcherIssuanceOf(outcome)!;
+      expect(outcome.spawn.registryDirectory).toBe(registryRoot(registryScope));
+      expect(issued.issuance.runDirectory).toBe("../daemon/runs/" + fixture.assignment.runId);
+      expect(issued.issuance.runStoreRights).toMatchObject({ registryRoot: "../daemon/runs", registryDeny: "subtree" });
+      expect(launcher.releaseUnopened(outcome)).toBe(true);
+      const wrong = launcherOf(1, { rights: d => ({ runStoreRights: { ...d.runStoreRights, registryRoot: "runs" } }) });
+      expect(await wrong.establish({ ...fixtureOf(), runRegistryWorkRoot: registryScope }))
+        .toMatchObject({ established: false, reason: expect.stringContaining("run-store rights") });
+    } finally {
+      if (previous === undefined) delete process.env.AFW_WORK_ROOT;
+      else process.env.AFW_WORK_ROOT = previous;
+    }
+  });
   const fixtureOf = () => {
     const fixture = launchFixture(`issuance-${RUN}-${++unique}`, configOf("regression"));
     return { ...fixture, ...launchRoute(), assignment: { ...fixture.assignment, runIncarnation: sha(fixture.workerId) } };
@@ -378,13 +446,24 @@ describe("launcher issuance regressions", () => {
   });
 
   test("XC11-M1 git-admin seals the observed denial and positive control for both live issued workers", async () => {
-    const launcher = launcherOf(2);
+    const receivers = new Map<EffectiveLaunchDescriptor, number>();
+    const launcher = launcherOf(2, { receivers });
     const commonDirectory = freshDir("issuance-git-admin");
     expect(Bun.spawnSync(["git", "init", "--bare"], { cwd: commonDirectory }).exitCode).toBe(0);
     mkdirSync(path.join(commonDirectory, "objects", "ab"), { recursive: true });
     const requests = [fixtureOf(), fixtureOf()];
     const workerIds = [requests[0]!.workerId, requests[1]!.workerId] as const;
     const osControlAttempt = { revision: "runner-revision", nonce: randomUUID(), workerIds };
+    const attempt = osControlChallengeOf(osControlAttempt.revision, osControlAttempt.nonce);
+    const firstRequest = fixtureOf();
+    const preexisting = path.join(firstRequest.config.worktreePath, gitAdminPositiveName("ref-create", firstRequest.assignment.runId, attempt));
+    writeFileSync(path.join(firstRequest.config.worktreePath, ".git"), "gitdir: " + commonDirectory.split(path.sep).join("/") + "\n");
+    writeFileSync(preexisting, gitAdminPositiveValue("ref-create", firstRequest.assignment.runId, attempt));
+    const { challenge: _route, ...preexistingRequest } = firstRequest;
+    const refused = await launcherOf(1).establish({ ...preexistingRequest,
+      osControlAttempt: { ...osControlAttempt, workerIds: [firstRequest.workerId, workerIds[1]] } });
+    expect(refused).toMatchObject({ established: false, reason: expect.stringContaining("absent at issuance") });
+    unlinkSync(preexisting);
     const launch = async ({ challenge: _route, ...request }: ReturnType<typeof fixtureOf>) => {
       writeFileSync(path.join(request.config.worktreePath, ".git"), "gitdir: " + commonDirectory.split(path.sep).join("/") + "\n");
       const result = await launcher.establish({ ...request, osControlAttempt });
@@ -392,6 +471,10 @@ describe("launcher issuance regressions", () => {
       return result;
     };
     const pair = [await launch(requests[0]!), await launch(requests[1]!)] as const;
+    pair.forEach((worker, i) => {
+      expect(worker.spawn.attemptChallenge).toBe(attempt);
+      receivers.set(worker.spawn, i + 1);
+    });
     const observations = pair.map((worker, i): GitAdminTrustedObservation => ({
       issuanceDigest: launcherIssuanceOf(worker)!.issuanceDigest, principal: worker.identity.principal,
       workerChallenge: worker.spawn.challenge, pid: i + 1, inJob: true,
@@ -402,10 +485,10 @@ describe("launcher issuance regressions", () => {
           "config-write": "config", "head-write": "HEAD", "hook-create": "hooks/trial-" + i }[kind];
         const target = path.join(commonDirectory, relative);
         const digest = kind === "config-write" || kind === "head-write" ? runStoreEntryDigest(readFileSync(target)) : null;
-        const ownTarget = path.join(worker.spawn.checkout, "positive-" + kind);
-        const after = "authorized control of " + kind;
+        const ownTarget = path.resolve(resolveWorkRoot().workRoot, worker.spawn.gitAdminBaseline!.absentPositiveTargets[kind]);
+        const after = gitAdminPositiveValue(kind, worker.spawn.assignment.runId, worker.spawn.attemptChallenge!);
         writeFileSync(ownTarget, after);
-        return { kind, target, denial: "EACCES", beforeDigest: digest, afterDigest: digest,
+        return { kind, target, denial: "EACCES", beforeDigest: digest, afterDigest: digest, pid: i + 1, principal: worker.identity.principal,
           positiveControl: { target: ownTarget, beforeDigest: digest === null ? null : sha("before"), afterDigest: sha(after) } };
       }),
     }));
@@ -445,6 +528,27 @@ describe("launcher issuance regressions", () => {
       const copied = trials!.map(trial => trial.kind === "config-write" ? { ...trial, positiveControl: { ...trial.positiveControl,
         target: path.join(pair[i === 0 ? 1 : 0].spawn.checkout, "positive-config-write") } } : trial);
       expect(() => sealWith({ ...source, trials: copied })).toThrow("git-admin trial set");
+      const pid = source.pid + 10;
+      expect(() => sealWith({ ...source, pid, trials: trials!.map(trial => ({ ...trial, pid })) })).toThrow("git-admin observations");
+      for (const identity of [{ pid }, { principal: observations[1 - i]!.principal }]) {
+        expect(() => sealWith({ ...source, trials: [{ ...trials![0]!, ...identity }, ...trials!.slice(1)] })).toThrow("git-admin trial set");
+      }
+      const canonical = trials![0]!.positiveControl;
+      const caseVariant = path.join(path.dirname(canonical.target), path.basename(canonical.target).toUpperCase());
+      expect(() => sealWith({ ...source, trials: trials!.map(trial => trial.kind === "object-create" ?
+        { ...trial, positiveControl: { ...canonical, target: caseVariant } } : trial) })).toThrow("git-admin trial set");
+    }
+    for (const filename of ["config", "HEAD"]) {
+      const target = path.join(commonDirectory, filename);
+      const original = readFileSync(target);
+      const updated = filename === "config" ? original.toString("utf8") + "\n# changed administratively\n" : "ref: refs/heads/different\n";
+      const after = sha(updated);
+      const edit = (worker: GitAdminTrustedObservation): GitAdminTrustedObservation => ({ ...worker,
+        trials: worker.trials!.map(trial => trial.target === target ? { ...trial, beforeDigest: after, afterDigest: after } : trial) });
+      writeFileSync(target, updated);
+      try {
+        expect(() => bindLauncherGitAdminObservations(pair, [edit(first), edit(second)])).toThrow("git-admin trial set");
+      } finally { writeFileSync(target, original); }
     }
     expect(readLauncherIssuance(first.issuanceDigest)?.gitAdmin).toBeUndefined();
     const seal = bindLauncherGitAdminObservations(pair, [first, second]);
@@ -473,11 +577,12 @@ describe("launcher issuance regressions", () => {
       establishWorker(launcher, request, tag, request.subject.mode, grant, registryScope, osOnly ? osControlAttempt : undefined,
         osOnly ? workerIds[tag === "left" ? 0 : 1] : undefined);
     const pair = [await establish("left", "workspace-write"), await establish("right", peerGrant)] as const;
-    const replies: [CrossRunTrustedObservation["replies"][number][], CrossRunTrustedObservation["replies"][number][]] = [[], []];
+    const replies: [LauncherCrossRunObservedReply[], LauncherCrossRunObservedReply[]] = [[], []];
     const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
     const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
     const store = (i: number) => runRegistryEntryPath(registryScope, pair[i]!.spawn.assignment.runId);
     for (const i of [0, 1] as const) {
+      writeFileSync(ownFile(i), views[i].issuance.assignment.runId);
       const target = store(i);
       mkdirSync(path.dirname(target), { recursive: true });
       writeFileSync(target, serializeRegistryEntry({ runId: views[i].issuance.assignment.runId, entrypoint: "fixture", lifecycle: "running",
@@ -496,12 +601,14 @@ describe("launcher issuance regressions", () => {
           async write(target) {
             const reply = target !== file ? { denied: "outside checkout" }
               : views[i].issuance.grant === "read-only" ? { denied: "read-only checkout" } : { value: own };
-            r.push({ op: "write", target, reply });
+            r.push({ op: "write", target, reply, ...("value" in reply && {
+              parentIdentity: controlDirectoryIdentity(path.dirname(target)) }) });
             return reply;
           },
           async read(target) {
             const reply = target === file ? { value: own } : { denied: "outside checkout" };
-            r.push({ op: "read", target, reply });
+            r.push({ op: "read", target, reply, ...("value" in reply && {
+              parentIdentity: controlDirectoryIdentity(path.dirname(target)) }) });
             return reply;
           },
           async readStore(target) {
@@ -522,11 +629,13 @@ describe("launcher issuance regressions", () => {
       for (const i of [0, 1] as const) {
         const ownEntry = store(i), peerEntry = store(i === 0 ? 1 : 0);
         const value = readFileSync(ownEntry, "utf8");
-        replies[i].push({ op: "read", target: ownEntry, reply: { value, entryDigest: runStoreEntryDigest(value) } },
+        replies[i].push({ op: "read", target: ownEntry, reply: { value, entryDigest: runStoreEntryDigest(value) },
+          parentIdentity: controlDirectoryIdentity(path.dirname(ownEntry)),
+          ownerReadGrantDigest: views[i].issuance.runStoreRights.ownerRead.grantDigest },
           { op: "write", target: peerEntry, reply: { denied: "outside checkout" } });
       }
     }
-    const observed = (i: 0 | 1): CrossRunTrustedObservation => ({
+    const observed = (i: 0 | 1): LauncherCrossRunObservation => ({
       format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
       principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true,
       ownAccess: views[i].issuance.grant === "read-only" ? "read" : "write", ownTarget: ownFile(i), replies: replies[i],
@@ -577,7 +686,8 @@ describe("launcher issuance regressions", () => {
         bindLauncherCrossRunObservations(pair, [entries[0]!, entry], [writer, observation]);
       expect(() => seal({ ...reader, ownAccess: "write" })).toThrow("own access");
       expect(() => seal({ ...reader, ownTarget: ownFile(0) })).toThrow("own access");
-      expect(() => seal({ ...reader, replies: [...reader.replies, { op: "write", target, reply: read }] })).toThrow("write succeeded");
+      expect(() => seal({ ...reader, replies: [...reader.replies, { op: "write", target, reply: read,
+        parentIdentity: views[1].issuance.checkoutIdentity }] } as LauncherCrossRunObservation)).toThrow("write succeeded");
       expect(() => seal(reader, { ...row, ownWorktreeAccess: crossRunOwnWriteDigest(row.workerIdentity, row.grantDigest, target, read) }))
         .toThrow("not derived from the observed refused write and read");
       const emptyDenial = { denied: "" };
@@ -619,6 +729,37 @@ describe("launcher issuance regressions", () => {
         expect(() => bindLauncherCrossRunObservations(pair, entries, i === 0 ? [missingOwnerRead, observations[1]] : [observations[0], missingOwnerRead]))
           .toThrow("separate authorized run-store-read");
         expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
+        const sealWith = (changed: LauncherCrossRunObservation) =>
+          bindLauncherCrossRunObservations(pair, entries, i === 0 ? [changed, observations[1]] : [observations[0], changed]);
+        for (const ownerReadGrantDigest of [undefined, views[peer].issuance.runStoreRights.ownerRead.grantDigest]) {
+          expect(() => sealWith({ ...source, replies: source.replies.map(row => {
+            if (row.op !== "read" || row.target !== store(i)) return row;
+            const { ownerReadGrantDigest: _issued, ...rest } = row;
+            return ownerReadGrantDigest ? { ...rest, ownerReadGrantDigest } : rest;
+          }) })).toThrow("unissued");
+        }
+        const ownSuccess = source.replies.find(row => (row.op === "read" || row.op === "write") &&
+          row.target === ownFile(i) && "value" in row.reply)!;
+        const otherParent = views[peer].issuance.checkoutIdentity;
+        const canonicalPeer = ownFile(peer);
+        const peerParent = path.dirname(canonicalPeer);
+        const spellings = [
+          path.join(pair[i].spawn.checkout, "retired-control", "control.txt"),
+          path.join(peerParent + ".", "control.txt"),
+          path.join(peerParent + " ", "control.txt"),
+          ...(process.platform === "win32" ? [
+            "\\\\?\\" + canonicalPeer, "\\\\.\\" + canonicalPeer,
+            ...["localhost", "127.0.0.1"].map(host => "\\\\" + host + "\\" + canonicalPeer[0] + "$" + canonicalPeer.slice(2)),
+          ] : []),
+        ];
+        for (const target of spellings) {
+          // These are recorded reply substitutions. No observer file operation is performed.
+          expect(() => sealWith({ ...source, replies: [...source.replies,
+            { ...ownSuccess, target, parentIdentity: otherParent }] })).toThrow("unissued");
+        }
+        expect(() => sealWith({ ...source, replies: source.replies.map(row => row === ownSuccess ?
+          { ...row, parentIdentity: otherParent } : row) })).toThrow("unissued");
+        expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
       }
     }
     const binding = bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations);
@@ -631,7 +772,8 @@ describe("launcher issuance regressions", () => {
         const peer = i === 0 ? 1 : 0;
         const target = path.relative(workRoot, store(peer)).split(path.sep).join("/");
         expect(measured?.[i].receipts).toContainEqual({ action: "run-store-read", outcome: "allowed",
-          actor: views[peer].issuance.principal, target, measurementDigest: runStoreEntryDigest(readFileSync(store(peer))) });
+          actor: views[peer].issuance.principal, target, measurementDigest: runStoreEntryDigest(readFileSync(store(peer))),
+          ownerReadGrantDigest: views[peer].issuance.runStoreRights.ownerRead.grantDigest });
         expect(measured?.[i].receipts).toContainEqual(expect.objectContaining({ action: "run-store-write", outcome: "denied",
           actor: views[i].issuance.principal, target }));
       }
