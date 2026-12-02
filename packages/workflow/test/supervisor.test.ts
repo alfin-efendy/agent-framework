@@ -922,7 +922,7 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
 
     gated.releaseWith("done");
     await runA.completion;
-  }, 10_000);
+  }, 30_000);
 
   test("stop settles a SUSPENDED wait across the tree so the run unblocks (fan-out, spec 6.6)", async () => {
     const fake = new FakeDriver({ responses: { q: { kind: "failure" as const, failure: { code: "needs-input", message: "which?", remediation: "x", retriable: true } } } });

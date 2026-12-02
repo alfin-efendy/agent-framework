@@ -32,6 +32,12 @@ import type { CandidateCapture, CommitReceipt, OperationAssignment } from "../sr
 
 type Dispatch = Extract<JournalRecord, { kind: "dispatch"; format: string }>;
 
+/**
+ * The per-test budget of this suite's real git and child-process work: explicit, so it never
+ * depends on the runner's default (5000 ms when `bun test` runs without `--timeout`).
+ */
+const REAL_GIT_TIMEOUT_MS = 30_000;
+
 // Only sources created by this fixture drive positive capture cases. Calls with
 // any other source still pass through the production issuer check.
 const fixtureSources = new WeakSet<NonNullable<ConstructorParameters<typeof SupervisorCommitService>[3]>>();
@@ -298,7 +304,7 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
       outputSource: "text", settlementOrder: 0, usage: {}, sideEffect: "written", value: s.payload.value, branch: "assigned", commit: candidate.candidateId,
     });
     expect(kinds(s.journal)).toEqual(["run-open", "dispatch", "writer-fenced", "candidate", "receipt", "publication", "settle"]);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("a failing checker issues no receipt, leaves the ref at base, and makes reconcile done impossible (F47)", async () => {
     const s = scene("failing-checker", { checker: new StubChecker(() => failResult(1, { reason: "assertion-failed" })) });
@@ -322,12 +328,12 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     expect(() => s.journal.append(reconcileDone(s, fabricated, candidate.candidateId))).toThrow();
     // A receipt that records a failing checker is not even a valid record.
     expect(() => s.journal.append({ kind: "receipt", format: FORMAT, ...fabricated, checkerOutcome: { ...fabricated.checkerOutcome, outcome: "fail" } })).toThrow();
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("an unexpected in-checkout file denies the whole candidate and leaves the ref at base (F48)", async () => {
     const s = scene("unexpected-file", { files: { "answer.txt": "four\n", "sneak.txt": "exfiltrate\n" } });
     await expectScopeDeniedCandidate(s, ["sneak.txt"]);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("the receipt is derived by the trusted side despite a false no-effect claim, and only the verified commit merges (F49)", async () => {
     // The 'worker' claims no effect; the trusted capture finds the real answer.txt.
@@ -350,7 +356,7 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     // Newly introduced ancestors are exactly the one verified commit.
     const introduced = git(s.repo, ["rev-list", `${s.base}..${merged.commit}`]).split("\n").filter(l => l && l !== merged.commit);
     expect(introduced).toEqual([candidate.candidateId]);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("merge refuses a commit that was never published, and refuses to enlarge the set via an unverified commit", async () => {
     const s = scene("merge-guard");
@@ -368,18 +374,18 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     expect(forged.merged).toBe(false);
     // The authorized commit still merges on its own.
     expect((await s.service.merge({ integrationBase: s.base, destination: "integration", commits: [candidate.candidateId] })).merged).toBe(true);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("bindAssignment refuses an assignment not durably bound to the dispatch", async () => {
     const s = scene("bind-guard");
     await expect(s.service.bindAssignment({ ...s.assignment, branch: "other" })).rejects.toThrow();
     await expect(s.service.bindAssignment({ ...s.assignment, permitted: [{ path: "x.txt", kinds: ["add"] }] })).rejects.toThrow();
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("captureCandidate refuses a payload whose digest differs from its value", async () => {
     const s = scene("payload-guard");
     await expect(s.service.captureCandidate(s.assignment, { value: "four", digest: digest("different") })).rejects.toThrow(/payload digest/);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("publish refuses a receipt that was never recorded by the trusted side", async () => {
     const s = scene("publish-guard");
@@ -393,7 +399,7 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     // No verifyCandidate call: the receipt is absent from the journal.
     expect((await s.service.publish(receipt)).published).toBe(false);
     expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 });
 
 describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
@@ -417,7 +423,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const captured = await supervisor.captureCandidate(s.assignment, s.payload);
     if ("state" in captured) throw new Error(captured.state);
     expect(git(s.repo, ["show", captured.candidateId + ":answer.txt"])).toBe("last worker write");
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("F49 a clean checkout with a written claim settles from the inspected tree", async () => {
     const s = scene("clean", { files: {} });
@@ -427,7 +433,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(s.journal.readAll().at(-1)).toMatchObject({ value: s.payload.value, sideEffect: "none" });
     expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
     expect(git(s.repo, ["for-each-ref", "refs/afw/quarantine"])).toBe("");
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("the transport-observed model rides on the tagged settlement (round-7 observedModel); a blank one is never recorded", async () => {
     const s = scene("observed-model", { files: {} });
@@ -437,7 +443,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const blank = scene("observed-model-blank", { files: {} });
     await blank.service.captureCandidate(blank.assignment, blank.payload, { reportedEffect: "none", observedModel: "  " });
     expect(blank.journal.readAll().at(-1)).not.toHaveProperty("observedModel");
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("no-change evidence must identify the recorded attempt and base tree", () => {
     const s = scene("no-change-evidence", { files: {} });
@@ -445,14 +451,14 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const binding = { format: FORMAT, runId, opId, attemptId };
     s.journal.append({ ...binding, kind: "writer-fenced", observation: "terminated", evidenceDigest: digest("fixture exit") });
     expect(() => s.journal.append({ ...binding, kind: "effect-disposition", effect: "none", evidenceDigest: digest("different checkout") })).toThrow(/no-change/);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("a permitted artifact alongside an ignored sibling: the ignored file is captured too and the candidate is denied", async () => {
     const s = scene("ignored", { files: { "answer.txt": "four", "extra.cache": "ignored" } });
     writeFileSync(path.join(s.repo, ".git", "info", "exclude"), "*.cache\n");
     // An ignore rule never hides a worker's in-checkout file from the capture.
     await expectScopeDeniedCandidate(s, ["extra.cache"]);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("an unsafe artifact never enters Git objects, journal or the checker", async () => {
     const marker = randomUUID();
@@ -465,7 +471,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
     expect(readFileSync(s.journal.path, "utf8")).not.toContain(marker);
     expect(s.checker.ran).toBe(false);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("a changed assigned tip blocks capture and checker invocation", async () => {
     const s = scene("moved");
@@ -474,7 +480,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     await expect(s.service.captureCandidate(s.assignment, s.payload)).rejects.toThrow(/base/);
     expect(kinds(s.journal)).not.toContain("candidate");
     expect(s.checker.ran).toBe(false);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("capture uses its durable assignment while waiting for launcher evidence", async () => {
     const s = scene("retained-scope");
@@ -494,7 +500,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const result = await capture;
     expect("candidateId" in result).toBe(true);
     expect(s.journal.readAll().at(-1)?.kind).toBe("candidate");
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("capture and verification retry reuse their durable checkpoints", async () => {
     let runs = 0;
@@ -507,7 +513,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(runs).toBe(1);
     expect(kinds(s.journal).filter(kind => kind === "candidate")).toHaveLength(1);
     expect(git(s.repo, ["for-each-ref", "--format=%(objectname)", "refs/afw/quarantine"])).toBe(candidate.candidateId);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("a detached altered payload cannot reach the checker under the original digest", async () => {
     let observed: unknown;
@@ -518,7 +524,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(observed).toEqual({ nested: ["original"] });
     if (verdict.verdict !== "pass") throw new Error("expected pass");
     expect(verdict.receipt.payloadDigest).toBe(digest(observed));
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("a witness for a different attempt leaves the checkout pending", async () => {
     const s = scene("wrong-witness");
@@ -527,7 +533,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     });
     expect(await wrong.captureCandidate(s.assignment, s.payload)).toEqual({ state: "pending" });
     expect(kinds(s.journal)).toEqual(["run-open", "dispatch"]);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test.each(["pass", "fail"])("checker %s report is projected through writer, durable journal and redelivery", async outcome => {
     const marker = randomUUID();
@@ -543,7 +549,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     }
     if (first.verdict === "pass") expect((await s.service.publish(first.receipt)).published).toBe(true);
     else expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test.each(["writer-fenced", "candidate", "receipt"])("two resumers observe the exact checkpoint across both sides of %s fsync", async cut => {
     for (const side of ["before", "after"]) {
@@ -647,7 +653,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     for (const index of indexes) {
       expect(path.relative(path.join(process.env.AFW_WORK_ROOT!, "tmp", s.assignment.runId), index).split(path.sep)[0]).toStartWith("index-");
     }
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test("durable denial and post-receipt revocation close verification and promotion", async () => {
     let calls = 0;
@@ -665,7 +671,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     await expect(s.service.verifyCandidate(s.assignment, found)).rejects.toThrow(/revoked/);
     expect((await s.service.publish(passed.receipt)).published).toBe(false);
     expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 
   test.each(["deadline", "null"])("a %s checker leaves a typed durable denial", async kind => {
     const dir = mkdtempSync(path.join(suitesRoot(), "process-denial-"));
@@ -687,7 +693,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(s.journal.readAll().at(-1)).toMatchObject({ kind: "verification-denied", outcome: "checker-failed",
       evidence: { reason: kind === "null" ? "invalid-checker-report" : "checker-deadline" } });
     expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
-  });
+  }, REAL_GIT_TIMEOUT_MS);
 });
 
 test.skipIf(!HAVE_GIT)("a stale job or missing fence evidence leaves capture pending before a checkout read", async () => {
@@ -702,7 +708,7 @@ test.skipIf(!HAVE_GIT)("a stale job or missing fence evidence leaves capture pen
     expect(await service.captureCandidate(s.assignment, s.payload)).toEqual({ state: "pending" });
   }
   expect(s.journal.readAll().some(row => row.kind === "writer-fenced" || row.kind === "candidate")).toBe(false);
-});
+}, REAL_GIT_TIMEOUT_MS);
 
 
 test.skipIf(!HAVE_GIT)("same operation ids cannot admit an unissued fence from a different checkout, grant, inputs or job incarnation", async () => {
@@ -719,4 +725,4 @@ test.skipIf(!HAVE_GIT)("same operation ids cannot admit an unissued fence from a
     expect(await service.captureCandidate(s.assignment, s.payload)).toEqual({ state: "pending" });
     expect(s.journal.readAll().some(row => row.kind === "candidate")).toBe(false);
   }
-});
+}, REAL_GIT_TIMEOUT_MS);

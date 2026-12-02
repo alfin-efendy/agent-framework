@@ -22,6 +22,11 @@ import {
 } from "../../../tests/fixtures/git-double/writer-run.ts";
 
 const PERMIT = [{ path: "answer.txt", kinds: ["add"] as const }];
+/**
+ * The per-test budget of this suite's real git and child-process work: explicit, so it never
+ * depends on the runner's default (5000 ms when `bun test` runs without `--timeout`).
+ */
+const REAL_GIT_TIMEOUT_MS = 30_000;
 
 test.if(HAVE_GIT)("an unresolved checker pin refuses even a clean writer before dispatch", async () => {
   const run = makeWriterRun("missing-checker", { writers: {} });
@@ -29,7 +34,7 @@ test.if(HAVE_GIT)("an unresolved checker pin refuses even a clean writer before 
     scriptId: "missing-checker", args: null, driverId: "writer", callerGrant: WRITER_GRANT }, WRITER_GRANT))
     .rejects.toMatchObject({ envelope: { code: "writer-assignment-invalid" } });
   expect(run.driver.dispatched).toEqual([]);
-});
+}, REAL_GIT_TIMEOUT_MS);
 
 test.if(HAVE_GIT)("a structured writer durably binds the repair rung and exact author schema", async () => {
   const payload = { answer: "four" };
@@ -49,7 +54,7 @@ test.if(HAVE_GIT)("a structured writer durably binds the repair rung and exact a
   const resumed = await run.freshSupervisor().resume(result.runId, result.capabilityToken, WRITER_GRANT);
   expect(resumed.value).toEqual(payload);
   expect(run.driver.dispatched).toHaveLength(1);
-});
+}, REAL_GIT_TIMEOUT_MS);
 
 test.if(HAVE_GIT)("publication recovery preserves the accepted result-tool receipt", async () => {
   const value = { answer: "four" };
@@ -82,7 +87,7 @@ test.if(HAVE_GIT)("publication recovery preserves the accepted result-tool recei
   expect(run.runRecords(first.runId).find((row) => row.kind === "settle")).toMatchObject({
     outputSource: "result-tool", resultToolReceipt: { attemptId: `${opId}-a1`, outputDigest },
   });
-});
+}, REAL_GIT_TIMEOUT_MS);
 
 test.if(HAVE_GIT)("trusted capture overrides a false no-effect claim and publishes the verified commit", async () => {
   const run = makeWriterRun("int-pass", { writers: { "write the answer": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "none" } } });
@@ -102,7 +107,7 @@ test.if(HAVE_GIT)("trusted capture overrides a false no-effect claim and publish
   if (merge.merged) {
     expect(revList(run.repo, `${run.base}..${merge.commit}`).filter((c) => c !== merge.commit)).toEqual([tip]);
   }
-});
+}, REAL_GIT_TIMEOUT_MS);
 
 test.if(HAVE_GIT)("a failing checker (despite a worker pass claim) issues no receipt and leaves the ref at base", async () => {
   const run = makeWriterRun("int-fail", {
@@ -117,7 +122,7 @@ test.if(HAVE_GIT)("a failing checker (despite a worker pass claim) issues no rec
   const opId = `${runId}-call-0`;
   expect(run.commitKinds(runId, opId)).toEqual(["run-open", "dispatch", "writer-fenced", "candidate", "verification-denied"]);
   expect(run.assignedTip(runId)).toBe(run.base);
-});
+}, REAL_GIT_TIMEOUT_MS);
 
 test.if(HAVE_GIT)("an unexpected in-checkout file denies the whole candidate before the checker; a valid sibling still merges", async () => {
   const run = makeWriterRun("int-scope", {
@@ -162,4 +167,4 @@ test.if(HAVE_GIT)("an unexpected in-checkout file denies the whole candidate bef
   expect(show(run.repo, "integration:answer.txt")).toBe("four");
   // The quarantined, denied candidate never reaches the integration tree.
   expect(run.git(["ls-tree", "-r", "--name-only", "integration"]).split("\n")).not.toContain("sneak.txt");
-});
+}, REAL_GIT_TIMEOUT_MS);

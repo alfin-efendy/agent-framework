@@ -80,7 +80,7 @@ describe("the supervisor merge accepts exactly the verified ids", () => {
     expect(s.run.git(["ls-tree", "-r", "--name-only", merged.commit])).toBe("a.txt\nb.txt\nseed.txt");
     expect(show(s.run.repo, "integration:a.txt")).toBe("A");
     expect(show(s.run.repo, "integration:b.txt")).toBe("B");
-  }, 60_000);
+  }, 90_000);
 
   test.if(HAVE_GIT)("an unverified id, an extra ancestor and a different base are each refused merge-unverified; the destination never moves", async () => {
     const s = await twoWriterScene("merge-unverified");

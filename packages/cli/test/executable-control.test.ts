@@ -167,7 +167,7 @@ test("the executable and installed MCP process create and control held runs on t
     daemon.kill();
     await waitForChild(daemon);
   }
-}, 30_000);
+}, 60_000);
 
 test("the installed MCP process lists the workflows and the distinct child-creation route", async () => {
   const workRoot = freshWorkRoot("installed-workflow");

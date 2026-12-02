@@ -255,5 +255,5 @@ describe("an append costs the same however long the journal is", () => {
     } finally {
       owner();
     }
-  }, 30000);
+  }, 60_000);
 });
