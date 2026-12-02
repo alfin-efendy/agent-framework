@@ -156,7 +156,7 @@
     },
     "phase1": {
       "type": "object",
-      "required": ["phase", "gates", "drivers", "inventory", "gate1Evidence", "aggregateUnsupported", "provisioning", "routeInventoryDigest"],
+      "required": ["phase", "gates", "drivers", "inventory", "gate1Evidence", "aggregateUnsupported", "provisioning", "routeInventoryDigest", "inventoryConformanceDigest"],
       "properties": {
         "phase": {
           "const": "phase-1",
@@ -169,6 +169,10 @@
         "routeInventoryDigest": {
           "$ref": "#/$defs/sha256Digest",
           "description": "The digest of the table-owned route inventory (route names, order, primary, subject base fields); finalize compares it with the trusted route enumerator at the revision."
+        },
+        "inventoryConformanceDigest": {
+          "$ref": "#/$defs/sha256Digest",
+          "description": "The evidence digest of the bundled inventory conformance artifact, including its revision and the verified tally or run error."
         },
         "evidenceDigest": {
           "$ref": "#/$defs/sha256Digest",
@@ -803,7 +807,8 @@
         "route.opencode-free-model.reachable",
         "operator.live-spend-consent",
         "operator.harness-provisioning",
-        "selection.distinct-model-families"
+        "selection.distinct-model-families",
+        "probe.harness-turn"
       ],
       "description": "The closed provisioning vocabulary (plan section 2.2); an unsupported reason outside it is a failure."
     },

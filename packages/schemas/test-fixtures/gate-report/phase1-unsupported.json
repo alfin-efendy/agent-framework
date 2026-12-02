@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:c6b7610c9f41fbab5dff15391edc96d05dd9d6442fda09ccec1f3737a7cea235",
+  "evidenceDigest": "sha-256:2cbb321fe5f288554bbb9d44111dff70179dcd3d5cd7232b5b9dcf4dfe2e8caa",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,7 +76,7 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:c6b7610c9f41fbab5dff15391edc96d05dd9d6442fda09ccec1f3737a7cea235",
+    "boundEvidenceDigest": "sha-256:2cbb321fe5f288554bbb9d44111dff70179dcd3d5cd7232b5b9dcf4dfe2e8caa",
     "receiptDigest": "sha-256:86149874a90e47a84751fb7f22c51e829380eec7518775ca6dc97165e762f38f"
   },
   "phase": "phase-1",
@@ -2340,5 +2340,6 @@
       }
     ]
   },
-  "routeInventoryDigest": "sha-256:2a94251b25e8875fe22e9f4d07b7c08a505d0b03569a2d4bb194585e4956e35f"
+  "routeInventoryDigest": "sha-256:2a94251b25e8875fe22e9f4d07b7c08a505d0b03569a2d4bb194585e4956e35f",
+  "inventoryConformanceDigest": "sha-256:c1f2f23bf26a70a18bfb028bcb10f1f1f2f62e7d0ae533360ebc02ff1d9a7ddc"
 }

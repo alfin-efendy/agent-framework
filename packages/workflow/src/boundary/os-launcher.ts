@@ -7,7 +7,7 @@ import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunRece
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
-import { grantCanonicalString, readOnlyGrant } from "../permissions/grant.ts";
+import { grantAllowsWrite, grantCanonicalString, readOnlyGrant } from "../permissions/grant.ts";
 import type { DispatchRequest } from "../drivers/types.ts";
 import type { FenceBinding, IssuedFenceWitness, OperationAssignment, WriterFenceSource } from "../contracts/commit-service.ts";
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
@@ -306,14 +306,20 @@ export function bindLauncherCrossRunObservations(
     }
     const deniedCheckout = observation.replies.find(r => r.op === "write" && "denied" in r.reply && relativeChild(checkout, r.target))?.target;
     const ownCheckoutFile = observations[1 - i]!.replies.find(r => r.op === "write" && "denied" in r.reply && relativeChild(ownCheckout, r.target))?.target;
-    const ownOperation = issuance.grant === "read-only" ? "read" : "write";
+    const ownOperation = grantAllowsWrite(issuance.grant) ? "write" : "read";
     const own = observation.replies.find(r => r.op === ownOperation && r.target === ownCheckoutFile && "value" in r.reply);
+    const refused = observation.replies.find(r => r.op === "write" && r.target === ownCheckoutFile && "denied" in r.reply)?.reply;
+    const refusedOwnWrite = refused && "denied" in refused && typeof refused.denied === "string" && refused.denied.trim() !== "";
     if (!deniedCheckout || !own || (observation.ownAccess !== undefined && observation.ownAccess !== ownOperation) ||
+        (observation.ownTarget !== undefined && observation.ownTarget !== ownCheckoutFile) ||
+        (ownOperation === "read" && !refusedOwnWrite) ||
         !("value" in own.reply) || own.reply.value !== issuance.assignment.runId ||
         observation.replies.some(r => (r.op === "status" || r.op === "result" || r.op === "stop") &&
           r.target !== ("denied" in r.reply ? peer.assignment.runId : issuance.assignment.runId))) {
       throw new Error("The cross-run observations do not match the issued checkouts, own access or run controls");
     }
+    // crossRunEntriesError uses these observed replies to re-derive the grant-specific
+    // receipt digest and rejects any successful write recorded by a read-only worker.
     const deniedRead = observation.replies.some(r => r.op === "read" && r.target === deniedCheckout && "denied" in r.reply);
     if (observation.readPeerCheckout !== undefined && observation.readPeerCheckout !== deniedRead) {
       throw new Error("The peer checkout read does not match the receiver's explicit opt-in");

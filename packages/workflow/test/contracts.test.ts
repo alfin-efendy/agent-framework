@@ -55,14 +55,14 @@ import { bootstrapConfigDigest } from "../src/boundary/bootstrap-probe.ts";
 import type {
   RunLifecycle, AgentDriver, MeteredRoute, RouteUsageReading, Settlement, IpcRequestChannel, IpcRequestHandler,
   ModelFamily, ModelFamilyResolver, IpcMergeParams, DispatchRequest, OperationAssignment, MergeJournal,
-  LaunchRequest, RouteLookupRequest,
+  LaunchRequest, RouteLookupRequest, WriterCompletion,
 } from "../src/index.ts";
 import {
   ACCEPTANCE_SELFTEST_FILES, acceptanceSelftestArgs, aggregatePhase1, collectLegs, CONDITIONAL, DEFERRED, MUST_DELIVER,
   normalizeLeg, parsePhase1Pins, pinChecks, PROBE_DIMENSIONS, readPhase1Pins, redactWorkRoot, REQUIRED_REAL_LEGS,
   toReportGate, gateEvidenceDir, printableEvidencePath, liveSpendGranted, liveSpendCheck,
   probeLegOf, probeLegsOf, PHASE1_DRIVER_IDS, probeSessionFromAttempt, gate3EvidenceContextOf, gate3EvidenceContextFromSummary,
-  DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, gate3SelectionPrerequisites, inspectedTools, phase1ProbePolicy, requiredActions,
+  DISTINCT_MODEL_FAMILIES, HARNESS_TURN_PREREQUISITE, formatPrerequisiteReason, gate3SelectionPrerequisites, inspectedTools, phase1ProbePolicy, requiredActions,
   type LegProvider, type Phase1Context, type Phase1Leg, type Gate2Summary, type RouteOutcome, type RouteEnumerator,
   type LegRecord, type ProvisioningDeclaration, type ProvisioningItemId, type ProvisioningSnapshot, type ProbeLegRoute, type RouteRequirements,
   type Gate3EvidenceContext,
@@ -181,6 +181,16 @@ describe("Round-B contract addendum", () => {
     expect(validate("journal", { ...row, observedModel: " " }).ok).toBe(false);
     const { format: _format, runId: _run, attemptId: _attempt, ...legacy } = row;
     expect(validate("journal", legacy).ok).toBe(false);
+  });
+
+  test("writer completion exposes the optional transport-observed model as a string", () => {
+    expectTypeOf<WriterCompletion["observedModel"]>().toEqualTypeOf<Settlement["observedModel"]>();
+    const completion: WriterCompletion = { observedModel: "writer-transport-model" };
+    expect(completion.observedModel).toBe("writer-transport-model");
+    // @ts-expect-error Transport model identities are strings.
+    const invalid: WriterCompletion = { observedModel: 5 };
+    expect(validate("journal", { kind: "settle", format: "afw-journal/phase-1", runId: "run", opId: "op", attemptId: "attempt",
+      value: "text", outputSource: "text", settlementOrder: 0, usage: {}, sideEffect: "none", ...invalid }).ok).toBe(false);
   });
 
   test("ADD-5 group outcomes and task phases reject malformed progress", () => {
@@ -911,6 +921,48 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
       expect(context.exercised.size).toBe(0);
       expect(aggregatePhase1("GATE-3", legs, undefined, { ...trusted, gate3: context }).outcome).toBe("fail");
     }
+  });
+  test("standalone GATE-3 withholds harness-dependent legs on the verified limited selection", () => {
+    const limited = standaloneFixture({ staged: true });
+    const strong = standaloneFixture();
+    const required = ["narrowed-grant-os-denial", "writers-two-harnesses", "negative-writers", "interrupt-race-resumers",
+      "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"];
+    expect(limited.context.gate3.exercised.size).toBe(15);
+    expect([...limited.context.gate3.exercised.values()].every(route => route.harnessWorkerDenials === false)).toBe(true);
+    expect(gate3SelectionOf(strong.context.gate3)).toEqual({ confinedRoute: true, writerPair: true, crossModelPair: true });
+    const claimed = gate3Of(limited.report);
+    const forged = aggregatePhase1("GATE-3", claimed, undefined, limited.context);
+    for (const name of required) {
+      expect(forged.legs.find(leg => leg.name === name)).toMatchObject({
+        outcome: "fail", reason: expect.stringContaining(HARNESS_TURN_PREREQUISITE),
+      });
+      expect(gate3SelectionPrerequisites(name, limited.context.gate3)).toEqual([HARNESS_TURN_PREREQUISITE]);
+      expect(gate3SelectionPrerequisites(name, strong.context.gate3)).toEqual([]);
+    }
+    expect(forged.legs.find(leg => leg.name === "cross-run-denials")?.outcome).toBe("pass");
+    const withhold = (legs: readonly Phase1Leg[]): Phase1Leg[] => legs.map(leg => required.includes(leg.name)
+      ? { name: leg.name, kind: "real", outcome: "unsupported", prerequisites: [HARNESS_TURN_PREREQUISITE] } : leg);
+    const withheld = aggregatePhase1("GATE-3", withhold(claimed), undefined, limited.context);
+    expect(withheld.outcome).toBe("unsupported");
+    for (const name of required) {
+      expect(withheld.legs.find(leg => leg.name === name)).toMatchObject({
+        outcome: "unsupported", reason: formatPrerequisiteReason([HARNESS_TURN_PREREQUISITE]),
+      });
+    }
+    expect(aggregatePhase1("GATE-3", gate3Of(strong.report), undefined, strong.context).outcome).toBe("pass");
+    expect(aggregatePhase1("GATE-3", withhold(gate3Of(strong.report)), undefined, strong.context).outcome).toBe("fail");
+    const declaration = limited.snapshot.declaration;
+    const unverified = gate3EvidenceContextOf({ revision: limited.summary.revision, declaration, routes: [] });
+    expect(aggregatePhase1("GATE-3", withhold(claimed), declaration, { gate3: unverified }).outcome).toBe("fail");
+  });
+  test("a verified harness turn elsewhere cannot strengthen a selected limited route", () => {
+    const { report, context, candidateEvidence } = standaloneFixture({ staged: ["claude-cli/stream"] });
+    expect(context.gate3.exercised.get("gate-2/codex-exec/exec")?.harnessWorkerDenials).toBe(true);
+    expect(context.gate3.exercised.get("gate-2/claude-cli/stream")?.harnessWorkerDenials).toBe(false);
+    const claimed = aggregatePhase1("GATE-3", gate3Of(report), undefined, context);
+    expect(writer(claimed)).toMatchObject({ outcome: "fail", reason: expect.stringContaining(HARNESS_TURN_PREREQUISITE) });
+    const { independentVerification: _review, ...candidate } = report;
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
   });
   test("standalone GATE-3 reads a detached artifact and rejects a recording body under a production reference", () => {
     const { report, context } = standaloneFixture();

@@ -6,11 +6,12 @@ import type { ProbeReport, Receipt, Subject } from "./generated/probe-report.ts"
 import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
-  gate3PrerequisiteAdmissible, INVENTORY_LEG, isApplicablePrerequisite, isCanonicalPrerequisiteList, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf,
-  launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS,
+  gate3PrerequisiteAdmissible, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite,
+  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf,
+  launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS, PHASE1_INVENTORY_ITEMS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
-  controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, DISTINCT_MODEL_FAMILIES, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CodexInstallRunReader, type CodexPortableDecision, type EvidencedLeg, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegArtifactVerifiers,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
   verifyBoundProvisioningSnapshot, type Phase1RunnerTuple, type ProvisioningSnapshot, type RevisionBoundProvisioning,
@@ -339,11 +340,13 @@ export function reportRouteInventory(report: Pick<Phase1Report, "revision" | "dr
 
 /** The GATE-3 evidence context of a report: its exercised routes and its bound declaration. */
 function reportGate3Context(report: Pick<Phase1Report, "revision" | "drivers">, snapshot: ProvisioningSnapshot,
-  modelFamilies?: Phase1RunnerTuple["modelFamilies"]): Gate3EvidenceContext {
+  modelFamilies?: Phase1RunnerTuple["modelFamilies"], probes?: readonly ProbeReport[]): Gate3EvidenceContext {
+  const harnessTurns = new Set(probes?.filter(hasHarnessWorkerDenials).map(probe => probe.probeId));
   return gate3EvidenceContextOf({
     revision: report.revision,
     declaration: snapshot.declaration,
     ...(modelFamilies ? { modelFamilies } : {}),
+    ...(probes ? { harnessWorkerDenials: probeId => harnessTurns.has(probeId) } : {}),
     routes: PHASE1_DRIVER_IDS.flatMap(id => routesOf(report, id)).filter(
       route => route.outcome === "exercised" && probeLegOf(route, snapshot, true).outcome === "pass",
     ),
@@ -359,7 +362,7 @@ function checkProvisioning(report: Pick<Phase1Report, "provisioning" | "pins">):
   try {
     pins = parsePhase1Pins(report.pins);
   } catch {
-    throw new Error("the report pins do not carry the seven harness and model pin slots");
+    throw new Error("the report pins do not carry the required harness and model pin slots");
   }
   const detected = new Map(snapshot.detection.map(d => [d.id, d.present] as const));
   for (const pin of pinChecks(pins)) {
@@ -388,13 +391,17 @@ function checkGateLegs(report: Omit<Phase1Report, "independentVerification">, sn
     const names = gate.legs.map(l => l.name);
     check(new Set(names).size === names.length, gate.id + " repeats a leg name");
     for (const leg of gate.legs) {
+      check(!leg.name.startsWith("inventory-conformance:"), "the inventory conformance binding belongs in inventoryConformanceDigest");
       check(!leg.prerequisites || isCanonicalPrerequisiteList(leg.prerequisites), gate.id + " leg " + leg.name + " lists prerequisites out of canonical order");
       if (leg.outcome !== "unsupported") continue;
+      if (!structuralOnly && gate.id === "GATE-3" && gate3SelectionPrerequisites(leg.name, context).includes(HARNESS_TURN_PREREQUISITE)) {
+        check(leg.prerequisites?.some(id => id === HARNESS_TURN_PREREQUISITE), leg.name + " must be withheld on " + HARNESS_TURN_PREREQUISITE);
+      }
       for (const id of leg.prerequisites as readonly ProvisioningItemId[]) {
-        if (id === DISTINCT_MODEL_FAMILIES) {
+        if (isGate3DerivedPrerequisite(id)) {
           check(gate.id === "GATE-3" && (structuralOnly ? isApplicablePrerequisite(gate.id, leg.name, id)
-            : gate3PrerequisiteAdmissible(leg.name, id, context)), "the distinct model-family prerequisite is not applicable to " + leg.name);
-          check(leg.reason === formatPrerequisiteReason(leg.prerequisites as ProvisioningItemId[]), "the model-family prerequisite reason is not exact");
+            : gate3PrerequisiteAdmissible(leg.name, id, context)), "the " + id + " prerequisite is not applicable to " + leg.name);
+          check(leg.reason === formatPrerequisiteReason(leg.prerequisites as ProvisioningItemId[]), "the " + id + " prerequisite reason is not exact");
           continue;
         }
         const applicable = gate.id === "GATE-3"
@@ -662,13 +669,18 @@ export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecor
   try {
     checkHarnessStage(probe, probe.dimensions.executionBoundary.value);
     checkDimensionActions(probe, new Map(probe.receipts.map(receipt => [receipt.id, receipt])));
-    const binding = launchBindingError(probe, issuanceOf);
-    if (binding) return binding;
-    check(probe.bootstrap.harnessStage?.denialPerformer === "harness-worker",
-      "an exercised GATE-2 route needs independently witnessed harness-worker denials");
+    return launchBindingError(probe, issuanceOf);
   }
   catch (error) { return (error as Error).message; }
-  return undefined;
+}
+
+/** Classify a verified probe for harness-dependent GATE-3 legs. */
+export function hasHarnessWorkerDenials(probe: ProbeReport): boolean {
+  if (probe.outcome !== "exercised") return false;
+  const stage = probe.bootstrap?.harnessStage;
+  const boundary = probe.dimensions.executionBoundary;
+  return boundary.state === "observed" && "harnessStage" in boundary.value && boundary.value.limitation === undefined &&
+    stage?.kind === "harness-turn" && stage.denialPerformer === "harness-worker";
 }
 
 /** The GATE-2 evidence bundle verified at finalize. */
@@ -828,6 +840,7 @@ export function gate3LegArtifactError(
       const probe = verified.get(ref.probeId);
       check(probe?.outcome === "exercised" && probe.revision === revision &&
         probe.evidenceDigest === ref.digest && probe.subject.driver === ref.driver, name + " references a probe without verified exercised evidence");
+      check(!requiresHarnessTurn(name) || hasHarnessWorkerDenials(probe), name + " requires " + HARNESS_TURN_PREREQUISITE + " on each selected route");
       if (ref.kind === "confinement") {
         const boot = probe.bootstrap!;
         check(evidenceDigest(boot) === ref.bootstrapDigest, name + " confinement does not bind the route's production bootstrap");
@@ -872,11 +885,15 @@ function verifyGate3Evidence(report: Omit<Phase1Report, "independentVerification
   issuanceOf: LaunchIssuanceReader, runner: Phase1RunnerTuple, provisioning: RevisionBoundProvisioning): void {
   const legs = gateOf(report, "GATE-3").legs as readonly Leg[];
   const snapshot = verifyBoundProvisioningSnapshot(report.revision, provisioning, checkProvisioning(report));
-  const context = reportGate3Context(report, snapshot, runner.modelFamilies);
+  const context = reportGate3Context(report, snapshot, runner.modelFamilies, probes);
   const errors = gate3EvidenceErrors(legs, context);
   check(errors.size === 0, [...errors.values()][0] ?? "");
   checkGateLegs(report, snapshot, context);
   checkOsConfinementPrerequisites(legs, snapshot);
+  if (detectedMissing(snapshot).includes("operator.live-spend-consent")) {
+    check(!legs.some(leg => leg.outcome === "pass" && requiresHarnessTurn(leg.name)),
+      "a harness-turn GATE-3 pass requires operator.live-spend-consent");
+  }
   const byId = new Map(probes.map(probe => [probe.probeId, probe]));
   for (const leg of legs) {
     const problem = gate3LegArtifactError(leg, report.revision, byId, artifacts, issuanceOf);
@@ -885,14 +902,18 @@ function verifyGate3Evidence(report: Omit<Phase1Report, "independentVerification
 }
 
 export function verifyLegEvidence(
-  report: Phase1Report, bundle: Gate2EvidenceBundle & Pick<Gate3Artifacts, "artifact">,
+  report: Phase1Report, bundle: Phase1CandidateEvidence["bundle"] & Pick<Gate3Artifacts, "artifact">,
   verifiers: Gate3Artifacts["verifiers"], issuanceOf: LaunchIssuanceReader, expected: RouteInventory, runner: Phase1RunnerTuple,
   provisioning: RevisionBoundProvisioning,
 ): void {
+  verifyInventoryConformanceBinding(report, bundle.inventoryConformance);
   verifyGate3Evidence(report, verifyDriverInventoryEvidence(report, bundle, expected, issuanceOf, runner),
     { artifact: bundle.artifact, verifiers }, issuanceOf, runner, provisioning);
   // Direct bundle verification also checks unselected routes against the bound detection.
   checkDriverInventory(report, report.provisioning as unknown as ProvisioningSnapshot);
+  checkInventory(report, runner.pins);
+  const bindingError = gate1EvidenceError(report);
+  check(!bindingError, bindingError ?? "");
 }
 
 /**
@@ -935,10 +956,40 @@ export interface Phase1CandidateEvidence {
   readonly routeInventory: RouteInventory;
   readonly runner: Phase1RunnerTuple;
   readonly provisioning: RevisionBoundProvisioning;
-  readonly bundle: Gate2EvidenceBundle;
+  readonly bundle: Gate2EvidenceBundle & { readonly inventoryConformance: unknown };
   readonly launcherIssuance: LaunchIssuanceReader;
   readonly gate3Artifacts: Gate3Artifacts;
   readonly codex?: { readonly decision: unknown; readonly conformance: unknown; readonly installRun: CodexInstallRunReader };
+}
+
+/** Verify the revision-bound tagged conformance result and the inventory flags derived from it. */
+function verifyInventoryConformanceBinding(report: Pick<Phase1Report, "revision" | "inventory" | "inventoryConformanceDigest">, raw: unknown): void {
+  const object = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+  const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  check(object(raw) && raw.format === "afw-inventory-conformance/1", "missing or malformed inventory conformance artifact");
+  check(raw.revision === report.revision, "the inventory conformance artifact is for another revision");
+  check(isRealDigest(report.inventoryConformanceDigest) && evidenceDigest(raw) === report.inventoryConformanceDigest,
+    "the inventory conformance digest differs from the bundled artifact");
+  const keys = Object.keys(raw).sort().join();
+  const tally = new Map<string, boolean>();
+  if (raw.completed === true) {
+    check(keys === "completed,format,revision,tally" && object(raw.tally) &&
+      Object.keys(raw.tally).length === PHASE1_INVENTORY_ITEMS.length, "malformed inventory conformance tally");
+    for (const name of PHASE1_INVENTORY_ITEMS) {
+      const entry = Object.hasOwn(raw.tally, name) ? raw.tally[name] : undefined;
+      check(object(entry) && Object.keys(entry).length === 2 && count(entry.passed) && count(entry.failed),
+        "malformed inventory conformance count for " + name);
+      tally.set(name, entry.passed > 0 && entry.failed === 0);
+    }
+  } else {
+    check(raw.completed === false && keys === "completed,error,format,revision" && typeof raw.error === "string" && raw.error.trim(),
+      "malformed inventory conformance failure");
+  }
+  for (const item of report.inventory) {
+    check(item.offlineValidated === (tally.get(item.name) ?? false),
+      "inventory conformance tally disagrees with offlineValidated for " + item.name);
+  }
 }
 
 /**
@@ -958,6 +1009,7 @@ export function candidateSubjectError(report: Phase1Report): string | undefined 
 }
 
 export function verifyPhase1CandidateEvidence(report: Omit<Phase1Report, "independentVerification">, input: Phase1CandidateEvidence): void {
+  verifyInventoryConformanceBinding(report, input.bundle.inventoryConformance);
   const probes = verifyDriverInventoryEvidence(report, input.bundle, input.routeInventory, input.launcherIssuance, input.runner);
   verifyGate3Evidence(report, probes, input.gate3Artifacts, input.launcherIssuance, input.runner, input.provisioning);
   if (report.inventory.some(item => item.name === "codex-native" && item.liveProvisioning === "not-applicable")) {

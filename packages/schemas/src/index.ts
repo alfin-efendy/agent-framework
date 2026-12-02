@@ -28,7 +28,7 @@ export {
 export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
 export {
   verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest, requiredActions,
-  gate2ExercisedError, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
+  gate2ExercisedError, hasHarnessWorkerDenials, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
   type Gate2EvidenceBundle, type Gate3Artifacts, type Phase1CandidateEvidence,
 } from "./evidence.ts";
 export { canonicalJson, isEvidenceDigest } from "./digest.ts";
@@ -146,6 +146,9 @@ export {
   gate3EvidenceContextOf,
   gate3SelectionPrerequisites,
   DISTINCT_MODEL_FAMILIES,
+  HARNESS_TURN_PREREQUISITE,
+  isGate3DerivedPrerequisite,
+  requiresHarnessTurn,
   PROBE_PROGRAM_BOUNDARY_LIMITATION,
   gate3SelectionOf,
   gate3PrerequisiteAdmissible,

@@ -15,7 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  checkRouteList, evidenceDigest, formatErrors, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, loadFixture, mintReviewReceipt,
+  checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, validate, validateGateReportCandidate, validateGateReportCandidateShape,
   verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
@@ -89,6 +89,64 @@ function reviewed(report: Report): Report {
   const digest = evidenceDigest(evidence);
   return { ...report, evidenceDigest: digest, independentVerification: { ...independentVerification, boundEvidenceDigest: digest } };
 }
+
+test("a changed inventory tally cannot reuse the candidate digest, validation flag or review", () => {
+  const { report, candidateEvidence, bundle, expected, issuanceOf, runner } = fullBundle({ allRoutes: true });
+  const bound = reviewed({ ...report, inventoryConformanceDigest: evidenceDigest(bundle.inventoryConformance) });
+  const { independentVerification: review, ...candidate } = bound;
+  expect(review.boundEvidenceDigest).toBe(candidate.evidenceDigest);
+  expect(validateGateReportCandidate(candidate, candidateEvidence).ok).toBe(true);
+  expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 0 });
+  const inventoryConformance = clone(bundle.inventoryConformance);
+  inventoryConformance.tally.hermes.passed++;
+  const substituted = { ...bundle, inventoryConformance };
+  const evidence = { ...candidateEvidence, bundle: substituted };
+  const reason = "inventory conformance digest differs from the bundled artifact";
+  expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain(reason);
+  expect(() => verifyLegEvidence(bound as never, substituted, evidence.gate3Artifacts.verifiers,
+    issuanceOf, expected, runner, evidence.provisioning)).toThrow(reason);
+  expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
+  const replacedField = { ...bound, inventoryConformanceDigest: evidenceDigest(inventoryConformance) };
+  expect(() => verifyLegEvidence(replacedField as never, substituted, evidence.gate3Artifacts.verifiers,
+    issuanceOf, expected, runner, evidence.provisioning)).toThrow("gate report digest or reviewed revision");
+  const stale = { ...bundle.inventoryConformance, revision: "another-revision" };
+  const rebind = (artifact: unknown) => {
+    const signed = reviewed({ ...report, inventoryConformanceDigest: evidenceDigest(artifact) });
+    const { independentVerification: _review, ...candidate } = signed;
+    return formatErrors(validateGateReportCandidate(candidate, { ...candidateEvidence, bundle: { ...bundle, inventoryConformance: artifact } }).errors);
+  };
+  expect(rebind(stale)).toContain("inventory conformance artifact is for another revision");
+  expect(rebind({ ...inventoryConformance, tally: { ...inventoryConformance.tally, hermes: { passed: 0, failed: 0 } } }))
+    .toContain("inventory conformance tally disagrees with offlineValidated for hermes");
+});
+
+test("the inventory conformance field replaces the digest-bearing leg", () => {
+  const { report, candidateEvidence } = fullBundle({ allRoutes: true });
+  const { independentVerification: _review, ...candidate } = report;
+  const { inventoryConformanceDigest: _digest, ...missing } = candidate;
+  expect(formatErrors(validateGateReportCandidateShape(missing).errors)).toContain("inventoryConformanceDigest");
+  const duplicate = clone(report);
+  gate(duplicate, "GATE-2").legs.push({ name: "inventory-conformance:" + report.inventoryConformanceDigest, kind: "deliverable", outcome: "pass" });
+  const { independentVerification: _newReview, ...twoHomes } = reviewed(duplicate);
+  expect(formatErrors(validateGateReportCandidate(twoHomes, candidateEvidence).errors)).toContain("inventory conformance binding belongs in inventoryConformanceDigest");
+});
+
+test("a bound inventory conformance error validates as a gate failure", () => {
+  const { report, candidateEvidence, bundle } = fullBundle({ allRoutes: true });
+  const inventoryConformance = { format: "afw-inventory-conformance/1", revision: report.revision,
+    completed: false, error: "tagged conformance interrupted" };
+  report.inventoryConformanceDigest = evidenceDigest(inventoryConformance);
+  for (const item of report.inventory) {
+    item.offlineValidated = false;
+    if (item.name === "codex-native") item.liveProvisioning = "unprovisioned";
+  }
+  Object.assign(leg(report, "GATE-2", "inventory"), { outcome: "fail", reason: inventoryConformance.error });
+  Object.assign(gate(report, "GATE-2"), { outcome: "fail", reason: inventoryConformance.error });
+  const { independentVerification: _review, ...candidate } = reviewed(report);
+  const evidence = { ...candidateEvidence, bundle: { ...bundle, inventoryConformance } };
+  expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toBe("no errors");
+  expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 1 });
+});
 function errorsOf(report: Report): string {
   const result = validate("gate-report", report);
   return result.ok ? "" : formatErrors(result.errors);
@@ -435,12 +493,40 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
   });
 
-  test("4b a bundle of honestly limited probe-program denials cannot finalize", () => {
-    const { report, candidateEvidence, bundle } = fullBundle({ allRoutes: true, staged: true });
-    expect(bundle.probeReports.filter(p => p.outcome === "exercised").every(p => validate("probe-report", p).ok)).toBe(true);
-    const { independentVerification: _review, ...candidate } = report;
-    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain("independently witnessed harness-worker denials");
-    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  test("4b an exercised probe-program bundle withholds the harness-dependent legs and finalizes with exit 3", () => {
+    const { report, candidateEvidence, bundle, expected, issuanceOf, runner } = fullBundle({ allRoutes: true, staged: true });
+    const reason = "probe.harness-turn";
+    expect(verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, runner).filter(p => p.outcome === "exercised"))
+      .toHaveLength(15);
+    expect(gate(report, "GATE-2").outcome).toBe("pass");
+    const { independentVerification: _forgedReview, ...forged } = report;
+    expect(formatErrors(validateGateReportCandidate(forged, candidateEvidence).errors)).toContain(reason);
+    expect(phase1GateExit(forged, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+    const verifyBundle = (signed: Report) => verifyLegEvidence(signed as never, bundle,
+      candidateEvidence.gate3Artifacts.verifiers, issuanceOf, expected, runner, candidateEvidence.provisioning);
+    expect(() => verifyBundle(report)).toThrow(reason);
+    const withhold = (base: Report) => {
+      const withheld = clone(base);
+      for (const name of ["narrowed-grant-os-denial", "writers-two-harnesses", "negative-writers", "interrupt-race-resumers",
+        "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"]) {
+        const row = leg(withheld, "GATE-3", name);
+        delete row.evidence;
+        Object.assign(row, { outcome: "unsupported", prerequisites: [reason], reason: formatPrerequisiteReason([reason]) });
+      }
+      Object.assign(gate(withheld, "GATE-3"), { outcome: "unsupported", reason: formatPrerequisiteReason([reason]) });
+      withheld.aggregateUnsupported = true;
+      const { independentVerification: _review, ...candidate } = reviewed(withheld);
+      return candidate;
+    };
+    const candidate = withhold(report);
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toBe("no errors");
+    expect(() => verifyBundle(reviewed({ ...report, ...candidate }))).not.toThrow();
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 3 });
+    const strong = fullBundle({ allRoutes: true });
+    const { independentVerification: _strongReview, ...strongCandidate } = strong.report;
+    expect(phase1GateExit(strongCandidate, { stage: "finalize", review: "accepted" }, strong.candidateEvidence)).toEqual({ exit: 0 });
+    const unneeded = withhold(strong.report);
+    expect(formatErrors(validateGateReportCandidate(unneeded, strong.candidateEvidence).errors)).toContain("not applicable");
   });
 
   test("FIX8-6 stop addresses the peer run and refuses the held operation id", () => {
@@ -459,8 +545,13 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
     const staged = (mutate?: Parameters<typeof genuinePair>[3]) => genuinePair("codex-exec", "app-server", "codex", mutate, undefined, undefined, true);
     const weaker = staged();
     expect(validate("probe-report", weaker.probe).ok).toBe(true);
-    expect(gate2ExercisedError(weaker.probe, weaker.record as never, d => weaker.issuances.get(d))).toContain("independently witnessed harness-worker denials");
+    expect(gate2ExercisedError(weaker.probe, weaker.record as never, d => weaker.issuances.get(d))).toBeUndefined();
     expect(weaker.record.executionBoundary.limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
+    const tooStrong = staged((probe, record) => {
+      delete probe.dimensions.executionBoundary.value.limitation;
+      delete record.executionBoundary.limitation;
+    });
+    expect(gate2ExercisedError(tooStrong.probe, tooStrong.record as never, d => tooStrong.issuances.get(d))).toContain("exact execution boundary limitation");
     const relabel = (kind: string, transcript: boolean) => staged((probe, record) => {
       const stage = { ...probe.bootstrap.harnessStage, kind, denialPerformer: "harness-worker" };
       if (!transcript) delete stage.transcriptDigest;

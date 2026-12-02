@@ -2,7 +2,7 @@
   "format": "afw-review-receipt/1",
   "candidate": {
     "revision": "r1",
-    "evidenceDigest": "sha-256:04dc33f3d48bfedd30e6348708b95860a2a19220c7f913b0cc8ff4b4c3398541"
+    "evidenceDigest": "sha-256:c66ba3ee35bbcdb022f8032d3c0f7624fcf4ff237f02eb133840bd6523acca9d"
   },
   "verdict": "pass",
   "observedModel": "third-family-reviewer-model-01",
@@ -16,5 +16,5 @@
     "opId": "review-op-1",
     "settleDigest": "sha-256:affb74bb1d48638a883d1859788ab967ef5af40b77436cbee6565ef88ff7c78b"
   },
-  "receiptDigest": "sha-256:0a76021fce5de71579ae9e4c907b461a4097cd8e8b27ea2db05128c114a0bd33"
+  "receiptDigest": "sha-256:fed087c5908a60010318c5a17dd3991204668daac1ca4a2200df0a4ee029c708"
 }

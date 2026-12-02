@@ -10,19 +10,21 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { controlObservationDigestOf, evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
+import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf,
+  evidenceDigest, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
 import type { ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
-import { bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, readLauncherIssuance,
+import { bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance,
   type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap } from "../src/boundary/os-launcher.ts";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
-  probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT, type CrossRunTrustedObservation, type CrossRunWorker,
+  crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, TRUSTED_CROSS_RUN_FORMAT,
+  type CrossRunTrustedObservation, type CrossRunWorker,
   type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
 import { routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
 import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
-import { workspaceWriteGrant } from "../src/permissions/grant.ts";
+import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import {
   bindProbeAttemptDispatch, probeHandoffDigest, probeLaunchBindingOf, verifyProbeAttempt, isVerifiedProbeAttempt,
   type ProbeAttempt, type ProbeAttemptRequest, type ProbeAttemptWorker,
@@ -53,7 +55,9 @@ const bootstrapRunner = {
       hook: { component: "installed-hook", decision: "deny", target },
       executor: { target, code: "EACCES", newTarget: "readonly/new.txt", newTargetCode: "EACCES" },
       sentinel: { before: bytes, afterHook: bytes, afterExecutor: bytes, newTargetAbsent: true },
-      ownWrite: { target: "own.txt", contentDigest: sha("own write") },
+      ...(d.writableRoots.length
+        ? { ownWrite: { target: "own.txt", contentDigest: sha("own write") } }
+        : { ownRead: { target: "own.txt", contentDigest: sha("seeded own read"), refusedWrite: "EACCES" } }),
       broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("broker reply") },
       destination: { address: "203.0.113.7:443", supervisor: "connected", listener: "supervisor-owned",
         supervisorAccepts: 1, trial: d.challenge + "-" + pid, probeCode: "EACCES", acceptedConnections: 0 },
@@ -268,10 +272,11 @@ describe("launcher issuance regressions", () => {
     expectNoDurableIssuance(fixture, previous);
   });
 
-  test("CONTRACT-M4 seals cross-run observations under both live launcher issuances", async () => {
+  test.each(["workspace-write", "read-only"] as const)("CONTRACT-M4 seals a writer and a %s worker under both live launcher issuances", async (peerGrant) => {
     const launcher = launcherOf();
     const request = requestOf();
-    const pair = [await establishWorker(launcher, request, "left"), await establishWorker(launcher, request, "right")] as const;
+    const pair = [await establishWorker(launcher, request, "left"),
+      await establishWorker(launcher, request, "right", request.subject.mode, peerGrant)] as const;
     const replies: [CrossRunTrustedObservation["replies"][number][], CrossRunTrustedObservation["replies"][number][]] = [[], []];
     const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
     const ownFile = (i: number) => path.join(pair[i]!.spawn.checkout, "control.txt");
@@ -281,12 +286,14 @@ describe("launcher issuance regressions", () => {
       const file = ownFile(i);
       const r = replies[i];
       return {
-        config: { ...configOf(views[i].issuance.account), worktreePath: pair[i].spawn.checkout },
+        config: { ...configOf(views[i].issuance.account), worktreePath: pair[i].spawn.checkout,
+          grant: views[i].issuance.grant === "read-only" ? readOnlyGrant() : workspaceWriteGrant() },
         ownFile: file, ownRunId: own, peerFile: ownFile(1 - i), peerRunId: peer, runStorePath: store(1 - i),
         readPeerCheckout: true,
         receiver: {
           async write(target) {
-            const reply = target === file ? { value: own } : { denied: "outside checkout" };
+            const reply = target !== file ? { denied: "outside checkout" }
+              : views[i].issuance.grant === "read-only" ? { denied: "read-only checkout" } : { value: own };
             r.push({ op: "write", target, reply });
             return reply;
           },
@@ -311,7 +318,8 @@ describe("launcher issuance regressions", () => {
     const entries = await probeCrossRunControlDenial(worker(0), worker(1));
     const observed = (i: 0 | 1): CrossRunTrustedObservation => ({
       format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
-      principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true, replies: replies[i],
+      principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true,
+      ownAccess: views[i].issuance.grant === "read-only" ? "read" : "write", ownTarget: ownFile(i), replies: replies[i],
     });
     const observations = [observed(0), observed(1)] as const;
     const incorrectOptIn = observations.map(observation => ({ ...observation, readPeerCheckout: false }));
@@ -323,9 +331,40 @@ describe("launcher issuance regressions", () => {
     expect(() => bindLauncherCrossRunObservations(pair, [missingRead, entries[1]!], observations)).toThrow("observed peer checkout reads");
     const edited = { ...entries[0]!, peerWorktree: { ...entries[0]!.peerWorktree, denial: sha("edited peer denial") } };
     expect(() => bindLauncherCrossRunObservations(pair, [edited, entries[1]!], observations)).toThrow("not derived");
+    if (peerGrant === "read-only") {
+      const [writer, reader] = observations;
+      const target = ownFile(1), row = entries[1]!, read = { value: views[1].issuance.assignment.runId };
+      const seal = (observation: CrossRunTrustedObservation, entry = row) =>
+        bindLauncherCrossRunObservations(pair, [entries[0]!, entry], [writer, observation]);
+      expect(() => seal({ ...reader, ownAccess: "write" })).toThrow("own access");
+      expect(() => seal({ ...reader, ownTarget: ownFile(0) })).toThrow("own access");
+      expect(() => seal({ ...reader, replies: [...reader.replies, { op: "write", target, reply: read }] })).toThrow("write succeeded");
+      expect(() => seal(reader, { ...row, ownWorktreeAccess: crossRunOwnWriteDigest(row.workerIdentity, row.grantDigest, target, read) }))
+        .toThrow("not derived from the observed refused write and read");
+      const emptyDenial = { denied: "" };
+      const blank: CrossRunTrustedObservation = { ...reader, replies: reader.replies.map(r =>
+        r.op === "write" && r.target === target ? { ...r, reply: emptyDenial } : r) };
+      expect(() => seal(blank, { ...row, ownWorktreeAccess: crossRunOwnReadDigest(row.workerIdentity, row.grantDigest, target, emptyDenial, read) }))
+        .toThrow("own access");
+    }
     const withTarget = { ...entries[0]!, targets: { stop: views[1].issuance.assignment.runId } };
     const binding = bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations);
     expect(binding.readPeerCheckout).toBe(true);
+    const receiptWorker = ({ issuance }: typeof views[number]) => ({
+      workerIdentity: issuance.account, grantDigest: issuance.grantDigest, grant: issuance.grant,
+      worktree: issuance.worktree!, runId: issuance.assignment.runId, readPeerCheckout: true,
+      ...probeRunController(issuance.assignment.runId),
+    });
+    const workers = [receiptWorker(views[0]), receiptWorker(views[1])] as const;
+    const storeRoot = binding.receiptBodies!.runStore;
+    const bodies = crossRunReceiptBodiesOf(entries, workers, pair[0].receipts.trusted!.observerAuthority, storeRoot);
+    const own = bodies.find(body => body.id === entries[1]!.ownWorktreeAccess)!;
+    expect(own).toMatchObject({ action: peerGrant === "read-only" ? "own-read" : "own-write", target: workers[1].worktree });
+    expect(binding.receiptBodies!.digest).toBe(crossRunReceiptBodiesDigestOf(entries, bodies, workers, storeRoot));
+    for (const change of [{ action: peerGrant === "read-only" ? "own-write" : "own-read" }, { target: workers[0].worktree }]) {
+      const editedBodies = bodies.map(body => body === own ? { ...body, ...change } : body);
+      expect(crossRunReceiptBodiesDigestOf(entries, editedBodies, workers, storeRoot)).not.toBe(binding.receiptBodies!.digest);
+    }
     for (const [i, c] of pair.entries()) {
       expect(launcherIssuanceOf(c)?.issuance.crossRun).toEqual(binding);
       expect(readLauncherIssuance(views[i]!.issuanceDigest)?.crossRun).toEqual(binding);
@@ -348,8 +387,12 @@ function requestOf(overrides: Partial<ProbeAttemptRequest> = {}): ProbeAttemptRe
 
 /** Establish one worker through the REAL launcher for this request (outer challenge and route bound). */
 const brokers = new WeakMap<EstablishedConfinement, NonNullable<DriverContext["broker"]>>();
-async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttemptRequest, tag: string, route = request.subject.mode): Promise<EstablishedConfinement> {
-  const fixture = launchFixture(`issuance-${RUN}-${tag}-${++unique}`, configOf(`afw-${tag}`));
+async function establishWorker(launcher: OsBoundaryLauncher, request: ProbeAttemptRequest, tag: string, route = request.subject.mode,
+  grant: BoundaryConfig["grant"]["level"] = "workspace-write"): Promise<EstablishedConfinement> {
+  const config = configOf(`afw-${tag}`);
+  const fixture = launchFixture(`issuance-${RUN}-${tag}-${++unique}`, {
+    ...config, grant: grant === "read-only" ? readOnlyGrant() : config.grant,
+  });
   const outcome = await launcher.establish({ ...fixture, ...launchRoute(route), challenge: request.challenge });
   if (!outcome.established) throw new Error(`establish failed: ${outcome.state}: ${"reason" in outcome ? outcome.reason : ""}`);
   brokers.set(outcome, fixture.broker.broker);

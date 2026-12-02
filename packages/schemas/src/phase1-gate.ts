@@ -107,6 +107,13 @@ export const ROUTE_PROVISIONING_ITEMS = [
 
 /** Derived from the verified route selection, never declared or produced by host detection. */
 export const DISTINCT_MODEL_FAMILIES = "selection.distinct-model-families";
+/** A verified GATE-2 selection still needs denials performed by the harness worker. */
+export const HARNESS_TURN_PREREQUISITE = "probe.harness-turn";
+const GATE3_DERIVED_PREREQUISITES = [DISTINCT_MODEL_FAMILIES, HARNESS_TURN_PREREQUISITE] as const;
+
+export function isGate3DerivedPrerequisite(id: string): id is typeof GATE3_DERIVED_PREREQUISITES[number] {
+  return GATE3_DERIVED_PREREQUISITES.some(item => item === id);
+}
 
 /** The operator-level items. Live spend defaults to NOT granted. */
 export const OPERATOR_PROVISIONING_ITEMS = [
@@ -136,9 +143,9 @@ export type ProvisioningItemId =
   | HarnessProvisioningItem
   | typeof ROUTE_PROVISIONING_ITEMS[number]
   | typeof OPERATOR_PROVISIONING_ITEMS[number]
-  | typeof DISTINCT_MODEL_FAMILIES;
+  | typeof GATE3_DERIVED_PREREQUISITES[number];
 
-const PROVISIONING_ORDER = new Map<string, number>([...PROVISIONING_ITEM_IDS, DISTINCT_MODEL_FAMILIES].map((id, index) => [id, index]));
+const PROVISIONING_ORDER = new Map<string, number>([...PROVISIONING_ITEM_IDS, ...GATE3_DERIVED_PREREQUISITES].map((id, index) => [id, index]));
 
 /** True only for an id in the closed provisioning vocabulary. */
 export function isProvisioningItemId(value: unknown): value is ProvisioningItemId {
@@ -219,6 +226,7 @@ export function parseProvisioningDeclaration(text: string): ProvisioningDeclarat
   };
   const items = list("items");
   if (items.includes(DISTINCT_MODEL_FAMILIES)) throw new Error("the model-family selection is derived, not provisioned");
+  if (items.includes(HARNESS_TURN_PREREQUISITE)) throw new Error("the harness-turn prerequisite is derived, not provisioned");
   const harnesses = list("harnesses");
   for (const harness of harnesses) {
     if (!(HARNESS_IDS as readonly string[]).includes(harness)) throw new Error(`unknown harness in provisioning declaration: ${harness}`);
@@ -720,7 +728,7 @@ export type PrerequisiteClass =
 export const PREREQUISITE_APPLICABILITY: Readonly<Record<string, readonly PrerequisiteClass[]>> = Object.freeze({
   "GATE-2/runner-provisioning": ["os"],
   "GATE-2/probe:": ["os", "route-harness", "route-item", "live-spend", "harness-provisioning"],
-  "GATE-3/narrowed-grant-os-denial": ["os", "any-harness", "harness-provisioning"],
+  "GATE-3/narrowed-grant-os-denial": ["os", "any-harness", "live-spend", "harness-provisioning"],
   "GATE-3/writers-two-harnesses": ["os", "any-harness", "live-spend", "harness-provisioning"],
   "GATE-3/negative-writers": ["os", "any-harness", "live-spend", "harness-provisioning"],
   "GATE-3/interrupt-race-resumers": ["os", "any-harness", "live-spend", "harness-provisioning"],
@@ -756,6 +764,7 @@ export function isApplicablePrerequisite(
 ): boolean {
   const key = gate === "GATE-2" && legName.startsWith("probe:") ? "GATE-2/probe:" : `${gate}/${legName}`;
   if (id === DISTINCT_MODEL_FAMILIES) return gate === "GATE-3" && CROSS_MODEL_LEGS.includes(legName);
+  if (id === HARNESS_TURN_PREREQUISITE) return gate === "GATE-3" && requiresHarnessTurn(legName);
   const classes = own(PREREQUISITE_APPLICABILITY, key);
   if (!classes) return false;
   const driver = route && isPhase1DriverId(route.driver) ? route.driver : undefined;
@@ -831,6 +840,7 @@ export function provisioningSnapshotError(snapshot: ProvisioningSnapshot): strin
   if (ids.length === 0 || !isCanonicalPrerequisiteList(ids)) return "the detection snapshot is not unique and in canonical vocabulary order";
   const declared = snapshot.declaration.items;
   if (ids.includes(DISTINCT_MODEL_FAMILIES) || declared.includes(DISTINCT_MODEL_FAMILIES)) return "the model-family selection is derived, not provisioned";
+  if (ids.includes(HARNESS_TURN_PREREQUISITE) || declared.includes(HARNESS_TURN_PREREQUISITE)) return "the harness-turn prerequisite is derived, not provisioned";
   if (declared.length > 0 && !isCanonicalPrerequisiteList(declared)) return "the declared items are not unique and in canonical order";
   const harnesses = snapshot.declaration.harnesses;
   if (new Set(harnesses).size !== harnesses.length || HARNESS_IDS.filter((h) => harnesses.includes(h)).join() !== harnesses.join()) {
@@ -1109,6 +1119,8 @@ export interface Gate3ExercisedRoute {
   readonly harness: HarnessId;
   readonly model: string;
   readonly family?: ModelFamily;
+  /** True only when the verified probe includes witnessed harness-worker denials. */
+  readonly harnessWorkerDenials?: boolean;
 }
 
 export interface ObservedModelFamilyResolver {
@@ -1133,6 +1145,7 @@ export function gate3EvidenceContextOf(input: {
   readonly revision: string;
   readonly declaration: ProvisioningDeclaration;
   readonly modelFamilies?: ObservedModelFamilyResolver | undefined;
+  readonly harnessWorkerDenials?: (probeId: string) => boolean;
   readonly routes: Iterable<{
     readonly route: string; readonly probeId: string; readonly digest: string; readonly outcome: string;
     readonly subject: { readonly driver: string; readonly model: string };
@@ -1146,7 +1159,8 @@ export function gate3EvidenceContextOf(input: {
     if (!harness) continue;
     const family = input.modelFamilies?.familyOfObservedModel(route.subject.model);
     exercised.set(route.probeId, { driver, route: route.route, probeId: route.probeId, digest: route.digest, harness,
-      model: route.subject.model, ...(isModelFamily(family) ? { family } : {}) });
+      model: route.subject.model, ...(isModelFamily(family) ? { family } : {}),
+      ...(input.harnessWorkerDenials ? { harnessWorkerDenials: input.harnessWorkerDenials(route.probeId) } : {}) });
   }
   return { revision: input.revision, declaredHarnesses: [...input.declaration.harnesses], exercised,
     ...(input.modelFamilies ? { familyResolution: true } : {}) };
@@ -1163,7 +1177,12 @@ export interface Gate3Selection {
 }
 
 export function gate3SelectionOf(context: Gate3EvidenceContext): Gate3Selection {
-  const declared = [...context.exercised.values()].filter((r) => context.declaredHarnesses.includes(r.harness));
+  return gate3Selection(context, true);
+}
+
+function gate3Selection(context: Gate3EvidenceContext, requireHarnessWorker: boolean): Gate3Selection {
+  const declared = [...context.exercised.values()].filter(r =>
+    context.declaredHarnesses.includes(r.harness) && (!requireHarnessWorker || r.harnessWorkerDenials === true));
   return {
     writerPair: new Set(declared.map((r) => r.harness)).size >= 2,
     crossModelPair: new Set(declared.map((r) => r.family).filter(isModelFamily)).size >= 2,
@@ -1174,6 +1193,17 @@ export function gate3SelectionOf(context: Gate3EvidenceContext): Gate3Selection 
 const WRITER_LEGS: readonly string[] = ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge"];
 const CROSS_MODEL_LEGS: readonly string[] = ["cross-model-live", "same-family-rejected-live"];
 
+/** Whether a real GATE-3 leg requires a harness-turn selection and live-spend consent. */
+export function requiresHarnessTurn(legName: string): boolean {
+  return WRITER_LEGS.includes(legName) || CROSS_MODEL_LEGS.includes(legName) || legName === "narrowed-grant-os-denial";
+}
+
+function selectionAvailable(legName: string, selection: Gate3Selection): boolean {
+  if (WRITER_LEGS.includes(legName)) return selection.writerPair;
+  if (CROSS_MODEL_LEGS.includes(legName)) return selection.crossModelPair;
+  return legName !== "narrowed-grant-os-denial" || selection.confinedRoute;
+}
+
 /**
  * Whether `id` may withhold the GATE-3 leg `legName` given the context: applicable to
  * the leg (`isApplicablePrerequisite`) AND, for a harness item or operator provisioning,
@@ -1182,20 +1212,25 @@ const CROSS_MODEL_LEGS: readonly string[] = ["cross-model-live", "same-family-re
  */
 export function gate3PrerequisiteAdmissible(legName: string, id: ProvisioningItemId, context: Gate3EvidenceContext): boolean {
   if (!isApplicablePrerequisite("GATE-3", legName, id)) return false;
-  if (id === DISTINCT_MODEL_FAMILIES) return gate3SelectionPrerequisites(legName, context).length > 0;
-  if (id === "route.opencode-free-model.reachable" && CROSS_MODEL_LEGS.includes(legName)) return !gate3SelectionOf(context).crossModelPair;
+  if (isGate3DerivedPrerequisite(id)) return gate3SelectionPrerequisites(legName, context).includes(id);
+  const selection = gate3Selection(context, false);
+  if (id === "route.opencode-free-model.reachable" && CROSS_MODEL_LEGS.includes(legName)) return !selection.crossModelPair;
   if (!id.startsWith("harness.") && id !== "operator.harness-provisioning") return true;
-  const selection = gate3SelectionOf(context);
-  if (WRITER_LEGS.includes(legName)) return !selection.writerPair;
-  if (CROSS_MODEL_LEGS.includes(legName)) return !selection.crossModelPair;
-  if (legName === "narrowed-grant-os-denial") return !selection.confinedRoute;
-  return false;
+  return !selectionAvailable(legName, selection);
 }
 
-/** The exact prerequisite the runner derives when trusted resolution yields no pair. */
+/** The exact prerequisites derived from verified routes and their resolved families. */
 export function gate3SelectionPrerequisites(legName: string, context: Gate3EvidenceContext): ProvisioningItemId[] {
-  return CROSS_MODEL_LEGS.includes(legName) && (context.familyResolution || context.exercised.size === 0) &&
-    !gate3SelectionOf(context).crossModelPair ? [DISTINCT_MODEL_FAMILIES] : [];
+  const ids: ProvisioningItemId[] = [];
+  const selection = gate3Selection(context, false);
+  if (CROSS_MODEL_LEGS.includes(legName) && (context.familyResolution || context.exercised.size === 0) && !selection.crossModelPair) {
+    ids.push(DISTINCT_MODEL_FAMILIES);
+  }
+  if (requiresHarnessTurn(legName) && !selectionAvailable(legName, gate3SelectionOf(context)) &&
+      [...context.exercised.values()].some(route => route.harnessWorkerDenials === false && context.declaredHarnesses.includes(route.harness))) {
+    ids.push(HARNESS_TURN_PREREQUISITE);
+  }
+  return ids;
 }
 
 /** A leg with its typed evidence, as the rule reads it. */
@@ -1257,6 +1292,10 @@ export function gate3EvidenceErrors(legs: readonly EvidencedLeg[], context: Gate
         if (requirement.probeRoutes === 2 && !routes.some((r) => r.probeId === c.probeId)) {
           return where + " confinement references a route outside the leg's selected pair";
         }
+      }
+      if (!options.structuralOnly && requiresHarnessTurn(name) &&
+          [...pair, ...confinements.map(resolve)].some(route => route?.harnessWorkerDenials !== true)) {
+        return where + " requires " + HARNESS_TURN_PREREQUISITE + " on each selected route";
       }
       if (requirement.pairing === "distinct-harnesses") {
         const key = [routes[0]!.probeId, routes[1]!.probeId].sort().join("|");

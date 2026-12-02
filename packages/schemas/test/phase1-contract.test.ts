@@ -363,7 +363,7 @@ describe("the unsigned candidate (two-pass sign-off)", () => {
 describe("the vocabulary constants and the schema enums are one source", () => {
   const schema = loadSchema("gate-report") as { $defs: Record<string, any> };
   test("provisioning items, model families, leg kinds, drivers and inventory names agree", () => {
-    expect(schema.$defs.provisioningItem.enum).toEqual([...PROVISIONING_ITEM_IDS, "selection.distinct-model-families"]);
+    expect(schema.$defs.provisioningItem.enum).toEqual([...PROVISIONING_ITEM_IDS, "selection.distinct-model-families", "probe.harness-turn"]);
     expect(schema.$defs.modelFamily.enum).toEqual([...MODEL_FAMILIES]);
     expect(schema.$defs.phase1Leg.properties.kind.enum).toEqual([...LEG_KINDS]);
     expect(schema.$defs.phase1.properties.drivers.required).toEqual([...PHASE1_DRIVER_IDS]);
@@ -372,7 +372,7 @@ describe("the vocabulary constants and the schema enums are one source", () => {
   });
   test("the Phase-1 required arrays are snapshotted (loosening fails this test)", () => {
     const d = schema.$defs;
-    expect(d.phase1.required).toEqual(["phase", "gates", "drivers", "inventory", "gate1Evidence", "aggregateUnsupported", "provisioning", "routeInventoryDigest"]);
+    expect(d.phase1.required).toEqual(["phase", "gates", "drivers", "inventory", "gate1Evidence", "aggregateUnsupported", "provisioning", "routeInventoryDigest", "inventoryConformanceDigest"]);
     expect([d.phase1.properties.gates.minItems, d.phase1.properties.gates.maxItems]).toEqual([3, 3]);
     expect([d.phase1.properties.inventory.minItems, d.phase1.properties.inventory.maxItems]).toEqual([21, 21]);
     expect(d.phase1Gate.required).toEqual(["id", "outcome", "evidenceLevel", "legs"]);

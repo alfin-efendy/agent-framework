@@ -118,11 +118,15 @@ test("reopening a durable turn preserves outstanding faults, its original contra
   const fault = first.faultSource("host");
   expect(() => stale.admit({ runId: "other", opId: "call" })).toThrow();
   const resumed = open(20);
-  expect(() => resumed.remaining()).toThrow("telemetry-incomplete");
+  expect(() => resumed.remaining()).toThrow("A durable budget read requires the reading run");
+  expect(() => resumed.remaining("budget-owner")).toThrow("telemetry-incomplete");
   expect(() => open(30)).toThrow("Original admission");
   resumed.reconcile(t.proof("host", 7, undefined, fault));
-  expect(open(20).spent()).toBe(7);
-  expect(new Journal(file).readAll().filter(row => row.kind === "budget-observation" && row.observation.kind === "reservation")).toHaveLength(0);
+  expect(open(20).spent("budget-owner")).toBe(7);
+  const rows = new Journal(file).readAll();
+  expect(rows.filter(row => row.kind === "budget-observation" && row.observation.kind === "reservation")).toHaveLength(0);
+  expect(rows).toContainEqual(expect.objectContaining({ kind: "budget-observation",
+    observation: expect.objectContaining({ kind: "read", metric: "remaining", runId: "budget-owner", fault: "telemetry-incomplete" }) }));
 });
 
 test("unbounded reads require remaining with no target and both schemas require source identity", () => {

@@ -156,7 +156,7 @@ export const fixtureInstallRun = (digest: string) =>
 
 export function fullBundle(options: { mutate?: Record<string, (probe: Report, record: Report) => void>;
   subjects?: Record<string, Partial<ProbeReport["subject"]>>; failed?: string[]; allRoutes?: boolean; base?: Report;
-  issuanceChange?: Parameters<typeof genuinePair>[5]; staged?: true } = {}) {
+  issuanceChange?: Parameters<typeof genuinePair>[5]; staged?: true | readonly string[] } = {}) {
   const report = clone(options.base ?? PASS);
   const probeReports: ProbeReport[] = [];
   const records: Report[] = [];
@@ -178,8 +178,9 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
         probe = pair.probe;
         records.push(pair.record);
       } else {
+        const staged = options.staged === true || options.staged?.includes(`${id}/${row.route}`);
         const pair = genuinePair(id, row.route, row.subject.harness, options.mutate?.[id],
-          options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange, options.staged);
+          options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange, staged || undefined);
         probe = pair.probe;
         records.push(pair.record);
         for (const [digest, issuance] of pair.issuances) issuances.set(digest, issuance);
@@ -220,7 +221,10 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
   }
   const expected: RouteInventory = reportRouteInventory(report as never);
   report.routeInventoryDigest = routeInventoryDigest(expected);
-  const bundle = { probeReports, records, registry: { rows }, artifact: (path: string) => artifacts.get(path) };
+  const inventoryConformance = { format: "afw-inventory-conformance/1", revision: report.revision, completed: true,
+    tally: Object.fromEntries(report.inventory.map((item: Report) => [item.name, { passed: item.offlineValidated ? 1 : 0, failed: 0 }])) };
+  report.inventoryConformanceDigest = evidenceDigest(inventoryConformance);
+  const bundle = { probeReports, records, registry: { rows }, inventoryConformance, artifact: (path: string) => artifacts.get(path) };
   const issuanceOf = (d: string) => issuances.get(d);
   const runner = options.base ? { ...FIXTURE_RUNNER, pins: parsePhase1Pins(options.base.pins) } : FIXTURE_RUNNER;
   const candidateEvidence: Phase1CandidateEvidence = {

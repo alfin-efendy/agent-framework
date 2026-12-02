@@ -52,7 +52,11 @@ import {
   gate3EvidenceContextOf,
   gate3EvidenceErrors,
   gate3PrerequisiteAdmissible,
-  DISTINCT_MODEL_FAMILIES,
+  gate3SelectionPrerequisites,
+  HARNESS_TURN_PREREQUISITE,
+  hasHarnessWorkerDenials,
+  isGate3DerivedPrerequisite,
+  requiresHarnessTurn,
   verifyRouteEvidence,
   gate3LegArtifactError,
   exercisedSubjectError,
@@ -120,6 +124,9 @@ export {
   ROUTE_PROVISIONING_ITEMS,
   OPERATOR_PROVISIONING_ITEMS,
   DISTINCT_MODEL_FAMILIES,
+  HARNESS_TURN_PREREQUISITE,
+  hasHarnessWorkerDenials,
+  requiresHarnessTurn,
   gate3SelectionPrerequisites,
   routeProvisioningItemOf,
   requiredActions,
@@ -418,17 +425,23 @@ export function aggregatePhase1(
   const missing = snapshot ? new Set<string>(detectedMissing(snapshot)) : undefined;
   for (const leg of legs) {
     let normalized = normalizeLeg(leg, verified?.snapshot.declaration ?? declaration);
+    if (leg.name.startsWith("inventory-conformance:")) {
+      normalized = failLeg(leg.name, leg.kind, "the inventory conformance binding belongs in inventoryConformanceDigest");
+    }
     if (normalized.outcome === "unsupported") {
       const route = context?.routeOf?.(normalized.name);
       const ids = normalized.prerequisites ?? [];
-      const inapplicable = ids.filter((item) => item === DISTINCT_MODEL_FAMILIES && !verified || (id === "GATE-3" && evidenceContext
+      const inapplicable = ids.filter((item) => isGate3DerivedPrerequisite(item) && !verified || (id === "GATE-3" && evidenceContext
         ? !gate3PrerequisiteAdmissible(normalized.name, item, evidenceContext)
         : !isApplicablePrerequisite(id, normalized.name, item, route)));
-      const undetected = missing ? ids.filter((item) => item !== DISTINCT_MODEL_FAMILIES && !missing.has(item)) : [];
+      const undetected = missing ? ids.filter((item) => !isGate3DerivedPrerequisite(item) && !missing.has(item)) : [];
       if (inapplicable.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) not applicable to this leg: ${inapplicable.join(", ")}`);
       else if (undetected.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) detection did not find missing: ${undetected.join(", ")}`);
-      else if (ids.includes(DISTINCT_MODEL_FAMILIES) && normalized.reason !== formatPrerequisiteReason(ids)) {
-        normalized = failLeg(normalized.name, normalized.kind, "the model-family prerequisite reason is not exact");
+      else if (ids.some(isGate3DerivedPrerequisite) && normalized.reason !== formatPrerequisiteReason(ids)) {
+        normalized = failLeg(normalized.name, normalized.kind, "the derived prerequisite reason is not exact");
+      } else if (id === "GATE-3" && verified && evidenceContext &&
+          gate3SelectionPrerequisites(leg.name, evidenceContext).includes(HARNESS_TURN_PREREQUISITE) && !ids.includes(HARNESS_TURN_PREREQUISITE)) {
+        normalized = failLeg(normalized.name, normalized.kind, normalized.name + " must be withheld on " + HARNESS_TURN_PREREQUISITE);
       }
     }
     const at = index.get(normalized.name);
@@ -462,7 +475,9 @@ export function aggregatePhase1(
         (REQUIRED_REAL_LEGS as readonly string[]).includes(leg.name);
       const osUnavailable = leg.outcome === "pass" && isOsOnlyConfinementLeg(leg.name) &&
         RUNNER_PROVISIONING_ITEMS.some(id => missing?.has(id));
+      const needsConsent = leg.outcome === "pass" && requiresHarnessTurn(leg.name) && missing?.has("operator.live-spend-consent");
       const problem = errors.get(leg.name) ?? (osUnavailable ? leg.name + " requires the provisioned OS envelope" : undefined) ??
+        (needsConsent ? leg.name + " requires operator.live-spend-consent" : undefined) ??
         (requiresVerifiedContext && !verified
         ? "the real pass has no verified GATE-2 evidence context"
         : evidenceContext && gate3LegArtifactError(
@@ -566,6 +581,7 @@ export function gate3EvidenceContextFromSummary(
       }
     }
     const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: snapshot.declaration, routes: verified,
+      harnessWorkerDenials: probeId => hasHarnessWorkerDenials(probes.get(probeId)!),
       ...(runner.modelFamilies ? { modelFamilies: runner.modelFamilies } : {}) });
     gate3Verified.set(context, { context: structuredClone(context), snapshot, probes, issuanceOf });
     return context;

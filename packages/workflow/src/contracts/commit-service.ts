@@ -55,6 +55,7 @@ export interface WriterCompletion {
   readonly reportedEffect?: "written" | "none";
   readonly usage?: Record<string, unknown>;
   readonly nativeSessionId?: string;
+  readonly observedModel?: NonNullable<Tagged<"settle">["observedModel"]>;
   readonly resultToolReceipt?: Extract<Tagged<"settle">, { outputSource: "result-tool"; value: unknown }>["resultToolReceipt"];
 }
 
