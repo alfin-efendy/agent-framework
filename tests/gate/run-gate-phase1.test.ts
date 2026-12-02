@@ -27,7 +27,9 @@ import {
   canonicalPrerequisites,
   gate3SelectionPrerequisites,
   isOsOnlyConfinementLeg,
+  osConfinementControlsOf,
   osControlChallengeOf,
+  crossRunReceiptBodiesOf,
   controlObservationDigestOf,
   controlObservationOf,
   crossRunReceiptBodiesDigestOf,
@@ -47,6 +49,7 @@ import {
   runnerProvisioningLegOf,
   validate,
   type CrossRunIssuance,
+  type GitAdminIssuance,
   type HarnessId,
   type InventoryItemName,
   type LaunchIssuanceRecord,
@@ -170,8 +173,12 @@ interface WorldOptions {
   readonly substituteSummaryDetection?: Partial<Record<ProvisioningItemId, boolean>>;
   /** Exercised probes record probe-program denials with the limitation (the weaker value); GATE-3 withholds the harness-dependent legs. */
   readonly limitedProbes?: boolean;
-  /** Bend the OS-control issuances of the OS-only legs: bound to another revision, or one record without its control observation. */
-  readonly osControl?: "stale" | "control-less";
+  /**
+   * Bend the OS-only legs' OS-control evidence: issuances bound to another revision; one record without its
+   * control observation; the artifact listing the workers in reversed order; the artifact claiming a denial
+   * the launcher seal does not carry; a cross-run seal without observed peer-checkout reads.
+   */
+  readonly osControl?: "stale" | "control-less" | "reversed" | "unsealed-denial" | "no-peer-read";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -373,32 +380,72 @@ function buildWorld(options: WorldOptions = {}): World {
     }),
   };
 
-  // Round 11: an OS-only leg runs its OS control exercise as its own launcher attempt: two control-backed
-  // issuances at the report revision under osControlChallengeOf(revision, nonce), sharing one sealed
-  // cross-run record (built from the claude route's launcher records, re-issued for the OS attempt).
+  // Round 12: an OS-only leg runs its OS-control exercise as its own launcher attempt. The two
+  // issuances (re-issued from the claude route's launcher records) are bound to the report revision and
+  // to osControlChallengeOf(revision, nonce), carry the ordered workerIds pair and their own control
+  // observations; the launcher seals the git-admin observations or the cross-run receipt bodies (with
+  // observed peer-checkout reads and the observer authority) on both records. The artifact is an
+  // OsControlConfinementRecord listing everything in launcher order.
   const osIssuanceDigests: string[] = [];
-  const osControl = (name: string): { attemptNonce: string; issuances: string[] } => {
+  const osControl = (name: "git-admin-denied" | "cross-run-denials"): Json => {
     const report = drivers["claude-cli"].routes[0]!.report as Json;
     const records = report.launch.workers.map((w: Json) => issuances.get(w.issuanceDigest)!) as LaunchIssuanceRecord[];
+    const boot = report.bootstrap;
+    const observer = boot.supervisorIdentity as string;
     const attemptNonce = `os-control-${name}-0123456789`;
     const attemptChallenge = osControlChallengeOf(REV, attemptNonce);
-    const issued = records.map(({ crossRun: _sealed, ...record }, i) => ({
+    const workerIds = [records[0]!.assignment.runId, records[1]!.assignment.runId] as const;
+    const observations = records.map((record) => {
+      const original = controlObservationOf(boot, report.receipts);
+      return { ...original, controls: { ...original.controls,
+        executorWrite: { ...original.controls.executorWrite, workerIdentity: record.account, grantDigest: record.grantDigest } } };
+    });
+    const issued = records.map(({ crossRun: _sealed, ...record }, i): LaunchIssuanceRecord => ({
       ...record,
       launcherRevision: options.osControl === "stale" ? OTHER_REV : REV,
       attemptChallenge,
-      controlObservationDigest: options.osControl === "control-less" && i === 1 ? null : evidenceDigest([attemptChallenge, "bootstrap controls", i]),
+      grant: "workspace-write",
+      osControlWorker: { workerId: workerIds[i]!, workerIds },
+      controlObservationDigest: options.osControl === "control-less" && i === 1 ? null : controlObservationDigestOf(observations[i]! as never),
     }));
-    const digests = issued.map((record) => evidenceDigest(record));
-    const binding: CrossRunIssuance = { ...records[0]!.crossRun!, attemptChallenge, workers: [
-      { issuanceDigest: digests[0]!, observationDigest: evidenceDigest([attemptChallenge, digests[0]]) },
-      { issuanceDigest: digests[1]!, observationDigest: evidenceDigest([attemptChallenge, digests[1]]) },
-    ] };
-    issued.forEach((record, i) => issuances.set(digests[i]!, { ...record, crossRun: binding }));
+    const digests = issued.map((record) => evidenceDigest(record)) as [string, string];
+    const body: Json = {
+      format: "afw-gate3-confinement/1", attemptNonce, issuances: [...digests],
+      controls: osConfinementControlsOf(name, observer), principals: records.map((record) => record.principal), controlObservations: observations,
+    };
+    if (name === "cross-run-denials") {
+      const rows = report.dimensions.executionBoundary.value.crossRunControlDenial.map((row: Json, i: number) => ({ ...row,
+        peerWorktreeRead: { denial: `os-control-${i}-read-denied`, positiveControl: `os-control-${i}-read-allowed` } }));
+      const workers = [{ ...boot.workers[0], readPeerCheckout: true }, { ...boot.workers[1], readPeerCheckout: true }];
+      const bodies = crossRunReceiptBodiesOf(rows, workers as never, { workerIdentity: observer, grantDigest: boot.supervisorGrantDigest }, boot.runStore);
+      const receiptBodies = { runStore: boot.runStore, digest: crossRunReceiptBodiesDigestOf(rows, bodies, workers as never, boot.runStore) };
+      const binding: CrossRunIssuance = { format: "afw-cross-run-issuance/1", attemptChallenge, readPeerCheckout: options.osControl !== "no-peer-read", observer,
+        resultsDigest: crossRunResultsDigestOf(rows), receiptBodies, workers: [
+          { issuanceDigest: digests[0], observationDigest: evidenceDigest([attemptChallenge, digests[0]]) },
+          { issuanceDigest: digests[1], observationDigest: evidenceDigest([attemptChallenge, digests[1]]) },
+        ] };
+      body.seal = options.osControl === "unsealed-denial" ? { ...receiptBodies, digest: evidenceDigest("a seal the launcher never made") } : clone(receiptBodies);
+      issued.forEach((record, i) => issuances.set(digests[i]!, { ...record, crossRun: binding }));
+    } else {
+      const commonDirectory = "suites/os-control-repo/.git";
+      const worker = (i: number) => ({ issuanceDigest: digests[i]!, denial: "EACCES" as const,
+        observationDigest: evidenceDigest([attemptChallenge, "git-admin", i]),
+        target: `${commonDirectory}/write-test-${i}`, ownTarget: `${issued[i]!.worktree}/own.txt`, ownWriteDigest: evidenceDigest(issued[i]!.assignment.runId) });
+      const gitAdmin: GitAdminIssuance = { format: "afw-git-admin-issuance/1", attemptChallenge, commonDirectory, observer, workers: [worker(0), worker(1)] };
+      body.gitAdmin = options.osControl === "unsealed-denial"
+        ? { ...clone(gitAdmin), workers: [{ ...gitAdmin.workers[0], denial: "EPERM" }, gitAdmin.workers[1]] } : clone(gitAdmin);
+      issued.forEach((record, i) => issuances.set(digests[i]!, { ...record, gitAdmin }));
+    }
+    if (options.osControl === "reversed") {
+      body.issuances = [...body.issuances].reverse();
+      body.principals = [...body.principals].reverse();
+      body.controlObservations = [...body.controlObservations].reverse();
+    }
     osIssuanceDigests.push(...digests);
-    return { attemptNonce, issuances: digests };
+    return body;
   };
   const artifactRef = (name: string) => {
-    const osWorkers = isOsOnlyConfinementLeg(name) && exercisedDrivers.has("claude-cli") ? osControl(name) : {};
+    const osWorkers = isOsOnlyConfinementLeg(name) && exercisedDrivers.has("claude-cli") ? osControl(name as "git-admin-denied" | "cross-run-denials") : {};
     const body = { source: "production", revision: REV, mechanism: name, completed: true, ...osWorkers };
     const ref = `suites/gate-3/${REV}/${name}.json`;
     artifacts.set(ref, body);
@@ -1078,23 +1125,36 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     expect(fin.written).toEqual([]);
   });
 
-  test("a stale or control-less OS-only artifact is refused at assembly: the contract fails the leg, and a runner that claims the pass anyway is structural", async () => {
-    for (const osControl of ["stale", "control-less"] as const) {
+  const OS_BENDS = [
+    ["stale", ["git-admin-denied", "cross-run-denials"], /bound to the report revision/],
+    ["control-less", ["git-admin-denied", "cross-run-denials"], /both launcher control observations/],
+    ["reversed", ["git-admin-denied", "cross-run-denials"], /launcher-issued OS worker order/],
+    ["unsealed-denial", ["git-admin-denied", "cross-run-denials"], /does not bind the sealed (git-admin observations|cross-run receipt bodies)/],
+    ["no-peer-read", ["cross-run-denials"], /needs observed peer checkout reads on the launcher seal/],
+  ] as const;
+
+  test("a stale, control-less, reversed, unsealed or peer-read-less OS-only artifact is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {
+    for (const [osControl, legs, reason] of OS_BENDS) {
       const failed = await pass1({ scenario: "pass", osControl });
-      expect(failed.exec.code).toBe(1);
+      expect({ osControl, code: failed.exec.code }).toEqual({ osControl, code: 1 });
       for (const name of ["git-admin-denied", "cross-run-denials"]) {
-        expect(legOf(failed.exec.candidate!, "GATE-3", name)).toMatchObject({ outcome: "fail" });
-        expect(legOf(failed.exec.candidate!, "GATE-3", name)!.reason).toMatch(osControl === "stale" ? /bound to the report revision/ : /both launcher control observations/);
+        const leg = legOf(failed.exec.candidate!, "GATE-3", name)!;
+        if ((legs as readonly string[]).includes(name)) {
+          expect({ osControl, name, outcome: leg.outcome }).toEqual({ osControl, name, outcome: "fail" });
+          expect(leg.reason).toMatch(reason);
+        } else {
+          expect({ osControl, name, outcome: leg.outcome }).toEqual({ osControl, name, outcome: "pass" });
+        }
       }
       const claimed = await pass1({ scenario: "pass", osControl, gate3Result: (r) => ({ ...r, outcome: "pass", reason: undefined as never,
         legs: r.legs.map((l): Phase1Leg => (isOsOnlyConfinementLeg(l.name) ? { name: l.name, kind: l.kind, outcome: "pass", ...(l.evidence ? { evidence: l.evidence } : {}) } : l)) }) });
-      expect(claimed.exec.code).toBe(2);
+      expect({ osControl, code: claimed.exec.code }).toEqual({ osControl, code: 2 });
       expect(claimed.exec.structural).toMatch(/does not validate against the contract/);
       expect(claimed.world.files.size).toBe(0);
     }
   });
 
-  test("a stale or control-less OS-control issuance in the trusted launcher records is refused at finalize", async () => {
+  test("a stale, control-less or peer-read-less OS-control issuance in the trusted launcher records is refused at finalize", async () => {
     const { world, exec } = await pass1({ scenario: "pass" });
     expect(exec.code).toBe(1);
     const receipt = world.receipt(exec.candidate!);
@@ -1102,6 +1162,7 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     for (const bend of [
       (record: LaunchIssuanceRecord) => ({ ...record, controlObservationDigest: null }),
       (record: LaunchIssuanceRecord) => ({ ...record, launcherRevision: OTHER_REV }),
+      (record: LaunchIssuanceRecord) => (record.crossRun ? { ...record, crossRun: { ...record.crossRun, readPeerCheckout: false } } : record),
     ]) {
       const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, receipt, {
         trusted: { ...world.trusted, launcherIssuance: (digest) => {
@@ -1110,8 +1171,33 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
         } },
       }));
       expect(fin.code).toBe(2);
-      expect(fin.structural).toMatch(/fails re-verification: .*(both launcher control observations|bound to the report revision)/);
+      expect(fin.structural).toMatch(/fails re-verification: .*(both launcher control observations|bound to the report revision|needs observed peer checkout reads)/);
       expect(fin.reportFile).toBeUndefined();
+      expect(fin.written).toEqual([]);
+    }
+  });
+
+  test("a reversed or unsealed OS-only artifact re-bound into the candidate is refused at finalize (exit 2, nothing signed)", async () => {
+    for (const [name, bend, reason] of [
+      ["git-admin-denied", (a: Json) => ({ ...a, issuances: [...a.issuances].reverse(), principals: [...a.principals].reverse(), controlObservations: [...a.controlObservations].reverse() }), /launcher-issued OS worker order/],
+      ["git-admin-denied", (a: Json) => ({ ...a, gitAdmin: { ...a.gitAdmin, workers: [{ ...a.gitAdmin.workers[0], denial: "EPERM" }, a.gitAdmin.workers[1]] } }), /does not bind the sealed git-admin observations/],
+      ["cross-run-denials", (a: Json) => ({ ...a, seal: { ...a.seal, digest: evidenceDigest("a seal the launcher never made") } }), /does not bind the sealed cross-run receipt bodies/],
+    ] as const) {
+      const { world, exec } = await pass1({ scenario: "pass" });
+      const path = `suites/gate-3/${REV}/${name}.json`;
+      const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+      const oldDigest = evidenceDigest(bundle.gate3Artifacts[path]);
+      bundle.gate3Artifacts[path] = bend(bundle.gate3Artifacts[path]);
+      const newDigest = evidenceDigest(bundle.gate3Artifacts[path]);
+      const candidate = JSON.parse(world.files.get(exec.candidateFile!)!.split(oldDigest).join(newDigest));
+      candidate.evidenceDigest = candidateDigestOf(candidate);
+      bundle.evidenceDigest = candidate.evidenceDigest;
+      world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+      world.files.set(exec.bundleFile!, JSON.stringify(bundle));
+      const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
+      expect({ name, code: fin.code }).toEqual({ name, code: 2 });
+      expect(fin.structural).toMatch(reason);
+      expect(fin.written).toEqual([]);
     }
   });
 
