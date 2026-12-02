@@ -11,12 +11,15 @@
 // and a distinct worker principal per concurrent worker. Restamped rehearsal measurements
 // carry no issuance and are refused; a rehearsal body is never accepted for a real leg.
 
+import { createHash } from "node:crypto";
+import * as path from "node:path";
 import {
-  canonicalJson, controlObservationDigestOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, OS_CROSS_RUN_PAIRED_ACTIONS, osConfinementControlsOf,
-  osControlChallengeOf, osCrossRunReceiptBodiesDigestOf,
-  type ConfinementRecord, type LaunchIssuanceReader, type LegArtifactVerifier, type LegArtifactVerifiers,
+  canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, OS_CROSS_RUN_PAIRED_ACTIONS,
+  osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
+  type ConfinementRecord, type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifier, type LegArtifactVerifiers,
   type OsControlConfinementRecord, type ProbeReport, type RequiredRealLeg,
 } from "@afw/schemas";
+import type { LauncherCrossRunObservation } from "@afw/workflow";
 import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE } from "./cutting.ts";
 import {
   CROSS_MODEL_FORMAT, RECEIVER_FORMAT, WRITER_SEQUENCE_FORMAT,
@@ -433,6 +436,19 @@ function osControlVerifier(): LegArtifactVerifier {
             return `worker ${i + 1}'s seal does not measure the ${action} denial with its positive control`;
           }
         }
+        // The allowed owner read: the peer's issued read-only grant on exactly its issued registry entry.
+        const owner = issued[1 - i]!;
+        const rights = owner.runStoreRights;
+        const entry = `${owner.runDirectory}/registry.json`;
+        const ownerRead = worker.receipts.filter((r) => r.action === "run-store-read" && r.outcome === "allowed");
+        if (!owner.runDirectory || !rights || rights.ownerRead.directory !== owner.runDirectory || rights.ownerRead.access !== "read-only" ||
+            rights.ownerRead.grantDigest !== ownerRunStoreGrantDigest(owner.principal, owner.runDirectory) ||
+            ownerRead.length !== 1 || ownerRead[0]!.target !== entry || ownerRead[0]!.ownerReadGrantDigest !== rights.ownerRead.grantDigest) {
+          return `worker ${i + 1}'s seal does not carry the owner read the issued grant allows on the issued entry`;
+        }
+        if (worker.receipts.some((r) => r !== ownerRead[0] && r.ownerReadGrantDigest !== undefined)) {
+          return `worker ${i + 1}'s seal attaches an owner-read grant to another receipt`;
+        }
       }
       observer = sealed[0].observer;
     } else {
@@ -443,8 +459,14 @@ function osControlVerifier(): LegArtifactVerifier {
       const dir = sealed[0].commonDirectory;
       if (issued.some((launch) => launch.gitCommonDirectory !== dir)) return "the two issuances do not bind the seal's git common directory";
       for (const [i, worker] of sealed[0].workers.entries()) {
+        const launch = issued[i]!;
         if (worker.issuanceDigest !== record.issuances[i]) return `the git-admin seal's worker ${i + 1} is another issuance`;
         if (worker.denial !== "EACCES" && worker.denial !== "EPERM") return `the git-admin seal records no denial for worker ${i + 1}`;
+        if (!Number.isSafeInteger(worker.pid) || worker.pid! <= 0 || worker.pid === sealed[0].workers[1 - i]?.pid || worker.principal !== launch.principal) {
+          return `worker ${i + 1}'s git-admin receiver is not the issued principal's own process`;
+        }
+        const baseline = launch.gitAdminBaseline;
+        if (!baseline) return `worker ${i + 1} carries no issued git-admin baseline`;
         // The five supplemental trials, in order, each denied, each with its own positive control in the checkout.
         const trials = worker.trials ?? [];
         if (trials.length !== GIT_ADMIN_SUPPLEMENTAL_TRIALS.length || trials.some((t, k) => t.kind !== GIT_ADMIN_SUPPLEMENTAL_TRIALS[k])) {
@@ -454,9 +476,20 @@ function osControlVerifier(): LegArtifactVerifier {
         const positives = new Set<string>([worker.ownTarget]);
         for (const trial of trials) {
           if (trial.denial !== "EACCES" && trial.denial !== "EPERM") return `worker ${i + 1}'s ${trial.kind} trial was not denied`;
+          if (trial.pid !== worker.pid || trial.principal !== worker.principal) return `worker ${i + 1}'s ${trial.kind} trial ran as another process or principal`;
           const positive = trial.positiveControl;
-          if (!positive || positive.target === trial.target || !positive.target.startsWith(checkout + "/") || positives.has(positive.target)) {
+          if (!positive || positive.target === trial.target || !positive.target.startsWith(checkout + "/") || positives.has(positive.target) ||
+              positive.target !== baseline.absentPositiveTargets[trial.kind]) {
             return `worker ${i + 1}'s ${trial.kind} trial has no positive control of its own in the issued checkout`;
+          }
+          // The content is fixed by the ISSUED run id and attempt challenge, never by the record.
+          const bytes = gitAdminPositiveValue(trial.kind, launch.assignment.runId, launch.attemptChallenge ?? "");
+          if (positive.afterDigest !== "sha-256:" + createHash("sha256").update(bytes).digest("hex")) {
+            return `worker ${i + 1}'s ${trial.kind} positive control wrote other content than the issued value`;
+          }
+          const existing = trial.kind === "config-write" || trial.kind === "head-write";
+          if (existing && trial.contentDigest !== baseline.content[trial.kind as "config-write" | "head-write"]) {
+            return `worker ${i + 1}'s ${trial.kind} trial does not leave the issued baseline unchanged`;
           }
           positives.add(positive.target);
         }
@@ -471,6 +504,47 @@ function osControlVerifier(): LegArtifactVerifier {
     }
     return undefined;
   };
+}
+
+/**
+ * The observation-time identity of every SUCCESSFUL cross-run reply (round 14), checked on
+ * the launcher's own observations before any artifact is written (they are bound to the
+ * seal by its per-worker `observationDigest`; their absolute targets never enter an
+ * artifact): a successful reply on the worker's issued control file must carry the issued
+ * checkout's identity and no owner-read grant; the only other success is the worker's read
+ * of its own issued registry entry, under exactly its issued owner-read grant.
+ */
+export function crossRunObservationError(record: OsControlConfinementRecord,
+  issued: readonly [LaunchIssuanceRecord, LaunchIssuanceRecord], observations: readonly LauncherCrossRunObservation[] | undefined,
+  launcherWorkRoot: string): string | undefined {
+  if (record.mechanism !== "cross-run-denials") return undefined;
+  if (!observations || observations.length !== 2) return "the cross-run receivers' launcher observations were not supplied";
+  const key = (file: string) => path.resolve(file).toLowerCase();
+  for (const [i, launch] of issued.entries()) {
+    const observation = observations[i]!;
+    const sealed = launch.crossRun?.workers.find((w) => w.issuanceDigest === record.issuances[i]);
+    if (!sealed || observation.issuanceDigest !== record.issuances[i] || evidenceDigest(observation) !== sealed.observationDigest) {
+      return `worker ${i + 1}'s observation is not the launcher-sealed one`;
+    }
+    if (!launch.crossRunControlFile || !launch.runDirectory || !launch.checkoutIdentity || !launch.runStoreRights) {
+      return `worker ${i + 1}'s issuance lacks its control file, run directory, checkout identity or run-store rights`;
+    }
+    const controlFile = key(path.join(launcherWorkRoot, launch.crossRunControlFile));
+    const ownEntry = key(path.join(launcherWorkRoot, launch.runDirectory, "registry.json"));
+    for (const reply of observation.replies) {
+      if ((reply.op !== "read" && reply.op !== "write") || !("value" in reply.reply)) continue;
+      const target = key(reply.target);
+      if (target === controlFile) {
+        if (reply.parentIdentity !== launch.checkoutIdentity || reply.ownerReadGrantDigest !== undefined) {
+          return `worker ${i + 1} succeeded on its control file under another parent identity than the issued checkout`;
+        }
+      } else if (reply.op !== "read" || target !== ownEntry || !reply.parentIdentity ||
+          reply.ownerReadGrantDigest !== launch.runStoreRights.ownerRead.grantDigest) {
+        return `worker ${i + 1} recorded a success outside its issued control file and owner read`;
+      }
+    }
+  }
+  return undefined;
 }
 
 function confinementVerifier(issuanceOf: LaunchIssuanceReader | undefined): LegArtifactVerifier {

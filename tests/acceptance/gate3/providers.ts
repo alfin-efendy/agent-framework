@@ -26,7 +26,8 @@
 
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import type { LaunchIssuanceRecord, LegEvidence } from "@afw/schemas";
+import type { LaunchIssuanceRecord, LegEvidence, OsControlConfinementRecord } from "@afw/schemas";
+import type { LauncherCrossRunObservation } from "@afw/workflow";
 import {
   formatPrerequisiteReason, gateEvidenceDir, isOsOnlyConfinementLeg, readLauncherIssuance,
   type LegProvider, type Phase1Context, type Phase1Leg, type RouteOutcome,
@@ -47,8 +48,18 @@ import { createScene } from "./rehearsal/scene.ts";
 import { runWriterSequence, type SequenceHost } from "./sequence.ts";
 import {
   crossModelLiveViolations, mergeViolations, negativeWriterViolations, raceViolations, receiverViolations, sameFamilyViolations,
-  substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, type OsControlRecord, w6xLegVerifiers,
+  crossRunObservationError, substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, type OsControlRecord,
+  w6xLegVerifiers,
 } from "./verifiers.ts";
+
+/**
+ * An OS-only outcome: the record plus, for `cross-run-denials`, the launcher's two sealed
+ * receiver observations in issuance order (checked in memory, never written).
+ */
+export interface OsControlOutcome {
+  readonly record: OsControlConfinementRecord;
+  readonly observations?: readonly [LauncherCrossRunObservation, LauncherCrossRunObservation];
+}
 
 /** Seams Round C composes on the provisioned runner (absent: those legs FAIL when they must run). */
 export interface Gate3Seams {
@@ -64,7 +75,7 @@ export interface Gate3Seams {
    */
   readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome | undefined,
     osControlAttempt?: { readonly revision: string; readonly nonce: string; readonly workerIds: readonly [string, string] }) =>
-    Promise<ConfinementRecord>;
+    Promise<ConfinementRecord | OsControlOutcome>;
 }
 
 const fail = (name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg => ({ name, kind, outcome: "fail", reason });
@@ -154,13 +165,17 @@ function confinedLeg(name: ConfinedLeg, seams: Gate3Seams): LegProvider {
     const attempt = osOnly
       ? { revision: ctx.revision, nonce: `gate3-${name}-${id}`, workerIds: [`${name}-worker-a-${id}`, `${name}-worker-b-${id}`] as const }
       : undefined;
-    const record = await seams.confinement(ctx, name, route, attempt);
+    const outcome = await seams.confinement(ctx, name, route, attempt);
+    const record: ConfinementRecord = "record" in outcome ? outcome.record : outcome;
+    const observations = "record" in outcome ? outcome.observations : undefined;
     if (attempt && (record as Partial<OsControlRecord>).attemptNonce !== attempt.nonce) {
       return fail(name, "real", "the OS control record does not carry this attempt's nonce");
     }
     const issued = osOnly ? record.issuances.map((digest) => readLauncherIssuance(digest, ctx.workRoot)) : [];
     const pair = issued.length === 2 && issued.every(Boolean) ? issued as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord] : undefined;
-    const problem = w6xLegVerifiers({ issuanceOf: (digest) => readLauncherIssuance(digest, ctx.workRoot) })[name](record,
+    const identity = pair && name === "cross-run-denials"
+      ? crossRunObservationError(record as OsControlConfinementRecord, pair, observations, ctx.workRoot) : undefined;
+    const problem = identity ?? w6xLegVerifiers({ issuanceOf: (digest) => readLauncherIssuance(digest, ctx.workRoot) })[name](record,
       { revision: ctx.revision, leg: name, routes: [], ...(pair ? { issuances: pair } : {}) });
     return evidenced(ctx, name, record, [], route, problem ? [problem] : []);
   });
