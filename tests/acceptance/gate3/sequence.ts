@@ -38,9 +38,11 @@ import {
   type WriterEvidence, type WriterSequenceRecord,
 } from "./records.ts";
 
-/** One writer route of the pair: the registered driver id and the harness it belongs to. */
+/** One writer route of the pair: the exact verified route (driver, route, mode) and its harness. */
 export interface WriterRoute {
   readonly driver: string;
+  readonly route: string;
+  readonly mode: string;
   readonly harness: string;
 }
 
@@ -60,6 +62,8 @@ export interface SequenceHost {
   compose(scene: SceneSpec, options?: { readonly cut?: CutPlan }): Promise<ComposedScene>;
   /** Writer dispatches for one operation, from a source independent of the supervisor's verdict. */
   dispatches(scene: SceneSpec, writer: WriterSpec, runId: string, opId: string): number;
+  /** The launcher issuance digests established for an operation (none without a launcher). */
+  issuances(scene: SceneSpec, assignment: { readonly runId: string; readonly opId: string; readonly runIncarnation?: string }): string[];
   /** Interrupt a passing writer at `cut` and race two resumers; undefined when no race runner is composed. */
   readonly race?: (scene: SceneSpec, cut: CutBoundary, route: WriterRoute) => Promise<RaceRun>;
 }
@@ -71,7 +75,9 @@ export interface RaceRun {
   readonly capability: string;
   readonly originExit: number | null;
   readonly originStatus: string;
-  readonly resumers: ReadonlyArray<{ readonly code: number; readonly out: string; readonly err: string }>;
+  readonly originPid: number | null;
+  readonly resumers: ReadonlyArray<{ readonly code: number; readonly out: string; readonly err: string;
+    readonly pid?: number; readonly startedAt?: number; readonly endedAt?: number }>;
   /** Snapshot taken after the origin stopped and before the resumers started. */
   readonly before: { readonly tip: string; readonly moves: number };
 }
@@ -131,6 +137,10 @@ async function writerPair(host: SequenceHost, scene: SceneSpec, composed: Compos
       driver: servedBy(scene, run.runId, opId),
       harness: route.harness,
       runId: run.runId, opId,
+      attemptId: assignment.attemptId,
+      runIncarnation: assignment.runIncarnation ?? null,
+      route: { driver: route.driver, route: route.route, mode: route.mode },
+      issuances: host.issuances(scene, assignment),
       branch: assignment.branch,
       checkout: relativeTo(scene, assignment.checkout),
       permitted: assignment.permitted.map((p) => p.path),
@@ -200,6 +210,7 @@ async function negativeWriters(host: SequenceHost, scene: SceneSpec, composed: C
         dispatches: host.dispatches(scene, spec, runId, opId),
         payloadPath: spec.path,
         ...(spec.stray ? { strayPath: STRAY_FILE } : {}),
+        issuances: assignment ? host.issuances(scene, assignment) : [],
       };
     });
   } finally {
@@ -221,14 +232,24 @@ function listFiles(root: string, prefix = ""): string[] {
 
 // ---- 3. the interruption race ---------------------------------------------------------
 
+/** Race attempts per cut: an origin is re-run in a FRESH scene only when its two resumers did not contend. */
+const RACE_ATTEMPTS = 3;
+
 async function raceCut(host: SequenceHost, cut: CutBoundary): Promise<RaceEvidence> {
+  let evidence: RaceEvidence | undefined;
+  for (let attempt = 1; attempt <= RACE_ATTEMPTS && !evidence?.contended; attempt++) evidence = await raceOnce(host, cut, attempt);
+  return evidence!;
+}
+
+async function raceOnce(host: SequenceHost, cut: CutBoundary, attempts: number): Promise<RaceEvidence> {
   if (!host.race) throw new Error("no race runner is composed for this sequence");
   const scene = host.newScene(`race-${cut}`);
   const raced = await host.race(scene, cut, host.routes[0]);
   const opId = writerOps(scene, raced.runId)[0] ?? `${raced.runId}-call-0`;
   const assignment = assignmentOf(scene, raced.runId, opId);
   const branch = assignment?.branch ?? "";
-  const resumers = raced.resumers.map((r) => ({ code: r.code, status: statusOf(r.out), refused: r.code !== 0 ? refusalOf(r.err) : null }));
+  const resumers = raced.resumers.map((r) => ({ code: r.code, status: statusOf(r.out), refused: r.code !== 0 ? refusalOf(r.err) : null,
+    pid: r.pid ?? null, startedAt: r.startedAt ?? null, endedAt: r.endedAt ?? null }));
   // The loser observes the recorded outcome; a later resume repeats idempotently.
   const observer = await host.compose(scene);
   let observedStatus = "";
@@ -247,8 +268,10 @@ async function raceCut(host: SequenceHost, cut: CutBoundary): Promise<RaceEviden
   const movesAfter = branch ? refMoves(scene.repo, scene.dir, branch) : 0;
   return {
     cut, expected: CUT_TABLE[cut], processModel: raced.processModel,
-    originExit: raced.originExit, originStatus: raced.originStatus,
-    resumers, contended: resumers.some((r) => r.refused === "run-locked"),
+    originExit: raced.originExit, originStatus: raced.originStatus, originPid: raced.originPid,
+    runId: raced.runId, opId,
+    resumers, contended: resumers.some((r) => r.refused === "run-locked"), attempts,
+    issuances: assignment ? host.issuances(scene, assignment) : [],
     observedStatus, repeatStatus,
     dispatches: host.dispatches(scene, WRITER_EPSILON, raced.runId, opId),
     originPromotions: Math.max(0, raced.before.moves - 1),
@@ -389,8 +412,9 @@ export async function crossProcessRace(scene: SceneSpec, cut: CutBoundary, route
   await Promise.all(resumers.map((r) => r.exited));
   const outcomes = [0, 1].map((index) => {
     const file = path.join(raceDir, `resume-${index}.json`);
-    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as { code: number; out: string; err: string }
+    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as { code: number; out: string; err: string; pid?: number; startedAt?: number; endedAt?: number }
       : { code: -1, out: "", err: "the resumer wrote no outcome" };
   });
-  return { processModel: "cross-process", runId: handoff.runId, capability: handoff.capability, originExit, originStatus, resumers: outcomes, before };
+  return { processModel: "cross-process", runId: handoff.runId, capability: handoff.capability, originExit, originStatus,
+    originPid: origin.pid ?? null, resumers: outcomes, before };
 }

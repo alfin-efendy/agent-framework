@@ -26,7 +26,9 @@ import type { CapabilityRecord } from "@afw/schemas";
 import { createModelFamilyResolver } from "../../../packages/workflow/src/routing/index.ts";
 import { HermeticGitRunner } from "../lib/git.ts";
 import { createScene, WRITER_GRANT } from "./rehearsal/scene.ts";
-import { CROSS_MODEL_FORMAT, type CrossModelRecord, type CrossModelRole, type RecordSource } from "./records.ts";
+import { runRegistryIncarnation } from "../../../packages/workflow/src/supervisor/confined-dispatch.ts";
+import { readJournal } from "./rehearsal/scene.ts";
+import { CROSS_MODEL_FORMAT, type CrossModelRecord, type CrossModelRole, type RecordSource, type SelectedRoute } from "./records.ts";
 
 /** The shipped pattern, relative to the repository root. */
 export const CROSS_MODEL_PATTERN = "plugins/afw/workflows/cross-model-validate/workflow.js";
@@ -44,6 +46,11 @@ export interface CrossModelComposition {
   readonly workRoot: string;
   readonly producerDriver: string;
   readonly reviewerDriver: string;
+  /** The exact verified routes each role dispatches on (real legs only). */
+  readonly producerRoute?: SelectedRoute;
+  readonly reviewerRoute?: SelectedRoute;
+  /** The launcher issuance digests of one operation (real legs only; the rehearsal has none). */
+  issuances?(assignment: { readonly runId: string; readonly opId: string; readonly runIncarnation?: string }): string[];
   close(): Promise<void>;
 }
 
@@ -90,13 +97,25 @@ function runtimeStamps(workRoot: string, runId: string): Array<Record<string, un
   return readdirSync(dir).sort().map((name) => (JSON.parse(readFileSync(path.join(dir, name), "utf8")) as { stamp?: Record<string, unknown> }).stamp ?? {});
 }
 
-function role(resolver: ModelFamilyResolver, label: string, observedModel: string | undefined): CrossModelRole {
+function role(resolver: ModelFamilyResolver, label: string, observedModel: string | undefined,
+  route: SelectedRoute | undefined, issuances: readonly string[]): CrossModelRole {
   return {
     label,
     declaredFamily: resolver.familyOfLabel(label) ?? "",
     observedModel: observedModel ?? "",
     observedFamily: observedModel ? resolver.familyOfObservedModel(observedModel) ?? "" : "",
+    route: route ?? null,
+    issuances: [...issuances],
   };
+}
+
+/** The issuances of the operation a driver served in a run (from the run journal's dispatch rows). */
+function roleIssuances(composed: CrossModelComposition, runId: string, driver: string): string[] {
+  if (!composed.issuances) return [];
+  const rows = readJournal(path.join(composed.workRoot, "runs", runId, "journal.jsonl"));
+  const ops = rows.filter((row) => row.kind === "dispatch" && row["driver"] === driver).map((row) => String(row["opId"]));
+  const runIncarnation = runRegistryIncarnation(composed.workRoot);
+  return ops.flatMap((opId) => composed.issuances!({ runId, opId, runIncarnation }));
 }
 
 /** Run one variant in its own composition, counting dispatches at the drivers. */
@@ -108,6 +127,8 @@ async function variant(host: CrossModelHost, which: CrossModelVariant) {
     const result = await runPattern(host, composed);
     return {
       composed, result,
+      producerIssuances: roleIssuances(composed, result.runId, composed.producerDriver),
+      reviewerIssuances: roleIssuances(composed, result.runId, composed.reviewerDriver),
       dispatches: host.dispatches(composed.producerDriver) + host.dispatches(composed.reviewerDriver) - before,
       reviewerDispatched: host.dispatches(composed.reviewerDriver) > reviewerBefore,
       stamps: runtimeStamps(composed.workRoot, result.runId),
@@ -136,8 +157,8 @@ export async function runCrossModel(host: CrossModelHost, mechanism: string): Pr
     format: CROSS_MODEL_FORMAT, source: host.source, revision: host.revision, mechanism,
     pattern: { path: CROSS_MODEL_PATTERN, digest: "sha-256:" + createHash("sha256").update(pattern).digest("hex") },
     accepted: {
-      producer: role(pair.composed.resolver, PRODUCER_LABEL, pair.result.observedProducerModel),
-      reviewer: role(pair.composed.resolver, REVIEWER_LABEL, pair.result.observedReviewerModel),
+      producer: role(pair.composed.resolver, PRODUCER_LABEL, pair.result.observedProducerModel, pair.composed.producerRoute, pair.producerIssuances),
+      reviewer: role(pair.composed.resolver, REVIEWER_LABEL, pair.result.observedReviewerModel, pair.composed.reviewerRoute, pair.reviewerIssuances),
       refused: pair.result.refused === true, accepted: pair.result.accepted === true,
       verdict: pair.result.verdict ?? null, reason: pair.result.reason ?? null, dispatches: pair.dispatches,
     },

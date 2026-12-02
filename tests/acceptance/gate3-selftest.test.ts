@@ -9,31 +9,38 @@
 //   - the leg plan: on today's runner every confinement-dependent W6-X leg is withheld on
 //     EXACTLY the prerequisites the contract exemplar names; a declared item missing is a
 //     regression (fail); a leg whose prerequisites are present but whose selection is
-//     absent FAILS (never `unsupported`);
-//   - the rehearsals: the commit-service rehearsal (two writers, negatives, a cross-process
-//     interruption race at every publication boundary, the exact two-commit merge) and the
-//     cross-model rehearsal pass, are labelled `rehearsal` and carry no leg evidence;
-//   - the narrowed-grant receiver runs through the production receiver today;
+//     absent FAILS; a same-family pair is WITHHELD on the derived model-family selection,
+//     never failed; the summary is verified BEFORE any route-dependent provider runs, so a
+//     mismatched trusted snapshot starts zero paid dispatch; a verified fallback's actual
+//     launch mode is proven by the launcher's issuance;
+//   - the rehearsals: the commit-service rehearsal (two writers, negatives, a CONTENDED
+//     cross-process interruption race at every publication boundary, the exact two-commit
+//     merge) and the cross-model rehearsal pass, are labelled `rehearsal` and carry no leg
+//     evidence;
+//   - the narrowed-grant receiver PASSES through the production receiver today, and the
+//     current-runner aggregate uses that REAL leg;
 //   - the evaluator obtains its decision from the contract's aggregation and REJECTS: a
 //     pass with any real leg not passing; a merge with an extra ancestor, the failed
 //     payload, the extra file or a tree that differs from the checked diffs on the base;
-//     two publications or a redispatch after the resumer race; a same-family producer/
-//     reviewer or a declared family that disagrees with the observed identity; a
-//     rehearsal leg offered as a real leg; an inconsistent GATE-2 summary.
+//     two publications, a redispatch or SERIAL resumers; a same-family producer/reviewer
+//     or a declared family that disagrees with the observed identity; a rehearsal leg
+//     offered as a real leg, including restamped rehearsal measurements without live
+//     launcher issuances; an inconsistent GATE-2 summary.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest, type LegArtifactVerifier } from "@afw/schemas";
+import { evidenceDigest, type LaunchIssuanceRecord, type LegArtifactVerifier, type ProbeReport } from "@afw/schemas";
 import { createWorkflowDaemon, type ProbeSessionFactory, type WorkflowDaemonOptions } from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import {
-  collectLegs, formatPrerequisiteReason, PHASE1_DRIVER_IDS, PROVISIONING_ITEM_IDS,
+  collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, HARNESS_TURN_PREREQUISITE, PHASE1_DRIVER_IDS, PROVISIONING_ITEM_IDS,
   type Gate2Summary, type LegProvider, type Phase1Context, type Phase1DaemonFactory, type Phase1Leg, type ProvisioningSnapshot,
 } from "./lib/phase1.ts";
-import { evaluateGate3, type Gate3TrustedInputs } from "./gate3/evaluator.ts";
+import { collectGate3Legs, evaluateGate3, gate3InputsConsistent, runGate3, verifiedGate3Context, type Gate3TrustedInputs } from "./gate3/evaluator.ts";
+import { bindVerifiedGate3, gate3Plan } from "./gate3/plan.ts";
 import { gate3LegProviders } from "./gate3/providers.ts";
 import {
   gate3ArtifactReader, RECEIVER_FORMAT,
@@ -42,7 +49,7 @@ import {
 import { HAVE_GIT } from "./gate3/rehearsal/git.ts";
 import {
   CONFINEMENT_FORMAT, crossModelLiveViolations, mergeViolations, raceViolations, receiverViolations, sameFamilyViolations,
-  substitutionViolations, W6X_LEG_VERIFIERS, W6X_REAL_LEGS, writerSequenceViolations, type ConfinementRecord,
+  substitutionViolations, w6xLegVerifiers, W6X_REAL_LEGS, writerSequenceViolations, type ConfinementRecord,
 } from "./gate3/verifiers.ts";
 
 const WORK_ROOT = resolvedWorkRoot();
@@ -50,6 +57,14 @@ const REPO_ROOT = resolvedRepoRoot();
 const HAVE_NODE = Bun.which("node") !== null;
 const LIVE = HAVE_GIT && HAVE_NODE;
 const REVISION = `gate3-selftest-${Date.now().toString(36)}`;
+/** A private work root for providers run at the fixture revision `r1` (removed afterwards). */
+const R1_ROOT = path.join(WORK_ROOT, "suites", "gate-3", REVISION, "r1-root");
+const WITHHELD = W6X_REAL_LEGS.filter((name) => name !== "narrowed-grant-receiver");
+/** The harness-dependent legs (round 10): a pass needs a witnessed harness turn and live-spend consent. */
+const HARNESS_DEPENDENT = ["narrowed-grant-os-denial", "writers-two-harnesses", "negative-writers", "interrupt-race-resumers",
+  "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"];
+const withSnapshot = (trusted: Gate3TrustedInputs, snapshot: unknown): Gate3TrustedInputs =>
+  ({ ...trusted, provisioning: { revision: trusted.provisioning.revision, snapshot: snapshot as ProvisioningSnapshot } });
 
 // ---- contexts --------------------------------------------------------------------------
 
@@ -65,24 +80,30 @@ const productionFactory: Phase1DaemonFactory = async (request) => ({
 });
 const refusingFactory: Phase1DaemonFactory = async () => { throw new Error("this context composes no daemon"); };
 
+/** A factory that records every scope it was asked for and composes nothing (paid work never starts). */
+function countingFactory(): { factory: Phase1DaemonFactory; scopes: string[] } {
+  const scopes: string[] = [];
+  return { scopes, factory: async (request) => { scopes.push(request.scope); throw new Error("the counting factory composes no daemon"); } };
+}
+
 function contextOf(fields: Partial<Phase1Context> & Pick<Phase1Context, "provisioning" | "declaration">): Phase1Context {
   return {
-    workRoot: WORK_ROOT, repoRoot: REPO_ROOT, revision: REVISION, hostOS: "windows", liveSpend: false, pins: FIXTURE_RUNNER.pins,
-    daemonFactory: refusingFactory, launcherFactory: () => { throw new Error("this context composes no launcher"); },
+    workRoot: WORK_ROOT, repoRoot: REPO_ROOT, revision: REVISION, hostOS: "windows", policy: FIXTURE_RUNNER.policy, liveSpend: false,
+    pins: FIXTURE_RUNNER.pins, daemonFactory: refusingFactory, launcherFactory: () => { throw new Error("this context composes no launcher"); },
     ...fields,
   };
 }
 
-const providerByName = (name: string, providers: readonly LegProvider[] = gate3LegProviders()): LegProvider =>
-  providers.find((p) => p.name === name)!;
+const providersNamed = (names: readonly string[]): LegProvider[] => gate3LegProviders().filter((p) => names.includes(p.name));
 
 // ---- the contract's evaluator fixture (fullBundle over the exemplars) -------------------
 
 type Fixture = ReturnType<typeof evaluatorFixture>;
 
 /** A verified GATE-2 summary, its GATE-3 legs and the trusted inputs, from the contract exemplar. */
-function evaluatorFixture(base?: unknown) {
-  const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, ...(base ? { base: structuredClone(base) as never } : {}) });
+function evaluatorFixture(base?: unknown, options: { readonly staged?: true | readonly string[] } = {}) {
+  const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, ...(base ? { base: structuredClone(base) as never } : {}),
+    ...(options.staged ? { staged: options.staged } : {}) });
   const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map((driver) => [driver, {
     driver, delivered: true,
     routes: report.drivers[driver].routes.map((row: Record<string, unknown>, index: number) => ({
@@ -100,14 +121,19 @@ function evaluatorFixture(base?: unknown) {
   const legs = structuredClone(report.gates.find((g: { id: string }) => g.id === "GATE-3").legs) as Phase1Leg[];
   const artifacts = new Map<string, unknown>();
   for (const leg of legs) for (const ref of leg.evidence ?? []) if (ref.kind === "artifact") artifacts.set(ref.path, bundle.artifact(ref.path));
+  // Independently issued live execution records of the GATE-3 operations (a local fixture of the launcher's records).
+  const issued = new Map<string, LaunchIssuanceRecord>();
   // The detached-client verifiers belong to W6-DETACH (wired in Round C); this stand-in
   // accepts only the exemplar's completed production body.
   const detached: LegArtifactVerifier = (value) => (value as { completed?: unknown })?.completed === true ? undefined : "the detached proof did not complete";
   const trusted: Gate3TrustedInputs = {
-    issuanceOf, runner, inventory: candidateEvidence.routeInventory, snapshot, artifact: (p) => artifacts.get(p),
+    issuanceOf: (digest) => issued.get(digest) ?? issuanceOf(digest), runner, inventory: candidateEvidence.routeInventory,
+    provisioning: { revision: report.revision, snapshot },
+    artifact: (p) => artifacts.get(p),
     verifiers: { "detached-client-cli": detached, "detached-client-mcp": detached, "detached-client-library": detached },
   };
-  return { report, summary, legs, artifacts, trusted, snapshot };
+  const probes = new Map(bundle.probeReports.map((p) => [p.probeId, p] as const));
+  return { report, summary, legs, artifacts, trusted, snapshot, issued, probes };
 }
 
 /** Install a mechanism body for a leg: the artifact map entry and the leg's digest binding. */
@@ -117,6 +143,22 @@ function install(fixture: Fixture, legs: Phase1Leg[], name: string, body: unknow
   const persisted = JSON.parse(JSON.stringify(body)) as unknown;
   fixture.artifacts.set(ref.path, persisted);
   (ref as { digest: string }).digest = evidenceDigest(persisted);
+}
+
+/** Issue one live launcher record for an operation in the local fixture; returns its digest. */
+function issue(fixture: Fixture, fields: { runId: string; opId: string; attemptId?: string; route: string; principal: string;
+  grant?: LaunchIssuanceRecord["grant"]; attemptChallenge?: string }): string {
+  const record = {
+    launcherRevision: "fixture-launcher", route: fields.route, account: fields.principal, principal: fields.principal,
+    attemptChallenge: fields.attemptChallenge ?? null,
+    workerChallenge: evidenceDigest({ worker: fields.principal, op: fields.opId }),
+    assignment: { runId: fields.runId, opId: fields.opId, attemptId: fields.attemptId ?? `${fields.opId}-a1` },
+    configurationDigest: evidenceDigest({ c: 1 }), bootstrapDigest: evidenceDigest({ b: 1 }), controlObservationDigest: null, worktree: null,
+    brokerEndpoint: "127.0.0.1:1", grant: fields.grant ?? "workspace-write", grantDigest: evidenceDigest({ g: fields.grant ?? "workspace-write" }),
+  } as LaunchIssuanceRecord;
+  const digest = evidenceDigest(record);
+  fixture.issued.set(digest, record);
+  return digest;
 }
 
 function goodReceiver(revision: string): ReceiverRecord {
@@ -138,26 +180,51 @@ function goodReceiver(revision: string): ReceiverRecord {
   };
 }
 
-function goodConfinement(mechanism: ConfinementRecord["mechanism"], revision: string): ConfinementRecord {
+function goodConfinement(fixture: Fixture, mechanism: ConfinementRecord["mechanism"], revision: string): ConfinementRecord {
   const actions: Record<ConfinementRecord["mechanism"], string[]> = {
     "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
     "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
     "cross-run-denials": ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"],
   };
-  return { format: CONFINEMENT_FORMAT, source: "production", revision, mechanism,
+  const challenge = evidenceDigest({ control: mechanism });
+  const issuances = ["a", "b"].map((w) => issue(fixture, { runId: `confine-${mechanism}-${w}`, opId: `confine-${mechanism}-${w}-op`, route: "stream",
+    principal: `principal-${mechanism}-${w}`, attemptChallenge: challenge }));
+  return { format: CONFINEMENT_FORMAT, source: "production", revision, mechanism, issuances,
     controls: actions[mechanism].map((action) => ({ action, denied: action !== "os-required-step-admitted", positiveControl: true, observer: "job-object-observer" })) };
 }
 
-/** The rehearsal's own records, relabelled as production bodies for the EVALUATOR fixture only. */
-function writerBody(seq: WriterSequenceRecord, leg: string, revision: string): WriterSequenceRecord {
+const modeOf = (fixture: Fixture, probeId: string) => (fixture.probes.get(probeId) as ProbeReport).subject.mode;
+
+/**
+ * The rehearsal's measurements relabelled as a production body AND bound to live launcher
+ * issuances in the local fixture — the EVALUATOR's positive fixture only. Without `live`,
+ * the restamped record carries no issuance (the laundering attempt RB-M04 must refuse).
+ */
+function writerBody(fixture: Fixture, seq: WriterSequenceRecord, leg: string, revision: string, live = true): WriterSequenceRecord {
+  const pair = [["claude-cli", "stream", "gate-2/claude-cli/stream", "claude"], ["codex-exec", "exec", "gate-2/codex-exec/exec", "codex"]] as const;
+  const bind = (runId: string, opId: string, mode: string, principal: string, attemptId?: string) =>
+    live ? [issue(fixture, { runId, opId, route: mode, principal, ...(attemptId ? { attemptId } : {}) })] : [];
   return { ...structuredClone(seq), source: "production", revision, mechanism: leg,
-    writers: seq.writers.map((w, i) => ({ ...w, driver: ["claude-cli", "codex-exec"][i]!, harness: ["claude", "codex"][i]! })) };
+    writers: seq.writers.map((w, i) => {
+      const [driver, route, probeId, harness] = pair[i]!;
+      const mode = modeOf(fixture, probeId);
+      return { ...w, driver, harness, route: { driver, route, mode }, issuances: bind(w.runId, w.opId, mode, `principal-writer-${w.role}`, w.attemptId) };
+    }),
+    negatives: seq.negatives.map((n) => ({ ...n, issuances: bind(n.runId, n.opId, "stream", `principal-${n.role}`) })),
+    race: seq.race.map((r) => ({ ...r, issuances: bind(r.runId, r.opId, "stream", `principal-race-${r.cut}`) })),
+  };
 }
-function crossModelBody(xm: CrossModelRecord, leg: string, revision: string): CrossModelRecord {
+function crossModelBody(fixture: Fixture, xm: CrossModelRecord, leg: string, revision: string, live = true): CrossModelRecord {
   const copy = structuredClone(xm);
+  const role = (r: CrossModelRecord["accepted"]["producer"], driver: string, route: string, probeId: string, model: string) => {
+    const mode = modeOf(fixture, probeId);
+    return { ...r, observedModel: model, route: { driver, route, mode },
+      issuances: live ? [issue(fixture, { runId: "cross-model-run", opId: `cross-model-${driver}`, route: mode, principal: `principal-${driver}` })] : [] };
+  };
   return { ...copy, source: "production", revision, mechanism: leg,
-    accepted: { ...copy.accepted, producer: { ...copy.accepted.producer, observedModel: "pinned-claude-model" },
-      reviewer: { ...copy.accepted.reviewer, observedModel: "pinned-opencode-model" } } };
+    accepted: { ...copy.accepted,
+      producer: role(copy.accepted.producer, "claude-cli", "stream", "gate-2/claude-cli/stream", "pinned-claude-model"),
+      reviewer: role(copy.accepted.reviewer, "opencode", "acp", "gate-2/opencode/acp", "pinned-opencode-model") } };
 }
 
 // ---- shared live runs (once) ------------------------------------------------------------
@@ -166,18 +233,22 @@ let rehearsalLegs: Phase1Leg[] = [];
 let sequence: WriterSequenceRecord | undefined;
 let crossModel: CrossModelRecord | undefined;
 let receiverLeg: Phase1Leg | undefined;
+/** The REAL receiver leg run at the fixture revision `r1` (for the current-runner aggregate). */
+let receiverLegR1: Phase1Leg | undefined;
 
 beforeAll(async () => {
   if (!LIVE) return;
   const ctx = contextOf({ provisioning: { checks: [] }, declaration: { items: [], harnesses: [] }, daemonFactory: productionFactory });
-  const providers = gate3LegProviders().filter((p) => ["commit-service-rehearsal", "cross-model-rehearsal", "narrowed-grant-receiver"].includes(p.name));
-  const legs = await collectLegs("GATE-3", providers, ctx);
+  const legs = await collectLegs("GATE-3", providersNamed(["commit-service-rehearsal", "cross-model-rehearsal", "narrowed-grant-receiver"]), ctx);
   rehearsalLegs = legs.filter((l) => l.kind === "rehearsal");
   receiverLeg = legs.find((l) => l.name === "narrowed-grant-receiver");
+  const r1 = contextOf({ provisioning: { checks: [] }, declaration: { items: [], harnesses: [] }, daemonFactory: productionFactory,
+    workRoot: R1_ROOT, revision: "r1" });
+  [receiverLegR1] = await collectLegs("GATE-3", providersNamed(["narrowed-grant-receiver"]), r1);
   const read = gate3ArtifactReader(WORK_ROOT);
   sequence = read(`suites/gate-3/${REVISION}/rehearsal/commit-service-rehearsal.json`) as WriterSequenceRecord | undefined;
   crossModel = read(`suites/gate-3/${REVISION}/rehearsal/cross-model-rehearsal.json`) as CrossModelRecord | undefined;
-}, 300_000);
+}, 400_000);
 
 // The self-test's scratch evidence lives under its own revision directory; remove it.
 afterAll(() => {
@@ -186,50 +257,180 @@ afterAll(() => {
 
 // ---- the leg plan and the exact prerequisites ------------------------------------------
 
-describe("the GATE-3 leg plan: exact prerequisites, regressions and must-run legs", () => {
+describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressions and must-run legs", () => {
   const today = evaluatorFixture(unsupportedExemplar);
-  const withheld = W6X_REAL_LEGS.filter((name) => name !== "narrowed-grant-receiver");
+  const todayCtx = () => contextOf({ provisioning: today.summary.provisioning, declaration: today.summary.declaration, revision: "r1", workRoot: R1_ROOT });
 
   test("on today's runner every confinement-dependent W6-X leg is withheld on exactly the exemplar's prerequisites", async () => {
-    const ctx = contextOf({ provisioning: today.summary.provisioning, declaration: today.summary.declaration, gate2: today.summary, revision: "r1" });
-    const legs = await collectLegs("GATE-3", gate3LegProviders().filter((p) => (withheld as readonly string[]).includes(p.name)), ctx);
-    expect(legs.map((l) => l.name).sort()).toEqual([...withheld].sort());
-    for (const leg of legs) {
-      const expected = today.legs.find((l) => l.name === leg.name)!;
-      expect(leg.outcome).toBe("unsupported");
-      expect(expected.outcome).toBe("unsupported");
-      expect(leg.prerequisites).toEqual(expected.prerequisites);
+    const result = await runGate3(todayCtx(), providersNamed(WITHHELD), today.summary, today.trusted);
+    for (const name of WITHHELD) {
+      const leg = result.legs.find((l) => l.name === name)!;
+      const expected = today.legs.find((l) => l.name === name)!;
+      expect({ name, outcome: leg.outcome }).toEqual({ name, outcome: "unsupported" });
+      // The exemplar's OS-denial row predates round 10, which made live-spend consent a
+      // requirement for that leg's pass: the exact list names it too (applicable, detected missing).
+      const consent: string[] = name === "narrowed-grant-os-denial" ? ["operator.live-spend-consent"] : [];
+      expect([...leg.prerequisites!] as string[]).toEqual([...expected.prerequisites!, ...consent]);
       expect(leg.reason).toBe(formatPrerequisiteReason(leg.prerequisites!));
     }
   });
 
   test("a declared harness whose items detection finds missing is a regression: the writer legs FAIL", async () => {
     const ctx = contextOf({ provisioning: today.summary.provisioning, declaration: { items: [], harnesses: ["claude"] }, gate2: today.summary, revision: "r1" });
-    const [leg] = await collectLegs("GATE-3", [providerByName("writers-two-harnesses")], ctx);
+    const [leg] = await collectLegs("GATE-3", providersNamed(["writers-two-harnesses"]), ctx);
     expect(leg!.outcome).toBe("fail");
     expect(leg!.reason).toContain("regression");
     expect(leg!.prerequisites).toContain("harness.claude.model-pinned");
   });
 
-  test("with every item present but no exercised selection a real leg FAILS, never unsupported", async () => {
+  test("with every item present but no verified selection a real leg FAILS, never unsupported", async () => {
     const present = { checks: PROVISIONING_ITEM_IDS.map((id) => ({ id, present: true })) };
-    const ctx = contextOf({ provisioning: present, declaration: { items: [], harnesses: [] } });
-    const legs = await collectLegs("GATE-3", gate3LegProviders().filter((p) => (withheld as readonly string[]).includes(p.name)), ctx);
-    expect(legs).toHaveLength(withheld.length);
+    const legs = await collectLegs("GATE-3", providersNamed(WITHHELD), contextOf({ provisioning: present, declaration: { items: [], harnesses: [] } }));
+    expect(legs).toHaveLength(WITHHELD.length);
     for (const leg of legs) expect(leg.outcome).toBe("fail");
+  });
+
+  test("a same-family pair is WITHHELD on the derived model-family selection, never failed, and dispatches nothing", async () => {
+    const pass = evaluatorFixture();
+    const sameFamily = { ...pass.trusted, runner: { ...pass.trusted.runner, modelFamilies: { familyOfObservedModel: () => "anthropic" as const } } };
+    const counting = countingFactory();
+    const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT,
+      daemonFactory: counting.factory });
+    const result = await runGate3(ctx, providersNamed(["cross-model-live", "same-family-rejected-live"]), pass.summary, sameFamily);
+    for (const name of ["cross-model-live", "same-family-rejected-live"]) {
+      expect(result.legs.find((l) => l.name === name)).toMatchObject({ outcome: "unsupported", prerequisites: [DISTINCT_MODEL_FAMILIES],
+        reason: formatPrerequisiteReason([DISTINCT_MODEL_FAMILIES]) });
+    }
+    expect(counting.scopes).toEqual([]);
+    // With two distinct known families the same providers must RUN (they ask for a daemon).
+    const distinct = countingFactory();
+    await runGate3({ ...ctx, daemonFactory: distinct.factory }, providersNamed(["cross-model-live"]), pass.summary, pass.trusted);
+    expect(distinct.scopes.some((scope) => scope.startsWith("cross-model-"))).toBe(true);
+  });
+
+  test("round 10: with no selected route strong, the harness-dependent legs are WITHHELD on probe.harness-turn (never fail, never pass)", async () => {
+    const limited = evaluatorFixture(undefined, { staged: true });
+    const counting = countingFactory();
+    const ctx = contextOf({ provisioning: limited.summary.provisioning, declaration: limited.summary.declaration, revision: "r1", workRoot: R1_ROOT,
+      daemonFactory: counting.factory });
+    const legs = await collectGate3Legs(ctx, providersNamed(HARNESS_DEPENDENT), limited.summary, limited.trusted);
+    expect(legs.map((l) => l.name).sort()).toEqual([...HARNESS_DEPENDENT].sort());
+    for (const leg of legs) {
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites, reason: leg.reason })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: [HARNESS_TURN_PREREQUISITE], reason: formatPrerequisiteReason([HARNESS_TURN_PREREQUISITE]) });
+    }
+    expect(counting.scopes).toEqual([]);
+    const result = evaluateGate3(legs, limited.summary, limited.trusted).result;
+    for (const name of HARNESS_DEPENDENT) expect(result.legs.find((l) => l.name === name)!.outcome).toBe("unsupported");
+  });
+
+  test("round 10: with mixed routes, only routes with witnessed harness-worker denials are ever selected", () => {
+    // claude-cli/stream (a primary route, listed first) carries probe-program denials only.
+    const mixed = evaluatorFixture(undefined, { staged: ["claude-cli/stream"] });
+    const ctx = { ...contextOf({ provisioning: mixed.summary.provisioning, declaration: mixed.summary.declaration, revision: "r1" }), gate2: mixed.summary };
+    const context = verifiedGate3Context(mixed.summary, mixed.trusted);
+    bindVerifiedGate3(ctx, context, gate3InputsConsistent(ctx, mixed.summary, mixed.trusted));
+    const plan = gate3Plan(ctx);
+    expect(context.exercised.get("gate-2/claude-cli/stream")?.harnessWorkerDenials).toBe(false);
+    const selected = [...(plan.writerPair ?? []), plan.crossModelPair?.producer, plan.crossModelPair?.reviewer, plan.confinedRoute];
+    expect(selected.every((route) => route !== undefined)).toBe(true);
+    for (const route of selected) expect({ probe: route!.probeId, strong: context.exercised.get(route!.probeId)?.harnessWorkerDenials }).toEqual({ probe: route!.probeId, strong: true });
+  });
+
+  test("round 10: a strong route unlocks the harness-dependent legs, subject to live-spend consent", async () => {
+    const strong = evaluatorFixture();
+    const counting = countingFactory();
+    const ctx = contextOf({ provisioning: strong.summary.provisioning, declaration: strong.summary.declaration, revision: "r1", workRoot: R1_ROOT,
+      daemonFactory: counting.factory });
+    const legs = await collectGate3Legs(ctx, providersNamed(HARNESS_DEPENDENT), strong.summary, strong.trusted);
+    for (const leg of legs) expect(leg.prerequisites ?? []).not.toContain(HARNESS_TURN_PREREQUISITE);
+    expect(counting.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
+    expect(counting.scopes.some((scope) => scope.startsWith("cross-model-"))).toBe(true);
+    // Without consent the same strong selection is withheld on exactly the consent item, with zero dispatch.
+    const checks = strong.summary.provisioning.checks.map((c) => (c.id === "operator.live-spend-consent" ? { ...c, present: false } : c));
+    const withoutConsent = countingFactory();
+    const noConsentCtx = { ...ctx, provisioning: { checks }, daemonFactory: withoutConsent.factory };
+    const snapshot = structuredClone(strong.snapshot) as unknown as { detection: Array<{ id: string; present: boolean }> };
+    snapshot.detection.find((d) => d.id === "operator.live-spend-consent")!.present = false;
+    const held = await collectGate3Legs(noConsentCtx, providersNamed(HARNESS_DEPENDENT), strong.summary, withSnapshot(strong.trusted, snapshot));
+    for (const leg of held) {
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: ["operator.live-spend-consent"] });
+    }
+    expect(withoutConsent.scopes).toEqual([]);
+  });
+
+  test("the summary is verified BEFORE providers run: a mismatched trusted snapshot starts zero paid dispatch", async () => {
+    const pass = evaluatorFixture();
+    const names = ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"];
+    const mismatched = structuredClone(pass.snapshot) as unknown as { detection: Array<{ id: string; present: boolean }> };
+    mismatched.detection.find((d) => d.id === "harness.hermes.auth")!.present = false;
+    const counting = countingFactory();
+    const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT,
+      daemonFactory: counting.factory });
+    const result = await runGate3(ctx, providersNamed(names), pass.summary, withSnapshot(pass.trusted, mismatched));
+    expect(counting.scopes).toEqual([]);
+    for (const name of names) expect(result.legs.find((l) => l.name === name)!.outcome).not.toBe("pass");
+    // The providers' own provisioning or policy disagreeing with the trusted tuple: zero paid dispatch too.
+    const ownChecks = pass.summary.provisioning.checks.map((c) => (c.id === "harness.hermes.auth" ? { ...c, present: false } : c));
+    for (const variant of [{ provisioning: { checks: ownChecks } }, { policy: "another-policy" }]) {
+      const own = countingFactory();
+      await runGate3({ ...ctx, ...variant, daemonFactory: own.factory }, providersNamed(names), pass.summary, pass.trusted);
+      expect({ variant: Object.keys(variant)[0], scopes: own.scopes }).toEqual({ variant: Object.keys(variant)[0], scopes: [] });
+    }
+    // The positive control: consistent inputs DO reach the paid path.
+    const control = countingFactory();
+    await runGate3({ ...ctx, daemonFactory: control.factory }, providersNamed(["writers-two-harnesses"]), pass.summary, pass.trusted);
+    expect(control.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
+  });
+
+  test("the OS-only legs run with every OS item present and NO declared harness; the OS-denial leg still needs a route", async () => {
+    const present = { checks: PROVISIONING_ITEM_IDS.map((id) => ({ id, present: true })) };
+    const calls: Array<{ leg: string; route: unknown }> = [];
+    const providers = gate3LegProviders({ confinement: async (ctx, leg, route) => {
+      calls.push({ leg, route });
+      return { format: CONFINEMENT_FORMAT, source: "production", revision: ctx.revision, mechanism: leg, issuances: [], controls: [] };
+    } }).filter((p) => ["git-admin-denied", "cross-run-denials", "narrowed-grant-os-denial"].includes(p.name));
+    const legs = await collectLegs("GATE-3", providers, contextOf({ provisioning: present, declaration: { items: [], harnesses: [] }, workRoot: R1_ROOT }));
+    expect(calls.map((c) => c.leg).sort()).toEqual(["cross-run-denials", "git-admin-denied"]);
+    expect(calls.every((c) => c.route === undefined)).toBe(true);
+    for (const leg of legs) {
+      expect(leg.outcome).not.toBe("unsupported");
+      expect(leg.prerequisites ?? []).toEqual([]);
+    }
+    expect(legs.find((l) => l.name === "narrowed-grant-os-denial")!.reason).toContain("no declared harness was exercised");
+  });
+
+  test.if(LIVE)("a verified FALLBACK route is proven by its actual launch mode in the launcher's issuance", () => {
+    const pass = evaluatorFixture();
+    const probes = [pass.probes.get("gate-2/claude-cli/stream")!, pass.probes.get("gate-2/codex-exec/app-server")!] as ProbeReport[];
+    const record = writerBody(pass, sequence!, "writers-two-harnesses", "r1");
+    const fallbackMode = probes[1]!.subject.mode;
+    const onMode = (launched: string) => ({ ...record, writers: record.writers.map((w, i) => i === 0 ? w : {
+      ...w, route: { driver: "codex-exec", route: "app-server", mode: fallbackMode },
+      issuances: [issue(pass, { runId: w.runId, opId: w.opId, attemptId: w.attemptId, route: launched, principal: "principal-fallback" })] }) });
+    const verify = w6xLegVerifiers({ issuanceOf: pass.trusted.issuanceOf })["writers-two-harnesses"];
+    const context = { revision: "r1", leg: "writers-two-harnesses" as const, routes: probes };
+    expect(verify(onMode(fallbackMode), context)).toBeUndefined();
+    expect(verify(onMode("exec"), context)).toContain(`not the verified mode ${fallbackMode}`);
   });
 });
 
 // ---- the rehearsals and the receiver (live runtime, real git) ---------------------------
 
 describe("the rehearsals pass offline, are labelled rehearsal and never carry leg evidence", () => {
-  test.if(LIVE)("the commit-service rehearsal: writers, negatives, cross-process race at every boundary, exact merge", () => {
+  test.if(LIVE)("the commit-service rehearsal: writers, negatives, CONTENDED cross-process race at every boundary, exact merge", () => {
     const leg = rehearsalLegs.find((l) => l.name === "commit-service-rehearsal");
     expect(leg).toMatchObject({ kind: "rehearsal", outcome: "pass" });
     expect(leg!.evidence).toBeUndefined();
     expect(sequence?.source).toBe("rehearsal");
     expect(writerSequenceViolations(sequence!, { crossProcess: true })).toEqual([]);
-    expect(sequence!.race.every((r) => r.processModel === "cross-process")).toBe(true);
+    for (const r of sequence!.race) {
+      expect(r.processModel).toBe("cross-process");
+      expect(r.contended).toBe(true);
+      expect(new Set(r.resumers.map((x) => x.pid)).size).toBe(2);
+      expect(r.issuances).toEqual([]);
+    }
     expect(sequence!.merge.introduced).toEqual([...sequence!.merge.selected]);
   });
 
@@ -241,22 +442,15 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect([...crossModelLiveViolations(crossModel!), ...sameFamilyViolations(crossModel!), ...substitutionViolations(crossModel!)]).toEqual([]);
   });
 
-  test.if(LIVE)("the narrowed-grant receiver runs through the production receiver; its leg is exactly the verifier's verdict", () => {
+  test.if(LIVE)("the narrowed-grant receiver PASSES through the production receiver, every check including conflicting minima", () => {
     const record = gate3ArtifactReader(WORK_ROOT)(`suites/gate-3/${REVISION}/narrowed-grant-receiver.json`) as ReceiverRecord | undefined;
     expect(record?.source).toBe("production");
-    expect(record?.checks.length).toBeGreaterThanOrEqual(9);
-    const violations = receiverViolations(record!);
-    expect(receiverLeg?.outcome).toBe(violations.length === 0 ? "pass" : "fail");
-    if (receiverLeg?.outcome === "pass") {
-      const ref = receiverLeg.evidence!.find((e) => e.kind === "artifact")!;
-      expect(ref).toMatchObject({ mechanism: "narrowed-grant-receiver", source: "production" });
-      expect(evidenceDigest(record)).toBe((ref as { digest: string }).digest);
-    }
-    // Every receiver check holds except a run-level enforcement minimum, which the runtime
-    // cannot journal today (a needs-owner gap that FAILS the leg honestly, never withheld).
-    const failing = new Set(record!.checks.filter((c) => violations.some((v) => v.startsWith(`the receiver check ${c.id} `))).map((c) => c.id));
-    expect([...failing].filter((id) => id !== "conflicting-minima")).toEqual([]);
-    for (const c of record!.checks.filter((x) => x.id !== "conflicting-minima")) expect(c.dispatches).toBeLessThanOrEqual(1);
+    expect(receiverViolations(record!)).toEqual([]);
+    expect(record!.checks.filter((c) => c.id === "conflicting-minima").map((c) => c.code)).toEqual(["enforcement-unmet", "enforcement-unmet"]);
+    expect(receiverLeg?.outcome).toBe("pass");
+    const ref = receiverLeg!.evidence!.find((e) => e.kind === "artifact")!;
+    expect(ref).toMatchObject({ mechanism: "narrowed-grant-receiver", source: "production" });
+    expect(evidenceDigest(record)).toBe((ref as { digest: string }).digest);
   });
 });
 
@@ -267,28 +461,49 @@ describe("the evaluator decides through the contract's aggregation", () => {
     const fixture = evaluatorFixture();
     const legs = fixture.legs;
     install(fixture, legs, "narrowed-grant-receiver", goodReceiver("r1"));
-    for (const name of ["narrowed-grant-os-denial", "git-admin-denied", "cross-run-denials"] as const) install(fixture, legs, name, goodConfinement(name, "r1"));
+    for (const name of ["narrowed-grant-os-denial", "git-admin-denied", "cross-run-denials"] as const) install(fixture, legs, name, goodConfinement(fixture, name, "r1"));
     for (const name of ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge"]) {
-      install(fixture, legs, name, writerBody(sequence!, name, "r1"));
+      install(fixture, legs, name, writerBody(fixture, sequence!, name, "r1"));
     }
-    for (const name of ["cross-model-live", "same-family-rejected-live"]) install(fixture, legs, name, crossModelBody(crossModel!, name, "r1"));
+    for (const name of ["cross-model-live", "same-family-rejected-live"]) install(fixture, legs, name, crossModelBody(fixture, crossModel!, name, "r1"));
     return { fixture, legs };
   }
   const decide = (fixture: Fixture, legs: Phase1Leg[]) => evaluateGate3(legs, fixture.summary, fixture.trusted).result;
   const legOf = (result: ReturnType<typeof decide>, name: string) => result.legs.find((l) => l.name === name)!;
 
-  test.if(LIVE)("every real leg evidenced by a mechanism body its verifier accepts: the gate passes", () => {
+  test.if(LIVE)("every real leg evidenced by a live-issued mechanism body its verifier accepts: the gate passes", () => {
     const { fixture, legs } = passFixture();
     const result = decide(fixture, legs);
     expect(result.legs.filter((l) => l.outcome !== "pass")).toEqual([]);
     expect(result.outcome).toBe("pass");
+    // Round 9: the OS-only legs pass on their own artifact alone, with no route or confinement reference.
+    const osOnly = passFixture();
+    for (const leg of osOnly.legs) {
+      if (leg.name === "git-admin-denied" || leg.name === "cross-run-denials") {
+        (leg as { evidence?: unknown }).evidence = (leg.evidence ?? []).filter((e) => e.kind === "artifact");
+      }
+    }
+    const bare = decide(osOnly.fixture, osOnly.legs);
+    expect(legOf(bare, "git-admin-denied").outcome).toBe("pass");
+    expect(legOf(bare, "cross-run-denials").outcome).toBe("pass");
+  });
+
+  test.if(LIVE)("round 10: a limited (probe-program) bundle aggregates to unsupported (exit 3), never pass or fail", async () => {
+    const limited = evaluatorFixture(undefined, { staged: true });
+    const ctx = contextOf({ provisioning: limited.summary.provisioning, declaration: limited.summary.declaration, revision: "r1", workRoot: R1_ROOT });
+    const withheld = await collectGate3Legs(ctx, providersNamed(HARNESS_DEPENDENT), limited.summary, limited.trusted);
+    const legs = limited.legs.map((l) => withheld.find((w) => w.name === l.name) ?? l);
+    install(limited, legs, "narrowed-grant-receiver", goodReceiver("r1"));
+    for (const name of ["git-admin-denied", "cross-run-denials"] as const) install(limited, legs, name, goodConfinement(limited, name, "r1"));
+    const result = evaluateGate3(legs, limited.summary, limited.trusted).result;
+    expect(result.legs.filter((l) => l.outcome === "fail")).toEqual([]);
+    expect(result.outcome).toBe("unsupported");
   });
 
   test.if(LIVE)("a pass with ANY real leg not passing is rejected (withheld -> unsupported, failed -> fail)", () => {
     for (const name of W6X_REAL_LEGS) {
       const { fixture, legs } = passFixture();
-      const at = legs.findIndex((l) => l.name === name);
-      legs[at] = { name, kind: "real", outcome: "fail", reason: "the mechanism failed" };
+      legs[legs.findIndex((l) => l.name === name)] = { name, kind: "real", outcome: "fail", reason: "the mechanism failed" };
       expect(decide(fixture, legs).outcome).toBe("fail");
       const { fixture: f2, legs: l2 } = passFixture();
       l2[l2.findIndex((l) => l.name === name)] = { name, kind: "real", outcome: "unsupported", prerequisites: ["os.worker-sids"] };
@@ -298,11 +513,11 @@ describe("the evaluator decides through the contract's aggregation", () => {
 
   test.if(LIVE)("a real pass without evidence, or with a caller's permissive verifier, is rejected", () => {
     const { fixture, legs } = passFixture();
-    const at = legs.findIndex((l) => l.name === "exact-two-commit-merge");
-    legs[at] = { name: "exact-two-commit-merge", kind: "real", outcome: "pass" };
+    legs[legs.findIndex((l) => l.name === "exact-two-commit-merge")] = { name: "exact-two-commit-merge", kind: "real", outcome: "pass" };
     expect(legOf(decide(fixture, legs), "exact-two-commit-merge").outcome).toBe("fail");
     const second = passFixture();
-    install(second.fixture, second.legs, "exact-two-commit-merge", { ...writerBody(sequence!, "exact-two-commit-merge", "r1"), merge: { ...sequence!.merge, mergedTree: "0".repeat(40) } });
+    const body = writerBody(second.fixture, sequence!, "exact-two-commit-merge", "r1");
+    install(second.fixture, second.legs, "exact-two-commit-merge", { ...body, merge: { ...body.merge, mergedTree: "0".repeat(40) } });
     const permissive = { ...second.fixture.trusted, verifiers: { ...second.fixture.trusted.verifiers, "exact-two-commit-merge": () => undefined } };
     expect(legOf(evaluateGate3(second.legs, second.fixture.summary, permissive).result, "exact-two-commit-merge").outcome).toBe("fail");
   });
@@ -317,16 +532,30 @@ describe("the evaluator decides through the contract's aggregation", () => {
     const rehearsalBody = legOf(decide(asBody.fixture, asBody.legs), "writers-two-harnesses");
     expect(rehearsalBody.outcome).toBe("fail");
     expect(rehearsalBody.reason).toContain("production");
-    // The mechanism verifier alone rejects it too (independently of the contract's body check).
-    expect(W6X_LEG_VERIFIERS["writers-two-harnesses"]({ ...sequence!, revision: "r1", mechanism: "writers-two-harnesses" },
-      { revision: "r1", leg: "writers-two-harnesses", routes: [] })).toContain("rehearsal record never establishes a real leg");
+    expect(w6xLegVerifiers({ issuanceOf: asBody.fixture.trusted.issuanceOf })["writers-two-harnesses"](
+      { ...sequence!, revision: "r1", mechanism: "writers-two-harnesses" }, { revision: "r1", leg: "writers-two-harnesses", routes: [] }))
+      .toContain("rehearsal record never establishes a real leg");
     const asMechanism = passFixture();
-    install(asMechanism.fixture, asMechanism.legs, "writers-two-harnesses", { ...writerBody(sequence!, "commit-service-rehearsal", "r1") });
+    install(asMechanism.fixture, asMechanism.legs, "writers-two-harnesses", writerBody(asMechanism.fixture, sequence!, "commit-service-rehearsal", "r1"));
     expect(legOf(decide(asMechanism.fixture, asMechanism.legs), "writers-two-harnesses").outcome).toBe("fail");
-    // A passing rehearsal never lifts the gate while the real legs are withheld.
-    const today = evaluatorFixture(unsupportedExemplar);
-    install(today, today.legs, "narrowed-grant-receiver", goodReceiver("r1"));
-    expect(decide(today, today.legs).outcome).toBe("unsupported");
+  });
+
+  test.if(LIVE)("restamped rehearsal measurements with matching real-leg metadata but no live launcher issuance are refused", () => {
+    const { fixture, legs } = passFixture();
+    for (const name of ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge"]) {
+      install(fixture, legs, name, writerBody(fixture, sequence!, name, "r1", false));
+    }
+    install(fixture, legs, "cross-model-live", crossModelBody(fixture, crossModel!, "cross-model-live", "r1", false));
+    const result = decide(fixture, legs);
+    for (const name of ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge", "cross-model-live"]) {
+      expect({ name, outcome: legOf(result, name).outcome }).toEqual({ name, outcome: "fail" });
+    }
+    expect(legOf(result, "writers-two-harnesses").reason).toContain("launcher issuances");
+    // A digest the trusted reader never issued is refused the same way.
+    const forged = passFixture();
+    const body = writerBody(forged.fixture, sequence!, "writers-two-harnesses", "r1");
+    install(forged.fixture, forged.legs, "writers-two-harnesses", { ...body, writers: body.writers.map((w) => ({ ...w, issuances: [evidenceDigest({ forged: w.role })] })) });
+    expect(legOf(decide(forged.fixture, forged.legs), "writers-two-harnesses").reason).toContain("not an independently issued record");
   });
 
   test.if(LIVE)("the merge is rejected with an extra ancestor, the failed payload, the extra file or a differing tree", () => {
@@ -343,52 +572,69 @@ describe("the evaluator decides through the contract's aggregation", () => {
       const mutated = { ...sequence!, merge: { ...merge, ...change } };
       expect(mergeViolations(mutated).length).toBeGreaterThan(0);
       const { fixture, legs } = passFixture();
-      install(fixture, legs, "exact-two-commit-merge", writerBody(mutated, "exact-two-commit-merge", "r1"));
-      const leg = legOf(decide(fixture, legs), "exact-two-commit-merge");
-      expect({ what, outcome: leg.outcome }).toEqual({ what, outcome: "fail" });
+      install(fixture, legs, "exact-two-commit-merge", writerBody(fixture, mutated, "exact-two-commit-merge", "r1"));
+      expect({ what, outcome: legOf(decide(fixture, legs), "exact-two-commit-merge").outcome }).toEqual({ what, outcome: "fail" });
     }
   });
 
-  test.if(LIVE)("the race is rejected with two publications or a redispatch after the resumers raced", () => {
-    for (const change of [{ publications: 2 }, { dispatches: 2 }] as const) {
-      const mutated = { ...sequence!, race: sequence!.race.map((r, i) => (i === 1 ? { ...r, ...change } : r)) };
-      expect(raceViolations(mutated).length).toBeGreaterThan(0);
+  test.if(LIVE)("the race is rejected with two publications, a redispatch, SERIAL resumers or an in-process race", () => {
+    const serial = (r: WriterSequenceRecord["race"][number]) => ({ ...r, contended: false, resumers: r.resumers.map((x, i) => ({
+      ...x, code: 0, refused: null, status: r.expected.status, startedAt: 1_000 + i * 10_000, endedAt: 2_000 + i * 10_000 })) });
+    const mutations: Array<[string, (r: WriterSequenceRecord["race"][number]) => WriterSequenceRecord["race"][number]]> = [
+      ["two publications", (r) => ({ ...r, publications: 2 })],
+      ["a redispatch", (r) => ({ ...r, dispatches: 2 })],
+      ["serial resumers, one publication, zero redispatch", serial],
+      ["one process twice", (r) => ({ ...r, resumers: r.resumers.map((x) => ({ ...x, pid: r.resumers[0]!.pid })) })],
+      ["overlapping windows but no lock refusal", (r) => ({ ...r, contended: false, resumers: r.resumers.map((x, i) => ({
+        ...x, code: 0, refused: null, status: r.expected.status, startedAt: 1_000 + i * 5, endedAt: 2_000 + i * 5 })) })],
+      ["a lock refusal but disjoint windows", (r) => ({ ...r, contended: true, resumers: [
+        { ...r.resumers[0]!, code: 0, refused: null, status: r.expected.status, startedAt: 1_000, endedAt: 2_000 },
+        { ...r.resumers[1]!, code: 1, refused: "run-locked", status: null, startedAt: 5_000, endedAt: 5_001 }] })],
+    ];
+    for (const [what, change] of mutations) {
+      const mutated = { ...sequence!, race: sequence!.race.map((r, i) => (i === 1 ? change(r) : r)) };
+      expect({ what, rejected: raceViolations(mutated).length > 0 }).toEqual({ what, rejected: true });
       const { fixture, legs } = passFixture();
-      install(fixture, legs, "interrupt-race-resumers", writerBody(mutated, "interrupt-race-resumers", "r1"));
-      expect(legOf(decide(fixture, legs), "interrupt-race-resumers").outcome).toBe("fail");
+      install(fixture, legs, "interrupt-race-resumers", writerBody(fixture, mutated, "interrupt-race-resumers", "r1"));
+      expect({ what, outcome: legOf(decide(fixture, legs), "interrupt-race-resumers").outcome }).toEqual({ what, outcome: "fail" });
     }
-    // An in-process race never stands in for the cross-process race of a real leg.
     const inProcess = { ...sequence!, race: sequence!.race.map((r) => ({ ...r, processModel: "in-process" as const })) };
     const { fixture, legs } = passFixture();
-    install(fixture, legs, "interrupt-race-resumers", writerBody(inProcess, "interrupt-race-resumers", "r1"));
+    install(fixture, legs, "interrupt-race-resumers", writerBody(fixture, inProcess, "interrupt-race-resumers", "r1"));
     expect(legOf(decide(fixture, legs), "interrupt-race-resumers").outcome).toBe("fail");
   });
 
   test.if(LIVE)("cross-model is rejected for a same-family pair or a declared family that disagrees with the observed identity", () => {
-    const base = crossModelBody(crossModel!, "cross-model-live", "r1");
+    const { fixture: f0 } = passFixture();
+    const base = crossModelBody(f0, crossModel!, "cross-model-live", "r1");
     const sameFamily = { ...base, accepted: { ...base.accepted, reviewer: { ...base.accepted.reviewer,
       declaredFamily: base.accepted.producer.declaredFamily, observedFamily: base.accepted.producer.observedFamily } } };
     const disagrees = { ...base, accepted: { ...base.accepted, producer: { ...base.accepted.producer, observedFamily: base.accepted.reviewer.observedFamily } } };
     for (const mutated of [sameFamily, disagrees]) {
       expect(crossModelLiveViolations(mutated).length).toBeGreaterThan(0);
       const { fixture, legs } = passFixture();
+      for (const [digest, record] of f0.issued) fixture.issued.set(digest, record);
       install(fixture, legs, "cross-model-live", mutated);
       expect(legOf(decide(fixture, legs), "cross-model-live").outcome).toBe("fail");
     }
-    const notRefused = { ...crossModelBody(crossModel!, "same-family-rejected-live", "r1") };
-    const dispatched = { ...notRefused, sameFamily: { ...notRefused.sameFamily, refused: false, dispatches: 2 } };
     const { fixture, legs } = passFixture();
-    install(fixture, legs, "same-family-rejected-live", dispatched);
+    const notRefused = crossModelBody(fixture, crossModel!, "same-family-rejected-live", "r1");
+    install(fixture, legs, "same-family-rejected-live", { ...notRefused, sameFamily: { ...notRefused.sameFamily, refused: false, dispatches: 2 } });
     expect(legOf(decide(fixture, legs), "same-family-rejected-live").outcome).toBe("fail");
   });
 
-  test("today's runner: the receiver passes, the confinement legs are withheld, the gate is unsupported (exit 3)", () => {
+  test.if(LIVE)("today's runner with the REAL receiver: it passes, the confinement legs are withheld, the gate is unsupported (exit 3)", () => {
     const today = evaluatorFixture(unsupportedExemplar);
-    install(today, today.legs, "narrowed-grant-receiver", goodReceiver("r1"));
-    const result = decide(today, today.legs);
-    expect(result.outcome).toBe("unsupported");
+    const legs = today.legs.map((l) => (l.name === "narrowed-grant-receiver" ? receiverLegR1! : l));
+    const result = evaluateGate3(legs, today.summary, { ...today.trusted, artifact: (p) => gate3ArtifactReader(R1_ROOT)(p) ?? today.artifacts.get(p) }).result;
+    expect(receiverLegR1?.outcome).toBe("pass");
     expect(legOf(result, "narrowed-grant-receiver").outcome).toBe("pass");
-    for (const name of W6X_REAL_LEGS.filter((n) => n !== "narrowed-grant-receiver")) expect(legOf(result, name).outcome).toBe("unsupported");
+    for (const name of ["detached-client-cli", "detached-client-mcp", "detached-client-library"]) expect(legOf(result, name).outcome).toBe("pass");
+    for (const name of WITHHELD) expect(legOf(result, name).outcome).toBe("unsupported");
+    // A failing real receiver can never be hidden behind the withheld legs.
+    expect(result.outcome).toBe(receiverLegR1?.outcome === "pass" ? "unsupported" : "fail");
+    const failed = legs.map((l) => (l.name === "narrowed-grant-receiver" ? { name: l.name, kind: "real" as const, outcome: "fail" as const, reason: "a minima check failed" } : l));
+    expect(evaluateGate3(failed, today.summary, today.trusted).result.outcome).toBe("fail");
   });
 
   test("an inconsistent GATE-2 summary (consent present in the trusted snapshot, missing in the summary) fails every real pass", () => {
@@ -396,7 +642,7 @@ describe("the evaluator decides through the contract's aggregation", () => {
     install(today, today.legs, "narrowed-grant-receiver", goodReceiver("r1"));
     const snapshot = structuredClone(today.snapshot) as unknown as { detection: Array<{ id: string; present: boolean }> };
     snapshot.detection.find((d) => d.id === "operator.live-spend-consent")!.present = true;
-    const result = evaluateGate3(today.legs, today.summary, { ...today.trusted, snapshot: snapshot as unknown as ProvisioningSnapshot }).result;
+    const result = evaluateGate3(today.legs, today.summary, withSnapshot(today.trusted, snapshot)).result;
     expect(result.outcome).toBe("fail");
     expect(legOf(result, "narrowed-grant-receiver").outcome).toBe("fail");
   });

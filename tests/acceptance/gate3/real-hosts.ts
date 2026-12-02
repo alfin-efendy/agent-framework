@@ -11,7 +11,9 @@
 import { existsSync, readdirSync } from "node:fs";
 import * as path from "node:path";
 import { createModelFamilyResolver } from "../../../packages/workflow/src/routing/index.ts";
-import { gateEvidenceDir, pinKeyOf, type Phase1Context, type RouteOutcome } from "../lib/phase1.ts";
+import { productionRouteResolver } from "../../../packages/workflow/src/daemon.ts";
+import type { WorkflowDaemonOptions } from "@afw/workflow";
+import { gateEvidenceDir, pinKeyOf, readLauncherIssuance, type Phase1Context, type RouteOutcome } from "../lib/phase1.ts";
 import { HermeticGitRunner } from "../lib/git.ts";
 import { gate3CommitServiceFactory } from "./cutting.ts";
 import { PRODUCER_LABEL, REVIEWER_LABEL, type CrossModelHost, type CrossModelVariant } from "./cross-model.ts";
@@ -33,13 +35,49 @@ function journalDispatches(scene: SceneSpec, match: (row: Record<string, unknown
     sum + readJournal(path.join(runs, runId, "journal.jsonl")).filter((row) => row.kind === "dispatch" && match(row as Record<string, unknown>)).length, 0);
 }
 
+/**
+ * The launcher's durable issuance digests for one operation: every issuance record under
+ * the launcher's work root whose assignment names this run, operation and run-registry
+ * incarnation (re-read and digest-checked through `readLauncherIssuance`).
+ */
+export function issuancesFor(launcherWorkRoot: string, assignment: { readonly runId: string; readonly opId: string; readonly runIncarnation?: string }): string[] {
+  const dir = path.join(launcherWorkRoot, "worker-leases", "issuances");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((name) => /^[a-f0-9]{64}.json$/.test(name)).map((name) => `sha-256:${name.slice(0, 64)}`).filter((digest) => {
+    const issued = readLauncherIssuance(digest, launcherWorkRoot);
+    return issued !== undefined && issued.assignment.runId === assignment.runId && issued.assignment.opId === assignment.opId &&
+      issued.assignment.runIncarnation === assignment.runIncarnation;
+  }).sort();
+}
+
+/** The exact verified route of a selected GATE-2 row: driver, route-table name and mode. */
+export function selectedRoute(route: RouteOutcome): { readonly driver: string; readonly route: string; readonly mode: string } {
+  return { driver: route.driver, route: route.route, mode: route.subject.mode };
+}
+
+/**
+ * The trusted route resolver that launches each selected driver on EXACTLY its verified
+ * route: the launch mode and table key of the selected GATE-2 row. A driver instance that
+ * opens another mode is refused by the launcher's own `open` check (never silently run on
+ * its primary route).
+ */
+export function exactRouteResolver(selected: readonly RouteOutcome[]): NonNullable<WorkflowDaemonOptions["routeResolver"]> {
+  const base = productionRouteResolver();
+  return (driver, request) => {
+    const resolved = base(driver, request);
+    const pick = selected.find((route) => route.driver === driver.id);
+    if (!pick || !resolved || !("executable" in resolved)) return resolved;
+    return { ...resolved, route: pick.subject.mode, tableRoute: pick.route };
+  };
+}
+
 /** The production sequence host over the selected writer pair. */
 export function realSequenceHost(ctx: Phase1Context, pair: readonly [RouteOutcome, RouteOutcome], race?: SequenceHost["race"]): SequenceHost {
   const harness = (r: RouteOutcome) => pinKeyOf(r.driver, r.route) ?? r.subject.harness;
   return {
     source: "production",
     revision: ctx.revision,
-    routes: [{ driver: pair[0].driver, harness: harness(pair[0]) }, { driver: pair[1].driver, harness: harness(pair[1]) }],
+    routes: [{ ...selectedRoute(pair[0]), harness: harness(pair[0]) }, { ...selectedRoute(pair[1]), harness: harness(pair[1]) }],
     newScene: (label) => createScene(scenesRoot(ctx), label),
     async compose(scene, options = {}) {
       const checker = gate3CheckerRunner();
@@ -48,6 +86,7 @@ export function realSequenceHost(ctx: Phase1Context, pair: readonly [RouteOutcom
         gate: "GATE-3", scope: `writers-${scene.label}`,
         options: {
           workRoot: scene.workRoot, repoDir: scene.repo, gitRunner, projectPolicy: WRITER_GRANT, checkerRunner: checker,
+          routeResolver: exactRouteResolver(pair),
           // The in-process cut is the journal's interrupted path (a real process cut is the race runner's).
           commitServiceFactory: gate3CommitServiceFactory({ checker, ...(options.cut ? { cut: { ...options.cut, action: "fault" as const } } : {}) }),
         },
@@ -55,6 +94,7 @@ export function realSequenceHost(ctx: Phase1Context, pair: readonly [RouteOutcom
       return { scene, daemon, cli: (caps) => sceneCli(scene, daemon, gitRunner, caps), close: () => daemon.close() };
     },
     dispatches: (scene, writer) => journalDispatches(scene, (row) => row["prompt"] === writer.prompt),
+    issuances: (_scene, assignment) => issuancesFor(ctx.workRoot, assignment),
     ...(race ? { race } : {}),
   };
 }
@@ -89,9 +129,11 @@ export function realCrossModelHost(ctx: Phase1Context, pair: CrossModelPair): Cr
       const { daemon } = await ctx.daemonFactory({
         gate: "GATE-3", scope: scene.label,
         options: { workRoot: scene.workRoot, repoDir: scene.repo, gitRunner: new HermeticGitRunner(path.join(scene.dir, "runner-git")),
-          projectPolicy: WRITER_GRANT, modelFamilies: resolver },
+          projectPolicy: WRITER_GRANT, modelFamilies: resolver, routeResolver: exactRouteResolver([plan.producer, plan.reviewer]) },
       });
       return { daemon, resolver, workRoot: scene.workRoot, producerDriver: plan.producer.driver, reviewerDriver: plan.reviewer.driver,
+        producerRoute: selectedRoute(plan.producer), reviewerRoute: selectedRoute(plan.reviewer),
+        issuances: (assignment: { readonly runId: string; readonly opId: string; readonly runIncarnation?: string }) => issuancesFor(ctx.workRoot, assignment),
         close: () => daemon.close() };
     },
   };

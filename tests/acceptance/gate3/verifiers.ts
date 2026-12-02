@@ -4,10 +4,14 @@
 // One rule per mechanism, shared by the real legs and the rehearsal, so the rehearsal
 // exercises exactly what a real pass must establish. A REAL leg's verifier additionally
 // requires `source: "production"`, its own mechanism name, this revision, and agreement
-// with the verified exercised GATE-2 routes the leg references (`context.routes`). A
-// rehearsal body is never accepted for a real leg.
+// with the verified exercised GATE-2 routes the leg references (`context.routes`), and
+// binds every dispatched operation to the launcher's INDEPENDENTLY ISSUED live execution
+// record (re-read through the trusted issuance reader): the exact run, operation,
+// attempt and run incarnation, the verified route's actual launch mode, the write grant
+// and a distinct worker principal per concurrent worker. Restamped rehearsal measurements
+// carry no issuance and are refused; a rehearsal body is never accepted for a real leg.
 
-import type { LegArtifactVerifier, LegArtifactVerifiers, ProbeReport, RequiredRealLeg } from "@afw/schemas";
+import type { ConfinementRecord, LaunchIssuanceReader, LegArtifactVerifier, LegArtifactVerifiers, ProbeReport, RequiredRealLeg } from "@afw/schemas";
 import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE } from "./cutting.ts";
 import {
   CROSS_MODEL_FORMAT, RECEIVER_FORMAT, WRITER_SEQUENCE_FORMAT,
@@ -99,6 +103,17 @@ export function raceViolations(record: WriterSequenceRecord, options: { readonly
     if (options.crossProcess) check(r.processModel === "cross-process", `${at} raced in one process, not across processes`);
     check(r.processModel !== "cross-process" || r.originExit === CUT_EXIT_CODE, `${at}: the origin process was not cut at its boundary`);
     check(r.resumers.length === 2, `${at} raced ${r.resumers.length} resumers, not two`);
+    const [first, second] = r.resumers;
+    if (first && second) {
+      const owner = first.refused === "run-locked" ? second : first;
+      const loser = owner === first ? second : first;
+      // Contention, attributable to two processes whose lock attempts OVERLAPPED in time.
+      check(r.contended && loser.refused === "run-locked" && owner.refused === null, `${at}: the run lock never refused a concurrent resumer (serial resumers)`);
+      check(first.pid !== null && second.pid !== null && first.pid !== second.pid && first.pid !== r.originPid && second.pid !== r.originPid,
+        `${at}: the resumers are not two attributable processes distinct from the origin`);
+      check(first.startedAt !== null && first.endedAt !== null && second.startedAt !== null && second.endedAt !== null &&
+        loser.startedAt! <= owner.endedAt! && owner.startedAt! <= loser.endedAt!, `${at}: the two resume attempts did not overlap in time`);
+    }
     check(r.resumers.every((x) => x.status === want.status || x.refused === "run-locked"), `${at}: a resumer reported another outcome`);
     check(r.resumers.some((x) => x.status === want.status), `${at}: no resumer recorded the outcome`);
     check(r.observedStatus === want.status && r.repeatStatus === want.status, `${at}: the observed or repeated outcome differs`);
@@ -236,36 +251,88 @@ function distinctRoutes(routes: readonly ProbeReport[]): ProbeReport[] {
   return [...new Map(routes.map((r) => [r.probeId, r] as const)).values()];
 }
 
-/** The writer routes of a real writer record must be the leg's two verified exercised routes. */
-function writersMatchRoutes(record: WriterSequenceRecord, referenced: readonly ProbeReport[]): string | undefined {
-  const routes = distinctRoutes(referenced);
-  if (routes.length !== 2) return "the writer legs reference exactly two verified exercised routes";
-  const drivers = routes.map((r) => r.subject.driver);
-  const harnesses = routes.map((r) => r.subject.harness);
-  if (!same(record.writers.map((w) => w.driver), drivers)) return "the writers did not run on the leg's two exercised routes";
-  if (!same(record.writers.map((w) => w.harness), harnesses)) return "the writers' harnesses are not the exercised routes' harnesses";
-  return undefined;
+/** The selected route must be one of the leg's verified probes: same driver and the probe's actual mode. */
+function routeOfProbe(route: { driver: string; mode: string } | null | undefined, probes: readonly ProbeReport[]): ProbeReport | undefined {
+  return route ? probes.find((p) => p.subject.driver === route.driver && p.subject.mode === route.mode) : undefined;
 }
 
-function writerVerifier(part: (record: WriterSequenceRecord) => string[]): LegArtifactVerifier {
+/**
+ * The launcher's issuance of one operation, re-read through the trusted reader: exactly one
+ * live establishment for the run, operation (and attempt / incarnation when known), on the
+ * verified route's launch mode, with the expected grant. Returns the issued principal.
+ */
+function issued(issuanceOf: LaunchIssuanceReader | undefined, digests: readonly string[] | undefined,
+  expect: { readonly runId: string; readonly opId: string; readonly attemptId?: string; readonly runIncarnation?: string | null;
+    readonly mode?: string; readonly grant?: string }, who: string): { principal?: string; problem?: string } {
+  if (!issuanceOf) return { problem: `${who}: no trusted launcher issuance reader` };
+  if (!digests || digests.length !== 1) return { problem: `${who} has ${digests?.length ?? 0} launcher issuances, not exactly one live establishment` };
+  const record = issuanceOf(digests[0]!);
+  if (!record) return { problem: `${who}'s launcher issuance is not an independently issued record` };
+  const a = record.assignment;
+  if (a.runId !== expect.runId || a.opId !== expect.opId || (expect.attemptId !== undefined && a.attemptId !== expect.attemptId) ||
+      (expect.runIncarnation && a.runIncarnation !== expect.runIncarnation)) return { problem: `${who}'s launcher issuance names another operation` };
+  if (expect.mode !== undefined && record.route !== expect.mode) return { problem: `${who} was launched on ${record.route}, not the verified mode ${expect.mode}` };
+  if (expect.grant !== undefined && record.grant !== expect.grant) return { problem: `${who} was launched with a ${record.grant} grant` };
+  if (!record.principal?.trim()) return { problem: `${who}'s launcher issuance names no worker principal` };
+  return { principal: record.principal.toLowerCase() };
+}
+
+/** The writer routes of a real writer record must be the leg's two verified exercised routes, live-issued. */
+function writerLiveProblems(record: WriterSequenceRecord, referenced: readonly ProbeReport[], issuanceOf: LaunchIssuanceReader | undefined): string[] {
+  const routes = distinctRoutes(referenced);
+  if (routes.length !== 2) return ["the writer legs reference exactly two verified exercised routes"];
+  const problems: string[] = [];
+  if (!same(record.writers.map((w) => w.driver), routes.map((r) => r.subject.driver))) problems.push("the writers did not run on the leg's two exercised routes");
+  if (!same(record.writers.map((w) => w.harness), routes.map((r) => r.subject.harness))) problems.push("the writers' harnesses are not the exercised routes' harnesses");
+  const principals: string[] = [];
+  for (const w of record.writers ?? []) {
+    if (w.route?.driver !== w.driver || !routeOfProbe(w.route, routes)) problems.push(`writer ${w.role} names no exact verified route (driver, route, mode)`);
+    const live = issued(issuanceOf, w.issuances, { runId: w.runId, opId: w.opId, attemptId: w.attemptId, runIncarnation: w.runIncarnation,
+      mode: w.route?.mode, grant: "workspace-write" }, `writer ${w.role}`);
+    if (live.problem) problems.push(live.problem);
+    else principals.push(live.principal!);
+  }
+  if (principals.length === 2 && principals[0] === principals[1]) problems.push("the two writers ran as one worker principal");
+  return problems;
+}
+
+/** Each negative writer and each raced origin was established live by the launcher (exactly once). */
+function negativeLiveProblems(record: WriterSequenceRecord, issuanceOf: LaunchIssuanceReader | undefined): string[] {
+  return (record.negatives ?? []).flatMap((n) => issued(issuanceOf, n.issuances, { runId: n.runId, opId: n.opId, grant: "workspace-write" },
+    `the ${n.role} writer`).problem ?? []);
+}
+function raceLiveProblems(record: WriterSequenceRecord, issuanceOf: LaunchIssuanceReader | undefined): string[] {
+  return (record.race ?? []).flatMap((r) => issued(issuanceOf, r.issuances, { runId: r.runId, opId: r.opId, grant: "workspace-write" },
+    `cut ${r.cut}'s writer`).problem ?? []);
+}
+
+function writerVerifier(part: (record: WriterSequenceRecord) => string[], live: (record: WriterSequenceRecord, issuanceOf?: LaunchIssuanceReader) => string[],
+  issuanceOf: LaunchIssuanceReader | undefined): LegArtifactVerifier {
   return (artifact, context) => {
     const base = productionBody(artifact, context, WRITER_SEQUENCE_FORMAT);
     if (base) return base;
     const record = artifact as WriterSequenceRecord;
-    const routes = writersMatchRoutes(record, context.routes);
-    if (routes) return routes;
-    const problems = part(record);
+    const problems = [...writerLiveProblems(record, context.routes, issuanceOf), ...live(record, issuanceOf), ...part(record)];
     return problems.length > 0 ? problems.join("; ") : undefined;
   };
 }
 
-function crossModelVerifier(part: (record: CrossModelRecord) => string[]): LegArtifactVerifier {
+function crossModelVerifier(part: (record: CrossModelRecord) => string[], issuanceOf: LaunchIssuanceReader | undefined): LegArtifactVerifier {
   return (artifact, context) => {
     const base = productionBody(artifact, context, CROSS_MODEL_FORMAT);
     if (base) return base;
     const record = artifact as CrossModelRecord;
     if (context.leg === "cross-model-live") {
       const routes = distinctRoutes(context.routes);
+      for (const [who, r] of [["producer", record.accepted.producer], ["reviewer", record.accepted.reviewer]] as const) {
+        if (!routeOfProbe(r.route, routes)) return `the ${who} names no exact verified route (driver, route, mode)`;
+        if (!r.issuances?.length || !issuanceOf) return `the ${who} carries no independently issued live execution record`;
+        for (const digest of r.issuances) {
+          const live = issuanceOf(digest);
+          if (!live) return `the ${who}'s launcher issuance is not an independently issued record`;
+          if (live.route !== r.route!.mode) return `the ${who} was launched on ${live.route}, not the verified mode ${r.route!.mode}`;
+        }
+      }
       const models = routes.map((r) => r.subject.model);
       if (routes.length !== 2 || !same([record.accepted.producer.observedModel, record.accepted.reviewer.observedModel], models)) {
         return "the observed producer and reviewer models are not the leg's two exercised routes' models";
@@ -276,26 +343,23 @@ function crossModelVerifier(part: (record: CrossModelRecord) => string[]): LegAr
   };
 }
 
-/** The confinement-mechanism legs: delivered when provisioned (their record format is fixed now). */
-export const CONFINEMENT_FORMAT = "afw-gate3-confinement/1";
-export interface ConfinementRecord {
-  readonly format: typeof CONFINEMENT_FORMAT;
-  readonly source: "production";
-  readonly revision: string;
-  readonly mechanism: "narrowed-grant-os-denial" | "git-admin-denied" | "cross-run-denials";
-  /** Each control: a denied action with its positive control on the same live target. */
-  readonly controls: ReadonlyArray<{ readonly action: string; readonly denied: boolean; readonly positiveControl: boolean; readonly observer: string }>;
-}
+/** The confinement-mechanism record is the contract's `ConfinementRecord` (round 9). */
+export type { ConfinementRecord };
+export const CONFINEMENT_FORMAT: ConfinementRecord["format"] = "afw-gate3-confinement/1";
 const CONFINEMENT_CONTROLS: Readonly<Record<ConfinementRecord["mechanism"], readonly string[]>> = {
   "narrowed-grant-os-denial": ["os-required-step-admitted", "worker-write-os-denied"],
   "git-admin-denied": ["worker-a-git-common-dir-write", "worker-b-git-common-dir-write"],
   "cross-run-denials": ["peer-checkout-read", "peer-checkout-write", "run-store-read", "peer-status", "peer-result", "peer-stop"],
 };
-function confinementVerifier(): LegArtifactVerifier {
+function confinementVerifier(issuanceOf: LaunchIssuanceReader | undefined): LegArtifactVerifier {
   return (artifact, context) => {
     const base = productionBody(artifact, context, CONFINEMENT_FORMAT);
     if (base) return base;
     const record = artifact as ConfinementRecord;
+    const principals = (record.issuances ?? []).map((digest) => issuanceOf?.(digest)?.principal?.toLowerCase());
+    if (principals.length !== 2 || principals.some((p) => !p) || principals[0] === principals[1]) {
+      return "the controls are not bound to two independently issued live workers with distinct principals";
+    }
     const wanted = CONFINEMENT_CONTROLS[record.mechanism];
     for (const action of wanted) {
       const control = record.controls.find((c) => c.action === action);
@@ -319,19 +383,27 @@ function receiverVerifier(): LegArtifactVerifier {
   };
 }
 
-/** The W6-X mechanism verifiers (the detached-client legs belong to W6-DETACH). */
-export const W6X_LEG_VERIFIERS: Readonly<Partial<LegArtifactVerifiers>> & Readonly<Record<W6xRealLeg, LegArtifactVerifier>> = {
-  "narrowed-grant-receiver": receiverVerifier(),
-  "narrowed-grant-os-denial": confinementVerifier(),
-  "git-admin-denied": confinementVerifier(),
-  "cross-run-denials": confinementVerifier(),
-  "writers-two-harnesses": writerVerifier(writerPairViolations),
-  "negative-writers": writerVerifier(negativeWriterViolations),
-  "interrupt-race-resumers": writerVerifier((r) => raceViolations(r, { crossProcess: true })),
-  "exact-two-commit-merge": writerVerifier(mergeViolations),
-  "cross-model-live": crossModelVerifier(crossModelLiveViolations),
-  "same-family-rejected-live": crossModelVerifier(sameFamilyViolations),
-};
+/**
+ * The W6-X mechanism verifiers (the detached-client legs belong to W6-DETACH), bound to the
+ * gate runner's TRUSTED launcher issuance reader (`TrustedGateInputs.launcherIssuance`).
+ */
+export function w6xLegVerifiers(trusted: { readonly issuanceOf: LaunchIssuanceReader | undefined }):
+    Readonly<Partial<LegArtifactVerifiers>> & Readonly<Record<W6xRealLeg, LegArtifactVerifier>> {
+  const issuanceOf = trusted.issuanceOf;
+  const none = () => [] as string[];
+  return {
+    "narrowed-grant-receiver": receiverVerifier(),
+    "narrowed-grant-os-denial": confinementVerifier(issuanceOf),
+    "git-admin-denied": confinementVerifier(issuanceOf),
+    "cross-run-denials": confinementVerifier(issuanceOf),
+    "writers-two-harnesses": writerVerifier(writerPairViolations, none, issuanceOf),
+    "negative-writers": writerVerifier(negativeWriterViolations, negativeLiveProblems, issuanceOf),
+    "interrupt-race-resumers": writerVerifier((r) => raceViolations(r, { crossProcess: true }), raceLiveProblems, issuanceOf),
+    "exact-two-commit-merge": writerVerifier(mergeViolations, none, issuanceOf),
+    "cross-model-live": crossModelVerifier(crossModelLiveViolations, issuanceOf),
+    "same-family-rejected-live": crossModelVerifier(sameFamilyViolations, issuanceOf),
+  };
+}
 
 /** The required real GATE-3 legs W6-X owns. */
 export const W6X_REAL_LEGS = [

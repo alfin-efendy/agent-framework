@@ -12,14 +12,16 @@ export function rehearsalSequenceHost(root: string, revision: string): SequenceH
     source: "rehearsal",
     revision,
     routes: [
-      { driver: REHEARSAL_WRITERS[0], harness: REHEARSAL_WRITERS[0] },
-      { driver: REHEARSAL_WRITERS[1], harness: REHEARSAL_WRITERS[1] },
+      { driver: REHEARSAL_WRITERS[0], route: "in-process", mode: "in-process", harness: REHEARSAL_WRITERS[0] },
+      { driver: REHEARSAL_WRITERS[1], route: "in-process", mode: "in-process", harness: REHEARSAL_WRITERS[1] },
     ],
     newScene: (label) => createScene(root, label),
     compose: (scene, options) => composeScene(scene, options),
     // Every dispatch of the writer's prompt anywhere in the scene, by any process: a
     // redispatch under a new operation id is counted too.
     dispatches: (scene, writer) => readDispatchLog(scene.dispatchLog).filter((entry) => entry.prompt === writer.prompt).length,
+    // The recording writers launch through no launcher: a rehearsal has no issuance (and never counts).
+    issuances: () => [],
     race: crossProcessRace,
   };
 }

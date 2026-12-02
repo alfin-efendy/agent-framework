@@ -9,9 +9,13 @@
 //   exact-two-commit-merge
 //   cross-model-live,         real; withheld on the exact prerequisites, else the pattern
 //   same-family-rejected-live       runs on the selected different-family pair
-//   narrowed-grant-os-denial, real; withheld on the exact prerequisites, else the live
-//   git-admin-denied,               confinement controls run through the seam Round C
-//   cross-run-denials               composes over the provisioned launcher
+//   narrowed-grant-os-denial  real; withheld on the exact prerequisites, else the live
+//                                   controls run on a declared exercised route through the
+//                                   seam Round C composes over the provisioned launcher
+//   git-admin-denied,         real OS-only legs (plan 1.1, RB-N03): withheld only on missing
+//   cross-run-denials               os.* items; the launcher-owned probe program observes the
+//                                   two live workers independently of any harness, so they
+//                                   need NO declared exercised harness route
 //   commit-service-rehearsal  rehearsal; never counts toward a real leg
 //   cross-model-rehearsal     rehearsal; never counts toward a real leg
 //
@@ -23,7 +27,7 @@
 import * as path from "node:path";
 import type { LegEvidence } from "@afw/schemas";
 import {
-  formatPrerequisiteReason, gateEvidenceDir,
+  formatPrerequisiteReason, gateEvidenceDir, isOsOnlyConfinementLeg, readLauncherIssuance,
   type LegProvider, type Phase1Context, type Phase1Leg, type RouteOutcome,
 } from "../lib/phase1.ts";
 import { HermeticGitRunner } from "../lib/git.ts";
@@ -42,15 +46,19 @@ import { createScene } from "./rehearsal/scene.ts";
 import { runWriterSequence, type SequenceHost } from "./sequence.ts";
 import {
   crossModelLiveViolations, mergeViolations, negativeWriterViolations, raceViolations, receiverViolations, sameFamilyViolations,
-  substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, W6X_LEG_VERIFIERS,
+  substitutionViolations, writerPairViolations, writerSequenceViolations, type ConfinementRecord, w6xLegVerifiers,
 } from "./verifiers.ts";
 
 /** Seams Round C composes on the provisioned runner (absent: those legs FAIL when they must run). */
 export interface Gate3Seams {
   /** The cross-process race of the PRODUCTION daemon: the origin and the two resumers as daemon processes. */
   readonly race?: SequenceHost["race"];
-  /** The live confinement controls of a confined leg over the provisioned launcher, on the selected route. */
-  readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome) => Promise<ConfinementRecord>;
+  /**
+   * The live confinement controls of a confined leg over the provisioned launcher. The
+   * OS-denial leg runs on its selected route; the OS-only legs receive no route (the
+   * launcher-owned probe program is their harness-independent observer).
+   */
+  readonly confinement?: (ctx: Phase1Context, leg: ConfinedLeg, route: RouteOutcome | undefined) => Promise<ConfinementRecord>;
 }
 
 const fail = (name: string, kind: Phase1Leg["kind"], reason: string): Phase1Leg => ({ name, kind, outcome: "fail", reason });
@@ -88,8 +96,10 @@ function evidenced(ctx: Phase1Context, name: WriterLeg | CrossModelLeg | Confine
   const artifact = writeProductionArtifact(ctx.workRoot, name, { ...record, mechanism: name });
   if (problems.length > 0) return fail(name, "real", problems.join("; "));
   const confinement = confined ? confinementEvidence(confined, ctx.workRoot) : undefined;
-  if (!confinement) return fail(name, "real", "the selected route carries no production-bootstrap confinement with two distinct issued principals");
-  const evidence: LegEvidence[] = [confinement, ...routes.map(probeRouteEvidence), artifact];
+  if (!confinement && !isOsOnlyConfinementLeg(name)) {
+    return fail(name, "real", "the selected route carries no production-bootstrap confinement with two distinct issued principals");
+  }
+  const evidence: LegEvidence[] = [...(confinement ? [confinement] : []), ...routes.map(probeRouteEvidence), artifact];
   return { name, kind: "real", outcome: "pass", evidence };
 }
 
@@ -123,13 +133,19 @@ function crossModelLeg(name: CrossModelLeg): LegProvider {
   });
 }
 
+/**
+ * The confined legs. The OS-only legs (the contract's `OS_ONLY_CONFINEMENT_LEGS`) are
+ * observed by the launcher-owned probe program with two live workers: they get no route
+ * and carry only their own artifact (round 9); the OS-denial leg runs on a selected route.
+ */
 function confinedLeg(name: ConfinedLeg, seams: Gate3Seams): LegProvider {
   return realLeg(name, async (ctx, plan) => {
-    const route = plan.confinedRoute;
-    if (!route) return fail(name, "real", "no declared harness was exercised in GATE-2 although no prerequisite is missing");
+    const osOnly = isOsOnlyConfinementLeg(name);
+    const route = osOnly ? undefined : plan.confinedRoute;
+    if (!route && !osOnly) return fail(name, "real", "no declared harness was exercised in GATE-2 although no prerequisite is missing");
     if (!seams.confinement) return fail(name, "real", `the live ${name} controls are not composed over the provisioned launcher`);
     const record = await seams.confinement(ctx, name, route);
-    const problem = W6X_LEG_VERIFIERS[name](record, { revision: ctx.revision, leg: name, routes: [] });
+    const problem = w6xLegVerifiers({ issuanceOf: (digest) => readLauncherIssuance(digest, ctx.workRoot) })[name](record, { revision: ctx.revision, leg: name, routes: [] });
     return evidenced(ctx, name, record, [], route, problem ? [problem] : []);
   });
 }

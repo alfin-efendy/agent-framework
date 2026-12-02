@@ -141,10 +141,12 @@ export function runJournalFile(scene: Pick<SceneSpec, "workRoot">, runId: string
 
 /** The durable writer assignment of an operation (from its commit journal's dispatch row). */
 export function assignmentOf(scene: Pick<SceneSpec, "workRoot">, runId: string, opId: string):
-    { readonly branch: string; readonly expectedBase: string; readonly permitted: ReadonlyArray<{ path: string }>;
+    { readonly runId: string; readonly opId: string; readonly attemptId: string; readonly runIncarnation?: string;
+      readonly branch: string; readonly expectedBase: string; readonly permitted: ReadonlyArray<{ path: string }>;
       readonly checker: { id: string; revision: number; digest: string }; readonly checkout: string } | undefined {
   const dispatch = readJournal(commitJournalFile(scene, runId, opId)).find((row) => row.kind === "dispatch" && "format" in row) as
-    { assignment?: { branch: string; expectedBase: string; permitted: Array<{ path: string }>; checker: { id: string; revision: number; digest: string } };
+    { assignment?: { runId: string; opId: string; attemptId: string; runIncarnation?: string; branch: string; expectedBase: string;
+      permitted: Array<{ path: string }>; checker: { id: string; revision: number; digest: string } };
       worktree?: { path: string } } | undefined;
   if (!dispatch?.assignment) return undefined;
   return { ...dispatch.assignment, checkout: dispatch.worktree?.path ?? "" };

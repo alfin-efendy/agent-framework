@@ -24,6 +24,20 @@ export interface CheckerPin {
   readonly digest: string;
 }
 
+/** The exact VERIFIED route a mechanism dispatched on: driver, route-table name and mode. */
+export interface SelectedRoute {
+  readonly driver: string;
+  readonly route: string;
+  readonly mode: string;
+}
+
+/**
+ * The launcher's durable issuance digests of an operation (every worker the launcher
+ * established for it, any attempt). A real leg's verifier re-reads each through the
+ * trusted issuance reader; the rehearsal launches through no launcher and has none.
+ */
+export type IssuanceDigests = readonly string[];
+
 /** One passing writer of the pair, observed through capture -> verify -> receipt -> CAS. */
 export interface WriterEvidence {
   readonly role: "alpha" | "beta";
@@ -33,6 +47,12 @@ export interface WriterEvidence {
   readonly harness: string;
   readonly runId: string;
   readonly opId: string;
+  readonly attemptId: string;
+  /** The supervisor's run-registry incarnation bound into the assignment (present on the confined path). */
+  readonly runIncarnation: string | null;
+  /** The exact verified route the writer was dispatched on. */
+  readonly route: SelectedRoute;
+  readonly issuances: IssuanceDigests;
   readonly branch: string;
   /** The assigned checkout, relative to the scene (independent checkouts differ). */
   readonly checkout: string;
@@ -86,6 +106,7 @@ export interface NegativeEvidence {
   /** The writer's scoped artifact path and, for the unexpected-file writer, the stray path. */
   readonly payloadPath: string;
   readonly strayPath?: string;
+  readonly issuances: IssuanceDigests;
 }
 
 /** One interruption at a durable publication boundary and the two racing resumers. */
@@ -97,9 +118,20 @@ export interface RaceEvidence {
   /** The interrupted origin's exit code (a process cut) or status (an in-process cut). */
   readonly originExit: number | null;
   readonly originStatus: string;
-  readonly resumers: ReadonlyArray<{ readonly code: number; readonly status: string | null; readonly refused: string | null }>;
+  /** The interrupted origin's process id (attributable), when it ran as its own process. */
+  readonly originPid: number | null;
+  readonly runId: string;
+  readonly opId: string;
+  /** Each resumer's outcome with its process id and the window of its `afw resume` (epoch ms). */
+  readonly resumers: ReadonlyArray<{
+    readonly code: number; readonly status: string | null; readonly refused: string | null;
+    readonly pid: number | null; readonly startedAt: number | null; readonly endedAt: number | null;
+  }>;
   /** Whether the run lock admitted one resumer and refused the other while it held it. */
   readonly contended: boolean;
+  /** How many interrupted origins were raced before both resumers contended (each scene fresh). */
+  readonly attempts: number;
+  readonly issuances: IssuanceDigests;
   readonly observedStatus: string;
   readonly repeatStatus: string;
   readonly dispatches: number;
@@ -169,6 +201,9 @@ export interface CrossModelRole {
   /** The model the TRANSPORT reported, and its resolved family. */
   readonly observedModel: string;
   readonly observedFamily: string;
+  /** The exact verified route the role dispatched on (null on the rehearsal). */
+  readonly route: SelectedRoute | null;
+  readonly issuances: IssuanceDigests;
 }
 
 /** The cross-model validate pattern through the real supervisor. */

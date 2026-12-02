@@ -3,25 +3,35 @@
 // (the writer pair on two distinct declared harnesses, a different-FAMILY producer/
 // reviewer pair, a confined route) and the EXACT prerequisites that withhold each leg.
 //
-// The exercised routes are taken exactly as the report check takes them (an exercised
-// route whose probe leg passes under the bound snapshot); the final gate decision still
-// re-verifies every route through the contract's `gate3EvidenceContextFromSummary`.
+// Route selection uses ONLY the GATE-2 routes the contract VERIFIED: `runGate3` (evaluator.ts)
+// calls `gate3EvidenceContextFromSummary` against the trusted issuance, runner tuple (with
+// its trusted model-family resolver), route inventory and snapshot BEFORE any provider
+// runs, and binds that verified context here. A provider asked for legs without a bound,
+// consistent context selects nothing, so unverified rows can never start paid work.
+// Families come from the verified context's trusted resolution, never from labels.
 //
 // The prerequisite rule, one per leg, closed vocabulary only, canonical order:
 //   - every detected-missing runner item (`os.*`) — no confined leg runs without them;
-//   - for a paid leg (the writer and cross-model legs), `operator.live-spend-consent`
-//     when detection finds it missing;
+//   - for a leg whose pass needs live spend (the writer, cross-model and OS-denial legs,
+//     round 10), `operator.live-spend-consent` when detection finds it missing;
 //   - only while the leg's required selection is unavailable: the detected-missing items
 //     of each DECLARED harness (a declared item missing is a regression, which the leg
 //     rule turns into a failure), `operator.harness-provisioning` when detected missing
-//     and, for a cross-model leg with OpenCode declared, its free-model reachability.
+//     and, for a cross-model leg with OpenCode declared, its free-model reachability;
+//   - for a cross-model leg whose VERIFIED, family-resolved selection yields no pair of
+//     two distinct known families (`gate3SelectionPrerequisites`): the derived
+//     `selection.distinct-model-families` when declared routes were exercised (two models
+//     of one family are not a pair), or when nothing else withholds the leg;
+//   - for a harness-dependent leg (round 10) whose verified routes carry only probe-program
+//     denials (no witnessed harness-worker denials): the derived `probe.harness-turn`.
+// Only routes with witnessed harness-worker denials (`harnessWorkerDenials`) are selected.
 // Each id is kept only when the contract admits it for the leg
 // (`gate3PrerequisiteAdmissible`). An empty list means the leg must RUN.
 
 import { evidenceDigest, type ConfinementEvidence, type ProbeRouteEvidence } from "@afw/schemas";
 import {
-  canonicalPrerequisites, detectedMissing, gate3EvidenceContextOf, gate3PrerequisiteAdmissible, gate3SelectionOf, harnessItems,
-  PHASE1_DRIVER_IDS, pinKeyOf, probeLegOf, provisioningSnapshotOf, readLauncherIssuance, RUNNER_PROVISIONING_ITEMS,
+  canonicalPrerequisites, detectedMissing, gate3EvidenceContextOf, gate3PrerequisiteAdmissible, gate3SelectionOf, gate3SelectionPrerequisites,
+  harnessItems, PHASE1_DRIVER_IDS, pinKeyOf, probeLegOf, provisioningSnapshotOf, readLauncherIssuance, RUNNER_PROVISIONING_ITEMS,
   type Gate3EvidenceContext, type Phase1Context, type ProvisioningItemId, type ProvisioningSnapshot, type RouteOutcome,
 } from "../lib/phase1.ts";
 
@@ -33,7 +43,8 @@ export type CrossModelLeg = (typeof CROSS_MODEL_LEGS)[number];
 export type ConfinedLeg = (typeof CONFINED_LEGS)[number];
 type PlannedLeg = WriterLeg | CrossModelLeg | ConfinedLeg;
 
-const PAID: readonly string[] = [...WRITER_LEGS, ...CROSS_MODEL_LEGS];
+/** The legs whose pass needs live-spend consent (round 10 adds the OS-denial leg). */
+const PAID: readonly string[] = [...WRITER_LEGS, ...CROSS_MODEL_LEGS, "narrowed-grant-os-denial"];
 
 /** A cross-model pair: two exercised declared routes whose pinned models resolve to two families. */
 export interface CrossModelPair {
@@ -46,6 +57,8 @@ export interface CrossModelPair {
 export interface Gate3Plan {
   readonly snapshot: ProvisioningSnapshot;
   readonly context: Gate3EvidenceContext;
+  /** Whether a contract-VERIFIED, consistent GATE-2 context was bound before the providers ran. */
+  readonly verified: boolean;
   /** The exercised routes of declared harnesses, primary routes first. */
   readonly exercised: readonly RouteOutcome[];
   readonly writerPair?: readonly [RouteOutcome, RouteOutcome];
@@ -53,11 +66,21 @@ export interface Gate3Plan {
   readonly confinedRoute?: RouteOutcome;
 }
 
-/** The exercised GATE-2 routes the report check would admit (probe leg passes under the snapshot). */
-function exercisedRoutes(ctx: Phase1Context, snapshot: ProvisioningSnapshot): RouteOutcome[] {
+/** The verified GATE-2 context bound to a provider context by `runGate3` (consistent or not). */
+const bound = new WeakMap<Phase1Context, { readonly context: Gate3EvidenceContext; readonly consistent: boolean }>();
+
+/** Bind the contract-verified context before the route-dependent providers run (evaluator.ts). */
+export function bindVerifiedGate3(ctx: Phase1Context, context: Gate3EvidenceContext, consistent: boolean): void {
+  bound.set(ctx, { context, consistent });
+}
+
+/** The summary rows the bound verified context admitted as exercised (probe leg passes under the snapshot). */
+function verifiedRoutes(ctx: Phase1Context, snapshot: ProvisioningSnapshot, context: Gate3EvidenceContext): RouteOutcome[] {
   if (!ctx.gate2) return [];
   return PHASE1_DRIVER_IDS.flatMap((driver) => ctx.gate2!.drivers[driver]?.routes ?? []).filter((route) => {
-    if (route.outcome !== "exercised") return false;
+    const verified = context.exercised.get(route.probeId);
+    if (route.outcome !== "exercised" || !verified || verified.driver !== route.driver || verified.route !== route.route ||
+        verified.digest !== route.digest) return false;
     try {
       return probeLegOf(route, snapshot, true).outcome === "pass";
     } catch {
@@ -66,32 +89,38 @@ function exercisedRoutes(ctx: Phase1Context, snapshot: ProvisioningSnapshot): Ro
   });
 }
 
-/** Build the plan from the context (no route is invented: an absent summary selects nothing). */
+/** Build the plan (no route is invented: without a bound, consistent verified context nothing is selected). */
 export function gate3Plan(ctx: Phase1Context): Gate3Plan {
   const snapshot = provisioningSnapshotOf(ctx.provisioning, ctx.declaration);
-  const all = exercisedRoutes(ctx, snapshot);
-  const context = gate3EvidenceContextOf({ revision: ctx.revision, declaration: snapshot.declaration, routes: all });
+  const binding = bound.get(ctx);
+  const verified = binding?.consistent === true;
+  const context = verified ? binding.context : gate3EvidenceContextOf({ revision: ctx.revision, declaration: snapshot.declaration, routes: [] });
+  const all = verified ? verifiedRoutes(ctx, snapshot, context) : [];
   const harnessOf = (r: RouteOutcome) => pinKeyOf(r.driver, r.route);
   const declared = all.filter((r) => { const h = harnessOf(r); return h !== undefined && snapshot.declaration.harnesses.includes(h); })
     .sort((a, b) => Number(b.primary) - Number(a.primary));
+  // A harness-dependent leg is selected only on routes whose harness worker itself performed
+  // the denials in a witnessed harness turn (round 10); probe-program routes stay weaker.
+  const strong = declared.filter((r) => context.exercised.get(r.probeId)?.harnessWorkerDenials === true);
   let writerPair: Gate3Plan["writerPair"];
-  for (const first of declared) {
-    const second = declared.find((r) => harnessOf(r) !== harnessOf(first));
+  for (const first of strong) {
+    const second = strong.find((r) => harnessOf(r) !== harnessOf(first));
     if (second) { writerPair = [first, second]; break; }
   }
   let crossModelPair: CrossModelPair | undefined;
-  const family = (r: RouteOutcome) => ctx.modelFamilies?.familyOfObservedModel(r.subject.model);
-  for (const producer of declared) {
+  // The family of a route is the VERIFIED context's trusted resolution (the runner's resolver).
+  const family = (r: RouteOutcome) => context.exercised.get(r.probeId)?.family;
+  for (const producer of strong) {
     const producerFamily = family(producer);
     if (!producerFamily) continue;
-    const reviewer = declared.find((r) => { const f = family(r); return f !== undefined && f !== producerFamily; });
+    const reviewer = strong.find((r) => { const f = family(r); return f !== undefined && f !== producerFamily; });
     if (reviewer) { crossModelPair = { producer, reviewer, producerFamily, reviewerFamily: family(reviewer)! }; break; }
   }
   return {
-    snapshot, context, exercised: declared,
+    snapshot, context, verified, exercised: declared,
     ...(writerPair ? { writerPair } : {}),
     ...(crossModelPair ? { crossModelPair } : {}),
-    ...(declared[0] ? { confinedRoute: declared[0] } : {}),
+    ...(strong[0] ? { confinedRoute: strong[0] } : {}),
   };
 }
 
@@ -114,6 +143,8 @@ export function gate3LegPrerequisites(leg: PlannedLeg, plan: Gate3Plan): Provisi
     if (missing.has("operator.harness-provisioning")) ids.push("operator.harness-provisioning");
     if ((CROSS_MODEL_LEGS as readonly string[]).includes(leg) && plan.snapshot.declaration.harnesses.includes("opencode") &&
         missing.has("route.opencode-free-model.reachable")) ids.push("route.opencode-free-model.reachable");
+    // Derived from the verified selection only (never declared, never detected).
+    if (plan.verified && (plan.exercised.length > 0 || ids.length === 0)) ids.push(...gate3SelectionPrerequisites(leg, plan.context));
   }
   return canonicalPrerequisites(ids).filter((id) => gate3PrerequisiteAdmissible(leg, id, plan.context));
 }
