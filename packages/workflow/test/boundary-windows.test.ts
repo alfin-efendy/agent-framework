@@ -22,7 +22,8 @@ import {
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  bindLauncherCrossRunObservations, installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController,
+  bindLauncherCrossRunObservations, controlObservationOfHarnessTurn, installConfinedChildCreator, launcherIssuanceOf, NON_WINDOWS_BACKEND_PREREQUISITE,
+  OsBoundaryLauncher, probeRunController,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
 import {
@@ -35,6 +36,7 @@ import { createWorkerProfile } from "../src/boundary/worker-profile.ts";
 import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
 import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
 import { routeExercises } from "../src/boundary/route-exercise.ts";
+import { registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
@@ -683,11 +685,16 @@ describe("the cross-run receivers act AS the issued worker principal", () => {
 // EFFECTIVE grant, the actual operation is bound through the receiver, the trusted
 // observation and the receipt, and optional targets / the explicit opt-in are checked.
 describe("the cross-run and bootstrap own controls follow each worker's EFFECTIVE grant", () => {
-  async function pair(r: Rig, tags: readonly [string, string], grants: readonly [Grant, Grant], readPeerCheckout = true) {
+  async function pair(r: Rig, tags: readonly [string, string], grants: readonly [Grant, Grant], readPeerCheckout = true,
+    storeAt: "registry-entry" | "unrelated-file" = "registry-entry") {
     const challenge = evidenceDigest({ attempt: tags.join("+"), RUN });
-    const outcomes = await Promise.all(tags.map((tag, i) => r.launcher.establish({ ...request(r, tag, grants[i]), challenge })));
+    // Round 11: the run store is anchored at the daemon scope's run registry (here the rig root).
+    const outcomes = await Promise.all(tags.map((tag, i) => r.launcher.establish({ ...request(r, tag, grants[i]), challenge, runRegistryWorkRoot: r.root })));
     const [a, b] = outcomes.map((o) => { if (!o.established) throw new Error(`establish failed (${o.state}): ${o.reason}`); return o; }) as [EstablishedConfinement, EstablishedConfinement];
-    const store = (run: string) => { const file = path.join(r.root, "runs", run + ".journal"); writeFileSync(file, run); return file; };
+    // Each run's own registry entry (both receivers bind the EXACT peer entry); the negative
+    // control uses an unrelated file under the work root instead.
+    const storeOf = (run: string) => storeAt === "registry-entry" ? runRegistryEntryPath(r.root, run) : path.join(r.root, "runs", run + ".journal");
+    const store = (run: string) => { const file = storeOf(run); mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, run); return file; };
     const runA = a.spawn.assignment.runId, runB = b.spawn.assignment.runId;
     const owners = new Map([[a.spawn.account, runA], [b.spawn.account, runB]]);
     const control = { async control(principal: { account: string; sid: string }, op: "status" | "result" | "stop", runId: string) {
@@ -698,7 +705,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
       await r.runner.crossRunWorker({ establishment: a, ownRunId: runA, peerRunId: runB, ownFile: fileOf(a), peerFile: fileOf(b),
         runStorePath: store(runB), ownRunStore: store(runA), control, readPeerCheckout }),
       await r.runner.crossRunWorker({ establishment: b, ownRunId: runB, peerRunId: runA, ownFile: fileOf(b), peerFile: fileOf(a),
-        runStorePath: path.join(r.root, "runs", runA + ".journal"), ownRunStore: path.join(r.root, "runs", runB + ".journal"), control, readPeerCheckout }),
+        runStorePath: storeOf(runA), ownRunStore: storeOf(runB), control, readPeerCheckout }),
     ] as const;
     const entries = await probeCrossRunControlDenial(workers[0], workers[1]);
     const observations = [workers[0].observation(), workers[1].observation()] as const;
@@ -729,7 +736,7 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
       { value: b.spawn.assignment.runId }) };
     expect(() => bindLauncherCrossRunObservations([a, b], [entries[0]!, relabelledSeal], observations)).toThrow("not derived");
     const binding = bindLauncherCrossRunObservations([a, b], entries, observations);
-    const runStore = path.relative(resolveWorkRoot().workRoot, path.join(r.root, "runs")).split(path.sep).join("/");
+    const runStore = path.relative(resolveWorkRoot().workRoot, registryRoot(r.root)).split(path.sep).join("/");
     expect(binding.receiptBodies?.runStore).toBe(runStore);
     expect(launcherIssuanceOf(a)!.issuance.crossRun).toEqual(binding);
     // The sealed bodies are the canonical ones re-derived from these entries: the reader's own
@@ -805,6 +812,14 @@ describe("the cross-run and bootstrap own controls follow each worker's EFFECTIV
     expect(binding.readPeerCheckout).toBe(true);
     await Promise.all(workers.map((worker) => worker.close()));
   });
+  test("receivers that read an unrelated store file under the work root never seal (only the exact peer registry entry does)", async () => {
+    const r = rig();
+    const { a, b, workers, entries, observations } = await pair(r, ["r11-left", "r11-right"], [workspaceWriteGrant(), readOnlyGrant()], true, "unrelated-file");
+    expect(crossRunEntriesError(entries, observations)).toBeUndefined(); // the replies themselves are consistent
+    expect(() => bindLauncherCrossRunObservations([a, b], entries, observations)).toThrow("assigned peer run-store entry");
+    await Promise.all(workers.map((worker) => worker.close()));
+  });
+
   test("a substituted observer authority on one worker's receipts is refused by the launcher seal", async () => {
     const r = rig();
     const run = r.runner.runConfinedBootstrap.bind(r.runner);
@@ -912,6 +927,22 @@ describe("the observer drives the process-exit and http channels and records the
       const notLoopback = await remote.launcher.establish(request(remote, "http-remote", workspaceWriteGrant(), "opencode-http", "opencode"));
       expect(notLoopback).toMatchObject({ established: false, state: "failed" });
     } finally { server.stop(true); }
+  });
+
+  test("the probe-program record seals under the strict launcher path, and the turn-aware derivation agrees with its controls", async () => {
+    const r = rig();
+    const outcome = await r.launcher.establish(request(r, "strict-path"));
+    if (!outcome.established) throw new Error(outcome.reason);
+    // The launcher's strict verification and harness-stage binding accepted the runner's own record.
+    expect(() => verifyTrustedBootstrapObservation(outcome.receipts, outcome.spawn)).not.toThrow();
+    expect(outcome.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
+    // A turn-shaped variant of the same observation derives exactly the same controls through
+    // the exported turn-aware derivation (the controls never depend on the performer label).
+    const trusted = outcome.receipts.trusted!;
+    const { limitation: _limitation, ...exercise } = trusted.stages.harness.harness!;
+    const turn = { ...trusted, stages: { ...trusted.stages, harness: { ...trusted.stages.harness,
+      harness: { ...exercise, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const, denialProcessId: exercise.pid } } } };
+    expect(controlObservationOfHarnessTurn(turn as never, outcome.spawn)).toEqual(controlObservationOfTrusted(trusted, outcome.spawn));
   });
 
   test("a harness-worker relabel never passes the real launcher without a verified harness turn (the record stays probe-program)", async () => {
