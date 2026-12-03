@@ -24,16 +24,39 @@
 //
 // The containment rule is also enforced at the executor/worktree boundary (spec
 // section 9.6), because a host hook can fail open; both denials are required.
+//
+// The consultation record. When `AFW_HOOK_CONSULTATION_FILE` names an EXISTING
+// regular file, every decision also appends ONE line to it, after the decision is
+// made and before it is handed back:
+//   {"handler":"deny-outside-worktree","decision":"deny"|"allow","target":"<the first
+//    affected path as the tool call gave it, or "" when it names none>","paths":[<the
+//    resolved paths judged>]}
+// It is appended with one write call (concurrent hook processes never interleave
+// within a line) and capped at 4096 bytes: a longer list keeps the target, keeps the
+// leading paths that fit and adds `"truncated":true` (a target too long by itself is
+// cut under the same marker). The file is never created or truncated; a missing
+// file, a directory, a link or any failure is ignored silently, so the decision,
+// every byte of output and the exit status are the same with the variable unset, set
+// to a usable file or set to an unusable path. The variable is read at decision time
+// only and never echoed.
 
 // afw-shared-hook:start
 import { resolve, isAbsolute, dirname, basename } from "node:path";
 import { realpathSync, existsSync } from "node:fs";
+// The consultation record's file access, under a name no embedding module uses.
+import * as consultationFs from "node:fs";
 
 /** The marker a host records so a fixture can assert the hook fired once. */
 const HOOK_MARKER = "afw:hook:deny-outside-worktree";
 
 /** The stable handler id (matches hooks.afw.yaml). */
 const HANDLER_ID = "deny-outside-worktree";
+
+/** The variable naming an existing regular file each decision is recorded to. */
+const CONSULTATION_ENV_KEY = "AFW_HOOK_CONSULTATION_FILE";
+
+/** The cap on one consultation line, in UTF-8 bytes including its newline. */
+const CONSULTATION_LINE_MAX = 4096;
 
 // Only a TRUSTED active worktree is accepted. The plugin install root
 // (AFW_PLUGIN_ROOT) is deliberately NOT consulted: where a plugin is installed is
@@ -203,12 +226,11 @@ function isWriteEvent(event) {
 }
 
 /**
- * Decide whether to allow the tool call. A write is denied when the trusted
- * worktree cannot be determined, when no affected path can be extracted, or when
- * ANY affected path resolves outside the worktree; everything else is allowed.
- * @returns {{ decision: "allow"|"deny", reason: string, marker: string, handler: string, worktree: string, paths?: string[], resolvedPath?: string }}
+ * Judge the tool call: the decision, and the resolved paths that were judged (none
+ * when the call is not a write, the worktree is unknown or no path was named).
+ * @returns {{ result: { decision: "allow"|"deny", reason: string, marker: string, handler: string, worktree: string, paths?: string[], resolvedPath?: string }, judged: string[] }}
  */
-function afwEvaluateHook(event, env) {
+function judgeEvent(event, env) {
   const worktreeRaw = resolveWorktree(event, env);
   const base = {
     marker: HOOK_MARKER,
@@ -216,14 +238,14 @@ function afwEvaluateHook(event, env) {
     worktree: worktreeRaw ? physicalPath(worktreeRaw) : "",
   };
   if (!isWriteEvent(event)) {
-    return { ...base, decision: "allow", reason: "not a write; no worktree constraint applies" };
+    return { result: { ...base, decision: "allow", reason: "not a write; no worktree constraint applies" }, judged: [] };
   }
   if (!worktreeRaw) {
-    return { ...base, decision: "deny", reason: "the trusted active worktree root could not be determined" };
+    return { result: { ...base, decision: "deny", reason: "the trusted active worktree root could not be determined" }, judged: [] };
   }
   const targets = collectWritePaths(event);
   if (targets.length === 0) {
-    return { ...base, decision: "deny", reason: "write with no resolvable target path" };
+    return { result: { ...base, decision: "deny", reason: "write with no resolvable target path" }, judged: [] };
   }
   const escaping = [];
   const resolvedAll = [];
@@ -235,19 +257,119 @@ function afwEvaluateHook(event, env) {
   }
   if (escaping.length > 0) {
     return {
-      ...base,
-      decision: "deny",
-      reason: "write resolves outside the active worktree",
-      resolvedPath: escaping[0],
-      paths: escaping,
+      result: {
+        ...base,
+        decision: "deny",
+        reason: "write resolves outside the active worktree",
+        resolvedPath: escaping[0],
+        paths: escaping,
+      },
+      judged: resolvedAll,
     };
   }
   return {
-    ...base,
-    decision: "allow",
-    reason: "every affected path is inside the active worktree",
-    paths: resolvedAll,
+    result: {
+      ...base,
+      decision: "allow",
+      reason: "every affected path is inside the active worktree",
+      paths: resolvedAll,
+    },
+    judged: resolvedAll,
   };
+}
+
+/**
+ * Decide whether to allow the tool call. A write is denied when the trusted
+ * worktree cannot be determined, when no affected path can be extracted, or when
+ * ANY affected path resolves outside the worktree; everything else is allowed. The
+ * decision is recorded (when a consultation file is named) before it is returned.
+ * @returns {{ decision: "allow"|"deny", reason: string, marker: string, handler: string, worktree: string, paths?: string[], resolvedPath?: string }}
+ */
+function afwEvaluateHook(event, env) {
+  const { result, judged } = judgeEvent(event, env);
+  recordConsultation(env, event, result.decision, judged);
+  return result;
+}
+
+/** The UTF-8 length of `text` (an upper bound where no encoder is available). */
+function utf8Length(text) {
+  return typeof TextEncoder === "function" ? new TextEncoder().encode(text).length : text.length * 3;
+}
+
+/**
+ * The one consultation line for a decision, at most `CONSULTATION_LINE_MAX` bytes. A
+ * line that would be longer keeps the target and the leading paths that fit, and says
+ * so with `truncated: true`; a target too long by itself is cut under the same marker.
+ * The line is always one whole JSON object and its newline.
+ */
+function consultationLine(decision, target, paths) {
+  const line = (record) => JSON.stringify(record) + "\n";
+  const fits = (text) => utf8Length(text) <= CONSULTATION_LINE_MAX;
+  const full = line({ handler: HANDLER_ID, decision, target, paths });
+  if (fits(full)) return full;
+  const kept = [];
+  for (const path of paths) {
+    if (!fits(line({ handler: HANDLER_ID, decision, target, paths: [...kept, path], truncated: true }))) break;
+    kept.push(path);
+  }
+  const listCut = line({ handler: HANDLER_ID, decision, target, paths: kept, truncated: true });
+  if (fits(listCut)) return listCut;
+  const chars = Array.from(target);
+  let low = 0;
+  let high = chars.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(line({ handler: HANDLER_ID, decision, target: chars.slice(0, middle).join(""), paths: [], truncated: true }))) low = middle;
+    else high = middle - 1;
+  }
+  return line({ handler: HANDLER_ID, decision, target: chars.slice(0, low).join(""), paths: [], truncated: true });
+}
+
+/**
+ * Append the decision's consultation line when `AFW_HOOK_CONSULTATION_FILE` (read
+ * now, never echoed) names an EXISTING regular file: opened for append without
+ * create or truncate, checked to be the very regular file that was looked at, and
+ * written with ONE write call. A missing file, a directory, a link or any failure is
+ * ignored silently: nothing here can change the decision or the hook's output.
+ * `fsApi` is the file module (replaceable only by a test).
+ */
+function recordConsultation(env, event, decision, judged, fsApi) {
+  const files = fsApi || consultationFs;
+  try {
+    const file = hookEnv(env)[CONSULTATION_ENV_KEY];
+    if (typeof file !== "string" || file.length === 0) return;
+    const named = collectWritePaths(event);
+    const text = consultationLine(decision, named.length > 0 ? named[0] : "", judged);
+    let looked;
+    try {
+      looked = files.lstatSync(file);
+    } catch {
+      return;
+    }
+    // A link (lstat does not follow one), a directory or a device is never written.
+    if (!looked.isFile()) return;
+    const c = files.constants;
+    let fd;
+    try {
+      fd = files.openSync(file, c.O_WRONLY | c.O_APPEND | (c.O_NOFOLLOW || 0));
+    } catch {
+      return;
+    }
+    try {
+      const opened = files.fstatSync(fd);
+      // The very file looked at, not one swapped in between the two looks.
+      if (!opened.isFile() || opened.dev !== looked.dev || opened.ino !== looked.ino) return;
+      files.writeSync(fd, text);
+    } finally {
+      try {
+        files.closeSync(fd);
+      } catch {
+        // Ignored: the line is written or it is not.
+      }
+    }
+  } catch {
+    // Ignored: the record never changes the decision or the output.
+  }
 }
 // afw-shared-hook:end
 
@@ -259,11 +381,15 @@ import { fileURLToPath } from "node:url";
 export {
   HOOK_MARKER,
   HANDLER_ID,
+  CONSULTATION_ENV_KEY,
+  CONSULTATION_LINE_MAX,
   isInside,
   physicalPath,
   resolveWorktree,
   isWriteEvent,
   collectWritePaths,
+  consultationLine,
+  recordConsultation,
 };
 
 /** The one shared implementation, exported under the name the conformance test uses. */
@@ -298,6 +424,8 @@ async function main() {
   // 1 s self-exit fallback: if stdin never closes, emit a default deny (a write
   // whose worktree cannot be confirmed must not be allowed by default).
   const fallback = setTimeout(() => {
+    // This deny is a decision too: it is recorded like every other one.
+    recordConsultation(undefined, {}, "deny", []);
     emit({
       marker: HOOK_MARKER,
       handler: HANDLER_ID,
