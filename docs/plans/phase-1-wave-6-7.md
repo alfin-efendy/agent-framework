@@ -507,6 +507,182 @@ this section and a later section follows this section and raises the conflict.
    allow-list over the worker's possible groups, refuses unknown entry types, requires canonical order and
    the inherited root deny, and checks the descriptor owner; and the production observer still ran git
    after issuance at the round-16 revision, which W6-OSB-B's own round-16 delivery had already removed.
+   Contract rounds 17 and 18 (committed together) made the launcher's permission cross-check an allow-list:
+   on the registry root a protected descriptor whose only allows are the administrative entries (SYSTEM,
+   Administrators and the supervisor's own account) plus the workers' explicit inheritable deny-alls; on the
+   owner directory exactly one explicit read-execute allow for the worker's own account; on a sampled peer
+   directory exactly one read-only grant for the peer owner's durably issued account, looked up in the
+   launcher's own issuance store by run path and native directory identity; unknown, conditional and
+   callback entry types refuse; canonical order and the inherited root deny are required; the descriptor
+   owner is checked. Round 17 alone had left the contract's own shared-registry seals refused (each worker's
+   grant looked like an unlisted allow on the other worker's sampled peer directory); the orchestrator took
+   the peer-directory decision and round 18 implemented it. Every consumer rig had created its scratch
+   registries under roots that inherit the drive's allows, so each rig now provisions a protected scratch
+   root exactly as the operator must (W6-OSB-B, W6-WIRE-C, W6-PROBE, W6-X), and W6-OSB-B added the
+   provisioning item `os.run-registry-protected` with a native fail-closed detector and remediation text.
+   The Anthropic cross-check of rounds 17–18 returned needs-rework on one liveness major — the peer rule
+   refused denial-only directories (released workers, refused attempts, daemon runs without a confined
+   worker), so one such directory blocked every later issuance in its registry; fail-closed, no access
+   consequence — with two minors (the issuance store's writability unchecked and an unresolvable account
+   skipping the user check; the root's protection bit never required); its 570-case sweep found no accepted
+   layout the operating system grants. The OpenAI re-review of the same revision (the first of that family
+   to complete since round 9) found the same two issues and noted the process-local lock. Round 19 gave the
+   GATE-3 unit the launcher's durable control observation (written create-once before the issuance is
+   published; a digest-verified reader) and deferred the issuance index with its design (a per-key hint
+   cannot certify completeness; a protected backfill with a writer cutover or a durable census is the
+   recommended shape; a dedicated round after Round C). Round 20 closed both lists: every census directory is
+   classified — a denial-only directory is inert and accepted with or without a record, a grant requires a
+   durable issuance with a matching directory identity, a live lease and an owner that resolves to a specific
+   user; the registry root must be protected; a create-once cross-process lock under the protected registry
+   is held through publication; the issuance store is verified natively (protection and ownership, the opened
+   record file); role-specific refusal reasons; the owner entry's descriptor read from its no-follow handle;
+   `gate3SelectionPrerequisites` derives `probe.harness-turn` below each leg's threshold including zero
+   exercised routes, so the seven harness-dependent GATE-3 rows on an unprovisioned runner now name the missing
+   harness turn (the Round-C review finding W67C-005); `os.run-registry-protected` joined the vocabulary. The
+   generated install roots were regenerated through the public build (the gate-report schema changed), and the
+   consumers adapted once more: every recorded principal must now resolve to a real account, which the
+   offline rigs satisfy through the injectable Windows API layer or with disabled built-in local accounts
+   used only for lookups and deny entries; scratch stores and registries are protected before the launcher
+   takes its lock. The Anthropic cross-check of round 20 confirmed every closure (12 census negatives at all
+   four points, 8 store layouts, two-process serialization, the harness-turn rows, 80 new negatives, the
+   570-case sweep) and returned needs-rework on one integration major: the production paths created each
+   daemon scope's registry root with a plain directory creation before establishing, so under the new rule
+   every production establishment would be refused as unprotected on any runner while provisioning reported
+   the runner ready — the contract exports no trusted creator for a scope root, and the rehearsal had hidden
+   the gap by protecting its own roots first; with minors on the lock waiter treating a live lock as stale
+   after twenty seconds, seals and dispatch taking no lock, an inert directory's record being validated
+   before its classification, the store's provisioning id missing from the vocabulary, and this plan's §2
+   runner-item list. The OpenAI re-review of round 20 was stopped twice by that provider's classifier on the
+   unchanged neutral brief (one verbatim retry, no rewording), so round 20's independent verdict is the
+   Anthropic one. Contract round 21 takes all of it: the exported trusted scope-root creator (the supervisor's
+   run registry and the probe session, and the integration's scope and scene registries, create their roots
+   through it), `os.issuance-store-protected` in the vocabulary (W6-OSB-B's detector, now also checking the
+   descriptor owner, joins the report), an additive creator seam through which the launcher reads the worker
+   token's groups, privileges, integrity level and account natively before the child resumes (hook-only token
+   facts are marked as such and never counted as native), account resolution through the Windows API
+   instance the launcher was composed with (fixed at construction; native by default), a live-versus-stale
+   lock distinction, the registry lock taken for seals and dispatch, classification by layout before any
+   record read, an explicit budget for the two-process test, and the handle observation under worker-leases.
+   The Anthropic cross-check of round 21 returned needs-rework on one major — the trusted creator was not
+   used end to end: the contract's own run registry and the supervisor's constructor still created registry
+   roots by plain directory creation, which the creator then refused — with two minors (an unopenable stale
+   lock reported as a live holder; native token facts recorded but never judged against a policy). The OpenAI
+   re-review of round 21 completed and added that a denial-only directory was treated as inert even while its
+   issuance was still live, that the probe session and the OS-control setup still created scope registries
+   plainly, that the shipped Windows boundary did not hand the launcher its composed API instance, and this
+   plan's runner-item lists. Round 22 answered them: a denial-only directory consults only the launcher-held
+   lease keyed by the directory's native identity (a live lease refuses at issuance, both seals and sibling
+   dispatch; no lease is inert without a record read or an account lookup), with grant revocation and lease
+   retirement under the census lock; the run registry creates a missing root only through the trusted
+   creator; a lock is busy only on kernel sharing evidence plus a live holder of the expected executable and
+   start time, and anything else is stale at once and left in place; and an exported worker-token policy
+   (account, groups, a forbidden-privilege table, integrity level, logon type) is evaluated at both bootstrap
+   stages, at dispatch, by both OS-only legs and by finalize. The Anthropic cross-check of round 22 returned
+   **sound** with two minors (the release had lost liveness under the census lock; the policy judged only
+   enabled groups against a fixed list); the OpenAI re-review found that a creator without native token
+   inspection still established and dispatched a worker before the later checks refused its record, that a
+   queued dispatch could still start a child after a release had been requested, and that a recursive
+   directory creation could recreate a vanished registry root (fixed in the supervisor: run directories are
+   created non-recursively inside an existing root). Round 23 made the native before-resume token inspection
+   mandatory for every Windows-branch establishment and dispatch on any host, made a requested release cancel
+   its issuance before any child starts and return an awaitable released / started / pending / unknown result
+   (a breaking shape every caller adopted), turned the group rule into an allow-list with the Batch logon type
+   required, and added the shapes the instrument seams were waiting for: a probe confirmation bound by the
+   launcher to the exact live dispatch, route, setting and output source; a refusal ledger inside the worker
+   broker readable only by the supervisor's observer; a superseded-attempt credential that can be classified
+   but never invoke a tool; a supervisor-only listing of a worker job's live processes; and an `observedBy`
+   structure that lets an honest weaker observation be told from an absent instrument. The Anthropic
+   cross-check of round 23 returned **sound** with three minors; the OpenAI re-review could not be obtained
+   (that provider's content filter stopped it twice on the unchanged neutral brief; one verbatim retry, no
+   rewording), so round 23's independent verdict is the Anthropic one. Round 24 bound the launcher's issuance
+   accessor, its durable reads and the probe confirmation to the issuing launcher instance and its own work
+   root, made the confirmation a branded capability, required exactly one logon-session SID, added a trusted
+   record of broker-admitted tool calls so that a tool row declares its source (harness-listed, or
+   broker-admitted with an attempt-bound receipt and a count the launcher sealed) for the transports whose
+   protocol reports no listing, and let the creator's release be awaited. The OpenAI re-review of round 24
+   completed and found no contract defect (its findings were this plan's two item lists, since corrected, the
+   install-root drift and two runner-dependent native fixtures); the Anthropic cross-check of round 24, which
+   also examined every consumer's round-23 adoption, found the contract sound and returned needs-rework on one
+   major in the Windows boundary — the job listing treated a process it could not open as exited, so a worker
+   that denied the supervisor access to its own process disappeared from the listing and the job read as
+   empty — with minors in the contract (the tool-record seal read its broker from a replaceable field) and in
+   four consumers (a probe broker that authenticated by an object's shape; a release pending at attempt close
+   never retried; a weaker observation citing another dimension's receipt; fabricated refusal observers
+   accepted; a stale, unpinned not-live list; no deadline on the OS-only legs' release). Round 25 bound the
+   seal to the broker the launcher captured at lease claim and to the issued worker, run, step and attempt,
+   exported the observer-provenance check, tied `observedBy` to receipts of its own dimension and bounded the
+   awaited creator release with a typed pending result; the consumers closed their share — the listing fails
+   closed and is reconciled with the job's own accounting, the creator's release is asynchronous and bounded
+   and no identity returns to the pool while a cleanup is pending or failed, the OS executor probe answers
+   only for its own launcher instance, a probe broker authenticates by credential, held releases are kept and
+   retried, an observer is trusted only when the worker's own broker vouches for it, and the integration's
+   not-yet-live list is a constant the runbook is tested against.
+   The instrument-sources unit (W67-INSTR) was reviewed by both families on its own: each returned
+   needs-rework with two blockers (receipts derived from values the adapter's wire record did not show; a
+   refusal trial that counted any preflight code and a fallback trial that never touched the route) and
+   majors in resume, usage, link handling and tool listings; its fix round takes every receipt from what the
+   adapter recorded as delivered, requires both sides of a refusal or fallback trial, emits the `observedBy`
+   structure and derives a paid instrument's consent requirement from the route. W6-PROBE's rule then
+   recognises a weaker observation only by that structure — proven against the real production set — and a
+   route stopped only on valid prerequisites is unavailable with exactly those canonical items, never failed.
+   Round C itself landed in the same period. The integration unit composed one real Windows boundary into
+   the probe-scoped daemon and both gate assemblers, the trusted registry into the acceptance runner,
+   `scripts/gate.ts` with `--phase 1` and `--finalize`, the CLI daemon branch with the production options,
+   the operator model table, the in-repo producer attestation and the gate runbook, and found and fixed a
+   silent exit (the gate returned 0 with no report when its event loop drained mid GATE-1). Both families
+   reviewed it: the OpenAI review found a blocker (the production dimension instruments, the free-model and
+   harness-provisioning detectors and the generic peer input were absent — implementation, not provisioning)
+   and majors (a composition minted for a stale revision accepted by the directly imported assemblers; a
+   mutable cached snapshot; the missing race child and control seams; the harness-turn rows; the conformance
+   budgets), the Anthropic review the same two majors plus the hosted-CI allow-list, hard-wired detectors,
+   runbook inaccuracies, a stack trace with absolute paths on a structural refusal and no test of the
+   committed attestation. The follow-ups answered them: minting only through the registry bound to the clean
+   HEAD with deep-frozen trusted data; the complete fifteen-instrument set with two real detectors and the
+   operator's generic peer file, a missing source failing the route rather than reporting it unobserved
+   (W6-PROBE's evaluator refuses an exercised route with an unobserved instrumented dimension and binds every
+   observation to its route); the run-control channel, the git-admin seal, the production race child and the
+   control observation composed; a static import-graph check over the Phase-1 paths with the rehearsal
+   boundary at one module (W6-X moved the shared scene and git helpers out of the rehearsal directory); the
+   hosted-CI allow-list restored; physical scenes containment; one-line refusals; a hosted test of the
+   committed attestation (the workflow checks out the full history for it); `ci:tier1` narrowed to the
+   offline suites with a runner-bound `ci:loader`; the loader's report path redacted; the conformance row and
+   sweep budgets raised to three times the measured durations. W6-WIRE-C delivered the supervisor-side run
+   control for probe runs and for an OS control attempt's two runs (owner-only status, result and stop by
+   the launcher-issued principal, never writing the sealed entry) and exported the supervisor grant; W6-OSB-B
+   exposed the git-admin seal on the Windows boundary, derived its observer authority from that grant,
+   reports non-plain access entries from the native reader and detects the protected run registry and
+   issuance store; W6-X made the race child a branded seam (the rehearsal child can never count as
+   production) and gave `narrowed-grant-os-denial` a live control bound to the launcher's issuance and
+   observation; the fifteen trusted measurement sources behind the instruments are a unit of their own
+   (W67-INSTR), since every runtime owner of those facts had closed. Two runner facts surfaced on the
+   designated runner: its run registry is already protected, and its issuance store is not — every real
+   issuance there refuses until the operator protects it, which the runbook now documents as the operator
+   step the new provisioning item names; the orchestrator's stagings therefore run issuance-exercising
+   suites under a fresh work root the launcher creates protected.
+   Two more runner facts shaped the later verification: listening on an ephemeral loopback port fails
+   transiently on that runner under load, so the broker listener retries a bounded number of times and then
+   raises a named error; and the composition-bound self-tests skip in a tree with uncommitted changes, so each
+   unit's staging commits the change inside its own scratch worktree before running them.
+   The integrated review closed the round's verification. The Anthropic review of the whole tree at the
+   regenerated HEAD found parity with hosted CI on both hosts (the static tier, the offline tier at the default
+   budget, the loader, the five acceptance self-tests, GATE-1, no install-root drift), found every finding of
+   its round-24 cross-check closed or narrowed, and returned needs-rework on one major: no production path
+   produces harness-worker denials — the Windows composition supplies no harness-turn verifier, the boundary's
+   route exercises stop at the protocol handshake and the diagnostic, and the bootstrap observer never produces
+   the launcher's typed harness-turn record — so the derived item `probe.harness-turn` cannot be met and the
+   seven harness-dependent GATE-3 legs cannot pass on any runner, provisioned or not; the gap was stated
+   nowhere an operator reads. It is now stated (the integration's not-yet-live list, the gate runbook, §6
+   below) and assigned: a dedicated round builds the harness-turn exercise, the observer's record and the
+   verifier in the Windows confinement unit, registers the exercise per route in GATE-2 and composes it in the
+   integration. Nine minors went to their owners: the detached proof reporting a missing observation as bearer
+   material under load; one receipt serving two dimensions; a broker field replaceable at run time; a fresh
+   operation worker's held release neither retried nor reported; a supervisor-held live credential whose calls
+   were sealed as the worker's; an unfrozen launcher instance in the composition; the principal returned to the
+   pool on the permission hook's own report; and two tests left on the default budget. The OpenAI integrated
+   re-review could not be obtained — the third time that provider's content filter stopped a re-review on an
+   unchanged neutral brief, after rounds 20 and 23 (one verbatim retry each, no rewording) — so the round's
+   independent verdict is the Anthropic one, and the last completed OpenAI review of the contract is its
+   re-review of round 24.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
@@ -1098,6 +1274,17 @@ never 0. The two OS-only legs, `git-admin-denied` and `cross-run-denials`, are h
 and need no route. Withholding the
 confinement-dependent legs follows spec §15 exactly. A missing implementation, failed denial or
 mismatched receipt on a provisioned runner fails the gate.
+
+**Open deliverable (recorded after the integrated Round-C review).** At the Round-C HEAD no production
+path produces the stronger executionBoundary value: the boundary's route exercises are the protocol
+handshake and the diagnostic, the bootstrap observer never produces the launcher's typed harness-turn
+record, and the Windows composition supplies no harness-turn verifier. `probe.harness-turn` therefore
+cannot be met on any runner, provisioned or not, and the seven confinement-dependent legs above cannot
+pass until the harness-turn exercise lands — the exercise, the observer's record and the verifier in
+W6-OSB, its registration per route in W6-PROBE, its composition in W67-INT. Until then their
+`unsupported` row is the stated condition of a missing implementation, named by the integration's
+not-yet-live list and the gate runbook; the rule of §1.1 that a missing implementation never surfaces
+as a provisioning item is restored only when that deliverable lands.
 
 ---
 
