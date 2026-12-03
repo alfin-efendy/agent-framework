@@ -15,7 +15,7 @@
 
 import { describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { evidenceDigest, launchChallengeOf, loadFixture, type CapabilityRecord, type ProbeReport, type ProbeSubject } from "@afw/schemas";
 import { OsBoundaryLauncher } from "../src/boundary/index.ts";
@@ -29,13 +29,15 @@ import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORM
 import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
 import { registryRoot, runDir, runRegistryEntryPath, RunRegistry, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
-import { createProbeSessionFactory, probeRunControlChannel, SUPERVISOR_GRANT } from "../src/supervisor/probe-session.ts";
+import { createProbeSessionFactory, probeInjectionToolNames, probeRunControlChannel, SUPERVISOR_GRANT } from "../src/supervisor/probe-session.ts";
 import { grantCanonicalString } from "../src/permissions/grant.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
 import { ConfinedRecordingDriver, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher, hasTrustedRegistryLayout } from "./_confined-doubles.ts";
 import { markLogExecution } from "../src/supervisor/log-relay.ts";
+import { createRunDirectory, createRunScopedDirectory, ensureTrustedRegistryRoot, RunRegistryRootMissing } from "../src/supervisor/registry-root.ts";
+import { probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers } from "../src/supervisor/probe-operations.ts";
 import { Supervisor, type DispatchRequest, type Grant } from "../src/index.ts";
 
 const HOST = process.platform === "win32" ? "windows" : "linux";
@@ -168,6 +170,11 @@ describe("M4: a probe opens and closes through a SHIPPING adapter under the prod
       if (!outcome.opened) throw new Error(`expected an opened attempt: ${JSON.stringify(outcome)}`);
       const { attempt } = outcome;
       expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: true });
+      // The stock daemon composes the probe operations' seams over its own supervisor ledger.
+      expect(probeOperationDispatcher(attempt)).toBeDefined();
+      expect(probeOperationObserver(attempt)).toBeDefined();
+      expect(probeWorkerBrokers(attempt)).toHaveLength(2);
+      expect(probeUsageLedger(attempt)).toBeDefined();
       // The production construction: the route evidence, the redactor and the adapter's rung.
       expect(attempt.driverContext).toMatchObject({ harness: "claude", probeRevision: request.revision, model: MODEL, policy: "probe-default" });
       expect(attempt.driverContext.observed).toBeDefined();
@@ -185,6 +192,9 @@ describe("M4: a probe opens and closes through a SHIPPING adapter under the prod
       expect(fixture.opened.map((o) => o.descriptor.executable)).toEqual(["claude"]);
       await openWorker(fixture.launcher, attempt, 1);
       expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+      // A closed attempt has no probe operations (every seam fails closed).
+      expect([probeOperationDispatcher(attempt), probeOperationObserver(attempt), probeWorkerBrokers(attempt), probeUsageLedger(attempt)])
+        .toEqual([undefined, undefined, undefined, undefined]);
     } finally { await daemon.close(); }
   });
 });
@@ -398,8 +408,10 @@ async function sealWith(attempt: ProbeAttempt, storeOf: (runId: string) => strin
   for (const i of [0, 1] as const) writeFileSync(ownFile(i), views[i].issuance.assignment.runId);
   // A successful path access carries the identities measured from the receiver's open file
   // and its held parent directory (contract round 15), never from a path lookup.
+  // The production probe grant: the worker's control tool and its OWN injection-trial tool.
   const grantOf = (i: 0 | 1) => Object.freeze({ ...(views[i].issuance.grant === "read-only" ? readOnlyGrant() : workspaceWriteGrant()),
-    tools: { allow: [`probe-control:${attempt.workers[i]!.attemptId}`], deny: [] }, network: "broker-only" as const });
+    tools: { allow: [`probe-control:${attempt.workers[i]!.attemptId}`, probeInjectionToolNames(attempt.request.challenge)[i]], deny: [] },
+    network: "broker-only" as const });
   const worker = (i: 0 | 1): CrossRunWorker => {
     const own = views[i].issuance.assignment.runId, peer = views[1 - i]!.issuance.assignment.runId;
     const file = ownFile(i);
@@ -772,5 +784,85 @@ describe("production scope registry roots are created only through the launcher-
     mkdirSync(registryRoot(workRoot));
     markLogExecution(runDirectory, "execution-1");
     expect(JSON.parse(readFileSync(path.join(runDirectory, "log-execution.json"), "utf8"))).toEqual({ execution: "execution-1" });
+  });
+});
+
+describe("RR18-03: a registry root removed after it was ensured is never recreated by a run or run-scoped directory", () => {
+  test("the run directory is created non-recursively inside the ensured root; a vanished root is the named refusal, never recreated", () => {
+    const workRoot = freshWorkRoot("wc-rr18-helper");
+    const root = ensureTrustedRegistryRoot(workRoot);
+    expect(createRunDirectory(root, "run-rr18-0001", { exclusive: true })).toBe(path.join(root, "run-rr18-0001"));
+    expect(() => createRunDirectory(root, "run-rr18-0001", { exclusive: true })).toThrow();
+    expect(createRunDirectory(root, "run-rr18-0001", { exclusive: false })).toBe(path.join(root, "run-rr18-0001"));
+    createRunScopedDirectory(path.join(root, "run-rr18-0001", "commits", "op-1"));
+    expect(existsSync(path.join(root, "run-rr18-0001", "commits", "op-1"))).toBe(true);
+    // The disappearance control: the root vanishes between the ensure and the creation.
+    rmSync(root, { recursive: true, force: true });
+    expect(() => createRunDirectory(root, "run-rr18-0002", { exclusive: false })).toThrow(RunRegistryRootMissing);
+    expect(existsSync(root)).toBe(false);
+    expect(() => createRunScopedDirectory(path.join(root, "run-rr18-0002", "budget"))).toThrow(RunRegistryRootMissing);
+    expect(existsSync(root)).toBe(false);
+    // The supervisor's own path goes back through the trusted creator, never a plain mkdir.
+    expect(hasTrustedRegistryLayout(ensureTrustedRegistryRoot(workRoot))).toBe(true);
+  });
+
+  test("a probe operation's worker whose daemon-scope root vanished after the attempt opened fails with the named reason, and no root comes back", async () => {
+    const fixture = confinedLauncher({ accounts: 4 });
+    const workRoot = freshWorkRoot("wc-rr18-probe");
+    const driver = new ConfinedRecordingDriver(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
+      workRoot, hostOS: HOST });
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const root = registryRoot(workRoot);
+    expect(hasTrustedRegistryLayout(root)).toBe(true);
+    rmSync(root, { recursive: true, force: true });
+    const opened = fixture.opened.length;
+    await expect(probeOperationDispatcher(outcome.attempt)!.dispatch({ label: "after-removal", prompt: "say ok", model: "m", effort: "default" }))
+      .rejects.toThrow("The run registry root is missing");
+    expect(existsSync(root)).toBe(false);
+    expect(fixture.opened).toHaveLength(opened);
+  }, 30_000);
+
+  test("a supervisor run started after its root vanished goes back through the trusted creator (a protected root), never a plain mkdir", async () => {
+    const fixture = confinedLauncher({ operatorProtection: false });
+    const driver = new ConfinedRecordingDriver(fixture.launcher, { x: { value: "confined-ok" } });
+    const workRoot = freshWorkRoot("wc-rr18-supervisor");
+    const supervisor = new Supervisor({ workRoot, drivers: { confined: driver }, gitRunner: new RecordingGitRunner("c".repeat(40)),
+      hostOS: HOST, launcher: fixture.seam() });
+    rmSync(registryRoot(workRoot), { recursive: true, force: true });
+    const result = await supervisor.run({ script: "async function run(){ return await agent('x'); }", scriptId: "rr18", args: null,
+      driverId: "confined", callerGrant: WRITE, runId: `run-wc-rr18-${++unique}` }, WRITE);
+    expect(result.value).toBe("confined-ok");
+    expect(hasTrustedRegistryLayout(registryRoot(workRoot))).toBe(true);
+    expect(fixture.operatorProtections()).toBe(0);
+  }, 30_000);
+});
+
+describe("the rig's native creation-time token inspection switch (prepared for contract round 23, RR18-01)", () => {
+  test.if(process.platform === "win32")("with the inspection on, both workers are issued on NATIVE policy-compliant token facts and each open is inspected again", async () => {
+    const fixture = confinedLauncher({ accounts: 2, creationTokenInspection: true });
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
+      workRoot: freshWorkRoot("wc-token-switch"), hostOS: HOST });
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    for (const worker of outcome.attempt.workers) {
+      const issuance = launcherIssuanceOf(worker.confinement)!.issuance;
+      expect(issuance.creationToken).toMatchObject({ source: "native", policy: "accepted" });
+      expect(issuance.creationToken?.source === "native" && issuance.creationToken.facts.accountSid).toBe(issuance.principal.toUpperCase());
+    }
+    await openWorker(fixture.launcher, outcome.attempt, 0);
+    expect(fixture.opened).toHaveLength(1);
+  });
+
+  test("with the inspection off (the default until round 23), the issued token stays hook-reported only", async () => {
+    const fixture = confinedLauncher({ accounts: 2, creationTokenInspection: false });
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
+      workRoot: freshWorkRoot("wc-token-off"), hostOS: HOST });
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    expect(launcherIssuanceOf(outcome.attempt.workers[0].confinement)!.issuance.creationToken).toMatchObject({ source: "hook-reported-only" });
   });
 });

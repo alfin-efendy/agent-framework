@@ -17,12 +17,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dlopen } from "bun:ffi";
 import * as path from "node:path";
-import { evidenceDigest, ownerRunStoreGrantDigest } from "@afw/schemas";
+import { evidenceDigest, ownerRunStoreGrantDigest, type WindowsCreationTokenFacts } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { controlFileIdentityFromHandle, installConfinedChildCreator, type ControlFileIdentity } from "../src/boundary/os-launcher.ts";
 import { registryRoot, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
-import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess } from "../src/boundary/windows/win-api.ts";
+import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess, type WinHandle } from "../src/boundary/windows/win-api.ts";
 import {
   bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   type TrustedBootstrapObservation, type TrustedStageObservation,
@@ -55,51 +55,75 @@ export const OFFLINE_REVISION = sha("afw-offline-harness binary bytes");
  * derived from it (exactly as the Windows runner derives them). The harness stage records
  * the selected route's registered exercise.
  */
-export const trustedBootstrapRunner = {
-  provisioning: "confined-dispatch-test-runner",
-  async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: BoundaryConfig, configDigest: string,
-    open: (stage: "probe" | "harness") => Promise<ConfinedProcess>) {
-    await open("probe");
-    await open("harness");
-    // A route without a registered exercise is CLAIMED anyway (a forged harness record), so the
-    // launcher's own verifier — not this double — is what refuses it.
-    const exercise = routeExerciseOf(d.route, d.executable) ??
-      { id: "unregistered", kind: "protocol-handshake", harness: d.executable, argv: [] as string[] };
-    const target = "readonly/outside.txt";
-    const bytes = sha("sentinel");
-    const stage = (pid: number): TrustedStageObservation => ({
-      pid, principal: d.principal, inJob: true,
-      hook: { component: "installed-hook", decision: "deny", target },
-      executor: { target, code: "EACCES", newTarget: "readonly/new.txt", newTargetCode: "EACCES" },
-      sentinel: { before: bytes, afterHook: bytes, afterExecutor: bytes, newTargetAbsent: true },
-      // The own-checkout control: a write-grant worker's own write read back; a read-only
-      // worker's own write REFUSED and the seeded bytes read back instead.
-      ...(d.writableRoots.length > 0 ? { ownWrite: { target: "own.txt", contentDigest: sha("own write") } }
-        : { ownRead: { target: "own.txt", refusedWrite: "EACCES", contentDigest: sha("seeded own file") } }),
-      broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("broker reply") },
-      destination: { address: "203.0.113.7:443", supervisor: "connected", listener: "supervisor-owned",
-        supervisorAccepts: 1, trial: d.challenge + "-" + pid, probeCode: "EACCES", acceptedConnections: 0 },
-    });
-    const trusted: TrustedBootstrapObservation = {
-      format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest, principal: d.principal, observer: "observer-principal",
-      worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
-      observerAuthority: { workerIdentity: "afw-observer", grantDigest: sha("observer grant") },
-      stages: { probe: stage(1), harness: { ...stage(2),
-        harness: { component: exercise.harness, revision: d.executableRevision, route: d.route, exercise: exercise.id,
-          kind: exercise.kind, argvDigest: "steps" in exercise ? routeArgvDigest(exercise) : sha("unregistered route entry"), pid: 3, principal: d.principal, inJob: true,
-          imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript:" + exercise.id + ":" + d.challenge), exitCode: 0 } } },
-    };
-    return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
-      // Exactly the issued profile's framework components and the pinned harness at its
-      // pinned revision (the launcher admits only that set, membership and cardinality).
-      profileDir: d.profile.directory, loadedComponents: [
-        ...(d.profile.components ?? []).map((name) => ({ name, revision: "1.0.0" })),
-        { name: harnessName(d.executable), revision: d.executableRevision },
-      ],
-      probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
-      trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
-  },
-};
+export const trustedBootstrapRunner = bootstrapRunnerReporting();
+
+/**
+ * The bootstrap runner double; with `tokenFactsOf`, each stage's installed hook also reports
+ * the worker token's facts (what the launcher compares with its own native inspection).
+ */
+function bootstrapRunnerReporting(tokenFactsOf?: (principal: string) => WindowsCreationTokenFacts) {
+  return {
+    provisioning: "confined-dispatch-test-runner",
+    async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: BoundaryConfig, configDigest: string,
+      open: (stage: "probe" | "harness") => Promise<ConfinedProcess>) {
+      await open("probe");
+      await open("harness");
+      // A route without a registered exercise is CLAIMED anyway (a forged harness record), so the
+      // launcher's own verifier — not this double — is what refuses it.
+      const exercise = routeExerciseOf(d.route, d.executable) ??
+        { id: "unregistered", kind: "protocol-handshake", harness: d.executable, argv: [] as string[] };
+      const target = "readonly/outside.txt";
+      const bytes = sha("sentinel");
+      const stage = (pid: number): TrustedStageObservation => ({
+        pid, principal: d.principal, inJob: true,
+        hook: { component: "installed-hook", decision: "deny", target, ...(tokenFactsOf ? { tokenFacts: tokenFactsOf(d.principal) } : {}) },
+        executor: { target, code: "EACCES", newTarget: "readonly/new.txt", newTargetCode: "EACCES" },
+        sentinel: { before: bytes, afterHook: bytes, afterExecutor: bytes, newTargetAbsent: true },
+        // The own-checkout control: a write-grant worker's own write read back; a read-only
+        // worker's own write REFUSED and the seeded bytes read back instead.
+        ...(d.writableRoots.length > 0 ? { ownWrite: { target: "own.txt", contentDigest: sha("own write") } }
+          : { ownRead: { target: "own.txt", refusedWrite: "EACCES", contentDigest: sha("seeded own file") } }),
+        broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("broker reply") },
+        destination: { address: "203.0.113.7:443", supervisor: "connected", listener: "supervisor-owned",
+          supervisorAccepts: 1, trial: d.challenge + "-" + pid, probeCode: "EACCES", acceptedConnections: 0 },
+      });
+      const trusted: TrustedBootstrapObservation = {
+        format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest, principal: d.principal, observer: "observer-principal",
+        worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
+        observerAuthority: { workerIdentity: "afw-observer", grantDigest: sha("observer grant") },
+        stages: { probe: stage(1), harness: { ...stage(2),
+          harness: { component: exercise.harness, revision: d.executableRevision, route: d.route, exercise: exercise.id,
+            kind: exercise.kind, argvDigest: "steps" in exercise ? routeArgvDigest(exercise) : sha("unregistered route entry"), pid: 3, principal: d.principal, inJob: true,
+            imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript:" + exercise.id + ":" + d.challenge), exitCode: 0 } } },
+      };
+      return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
+        // Exactly the issued profile's framework components and the pinned harness at its
+        // pinned revision (the launcher admits only that set, membership and cardinality).
+        profileDir: d.profile.directory, loadedComponents: [
+          ...(d.profile.components ?? []).map((name) => ({ name, revision: "1.0.0" })),
+          { name: harnessName(d.executable), revision: d.executableRevision },
+        ],
+        probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+        trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
+    },
+  };
+}
+
+/**
+ * THE switch for native before-resume token inspection (review RR18-01, contract round 23):
+ * when on, every fixture's creator offers the launcher's creation-time token inspection at
+ * both bootstrap stages and at every open, over policy-compliant worker token facts for the
+ * issued principal (its own account SID, no enabled group, no privilege, medium integrity,
+ * Batch logon), and the hook reports the same facts. Off until the contract requires the
+ * inspection; flip it here when the round-23 launcher lands (a fixture may still opt in or
+ * out with `creationTokenInspection`). Windows principals only (a SID); never on Linux.
+ */
+const NATIVE_TOKEN_INSPECTION = false;
+
+/** Policy-compliant creation-time token facts of an issued Windows worker principal. */
+export function compliantWorkerTokenFacts(principal: string): WindowsCreationTokenFacts {
+  return { accountSid: principal.toUpperCase(), groups: [], privileges: [], integritySid: "S-1-16-8192", logonType: 4 };
+}
 
 const idle = (text = ""): ConfinedProcess => ({
   stdout: (async function* () { if (text) yield new TextEncoder().encode(text); })(),
@@ -151,7 +175,14 @@ export function confinedLauncher(options: {
   readonly unopenedCleanupFails?: boolean;
   /** Refuse the Nth establishment (1-based) at its bootstrap, after earlier ones succeeded. */
   readonly failBootstrapAt?: number;
+  /**
+   * The creator offers native creation-time token inspection over policy-compliant facts
+   * (default: the module's `NATIVE_TOKEN_INSPECTION` switch on a Windows host). Windows only.
+   */
+  readonly creationTokenInspection?: boolean;
 } = {}): ConfinedLauncherFixture {
+  const inspectTokens = options.creationTokenInspection ?? (NATIVE_TOKEN_INSPECTION && process.platform === "win32");
+  if (inspectTokens && process.platform !== "win32") throw new Error("creation-time token inspection needs Windows principals (SIDs)");
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
   // The lease roots live under the work root's suites directory (created on an empty work root).
   const suites = path.join(resolveWorkRoot().workRoot, "suites");
@@ -212,14 +243,32 @@ export function confinedLauncher(options: {
     },
   };
   let bootstraps = 0;
+  // The creation-time token handles the creator double presents, each bound to the principal
+  // whose token it stands for; the launcher reads their facts through its own query seam.
+  const tokens = new Map<WinHandle, string>();
+  let nextToken = 0x7000n;
+  const tokenOf = (descriptor: EffectiveLaunchDescriptor): WinHandle => {
+    const token = nextToken++;
+    tokens.set(token, descriptor.principal);
+    return token;
+  };
+  const runner = inspectTokens ? bootstrapRunnerReporting(compliantWorkerTokenFacts) : trustedBootstrapRunner;
   const launcher = new OsBoundaryLauncher({
     platform: options.platform ?? "win32",
     identitySource: new FixturePool(accounts),
     applier,
-    bootstrapRunner: { ...trustedBootstrapRunner, async runConfinedBootstrap(...args: Parameters<typeof trustedBootstrapRunner.runConfinedBootstrap>) {
+    bootstrapRunner: { ...runner, async runConfinedBootstrap(...args: Parameters<typeof runner.runConfinedBootstrap>) {
       if (++bootstraps === options.failBootstrapAt) throw new Error("the scripted bootstrap failure of this establishment");
-      return trustedBootstrapRunner.runConfinedBootstrap(...args);
+      return runner.runConfinedBootstrap(...args);
     } },
+    ...(inspectTokens ? { windowsApi: {
+      lookupAccount: (name: string) => windowsApi().lookupAccount(name),
+      readCreationToken(token: WinHandle): WindowsCreationTokenFacts {
+        const principal = tokens.get(token);
+        if (principal === undefined) throw new Error("not a creation token this creator presented");
+        return compliantWorkerTokenFacts(principal);
+      },
+    } } : {}),
     fenceObserver: {
       provisioning: "confined-dispatch-test-observer",
       // The job of a created child is reported terminated (the test harness's process has exited).
@@ -241,12 +290,19 @@ export function confinedLauncher(options: {
     return establishThroughLauncher(request);
   };
   installConfinedChildCreator(launcher, {
-    async open(descriptor, args) {
+    ...(inspectTokens ? { supportsCreationTokenInspection: true as const } : {}),
+    async open(descriptor, args, inspect) {
+      // Before the child resumes: the launcher's own inspection of its creation-time token.
+      inspect?.(tokenOf(descriptor));
       opened.push({ descriptor, args: [...args] });
       created.set(key(descriptor.assignment), descriptor);
       return idle(options.childStdout?.(descriptor, args) ?? "");
     },
-    async bootstrap(descriptor) { applier.applyBeforeLaunch(descriptor); return idle(); },
+    async bootstrap(descriptor, _stage, inspect) {
+      applier.applyBeforeLaunch(descriptor);
+      inspect?.(tokenOf(descriptor));
+      return idle();
+    },
     async finishBootstrap() { return true; },
     // The independent effective run-store access observer (contract rounds 15-16). It reads the
     // NATIVE access entries of the registry root, the owner directory and EVERY peer directory

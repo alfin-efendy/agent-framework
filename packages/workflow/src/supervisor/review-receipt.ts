@@ -15,7 +15,8 @@
 //   - `JournalReviewVerifier.verify` RE-READS the run journal and the observation and
 //     returns what the runtime recorded — never the receipt's own fields.
 
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { createRunScopedDirectory } from "./registry-root.ts";
 import * as path from "node:path";
 import {
   PHASE1_DRIVER_IDS, evidenceDigest, isEvidenceDigest, isModelFamily, mintReviewReceipt,
@@ -42,7 +43,7 @@ export interface TurnObservation {
 }
 
 function writeDurable(file: string, value: unknown): void {
-  mkdirSync(path.dirname(file), { recursive: true });
+  createRunScopedDirectory(path.dirname(file));
   const fd = openSync(file, "w");
   try {
     writeFileSync(fd, JSON.stringify(value));

@@ -697,6 +697,8 @@ export async function createProbeScopedDaemon(
     workRoot: options.workRoot,
     // Each probe run's registry entry names this daemon's control address.
     controlAddress: daemon.endpoint.address,
+    // The probe operations' admission and usage reconciliation run on this daemon's own ledger.
+    admission: daemon.supervisor.admissionOwnership(),
     ...(options.repoDir !== undefined ? { repoDir: options.repoDir } : {}),
     hostOS: options.hostOS ?? (process.platform === "win32" ? "windows" : process.platform),
   });

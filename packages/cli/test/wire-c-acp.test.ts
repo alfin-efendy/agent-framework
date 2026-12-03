@@ -13,7 +13,7 @@ import { PassThrough } from "node:stream";
 import { AcpGenericDriver, readOnlyGrant, type DispatchRequest } from "@afw/workflow";
 import { routeContext } from "../../workflow/test/support/route-evidence.ts";
 import { bootstrapEnv } from "../../../scripts/env-bootstrap.ts";
-import { AcpStdioProtocol, type AcpHost } from "../src/acp-transport.ts";
+import { acpTerminalOutputTokens, AcpStdioProtocol, type AcpHost, type AcpStdioPromptReply } from "../src/acp-transport.ts";
 
 const MODEL = "requested-model";
 
@@ -34,8 +34,15 @@ const options = (model: string, effort = "low") => [
 ];
 
 class ScriptedHostTransport extends AcpStdioProtocol {
+  /** Every reply the production prompt returned (what the driver receives). */
+  readonly replies: AcpStdioPromptReply[] = [];
   constructor(root: string, private readonly host: () => AcpHost) { super(root); }
   protected openHost() { return this.host(); }
+  override async prompt(...args: Parameters<AcpStdioProtocol["prompt"]>): Promise<AcpStdioPromptReply> {
+    const reply = await super.prompt(...args);
+    this.replies.push(reply);
+    return reply;
+  }
 }
 
 async function dispatchAgainst(script: PeerScript) {
@@ -74,7 +81,7 @@ async function dispatchAgainst(script: PeerScript) {
   const transport = new ScriptedHostTransport(dir, () => host);
   try {
     const settlement = await new AcpGenericDriver(transport).dispatch(req, routeContext("acp-generic", "opencode-acp", "tool", MODEL, "low"));
-    return { settlement, methods };
+    return { settlement, methods, transport };
   } finally {
     host.close();
     await serve;
@@ -119,4 +126,24 @@ test("RB-R02: a contradictory model reported ONLY in the terminal reply is forwa
   // The authorized control: a terminal reply naming the confirmed model settles with it observed.
   const agreeing = await dispatchAgainst({ initialModel: MODEL, terminal: { model: MODEL } });
   expect(agreeing.settlement).toMatchObject({ outcome: "value", value: "answer", observedModel: MODEL });
+});
+
+test("the provider's own output total is reported only where the peer's terminal result carries the protocol's usage", async () => {
+  const reported = await dispatchAgainst({ initialModel: MODEL, terminal: { usage: { totalTokens: 53, inputTokens: 40, outputTokens: 13 } } });
+  expect(reported.settlement).toMatchObject({ outcome: "value", value: "answer" });
+  expect(reported.transport.replies).toHaveLength(1);
+  expect(reported.transport.replies[0]!.providerOutputTokens).toBe(13);
+  // No usage, a null usage or a malformed count: no provider total (never a guessed or zero one).
+  for (const terminal of [{}, { usage: null }, { usage: { outputTokens: -1 } }, { usage: { outputTokens: "13" } }, { usage: { outputTokens: 1.5 } }, { usage: [13] }]) {
+    const silent = await dispatchAgainst({ initialModel: MODEL, terminal });
+    expect(silent.transport.replies).toHaveLength(1);
+    expect("providerOutputTokens" in silent.transport.replies[0]!).toBe(false);
+  }
+  expect(acpTerminalOutputTokens({ stopReason: "end_turn", usage: { totalTokens: 0, inputTokens: 0, outputTokens: 0 } })).toBe(0);
+  expect(acpTerminalOutputTokens(undefined)).toBeUndefined();
+});
+
+test("ACP reports no session tool listing: the stdio transport never declares one (an empty listing is not 'no tools')", async () => {
+  const { transport } = await dispatchAgainst({ initialModel: MODEL });
+  expect((transport as { readonly reportsTools?: boolean }).reportsTools).toBeUndefined();
 });

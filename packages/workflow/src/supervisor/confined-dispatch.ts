@@ -28,6 +28,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { createRunScopedDirectory } from "./registry-root.ts";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
@@ -331,7 +332,7 @@ export class GrantCheckedBroker implements McpBrokerTransport {
 
 /** Durably append one JSON line under the run directory, fsync'd before returning. */
 function appendDurable(file: string, value: unknown): void {
-  mkdirSync(path.dirname(file), { recursive: true });
+  createRunScopedDirectory(path.dirname(file));
   const fd = openSync(file, "a");
   try {
     writeFileSync(fd, JSON.stringify(value) + "\n");

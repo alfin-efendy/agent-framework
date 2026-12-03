@@ -37,7 +37,7 @@ import { createRedactor, type Redactor, type RedactionSink, type RedactionOutcom
 import { isRunId, validate } from "@afw/schemas";
 import { MAX_NESTING_DEPTH } from "../contracts/limits.ts";
 import { registryRoot, runDir, type RunLifecycle, type RunRegistryReader, type RunRegistryWriter } from "../contracts/run-registry.ts";
-import { ensureTrustedRegistryRoot } from "./registry-root.ts";
+import { createRunDirectory, createRunScopedDirectory, ensureTrustedRegistryRoot, RunRegistryRootMissing } from "./registry-root.ts";
 import {
   closeSync,
   existsSync,
@@ -720,7 +720,7 @@ function redactEnvelope(envelope: ErrorEnvelope, redact: (text: string) => strin
 
 /** Validate, write and fsync a small JSON file (durable persistence). */
 function writeDurableJson(filePath: string, value: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
+  createRunScopedDirectory(path.dirname(filePath));
   const fd = openSync(filePath, "w");
   try {
     writeFileSync(fd, JSON.stringify(value));
@@ -875,7 +875,7 @@ export class Supervisor {
     if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error("the admitted human answer changed at the write boundary");
     record = projected.value;
     const file = path.join(runDir(this.opts.workRoot, runId), "decisions.jsonl");
-    mkdirSync(path.dirname(file), { recursive: true });
+    createRunScopedDirectory(path.dirname(file));
     // A decision on a BLOCKED run (a committed-writer replacement awaiting approval,
     // spec 6.1/9.3) is journaled under the run lock as well: it is taken for this append
     // and released after, so a resume that would consume the decision cannot interleave;
@@ -910,7 +910,7 @@ export class Supervisor {
    */
   private groupJournal(state: RunState, request: RunRequest): Journal {
     const file = path.join(state.dir, "groups", "journal.jsonl");
-    mkdirSync(path.dirname(file), { recursive: true });
+    createRunScopedDirectory(path.dirname(file));
     const journal = new Journal(file, undefined, undefined, state.redactor);
     if (!existsSync(file)) {
       journal.appendSync({
@@ -960,16 +960,28 @@ export class Supervisor {
     }
     for (let attempt = 0; attempt < 10_000; attempt++) {
       const runId = `run-${String(maxIndex + 1 + attempt).padStart(4, "0")}`;
-      const dir = runDir(this.opts.workRoot, runId);
       try {
-        // Exclusive create: two concurrent supervisors cannot claim the same id.
-        mkdirSync(dir, { recursive: false });
-        return { runId, dir };
-      } catch {
+        // Exclusive, non-recursive create: two concurrent supervisors cannot claim the same id,
+        // and a registry root removed after it was ensured is refused, never recreated.
+        return { runId, dir: this.createRunDirectory(runsRoot, runId, true) };
+      } catch (error) {
+        if (error instanceof ControlError) throw error;
         /* taken; try the next index */
       }
     }
     throw controlError("run-id-exhausted", "could not allocate a free run id", "clean the runs directory");
+  }
+
+  /** A run's directory inside the ensured registry root; a vanished root is the typed `run-registry-root-missing` refusal. */
+  private createRunDirectory(root: string, runId: string, exclusive: boolean): string {
+    try {
+      return createRunDirectory(root, runId, { exclusive });
+    } catch (error) {
+      if (error instanceof RunRegistryRootMissing) {
+        throw controlError("run-registry-root-missing", error.message, "restore the work root's run registry through the supervisor (it is created only by the trusted creator)");
+      }
+      throw error;
+    }
   }
 
   private cap(): number {
@@ -1078,10 +1090,9 @@ export class Supervisor {
       if (!isRunId(runId)) {
         throw controlError("invalid-run-id", "the run id must be a single path component", "provide a local run id");
       }
-      // The run's directory only ever inside the trusted registry root (never creating the root).
-      ensureTrustedRegistryRoot(this.opts.workRoot);
-      dir = runDir(this.opts.workRoot, runId);
-      mkdirSync(dir, { recursive: true });
+      // The run's directory only ever NON-recursively inside the trusted registry root: a root
+      // that vanished after it was ensured is a named refusal, never recreated unprotected.
+      dir = this.createRunDirectory(ensureTrustedRegistryRoot(this.opts.workRoot), runId, false);
     } else {
       ({ runId, dir } = this.allocateRunDir());
     }
@@ -2691,7 +2702,7 @@ export class Supervisor {
       const budgetPath = this.budgetJournalPath(runDir(this.opts.workRoot, owner));
       // No lock owner: the budget journal self-locks its own subdirectory per operation,
       // so it never contends with the main run journal and a snapshot reads after the run.
-      mkdirSync(path.dirname(budgetPath), { recursive: true });
+      createRunScopedDirectory(path.dirname(budgetPath));
       const budgetJournal = new Journal(budgetPath, undefined, undefined, redactor);
       if (!existsSync(budgetPath)) {
         if (owner !== runId) throw new Error("The original budget journal is missing");
@@ -3320,7 +3331,7 @@ export class Supervisor {
     const commitJournalPath = this.commitJournalPath(runId, opId);
     // The commit journal self-locks its own subdirectory (the SQLite run lock), so the
     // directory must exist before the first append acquires that lock.
-    mkdirSync(path.dirname(commitJournalPath), { recursive: true });
+    createRunScopedDirectory(path.dirname(commitJournalPath));
     const journal = new Journal(commitJournalPath, repository, undefined, input.redactor);
     const argsIdentity = commitDigest({});
     journal.appendSync({

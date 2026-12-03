@@ -23,7 +23,8 @@
 // ever submitted again. The outcome is recorded durably; provider acceptance and local
 // commit publication are recovered separately.
 
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { createRunScopedDirectory } from "./registry-root.ts";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { makeErrorEnvelope } from "@afw/mcp-kit";
@@ -76,7 +77,7 @@ function sha256(value: string): string {
 }
 
 function writeDurable(filePath: string, value: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
+  createRunScopedDirectory(path.dirname(filePath));
   const fd = openSync(filePath, "w");
   try {
     writeFileSync(fd, JSON.stringify(value));
@@ -145,7 +146,7 @@ export function prepareProviderRecovery(input: ProviderRecoveryInput): ProviderR
   const file = operationJournalPath(runDir, request.opId);
   if (existsSync(file)) throw new Error("The operation already holds a provider-recovery plan");
   // The operation journal self-locks its own directory, which must exist first.
-  mkdirSync(path.dirname(file), { recursive: true });
+  createRunScopedDirectory(path.dirname(file));
   const journal = new Journal(file, undefined, undefined, input.redactor);
   const argsIdentity = "sha-256:" + createHash("sha256").update(JSON.stringify({})).digest("hex");
   const dispatch = {

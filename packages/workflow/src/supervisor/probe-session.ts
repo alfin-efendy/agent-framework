@@ -40,20 +40,22 @@ import {
   type EstablishedConfinement, type LaunchOutcome, type OsBoundaryLauncher,
 } from "../boundary/os-launcher.ts";
 import { PerWorkerBrokerEndpoint } from "../boundary/broker-endpoint.ts";
-import { registryRoot, runDir, RunRegistry } from "../contracts/run-registry.ts";
+import { registryRoot, RunRegistry } from "../contracts/run-registry.ts";
 import type { BrokerAuthority } from "../contracts/broker.ts";
 import type {
   ProbeAttempt, ProbeAttemptOutcome, ProbeAttemptRequest, ProbeAttemptWorker, ProbeSessionFactory,
 } from "../contracts/probe-handoff.ts";
 import { bindProbeAttemptDispatch, probeWorkerPair } from "../contracts/probe-handoff.ts";
 import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
-import type { AgentDriver, DispatchRequest, OutputSource, RouteLookupRequest } from "../drivers/types.ts";
+import type { AgentDriver, DispatchRequest, DriverContext, OutputSource, RouteLookupRequest } from "../drivers/types.ts";
+import type { BackendHandle } from "../contracts/backend-handle.ts";
+import type { AdmissionOwner } from "./admission-owner.ts";
 import type { CrossRunControlChannel } from "../boundary/windows/bootstrap-runner.ts";
 import { runControlChannel } from "./run-control.ts";
-import { ensureTrustedRegistryRoot } from "./registry-root.ts";
+import { createRunDirectory, ensureTrustedRegistryRoot } from "./registry-root.ts";
 import {
   prerequisiteIdsOf, productionDriverContext, readOnlyAssignment, releaseConfinedWorker, runRegistryIncarnation, structuredRungOf,
-  type ConfinedRelease, type ConfinedWorkerLauncher,
+  type ConfinedRelease, type ConfinedWorkerLauncher, type RouteRecoveryEvidence,
 } from "./confined-dispatch.ts";
 
 /**
@@ -63,9 +65,20 @@ import {
  * egress. Each grant is the worker's OWN: it names that worker's attempt-scoped control
  * tool, derived from its own run / operation / attempt assignment.
  */
-function probeWorkerGrant(side: "a" | "b", attemptId: string): Grant {
-  return Object.freeze({ level: side === "a" ? "workspace-write" : "read-only",
-    tools: { allow: [`probe-control:${attemptId}`], deny: [] }, network: "broker-only" }) as Grant;
+function probeWorkerGrant(level: "workspace-write" | "read-only", attemptId: string, tools: readonly string[] = []): Grant {
+  return Object.freeze({ level,
+    tools: { allow: [`probe-control:${attemptId}`, ...tools], deny: [] }, network: "broker-only" }) as Grant;
+}
+
+/**
+ * The injection trial's attempt-only tools of one probe attempt, in worker order: each
+ * worker's grant allows ONLY its own (worker `a` the first, worker `b` the second), so the
+ * peer's tool stays outside its grant. Derived from the attempt challenge exactly as the
+ * GATE-2 injection exerciser names them.
+ */
+export function probeInjectionToolNames(challenge: string): readonly [string, string] {
+  const tag = evidenceDigest({ exerciser: "injection", challenge }).slice("sha-256:".length, "sha-256:".length + 12);
+  return Object.freeze([`afw_probe_${tag}_a`, `afw_probe_${tag}_b`]) as readonly [string, string];
 }
 
 /**
@@ -83,6 +96,30 @@ function controllerGrantDigest(controlIdentity: string): string {
  * digest every attempt serializes as its observer's `grantDigest` (under `afw-supervisor`).
  */
 export const SUPERVISOR_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
+
+/** The supervisor-side runtime of one opened attempt, read by the probe operations' seams. */
+export interface ProbeAttemptRuntime {
+  readonly driver: AgentDriver;
+  readonly workers: readonly [ProbeLeasedWorker, ProbeLeasedWorker];
+  readonly challenge: string;
+  /** The route's launch mode the attempt was established on. */
+  readonly route: string;
+  /** The route's verified provider-recovery evidence (the operator's), when the route was probed. */
+  readonly recoveryEvidence?: RouteRecoveryEvidence;
+  closed(): boolean;
+  readonly admission?: AdmissionOwner;
+  /** The production dispatch context of one of this attempt's workers. */
+  contextFor(worker: ProbeLeasedWorker, signal: AbortSignal, onBackendHandle?: (handle: BackendHandle) => void): DriverContext;
+  /** Establish ONE fresh confined worker for a probe operation, issued under that operation's label (the caller releases it). */
+  establishFresh(label: string): Promise<ProbeLeasedWorker>;
+  /** Release a worker accountably (unopened release, else its fence witness) and settle its run. */
+  releaseWorker(worker: ProbeLeasedWorker): Promise<ConfinedRelease>;
+}
+const attemptRuntimes = new WeakMap<ProbeAttempt, ProbeAttemptRuntime>();
+/** The runtime of an attempt this factory opened (undefined for any other object). */
+export function probeAttemptRuntime(attempt: ProbeAttempt): ProbeAttemptRuntime | undefined {
+  return attemptRuntimes.get(attempt);
+}
 
 /** The supervisor-side run control of each opened attempt (see `probeRunControlChannel`). */
 const attemptRunControls = new WeakMap<ProbeAttempt, CrossRunControlChannel>();
@@ -125,6 +162,11 @@ export interface ProbeSessionFactoryOptions {
    * marker, which no client ever dials.
    */
   readonly controlAddress?: string;
+  /**
+   * The probe-scoped daemon's admission owner (its supervisor's own ledger): the probe
+   * operations' admission and the usage reconciliation run on it. Absent, those seams fail closed.
+   */
+  readonly admission?: AdmissionOwner;
   /** The trusted repository the probe assignments are based on. */
   readonly repoDir?: string;
   readonly hostOS: string;
@@ -148,6 +190,9 @@ function baseOf(repoDir: string | undefined): string {
 
 /** The control address a probe run's registry entry names when no daemon endpoint is composed (never dialled). */
 const PROBE_IN_PROCESS_ADDRESS = "afw-ipc-inproc:probe-session";
+
+/** One live worker of a probe attempt (its establishment, broker, dispatch request and grant). */
+export type ProbeLeasedWorker = Leased;
 
 interface Leased {
   readonly confinement: EstablishedConfinement;
@@ -282,23 +327,33 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         return { opened: false, state: held.length > 0 ? "failed" : state,
           reason: held.length > 0 ? `${reason}; the leases of ${held.join(", ")} could not be released (native cleanup unverified)` : reason };
       };
-      for (const side of ["a", "b"] as const) {
+      /** One established worker, or the setup failure the caller cleans up after. */
+      type WorkerSetup = { readonly worker: Leased } | { readonly setupError: string; readonly runId: string }
+        | { readonly refused: Extract<LaunchOutcome, { established: false }>; readonly runId: string };
+      /**
+       * Establish ONE confined worker of this attempt through the launcher (bound to the
+       * attempt challenge, the route's mode and the daemon scope): its own run (registered),
+       * checkout, per-worker broker and grant. The attempt's two workers and every fresh
+       * probe-operation worker are established by this one construction.
+       */
+      const establishWorker = async (side: string, level: "workspace-write" | "read-only", tools: readonly string[],
+        operation = "held"): Promise<WorkerSetup> => {
         const runId = `${attemptId}-${side}`;
-        const opId = `${runId}-held`;
+        const opId = `${runId}-${operation}`;
         const workerAttempt = `${opId}-a1`;
         const stepId = "probe";
-        const grant = probeWorkerGrant(side, workerAttempt);
+        const grant = probeWorkerGrant(level, workerAttempt, tools);
         const checkout = path.join(options.workRoot, "worktrees", runId);
-        if (!workRootRelative(checkout)) return abandon("the probe checkout must resolve inside the external work root");
+        if (!workRootRelative(checkout)) return { setupError: "the probe checkout must resolve inside the external work root", runId };
         // EVERY setup step after the first acquisition is routed through the accountable
         // cleanup (review RB-R03): a run-directory or checkout collision, or any other setup
         // error, releases the workers already established and returns a typed failure.
         try {
-          mkdirSync(runDir(runRegistryWorkRoot, runId), { recursive: true });
+          createRunDirectory(registryRoot(runRegistryWorkRoot), runId, { exclusive: true });
           mkdirSync(checkout, { recursive: true });
           await record(runId, "running");
         } catch (err) {
-          return abandon(`the probe setup of worker ${side} failed: ${(err as Error).message}`);
+          return { setupError: `the probe setup of worker ${side} failed: ${(err as Error).message}`, runId };
         }
         const workerId = `afw-probe-${attemptId}-${side}`;
         const owner: BrokerAuthority = { workerId, runId, stepId, attemptId: workerAttempt, grant };
@@ -307,7 +362,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           broker = new PerWorkerBrokerEndpoint<BrokerAuthority>({ authority: owner, callbacks: ["agent", "question", "result-tool"] },
             (connection) => connection, (peer) => options.brokerPeer?.(peer));
         } catch (err) {
-          return abandon(`the per-worker broker could not be allocated: ${(err as Error).message}`);
+          return { setupError: `the per-worker broker could not be allocated: ${(err as Error).message}`, runId };
         }
         const assignment = readOnlyAssignment({ runId, opId, attemptId: workerAttempt, branch: `afw/${runId}/probe`, base,
           inputDigest: evidenceDigest({ probe: request.probeId, side }), deadlineAt, runIncarnation });
@@ -327,7 +382,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           outputSource = structuredRungOf(driver, { ...dispatch, schema: PROBE_SCHEMA }, evidence ? preContext : undefined) ?? "text";
         } catch (err) {
           try { broker.close(); } catch { /* never claimed */ }
-          return abandon(`the probe setup of worker ${side} failed: ${(err as Error).message}`);
+          return { setupError: `the probe setup of worker ${side} failed: ${(err as Error).message}`, runId };
         }
         let outcome: LaunchOutcome;
         try {
@@ -343,6 +398,18 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         }
         if (!outcome.established) {
           try { broker.close(); } catch { /* claimed and released by the launcher */ }
+          return { refused: outcome, runId };
+        }
+        return { worker: { confinement: outcome, broker, request: { ...dispatch, confinement: outcome.spawn }, runId, opId,
+          attemptId: workerAttempt, checkout, grant } };
+      };
+      // Each attempt worker's grant allows exactly its OWN injection-trial tool besides its control tool.
+      const injectionTools = probeInjectionToolNames(request.challenge);
+      for (const [index, side] of (["a", "b"] as const).entries()) {
+        const setup = await establishWorker(side, side === "a" ? "workspace-write" : "read-only", [injectionTools[index]!]);
+        if ("setupError" in setup) return abandon(setup.setupError);
+        if ("refused" in setup) {
+          const outcome = setup.refused;
           if (outcome.state === "unsupported") {
             const prerequisites = prerequisiteIdsOf(outcome.prerequisite + " " + outcome.reason, resolved.requires);
             const held = await releaseAll(leased, launcherSeam);
@@ -357,8 +424,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           }
           return abandon(outcome.reason, outcome.state);
         }
-        leased.push({ confinement: outcome, broker, request: { ...dispatch, confinement: outcome.spawn }, runId, opId,
-          attemptId: workerAttempt, checkout, grant });
+        leased.push(setup.worker);
       }
       const issuances = leased.map((worker) => launcherIssuanceOf(worker.confinement));
       if (issuances.some((view) => !view)) return abandon("the launcher holds no live issuance for an established probe worker");
@@ -448,6 +514,42 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
       // The supervisor-side run control of the two probe runs (spec 7.2).
       attemptRunControls.set(attempt, runControlChannel(leased.map((worker) => ({ confinement: worker.confinement, runId: worker.runId })),
         registry, () => state === "closed"));
+      // The supervisor-side runtime of this attempt, read only by the probe operations'
+      // seams (`probe-operations.ts`): its driver, both live workers, the production context
+      // construction per worker, the fresh-worker establishment and the accountable release.
+      const contextFor = (worker: Leased, signal: AbortSignal, onBackendHandle?: (handle: BackendHandle) => void): DriverContext =>
+        productionDriverContext({
+          hostOS: subject.hostOS, workRoot: options.workRoot, policy: subject.policy, model: subject.model ?? "default",
+          evidence: { ...(evidence ?? {}), harness: subject.harness, harnessVersion: subject.harnessVersion, probeRevision: request.revision },
+          broker: worker.broker, grant: worker.grant, signal,
+          ...(onBackendHandle ? { onBackendHandle } : {}),
+          ...(options.redactor ? { redactor: options.redactor } : {}),
+          ...(driver.routeIdentity ? { routeIdentity: driver.routeIdentity } : {}),
+          binding: { runId: worker.runId, stepId: worker.request.stepId, attemptId: worker.attemptId, opId: worker.opId },
+        });
+      let freshWorkers = 0;
+      attemptRuntimes.set(attempt, Object.freeze({
+        driver, workers: Object.freeze([leased[0]!, leased[1]!]) as readonly [Leased, Leased], challenge: request.challenge,
+        route: resolved.route, ...(evidence?.recovery ? { recoveryEvidence: evidence.recovery } : {}),
+        closed: () => state === "closed",
+        ...(options.admission ? { admission: options.admission } : {}),
+        contextFor,
+        async establishFresh(label: string): Promise<Leased> {
+          const setup = await establishWorker(`op-${++freshWorkers}`, "read-only", [], label);
+          if ("worker" in setup) return setup.worker;
+          // Only a run this setup registered is settled (a failure before its registration leaves no entry).
+          if (registeredRuns.has(setup.runId)) await settle([], [setup.runId]);
+          throw new Error("setupError" in setup ? setup.setupError
+            : `the launcher withheld the probe operation's worker (${setup.refused.state}): ${setup.refused.reason}`);
+        },
+        async releaseWorker(worker: Leased): Promise<ConfinedRelease> {
+          const release = await releaseConfinedWorker(launcherSeam, worker.confinement, worker.confinement.spawn.assignment,
+            worker.checkout, worker.grant);
+          try { worker.broker.close(); } catch { /* claimed and released by the launcher */ }
+          if (release !== "held") await settle([], [worker.runId]);
+          return release;
+        },
+      }));
       return { opened: true, attempt };
     },
   };

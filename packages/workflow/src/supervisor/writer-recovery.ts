@@ -34,7 +34,8 @@
 // identity, its durable approval lookup, its durable binding record and the verified
 // merge set that EXCLUDES the superseded commit live here. The supervisor wires them.
 
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createRunScopedDirectory } from "./registry-root.ts";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -75,7 +76,7 @@ function samePath(left: string, right: string): boolean {
 }
 
 function writeDurable(filePath: string, value: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
+  createRunScopedDirectory(path.dirname(filePath));
   const fd = openSync(filePath, "w");
   try {
     writeFileSync(fd, JSON.stringify(value));

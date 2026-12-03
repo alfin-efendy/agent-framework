@@ -230,6 +230,30 @@ function terminalModelsOf(terminal: RpcObject): string[] {
   return candidates.filter((model): model is string => typeof model === "string" && model.trim() !== "");
 }
 
+/**
+ * The provider's own output-token total of a completed ACP turn, where the protocol carries
+ * one: the optional `usage` object of the v1 `session/prompt` result (its `outputTokens`, a
+ * non-negative integer). A peer that omits `usage`, sends `null` or a malformed count reports
+ * no provider total (undefined), never a guessed or zero one.
+ */
+export function acpTerminalOutputTokens(terminal: unknown): number | undefined {
+  const usage = terminal !== null && typeof terminal === "object" ? (terminal as { usage?: unknown }).usage : undefined;
+  if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+  const output = (usage as { outputTokens?: unknown }).outputTokens;
+  return typeof output === "number" && Number.isSafeInteger(output) && output >= 0 ? output : undefined;
+}
+
+/**
+ * The stdio reply of one prompt: the transport contract's reply plus the provider's own
+ * output-token total when the peer reported one (`acpTerminalOutputTokens`), for the ACP
+ * driver to record as the operation's provider usage.
+ */
+export type AcpStdioPromptReply = AcpPromptReply & { readonly providerOutputTokens?: number };
+
+// The harness's advertised tools: ACP does not report the tools available to a session (no
+// `session/new` field and no session update lists them; tool calls show only the tools a
+// turn actually used), so this transport does NOT declare `reportsTools` — an empty listing
+// would read as "the harness advertised no tools". `sessionNew`'s `reportedTools` stays empty.
 export abstract class AcpStdioProtocol implements AcpTransport {
   readonly launch = "os-process" as const;
   readonly route: string;
@@ -302,7 +326,7 @@ export abstract class AcpStdioProtocol implements AcpTransport {
   }
   closeSession(sessionId: string) { this.sessions.get(sessionId)?.conn.close(); }
 
-  async prompt(sessionId: string, req: DispatchRequest, hooks?: AcpPromptHooks): Promise<AcpPromptReply> {
+  async prompt(sessionId: string, req: DispatchRequest, hooks?: AcpPromptHooks): Promise<AcpStdioPromptReply> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error("Unknown ACP session.");
     const { conn, descriptor } = session;
@@ -329,8 +353,11 @@ export abstract class AcpStdioProtocol implements AcpTransport {
       const reported = [...terminalModelsOf(terminal), ...(conn.turnModel !== undefined ? [conn.turnModel] : [])];
       const answering = reported.find((model) => model !== req.model) ?? reported[0] ??
         (typeof confirmed === "string" && confirmed ? confirmed : undefined);
+      // The provider's own total of THIS turn, only where the peer's terminal result carries it.
+      const providerOutputTokens = acpTerminalOutputTokens(terminal);
       const identity = { sessionId: observed || sessionId, turnId: conn.lastResponseId, reportedChanges: [...conn.changes],
-        ...(answering !== undefined ? { model: answering } : {}) };
+        ...(answering !== undefined ? { model: answering } : {}),
+        ...(providerOutputTokens !== undefined ? { providerOutputTokens } : {}) };
       const accepted = descriptor?.accepted();
       if (!descriptor || !accepted) return { kind: "text", text: conn.text, ...identity };
       const matching = [...conn.completed].filter(([id, result]) => {
