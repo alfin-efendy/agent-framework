@@ -61,6 +61,24 @@ let declared = new Set<string>();
 let drift = { code: -1, out: "", err: "" };
 let reportPath = "";
 const BUDGET_MS = 1_800_000;
+/**
+ * The own bound of the one `git rev-parse HEAD` the drive runs: it took at most 290 ms on
+ * Windows and 16 ms on WSL2 ext4 beside a second full test run and 16 CPU-bound
+ * processes; the bound is far above that and far below the drive's budget.
+ */
+const GIT_REVISION_MS = 10_000;
+
+/** The repository's HEAD commit; `git` stopped by its own bound is named as such. */
+function headRevision(): string {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8", timeout: GIT_REVISION_MS }).trim();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+      throw new Error(`git rev-parse HEAD did not finish within its own ${GIT_REVISION_MS} ms timeout`);
+    }
+    throw err;
+  }
+}
 
 describe("Phase-1 live loader legs against the real hosts (absent host: unsupported, never pass)", () => {
   beforeAll(async () => {
@@ -84,7 +102,7 @@ describe("Phase-1 live loader legs against the real hosts (absent host: unsuppor
         }));
         results.set(key, applyDeclaration(raw, declaration));
       }
-      const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+      const revision = headRevision();
       const pins = parsePhase1Pins(JSON.parse(readFileSync(join(REPO_ROOT, "scripts", "pins.json"), "utf8")));
       const runPortableRoute = decisionRouteOf(PHASE1_DECISION_ROUTES, "codex-portable-install");
       decision = await runPortableRoute({ repoRoot: REPO_ROOT, revision, pins, workRoot, targetRoot: join(TARGETS_DIR, "portable", "afw") })

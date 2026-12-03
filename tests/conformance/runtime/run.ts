@@ -48,6 +48,16 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+/** The own bound of the revision read (a single `git rev-parse HEAD`). */
+const REVISION_GIT_MS = 5_000;
+/** The default own bound of each git command reading the source state. */
+const SOURCE_GIT_MS = 30_000;
+
+/** Whether a synchronous spawn was stopped by its own `timeout`. */
+function stoppedByBound(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+}
+
 /**
  * The immutable source revision this gate run was produced from. GATE-1 runs once per
  * platform (Windows and Linux); binding every full-run report to the exact source
@@ -68,10 +78,12 @@ function resolveRevision(): string {
       cwd: import.meta.dir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5_000,
+      timeout: REVISION_GIT_MS,
     }).trim();
     return head.length > 0 ? head : "unknown";
-  } catch {
+  } catch (err) {
+    // A git stopped by its own bound is named; the revision is still reported "unknown".
+    if (stoppedByBound(err)) process.stderr.write(`gate:fixtures: git rev-parse HEAD did not finish within its own ${REVISION_GIT_MS} ms timeout; the revision is reported as unknown\n`);
     return "unknown";
   }
 }
@@ -301,25 +313,31 @@ export interface SourceState {
   readonly dirty: readonly string[] | undefined;
 }
 
-function git(dir: string, args: readonly string[]): string | undefined {
+function git(dir: string, args: readonly string[], timeoutMs: number): string | undefined {
   try {
     return execFileSync("git", [...args], {
       cwd: dir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-      timeout: 30_000,
+      timeout: timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
     });
-  } catch {
+  } catch (err) {
+    // A git stopped by its own bound is named; the field it reads stays unreadable.
+    if (stoppedByBound(err)) process.stderr.write(`gate:fixtures: git ${args.join(" ")} did not finish within its own ${timeoutMs} ms timeout; that part of the source state is unreadable\n`);
     return undefined;
   }
 }
 
-/** Read the checkout's top level, `HEAD` commit and porcelain status (untracked files count as dirty). */
-export function readSourceState(dir: string): SourceState {
-  const toplevel = git(dir, ["rev-parse", "--show-toplevel"])?.trim() || undefined;
-  const head = git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?.trim() || undefined;
-  const status = git(dir, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"]);
+/**
+ * Read the checkout's top level, `HEAD` commit and porcelain status (untracked files count
+ * as dirty). Each git command has its own bound, `SOURCE_GIT_MS` unless a caller passes a
+ * shorter one (only a test does; the gate runner passes none).
+ */
+export function readSourceState(dir: string, timeoutMs: number = SOURCE_GIT_MS): SourceState {
+  const toplevel = git(dir, ["rev-parse", "--show-toplevel"], timeoutMs)?.trim() || undefined;
+  const head = git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], timeoutMs)?.trim() || undefined;
+  const status = git(dir, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], timeoutMs);
   const dirty = status === undefined ? undefined : status.split("\n").map((line) => line.trimEnd()).filter((line) => line.length > 0);
   return { toplevel, head, dirty };
 }

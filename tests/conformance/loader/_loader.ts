@@ -19,7 +19,7 @@
 // or forbidden third-party name is committed.
 
 import { spawn, type SpawnOptionsWithoutStdio } from "node:child_process";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -414,6 +414,14 @@ export function installedCatalogRevision(installedRoot: string): number {
 }
 
 /**
+ * The installed checker's own bound. The same committed checker ran in at most 293 ms on
+ * Windows and 166 ms on WSL2 ext4 beside a second full test run and 16 CPU-bound processes
+ * (the conformance target suite's checker tests); the bound is far above that, and far
+ * below the drive's budget.
+ */
+const INSTALLED_CHECKER_MS = 10_000;
+
+/**
  * Run the INSTALLED playbook's checker over a known artifact and return its receipt
  * together with the INDEPENDENT full `sha-256:<hex>` digest of the exact artifact
  * bytes supplied to it. The caller compares the complete prefixed digest (not just
@@ -438,19 +446,20 @@ export function runInstalledChecker(installedRoot: string, childEnv: Record<stri
   const inputPath = join(scratch, "result.json");
   writeFileSync(inputPath, observed?.result ?? JSON.stringify({ lines: 3 }), "utf8");
   const independentDigest = `sha-256:${createHash("sha256").update(readFileSync(artifact)).digest("hex")}`;
-  let raw = "";
-  let code = 0;
-  try {
-    // A work-root-private cwd (the scratch dir), not the repo root: the committed checker
-    // reads absolute paths, so nothing is written into the repo and no repo-root working
-    // directory is inherited (review acceptance-r3 env). The env is the allowlisted drive
-    // env already (no operator credential).
-    raw = execFileSync("node", [checker, "--input", inputPath, "--artifact", artifact], { encoding: "utf8", env: childEnv, cwd: scratch });
-  } catch (err) {
-    const e = err as { status?: number; stdout?: string };
-    code = typeof e.status === "number" ? e.status : 1;
-    raw = e.stdout ?? "";
-  }
+  // A work-root-private cwd (the scratch dir), not the repo root: the committed checker
+  // reads absolute paths, so nothing is written into the repo and no repo-root working
+  // directory is inherited (review acceptance-r3 env). The env is the allowlisted drive
+  // env already (no operator credential). The checker has its own bound: one stopped by
+  // it is named as such before any of its output is read; a non-zero exit is a result.
+  const run = spawnSync("node", [checker, "--input", inputPath, "--artifact", artifact], {
+    encoding: "utf8", env: childEnv, cwd: scratch, timeout: INSTALLED_CHECKER_MS,
+  });
+  const failure = run.error as NodeJS.ErrnoException | undefined;
+  if (failure?.code === "ETIMEDOUT") throw new Error(`the installed checker did not finish within its own ${INSTALLED_CHECKER_MS} ms timeout`);
+  if (run.signal) throw new Error(`the installed checker was stopped by ${run.signal} before it finished`);
+  if (failure) throw new Error(`the installed checker could not run: ${failure.message}`);
+  const code = run.status ?? 1;
+  const raw = run.stdout ?? "";
   const receipt = JSON.parse(raw.trim()) as CheckerReceipt;
   return { code, receipt, independentDigest, catalogRevision: entry.revision };
 }

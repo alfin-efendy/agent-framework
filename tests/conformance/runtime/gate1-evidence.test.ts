@@ -26,7 +26,7 @@ import {
   EvidenceRefusal,
   fixtureEvidenceError,
   fixtureEvidenceOf,
-  readSourceState,
+  readSourceState as readSourceStateOf,
   resultsSupportGate1,
   runFixtureRow,
   runGate1Cli,
@@ -41,6 +41,20 @@ const ROOT = repoRoot();
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98";
 const created: string[] = [];
+/**
+ * The own bound of each git run in the source-state test (its own steps and every git
+ * command `readSourceState` runs). A single `git rev-parse HEAD` took at most 290 ms on
+ * Windows and 16 ms on WSL2 ext4 beside a second full test run and 16 CPU-bound
+ * processes.
+ */
+const GIT_STEP_MS = 5_000;
+// The source-state test runs nine git steps of its own and reads the source state six
+// times (three git commands each): its budget is above all 27 bounds in turn, and at
+// least three times the slowest duration measured (three runs alone, three beside a
+// second full `bun test packages`, three beside it plus 16 CPU-bound processes): Windows
+// 1 002 / 1 256 / 1 833, 1 931 / 1 826 / 1 767 and 3 868 / 2 308 / 2 582 ms; WSL2
+// 63 / 68 / 70, 94 / 157 / 77 and 280 / 229 / 219 ms.
+const SOURCE_STATE_TEST_MS = 27 * GIT_STEP_MS + 15_000;
 
 /** A private scratch directory OUTSIDE the repository (under the work root when set). */
 function tempDir(label: string): string {
@@ -339,7 +353,16 @@ describe("the evidence binds a verified, immutable source identity", () => {
 
   test("readSourceState reads HEAD and counts modified, staged and untracked entries as dirty", () => {
     const dir = tempDir("repo");
-    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+    // Each git run has its own bound; one stopped by it is named, a non-zero exit still throws.
+    const git = (...args: string[]) => {
+      try {
+        execFileSync("git", args, { cwd: dir, stdio: "ignore", timeout: GIT_STEP_MS });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ETIMEDOUT") throw new Error(`git ${args.join(" ")} did not finish within its own ${GIT_STEP_MS} ms timeout`);
+        throw err;
+      }
+    };
+    const readSourceState = (at: string) => readSourceStateOf(at, GIT_STEP_MS);
     git("init", "-b", "main");
     git("config", "user.email", "test@example.invalid");
     git("config", "user.name", "gate1 evidence test");
@@ -369,7 +392,7 @@ describe("the evidence binds a verified, immutable source identity", () => {
     git("rm", "--cached", "-q", "b.txt");
     rmSync(path.join(dir, "b.txt"));
     expect(readSourceState(dir).dirty).toEqual([]);
-  });
+  }, SOURCE_STATE_TEST_MS);
 });
 
 // ---- the command line ---------------------------------------------------------------------
