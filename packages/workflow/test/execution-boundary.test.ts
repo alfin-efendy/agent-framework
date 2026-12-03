@@ -49,6 +49,7 @@ import { TestDoubleBoundary, TestDoubleFenceSource, fixtureFenceBinding, offline
 import { LauncherFenceSource } from "../src/boundary/fence-witness.ts";
 // W3-B Phase-1 confinement layer (imported directly: the main barrel re-exports
 // these through the wave-3 integration task, which runs after W3-B).
+import { readBrokerEndpointRefusals } from "../src/boundary/broker-endpoint.ts";
 import {
   OsBoundaryLauncher,
   defaultOsBoundaryLauncher,
@@ -838,6 +839,63 @@ describe("per-worker effective identity (distinct per concurrent worker, spec 7.
 });
 
 describe("per-worker broker endpoint (not shared; peer connection denied, spec 7.2/7.5)", () => {
+  // W67-INSTR's needs-W6-OSB-B: the endpoint's OWN record of the tool calls it refused, by
+  // cause, read through the internal reader until the contract fixes `BrokerRefusalLedger`.
+  test("the endpoint records refused tool calls by cause (unmounted, foreign attempt, foreign worker), over the network and direct", async () => {
+    const grant = workspaceWriteGrant();
+    const owner = authorityOf("worker-A", "run-A", grant);
+    const authorities = new Map<string, BrokerAuthority>([
+      ["own", owner], ["stale", { ...owner, attemptId: owner.attemptId + "-superseded" }], ["peer", authorityOf("worker-B", "run-B", grant)],
+      ["regranted", { ...owner, grant: readOnlyGrant() }],
+    ]);
+    let current: string | undefined = "own";
+    const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: owner, callbacks: ["agent", "result-tool"] },
+      (connection) => authorities.get(connection), () => current);
+    try {
+      const mounted = await endpoint.mount({ name: "result", kind: "result-tool", scope: { runId: "run-A", stepId: "run-A-step", attemptId: "run-A-att" },
+        inputSchema: {}, invoke: (input) => { if ((input as { fail?: boolean } | undefined)?.fail) throw new Error("the tool's own failure"); return "ok"; } });
+      const call = async (name: string, args: unknown = {}, method = "tools/call") => {
+        const reply = await fetch("http://" + endpoint.endpoint + "/", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { name, arguments: args } }) });
+        return { status: reply.status, body: reply.status === 200 ? await reply.json() as { result?: unknown; error?: unknown } : undefined };
+      };
+      const counts = (tool: string) => readBrokerEndpointRefusals(endpoint.endpoint, tool);
+      // The owner: a mounted tool answers; an unmounted one is refused and recorded; the tool's own failure is not a refusal record.
+      expect((await call("result")).body?.result).toBeDefined();
+      expect((await call("absent")).body?.error).toBeDefined();
+      expect((await call("result", { fail: true })).body?.error).toBeDefined();
+      expect(counts("absent")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
+      expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+      // A superseded attempt of this worker and another worker: 403, each recorded by its cause.
+      current = "stale";
+      expect((await call("result")).status).toBe(403);
+      current = "peer";
+      expect((await call("result")).status).toBe(403);
+      expect((await call("result")).status).toBe(403);
+      // Refused but none of the recorded causes: another method, an unauthenticated connection, a grant-only mismatch.
+      expect((await call("result", {}, "tools/list")).status).toBe(403);
+      current = undefined;
+      expect((await call("result")).status).toBe(403);
+      current = "regranted";
+      expect((await call("result")).status).toBe(403);
+      expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 2 });
+      // The direct path records the same causes.
+      await expect(endpoint.invoke("peer", "result", {})).rejects.toThrow("Broker invocation denied");
+      await expect(endpoint.invoke("stale", "result", {})).rejects.toThrow("Broker invocation denied");
+      await expect(endpoint.invoke("own", "gone", {})).rejects.toThrow("Broker invocation denied");
+      expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 2, foreignWorker: 3 });
+      expect(counts("gone")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
+      // Once unmounted, the owner's call of that tool is an unmounted refusal.
+      await mounted.unmount();
+      current = "own";
+      expect((await call("result")).body?.error).toBeDefined();
+      expect(counts("result")).toEqual({ unmounted: 1, foreignAttempt: 2, foreignWorker: 3 });
+      // An endpoint this process never created is refused, never read as "no refusal"; no barrel exports the reader.
+      expect(() => readBrokerEndpointRefusals("127.0.0.1:1", "result")).toThrow("No worker broker endpoint");
+      expect("readBrokerEndpointRefusals" in await import("../src/boundary/index.ts")).toBe(false);
+    } finally { endpoint.close(); }
+  });
+
 
   test("a tool mounts on its own broker and is invokable by the own connection only; a peer connection is denied", async () => {
     const grant = workspaceWriteGrant();

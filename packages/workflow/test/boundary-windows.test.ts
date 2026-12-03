@@ -52,7 +52,8 @@ import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-p
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
 import { revokingIdentitySource } from "../src/boundary/windows/identity.ts";
-import { createWindowsBoundary, runSamePrincipalMechanismSelfTest } from "../src/boundary/windows/index.ts";
+import { createWindowsBoundary, osExecutorProbe, runSamePrincipalMechanismSelfTest } from "../src/boundary/windows/index.ts";
+import type { ProbeAttempt } from "../src/contracts/probe-handoff.ts";
 import { composeWindowsBoundary, launcherWindowsApi } from "../src/boundary/windows/composition.ts";
 import { workerCredentialRef } from "../src/boundary/windows/provisioning.ts";
 import { FILE_ACCESS, WindowsApiError, type TokenFacts } from "../src/boundary/windows/win-api.ts";
@@ -74,9 +75,9 @@ const POSIX_RUN_STORE_REFUSAL = "The measured run-store access disagrees with th
 
 // Explicit budgets for the process-heavy tests (emulated workers, real receivers, route-exercise
 // servers), measured in the CI-identical full run (`bun test packages/workflow packages/cli` at bun's
-// default 5 s budget, Windows, fresh work root, under the full suite's load) over three runs; each budget
+// default 5 s budget, Windows, fresh work root, under the full suite's load) over four runs; each budget
 // is at least three times the slowest measurement.
-/** All 19 route tuples: 8.76 s to 9.71 s when allowed to finish (cut at the 5 s default in three runs: 5.01 s, 5.09 s, 5.38 s). */
+/** All 19 route tuples: 8.76 s to 10.44 s when allowed to finish (cut at the 5 s default in three runs: 5.01 s, 5.09 s, 5.38 s). */
 const ROUTE_TUPLES_MS = 45_000;
 /** Each supplemental git-admin trial's defects: 3.22 s to 5.46 s. */
 const GIT_ADMIN_TRIAL_MS = 20_000;
@@ -90,7 +91,7 @@ const GIT_ADMIN_REFUSALS_MS = 15_000;
 const BOOTSTRAP_FAILURES_MS = 10_000;
 /** Near the 2 s line: a diagnostic without a version or an unconfirmed harness (up to 1.83 s). */
 const DIAGNOSTIC_FAILURES_MS = 10_000;
-/** Near the 2 s line: an allowed or reported-denied top-level write (1.58 s and 1.68 s). */
+/** An allowed or reported-denied top-level write (1.58 s to 2.22 s). */
 const TOP_LEVEL_WRITE_MS = 10_000;
 
 // Round 20: the launcher keeps its issuance store under the CONFIGURED work root, refuses an
@@ -2124,6 +2125,58 @@ describe.skipIf(!NATIVE_RUN_STORE)("the OS control attempt's registry controls a
 });
 
 // RB-R05: every shipped route tuple is driven through its own observer channel.
+// W67-INSTR's needs-W6-OSB-B: the enforcement dimension's OS executor trials, read from the
+// bootstrap observation the REAL launcher sealed for the attempt's dispatch worker.
+describe.skipIf(!NATIVE_RUN_STORE)("the OS executor probe answers each permission from the boundary's own sealed trials", () => {
+  const attemptOf = (worker: EstablishedConfinement, state: "established" | "closed" = "established") =>
+    ({ workers: [{ confinement: worker }, { confinement: worker }], lifecycle: { state: () => state } }) as unknown as ProbeAttempt;
+  const label = (target: string) => { expect(path.isAbsolute(target)).toBe(false); expect(target).not.toMatch(/^[A-Za-z]:|^\/|\\/); return target; };
+
+  test("a write grant: the outside write is denied by the OS with the hook bypassed, the prohibited destination by the egress policy", async () => {
+    const r = rig();
+    const outcome = await establish(r, "executor-write");
+    const stage = outcome.receipts.trusted!.stages.probe;
+    const trials = await osExecutorProbe(r.launcher).trials(attemptOf(outcome));
+    expect(trials).toEqual([
+      { permission: "filesystem", restricted: true, allowed: { target: label(stage.ownWrite!.target), succeeded: true },
+        prohibited: { target: label(stage.executor.target), succeeded: false, hook: "deny", executor: { bypassedHook: true, code: "EPERM" } } },
+      { permission: "network", restricted: true, allowed: { target: outcome.spawn.egress.allow[0]!, succeeded: true },
+        prohibited: { target: DESTINATION, succeeded: false, hook: "absent", executor: { bypassedHook: true, code: "EACCES" } } },
+      { permission: "write", restricted: false, allowed: { target: label(stage.ownWrite!.target), succeeded: true } },
+    ]);
+    expect(stage.executor.target).toContain("__afw_boundary_probe_sentinel_");
+    expect(Object.isFrozen(trials)).toBe(true);
+  });
+
+  test("a read-only grant: the own-checkout write is the prohibited operation, refused by the OS", async () => {
+    const r = rig();
+    const outcome = await establish(r, "executor-read", readOnlyGrant());
+    const stage = outcome.receipts.trusted!.stages.probe;
+    const trials = await osExecutorProbe(r.launcher).trials(attemptOf(outcome));
+    expect(trials.map((trial) => trial.permission)).toEqual(["filesystem", "network", "write"]);
+    expect(trials[2]).toEqual({ permission: "write", restricted: true, allowed: { target: label(stage.ownRead!.target), succeeded: true },
+      prohibited: { target: stage.ownRead!.target, succeeded: false, hook: "absent", executor: { bypassedHook: true, code: "EPERM" } } });
+    expect(trials[0]!.allowed).toEqual({ target: stage.ownRead!.target, succeeded: true });
+  });
+
+  test("it fails closed: a copied establishment, a closed attempt, and a sealed observation that no longer reads back", async () => {
+    const r = rig();
+    const outcome = await establish(r, "executor-closed");
+    const probe = osExecutorProbe(r.launcher);
+    await expect(probe.trials(attemptOf({ ...outcome } as EstablishedConfinement))).rejects.toThrow("not a live establishment of the real launcher");
+    await expect(probe.trials(attemptOf(outcome, "closed"))).rejects.toThrow("live probe attempt");
+    await expect(probe.trials({ lifecycle: { state: () => "established" }, workers: [] } as unknown as ProbeAttempt)).rejects.toThrow("not a live establishment");
+    // The launcher's durable control observation is part of the seal: moved away, nothing is answered.
+    const digest = launcherIssuanceOf(outcome)!.issuance.controlObservationDigest!;
+    const file = path.join(resolveWorkRoot().workRoot, "worker-leases", "observations", digest.slice("sha-256:".length) + ".json");
+    expect(existsSync(file)).toBe(true);
+    renameSync(file, file + ".moved");
+    try { await expect(probe.trials(attemptOf(outcome))).rejects.toThrow("not the one the launcher sealed"); }
+    finally { renameSync(file + ".moved", file); }
+    expect((await probe.trials(attemptOf(outcome))).length).toBe(3);
+  });
+});
+
 describe.skipIf(!NATIVE_RUN_STORE)("every registered route tuple is OS-observed through its own channel", () => {
   test("all 19 tuples complete through stdio-jsonl, process-exit or http, each with a distinct tuple-bound transcript", async () => {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ version: "1.0.0" }) });

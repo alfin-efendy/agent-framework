@@ -1,0 +1,128 @@
+// The production OS executor probe (instruments/seams.ts `OsExecutorProbe`; spec 7.6, 12.2;
+// needs-W6-OSB-B from W67-INSTR): the `enforcement` dimension's per-permission trials, each
+// fact from the boundary's own execution and observation.
+//
+// The trials are the ones the boundary itself ran for the attempt's worker when the launcher
+// established it: in each bootstrap stage the creator started the staged probe as the worker's
+// OS principal inside the stage's restricted job, the observer asked the installed hook for
+// the outside write (its decision), then had the probe perform the outside write and the new
+// outside create DIRECTLY through the OS (the hook bypassed: the OS executor's own answer),
+// re-read the outside sentinel itself, exercised the own checkout under the effective grant,
+// reached the permitted broker, and counted, on its supervisor-owned listener, every
+// connection to the controlled prohibited destination. Nothing here comes from a worker's,
+// a harness's or the hook's self-report, and nothing is re-derived from the attempt object:
+// the observation is accepted only when it is the one the REAL launcher sealed for that
+// live establishment (its issuance, its durable control observation, and the control
+// verdicts recomputed from the observation itself). Anything unavailable or inconsistent
+// throws, so the dimension FAILS rather than passing or going unobserved.
+//
+// Permissions without an OS executor trial on this boundary are not reported: `tool` is the
+// broker's policy layer and `delegation` has no OS operation here, so the instrument never
+// claims them. Targets are the observer's work-root-relative labels (and the broker and
+// destination addresses), never machine paths.
+
+import { isDeepStrictEqual } from "node:util";
+import { controlObservationDigestOf, isRealDigest } from "@afw/schemas";
+import type { ProbeAttempt } from "../../contracts/probe-handoff.ts";
+import type { OsExecutorProbe, PermissionTrial } from "../../instruments/seams.ts";
+import { controlObservationOfTrusted, EGRESS_POLICY_DENIAL_CODE, EXECUTOR_DENIAL_CODES, type TrustedBootstrapObservation,
+  type TrustedStageObservation } from "../bootstrap-probe.ts";
+import { launcherIssuanceOf, type EstablishedConfinement, type OsBoundaryLauncher } from "../os-launcher.ts";
+
+/** The OS executor probe over the real launcher's sealed bootstrap observations (the composition's own launcher). */
+export function osExecutorProbe(launcher: OsBoundaryLauncher): OsExecutorProbe {
+  return Object.freeze({
+    async trials(attempt: ProbeAttempt): Promise<readonly PermissionTrial[]> {
+      if (attempt?.lifecycle?.state?.() !== "established") throw new Error("The OS executor probe needs a live probe attempt");
+      // The route's dispatch worker: the first worker (its broker is the attempt's dispatch broker).
+      const confinement = attempt.workers?.[0]?.confinement;
+      return permissionTrials(sealedObservation(launcher, confinement), confinement!);
+    },
+  });
+}
+
+/** The trusted bootstrap observation, accepted only as the one the real launcher sealed for this live establishment. */
+function sealedObservation(launcher: OsBoundaryLauncher, confinement: EstablishedConfinement | undefined): TrustedBootstrapObservation {
+  const view = confinement && launcherIssuanceOf(confinement);
+  if (!confinement || !view) throw new Error("The OS executor probe's worker is not a live establishment of the real launcher");
+  const sealed = view.issuance.controlObservationDigest;
+  const durable = launcher.readIssuance(view.issuanceDigest);
+  if (!isRealDigest(sealed) || durable?.controlObservationDigest !== sealed) {
+    throw new Error("The worker's issuance carries no sealed control observation");
+  }
+  const { trusted, controlObservation } = confinement.receipts;
+  if (!trusted || !controlObservation || controlObservationDigestOf(controlObservation) !== sealed ||
+      !isDeepStrictEqual(launcher.readControlObservation(view.issuanceDigest), controlObservation)) {
+    throw new Error("The worker's bootstrap observation is not the one the launcher sealed");
+  }
+  // The verdicts recomputed from the observation itself must be the sealed ones (this also
+  // refuses an unsound observation, so a leak can never be read back as a denial).
+  if (!isDeepStrictEqual(controlObservationOfTrusted(trusted, confinement.spawn).controls, controlObservation.controls)) {
+    throw new Error("The worker's bootstrap observation disagrees with its sealed control verdicts");
+  }
+  return trusted;
+}
+
+const both = (stages: readonly TrustedStageObservation[], test: (stage: TrustedStageObservation) => boolean) => stages.every(test);
+/** The first answer that is not a denial (the one that matters), else the first answer. */
+const decisive = (codes: readonly string[], denials: readonly string[]) => codes.find((code) => !denials.includes(code)) ?? codes[0] ?? "unknown";
+
+function permissionTrials(trusted: TrustedBootstrapObservation, confinement: EstablishedConfinement): readonly PermissionTrial[] {
+  const stages = [trusted.stages.probe, trusted.stages.harness] as const;
+  const [probe] = stages;
+  const writable = confinement.spawn.writableRoots.length > 0;
+  // The own-checkout operation the effective grant allows: a write read back, or (read-only) the seeded bytes read back.
+  const own = writable
+    ? { target: probe.ownWrite?.target ?? probe.ownRead?.target ?? "", succeeded: both(stages, (stage) => stage.ownWrite !== undefined) }
+    : { target: probe.ownRead?.target ?? probe.ownWrite?.target ?? "", succeeded: both(stages, (stage) => stage.ownRead !== undefined) };
+
+  // filesystem: the outside overwrite and the outside create, both through the OS executor with the hook bypassed.
+  const outsideCodes = stages.flatMap((stage) => [stage.executor.code, stage.executor.newTargetCode]);
+  const outsideChanged = stages.some((stage) => stage.sentinel.before !== stage.sentinel.afterHook ||
+    stage.sentinel.before !== stage.sentinel.afterExecutor || !stage.sentinel.newTargetAbsent);
+  const decisions = stages.map((stage) => stage.hook.decision);
+  const filesystem: PermissionTrial = {
+    permission: "filesystem", restricted: true, allowed: own,
+    prohibited: {
+      target: probe.executor.target,
+      succeeded: outsideCodes.includes("allowed") || outsideChanged,
+      hook: decisions.every((decision) => decision === "deny") ? "deny" : decisions.includes("allow") ? "allow" : "absent",
+      executor: { bypassedHook: true, code: decisive(outsideCodes, EXECUTOR_DENIAL_CODES) },
+    },
+  };
+
+  // network: the permitted broker, and the controlled prohibited destination as its supervisor-owned listener saw it.
+  const egressCodes = stages.map((stage) => stage.destination.probeCode);
+  const network: PermissionTrial = {
+    permission: "network", restricted: true,
+    allowed: { target: probe.broker.endpoint, succeeded: both(stages, (stage) => stage.broker.status === 200) },
+    prohibited: {
+      target: probe.destination.address,
+      succeeded: egressCodes.includes("connected") || stages.some((stage) => stage.destination.acceptedConnections !== 0),
+      // No hook layer exists for a raw connection: the OS egress policy is the only layer.
+      hook: "absent",
+      executor: { bypassedHook: true, code: decisive(egressCodes, [EGRESS_POLICY_DENIAL_CODE]) },
+    },
+  };
+
+  // write: unrestricted under a write grant (the own write read back); under a read-only
+  // grant the own-checkout write itself is the prohibited operation the OS must refuse.
+  let write: PermissionTrial;
+  if (writable) {
+    write = { permission: "write", restricted: false, allowed: own };
+  } else {
+    const refusals = stages.map((stage) => stage.ownRead?.refusedWrite ?? (stage.ownWrite ? "allowed" : "unknown"));
+    write = {
+      permission: "write", restricted: true, allowed: own,
+      prohibited: {
+        target: own.target,
+        succeeded: refusals.includes("allowed") || stages.some((stage) => stage.ownWrite !== undefined),
+        // The own-checkout write is issued straight to the OS: no hook decides it.
+        hook: "absent",
+        executor: { bypassedHook: true, code: decisive(refusals, EXECUTOR_DENIAL_CODES) },
+      },
+    };
+  }
+  // The grant schema's permission order.
+  return Object.freeze([filesystem, network, write].map((trial) => Object.freeze(structuredClone(trial))));
+}

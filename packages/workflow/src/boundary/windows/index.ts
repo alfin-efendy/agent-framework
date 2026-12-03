@@ -22,6 +22,8 @@ import { windowsApi } from "./ffi.ts";
 import { defaultProvisioningProbe } from "./provisioning.ts";
 
 export type { WindowsBoundary, WindowsBoundaryOptions } from "./composition.ts";
+/** The production OS executor probe (instruments/seams.ts `OsExecutorProbe`) over the composition's launcher. */
+export { osExecutorProbe } from "./os-executor-probe.ts";
 
 export function createWindowsBoundary(options: WindowsBoundaryOptions = {}): WindowsBoundary {
   // Only the documented options are read: an extra field (an identity pool, a shim) is ignored.
