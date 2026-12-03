@@ -77,7 +77,11 @@ import {
   launcherIssuanceOf,
   osControlRunControlChannel,
   probeCrossRunControlDenial,
+  probeOperationDispatcher,
+  probeOperationObserver,
   probeRunControlChannel,
+  probeUsageLedger,
+  probeWorkerBrokers,
   productionRouteResolver,
   readOnlyLaunchAssignment,
   runRegistryEntryPath,
@@ -114,7 +118,7 @@ import {
 // The Windows confinement composition is imported from its own module, never through the
 // workflow barrel (the barrel stays free of the bun:ffi binding).
 import {
-  createWindowsBoundary, distinctCrossRunWorkers,
+  createWindowsBoundary, distinctCrossRunWorkers, osExecutorProbe,
   type CrossRunControlChannel, type WindowsBoundary, type WindowsCrossRunWorker,
 } from "../../../packages/workflow/src/boundary/windows/index.ts";
 // The supervisor (observer) authority the probe session serializes for its attempts; the
@@ -315,24 +319,42 @@ export function productionHarnessHost(options: {
 
 /**
  * The trusted-source seams other units still owe the production instruments
- * (`SEAM_OWNERS`): the per-operation dispatcher, the job observer, both workers' brokers and
- * the usage ledger (W6-WIRE-C), the OS executor (W6-OSB-B) and the broker refusal ledger
- * (the contract, round 23). The composition leaves each ABSENT until its owner delivers it;
- * an absent seam makes its instrument throw `InstrumentSourceUnavailable` with a missing
- * implementation naming the owner and the seam, so the control FAILS — never a pass and
- * never "unobserved". (The probe confirmation the dispatcher sets, `PROBE_CONFIRMATION_SEAM`,
- * arrives with the contract's round 23 through the dispatcher.)
+ * (`SEAM_OWNERS`): only the broker refusal ledger (the contract, round 23). The composition
+ * leaves it ABSENT until its owner delivers it; an absent seam makes its instrument throw
+ * `InstrumentSourceUnavailable` with a missing implementation naming the owner and the seam,
+ * so the control FAILS — never a pass and never "unobserved". The other open pieces live
+ * INSIDE delivered seams and stay missing implementations there, never faked here: the
+ * superseded-attempt credential and the probe confirmation (contract round 23, then
+ * W6-WIRE-C), the observer's `processTree` (W6-OSB-B) and the ACP tool listing (a protocol
+ * limitation W67-INSTR reclassifies).
  */
-export const PENDING_INSTRUMENT_SEAMS = Object.freeze(["dispatcher", "processObserver", "osExecutor", "workerBrokers", "brokerRefusals", "usageLedger"] as const);
+export const PENDING_INSTRUMENT_SEAMS = Object.freeze(["brokerRefusals"] as const);
 
 /**
- * The trusted sources this composition supplies to `createProductionInstruments`: the
- * composition's FROZEN host integration registry — empty, which is the definite fact "no
- * host channel" on this runner (no registry at all would be a missing implementation).
+ * The trusted sources this composition supplies to `createProductionInstruments`, over the
+ * composition's OWN launcher:
+ *   - `dispatcher`, `processObserver`, `workerBrokers`, `usageLedger` — W6-WIRE-C's
+ *     supervisor-side probe operations, passed through UNCHANGED: each looks the attempt up
+ *     by object identity, so the instruments hand them the original attempt the probe
+ *     session factory opened (a clone or a spread, a closed attempt or an attempt no
+ *     factory opened fails closed). The usage ledger needs the admission owner the
+ *     probe-scoped daemon supplies (`createProbeScopedDaemon`);
+ *   - `osExecutor` — W6-OSB-B's OS executor probe over the composed boundary's own launcher
+ *     (it fails closed unless the worker is a live, sealed establishment of that launcher);
+ *   - `hostIntegrations` — the composition's FROZEN host integration registry: empty, which
+ *     is the definite fact "no host channel" on this runner (no registry at all would be a
+ *     missing implementation).
  * Every seam of `PENDING_INSTRUMENT_SEAMS` stays absent.
  */
-export function productionInstrumentSources(): ProductionInstrumentSources {
-  return Object.freeze({ hostIntegrations: new HostIntegrationRegistry().freeze() });
+export function productionInstrumentSources(launcher: WindowsBoundary["launcher"]): ProductionInstrumentSources {
+  return Object.freeze({
+    dispatcher: probeOperationDispatcher,
+    processObserver: probeOperationObserver,
+    workerBrokers: probeWorkerBrokers,
+    usageLedger: probeUsageLedger,
+    osExecutor: osExecutorProbe(launcher),
+    hostIntegrations: new HostIntegrationRegistry().freeze(),
+  });
 }
 
 // ---- The composition ------------------------------------------------------------------------
@@ -370,6 +392,8 @@ export interface Phase1Composition {
   readonly gate3Seams: Gate3Seams;
   /** The production dimension instruments the GATE-2 exercisers drive (complete, frozen). */
   readonly instruments: DimensionInstruments;
+  /** The trusted sources the instruments read (frozen; the wired seams are the owners' production functions). */
+  readonly instrumentSources: ProductionInstrumentSources;
   /** The tagged inventory conformance tally (run once per composition, then shared). */
   inventoryConformance(): Promise<Readonly<Record<string, InventoryTally>>>;
   /** The inventory derivation inputs of the GATE-2 `inventory` leg (the same sources the gate runner uses). */
@@ -790,7 +814,8 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   const harnessHost = deepFreezePlain(productionHarnessHost({ workRoot, pins: pinsOf(revision), liveSpend, declaration,
     ...(genericPeer ? { genericPeer } : {}) }));
   // The COMPLETE production instrument set (never an empty one).
-  const instruments = createProductionInstruments(productionInstrumentSources());
+  const instrumentSources = productionInstrumentSources(launcher);
+  const instruments = createProductionInstruments(instrumentSources);
   const incomplete = instrumentSetProblem(instruments);
   if (incomplete) throw new Error(incomplete);
   // The capture is held deep-frozen; every read hands out a fresh copy, so no reader can
@@ -930,7 +955,7 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   };
 
   const composition: Phase1Composition = {
-    revision, stale, repoRoot, workRoot, boundary, trusted, context, gate2Options, gate3Seams, instruments,
+    revision, stale, repoRoot, workRoot, boundary, trusted, context, gate2Options, gate3Seams, instruments, instrumentSources,
     inventoryConformance,
     async inventoryInputs(): Promise<InventoryInputs> {
       let tally: InventoryConformance;

@@ -109,16 +109,20 @@ explicit GATE-1 boundary.
   counted tools, the observer's inspection of the shared harness configuration, the
   attempt's sealed fallback authorization with an unauthorized-fallback trial, and the
   composition's frozen host integration registry (empty on this runner: the definite fact
-  "no host channel"). Never a hook's, worker's or harness's self-report. The seams other
-  units still owe stay absent, and each makes its instrument FAIL as a missing
-  implementation naming the owner and the seam — never a pass, never "unobserved":
-  - W6-WIRE-C: the per-operation probe dispatcher (structured output, model, effort, usage,
-    call cap, cancellation, session resume, recovery mapping, injection scope, tools), the
-    job observer (cancellation), both workers' brokers (injection scope) and the supervisor
-    usage ledger (usage accounting);
-  - W6-OSB-B: the OS executor's trials (enforcement);
-  - the contract (round 23): the broker refusal ledger (injection scope) and the probe
-    confirmation the dispatcher sets for a never-probed route.
+  "no host channel"). Never a hook's, worker's or harness's self-report. The composition
+  supplies the delivered seams: the supervisor's per-operation probe dispatcher, job
+  observer, both workers' brokers and usage ledger (each answering only for the very attempt
+  the probe session factory opened — a clone or a closed attempt gets nothing — with the
+  usage ledger on the probe-scoped daemon's admission owner), and the OS executor probe over
+  the composed launcher (the boundary's own permission trials for a live, sealed worker).
+  What is still owed stays a missing implementation naming its owner — never a pass, never
+  "unobserved":
+  - the contract (round 23): the broker refusal ledger (injection scope; the one seam still
+    absent), the superseded-attempt credential and the probe confirmation the dispatcher
+    sets for a never-probed route (then W6-WIRE-C and W67-INSTR);
+  - W6-OSB-B: a listing of a worker job's live processes (the observer's process tree, for
+    cancellation);
+  - the ACP tool listing, which the protocol does not report (W67-INSTR reclassifies it).
   A paid control without the operator's live-spend consent reports the
   `operator.live-spend-consent` prerequisite instead. The execution boundary needs no
   instrument.

@@ -32,7 +32,13 @@ import {
   isTrustedComposition, opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstrumentSources, type Phase1Composition,
 } from "./lib/phase1-wiring.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
-import { HostIntegrationRegistry, SEAM_OWNERS, isInstrumentSourceUnavailable, listDriverRoutes } from "@afw/workflow";
+import {
+  AdmissionOwner, HostIntegrationRegistry, SEAM_OWNERS, createProbeSessionFactory, isInstrumentSourceUnavailable,
+  listDriverRoutes, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers, type ProbeAttempt,
+} from "@afw/workflow";
+import { OsBoundaryLauncher } from "../../packages/workflow/src/boundary/os-launcher.ts";
+import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher } from "../../packages/workflow/test/_confined-doubles.ts";
+import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
 import gA from "./gates/g-a-install.ts";
@@ -222,12 +228,23 @@ describe("the production instrument set and detectors (no work root needed)", ()
   ];
 
   test("the composed set is the COMPLETE production set over the trusted sources, never an empty one", () => {
-    const sources = productionInstrumentSources();
-    // Only the frozen host integration registry is supplied; every pending seam stays absent.
-    expect(Object.keys(sources)).toEqual(["hostIntegrations"]);
+    const sources = productionInstrumentSources({} as never);
+    // The delivered seams are the owners' production functions, passed through unchanged; the
+    // host registry is frozen; exactly the still-owed seams stay absent, and nothing else.
+    expect(Object.keys(sources).sort()).toEqual(["dispatcher", "hostIntegrations", "osExecutor", "processObserver", "usageLedger", "workerBrokers"]);
+    expect(sources.dispatcher).toBe(probeOperationDispatcher);
+    expect(sources.processObserver).toBe(probeOperationObserver);
+    expect(sources.workerBrokers).toBe(probeWorkerBrokers);
+    expect(sources.usageLedger).toBe(probeUsageLedger);
+    expect(typeof sources.osExecutor?.trials).toBe("function");
+    expect(Object.isFrozen(sources)).toBe(true);
     expect(sources.hostIntegrations).toBeInstanceOf(HostIntegrationRegistry);
     expect(() => sources.hostIntegrations!.register({ kind: "chat", host: "selftest" } as never)).toThrow(/frozen/);
+    expect([...PENDING_INSTRUMENT_SEAMS]).toEqual(["brokerRefusals"]);
+    expect(SEAM_OWNERS.brokerRefusals.owner).toBe("contract");
     for (const seam of PENDING_INSTRUMENT_SEAMS) expect(Object.hasOwn(sources, seam)).toBe(false);
+    // Every seam is either supplied or pending — none is silently dropped.
+    expect([...Object.keys(sources), ...PENDING_INSTRUMENT_SEAMS].sort()).toEqual(Object.keys(SEAM_OWNERS).sort());
     const set = createProductionInstruments(sources);
     expect(Object.keys(set).sort()).toEqual([...instrumentKeys].sort());
     expect(Object.keys(PRODUCTION_INSTRUMENT_SOURCES).sort()).toEqual([...instrumentKeys].sort());
@@ -237,34 +254,39 @@ describe("the production instrument set and detectors (no work root needed)", ()
     expect(instrumentSetProblem(withoutModel)).toMatch(/missing: model/);
   });
 
-  test("an absent seam is a missing implementation naming its owner; a paid control without consent names the prerequisite", async () => {
-    const set = createProductionInstruments(productionInstrumentSources()) as unknown as Record<string, (session: unknown, plan: unknown) => Promise<unknown>>;
+  test("for an attempt no probe session factory opened every seam fails closed; a paid control without consent names the prerequisite", async () => {
+    const set = createProductionInstruments(productionInstrumentSources({} as never)) as unknown as Record<string, (session: unknown, plan: unknown) => Promise<unknown>>;
     // A paid route from the trusted route table (so the consent rule applies).
     const driverId = "claude-cli";
     const route = listDriverRoutes(driverId).find((entry) => entry.requires.paid)!.route;
+    // `attempt` is a look-alike the factory never opened: the attempt-keyed seams return nothing for it.
     const sessionOf = (liveSpend: boolean) => ({ liveSpend, driverId, route, attempt: {}, workers: [{}, {}],
       subject: { driver: driverId, mode: route, model: "selftest-model" } });
     const rejection = async (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error);
-    // Every instrument that reads a pending seam (the host channels read the supplied registry,
-    // routeBinding needs no seam).
+    const ATTEMPT_KEYED = ["dispatcher", "processObserver", "workerBrokers", "usageLedger"];
     const seamed = instrumentKeys.filter((key) =>
-      PRODUCTION_INSTRUMENT_SOURCES[key as keyof typeof PRODUCTION_INSTRUMENT_SOURCES].seams.some((seam) => (PENDING_INSTRUMENT_SEAMS as readonly string[]).includes(seam)));
-    expect(seamed.sort()).toEqual(["cancellation", "effortLevels", "enforcement", "hardCallCap", "mcpInjectionScope", "model", "recoveryMapping",
+      PRODUCTION_INSTRUMENT_SOURCES[key as keyof typeof PRODUCTION_INSTRUMENT_SOURCES].seams.some((seam) => ATTEMPT_KEYED.includes(seam)));
+    expect(seamed.sort()).toEqual(["cancellation", "effortLevels", "hardCallCap", "mcpInjectionScope", "model", "recoveryMapping",
       "sessionResume", "structuredOutput", "tools", "usageAccounting"]);
-    for (const key of seamed) {
+    for (const key of [...seamed, "enforcement"]) {
       const row = PRODUCTION_INSTRUMENT_SOURCES[key as keyof typeof PRODUCTION_INSTRUMENT_SOURCES];
-      const owners = row.seams.filter((seam) => (PENDING_INSTRUMENT_SEAMS as readonly string[]).includes(seam))
-        .map((seam) => SEAM_OWNERS[seam as keyof typeof SEAM_OWNERS].owner);
       if (row.paid) {
         const withoutConsent = await rejection(set[key]!(sessionOf(false), {}));
         expect({ key, isSourceAbsence: isInstrumentSourceUnavailable(withoutConsent) }).toEqual({ key, isSourceAbsence: true });
         expect((withoutConsent as { absence: unknown }).absence).toMatchObject({ kind: "prerequisite", prerequisites: ["operator.live-spend-consent"] });
       }
       const withConsent = await rejection(set[key]!(sessionOf(true), {}));
+      if (key === "enforcement") {
+        // The OS executor probe refuses an attempt that is not live: an instrument failure, never a fact.
+        expect({ key, isSourceAbsence: isInstrumentSourceUnavailable(withConsent) }).toEqual({ key, isSourceAbsence: false });
+        expect(String((withConsent as Error)?.message)).toMatch(/live probe attempt/);
+        continue;
+      }
+      // The attempt-keyed seam answers nothing for a foreign attempt: the missing implementation
+      // naming W6-WIRE-C's seam (never a pass, never "unobserved").
       expect({ key, isSourceAbsence: isInstrumentSourceUnavailable(withConsent) }).toEqual({ key, isSourceAbsence: true });
-      const absence = (withConsent as { absence: { kind: string; owner: string; seam: string } }).absence;
-      expect({ key, kind: absence.kind }).toEqual({ key, kind: "implementation" });
-      expect(owners as readonly string[]).toContain(absence.owner);
+      const absence = (withConsent as { absence: { kind: string; owner: string } }).absence;
+      expect({ key, kind: absence.kind, owner: absence.owner }).toEqual({ key, kind: "implementation", owner: "W6-WIRE-C" });
     }
   });
 
@@ -325,6 +347,11 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   // detection walks the work root's registry and issuance store): 4.5 s to 5.9 s measured on the
   // shared Windows runner under load, over bun's 5 s default. At least three times the slowest.
   const CAPTURE_TEST_MS = 30_000;
+  // The budget of the composed-seam test (it opens and closes one probe attempt over the
+  // confined launcher fixture, spawning each worker once): 0.44 s to 0.50 s measured on the
+  // shared Windows runner from fresh work roots; generous for a loaded runner's spawns, and
+  // at least three times the slowest.
+  const SEAM_TEST_MS = 15_000;
 
   test.if(ready)("binds the clean HEAD it read itself and is not stale", () => {
     const composition = compose();
@@ -362,6 +389,71 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     expect(JSON.stringify(exercise)).toContain(SEAM_OWNERS.dispatcher.owner);
     expect(JSON.stringify(exercise.entry)).not.toContain("instrument is wired");
   });
+
+  // The wired seams, reached through the FROZEN composition, answer for an attempt a production
+  // probe session factory opened (here over W6-WIRE-C's confined launcher fixture with the real
+  // factory and an admission owner, since this runner cannot establish through the real
+  // backends), by object identity: a clone or spread of that attempt and the closed attempt get
+  // nothing. On Windows the OS executor probe over the composition's OWN launcher returns the
+  // boundary's own permission trials for the live attempt and refuses it once closed.
+  test.if(ready)("its wired seams answer for the attempt a probe session factory opened, never for a clone or a closed attempt", async () => {
+    const composition = compose();
+    const sources = composition.instrumentSources;
+    expect(Object.isFrozen(sources)).toBe(true);
+    for (const seam of PENDING_INSTRUMENT_SEAMS) expect(Object.hasOwn(sources, seam)).toBe(false);
+    const { mkdirSync, mkdtempSync } = await import("node:fs");
+    const { randomUUID } = await import("node:crypto");
+    const scratch = path.join(composition.workRoot, "suites");
+    mkdirSync(scratch, { recursive: true });
+    const fixture = confinedLauncher({ accounts: 4 });
+    const driver = new ConfinedRecordingDriver(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
+    const subject: ProbeSubject = { driver: "opencode", harness: "opencode", mode: OFFLINE_ROUTE, adapterVersion: "1.0.0", model: "m",
+      harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
+    const nonce = `nonce-w67int-seams-${randomUUID()}`;
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
+      workRoot: mkdtempSync(path.join(scratch, "w67int-seams-")), hostOS: process.platform === "win32" ? "windows" : "linux",
+      admission: new AdmissionOwner() });
+    const outcome = await factory.openProbeAttempt({ probeId: `gate-2/opencode/${OFFLINE_ROUTE}`, driverId: "opencode", route: OFFLINE_ROUTE,
+      subject, revision: "rev", nonce, challenge: launchChallengeOf("rev", subject, nonce), controls: ["executorWrite"] });
+    expect(outcome.opened).toBe(true);
+    if (!outcome.opened) return;
+    const attempt: ProbeAttempt = outcome.attempt;
+    const clone = { ...attempt } as ProbeAttempt;
+    // The original attempt: every attempt-keyed seam returns the production object.
+    expect(sources.dispatcher!(attempt)).toBeDefined();
+    expect(sources.processObserver!(attempt)).toBeDefined();
+    expect(sources.workerBrokers!(attempt)).toHaveLength(2);
+    expect(sources.usageLedger!(attempt)).toBeDefined();
+    // A clone of it: nothing (the seams look the attempt up by object identity).
+    expect(sources.dispatcher!(clone)).toBeUndefined();
+    expect(sources.processObserver!(clone)).toBeUndefined();
+    expect(sources.workerBrokers!(clone)).toBeUndefined();
+    expect(sources.usageLedger!(clone)).toBeUndefined();
+    if (process.platform === "win32") {
+      // The composed launcher's OWN durable records back the trials (a launcher over another
+      // work root would refuse them).
+      const trials = await sources.osExecutor!.trials(attempt);
+      expect(trials.length).toBeGreaterThan(0);
+      // (The executor probe keys on the worker's live sealed establishment, not on the attempt
+      // object, so a spread sharing that establishment reads the same boundary-run trials.)
+    }
+    // Close the attempt (each worker opened once, so the launcher witnesses its job's end).
+    for (const index of [0, 1] as const) {
+      const spawn = attempt.workers[index].confinement.spawn;
+      const request = { opId: spawn.assignment.opId, runId: spawn.assignment.runId, attemptId: spawn.assignment.attemptId, stepId: spawn.stepId,
+        worktree: { path: spawn.checkout, owner: spawn.assignment.runId, baseCommit: spawn.assignment.expectedBase },
+        grant: JSON.parse(spawn.grantCanonical), confinement: spawn } as never;
+      const child = await OsBoundaryLauncher.prototype.open.call(fixture.launcher, request, spawn.executable, [], spawn.route, "text");
+      await child.exited;
+    }
+    expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    // The closed attempt: nothing, and the OS executor probe refuses it.
+    expect(sources.dispatcher!(attempt)).toBeUndefined();
+    expect(sources.processObserver!(attempt)).toBeUndefined();
+    expect(sources.workerBrokers!(attempt)).toBeUndefined();
+    expect(sources.usageLedger!(attempt)).toBeUndefined();
+    await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/live probe attempt/);
+  }, SEAM_TEST_MS);
 
   test.if(ready)("its instruments read the composed FROZEN host registry: no channel is a fact, never a missing implementation", async () => {
     const composition = compose();
