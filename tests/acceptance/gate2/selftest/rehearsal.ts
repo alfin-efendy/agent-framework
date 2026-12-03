@@ -254,36 +254,96 @@ function accessControlFile(op: "read" | "write", target: string, data = ""): ({ 
 // ---- the run-store permission rig: REAL native entries on the rehearsal registry ----------
 
 /**
- * A Linux worker principal no real account holds: a high numeric uid (never the directory
- * owner). Windows principals are real accounts instead (`rehearsalWindowsAccounts`).
+ * The id of a worker principal no real account holds: a high number (never the directory
+ * owner's uid). On a POSIX host it is the worker's uid; on Windows it is the relative id of a
+ * synthetic account SID in the launcher's random domain (a supplemental pool account).
  */
-function rehearsalLinuxPrincipalOf(domain: readonly [number, number, number], index: number): string {
+function rehearsalSyntheticPrincipalOf(domain: readonly [number, number, number], index: number): string {
   return String(400000 + (domain[0] % 50000) * 16 + index);
 }
 
-let lookupAccounts: string[] | undefined;
 /**
- * The Windows worker accounts of the rehearsal: REAL, disabled, non-administrator local
- * accounts, because the launcher resolves every recorded principal to a specific user
- * through the native account lookup (`windowsApi().lookupAccount`, which has no injection
- * seam). They are used ONLY for those SID lookups and for deny entries on scratch
- * directories: never logged on, never enabled, never changed.
+ * The most REAL native accounts a rehearsal launcher holds on Windows: the two workers of one
+ * probe attempt. Every further worker of the pool is a supplemental account whose principal
+ * only the launcher's composed account lookup answers.
  */
-function rehearsalWindowsAccounts(count: number): string[] {
-  lookupAccounts ??= (() => {
-    const listed = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+export const REHEARSAL_NATIVE_ACCOUNTS = 2;
+/** The test-only variable that makes the rig behave as if the host had only its first N native accounts (sorted by SID). */
+export const NATIVE_ACCOUNT_LIMIT_VARIABLE = "AFW_TEST_NATIVE_ACCOUNT_LIMIT";
+
+/** A rehearsal asked for more native accounts than the host has (or than the test-only limit leaves): never a silent cap. */
+export class RehearsalNativeAccountShortage extends Error {
+  override name = "RehearsalNativeAccountShortage";
+}
+/** The test-only native-account limit is not a non-negative integer. */
+export class RehearsalNativeAccountLimitInvalid extends Error {
+  override name = "RehearsalNativeAccountLimitInvalid";
+}
+
+/** The simulated native-account limit (undefined when unset); an invalid value is a named error on every host. */
+export function rehearsalNativeAccountLimit(env: Readonly<Record<string, string | undefined>> = process.env): number | undefined {
+  const value = env[NATIVE_ACCOUNT_LIMIT_VARIABLE];
+  if (value === undefined) return undefined;
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new RehearsalNativeAccountLimitInvalid(`${NATIVE_ACCOUNT_LIMIT_VARIABLE} must be a non-negative integer, not ${JSON.stringify(value)}`);
+  }
+  return Number(value);
+}
+
+/** Order SIDs by their numeric components (locale-independent). */
+function compareSids(a: string, b: string): number {
+  const x = a.split("-").slice(1).map(Number);
+  const y = b.split("-").slice(1).map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    if (x[i] !== y[i]) return (x[i] ?? -1) - (y[i] ?? -1);
+  }
+  return 0;
+}
+
+let nativeAccountListing: readonly string[] | undefined;
+/**
+ * Every disabled, non-administrator local account of this Windows host that the native lookup
+ * resolves to a user, by name, sorted by SID. Listed once per process.
+ */
+function listNativeAccounts(): readonly string[] {
+  nativeAccountListing ??= (() => {
+    const listed = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
       "Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } | ForEach-Object Name"],
     { encoding: "utf8", windowsHide: true });
     if (listed.status !== 0) throw new Error("the rehearsal could not list the local accounts it uses for native SID lookups");
     const api = windowsApi();
-    return listed.stdout.split(/\r?\n/).map((name) => name.trim()).filter((name) => {
-      if (!name) return false;
+    const accounts = listed.stdout.split(/\r?\n/).map((name) => name.trim()).filter(Boolean).flatMap((name) => {
       const user = api.localUser(name);
-      return user !== undefined && !user.enabled && user.privilege !== "admin" && api.lookupAccount(name)?.user === true;
+      const resolved = api.lookupAccount(name);
+      return user !== undefined && !user.enabled && user.privilege !== "admin" && resolved?.user === true ? [{ name, sid: resolved.sid }] : [];
     });
+    return Object.freeze(accounts.sort((a, b) => compareSids(a.sid, b.sid)).map((account) => account.name));
   })();
-  if (lookupAccounts.length < 2) throw new Error("the rehearsal needs two disabled non-administrator local accounts for native SID lookups");
-  return lookupAccounts.slice(0, Math.max(2, Math.min(count, lookupAccounts.length)));
+  return nativeAccountListing;
+}
+
+/**
+ * The REAL native accounts a rehearsal launcher pools on Windows: the first `count` (at most
+ * `REHEARSAL_NATIVE_ACCOUNTS`) disabled non-administrator local accounts sorted by SID, out of
+ * those the host has, or out of its first N under `AFW_TEST_NATIVE_ACCOUNT_LIMIT=N`. Asking for
+ * more than that leaves is a named error stating both counts, never a silent cap. They serve
+ * ONLY native SID lookups and access-list entries on scratch directories: never logged on,
+ * never enabled, never changed.
+ */
+export function rehearsalNativeAccounts(count: number): string[] {
+  if (!Number.isSafeInteger(count) || count < 0 || count > REHEARSAL_NATIVE_ACCOUNTS) {
+    throw new RangeError(`a rehearsal holds between 0 and ${REHEARSAL_NATIVE_ACCOUNTS} native accounts, not ${count}`);
+  }
+  const limit = rehearsalNativeAccountLimit();
+  if (count === 0) return [];
+  const listed = listNativeAccounts();
+  const available = limit === undefined ? listed : listed.slice(0, limit);
+  if (available.length < count) {
+    throw new RehearsalNativeAccountShortage(`the rehearsal needs ${count} native accounts and found ${available.length} ` +
+      `disabled non-administrator local accounts${limit === undefined ? "" : ` (${NATIVE_ACCOUNT_LIMIT_VARIABLE}=${limit})`}`);
+  }
+  return available.slice(0, count);
 }
 
 const REHEARSAL_ROOT_PREFIX = "gate-2-selftest-root-";
@@ -668,18 +728,43 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
     /** `foreign`: each worker is issued the principal of ANOTHER pool account (the account binding must refuse it). */
     readonly principalDefect?: "foreign" } = {},
 ): OsBoundaryLauncher {
+  if (!Number.isSafeInteger(accounts) || accounts < 1) throw new RangeError(`a rehearsal launcher pools at least one worker account, not ${accounts}`);
+  // The pool. On Windows its FIRST accounts (at most two) are REAL native accounts, for the one
+  // role whose meaning needs them: the two workers of a probe attempt, whose durable issuances
+  // the engine re-reads through the trusted reader (`readLauncherIssuance`, which resolves every
+  // recorded account through the NATIVE lookup), with real access-list entries for real SIDs.
+  // The pool leases in order and every attempt settles its workers, so those two are the ones
+  // an attempt holds. Every further account is a supplemental one (`afw-g2-<tag>-<i>`) whose
+  // synthetic principal only this launcher's composed account lookup answers, never an account
+  // assumed to exist on the host. On a POSIX host every account is supplemental (a uid principal).
+  // The test-only limit is validated on every host (a POSIX host has no native account to limit).
+  rehearsalNativeAccountLimit();
+  const native = process.platform === "win32" ? rehearsalNativeAccounts(Math.min(REHEARSAL_NATIVE_ACCOUNTS, accounts)) : [];
   const tag = randomUUID().slice(0, 8);
   const leaseRoot = rehearsalDir("lease");
   const domain = [randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff)] as const;
-  const poolAccounts = process.platform === "win32" ? rehearsalWindowsAccounts(accounts)
-    : Array.from({ length: accounts }, (_, i) => `afw-g2-${tag}-${i}`);
+  const supplementalPrefix = `afw-g2-${tag}-`;
+  const supplemental = accounts - native.length;
+  const poolAccounts = [...native, ...Array.from({ length: supplemental }, (_, i) => `${supplementalPrefix}${i}`)];
+  /** The index of a supplemental pool account of this launcher (undefined for any other name). */
+  const supplementalIndexOf = (account: string): number | undefined => {
+    const index = account.startsWith(supplementalPrefix) ? Number(account.slice(supplementalPrefix.length)) : Number.NaN;
+    return Number.isSafeInteger(index) && index >= 0 && index < supplemental && account === `${supplementalPrefix}${index}` ? index : undefined;
+  };
+  /** A supplemental account's synthetic account SID in this launcher's random domain. */
+  const syntheticSidOf = (account: string): string | undefined => {
+    const index = supplementalIndexOf(account);
+    return index === undefined ? undefined : `S-1-5-21-${domain.join("-")}-${rehearsalSyntheticPrincipalOf(domain, index)}`;
+  };
   class RehearsalPool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
     protected override resolvePrincipal(account: string) {
       // The known-bad rig issues the principal of the NEXT pool account.
       const index = poolAccounts.indexOf(account);
       const issuedFor = options.principalDefect === "foreign" ? poolAccounts[(index + 1) % poolAccounts.length]! : account;
-      if (process.platform !== "win32") return rehearsalLinuxPrincipalOf(domain, poolAccounts.indexOf(issuedFor));
+      const synthetic = supplementalIndexOf(issuedFor);
+      if (process.platform !== "win32") return rehearsalSyntheticPrincipalOf(domain, synthetic!);
+      if (synthetic !== undefined) return syntheticSidOf(issuedFor)!;
       const resolved = windowsApi().lookupAccount(issuedFor);
       if (!resolved?.user) throw new Error("a rehearsal worker account does not resolve to a local user");
       return resolved.sid;
@@ -699,17 +784,11 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
     if (applied.delete(descriptor)) revokeRunStoreAcl(descriptor);
   };
   // The creation-time token of each worker: on Windows the issued principal IS the account
-  // SID; on a POSIX host each pool account's uid principal maps to this launcher's synthetic
-  // account SID (through the composed API's `resolvePrincipalSid`), so the reading of the
-  // account's child carries that SID.
-  const posixSidOf = (account: string): string | undefined => {
-    const prefix = `afw-g2-${tag}-`;
-    const index = account.startsWith(prefix) ? Number(account.slice(prefix.length)) : Number.NaN;
-    if (!Number.isSafeInteger(index) || index < 0 || index >= accounts) return undefined;
-    return `S-1-5-21-${domain.join("-")}-${rehearsalLinuxPrincipalOf(domain, index)}`;
-  };
+  // SID (native or synthetic); on a POSIX host each pool account's uid principal maps to this
+  // launcher's synthetic account SID (through the composed API's `resolvePrincipalSid`), so
+  // the reading of the account's child carries that SID.
   const accountSidOf = (d: EffectiveLaunchDescriptor) =>
-    windowsAccountSidPattern.test(d.principal.toUpperCase()) ? d.principal.toUpperCase() : posixSidOf(d.account) ?? "";
+    windowsAccountSidPattern.test(d.principal.toUpperCase()) ? d.principal.toUpperCase() : syntheticSidOf(d.account) ?? "";
   const logonRidOf = (d: EffectiveLaunchDescriptor) => Number.parseInt(sha(`logon ${d.challenge}`).slice("sha-256:".length, "sha-256:".length + 6), 16);
   const tokenFactsOf = (d: EffectiveLaunchDescriptor) => rehearsalTokenFacts(accountSidOf(d), logonRidOf(d), options.tokenDefect);
   // The borrowed test handles the creator double passes to the launcher's inspection, each
@@ -788,20 +867,26 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       appliedTo: (descriptor: EffectiveLaunchDescriptor) => applied.has(descriptor)
         ? { runStoreRights: rehearsalRunStoreRights(descriptor, options.rightsDefect) } : undefined } as never,
     bootstrapRunner,
-    // The composed account and token API: Windows accounts resolve natively (the real
-    // disabled local accounts); a creation token is read from the double's borrowed handle;
-    // on a POSIX host a uid principal maps to the synthetic SID its reading carries.
+    // The composed account and token API (the launcher's `windowsApi` backend is its account
+    // lookup seam): on Windows a supplemental account resolves to its synthetic SID here and
+    // nowhere else, and every other account through the native lookup (the real disabled local
+    // accounts); a creation token is read from the double's borrowed handle; on a POSIX host a
+    // uid principal maps to the synthetic SID its reading carries.
     windowsApi: {
       // The launcher looks accounts up only on a Windows host; on a POSIX host no account
       // resolves, so any lookup there fails closed.
-      lookupAccount: (account: string) => process.platform === "win32" ? windowsApi().lookupAccount(account) : undefined,
+      lookupAccount: (account: string) => {
+        if (process.platform !== "win32") return undefined;
+        const sid = syntheticSidOf(account);
+        return sid !== undefined ? { sid, user: true } : windowsApi().lookupAccount(account);
+      },
       readCreationToken: (token: unknown) => readings.get(token as bigint),
       // Only a pool account's OWN uid principal resolves: a principal issued for another
       // account (the POSIX counterpart of the Windows account binding), or any principal on
       // Windows (already a SID), resolves to nothing.
       resolvePrincipalSid: (principal: string, account: string) => {
         if (process.platform === "win32") return undefined;
-        const sid = posixSidOf(account);
+        const sid = syntheticSidOf(account);
         return sid && sid.endsWith(`-${principal}`) ? sid : undefined;
       },
     } as never,

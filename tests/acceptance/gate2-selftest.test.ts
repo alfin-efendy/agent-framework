@@ -9,8 +9,9 @@
 // known-good baseline, so the failure is caused by the mutation alone.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import {
   ACP_PEER_HARNESS,
   canonicalPrerequisites,
@@ -36,7 +37,8 @@ import {
   type ProvisioningItemId,
   type RouteEnumerator,
 } from "@afw/schemas";
-import { HostIntegrationRegistry, OsBoundaryLauncher, PooledIdentitySource, readLauncherIssuance, type AgentDriver } from "@afw/workflow";
+import { HostIntegrationRegistry, launcherIssuanceOf, OsBoundaryLauncher, PerWorkerBrokerEndpoint, PooledIdentitySource, readLauncherIssuance, workspaceWriteGrant,
+  type AgentDriver, type EstablishedConfinement, type OperationAssignment } from "@afw/workflow";
 import {
   collectLegs, gateEvidenceDir, PROBE_DIMENSIONS, type DimensionExercise, type ExerciserSet, type Gate2Summary, type LegProvider, type Phase1Leg, type ProbeDimension,
   type ProbeSession, type RouteOutcome,
@@ -90,7 +92,9 @@ import {
   enterRehearsalWorkRoot,
   COMMITTED_OBSERVER,
   fakeBinary,
+  NATIVE_ACCOUNT_LIMIT_VARIABLE,
   productionDaemonFactory,
+  provisionRegistryRoot,
   recordingExercisers,
   RehearsalDriver,
   rehearsalDaemonFactory,
@@ -98,9 +102,14 @@ import {
   rehearsalDir,
   rehearsalExecutable,
   rehearsalLauncher,
+  rehearsalNativeAccounts,
+  RehearsalNativeAccountLimitInvalid,
+  RehearsalNativeAccountShortage,
   recordLaunchRequests,
   releaseStepOf,
   REHEARSAL_BROKER_TOOL,
+  REHEARSAL_NATIVE_ACCOUNTS,
+  REHEARSAL_REVISION,
   type ComponentDefect,
   type ExerciserScript,
   type AclDefect,
@@ -113,7 +122,9 @@ import {
 } from "./gate2/selftest/rehearsal.ts";
 import { driverRouteEnumerator } from "../../packages/workflow/src/drivers/route-enumerator.ts";
 import { routeExerciseOf } from "../../packages/workflow/src/boundary/route-exercise.ts";
-import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
+import { registryRoot, RunRegistry } from "../../packages/workflow/src/contracts/run-registry.ts";
+// The repository's native Windows API: the account lookup the trusted durable reader uses.
+import { windowsApi } from "../../packages/workflow/src/boundary/windows/ffi.ts";
 import { createExerciserSet } from "./dimensions/index.ts";
 // The REAL production instruments (W67-INSTR) and, for the seams only a live runtime supplies,
 // W67-INSTR's offline doubles: the shipped Codex adapter on a scripted transport and the
@@ -1630,6 +1641,113 @@ describe("the launch-path deliverables are pass or fail only, from the shipped c
     expect(legs.filter((l) => l.name.startsWith("probe:"))).toHaveLength(SHIPPED_ROWS);
     expect(legs.filter((l) => l.kind === "deliverable")).toHaveLength(8);
   }, T);
+});
+
+// ---- The rehearsal's worker-account pool: the rig's own rules ---------------------------
+
+/** Run a synchronous `body` with the test-only native-account limit set to `value` (unset when undefined), then restore it. */
+function withNativeAccountLimit<T>(value: string | undefined, body: () => T): T {
+  const previous = process.env[NATIVE_ACCOUNT_LIMIT_VARIABLE];
+  const set = (to: string | undefined) => { if (to === undefined) delete process.env[NATIVE_ACCOUNT_LIMIT_VARIABLE]; else process.env[NATIVE_ACCOUNT_LIMIT_VARIABLE] = to; };
+  set(value);
+  try { return body(); } finally { set(previous); }
+}
+
+/** Establish `count` workers at once through one rehearsal launcher (each its own run, checkout and broker, in one fresh scope). */
+async function establishRehearsalWorkers(launcher: OsBoundaryLauncher, count: number): Promise<EstablishedConfinement[]> {
+  const workRoot = rehearsalDir("daemon-pool");
+  provisionRegistryRoot(registryRoot(workRoot));
+  const workers: EstablishedConfinement[] = [];
+  for (let i = 0; i < count; i++) {
+    const runId = `probe-${randomUUID()}-${i}`;
+    const opId = `${runId}-held`;
+    const checkout = path.join(workRoot, "worktrees", runId);
+    mkdirSync(checkout, { recursive: true });
+    const now = new Date().toISOString();
+    await new RunRegistry(workRoot).put({ runId, entrypoint: "afw-probe", lifecycle: "running", controlAddress: `rehearsal-pool-${runId}`, createdAt: now, updatedAt: now });
+    const workerId = `afw-probe-${runId}`;
+    const grant = workspaceWriteGrant();
+    const broker = new PerWorkerBrokerEndpoint<unknown>({ authority: { workerId, runId, stepId: "probe", attemptId: `${opId}-a1`, grant },
+      callbacks: ["agent", "question", "result-tool"], observeRefusals: () => {} }, (connection) => connection as never, () => undefined);
+    const assignment = { runId, opId, attemptId: `${opId}-a1`, branch: `afw/${runId}/probe`, expectedBase: "0".repeat(40), permitted: [],
+      checker: { id: "read-only-operation", revision: 1, digest: "sha-256:" + "0".repeat(64) },
+      inputDigest: evidenceDigest({ pool: runId }), deadlineAt: Date.now() + 3_600_000 } as unknown as OperationAssignment;
+    const outcome = await launcher.establish({ workerId, assignment, stepId: "probe", broker, challenge: `pool-${randomUUID()}`,
+      route: READY, executable: rehearsalExecutable(READY, "codex"), executableRevision: REHEARSAL_REVISION, outputSource: "text",
+      runRegistryWorkRoot: workRoot,
+      config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: `afw-pool-job-${i}` } });
+    if (!outcome.established) {
+      for (const worker of workers) await launcher.releaseUnopened(worker);
+      throw new Error(`rehearsal worker ${i} was not established: ${outcome.reason}`);
+    }
+    workers.push(outcome);
+  }
+  return workers;
+}
+
+describe("the rehearsal's worker-account pool needs at most two native accounts, and names a shortage", () => {
+  test("three workers live at once in ONE rehearsal launcher: on Windows the pair is native and the third principal is answered only by the composed lookup; every release is verified", async () => {
+    const launcher = rehearsalLauncher(undefined, 3);
+    const workers = await establishRehearsalWorkers(launcher, 3);
+    try {
+      const identities = workers.map((worker) => worker.identity);
+      expect(new Set(identities.map((identity) => identity.principal)).size).toBe(3);
+      if (process.platform === "win32") {
+        // The first two pool accounts are the host's first two native accounts (by SID); the
+        // native lookup resolves each to exactly its issued principal, and the trusted durable
+        // reader (native lookup, no injection seam) re-reads their issuances — the role that
+        // needs NATIVE principals: the two workers of one probe attempt.
+        expect(identities.slice(0, 2).map((identity) => identity.account)).toEqual(rehearsalNativeAccounts(REHEARSAL_NATIVE_ACCOUNTS));
+        for (const [index, identity] of identities.slice(0, 2).entries()) {
+          expect(windowsApi().lookupAccount(identity.account)?.sid.toUpperCase()).toBe(identity.principal.toUpperCase());
+          expect(readLauncherIssuance(launcherIssuanceOf(workers[index]!)!.issuanceDigest, resolveWorkRoot().workRoot)).toBeDefined();
+        }
+        // The third is a supplemental account: an account SID the host does not hold, accepted
+        // by the launcher through its composed lookup only, so the native reader refuses it.
+        const third = identities[2]!;
+        expect(third.principal.toUpperCase()).toMatch(/^S-1-5-21-(?:\d+-){3}\d+$/);
+        expect(windowsApi().lookupAccount(third.account)).toBeUndefined();
+        expect(readLauncherIssuance(launcherIssuanceOf(workers[2]!)!.issuanceDigest, resolveWorkRoot().workRoot)).toBeUndefined();
+      } else {
+        for (const identity of identities) expect(identity.principal).toMatch(/^[1-9]\d*$/);
+      }
+    } finally {
+      // Each release is the launcher's own verified one (it re-reads the owner directory), never assumed.
+      for (const worker of workers) expect(await launcher.releaseUnopened(worker)).toEqual({ state: "released" });
+    }
+    for (const worker of workers) expect(launcherIssuanceOf(worker)).toBeUndefined();
+  }, T);
+
+  test("an invalid AFW_TEST_NATIVE_ACCOUNT_LIMIT is a NAMED error on every host", () => {
+    for (const value of ["", "two", "-1", "1.5", " 2", "9007199254740993"]) {
+      expect(() => withNativeAccountLimit(value, () => rehearsalLauncher())).toThrow(RehearsalNativeAccountLimitInvalid);
+    }
+    expect(() => withNativeAccountLimit("x", () => rehearsalLauncher())).toThrow(`${NATIVE_ACCOUNT_LIMIT_VARIABLE} must be a non-negative integer`);
+  });
+
+  test.skipIf(process.platform !== "win32")("asking for more native accounts than the host (or the limit) leaves is a NAMED error stating both counts, never a silent cap", () => {
+    for (const limit of [0, 1]) {
+      const message = `the rehearsal needs 2 native accounts and found ${limit} disabled non-administrator local accounts (${NATIVE_ACCOUNT_LIMIT_VARIABLE}=${limit})`;
+      expect(() => withNativeAccountLimit(String(limit), () => rehearsalLauncher())).toThrow(RehearsalNativeAccountShortage);
+      expect(() => withNativeAccountLimit(String(limit), () => rehearsalLauncher(undefined, 6))).toThrow(message);
+      expect(() => withNativeAccountLimit(String(limit), () => rehearsalNativeAccounts(2))).toThrow(message);
+    }
+    // A one-account launcher needs one native account: the limit 1 leaves exactly the host's first.
+    expect(withNativeAccountLimit("1", () => rehearsalNativeAccounts(1))).toEqual(withNativeAccountLimit(undefined, () => rehearsalNativeAccounts(2)).slice(0, 1));
+    // No rehearsal asks for more than two at once.
+    expect(() => rehearsalNativeAccounts(REHEARSAL_NATIVE_ACCOUNTS + 1)).toThrow(RangeError);
+  });
+
+  test.skipIf(process.platform !== "win32")("the limit keeps the host's FIRST native accounts by SID: the pair is the same with the limit 2 as without it", () => {
+    const unlimited = withNativeAccountLimit(undefined, () => rehearsalNativeAccounts(2));
+    expect(withNativeAccountLimit("2", () => rehearsalNativeAccounts(2))).toEqual(unlimited);
+    const sids = unlimited.map((account) => windowsApi().lookupAccount(account)!.sid.split("-").slice(1).map(Number));
+    // Ascending by numeric SID components.
+    const [a, b] = sids as [number[], number[]];
+    const first = a.findIndex((part, i) => part !== b[i]);
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(a[first]!).toBeLessThan(b[first]!);
+  });
 });
 
 // Declared LAST: it runs after every rehearsal session of the suite.
