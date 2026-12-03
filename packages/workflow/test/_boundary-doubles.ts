@@ -199,9 +199,22 @@ export class FakeWindowsApi implements WindowsApi {
   logonSid: string | undefined;
   /** TOKEN_QUERY-only handles (a borrowed creation-time token): any change through them is refused. */
   readonly queryOnlyTokens = new Set<WinHandle>();
-  /** The emulated facts of every token of a principal (groups and privileges in canonical order). */
+  /**
+   * The emulated facts of every token of a principal: the shape of a provisioned worker's BATCH
+   * logon token (Everyone, Local, Authenticated Users, Local account, This Organization, BATCH,
+   * Users, its logon SID, NTLM; only the ordinary user privileges, SeChangeNotify enabled; medium
+   * integrity), with groups and privileges in canonical order.
+   */
   tokenFactsOf: (sid: string) => TokenFacts = (sid) => ({ accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192",
-    groups: [{ sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-32-545", attributes: 7 }], privileges: [{ luid: "0000000000000017", attributes: 3 }] });
+    groups: [
+      { sid: "S-1-1-0", attributes: 7 }, { sid: "S-1-2-0", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-113", attributes: 7 },
+      { sid: "S-1-5-15", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 }, { sid: "S-1-5-32-545", attributes: 7 },
+      { sid: "S-1-5-5-0-81234", attributes: 0xc0000007 }, { sid: "S-1-5-64-10", attributes: 7 },
+    ],
+    privileges: [
+      { luid: "0000000000000013", attributes: 0 }, { luid: "0000000000000017", attributes: 3 }, { luid: "0000000000000019", attributes: 0 },
+      { luid: "0000000000000021", attributes: 0 }, { luid: "0000000000000022", attributes: 0 },
+    ] });
   /** What the OBSERVER reads from a RUNNING process (by default its token's facts): a test may make it differ. */
   runningTokenFacts: ((process: FakeProcess) => TokenFacts | undefined) | undefined;
   privileges = ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeChangeNotifyPrivilege"];

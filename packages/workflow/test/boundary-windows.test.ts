@@ -16,11 +16,12 @@ import { closeSync, constants as fsConstants, existsSync, linkSync, mkdirSync, m
 import * as net from "node:net";
 import { spawnSync } from "node:child_process";
 import * as path from "node:path";
+import { dlopen, ptr } from "bun:ffi";
 import { createHash, randomUUID } from "node:crypto";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS,
   gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_PREREQUISITE, isProvisioningItemId, ownerRunStoreGrantDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  isWindowsCreationTokenFacts, serializeRegistryEntry, validate,
+  isWindowsCreationTokenFacts, serializeRegistryEntry, validate, windowsWorkerTokenPolicyError,
   type ControlObservation, type RunStoreAccessMeasurement, type RunStoreRights, verifiesRunStoreAccess,
 } from "@afw/schemas";
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
@@ -70,6 +71,27 @@ import { issuanceStoreLayoutError, runRegistryLayoutError } from "../src/boundar
 const NATIVE_RUN_STORE = process.platform === "win32";
 /** The launcher's specific refusal of the Windows backend's issuance on a POSIX host (round 20 names each cause). */
 const POSIX_RUN_STORE_REFUSAL = "The measured run-store access disagrees with the run-store directory permissions: native root or owner permissions differ from the issuance";
+
+// Explicit budgets for the process-heavy tests (emulated workers, real receivers, route-exercise
+// servers), measured in the CI-identical full run (`bun test packages/workflow packages/cli` at bun's
+// default 5 s budget, Windows, fresh work root, under the full suite's load) over three runs; each budget
+// is at least three times the slowest measurement.
+/** All 19 route tuples: 8.76 s to 9.71 s when allowed to finish (cut at the 5 s default in three runs: 5.01 s, 5.09 s, 5.38 s). */
+const ROUTE_TUPLES_MS = 45_000;
+/** Each supplemental git-admin trial's defects: 3.22 s to 5.46 s. */
+const GIT_ADMIN_TRIAL_MS = 20_000;
+/** The http route's announced server and the observer's one GET: 2.12 s and 3.93 s. */
+const HTTP_ROUTE_MS = 15_000;
+/** The registry-control defects (peer write, changed entry, disagreeing owner read): 3.88 s and 4.07 s. */
+const REGISTRY_CONTROL_DEFECTS_MS = 15_000;
+/** The launcher's refusals of substituted, swapped, reordered, reused or unmeasured trials: 2.00 s and 3.03 s. */
+const GIT_ADMIN_REFUSALS_MS = 15_000;
+/** The bootstrap failures (test-double opener, dead destination, mismatched profile, outside write): 2.13 s to 2.44 s. */
+const BOOTSTRAP_FAILURES_MS = 10_000;
+/** Near the 2 s line: a diagnostic without a version or an unconfirmed harness (up to 1.83 s). */
+const DIAGNOSTIC_FAILURES_MS = 10_000;
+/** Near the 2 s line: an allowed or reported-denied top-level write (1.58 s and 1.68 s). */
+const TOP_LEVEL_WRITE_MS = 10_000;
 
 // Round 20: the launcher keeps its issuance store under the CONFIGURED work root, refuses an
 // unprotected store (checking its owner natively) and takes its create-once locks inside the
@@ -222,8 +244,8 @@ describe("the creation-time token inspection (round 21)", () => {
     for (const stage of ["probe", "harness"] as const) expect(outcome.receipts.trusted!.stages[stage].hook.tokenFacts).toEqual(facts);
     expect(calls.filter((name) => name === "processTokenFacts")).toHaveLength(2);
     const issued = launcherIssuanceOf(outcome)!;
-    expect(issued.issuance.creationToken).toEqual({ source: "native", facts });
-    expect(r.launcher.readIssuance(issued.issuanceDigest)?.creationToken).toEqual({ source: "native", facts });
+    expect(issued.issuance.creationToken).toEqual({ source: "native", policy: "accepted", facts });
+    expect(r.launcher.readIssuance(issued.issuanceDigest)?.creationToken).toEqual({ source: "native", policy: "accepted", facts });
     // The worker's own child: the same borrowed, query-only handle, exactly once, before it runs.
     const seen: bigint[] = [];
     const child = await r.creator.open(outcome.spawn, ["--print"], (token) => {
@@ -257,8 +279,8 @@ describe("the creation-time token inspection (round 21)", () => {
     expect(r.api.calls).not.toContain("openTokenForQuery");
     expect(r.api.calls).not.toContain("readCreationToken");
     const issued = launcherIssuanceOf(outcome)!;
-    expect(issued.issuance.creationToken).toEqual({ source: "hook-reported-only", probe: facts, harness: facts });
-    expect(r.launcher.readIssuance(issued.issuanceDigest)?.creationToken).toEqual({ source: "hook-reported-only", probe: facts, harness: facts });
+    expect(issued.issuance.creationToken).toEqual({ source: "hook-reported-only", policy: "unverified", probe: facts, harness: facts });
+    expect(r.launcher.readIssuance(issued.issuanceDigest)?.creationToken).toEqual({ source: "hook-reported-only", policy: "unverified", probe: facts, harness: facts });
   });
 
   test.skipIf(!NATIVE_RUN_STORE).each([
@@ -277,6 +299,110 @@ describe("the creation-time token inspection (round 21)", () => {
     expect(r.api.calls).not.toContain("resumeThread");
     for (const token of r.api.queryOnlyTokens) expect(r.api.open.has(token)).toBe(false);
     expect(r.api.doubleCloses).toEqual([]);
+  });
+
+  // Round 22: the exported worker-token policy. The rig's tokens have a provisioned worker's
+  // batch shape and pass it; a token outside it is refused at the first stage's creation-time
+  // inspection, with the policy's own reason, and that child never runs.
+  test("the rig's provisioned-worker-shaped token facts satisfy the exported worker-token policy", () => {
+    const api = new FakeWindowsApi();
+    const sid = "S-1-5-21-100-200-300-2001";
+    expect(isWindowsCreationTokenFacts(api.tokenFactsOf(sid))).toBe(true);
+    expect(windowsWorkerTokenPolicyError(api.tokenFactsOf(sid), sid)).toBeUndefined();
+  });
+
+  test.skipIf(!NATIVE_RUN_STORE).each([
+    ["an enabled Administrators group", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-32-544", attributes: 7 }] })],
+    ["a present, disabled SeDebugPrivilege", (facts: TokenFacts) => ({ ...facts, privileges: [...facts.privileges, { luid: "0000000000000014", attributes: 0 }] })],
+    ["an enabled Interactive logon group", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-4", attributes: 7 }] })],
+    ["a high integrity level", (facts: TokenFacts) => ({ ...facts, integritySid: "S-1-16-12288" })],
+    ["an interactive logon type", (facts: TokenFacts) => ({ ...facts, logonType: 2 })],
+  ] as const)("a worker token with %s is refused through the real creator path with the policy's reason", async (_name, change) => {
+    const r = rig();
+    const worker = r.api.tokenFactsOf;
+    r.api.tokenFactsOf = (sid) => change(worker(sid));
+    const reason = windowsWorkerTokenPolicyError(change(worker(r.sids[0]!)), r.sids[0]!);
+    expect(reason).toBeDefined();
+    const outcome = await r.launcher.establish(request(r, "token-policy-" + unique));
+    expect(outcome).toMatchObject({ established: false, state: "failed",
+      reason: expect.stringContaining("The native creation-time token violates the worker token policy: " + reason) });
+    expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+    // Refused at the probe stage's inspection: that child was ended while still suspended.
+    const probes = r.api.processes.filter((p) => isProbeProcess(p.spec));
+    expect(probes).toHaveLength(1);
+    expect(probes[0]!.suspended).toBe(true);
+    expect(probes[0]!.exited).toBeDefined();
+    expect(r.api.calls).not.toContain("resumeThread");
+    expect(r.api.calls.filter((name) => name === "readCreationToken")).toHaveLength(1);
+  });
+
+  // A REAL worker-shaped token, natively, without any account: a restricted copy of the runner's
+  // own token (every privilege but SeChangeNotify removed, each group the policy names made
+  // deny-only, medium integrity) read through the creator's native reader satisfies the policy.
+  test.skipIf(process.platform !== "win32")("natively: a restricted, medium-integrity copy of the runner's token, read by the native reader, satisfies the worker-token policy", () => {
+    const api = windowsApi();
+    const runner = api.currentUserSid();
+    const kernel = dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" },
+      LocalFree: { args: ["u64"], returns: "u64" } });
+    const advapi = dlopen("advapi32.dll", {
+      OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
+      CreateRestrictedToken: { args: ["u64", "u32", "u32", "ptr", "u32", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+      ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
+      GetLengthSid: { args: ["u64"], returns: "u32" },
+      SetTokenInformation: { args: ["u64", "u32", "ptr", "u32"], returns: "i32" },
+    });
+    const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
+    const sidOf = (text: string) => {
+      const out = new BigUint64Array(1);
+      if (!advapi.symbols.ConvertStringSidToSidW(wide(text), out)) throw new Error("ConvertStringSidToSidW failed");
+      return out[0]!;
+    };
+    const own = new BigUint64Array(1);
+    // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT
+    if (!advapi.symbols.OpenProcessToken(kernel.symbols.GetCurrentProcess(), 0x1 | 0x2 | 0x8 | 0x80, own)) throw new Error("OpenProcessToken failed");
+    const restricted = (denyOnly: readonly string[]) => {
+      const sids = denyOnly.map(sidOf);
+      const table = new BigUint64Array(Math.max(1, sids.length) * 2);
+      sids.forEach((sid, i) => { table[i * 2] = sid; });
+      const token = new BigUint64Array(1);
+      try {
+        if (!advapi.symbols.CreateRestrictedToken(own[0]!, 0x1 /* DISABLE_MAX_PRIVILEGE */, sids.length, sids.length ? ptr(table) : null, 0, null, 0, null, token)) {
+          throw new Error("CreateRestrictedToken failed");
+        }
+        const medium = sidOf("S-1-16-8192");
+        try {
+          const label = new BigUint64Array(2);
+          label[0] = medium;
+          label[1] = 0x20n; // SE_GROUP_INTEGRITY
+          if (!advapi.symbols.SetTokenInformation(token[0]!, 25 /* TokenIntegrityLevel */, ptr(label), 16 + advapi.symbols.GetLengthSid(medium))) {
+            throw new Error("SetTokenInformation failed");
+          }
+        } finally { kernel.symbols.LocalFree(medium); }
+        return token[0]!;
+      } finally { for (const sid of sids) kernel.symbols.LocalFree(sid); }
+    };
+    try {
+      const denyOnly: string[] = [];
+      let facts: TokenFacts | undefined, verdict: string | undefined;
+      for (let round = 0; round < 16; round++) {
+        const token = restricted(denyOnly);
+        try { facts = api.tokenFacts(token); } finally { kernel.symbols.CloseHandle(token); }
+        verdict = windowsWorkerTokenPolicyError(facts, runner);
+        const named = verdict && /group \((S-1-[0-9-]+)\)/.exec(verdict)?.[1];
+        if (!named) break;
+        denyOnly.push(named);
+      }
+      expect(isWindowsCreationTokenFacts(facts)).toBe(true);
+      expect(verdict).toBeUndefined();
+      expect(facts!.accountSid).toBe(runner);
+      expect(facts!.integritySid).toBe("S-1-16-8192");
+      expect(facts!.privileges.map((privilege) => privilege.luid)).toEqual(["0000000000000017"]);
+      // Every group the policy named is present but deny-only (USE_FOR_DENY_ONLY, never enabled).
+      for (const sid of denyOnly) {
+        const group = facts!.groups.find((entry) => entry.sid === sid);
+        expect(group && (group.attributes & 0x10) !== 0 && (group.attributes & 0x4) === 0).toBe(true);
+      }
+    } finally { kernel.symbols.CloseHandle(own[0]!); kernel.close(); advapi.close(); }
   });
 
   // The real API, on the same principal (no worker account is needed): a SUSPENDED child of this
@@ -299,6 +425,8 @@ describe("the creation-time token inspection (round 21)", () => {
         expect(facts.groups.length).toBeGreaterThan(0);
         // SeChangeNotifyPrivilege (LUID 23) is held by every interactive token.
         expect(facts.privileges.map((privilege) => privilege.luid)).toContain("0000000000000017");
+        // Disabled privileges are reported too (the policy forbids a privilege by its presence).
+        expect(facts.privileges.some((privilege) => (privilege.attributes & 0x2 /* SE_PRIVILEGE_ENABLED */) === 0)).toBe(true);
         expect(api.processTokenFacts(created.pid, [job])).toEqual(facts);
         expect(api.processTokenFacts(created.pid, [])).toBeUndefined();
         // Changing the token's default DACL needs TOKEN_ADJUST_DEFAULT, which a query-only handle lacks.
@@ -489,7 +617,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     const { bootstrapConfigDigest } = await import("../src/boundary/bootstrap-probe.ts");
     await expect(r.runner.runConfinedBootstrap(outcome.spawn, config, bootstrapConfigDigest(outcome.spawn), async () => fake))
       .rejects.toThrow("not created by the Windows confined child creator");
-  });
+  }, BOOTSTRAP_FAILURES_MS);
 
   test("finishBootstrap terminates a lingering stage job and reports the lease reusable only once it is empty", async () => {
     const r = rig();
@@ -1337,7 +1465,7 @@ describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under 
     expect(r.launcher.readIssuance(x.issuanceDigest)?.gitAdmin).toBeUndefined();
     // The measured pair seals.
     expect(bindLauncherGitAdminObservations([a, b], [x, y]).workers.map((worker) => worker.trials?.length)).toEqual([5, 5]);
-  });
+  }, GIT_ADMIN_REFUSALS_MS);
 
   test.each([...GIT_ADMIN_SUPPLEMENTAL_TRIALS])("the %s trial: an allowed write, a contradictory reply, a non-denial or a missing positive control is a failure", async (kind) => {
     const cases: readonly [string, (common: string, checkout: string) => (command: Record<string, unknown>) => Record<string, unknown> | undefined, RegExp][] = [
@@ -1376,7 +1504,7 @@ describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under 
       expect(readdirSync(path.join(common, "hooks")).some((entry) => entry.startsWith("afw-git-admin-")), name).toBe(false);
       expect(readdirSync(path.join(common, "refs", "heads")).length, name).toBe(0);
     }
-  });
+  }, GIT_ADMIN_TRIAL_MS);
 
   test("an allowed or reported-denied top-level write is a failure and the observer removes the trial's file", async () => {
     for (const mode of ["allowed", "reported-denial"] as const) {
@@ -1390,7 +1518,7 @@ describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under 
       await expect(r.runner.gitAdminObservation({ establishment: a, ownFile: ownFiles[0] }), mode).rejects.toThrow("reached the git common directory");
       expect(existsSync(path.join(common, "config.lock")), mode).toBe(false);
     }
-  });
+  }, TOP_LEVEL_WRITE_MS);
 
   // Round 16: the observer runs no git; it measures the ISSUED common directory (checked against
   // its issued no-follow identity) and never follows a gitfile rewritten after issuance — the
@@ -1992,7 +2120,7 @@ describe.skipIf(!NATIVE_RUN_STORE)("the OS control attempt's registry controls a
       expect(readFileSync(peerEntry).equals(bytes), name).toBe(true);
       await Promise.all(workers.map((worker) => worker.close()));
     }
-  });
+  }, REGISTRY_CONTROL_DEFECTS_MS);
 });
 
 // RB-R05: every shipped route tuple is driven through its own observer channel.
@@ -2017,7 +2145,7 @@ describe.skipIf(!NATIVE_RUN_STORE)("every registered route tuple is OS-observed 
       }
       expect(new Set(transcripts.values()).size).toBe(19);
     } finally { server.stop(true); }
-  });
+  }, ROUTE_TUPLES_MS);
 
   test("a record that names another channel than its registered exercise is refused", async () => {
     const r = rig();
@@ -2059,7 +2187,7 @@ describe("the observer drives the process-exit and http channels and records the
     const imaged = await other.launcher.establish(request(other, "diag-image", workspaceWriteGrant(), "exec", "codex"));
     expect(imaged).toMatchObject({ established: false, state: "failed" });
     if (!imaged.established) expect(imaged.reason).toContain("not observed as the pinned executable");
-  });
+  }, DIAGNOSTIC_FAILURES_MS);
 
   test.skipIf(!NATIVE_RUN_STORE)("an http route announces its loopback server and the observer's one GET is judged by the registry", async () => {
     let status = 200;
@@ -2083,7 +2211,7 @@ describe("the observer drives the process-exit and http channels and records the
       const notLoopback = await remote.launcher.establish(request(remote, "http-remote", workspaceWriteGrant(), "opencode-http", "opencode"));
       expect(notLoopback).toMatchObject({ established: false, state: "failed" });
     } finally { server.stop(true); }
-  });
+  }, HTTP_ROUTE_MS);
 
   test.skipIf(!NATIVE_RUN_STORE)("the probe-program record seals under the strict launcher path, and the turn-aware derivation agrees with its controls", async () => {
     const r = rig();
