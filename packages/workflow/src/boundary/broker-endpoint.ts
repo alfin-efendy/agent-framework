@@ -78,19 +78,28 @@ function listenOnLoopback(options: LoopbackServeOptions): ReturnType<LoopbackLis
 export class PerWorkerBrokerEndpoint<Connection> {
   readonly endpoint: string;
   readonly workerId: string;
-  readonly broker: WorkerBroker<Connection>;
+  /**
+   * The contract broker this endpoint was constructed with, fixed for its lifetime: a
+   * non-writable, non-configurable own property (assigning, redefining or deleting it throws in
+   * strict code). The listener, the lease's stop and every method use that same broker, never
+   * whatever a field names later.
+   */
+  declare readonly broker: WorkerBroker<Connection>;
 
   constructor(config: PerWorkerBrokerConfig, authenticate: (connection: Connection) => BrokerAuthority | undefined,
     networkConnection?: (peer: BrokerPeer) => Connection | undefined) {
     const owner = structuredClone(config.authority);
     this.workerId = owner.workerId;
+    // Assigned right after the listen, in this same synchronous turn: no request is served before.
+    let broker!: WorkerBroker<Connection>;
+    let host!: string;
     const server = listenOnLoopback({
       hostname: "127.0.0.1", port: 0, maxRequestBodySize: 1024 * 1024,
       fetch: async (request, listener) => {
         const remote = listener.requestIP(request);
         const connection = remote && networkConnection?.({ address: remote.address, port: remote.port });
         const auth = connection == null ? undefined : authenticate(connection);
-        if (!auth || !sameOwner(owner, auth) || connection == null || request.headers.get("host") !== this.endpoint ||
+        if (!auth || !sameOwner(owner, auth) || connection == null || request.headers.get("host") !== host ||
             request.headers.has("origin") || new URL(request.url).pathname !== "/") {
           // A tool call from a connection that authenticated as another worker, another attempt
           // or a superseded attempt of this worker is classified and counted ONCE by the
@@ -99,7 +108,7 @@ export class PerWorkerBrokerEndpoint<Connection> {
           if (auth && connection != null && foreignAuthority(owner, auth) && request.method === "POST") {
             const frame = await request.json().catch(() => undefined) as { method?: unknown; params?: { name?: unknown } } | undefined;
             if (frame?.method === "tools/call" && typeof frame.params?.name === "string") {
-              await this.broker.invoke(connection, frame.params.name, undefined).catch(() => undefined);
+              await broker.invoke(connection, frame.params.name, undefined).catch(() => undefined);
             }
           }
           return new Response(null, { status: 403 });
@@ -116,11 +125,11 @@ export class PerWorkerBrokerEndpoint<Connection> {
         switch (frame.method) {
           case "initialize": return reply({ protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "afw", version: "1" } });
           case "ping": return reply({});
-          case "tools/list": return reply({ tools: this.broker.list(connection) });
+          case "tools/list": return reply({ tools: broker.list(connection) });
           case "tools/call": {
             try {
               if (typeof frame.params?.name !== "string") return error(-32602, "Missing broker tool name");
-              const result = await this.invoke(connection, frame.params.name, frame.params.arguments);
+              const result = await broker.invoke(connection, frame.params.name, frame.params.arguments);
               return reply({ content: [{ type: "text", text: JSON.stringify(result) ?? "" }] });
             } catch { return error(-32602, "Broker invocation denied"); }
           }
@@ -128,10 +137,13 @@ export class PerWorkerBrokerEndpoint<Connection> {
         }
       },
     });
-    this.endpoint = server.url.host;
-    this.broker = new WorkerBroker(this.endpoint, owner, config.callbacks, authenticate, config.observeRefusals);
-    leases.set(this, { owner, endpoint: server.url.host, claimed: false, closed: false, stop: () => {
-      this.broker.close();
+    host = server.url.host;
+    this.endpoint = host;
+    broker = new WorkerBroker(host, owner, config.callbacks, authenticate, config.observeRefusals);
+    Object.defineProperty(this, "broker", { value: broker, enumerable: true, writable: false, configurable: false });
+    // The lease stops the broker constructed here (and its listener), whatever any field says.
+    leases.set(this, { owner, endpoint: host, claimed: false, closed: false, stop: () => {
+      broker.close();
       void server.stop(true);
     } });
   }

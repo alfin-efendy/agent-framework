@@ -50,7 +50,8 @@ import { LauncherFenceSource } from "../src/boundary/fence-witness.ts";
 // W3-B Phase-1 confinement layer (imported directly: the main barrel re-exports
 // these through the wave-3 integration task, which runs after W3-B).
 import { BrokerAttemptCredentials, type BrokerAttemptCredential, type BrokerToolObserver } from "../src/contracts/broker.ts";
-import { BROKER_LISTEN_ATTEMPTS, BROKER_LISTEN_RETRY_MS, BrokerListenerUnavailable, withLoopbackListen } from "../src/boundary/broker-endpoint.ts";
+import { BROKER_LISTEN_ATTEMPTS, BROKER_LISTEN_RETRY_MS, BrokerListenerUnavailable, claimWorkerBroker, withLoopbackListen } from "../src/boundary/broker-endpoint.ts";
+import { WorkerBroker } from "../src/contracts/broker.ts";
 import {
   OsBoundaryLauncher,
   defaultOsBoundaryLauncher,
@@ -842,6 +843,65 @@ describe("per-worker effective identity (distinct per concurrent worker, spec 7.
 describe("per-worker broker endpoint (not shared; peer connection denied, spec 7.2/7.5)", () => {
   // A transient loopback listen failure (the runtime reports ANY failed listen as "port 0 in use")
   // is retried a bounded number of times; then a typed, named error carries the underlying code.
+  // RC-4: the endpoint's broker is the one it was constructed with, for its whole lifetime: the
+  // launcher pins that broker at claim, and the lease's stop closes that broker — a replacement
+  // (even one for the SAME worker and attempt with a permissive credential check) cannot be swapped in.
+  describe("the endpoint's broker is fixed at construction and the lease stops that broker", () => {
+    const owner = () => authorityOf("worker-S", "run-S", workspaceWriteGrant());
+    const honest = (authority: BrokerAuthority) => new PerWorkerBrokerEndpoint<string>({ authority, callbacks: ["result-tool"] },
+      (connection) => connection === "private" ? authority : undefined, () => "private");
+    const permissive = (endpoint: PerWorkerBrokerEndpoint<string>, authority: BrokerAuthority) =>
+      new WorkerBroker<string>(endpoint.endpoint, authority, ["result-tool"], () => authority);
+    const control = (authority: BrokerAuthority) => ({ name: "control", kind: "result-tool" as const, scope: authority, inputSchema: {}, invoke: () => "accepted" });
+
+    test("assigning, redefining or deleting the broker throws in strict code and changes nothing (a pre-claim swap is impossible)", async () => {
+      const authority = owner();
+      const endpoint = honest(authority);
+      const original = endpoint.broker;
+      const replacement = permissive(endpoint, authority);
+      try {
+        expect(Object.getOwnPropertyDescriptor(endpoint, "broker")).toMatchObject({ value: original, writable: false, configurable: false });
+        expect(() => { (endpoint as { broker: unknown }).broker = replacement; }).toThrow(TypeError);
+        expect(() => Object.defineProperty(endpoint, "broker", { value: replacement, writable: true, configurable: true })).toThrow(TypeError);
+        expect(() => { delete (endpoint as { broker?: unknown }).broker; }).toThrow(TypeError);
+        expect(endpoint.broker).toBe(original);
+        // The reviewer's A1.4 case: the SAME worker and attempt with a permissive check. The endpoint
+        // still answers only through its own broker: an intruder connection is refused there.
+        await endpoint.mount(control(authority));
+        await replacement.mount(control(authority));
+        await expect(endpoint.invoke("intruder", "control", null)).rejects.toThrow("Broker invocation denied");
+        await expect(endpoint.broker.invoke("intruder", "control", null)).rejects.toThrow("Broker invocation denied");
+        await expect(endpoint.invoke("private", "control", null)).resolves.toBe("accepted");
+        // Over the network the listener routes to the constructed broker too.
+        const reply = await fetch("http://" + endpoint.endpoint + "/", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "control", arguments: null } }) });
+        expect(reply.status).toBe(200);
+      } finally { endpoint.close(); replacement.close(); }
+    });
+
+    test("after the claim no swap is possible, and the lease's stop closes the leased broker (the reviewer's A1.2 case)", async () => {
+      const authority = owner();
+      const endpoint = honest(authority);
+      const original = endpoint.broker;
+      const replacement = permissive(endpoint, authority);
+      await endpoint.mount(control(authority));
+      const release = claimWorkerBroker(endpoint, authority, endpoint.endpoint);
+      expect(() => Object.defineProperty(endpoint, "broker", { value: replacement })).toThrow(TypeError);
+      expect(() => endpoint.close()).toThrow("The confined worker owns this broker lease");
+      await expect(original.invoke("private", "control", null)).resolves.toBe("accepted");
+      release();
+      // The leased (constructed) broker is closed: a direct call on it is refused after release.
+      await expect(original.invoke("private", "control", null)).rejects.toThrow("Broker invocation denied");
+      await expect(endpoint.invoke("private", "control", null)).rejects.toThrow("Broker invocation denied");
+      // The listener is gone with it.
+      await expect(fetch("http://" + endpoint.endpoint + "/", { method: "POST", body: "{}" })).rejects.toThrow();
+      // An unrelated broker for the same worker was never touched by the lease.
+      await replacement.mount(control(authority));
+      await expect(replacement.invoke("anyone", "control", null)).resolves.toBe("accepted");
+      replacement.close();
+    });
+  });
+
   describe("the loopback listener is retried a bounded number of times, then refused by name", () => {
     const listenFailure = () => Object.assign(new Error("Failed to start server. Is port 0 in use?"), { code: "EADDRINUSE", syscall: "listen", errno: 0 });
     const config = () => ({ authority: authorityOf("worker-L", "run-L", workspaceWriteGrant()), callbacks: ["result-tool"] as const });

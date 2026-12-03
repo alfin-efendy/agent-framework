@@ -2726,6 +2726,71 @@ describe.skipIf(!NATIVE_RUN_STORE)("the OS executor probe answers each permissio
     await expect(osExecutorProbe(r.launcher).trials(attemptOf(theirs))).rejects.toThrow("not a live establishment issued by this launcher");
   });
 
+  // RC-7: the probe captured the accessors of the object it was handed when it was built and bound
+  // them to it; own-property shadows installed on that instance later, a swapped prototype and a
+  // later patch of the class all leave it refusing an attempt another launcher issued. What it is
+  // handed at construction is what it consults (an integration may hand it a recording launcher).
+  test("a shadowed or re-prototyped launcher instance still refuses another launcher's attempt", async () => {
+    const r = rig();
+    const ours = await establish(r, "executor-shadow-ours");
+    const other = rig();
+    const theirs = await establish(other, "executor-shadow-theirs");
+    const forward = (target: object) => {
+      for (const name of ["issuanceOf", "readIssuance", "readControlObservation"] as const) {
+        Object.defineProperty(target, name, { configurable: true, writable: true,
+          value: (...args: unknown[]) => (other.launcher[name] as (...a: unknown[]) => unknown)(...args) });
+      }
+    };
+    const unshadow = () => { for (const name of ["issuanceOf", "readIssuance", "readControlObservation"]) delete (r.launcher as unknown as Record<string, unknown>)[name]; };
+    // Shadows installed AFTER the probe was built.
+    const probe = osExecutorProbe(r.launcher);
+    forward(r.launcher);
+    try {
+      expect(r.launcher.issuanceOf(theirs)).toBeDefined(); // the shadow is live on the instance
+      await expect(probe.trials(attemptOf(theirs))).rejects.toThrow("not a live establishment issued by this launcher");
+      expect((await probe.trials(attemptOf(ours))).length).toBe(3);
+    } finally { unshadow(); }
+    // A swapped prototype on the instance, after the probe was built.
+    const proto = Object.getPrototypeOf(r.launcher) as object;
+    const shadowProto = Object.create(proto) as object;
+    forward(shadowProto);
+    Object.setPrototypeOf(r.launcher, shadowProto);
+    try {
+      expect(r.launcher.issuanceOf(theirs)).toBeDefined();
+      await expect(probe.trials(attemptOf(theirs))).rejects.toThrow("not a live establishment issued by this launcher");
+    } finally { Object.setPrototypeOf(r.launcher, proto); }
+    // The class patched AFTER the probe was built.
+    const original = OsBoundaryLauncher.prototype.issuanceOf;
+    OsBoundaryLauncher.prototype.issuanceOf = function (this: OsBoundaryLauncher, confinement: EstablishedConfinement) {
+      return original.call(other.launcher, confinement);
+    };
+    try {
+      await expect(probe.trials(attemptOf(theirs))).rejects.toThrow("not a live establishment issued by this launcher");
+    } finally { OsBoundaryLauncher.prototype.issuanceOf = original; }
+    // What the probe is handed at construction is what it consults, bound to that object: a
+    // recording wrapper over the launcher works, and a later change to the wrapper does not.
+    const consulted: string[] = [];
+    const recording = {
+      issuanceOf: (c: EstablishedConfinement) => { consulted.push("issuanceOf"); return r.launcher.issuanceOf(c); },
+      readIssuance: (d: string) => { consulted.push("readIssuance"); return r.launcher.readIssuance(d); },
+      readControlObservation: (d: string) => { consulted.push("readControlObservation"); return r.launcher.readControlObservation(d); },
+    };
+    const recorded = osExecutorProbe(recording);
+    expect((await recorded.trials(attemptOf(ours))).length).toBe(3);
+    expect(consulted).toEqual(["issuanceOf", "readIssuance", "readControlObservation"]);
+    recording.issuanceOf = (c: EstablishedConfinement) => other.launcher.issuanceOf(c);
+    await expect(recorded.trials(attemptOf(theirs))).rejects.toThrow("not a live establishment issued by this launcher");
+    // An object without the full contract builds a probe that fails every trial, and a method
+    // added after construction is never picked up.
+    const partial = { issuanceOf: (c: EstablishedConfinement) => r.launcher.issuanceOf(c) } as Partial<OsBoundaryLauncher>;
+    const incomplete = osExecutorProbe(partial as OsBoundaryLauncher);
+    await expect(incomplete.trials(attemptOf(ours))).rejects.toThrow("launcher has no readIssuance");
+    partial.readIssuance = (d: string) => r.launcher.readIssuance(d);
+    partial.readControlObservation = (d: string) => r.launcher.readControlObservation(d);
+    await expect(incomplete.trials(attemptOf(ours))).rejects.toThrow("launcher has no readIssuance");
+    await expect(osExecutorProbe({} as OsBoundaryLauncher).trials(attemptOf(ours))).rejects.toThrow("launcher has no issuanceOf");
+  });
+
   test("it fails closed: a copied establishment, a closed attempt, and a sealed observation that no longer reads back", async () => {
     const r = rig();
     const outcome = await establish(r, "executor-closed");
