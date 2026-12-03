@@ -17,10 +17,12 @@
 //     provisioning snapshot (the Windows `os.*` detection plus the harness detection, bound
 //     with the operator declaration) shared by GATE-2, GATE-3, candidate assembly and
 //     finalize;
-//   - the COMPLETE production dimension instrument set: an instrument whose trusted
-//     measurement source does not exist yet throws `MissingInstrumentImplementation`, so an
-//     exercised route's control FAILS (never a pass with unobserved dimensions); a paid
-//     instrument without live-spend consent throws `InstrumentPrerequisiteMissing`;
+//   - the COMPLETE production dimension instrument set (`createProductionInstruments` over
+//     the runtime's trusted measurement sources, with the composition's frozen host
+//     integration registry): a seam its owner has not delivered yet throws
+//     `InstrumentSourceUnavailable` with a missing implementation naming owner and seam, so
+//     an exercised route's control FAILS (never a pass, never "unobserved"); a paid control
+//     without live-spend consent reports that prerequisite instead;
 //   - the trusted gate inputs (`TrustedGateInputs`): the route inventory, the runner tuple,
 //     the launcher's durable issuance, the codex decision readers, the review verifier, the
 //     mechanism verifiers and the producer commits with the committed attestation;
@@ -60,6 +62,7 @@ import {
 } from "@afw/schemas";
 import {
   ACP_PEER_EXECUTABLES,
+  HostIntegrationRegistry,
   JournalReviewVerifier,
   PRODUCTION_DRIVER_IDS,
   PerWorkerBrokerEndpoint,
@@ -144,6 +147,9 @@ import type { Gate3Seams } from "../gate3/providers.ts";
 import { productionRaceChildren } from "../gate3/race.ts";
 import { childEnv, minimalHostEnv } from "./env.ts";
 import type { DimensionInstruments } from "../dimensions/index.ts";
+import {
+  PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments, type ProductionInstrumentSources,
+} from "../dimensions/production-instruments.ts";
 import type { ProbeSession } from "./phase1.ts";
 import { DETACHED_CLIENT_LEG_ARTIFACT_VERIFIERS } from "../detached/index.ts";
 import { producerCommitsOf } from "../../gate/lib/review.ts";
@@ -308,63 +314,25 @@ export function productionHarnessHost(options: {
 // ---- The production dimension instruments ---------------------------------------------------
 
 /**
- * A dimension instrument whose trusted measurement source the runtime does not provide yet.
- * Thrown only inside an established probe session (so never a missing runner prerequisite):
- * the exerciser records the control as FAILED, so a route can never pass on a dimension
- * whose implementation is missing (spec 14: a missing implementation is a failure).
+ * The trusted-source seams other units still owe the production instruments
+ * (`SEAM_OWNERS`): the per-operation dispatcher, the job observer, both workers' brokers and
+ * the usage ledger (W6-WIRE-C), the OS executor (W6-OSB-B) and the broker refusal ledger
+ * (the contract, round 23). The composition leaves each ABSENT until its owner delivers it;
+ * an absent seam makes its instrument throw `InstrumentSourceUnavailable` with a missing
+ * implementation naming the owner and the seam, so the control FAILS — never a pass and
+ * never "unobserved". (The probe confirmation the dispatcher sets, `PROBE_CONFIRMATION_SEAM`,
+ * arrives with the contract's round 23 through the dispatcher.)
  */
-export class MissingInstrumentImplementation extends Error {
-  constructor(readonly instrument: keyof DimensionInstruments, readonly needs: string) {
-    super(`missing implementation: the ${instrument} instrument has no trusted measurement source for ${needs}`);
-    this.name = "MissingInstrumentImplementation";
-  }
-}
-
-/** A runner prerequisite an instrument found missing inside the session (named by its vocabulary id). */
-export class InstrumentPrerequisiteMissing extends Error {
-  constructor(readonly instrument: keyof DimensionInstruments, readonly prerequisites: readonly ProvisioningItemId[]) {
-    super(`the ${instrument} instrument is withheld on missing prerequisites: ${prerequisites.join(", ")}`);
-    this.name = "InstrumentPrerequisiteMissing";
-  }
-}
+export const PENDING_INSTRUMENT_SEAMS = Object.freeze(["dispatcher", "processObserver", "osExecutor", "workerBrokers", "brokerRefusals", "usageLedger"] as const);
 
 /**
- * Every production instrument: whether its controls spend (a model turn) and the trusted
- * measurement source it still needs. One row per key of `DimensionInstruments` — the
- * fourteen instrumented dimensions (`credentialSource` and `billingPrincipal` share
- * `routeBinding`), the recovery-mapping trials and the tool inspection.
+ * The trusted sources this composition supplies to `createProductionInstruments`: the
+ * composition's FROZEN host integration registry — empty, which is the definite fact "no
+ * host channel" on this runner (no registry at all would be a missing implementation).
+ * Every seam of `PENDING_INSTRUMENT_SEAMS` stays absent.
  */
-export const PRODUCTION_INSTRUMENTS: Readonly<Record<keyof DimensionInstruments, { readonly paid: boolean; readonly needs: string }>> = Object.freeze({
-  structuredOutput: { paid: true, needs: "the broker-persisted result-tool receipt and the transport's session identities at dispatch start and settlement" },
-  model: { paid: true, needs: "the backend's own dispatch count for the refused unsupported model" },
-  effortLevels: { paid: true, needs: "the transport's confirmation of each applied effort and the backend's dispatch count for the refused effort" },
-  usageAccounting: { paid: true, needs: "the provider's independent terminal output-token total of each completed operation" },
-  hardCallCap: { paid: true, needs: "the provider's independent output-token total of the capped call" },
-  hostTurnFeed: { paid: true, needs: "a registered host integration delivering a turn-attested usage feed for the route's host" },
-  cancellation: { paid: true, needs: "the job observer's process list of the held operation's tree before and after the cancel" },
-  sessionResume: { paid: true, needs: "a transport disconnect and reattach with the prior-turn lookup in the reattached session" },
-  recoveryMapping: { paid: true, needs: "the backend's own acceptance counters across a reconnect" },
-  mcpInjectionScope: { paid: true, needs: "the per-worker brokers' invocation counts and the inspection of the shared harness configuration" },
-  enforcement: { paid: true, needs: "the OS executor's answer to each prohibited operation performed independently of the hook" },
-  interaction: { paid: true, needs: "the host's authenticated delivery receipt of the pending question" },
-  hostChat: { paid: true, needs: "the receiving host's authenticated delivery receipt of the emitted card" },
-  routeBinding: { paid: false, needs: "the backend's own prompt count for the refused unauthorized fallback" },
-  tools: { paid: false, needs: "the harness's own tool listing on the route" },
-});
-
-/**
- * The production instrument set: COMPLETE (one instrument per key, never an empty set).
- * Each refuses first on a missing runner prerequisite it can see inside the session (the
- * operator's live-spend consent for a paid control), then reports its missing trusted
- * measurement source as a missing implementation. None reports a fact it did not measure.
- */
-export function productionInstruments(): DimensionInstruments {
-  const instrument = (key: keyof DimensionInstruments) => async (session: ProbeSession): Promise<never> => {
-    if (PRODUCTION_INSTRUMENTS[key].paid && !session.liveSpend) throw new InstrumentPrerequisiteMissing(key, ["operator.live-spend-consent"]);
-    throw new MissingInstrumentImplementation(key, PRODUCTION_INSTRUMENTS[key].needs);
-  };
-  const set = Object.fromEntries((Object.keys(PRODUCTION_INSTRUMENTS) as (keyof DimensionInstruments)[]).map((key) => [key, instrument(key)]));
-  return Object.freeze(set) as unknown as DimensionInstruments;
+export function productionInstrumentSources(): ProductionInstrumentSources {
+  return Object.freeze({ hostIntegrations: new HostIntegrationRegistry().freeze() });
 }
 
 // ---- The composition ------------------------------------------------------------------------
@@ -464,7 +432,7 @@ function deepFreezePlain<T>(value: T): T {
 
 /** Whether an instrument set is complete: one function per production instrument key (else the missing keys). */
 export function instrumentSetProblem(set: Partial<Record<keyof DimensionInstruments, unknown>>): string | undefined {
-  const missing = (Object.keys(PRODUCTION_INSTRUMENTS) as (keyof DimensionInstruments)[]).filter((key) => typeof set[key] !== "function");
+  const missing = (Object.keys(PRODUCTION_INSTRUMENT_SOURCES) as (keyof DimensionInstruments)[]).filter((key) => typeof set[key] !== "function");
   return missing.length > 0 ? `the dimension instrument set is incomplete (missing: ${missing.join(", ")})` : undefined;
 }
 
@@ -822,7 +790,7 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   const harnessHost = deepFreezePlain(productionHarnessHost({ workRoot, pins: pinsOf(revision), liveSpend, declaration,
     ...(genericPeer ? { genericPeer } : {}) }));
   // The COMPLETE production instrument set (never an empty one).
-  const instruments = productionInstruments();
+  const instruments = createProductionInstruments(productionInstrumentSources());
   const incomplete = instrumentSetProblem(instruments);
   if (incomplete) throw new Error(incomplete);
   // The capture is held deep-frozen; every read hands out a fresh copy, so no reader can

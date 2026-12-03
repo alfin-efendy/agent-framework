@@ -117,13 +117,19 @@ function principalOf(workerIdentity: string): string {
   return `S-1-5-21-1000000001-2000000002-3000000003-${Number.parseInt(evidenceDigest(workerIdentity).slice("sha-256:".length, "sha-256:".length + 7), 16) + 1000}`;
 }
 
-/** The native creation-time token facts the launcher inspected for a worker before it resumed (round 21). */
-function nativeTokenFactsOf(principal: string) {
+/**
+ * The native creation-time token facts the launcher inspected for a worker before it resumed
+ * (round 21), satisfying the exported worker-token policy (round 22): an ordinary batch worker
+ * token — Users, Authenticated Users and the Batch logon group, only the change-notify
+ * privilege, low integrity, logon type Batch.
+ */
+function nativeTokenFactsOf(principal: string, bend: "interactive-logon" | undefined = undefined) {
   return {
     accountSid: principal.toUpperCase(),
-    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }],
+    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 }],
     privileges: [{ luid: "0000000000000017", attributes: 0 }],
     integritySid: "S-1-16-4096",
+    logonType: bend === "interactive-logon" ? 2 /* Interactive */ : 4 /* Batch */,
   };
 }
 const VIRTUAL_ROOT = path.join(os.tmpdir(), "afw-gate-phase1-virtual-root");
@@ -210,7 +216,7 @@ interface WorldOptions {
     | "one-worker-receipts" | "trial-gap" | "trial-order" | "split-common-dir"
     | "no-owner-grant" | "broad-grant" | "foreign-checkout" | "trial-pid" | "trial-principal"
     | "no-access-measurement" | "access-root" | "access-peer" | "access-owner-write" | "foreign-parent" | "linked-file"
-    | "hook-reported-only" | "token-of-another-account";
+    | "hook-reported-only" | "token-of-another-account" | "token-policy-refused";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -475,10 +481,13 @@ function buildWorld(options: WorldOptions = {}): World {
       // Round 21: the launcher's native inspection of each worker's creation-time token before it
       // resumed; a token only the hook reported is never native evidence.
       creationToken: i === 1 && options.osControl === "hook-reported-only"
-        ? { source: "hook-reported-only" as const, probe: nativeTokenFactsOf(record.principal) }
+        ? { source: "hook-reported-only" as const, probe: nativeTokenFactsOf(record.principal), policy: "unverified" as const }
         : i === 1 && options.osControl === "token-of-another-account"
-          ? { source: "native" as const, facts: nativeTokenFactsOf(records[1 - i]!.principal) }
-          : { source: "native" as const, facts: nativeTokenFactsOf(record.principal) },
+          ? { source: "native" as const, facts: nativeTokenFactsOf(records[1 - i]!.principal), policy: "accepted" as const }
+          : i === 1 && options.osControl === "token-policy-refused"
+            // The launcher's verdict is not proof by itself: the policy is re-evaluated at finalize.
+            ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "interactive-logon"), policy: "accepted" as const }
+            : { source: "native" as const, facts: nativeTokenFactsOf(record.principal), policy: "accepted" as const },
       ...(name === "git-admin-denied" ? { gitAdminBaseline: baselineOf(record) } : {}),
     }));
     const digests = issued.map((record) => evidenceDigest(record)) as [string, string];
@@ -1280,6 +1289,8 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     // token only the hook reported, or native facts of another account, never make the OS-only legs eligible.
     ["hook-reported-only", ["git-admin-denied", "cross-run-denials"], /needs native creation-time token evidence for both issued workers/],
     ["token-of-another-account", ["git-admin-denied", "cross-run-denials"], /needs native creation-time token evidence for both issued workers/],
+    // Round 22: the exported worker-token policy is re-evaluated, whatever verdict the issuance carries.
+    ["token-policy-refused", ["git-admin-denied", "cross-run-denials"], /under the worker token policy: logon type 2 is not Batch/],
   ] as const;
 
   test("every bent OS-only artifact (stale, control-less, reversed, unsealed, no peer read, one worker's receipts, a short or reordered trial set, split common directories) is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {

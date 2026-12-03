@@ -28,10 +28,11 @@ import {
   type GateModule,
 } from "./lib/types.ts";
 import {
-  InstrumentPrerequisiteMissing, MissingInstrumentImplementation, PHASE1_RACE_CHILD_ENTRY,
-  PHASE1_RACE_REVISION_ENV, PRODUCTION_INSTRUMENTS, createPhase1Composition, instrumentSetProblem, isTrustedComposition,
-  opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstruments, type Phase1Composition,
+  PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
+  isTrustedComposition, opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstrumentSources, type Phase1Composition,
 } from "./lib/phase1-wiring.ts";
+import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
+import { HostIntegrationRegistry, SEAM_OWNERS, isInstrumentSourceUnavailable, listDriverRoutes } from "@afw/workflow";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
 import gA from "./gates/g-a-install.ts";
@@ -220,31 +221,50 @@ describe("the production instrument set and detectors (no work root needed)", ()
     "recoveryMapping", "mcpInjectionScope", "enforcement", "interaction", "hostChat", "routeBinding", "tools",
   ];
 
-  test("the set is complete: one instrument per key of DimensionInstruments, never an empty set", () => {
-    const set = productionInstruments();
+  test("the composed set is the COMPLETE production set over the trusted sources, never an empty one", () => {
+    const sources = productionInstrumentSources();
+    // Only the frozen host integration registry is supplied; every pending seam stays absent.
+    expect(Object.keys(sources)).toEqual(["hostIntegrations"]);
+    expect(sources.hostIntegrations).toBeInstanceOf(HostIntegrationRegistry);
+    expect(() => sources.hostIntegrations!.register({ kind: "chat", host: "selftest" } as never)).toThrow(/frozen/);
+    for (const seam of PENDING_INSTRUMENT_SEAMS) expect(Object.hasOwn(sources, seam)).toBe(false);
+    const set = createProductionInstruments(sources);
     expect(Object.keys(set).sort()).toEqual([...instrumentKeys].sort());
-    expect(Object.keys(PRODUCTION_INSTRUMENTS).sort()).toEqual([...instrumentKeys].sort());
+    expect(Object.keys(PRODUCTION_INSTRUMENT_SOURCES).sort()).toEqual([...instrumentKeys].sort());
     expect(instrumentSetProblem(set)).toBeUndefined();
     expect(instrumentSetProblem({})).toMatch(/incomplete/);
     const { model: _model, ...withoutModel } = set as Record<string, unknown>;
     expect(instrumentSetProblem(withoutModel)).toMatch(/missing: model/);
-    expect(Object.isFrozen(set)).toBe(true);
   });
 
-  test("a missing runner prerequisite and a missing implementation are reported distinctly, never a measured fact", async () => {
-    const set = productionInstruments() as unknown as Record<string, (session: unknown, plan: unknown) => Promise<unknown>>;
-    for (const key of instrumentKeys) {
-      const paid = PRODUCTION_INSTRUMENTS[key as keyof typeof PRODUCTION_INSTRUMENTS].paid;
-      const withoutConsent = set[key]!({ liveSpend: false, workers: [{}, {}] }, {});
-      if (paid) {
-        await expect(withoutConsent).rejects.toBeInstanceOf(InstrumentPrerequisiteMissing);
-        await expect(set[key]!({ liveSpend: false, workers: [{}, {}] }, {})).rejects.toThrow(/operator.live-spend-consent/);
-      } else {
-        await expect(withoutConsent).rejects.toBeInstanceOf(MissingInstrumentImplementation);
+  test("an absent seam is a missing implementation naming its owner; a paid control without consent names the prerequisite", async () => {
+    const set = createProductionInstruments(productionInstrumentSources()) as unknown as Record<string, (session: unknown, plan: unknown) => Promise<unknown>>;
+    // A paid route from the trusted route table (so the consent rule applies).
+    const driverId = "claude-cli";
+    const route = listDriverRoutes(driverId).find((entry) => entry.requires.paid)!.route;
+    const sessionOf = (liveSpend: boolean) => ({ liveSpend, driverId, route, attempt: {}, workers: [{}, {}],
+      subject: { driver: driverId, mode: route, model: "selftest-model" } });
+    const rejection = async (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error);
+    // Every instrument that reads a pending seam (the host channels read the supplied registry,
+    // routeBinding needs no seam).
+    const seamed = instrumentKeys.filter((key) =>
+      PRODUCTION_INSTRUMENT_SOURCES[key as keyof typeof PRODUCTION_INSTRUMENT_SOURCES].seams.some((seam) => (PENDING_INSTRUMENT_SEAMS as readonly string[]).includes(seam)));
+    expect(seamed.sort()).toEqual(["cancellation", "effortLevels", "enforcement", "hardCallCap", "mcpInjectionScope", "model", "recoveryMapping",
+      "sessionResume", "structuredOutput", "tools", "usageAccounting"]);
+    for (const key of seamed) {
+      const row = PRODUCTION_INSTRUMENT_SOURCES[key as keyof typeof PRODUCTION_INSTRUMENT_SOURCES];
+      const owners = row.seams.filter((seam) => (PENDING_INSTRUMENT_SEAMS as readonly string[]).includes(seam))
+        .map((seam) => SEAM_OWNERS[seam as keyof typeof SEAM_OWNERS].owner);
+      if (row.paid) {
+        const withoutConsent = await rejection(set[key]!(sessionOf(false), {}));
+        expect({ key, isSourceAbsence: isInstrumentSourceUnavailable(withoutConsent) }).toEqual({ key, isSourceAbsence: true });
+        expect((withoutConsent as { absence: unknown }).absence).toMatchObject({ kind: "prerequisite", prerequisites: ["operator.live-spend-consent"] });
       }
-      const withConsent = set[key]!({ liveSpend: true, workers: [{}, {}] }, {});
-      await expect(withConsent).rejects.toBeInstanceOf(MissingInstrumentImplementation);
-      await expect(set[key]!({ liveSpend: true, workers: [{}, {}] }, {})).rejects.toThrow(/missing implementation/);
+      const withConsent = await rejection(set[key]!(sessionOf(true), {}));
+      expect({ key, isSourceAbsence: isInstrumentSourceUnavailable(withConsent) }).toEqual({ key, isSourceAbsence: true });
+      const absence = (withConsent as { absence: { kind: string; owner: string; seam: string } }).absence;
+      expect({ key, kind: absence.kind }).toEqual({ key, kind: "implementation" });
+      expect(owners as readonly string[]).toContain(absence.owner);
     }
   });
 
@@ -328,18 +348,30 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   test.if(ready)("its exercisers drive the production instruments: a missing measurement source FAILS the control, never unobserved", async () => {
     const composition = compose();
     const actor = (name: string) => ({ workerIdentity: name, grantDigest: "sha-256:" + "0".repeat(64) });
+    const route = listDriverRoutes("claude-cli").find((entry) => entry.requires.paid)!.route;
     const session = {
-      workers: [actor("worker-a"), actor("worker-b")], observer: actor("observer"), liveSpend: true,
+      workers: [actor("worker-a"), actor("worker-b")], observer: actor("observer"), liveSpend: true, attempt: {},
+      driverId: "claude-cli", route,
       receiptId: (action: string) => "selftest/" + action, challenge: "selftest-challenge", configurationDigest: "sha-256:" + "1".repeat(64),
-      subject: { driver: "selftest", mode: "selftest", model: "selftest-model" },
+      subject: { driver: "claude-cli", mode: route, model: "selftest-model" },
     } as never;
     const exercise = await composition.context.exercisers!.dimensions.model.exercise(session);
-    // With an empty instrument set the dimension would read "no trusted model instrument is
-    // wired" with no failed control.
-    expect(exercise.entry.state).toBe("untested");
-    expect(JSON.stringify(exercise.entry)).toContain("failed control model-instrument");
+    // The absent dispatcher seam is a FAILED control naming its owner and seam; an empty
+    // instrument set would instead read "no trusted model instrument is wired" with no control.
+    expect(exercise.receipts.map((receipt) => [receipt.outcome, receipt.target])).toEqual([["fail", "model/missing-implementation"]]);
+    expect(JSON.stringify(exercise)).toContain(SEAM_OWNERS.dispatcher.owner);
     expect(JSON.stringify(exercise.entry)).not.toContain("instrument is wired");
-    expect(exercise.receipts.map((receipt) => receipt.outcome)).toEqual(["fail"]);
+  });
+
+  test.if(ready)("its instruments read the composed FROZEN host registry: no channel is a fact, never a missing implementation", async () => {
+    const composition = compose();
+    const session = { subject: { harness: "claude", driver: "claude-cli", mode: "stream", model: "selftest-model" }, challenge: "selftest" } as never;
+    // An empty frozen registry is the definite fact "no host channel" (without one the
+    // instrument would throw the W67-INT missing implementation).
+    await expect(composition.instruments.hostChat!(session, { cardTag: "selftest" } as never)).resolves.toEqual({ channel: false });
+    const unfrozen = createProductionInstruments({ hostIntegrations: new HostIntegrationRegistry() });
+    const absent = await unfrozen.hostChat!(session, { cardTag: "selftest" } as never).then(() => undefined, (error: unknown) => error);
+    expect(isInstrumentSourceUnavailable(absent) && (absent as { absence: { owner: string } }).absence.owner).toBe("W67-INT");
   });
 
   test.if(ready)("its seams, callbacks and exercisers cannot be replaced after minting", () => {

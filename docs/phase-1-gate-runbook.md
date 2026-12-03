@@ -101,12 +101,27 @@ explicit GATE-1 boundary.
   over the same revision. Every one of these refuses before measuring, sealing or recording
   anything when the provisioned OS envelope is missing.
 - **Dimension instruments.** GATE-2 is assembled only over the COMPLETE production
-  instrument set (one instrument per instrumented dimension; an incomplete set is refused
-  before any probe). An instrument whose trusted measurement source does not exist yet
-  fails its control as a missing implementation, so an exercised route FAILS rather than
-  passing with unobserved dimensions; a paid instrument run without live-spend consent
-  reports the `operator.live-spend-consent` prerequisite instead. The execution boundary
-  needs no instrument.
+  instrument set (`createProductionInstruments`; one instrument per instrumented dimension,
+  an incomplete set is refused before any probe). Each instrument reads only facts the
+  runtime's own components record: the route adapter's wire record (the model and effort
+  actually sent and confirmed, sessions and handles, the provider's terminal usage, the
+  harness's tool listing, the broker-accepted result-tool receipt), the per-worker brokers'
+  counted tools, the observer's inspection of the shared harness configuration, the
+  attempt's sealed fallback authorization with an unauthorized-fallback trial, and the
+  composition's frozen host integration registry (empty on this runner: the definite fact
+  "no host channel"). Never a hook's, worker's or harness's self-report. The seams other
+  units still owe stay absent, and each makes its instrument FAIL as a missing
+  implementation naming the owner and the seam — never a pass, never "unobserved":
+  - W6-WIRE-C: the per-operation probe dispatcher (structured output, model, effort, usage,
+    call cap, cancellation, session resume, recovery mapping, injection scope, tools), the
+    job observer (cancellation), both workers' brokers (injection scope) and the supervisor
+    usage ledger (usage accounting);
+  - W6-OSB-B: the OS executor's trials (enforcement);
+  - the contract (round 23): the broker refusal ledger (injection scope) and the probe
+    confirmation the dispatcher sets for a never-probed route.
+  A paid control without the operator's live-spend consent reports the
+  `operator.live-spend-consent` prerequisite instead. The execution boundary needs no
+  instrument.
 - **Detectors.** `route.opencode-free-model.reachable` is a live catalog check: the pinned
   `opencode` lists its models in a scratch home under the work root with only the no-login
   provider enabled, and the pinned free model (or, unpinned, any free model) must be
