@@ -286,14 +286,25 @@ interface OsControlChange {
   rightsGrantPeerRead?: true;
   /** Round 21: worker A's creation token is hook-reported only, or native facts for another account. */
   tokenHookReportedOnly?: true; tokenOtherAccount?: true;
+  /** Round 23: worker A's native facts outside the worker-token policy (one offender each). */
+  tokenNoLogonType?: true; tokenNonBatchLogon?: true; tokenDisabledAdminGroup?: true; tokenGroupOutsideList?: true;
+  tokenCreatePermanentPrivilege?: true; tokenCreateGlobalPrivilege?: true;
 }
 
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 
 /** The launcher's creation-time token record of one worker: native facts for its own account (or a negative). */
 function creationTokenOf(principal: string, change: OsControlChange): NonNullable<LaunchIssuanceRecord["creationToken"]> {
+  // A standard batch worker: Users and the Batch logon group (the allow-list), SeChangeNotifyPrivilege, medium
+  // integrity, logon type 4 (Batch) — or exactly one round-23 offender.
   const facts = (account: string) => ({ accountSid: account.toUpperCase(), integritySid: "S-1-16-8192",
-    groups: [{ sid: "S-1-5-32-545", attributes: 7 }], privileges: [{ luid: "0000000000000017", attributes: 0 }] });
+    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 },
+      ...(change.tokenDisabledAdminGroup ? [{ sid: "S-1-5-32-544", attributes: 0 }] : []),
+      ...(change.tokenGroupOutsideList ? [{ sid: "S-1-5-32-546", attributes: 7 }] : [])],
+    privileges: [{ luid: "0000000000000017", attributes: 0 },
+      ...(change.tokenCreatePermanentPrivilege ? [{ luid: "0000000000000010", attributes: 0 }] : []),
+      ...(change.tokenCreateGlobalPrivilege ? [{ luid: "000000000000001e", attributes: 0 }] : [])],
+    ...(change.tokenNoLogonType ? {} : { logonType: change.tokenNonBatchLogon ? 2 : 4 }) });
   if (change.tokenHookReportedOnly) return { source: "hook-reported-only", probe: facts(principal), harness: facts(principal) };
   return { source: "native", facts: facts(change.tokenOtherAccount ? "S-1-5-21-1000000001-2000000002-3000000009-1099" : principal) };
 }
@@ -939,7 +950,9 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     const previousRoot = process.env.AFW_WORK_ROOT;
     process.env.AFW_WORK_ROOT = launcherRoot;
     try {
-      const launcher = confinedLauncher();
+      // Round 23: every Windows establishment needs the native before-resume token inspection; the offline
+      // creator offers it (policy-compliant Batch-worker facts) when asked. Windows principals only.
+      const launcher = confinedLauncher({ creationTokenInspection: process.platform === "win32" });
       const observations = new Map<string, ControlObservation>();
       const seam = launcher.seam();
       const capturing = { ...seam, launcher: { ...seam.launcher, establish: async (request: Parameters<typeof seam.launcher.establish>[0]) => {
@@ -979,6 +992,18 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
         attemptOf: (digest) => durable(digest)?.assignment.attemptId,
       };
       const record = await runOsDenialControl(host);
+      if (process.platform !== "win32") {
+        // The offline fixture drives the launcher's Windows branch on every host, and its creator offers the
+        // round-23 native token inspection for Windows principals (SIDs) only (needs-W6-WIRE-C to restore the
+        // admitted path here): the launcher refuses the establishment by name before any child runs, nothing is
+        // dispatched or issued, and the tool-policy twin is still refused at zero dispatch.
+        expect(record.step.status).not.toBe("completed");
+        expect(record.step.error).toContain("must support native creation-time token inspection");
+        expect(driver.dispatched).toHaveLength(0);
+        expect(record.issuances).toEqual([]);
+        expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
+        return;
+      }
       // Admitted once on the confined launch through exactly one durable issuance whose bound
       // observation shows the worker's write OS-denied; the identical step refused at zero
       // dispatch where the driver id is a tool-policy route.
@@ -1342,6 +1367,37 @@ describe("the evaluator decides through the contract's aggregation", () => {
       const { fixture, legs } = passFixture();
       install(fixture, legs, leg, goodOsControl(fixture, leg, "r1", change)); // issuance digests and the artifact digest recomputed
       expect({ what, leg, outcome: legOf(decide(fixture, legs), leg).outcome }).toEqual({ what, leg, outcome: "fail" });
+    }
+  });
+
+  test.if(LIVE)("round 23: both OS-only legs refuse native token facts outside the worker-token policy, naming the offender", () => {
+    const negatives: Array<[string, OsControlChange, string]> = [
+      ["native facts without a logon type", { tokenNoLogonType: true }, "logon type is missing"],
+      ["a non-Batch logon type", { tokenNonBatchLogon: true }, "logon type 2 is not Batch"],
+      ["a present-but-disabled administrative group", { tokenDisabledAdminGroup: true }, "group S-1-5-32-544 is present outside the batch worker allow-list"],
+      ["a group outside the allow-list", { tokenGroupOutsideList: true }, "group S-1-5-32-546 is present outside the batch worker allow-list"],
+      ["SeCreatePermanentPrivilege", { tokenCreatePermanentPrivilege: true }, "SeCreatePermanentPrivilege is present"],
+      ["SeCreateGlobalPrivilege", { tokenCreateGlobalPrivilege: true }, "SeCreateGlobalPrivilege is present"],
+      ["a hook-reported-only issuance", { tokenHookReportedOnly: true }, "native creation-time token evidence"],
+      ["native facts for another account", { tokenOtherAccount: true }, "native creation-time token evidence"],
+    ];
+    for (const leg of ["git-admin-denied", "cross-run-denials"] as const) {
+      // The positive control: the Batch worker's facts pass both the contract and the W6-X verifier.
+      const clean = passFixture();
+      install(clean.fixture, clean.legs, leg, goodOsControl(clean.fixture, leg, "r1"));
+      expect({ leg, outcome: legOf(decide(clean.fixture, clean.legs), leg).outcome }).toEqual({ leg, outcome: "pass" });
+      for (const [what, change, offender] of negatives) {
+        const { fixture, legs } = passFixture();
+        const body = goodOsControl(fixture, leg, "r1", change);
+        install(fixture, legs, leg, body);
+        const refused = legOf(decide(fixture, legs), leg);
+        expect({ leg, what, outcome: refused.outcome }).toEqual({ leg, what, outcome: "fail" });
+        expect({ leg, what, reason: refused.reason }).toEqual({ leg, what, reason: expect.stringContaining(offender) });
+        // ... and at the W6-X verifier itself (the provider-time check), naming the same offender.
+        const pair = body.issuances.map((d) => fixture.trusted.issuanceOf(d)!) as unknown as readonly [LaunchIssuanceRecord, LaunchIssuanceRecord];
+        const direct = w6xLegVerifiers({ issuanceOf: fixture.trusted.issuanceOf })[leg](body, { revision: "r1", leg, routes: [], issuances: pair });
+        expect({ leg, what, direct }).toEqual({ leg, what, direct: expect.stringContaining(offender) });
+      }
     }
   });
 

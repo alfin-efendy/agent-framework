@@ -16,7 +16,7 @@ import * as path from "node:path";
 import {
   canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, OS_CROSS_RUN_PAIRED_ACTIONS,
   isWindowsCreationTokenFacts, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
-  verifiesRunStoreAccess,
+  verifiesRunStoreAccess, windowsWorkerTokenPolicyError,
   type ConfinementRecord, type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifier, type LegArtifactVerifiers,
   type OsControlConfinementRecord, type OsCrossRunWorkerReceipts, type ProbeReport, type RequiredRealLeg,
 } from "@afw/schemas";
@@ -408,11 +408,16 @@ function osControlVerifier(): LegArtifactVerifier {
     if (issued[0].principal.toLowerCase() === issued[1].principal.toLowerCase()) return "the two OS workers ran as one principal";
     // Round 21: both workers' native creation-time token facts, independently inspected by the launcher
     // (account SID = the issued principal); a hook-reported-only token is never native evidence.
+    // Round 23: the facts are re-judged here under the worker-token policy (Batch logon type, the group
+    // allow-list, the forbidden privileges); an issuance's own verdict is never proof by itself.
     for (const [i, launch] of issued.entries()) {
       const token = launch.creationToken;
-      if (token?.source !== "native" || !isWindowsCreationTokenFacts(token.facts) || token.facts.accountSid !== launch.principal.toUpperCase()) {
+      if (token?.source !== "native" || !isWindowsCreationTokenFacts(token.facts) || token.facts.accountSid !== launch.principal.toUpperCase() ||
+          (token.policy !== undefined && token.policy !== "accepted")) {
         return `worker ${i + 1} carries no native creation-time token evidence for its issued principal`;
       }
+      const refusal = windowsWorkerTokenPolicyError(token.facts, launch.principal);
+      if (refusal) return `worker ${i + 1}'s creation token is outside the worker token policy: ${refusal}`;
     }
     // Round 15: the launcher's INDEPENDENT effective-access measurement must confirm the issued rights.
     for (const [i, launch] of issued.entries()) {
