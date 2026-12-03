@@ -17,7 +17,7 @@ import * as path from "node:path";
 import { createRedactor } from "../../../../packages/compaction/src/index.ts";
 import { evidenceDigest, loadFixture, type CapabilityRecord, type ProbeReport } from "@afw/schemas";
 import {
-  ACP_FALLBACK_PEERS, AcpGenericDriver, ClaudeCliDriver, CodexExecDriver, readBackendHandles, readOnlyGrant, WorkerBroker,
+  ACP_FALLBACK_PEERS, AcpGenericDriver, brokerObserverBelongsTo, ClaudeCliDriver, CodexExecDriver, readBackendHandles, readOnlyGrant, WorkerBroker,
   type AcpConfigResult, type AcpConfigWant, type AcpPromptReply, type AcpResultMount, type AcpTransport, type AgentDriver, type BrokerAuthority,
   type BrokerRefusalObserver, type DispatchRequest, type DriverContext, type HostChatIntegration, type HostInteractionIntegration,
   type HostUsageFeedIntegration, type McpBrokerTransport, type OperationLookup, type OperationLookupResult, type OperationProcessObserver, type OsExecutorProbe,
@@ -513,9 +513,12 @@ export function offlineBrokers(session: ProbeSession): {
     const owner = owners[as]!;
     return connection.attempt ? { ...owner, attemptId: connection.attempt } : owner;
   };
-  const brokers = workers.map((worker, index) => new WorkerBroker<{ attempt?: string | undefined }>(worker.brokerEndpoint, owners[index]!, ["agent", "result-tool"],
-    authenticate(index as 0 | 1), (observer) => { observers[index] = observer; })) as unknown as
-    [WorkerBroker<{ attempt?: string | undefined }>, WorkerBroker<{ attempt?: string | undefined }>];
+  // The real contract broker, wrapped as W6-WIRE-C's seam does: `ownsObserver` is the contract's provenance check on it.
+  const brokers = workers.map((worker, index) => {
+    const broker = new WorkerBroker<{ attempt?: string | undefined }>(worker.brokerEndpoint, owners[index]!, ["agent", "result-tool"],
+      authenticate(index as 0 | 1), (observer) => { observers[index] = observer; });
+    return Object.assign(broker, { ownsObserver: (observer: BrokerRefusalObserver) => brokerObserverBelongsTo(observer, broker) });
+  }) as unknown as [WorkerBroker<{ attempt?: string | undefined }>, WorkerBroker<{ attempt?: string | undefined }>];
   return {
     brokers,
     refusals: [observers[0]!, observers[1]!],

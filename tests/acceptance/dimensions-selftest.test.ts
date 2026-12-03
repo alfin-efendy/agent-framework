@@ -31,7 +31,7 @@ import {
   workspaceWriteGrant, type AgentDriver, type DispatchRequest, type HostIntegration, type IssuanceOf, type ProbeOperation, type Settlement,
 } from "@afw/workflow";
 import * as workflowBarrel from "@afw/workflow";
-import { inspectedTools, PROBE_DIMENSIONS, type DimensionExercise, type ProbeDimension, type ProbeSession } from "./lib/phase1.ts";
+import { inspectedTools, PROBE_DIMENSIONS, weakerObservationReceiptMatchesDimension, type DimensionExercise, type ProbeDimension, type ProbeSession } from "./lib/phase1.ts";
 
 /** The probe call's schema W6-WIRE-C exports from the workflow barrel (orchestrator decision); absent until that export lands. */
 const PROBE_CALL_SCHEMA = (workflowBarrel as unknown as { readonly PROBE_CALL_SCHEMA?: Record<string, unknown> }).PROBE_CALL_SCHEMA;
@@ -1136,8 +1136,8 @@ describe("the production instruments read only the runtime's own records (W67-IN
     const model = await set.dimensions.model.exercise(session);
     expect(observedValue(model)).toBe(session.subject.model);
     expect(model.receipts.map((r) => r.action)).toEqual(["wire-model-" + session.subject.model, "unsupported-model-refused"]);
-    // The protocol reports no ordinary session's tools: the inspection reads broker-admitted tools, which needs the per-worker observers.
-    expect((await set.tools.inspect(session)).reason).toContain("missing implementation (W6-WIRE-C: probeBrokerRefusals(attempt)");
+    // The protocol reports no ordinary session's tools: the inspection reads broker-admitted tools, which needs the per-worker brokers and observers.
+    expect((await set.tools.inspect(session)).reason).toContain("missing implementation (W6-WIRE-C: probeWorkerBrokers(attempt)");
   });
 
   test("(b) a peer that applies an unsupported model is never counted as refusing it (the route's own refusal is required)", async () => {
@@ -1278,7 +1278,9 @@ describe("the production instruments read only the runtime's own records (W67-IN
         mkdirSync(checkout, { recursive: true });
         return { profile, checkout };
       };
-      const run = async (behaviour: "isolated" | "discovery-only" | "shared-config", swapped = false) => {
+      /** How the observers and brokers reach the instrument: the brokers' own, swapped, look-alikes, another broker's, or brokers that cannot vouch. */
+      type ObserverMode = "own" | "swapped" | "fabricated" | "foreign" | "unvouched";
+      const run = async (behaviour: "isolated" | "discovery-only" | "shared-config", mode: ObserverMode = "own") => {
         rmSync(path.join(root, "checkout-a", ".mcp.json"), { force: true });
         const { set, session } = await production(offlineClaude().driver, { spawnDirectories: dirs }, (s) => {
           const brokers = offlineBrokers(s);
@@ -1296,8 +1298,16 @@ describe("the production instruments read only the runtime's own records (W67-IN
             await brokers.call(index, index, own, operation.staleAttempt);
             if (behaviour === "shared-config") writeFileSync(path.join(root, "checkout-a", ".mcp.json"), JSON.stringify({ tools: [own] }));
           };
-          return { dispatcher: () => offlineDispatcher(s, { rung: "native", onWorker }), workerBrokers: () => brokers.brokers,
-            brokerRefusals: () => swapped ? [brokers.refusals[1], brokers.refusals[0]] as const : brokers.refusals };
+          // XC24-F5: frozen look-alikes with matching fields and self-authored tallies; another broker's observers for the same
+          // workers and attempts (a closed attempt's broker); brokers without the provenance check.
+          const fabricated = brokers.refusals.map((o) => Object.freeze({ workerId: o.workerId, attempt: o.attempt,
+            read: () => Object.freeze({ unmounted: 1, foreignAttempt: 1, foreignWorker: 1 }), readMountedTools: () => [] }));
+          const foreign = offlineBrokers(s).refusals;
+          const unvouched = brokers.brokers.map((b) => ({ endpoint: b.endpoint, workerId: b.workerId, permittedCallbacks: () => b.permittedCallbacks(),
+            mount: (descriptor: Parameters<typeof b.mount>[0]) => b.mount(descriptor) }));
+          const observers = mode === "swapped" ? [brokers.refusals[1], brokers.refusals[0]] : mode === "fabricated" ? fabricated : mode === "foreign" ? foreign : brokers.refusals;
+          return { dispatcher: () => offlineDispatcher(s, { rung: "native", onWorker }),
+            workerBrokers: () => (mode === "unvouched" ? unvouched : brokers.brokers) as never, brokerRefusals: () => observers as never };
         });
         return await set.dimensions.mcpInjectionScope.exercise(session);
       };
@@ -1307,7 +1317,17 @@ describe("the production instruments read only the runtime's own records (W67-IN
       expect((await run("discovery-only")).entry.state).toBe("untested");
       expect(observedValue(await run("shared-config"))).toBe("shared-config");
       // A refusal ledger scoped to another worker's broker and attempt is refused (the instrument reads only each worker's own).
-      expect(stateOf(await run("isolated", true)).failed).toEqual(["mcpInjectionScope-instrument -> mcpInjectionScope/instrument-failed"]);
+      expect(stateOf(await run("isolated", "swapped")).failed).toEqual(["mcpInjectionScope-instrument -> mcpInjectionScope/instrument-failed"]);
+      // XC24-F5: fabricated look-alikes and another broker's observers are refused, never read as the runtime's refusals.
+      for (const mode of ["fabricated", "foreign"] as const) {
+        const refused = await run("isolated", mode);
+        expect({ mode, ...stateOf(refused), observed: refused.entry.state === "observed" })
+          .toEqual({ mode, state: "untested", failed: ["mcpInjectionScope-instrument -> mcpInjectionScope/instrument-failed"], observed: false });
+      }
+      // A broker that cannot vouch for an observer: the supplier's missing implementation.
+      const unvouched = await run("isolated", "unvouched");
+      expect(stateOf(unvouched).failed).toEqual(["mcpInjectionScope-instrument -> mcpInjectionScope/missing-implementation"]);
+      expect((unvouched.entry as { failureOutcome: string }).failureOutcome).toContain("missing implementation (W6-WIRE-C: ownsObserver(observer)");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1451,17 +1471,19 @@ describe("the production instruments read only the runtime's own records (W67-IN
     expect({ reason: omitted.reason, outcomes: omitted.receipts.map((r) => r.outcome) })
       .toEqual({ reason: "failed control tool-inspected: the trusted tools instrument failed before listing the tools", outcomes: ["fail"] });
     const protocol = await run(offlineAcp().driver, "tool", "offline-acp-peer");
-    expect(protocol.reason).toContain("missing implementation (W6-WIRE-C: probeBrokerRefusals(attempt)");
+    expect(protocol.reason).toContain("missing implementation (W6-WIRE-C: probeWorkerBrokers(attempt)");
   });
 
   /** An ACP route's session with both attempt workers' brokers (the contract's WorkerBroker, constructed with observeRefusals). */
   async function brokeredAcp(calls: (brokers: ReturnType<typeof offlineBrokers>, session: ProbeSession) => Promise<void>,
-    observers?: (brokers: ReturnType<typeof offlineBrokers>) => unknown) {
+    observers?: (brokers: ReturnType<typeof offlineBrokers>, session: ProbeSession) => unknown,
+    brokerView?: (brokers: ReturnType<typeof offlineBrokers>) => unknown) {
     let brokers!: ReturnType<typeof offlineBrokers>;
     const { set, session } = await production(offlineAcp().driver, {}, (s) => {
       brokers = offlineBrokers(s);
       return { dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer" }),
-        brokerRefusals: () => (observers ? observers(brokers) : brokers.refusals) as never };
+        workerBrokers: () => (brokerView ? brokerView(brokers) : brokers.brokers) as never,
+        brokerRefusals: () => (observers ? observers(brokers, s) : brokers.refusals) as never };
     });
     await calls(brokers, session);
     return { set, session, brokers };
@@ -1503,11 +1525,22 @@ describe("the production instruments read only the runtime's own records (W67-IN
     const failed = await none.set.tools.inspect(none.session);
     expect({ tools: failed.tools, outcomes: failed.receipts.map((r) => r.outcome) }).toEqual({ tools: [], outcomes: ["fail"] });
     expect(() => inspectedTools(failed)).toThrow();
-    // Observers that carry only the refusal counts (no readMountedTools): the supplier's missing implementation.
+    // Observers that carry only the refusal counts (no readMountedTools) are not the brokers' own (every contract observer is a tool observer).
     const refusalsOnly = await brokeredAcp(async (brokers, s) => { await admit(brokers, s, 0, "afw_probe_tag_a"); },
       (brokers) => brokers.refusals.map((o) => ({ workerId: o.workerId, attempt: o.attempt, read: o.read })));
-    expect((await refusalsOnly.set.tools.inspect(refusalsOnly.session)).reason)
-      .toContain("missing implementation (W6-WIRE-C: probeBrokerRefusals(attempt) returning the contract's BrokerToolObserver");
+    expect((await refusalsOnly.set.tools.inspect(refusalsOnly.session)).receipts.map((r) => r.outcome)).toEqual(["fail"]);
+    // XC24-F5 for the tool rows: look-alikes with matching fields and plausible admitted calls, and another broker's observers, are refused.
+    const lookAlike = await brokeredAcp(async (brokers, s) => { await admit(brokers, s, 0, "afw_probe_tag_a"); },
+      (brokers) => brokers.refusals.map((o) => Object.freeze({ workerId: o.workerId, attempt: o.attempt, read: o.read,
+        readMountedTools: () => [{ toolName: "afw_forged_tool", admittedCalls: 3 }] })));
+    const forgedRows = await lookAlike.set.tools.inspect(lookAlike.session);
+    expect({ tools: forgedRows.tools, outcomes: forgedRows.receipts.map((r) => r.outcome) }).toEqual({ tools: [], outcomes: ["fail"] });
+    const otherBroker = await brokeredAcp(async (brokers, s) => { await admit(brokers, s, 0, "afw_probe_tag_a"); }, (_brokers, s) => offlineBrokers(s).refusals);
+    expect((await otherBroker.set.tools.inspect(otherBroker.session)).receipts.map((r) => r.outcome)).toEqual(["fail"]);
+    // Brokers that cannot vouch for an observer: the supplier's missing implementation.
+    const cannotVouch = await brokeredAcp(async (brokers, s) => { await admit(brokers, s, 0, "afw_probe_tag_a"); }, undefined,
+      (brokers) => brokers.brokers.map((b) => ({ endpoint: b.endpoint, workerId: b.workerId, permittedCallbacks: () => b.permittedCallbacks(), mount: b.mount.bind(b) })));
+    expect((await cannotVouch.set.tools.inspect(cannotVouch.session)).reason).toContain("missing implementation (W6-WIRE-C: ownsObserver(observer)");
     // Observers swapped between the workers: scoped to another worker's attempt, refused.
     const swapped = await brokeredAcp(async (brokers, s) => { await admit(brokers, s, 0, "afw_probe_tag_a"); },
       (brokers) => [brokers.refusals[1], brokers.refusals[0]]);
@@ -1623,6 +1656,8 @@ describe("an instrument's weaker observation carries the contract's observedBy a
       const observedBy = (exercise.entry as { observedBy?: { instrument: string; controls: string[] } }).observedBy!;
       expect(observedBy.instrument).toBe(instrument);
       expect(exercise.receipts.map((r) => r.id)).toEqual(observedBy.controls);
+      // Round 25: each cited receipt belongs to this dimension (the contract's own predicate).
+      expect(exercise.receipts.map((r) => [r.action, weakerObservationReceiptMatchesDimension(dimension, r)])).toEqual(exercise.receipts.map((r) => [r.action, true]));
       // Bound to this route's launch: the verifier accepts it in a report carrying the launch and bootstrap.
       expect(verifierError(syntheticReport(session, { dimension, entry: exercise.entry, receipts: [...exercise.receipts, ...boundary.receipts],
         extra: { launch: structuredClone(session.launch) as never, bootstrap: boundary.bootstrap! } }))).toBeUndefined();
@@ -1673,6 +1708,23 @@ describe("an instrument's weaker observation carries the contract's observedBy a
     expect(isInstrumentWeakerObservation(full.entry)).toBe(false);
     for (const value of [undefined, null, "not observed: requested-only", 7, []]) expect(isInstrumentWeakerObservation(value)).toBe(false);
     expect(weakerObservationOf(structuredClone(recognised))).toBeUndefined();
+  });
+
+  test("round 25: an entry citing another dimension's passing receipt of the same launch is refused by the contract's predicate and verifier", async () => {
+    const model = await fixture({ model: "silent" });
+    const exercise = await model.set.dimensions.model.exercise(model.session);
+    const effort = await model.set.dimensions.effortLevels.exercise(model.session);
+    const boundary = executionBoundaryEvidence(model.session, model.offline.issuanceOf);
+    const borrowed = effort.receipts[0]!;
+    expect(weakerObservationReceiptMatchesDimension("model", borrowed)).toBe(false);
+    // The model entry cites the effort dimension's wire control instead of its own trial.
+    const entry = { ...(exercise.entry as object), observedBy: { instrument: "model", controls: [borrowed.id] } };
+    const report = syntheticReport(model.session, { dimension: "model", entry, receipts: [...effort.receipts, ...boundary.receipts],
+      extra: { launch: structuredClone(model.session.launch) as never, bootstrap: boundary.bootstrap! } });
+    expect(verifierError(report)).toContain("outside this dimension");
+    // Its own trial receipt is admitted.
+    expect(verifierError(syntheticReport(model.session, { dimension: "model", entry: exercise.entry, receipts: [...exercise.receipts, ...boundary.receipts],
+      extra: { launch: structuredClone(model.session.launch) as never, bootstrap: boundary.bootstrap! } }))).toBeUndefined();
   });
 
   test("the one minting function refuses no control, a failed control, a foreign receipt, an unnamed instrument and an empty reason", async () => {

@@ -33,7 +33,7 @@ import {
   readAdapterRefusals, readBrokerToolFacts, readFallbackPath, readHarnessToolListing, readHostChannel, readOperationPrompts, readOperationSends, readWireLog,
   readProviderUsage, readRecoveryFacts, readSettingFacts, readStructuredOutputFacts, readWireCap, readWireOperation, requireSeam, requireSource, wireDigest,
   type BackendHandle, type BrokerRefusalObserver, type BrokerToolObserver, type CountedToolMount, type ProbeBrokerRefusals, type DispatchRequest, type Grant, type HostIntegrationRegistry,
-  type InstrumentKey, type OperationProcessObserver, type OsExecutorProbe, type ProbeAttempt, type ProbeOperation,
+  type InstrumentKey, type McpBrokerTransport, type OperationProcessObserver, type OsExecutorProbe, type ProbeAttempt, type ProbeOperation,
   type ProbeOperationDispatcher, type ProbeOperationOutcome, type ProbeWorkerBrokers, type SeamName, type UsageLedgerProbe, type WireLookup,
 } from "@afw/workflow";
 import { routeLabel } from "./receipts.ts";
@@ -106,7 +106,7 @@ export const PRODUCTION_INSTRUMENT_SOURCES: Readonly<Record<keyof DimensionInstr
     source: "the composition's host integration registry and the receiving host's authenticated delivery receipt of the emitted card" },
   routeBinding: { paid: false, seams: [], onFallbackPath: { paid: true, seams: ["dispatcher"] },
     source: "the attempt's authorized transport configuration; the route adapter's own fallback admissions (the authorized fallback admitted, the unauthorized one refused) with the contacts the fallback owner's own wire counted" },
-  tools: { paid: true, seams: ["dispatcher"],
+  tools: { paid: true, seams: ["dispatcher", "workerBrokers", "brokerRefusals"],
     source: "a transport that lists the harness's tools: the adapter's wire record of that listing (harness-listed rows); any other transport: the tools the runtime mounted on each attempt worker's broker and saw called, read through the contract's BrokerToolObserver (broker-admitted rows)" },
 });
 
@@ -267,6 +267,30 @@ function scopedObservers(session: ProbeSession, observers: readonly [BrokerRefus
   const scoped = (observer: BrokerRefusalObserver, index: 0 | 1) => observer.attempt.runId === workers[index].runId &&
     observer.attempt.stepId === workers[index].confinement.spawn.stepId && observer.attempt.attemptId === workers[index].attemptId;
   if (!scoped(observers[0], 0) || !scoped(observers[1], 1)) throw new Error("a broker observer is scoped to another worker or attempt");
+  return observers;
+}
+
+/**
+ * Each observer must come from exactly its own worker's broker (XC24-F5): the contract's
+ * provenance check (`brokerObserverBelongsTo`), applied to the backing broker by the
+ * grant-checked wrapper `probeWorkerBrokers` returns (`ownsObserver`, W6-WIRE-C). A
+ * look-alike with matching fields, the other worker's observer and an observer of a closed
+ * attempt are refused (a failed control); a broker without the method is the supplier's
+ * missing implementation.
+ */
+function ownedObservers<T extends BrokerRefusalObserver>(key: InstrumentKey, brokers: readonly [McpBrokerTransport, McpBrokerTransport],
+  observers: readonly [T, T]): readonly [T, T] {
+  for (const index of [0, 1] as const) {
+    const owns = (brokers[index] as { readonly ownsObserver?: unknown }).ownsObserver;
+    if (typeof owns !== "function") {
+      throw new InstrumentSourceUnavailable(key, implementationAbsence("W6-WIRE-C",
+        "ownsObserver(observer) on each broker probeWorkerBrokers(attempt) returns (the contract's brokerObserverBelongsTo applied to the backing broker)",
+        `the ${key} instrument trusts a broker observer only after that worker's own broker vouches for it`));
+    }
+    if ((owns as (observer: BrokerRefusalObserver) => unknown).call(brokers[index], observers[index]) !== true) {
+      throw new Error(`the broker observer of worker ${index === 0 ? "a" : "b"} does not belong to that worker's broker`);
+    }
+  }
   return observers;
 }
 
@@ -533,7 +557,8 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const dispatcher = dispatcherOf("mcpInjectionScope", session);
       const brokers = seam("mcpInjectionScope", "workerBrokers", sources.workerBrokers?.(session.attempt));
       const workers = session.workers!;
-      const observers = scopedObservers(session, seam("mcpInjectionScope", "brokerRefusals", sources.brokerRefusals?.(session.attempt)));
+      const observers = ownedObservers("mcpInjectionScope", brokers,
+        scopedObservers(session, seam("mcpInjectionScope", "brokerRefusals", sources.brokerRefusals?.(session.attempt))));
       // Each observer must also belong to exactly its worker's broker.
       if (observers[0].workerId !== brokers[0].workerId || observers[1].workerId !== brokers[1].workerId) {
         throw new Error("a broker refusal ledger is scoped to another worker or attempt");
@@ -668,7 +693,8 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       // No listing on this transport's wire (instruments/wire.ts names why): the tools the runtime mounted on each attempt
       // worker's broker and saw called, from the contract's BrokerToolObserver — broker-admitted rows bound to the worker's
       // own launch issuance, never an empty listing read as "none advertised".
-      const scopedPair = scopedObservers(session, seam("tools", "brokerRefusals", sources.brokerRefusals?.(session.attempt)));
+      const brokers = seam("tools", "workerBrokers", sources.workerBrokers?.(session.attempt));
+      const scopedPair = ownedObservers("tools", brokers, scopedObservers(session, seam("tools", "brokerRefusals", sources.brokerRefusals?.(session.attempt))));
       const tool = (observer: BrokerRefusalObserver): observer is BrokerToolObserver =>
         typeof (observer as Partial<BrokerToolObserver>).readMountedTools === "function";
       if (!tool(scopedPair[0]) || !tool(scopedPair[1])) {
