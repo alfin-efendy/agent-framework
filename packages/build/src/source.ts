@@ -333,6 +333,15 @@ export function assertBundleBannerFree(text: string, relEntry: string): void {
 }
 
 /**
+ * The bundler's own bound, the same order as the version probe's 30 s. A real bundle of
+ * the fixture server took at most 82 ms alone, 145 ms beside a second full test run and
+ * 175 ms beside it plus 16 CPU-bound processes on Windows (27, 33 and 156 ms on WSL2
+ * ext4): the bound is far above any of them, so only a bundler that does not finish
+ * reaches it.
+ */
+export const BUNDLE_TIMEOUT_MS = 30_000;
+
+/**
  * Bundle the fixture MCP server into one self-contained Bun entry (deps inlined),
  * so the installed root can launch it with `bun <entry>` from a bare directory
  * with no repository, package manager or `node_modules` present. The bundle is
@@ -342,9 +351,15 @@ export function assertBundleBannerFree(text: string, relEntry: string): void {
  * or the build directory does not change the shipped bytes. The
  * server inlines only the PURE env-bootstrap resolver, so no inlined module writes
  * to stdout on launch; the build fails closed if the env-bootstrap CLI banner ever
- * reappears in the produced bundle (see `assertBundleBannerFree`).
+ * reappears in the produced bundle (see `assertBundleBannerFree`). The bundler is
+ * bounded like the build's other spawns: a bundler that does not finish within
+ * `timeoutMs` is stopped and the build fails naming that bound. Every production
+ * caller passes no bound, so the build always uses `BUNDLE_TIMEOUT_MS`; only a test
+ * passes a shorter one (this function is internal: `@afw/build` does not export it,
+ * and `afw build` reaches it only through `loadPluginSource` → `packageServers`, which
+ * passes none).
  */
-export function bundleFixtureServer(repoRoot: string, entry: string): string {
+export function bundleFixtureServer(repoRoot: string, entry: string, timeoutMs: number = BUNDLE_TIMEOUT_MS): string {
   const relEntry = toPosix(relative(repoRoot, entry));
   const tmp = join(resolveWorkRoot().workRoot, "tmp");
   mkdirSync(tmp, { recursive: true });
@@ -361,8 +376,15 @@ export function bundleFixtureServer(repoRoot: string, entry: string): string {
       },
       maxBuffer: 64 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: timeoutMs,
     });
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+      throw new BuildError(
+        "server-bundle-failed",
+        `the Bun bundler did not finish within ${timeoutMs} ms bundling the fixture MCP server (${relEntry})`,
+      );
+    }
     throw new BuildError(
       "server-bundle-failed",
       `could not bundle the fixture MCP server (${relEntry}): ${(err as Error).message}`,

@@ -39,9 +39,15 @@ const REPO_ROOT = repoRoot();
 // and inside the full tier-1 run), on Linux (WSL2, ext4) 19.9 s alone and 30.1 s
 // under concurrent load; the repository-mode build-drift test took 0.3 to 4.1 s
 // alone and up to 6.2 s inside the full Windows tier-1 run. Each budget is more than
-// three times the slowest observed run of its test; the assertions are unchanged.
+// three times the slowest observed run of its test; the assertions are unchanged. Both
+// runs bundle the fixture MCP server once, so each budget is also above the bundler's
+// own 30 s bound (packages/build/src/source.ts): a stuck bundler fails on that bound,
+// naming itself, first. The repository-mode build-drift test, re-measured with the bound
+// (three runs alone, three beside a second full `bun test packages`, three beside it plus
+// 16 CPU-bound processes): Windows 2 098 / 1 238 / 1 101, 1 975 / 1 625 / 1 465 and
+// 6 563 / 3 807 / 5 510 ms; WSL2 484 / 254 / 245, 281 / 498 / 295 and 1 172 / 898 / 777 ms.
 const REPOSITORY_AGGREGATE_TIMEOUT_MS = 120_000;
-const REPOSITORY_BUILD_TIMEOUT_MS = 30_000;
+const REPOSITORY_BUILD_TIMEOUT_MS = 60_000;
 
 /** The validated external work root (off the system drive, outside the repo). */
 function workRootTmp(): string {
