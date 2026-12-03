@@ -12,7 +12,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { closeSync, constants as fsConstants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
-  symlinkSync, writeFileSync } from "node:fs";
+  symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { spawnSync } from "node:child_process";
 import * as path from "node:path";
@@ -50,13 +50,14 @@ import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { registryRoot, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
+import type { ObservedProcess } from "../src/boundary/windows/process.ts";
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
 import { revokingIdentitySource } from "../src/boundary/windows/identity.ts";
 import { createWindowsBoundary, osExecutorProbe, runSamePrincipalMechanismSelfTest } from "../src/boundary/windows/index.ts";
 import type { ProbeAttempt } from "../src/contracts/probe-handoff.ts";
 import { composeWindowsBoundary, launcherWindowsApi } from "../src/boundary/windows/composition.ts";
 import { workerCredentialRef } from "../src/boundary/windows/provisioning.ts";
-import { FILE_ACCESS, WindowsApiError, type TokenFacts } from "../src/boundary/windows/win-api.ts";
+import { FILE_ACCESS, logonTypeOfGroups, secretBuffer, WindowsApiError, type TokenFacts, type WindowsApi } from "../src/boundary/windows/win-api.ts";
 import { failWithCleanup, NativeFrame } from "../src/boundary/windows/ffi-guards.ts";
 import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
@@ -273,15 +274,16 @@ describe("the creation-time token inspection (round 21)", () => {
     expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
   });
 
-  test.skipIf(!NATIVE_RUN_STORE)("a creator without the capability yields the hook-reported-only marker (never native)", async () => {
+  // Round 23: native before-resume inspection is REQUIRED on the Windows branch.
+  test.skipIf(!NATIVE_RUN_STORE)("a creator without the capability is refused, by name, before any worker child exists", async () => {
     const r = rig({ tokenInspection: false });
-    const outcome = await establish(r, "token-hook-only");
-    const facts = r.api.tokenFactsOf(r.sids[0]!);
-    expect(r.api.calls).not.toContain("openTokenForQuery");
-    expect(r.api.calls).not.toContain("readCreationToken");
-    const issued = launcherIssuanceOf(outcome)!;
-    expect(issued.issuance.creationToken).toEqual({ source: "hook-reported-only", policy: "unverified", probe: facts, harness: facts });
-    expect(r.launcher.readIssuance(issued.issuanceDigest)?.creationToken).toEqual({ source: "hook-reported-only", policy: "unverified", probe: facts, harness: facts });
+    expect(r.launcher.provisioned()).toBe(false);
+    const outcome = await r.launcher.establish(request(r, "token-required"));
+    expect(outcome).toMatchObject({ established: false, state: "failed",
+      reason: "The Windows confined creator must support native creation-time token inspection" });
+    expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+    expect(r.api.calls).not.toContain("createProcess");
+    expect(r.api.calls).not.toContain("logonWorker");
   });
 
   test.skipIf(!NATIVE_RUN_STORE).each([
@@ -310,6 +312,11 @@ describe("the creation-time token inspection (round 21)", () => {
     const sid = "S-1-5-21-100-200-300-2001";
     expect(isWindowsCreationTokenFacts(api.tokenFactsOf(sid))).toBe(true);
     expect(windowsWorkerTokenPolicyError(api.tokenFactsOf(sid), sid)).toBeUndefined();
+    // The Batch logon type, consistent with the token's own logon-category group.
+    expect(api.tokenFactsOf(sid).logonType).toBe(4);
+    // Exactly one logon-session SID (SE_GROUP_LOGON_ID): the token's own.
+    expect(api.tokenFactsOf(sid).groups.filter((group) => (group.attributes >>> 30) === 3 && /^S-1-5-5-\d+-\d+$/.test(group.sid))).toHaveLength(1);
+    expect(logonTypeOfGroups(api.tokenFactsOf(sid).groups)).toBe(4);
   });
 
   test.skipIf(!NATIVE_RUN_STORE).each([
@@ -318,6 +325,13 @@ describe("the creation-time token inspection (round 21)", () => {
     ["an enabled Interactive logon group", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-4", attributes: 7 }] })],
     ["a high integrity level", (facts: TokenFacts) => ({ ...facts, integritySid: "S-1-16-12288" })],
     ["an interactive logon type", (facts: TokenFacts) => ({ ...facts, logonType: 2 })],
+    // Round 23: every present group but a deny-only one is judged against the batch worker allow-list.
+    ["a present, DISABLED Administrators group", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-32-544", attributes: 0 }] })],
+    ["a remote-management users group", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-32-580", attributes: 7 }] })],
+    ["a service identity group", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-80-0", attributes: 7 }] })],
+    ["a present SeCreateGlobalPrivilege", (facts: TokenFacts) => ({ ...facts, privileges: [...facts.privileges, { luid: "000000000000001e", attributes: 0 }] })],
+    ["a present SeCreatePermanentPrivilege", (facts: TokenFacts) => ({ ...facts, privileges: [...facts.privileges, { luid: "0000000000000010", attributes: 0 }] })],
+    ["no logon type", ({ logonType: _absent, ...facts }: TokenFacts) => facts as TokenFacts],
   ] as const)("a worker token with %s is refused through the real creator path with the policy's reason", async (_name, change) => {
     const r = rig();
     const worker = r.api.tokenFactsOf;
@@ -337,10 +351,12 @@ describe("the creation-time token inspection (round 21)", () => {
     expect(r.api.calls.filter((name) => name === "readCreationToken")).toHaveLength(1);
   });
 
-  // A REAL worker-shaped token, natively, without any account: a restricted copy of the runner's
-  // own token (every privilege but SeChangeNotify removed, each group the policy names made
-  // deny-only, medium integrity) read through the creator's native reader satisfies the policy.
-  test.skipIf(process.platform !== "win32")("natively: a restricted, medium-integrity copy of the runner's token, read by the native reader, satisfies the worker-token policy", () => {
+  // A REAL token close to a worker's, natively, without any account: a restricted copy of the
+  // runner's own token (every privilege but SeChangeNotify removed, each group the policy names
+  // made deny-only, medium integrity) read through the creator's native reader satisfies every
+  // rule of the policy except the logon type, which the reader takes from the token's own
+  // logon-category group: the runner's logon is not a batch logon, and no restriction changes it.
+  test.skipIf(process.platform !== "win32")("natively: a restricted, medium-integrity copy of the runner's token satisfies every policy rule but the logon type, which the native reader reports from the token itself", () => {
     const api = windowsApi();
     const runner = api.currentUserSid();
     const kernel = dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" },
@@ -389,12 +405,17 @@ describe("the creation-time token inspection (round 21)", () => {
         const token = restricted(denyOnly);
         try { facts = api.tokenFacts(token); } finally { kernel.symbols.CloseHandle(token); }
         verdict = windowsWorkerTokenPolicyError(facts, runner);
-        const named = verdict && /group \((S-1-[0-9-]+)\)/.exec(verdict)?.[1];
+        const named = verdict && /^group (S-1-[0-9-]+) is present/.exec(verdict)?.[1];
         if (!named) break;
         denyOnly.push(named);
       }
       expect(isWindowsCreationTokenFacts(facts)).toBe(true);
-      expect(verdict).toBeUndefined();
+      // The native logon type is the token's logon-category group, and it is not Batch here.
+      expect(facts!.logonType).toBe(logonTypeOfGroups(facts!.groups)!);
+      expect(facts!.logonType).not.toBe(4);
+      expect(verdict).toBe("logon type " + facts!.logonType + " is not Batch");
+      // Everything else holds: with a Batch logon type the same facts satisfy the policy.
+      expect(windowsWorkerTokenPolicyError({ ...facts!, logonType: 4 }, runner)).toBeUndefined();
       expect(facts!.accountSid).toBe(runner);
       expect(facts!.integritySid).toBe("S-1-16-8192");
       expect(facts!.privileges.map((privilege) => privilege.luid)).toEqual(["0000000000000017"]);
@@ -426,6 +447,12 @@ describe("the creation-time token inspection (round 21)", () => {
         expect(facts.groups.length).toBeGreaterThan(0);
         // SeChangeNotifyPrivilege (LUID 23) is held by every interactive token.
         expect(facts.privileges.map((privilege) => privilege.luid)).toContain("0000000000000017");
+        // The logon type comes from the token's own logon-category group (this runner logged on interactively).
+        expect(facts.logonType).toBe(logonTypeOfGroups(facts.groups)!);
+        // Exactly one logon-session SID (SE_GROUP_LOGON_ID), the token's own, as the OS lists it.
+        expect(facts.groups.filter((group) => (group.attributes >>> 30) === 3)).toHaveLength(1);
+        expect(facts.groups.find((group) => (group.attributes >>> 30) === 3)!.sid).toMatch(/^S-1-5-5-\d+-\d+$/);
+        if (facts.groups.some((group) => group.sid === "S-1-5-4") && !facts.groups.some((group) => group.sid === "S-1-5-14")) expect(facts.logonType).toBe(2);
         // Disabled privileges are reported too (the policy forbids a privilege by its presence).
         expect(facts.privileges.some((privilege) => (privilege.attributes & 0x2 /* SE_PRIVILEGE_ENABLED */) === 0)).toBe(true);
         expect(api.processTokenFacts(created.pid, [job])).toEqual(facts);
@@ -438,6 +465,209 @@ describe("the creation-time token inspection (round 21)", () => {
       for (const pipe of pipes) { api.closeHandle(pipe.parent); api.closeHandle(pipe.child); }
       api.closeHandle(job);
     }
+  });
+});
+
+// Round 23: a creation-time inspection that refuses ends the SUSPENDED child with its job, and
+// the worker is then released unopened (a child that never ran is no received work child).
+describe("a refused creation-time inspection leaves no suspended child and no job behind", () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a refused dispatch inspection ends the work child with its job, and the worker still releases unopened", async () => {
+    const r = rig();
+    const outcome = await establish(r, "refused-open");
+    const before = r.api.processes.length;
+    const openBefore = new Set(r.api.open);
+    await expect(r.creator.open(outcome.spawn, ["--print"], () => { throw new Error("refused by the inspection"); })).rejects.toThrow("refused by the inspection");
+    const child = r.api.processes[before]!;
+    expect(r.api.processes.length).toBe(before + 1);
+    expect(child.suspended).toBe(true);
+    expect(child.exited).toBeDefined();
+    expect(r.creator.createdJob(outcome.spawn.assignment)).toBeUndefined();
+    expect(r.creator.residue(outcome.spawn)).toEqual({ jobs: [], orphans: 0 });
+    // Every handle the refused creation opened (job, pipes, process, thread, borrowed token) is closed.
+    expect([...r.api.open].filter((handle) => !openBefore.has(handle))).toEqual([]);
+    expect(await r.launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
+  });
+
+  // The REAL creator over the real Job Object and process APIs, on the runner's own principal
+  // (no worker account, no provisioning): its logon, grants and credential steps are stubbed,
+  // everything about the child is native.
+  test.skipIf(process.platform !== "win32")("natively: the real creator ends a refused suspended child and closes its job before anything resumes, then releases the worker", async () => {
+    const native = windowsApi();
+    const r = rig();
+    const descriptor = Object.freeze({ ...frozenDescriptor(r, "native-refused"), principal: native.currentUserSid() }) as EffectiveLaunchDescriptor;
+    const created: { pid: number; process: bigint; thread: bigint }[] = [];
+    const jobs: bigint[] = [], closed: bigint[] = [], resumed: bigint[] = [];
+    const lastActive = new Map<bigint, number>();
+    const stubs: Partial<Record<keyof WindowsApi, unknown>> = {
+      enablePrivileges: () => undefined,
+      readCredential: () => secretBuffer(new Uint8Array(2)),
+      logonWorker: () => native.openTokenForQuery(0xffffffffffffffffn),
+      setTokenDefaultAccess: () => undefined,
+      createJob: () => { const job = native.createJob(); jobs.push(job); return job; },
+      createProcess: (spec: Parameters<WindowsApi["createProcess"]>[0]) => {
+        const { token: _worker, ...own } = spec;
+        const child = native.createProcess({ ...own, breakawayFromParentJob: false });
+        created.push(child);
+        return child;
+      },
+      jobAccounting: (job: bigint) => { const accounting = native.jobAccounting(job); lastActive.set(job, accounting.activeProcesses); return accounting; },
+      resumeThread: (thread: bigint) => { resumed.push(thread); native.resumeThread(thread); },
+      closeHandle: (handle: bigint) => { closed.push(handle); native.closeHandle(handle); },
+    };
+    // The native API object is frozen: a plain wrapper of its bound methods carries the stubs.
+    const api = Object.assign(Object.fromEntries(Object.entries(native).map(([key, member]) =>
+      [key, typeof member === "function" ? (member as (...args: unknown[]) => unknown).bind(native) : member])), stubs) as unknown as WindowsApi;
+    const applier = { applyAsync: async () => ({}), verifyEffectiveAsync: async () => ({ inspected: 0, checked: 0 }), release: () => undefined,
+      releaseAsync: async () => undefined, appliedTo: () => undefined } as unknown as WindowsConfinementApplier;
+    const creator = new WindowsConfinedChildCreator({ api, applier, environment: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "" },
+      digestFile: () => descriptor.executableRevision, resolveExecutable: () => process.execPath, quiesceTimeoutMs: 5_000 });
+    let inspected: string | undefined;
+    const refuse = (token: bigint) => { inspected = native.tokenFacts(token).accountSid; throw new Error("refused by the inspection"); };
+    await expect(creator.bootstrap(descriptor, "probe", refuse)).rejects.toThrow("refused by the inspection");
+    await expect(creator.open(descriptor, ["-e", "0"], refuse)).rejects.toThrow("refused by the inspection");
+    // Each child was read natively while suspended, then ended with its job: nothing resumed.
+    expect(inspected).toBe(native.currentUserSid());
+    expect(resumed).toEqual([]);
+    expect(created).toHaveLength(2);
+    expect(jobs).toHaveLength(2);
+    for (const job of jobs) {
+      expect(lastActive.get(job)).toBe(0); // the creator observed the job EMPTY
+      expect(closed).toContain(job);       // and closed it
+    }
+    // Each process has exited: gone, or (while the OS still keeps its object) reporting an exit code.
+    const kernel = dlopen("kernel32.dll", { OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" },
+      GetExitCodeProcess: { args: ["u64", "ptr"], returns: "i32" }, CloseHandle: { args: ["u64"], returns: "i32" } });
+    try {
+      for (const child of created) {
+        expect(closed).toContain(child.process);
+        expect(closed).toContain(child.thread);
+        const handle = kernel.symbols.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, child.pid);
+        if (!handle) continue;
+        try {
+          const code = new Uint32Array(1);
+          expect(kernel.symbols.GetExitCodeProcess(handle, code)).not.toBe(0);
+          expect(code[0]).not.toBe(259 /* STILL_ACTIVE */);
+        } finally { kernel.symbols.CloseHandle(handle); }
+      }
+    } finally { kernel.close(); }
+    expect(creator.residue(descriptor)).toEqual({ jobs: [], orphans: 0 });
+    expect(await creator.releaseUnopened(descriptor)).toBe(true);
+  }, 30_000);
+});
+
+// Round 23: the contract's `WorkerJobObserver` — the worker job's OWN live processes, each with
+// its OS creation identity, undefined (typed unavailable at the launcher) when it cannot answer.
+describe("the job observer lists the worker job's own live processes", () => {
+  test.skipIf(!NATIVE_RUN_STORE)("live members with creation identities; a process that left is not listed; a reused id is told apart; unavailable is never empty", async () => {
+    const r = rig();
+    const outcome = await establish(r, "job-listing");
+    expect(await r.fence.listLiveProcesses(outcome.spawn)).toBeUndefined(); // no work child yet: not a live worker job
+    const child = await r.creator.open(outcome.spawn, ["--print"]) as ObservedProcess;
+    const job = r.creator.createdJob(outcome.spawn.assignment)!.job;
+    const process = r.api.processes.find((p) => p.pid === child.pid)!;
+    const listed = r.fence.listLiveProcesses(outcome.spawn)!;
+    expect(listed).toEqual([{ pid: child.pid, creationIdentity: "windows-process-creation-time:" + process.creationTime }]);
+    // The process leaves (it exits): it is no longer listed, and the observed empty job is an EMPTY list.
+    r.api.exitProcess(process, 0);
+    expect(r.fence.listLiveProcesses(outcome.spawn)).toEqual([]);
+    // The OS reuses that id for an unrelated process outside the job: not listed.
+    r.api.nextPid = child.pid;
+    r.api.createProcess({ application: "unrelated", argv: ["unrelated"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
+    expect(r.fence.listLiveProcesses(outcome.spawn)).toEqual([]);
+    // A new member with the same id carries a different creation identity.
+    r.api.nextPid = child.pid;
+    const reused = r.api.createProcess({ application: "member", argv: ["member"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
+    r.api.assignToJob(job, reused.process);
+    const again = r.fence.listLiveProcesses(outcome.spawn)!;
+    expect(again).toHaveLength(1);
+    expect(again[0]!.pid).toBe(child.pid);
+    expect(again[0]!.creationIdentity).not.toBe(listed[0]!.creationIdentity);
+    // The OS cannot answer: undefined, never an empty list; another issuance's descriptor: undefined.
+    r.api.failOn.set("jobProcesses", 5);
+    expect(r.fence.listLiveProcesses(outcome.spawn)).toBeUndefined();
+    r.api.failOn.delete("jobProcesses");
+    expect(r.fence.listLiveProcesses(frozenDescriptor(r, "not-this-issuance"))).toBeUndefined();
+    // A copy of the issued descriptor (same assignment, not the issuance itself) lists nothing either.
+    expect(r.fence.listLiveProcesses({ ...outcome.spawn } as EffectiveLaunchDescriptor)).toBeUndefined();
+    await child.cancel();
+  });
+
+  test.skipIf(!NATIVE_RUN_STORE)("the listing is supervisor-only: no worker-facing object carries it and a copy of the establishment lists nothing", async () => {
+    const r = rig();
+    const outcome = await establish(r, "job-listing-scope");
+    const exposed = [outcome, outcome.spawn, outcome.boundary, outcome.identity, outcome.profile];
+    for (const value of exposed) expect(Object.entries(value as object).some(([key, member]) => /list|process/i.test(key) && typeof member === "function")).toBe(false);
+    expect(await r.launcher.listLiveJobProcesses({ ...outcome } as EstablishedConfinement)).toEqual({ state: "unavailable", reason: "worker-job-not-live" });
+    expect(await r.launcher.listLiveJobProcesses(outcome)).toEqual({ state: "unavailable", reason: "worker-job-not-live" }); // never opened
+  });
+
+  test.skipIf(process.platform !== "win32")("natively: a real job lists its suspended same-principal child with its creation time, then nothing once it ended", () => {
+    const api = windowsApi();
+    const job = api.createJob();
+    const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)];
+    let created: { process: bigint; thread: bigint; pid: number } | undefined;
+    try {
+      api.configureJob(job, 4);
+      created = api.createProcess({ application: process.execPath, argv: [process.execPath, "-e", "0"], environment: { SystemRoot: process.env.SystemRoot ?? "" },
+        cwd: process.cwd(), stdio: [pipes[0]!.child, pipes[1]!.child, pipes[2]!.child], breakawayFromParentJob: false });
+      expect(api.jobProcesses(job)).toEqual([]); // not yet assigned: an observed EMPTY job
+      api.assignToJob(job, created.process);
+      const listed = api.jobProcesses(job);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]!.pid).toBe(created.pid);
+      expect(listed[0]!.creationTime).toMatch(/^[1-9]\d+$/);
+      api.terminateJob(job, 1);
+      const deadline = Date.now() + 5_000;
+      while (api.jobAccounting(job).activeProcesses > 0 && Date.now() < deadline) Bun.sleepSync(10);
+      expect(api.jobProcesses(job)).toEqual([]);
+    } finally {
+      if (created) { api.closeHandle(created.thread); api.closeHandle(created.process); }
+      for (const pipe of pipes) { api.closeHandle(pipe.parent); api.closeHandle(pipe.child); }
+      api.closeHandle(job);
+    }
+    expect(() => api.jobProcesses(job)).toThrow(); // a closed handle is no answer
+  });
+});
+
+// Round 23: the access-list lock never blocks the event loop: a synchronous step makes one
+// attempt (a lock held elsewhere throws at once and the record stays), every wait is awaited.
+describe("the access-list cleanup lock yields while another supervisor holds it", () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a contended cleanup waits without blocking timers, a synchronous one refuses at once, and the grant is revoked once the lock frees", async () => {
+    const r = rig();
+    const descriptor = frozenDescriptor(r, "contended-cleanup");
+    r.applier.apply(descriptor);
+    expect(r.applier.appliedTo(descriptor)).toBeDefined();
+    const lock = path.join(r.root, "worker-leases", "dacl.lock");
+    const held = openSync(lock, "wx"); // another supervisor holds the lock
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 10);
+    try {
+      expect(() => r.applier.release(descriptor)).toThrow("held by another supervisor");
+      expect(r.applier.appliedTo(descriptor)).toBeDefined(); // the record stays for a retry
+      let settled = false;
+      const cleanup = r.applier.releaseAsync(descriptor).finally(() => { settled = true; });
+      await Bun.sleep(300);
+      expect(settled).toBe(false);
+      expect(ticks).toBeGreaterThanOrEqual(10); // timers kept running while the cleanup waited
+      closeSync(held);
+      unlinkSync(lock);
+      await cleanup;
+      expect(r.applier.appliedTo(descriptor)).toBeUndefined();
+      expect((r.api.aces.get(path.resolve(descriptor.checkout)) ?? []).some((ace) => ace.allow)).toBe(false);
+    } finally {
+      clearInterval(timer);
+      try { closeSync(held); } catch { /* closed */ }
+      rmSync(lock, { force: true });
+    }
+  }, 30_000);
+});
+
+describe("the broker principal resolver never leases a superseded authority", () => {
+  test("a superseded attempt credential's authority is refused at lease time", () => {
+    const resolver = new WindowsBrokerPrincipalResolver(new FakeWindowsApi());
+    const authority = { workerId: "w", runId: "r", stepId: "s", attemptId: "a", grant: workspaceWriteGrant() };
+    expect(() => resolver.lease("S-1-5-21-1-2-3-4", { ...authority, superseded: true }, () => [])).toThrow("never leased");
+    expect(typeof resolver.lease("S-1-5-21-1-2-3-4", authority, () => [])).toBe("function");
   });
 });
 
@@ -642,9 +872,9 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     const tokens = [...r.api.tokens.keys()];
     // A live receiver keeps the lease until the OS reports its job empty.
     const receiver = await r.creator.receiver(unopened.spawn);
-    expect(r.creator.releaseUnopened(unopened.spawn)).toBe(false);
+    expect(await r.creator.releaseUnopened(unopened.spawn)).toBe(false);
     await receiver.cancel();
-    expect(r.creator.releaseUnopened(unopened.spawn)).toBe(true);
+    expect(await r.creator.releaseUnopened(unopened.spawn)).toBe(true);
     expect(tokens.some((token) => r.api.open.has(token))).toBe(false);
     expect((r.api.aces.get(path.resolve(unopened.spawn.checkout)) ?? []).some((ace) => ace.allow)).toBe(false);
     expect(await r.fence.observe(unopened.spawn.assignment)).toBeUndefined(); // no witness is ever claimed
@@ -656,13 +886,13 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     if (!reissued.established) throw new Error(`establish failed (${reissued.state}): ${reissued.reason}`);
     const opened = reissued;
     const child = await r.creator.open(opened.spawn, ["--print"]);
-    expect(r.creator.releaseUnopened(opened.spawn)).toBe(false);
+    expect(await r.creator.releaseUnopened(opened.spawn)).toBe(false);
     // Even once the work child's job is empty, only the fence path may release it.
     await child.cancel();
-    expect(r.creator.releaseUnopened(opened.spawn)).toBe(false);
+    expect(await r.creator.releaseUnopened(opened.spawn)).toBe(false);
     expect((await r.fence.observe(opened.spawn.assignment))?.observation).toBe("terminated");
     // A descriptor this creator never issued is not a clean one.
-    expect(r.creator.releaseUnopened(frozenDescriptor(r, "never-issued"))).toBe(false);
+    expect(await r.creator.releaseUnopened(frozenDescriptor(r, "never-issued"))).toBe(false);
   });
 
   test.each([
@@ -1783,7 +2013,7 @@ describe("the creator measures run-store access with the leased worker token", (
     expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toBeUndefined();
     r.api.removeFileAces(targets.ownerDirectory, "S-1-5-21-9-9-9-9998", true);
     expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toEqual(sound(outcome, 0));
-    expect(r.launcher.releaseUnopened(outcome)).toBe(true);
+    expect(await r.launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
     expect(r.creator.measureRunStoreAccess(outcome.spawn, targets)).toBeUndefined();
   });
 });
@@ -2470,31 +2700,34 @@ describe("the production construction always supplies every backend", () => {
   }
 
   // RR17-03: the launcher binds the composition's OWN Windows API instance at construction.
-  test("the launcher's account API is the composition's own instance, deferred, and forwards a creation-time query only when the instance has one", () => {
+  test("the launcher's account and creation-token API is the composition's own instance, deferred", () => {
     const shim = new FakeWindowsApi();
     shim.accounts.set("afw-composed", "S-1-5-21-41-42-43-4001");
-    const bound = launcherWindowsApi(shim, () => shim);
+    const bound = launcherWindowsApi(shim);
     expect(Object.isFrozen(bound)).toBe(true);
     expect(bound.lookupAccount("afw-composed")).toEqual({ sid: "S-1-5-21-41-42-43-4001", user: true });
     expect(shim.calls).toContain("lookupAccount");
     const created = shim.createProcess({ application: "x", argv: ["x"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
     const token = shim.openTokenForQuery(created.process);
+    // The creation-time query is the instance's own token reader (it carries the logon type).
     expect(bound.readCreationToken?.(token)).toEqual(shim.tokenFactsOf(shim.runnerSid));
-    expect(shim.calls).toContain("readCreationToken");
-    // An instance without the query (the real API's shape): the launcher keeps its own native query.
-    const plain = Object.assign(new FakeWindowsApi(), { readCreationToken: undefined });
-    expect("readCreationToken" in launcherWindowsApi(plain, () => plain)).toBe(false);
-    // A host whose native API cannot load: nothing is loaded at construction; a lookup fails then.
+    expect(shim.calls).toContain("tokenFacts");
+    // A host whose native API cannot load: nothing is loaded at construction; each call fails then.
     const unloadable = () => { throw new WindowsApiError("platform", 50); };
-    const deferred = launcherWindowsApi(new Proxy({} as FakeWindowsApi, { get: () => unloadable }), unloadable);
-    expect("readCreationToken" in deferred).toBe(false);
+    const deferred = launcherWindowsApi(new Proxy({} as FakeWindowsApi, { get: () => unloadable }));
     expect(() => deferred.lookupAccount("anyone")).toThrow("platform");
+    expect(() => deferred.readCreationToken?.(1n)).toThrow("platform");
   });
 
-  test.skipIf(process.platform !== "win32")("natively: the real API offers no creation-time query, and the bound lookup resolves the running account", () => {
-    const bound = launcherWindowsApi(windowsApi(), windowsApi);
-    expect("readCreationToken" in bound).toBe(false);
+  test.skipIf(process.platform !== "win32")("natively: the bound lookup resolves the running account, and the bound token reader carries the native logon type", () => {
+    const bound = launcherWindowsApi(windowsApi());
     expect(bound.lookupAccount(process.env.USERNAME ?? "")?.sid).toBe(windowsApi().currentUserSid());
+    const token = windowsApi().openTokenForQuery(0xffffffffffffffffn /* this process */);
+    try {
+      const facts = bound.readCreationToken!(token)!;
+      expect(facts.accountSid).toBe(windowsApi().currentUserSid());
+      expect(facts.logonType).toBe(logonTypeOfGroups(facts.groups)!);
+    } finally { windowsApi().closeHandle(token); }
   });
 
   test.skipIf(!NATIVE_RUN_STORE)("the composed launcher resolves the issued account through the composition's own API instance", async () => {
@@ -2508,7 +2741,7 @@ describe("the production construction always supplies every backend", () => {
     expect(boundary.launcher.provisioned()).toBe(true);
     const outcome = await boundary.launcher.establish(request({ root } as Rig, "rr17-03-" + unique));
     if (!outcome.established) expect(outcome.reason).not.toContain("account does not resolve");
-    else boundary.launcher.releaseUnopened(outcome);
+    else expect((await boundary.launcher.releaseUnopened(outcome)).state).not.toBe("unknown");
     expect(lookups.some((stack) => stack.includes("requireWindowsIssuanceAccount"))).toBe(true);
   });
 
@@ -2564,6 +2797,7 @@ describe("the production construction always supplies every backend", () => {
     const boundary = await import("../src/boundary/index.ts");
     const windows = await import("../src/boundary/windows/index.ts");
     for (const name of ["WindowsConfinedChildCreator", "installConfinedChildCreator", "composeWindowsBoundary", "launcherWindowsApi", "FakeWindowsApi", "probeProgram", "windowsApi",
+      "JobObjectFenceObserver", "readBrokerEndpointRefusals",
       "WindowsBootstrapRunner", "measureOpenControlFile", "offlinePool", "launchFixture"]) {
       expect(name in boundary).toBe(false);
       expect(name in windows).toBe(false);

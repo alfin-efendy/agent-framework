@@ -166,6 +166,8 @@ export interface FakeProcess {
   readonly thread: WinHandle;
   readonly spec: ProcessSpec;
   readonly sid: string;
+  /** The OS creation time of the process, a FILETIME in decimal (its creation identity: a reused pid carries a new one). */
+  readonly creationTime: string;
   suspended: boolean;
   exited?: number;
   jobs: Set<WinHandle>;
@@ -201,13 +203,15 @@ export class FakeWindowsApi implements WindowsApi {
   readonly queryOnlyTokens = new Set<WinHandle>();
   /**
    * The emulated facts of every token of a principal: the shape of a provisioned worker's BATCH
-   * logon token (Everyone, Local, Authenticated Users, Local account, This Organization, BATCH,
-   * Users, its logon SID, NTLM; only the ordinary user privileges, SeChangeNotify enabled; medium
-   * integrity), with groups and privileges in canonical order.
+   * logon token (Everyone, the Medium mandatory label, Local, Authenticated Users, Local account,
+   * This Organization, BATCH, Users, its logon SID, NTLM; only the ordinary user privileges,
+   * SeChangeNotify enabled; medium integrity; logon type 4, Batch), groups and privileges in
+   * canonical order.
    */
-  tokenFactsOf: (sid: string) => TokenFacts = (sid) => ({ accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192",
+  tokenFactsOf: (sid: string) => TokenFacts = (sid) => ({ accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192", logonType: 4,
     groups: [
-      { sid: "S-1-1-0", attributes: 7 }, { sid: "S-1-2-0", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-113", attributes: 7 },
+      { sid: "S-1-1-0", attributes: 7 }, { sid: "S-1-16-8192", attributes: 0x60 }, { sid: "S-1-2-0", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 },
+      { sid: "S-1-5-113", attributes: 7 },
       { sid: "S-1-5-15", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 }, { sid: "S-1-5-32-545", attributes: 7 },
       { sid: "S-1-5-5-0-81234", attributes: 0xc0000007 }, { sid: "S-1-5-64-10", attributes: 7 },
     ],
@@ -228,6 +232,9 @@ export class FakeWindowsApi implements WindowsApi {
   readonly credentials = new Map<string, string>();
   readonly tcp = new Map<string, number>();
   inJobResult: boolean | undefined;
+  /** Force the next created process's id (to emulate the OS reusing a process id). */
+  nextPid: number | undefined;
+  #created = 0;
   selfJob = false;
   program: (spec: ProcessSpec) => FakeProgram = () => async () => "exit" as const;
   #next = 0x100n;
@@ -358,6 +365,13 @@ export class FakeWindowsApi implements WindowsApi {
     this.#call("terminateJob");
     for (const p of this.jobs.get(job)?.members ?? []) this.#exit(p, code);
   }
+  /** The job's live members, each still a member, identified by its creation time; throws for a handle that is not an open job. */
+  jobProcesses(job: WinHandle) {
+    this.#call("jobProcesses");
+    const j = this.jobs.get(job);
+    if (!j || !this.open.has(job)) throw new WindowsApiError("QueryInformationJobObject", 6);
+    return [...j.members].filter((p) => p.exited === undefined && p.jobs.has(job)).map((p) => ({ pid: p.pid, creationTime: p.creationTime }));
+  }
   createPipe(childReads: boolean): PipePair {
     this.#call("createPipe");
     const pipe: FakePipe = { parent: this.#handle(), child: this.#handle(), childReads, data: [], parentClosed: false, childClosed: false };
@@ -369,7 +383,10 @@ export class FakeWindowsApi implements WindowsApi {
     this.#call("createProcess");
     const process = this.#handle(), thread = this.#handle();
     const sid = spec.token !== undefined ? this.tokens.get(spec.token)! : this.runnerSid;
-    const p: FakeProcess = { pid: ++this.#pid, process, thread, spec, sid, suspended: true, jobs: new Set(), buffer: "", chain: Promise.resolve() };
+    const pid = this.nextPid ?? ++this.#pid;
+    this.nextPid = undefined;
+    const p: FakeProcess = { pid, process, thread, spec, sid, creationTime: String(133_000_000_000_000_000n + BigInt(++this.#created)), suspended: true, jobs: new Set(),
+      buffer: "", chain: Promise.resolve() };
     const stdin = this.#pipes.get(spec.stdio[0]);
     const stdout = this.#pipes.get(spec.stdio[1]);
     if (stdin) { p.stdin = stdin; stdin.owner = p; }

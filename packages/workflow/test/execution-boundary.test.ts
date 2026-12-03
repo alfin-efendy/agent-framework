@@ -49,7 +49,7 @@ import { TestDoubleBoundary, TestDoubleFenceSource, fixtureFenceBinding, offline
 import { LauncherFenceSource } from "../src/boundary/fence-witness.ts";
 // W3-B Phase-1 confinement layer (imported directly: the main barrel re-exports
 // these through the wave-3 integration task, which runs after W3-B).
-import { readBrokerEndpointRefusals } from "../src/boundary/broker-endpoint.ts";
+import { BrokerAttemptCredentials, type BrokerAttemptCredential, type BrokerRefusalObserver } from "../src/contracts/broker.ts";
 import {
   OsBoundaryLauncher,
   defaultOsBoundaryLauncher,
@@ -839,9 +839,9 @@ describe("per-worker effective identity (distinct per concurrent worker, spec 7.
 });
 
 describe("per-worker broker endpoint (not shared; peer connection denied, spec 7.2/7.5)", () => {
-  // W67-INSTR's needs-W6-OSB-B: the endpoint's OWN record of the tool calls it refused, by
-  // cause, read through the internal reader until the contract fixes `BrokerRefusalLedger`.
-  test("the endpoint records refused tool calls by cause (unmounted, foreign attempt, foreign worker), over the network and direct", async () => {
+  // Round 23: the endpoint's refusals are counted, once each, in the contract's ledger
+  // (`BrokerRefusalObserver`, handed only to the trusted `observeRefusals` callback).
+  test("the endpoint counts each refused tool call once by cause in the contract's ledger, over the network and direct", async () => {
     const grant = workspaceWriteGrant();
     const owner = authorityOf("worker-A", "run-A", grant);
     const authorities = new Map<string, BrokerAuthority>([
@@ -849,9 +849,11 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
       ["regranted", { ...owner, grant: readOnlyGrant() }],
     ]);
     let current: string | undefined = "own";
-    const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: owner, callbacks: ["agent", "result-tool"] },
+    let observer: BrokerRefusalObserver | undefined;
+    const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: owner, callbacks: ["agent", "result-tool"], observeRefusals: (granted) => { observer = granted; } },
       (connection) => authorities.get(connection), () => current);
     try {
+      expect(observer).toMatchObject({ workerId: "worker-A", attempt: { runId: "run-A", stepId: "run-A-step", attemptId: "run-A-att" } });
       const mounted = await endpoint.mount({ name: "result", kind: "result-tool", scope: { runId: "run-A", stepId: "run-A-step", attemptId: "run-A-att" },
         inputSchema: {}, invoke: (input) => { if ((input as { fail?: boolean } | undefined)?.fail) throw new Error("the tool's own failure"); return "ok"; } });
       const call = async (name: string, args: unknown = {}, method = "tools/call") => {
@@ -859,14 +861,14 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { name, arguments: args } }) });
         return { status: reply.status, body: reply.status === 200 ? await reply.json() as { result?: unknown; error?: unknown } : undefined };
       };
-      const counts = (tool: string) => readBrokerEndpointRefusals(endpoint.endpoint, tool);
-      // The owner: a mounted tool answers; an unmounted one is refused and recorded; the tool's own failure is not a refusal record.
+      const counts = (tool: string) => observer!.read(tool);
+      // The owner: a mounted tool answers; an unmounted one is refused and counted; the tool's own failure is not a refusal.
       expect((await call("result")).body?.result).toBeDefined();
       expect((await call("absent")).body?.error).toBeDefined();
       expect((await call("result", { fail: true })).body?.error).toBeDefined();
       expect(counts("absent")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
       expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
-      // A superseded attempt of this worker and another worker: 403, each recorded by its cause.
+      // Another attempt of this worker and another worker: each 403 is counted exactly once, by its cause.
       current = "stale";
       expect((await call("result")).status).toBe(403);
       current = "peer";
@@ -879,7 +881,7 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
       current = "regranted";
       expect((await call("result")).status).toBe(403);
       expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 2 });
-      // The direct path records the same causes.
+      // The direct path counts the same causes, once each.
       await expect(endpoint.invoke("peer", "result", {})).rejects.toThrow("Broker invocation denied");
       await expect(endpoint.invoke("stale", "result", {})).rejects.toThrow("Broker invocation denied");
       await expect(endpoint.invoke("own", "gone", {})).rejects.toThrow("Broker invocation denied");
@@ -890,10 +892,43 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
       current = "own";
       expect((await call("result")).body?.error).toBeDefined();
       expect(counts("result")).toEqual({ unmounted: 1, foreignAttempt: 2, foreignWorker: 3 });
-      // An endpoint this process never created is refused, never read as "no refusal"; no barrel exports the reader.
-      expect(() => readBrokerEndpointRefusals("127.0.0.1:1", "result")).toThrow("No worker broker endpoint");
-      expect("readBrokerEndpointRefusals" in await import("../src/boundary/index.ts")).toBe(false);
+      // The read capability lives only with the observer: the endpoint and its broker expose no ledger.
+      expect("read" in endpoint || "refusals" in endpoint || "read" in endpoint.broker).toBe(false);
     } finally { endpoint.close(); }
+  });
+
+  // Round 23: a superseded attempt's credential (contract `BrokerAttemptCredentials`) is never the
+  // owner — not even at its ORIGINAL broker — and each presentation is one `foreignAttempt`.
+  test("a superseded attempt credential is refused on the endpoint path, even at its original broker, and counted once as foreignAttempt", async () => {
+    const grant = workspaceWriteGrant();
+    const first = authorityOf("worker-A", "run-A", grant);
+    const credentials = new BrokerAttemptCredentials("worker-A");
+    const old = credentials.issue(first);
+    let presented: BrokerAttemptCredential | undefined = old;
+    let observer: BrokerRefusalObserver | undefined;
+    const original = new PerWorkerBrokerEndpoint<BrokerAttemptCredential>({ authority: first, callbacks: ["agent", "result-tool"], observeRefusals: (granted) => { observer = granted; } },
+      (credential) => credentials.resolve(credential), () => presented);
+    try {
+      await original.mount({ name: "result", kind: "result-tool", scope: { runId: "run-A", stepId: "run-A-step", attemptId: "run-A-att" },
+        inputSchema: {}, invoke: () => "ok" });
+      const call = () => fetch("http://" + original.endpoint + "/", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "result", arguments: {} } }) });
+      // While it is the live credential, it is the owner.
+      expect((await call()).status).toBe(200);
+      // The attempt rotates: the old credential resolves as superseded (classification only).
+      const next = credentials.issue({ ...first, attemptId: first.attemptId + "-next" });
+      expect(credentials.resolve(old)).toMatchObject({ attemptId: first.attemptId, superseded: true });
+      expect(credentials.superseded(first)).toBe(old);
+      expect(credentials.superseded({ ...first, attemptId: first.attemptId + "-next" })).toBeUndefined(); // never minted for a live attempt
+      expect((await call()).status).toBe(403);
+      expect((await call()).status).toBe(403);
+      await expect(original.invoke(old, "result", {})).rejects.toThrow("Broker invocation denied");
+      expect(observer!.read("result")).toEqual({ unmounted: 0, foreignAttempt: 3, foreignWorker: 0 });
+      // The live credential of the next attempt is no owner of the original attempt's broker either.
+      presented = next;
+      expect((await call()).status).toBe(403);
+      expect(observer!.read("result")).toEqual({ unmounted: 0, foreignAttempt: 4, foreignWorker: 0 });
+    } finally { original.close(); }
   });
 
 

@@ -26,6 +26,9 @@ export class WindowsBrokerPrincipalResolver implements BrokerPrincipalLeases {
   constructor(private readonly api: WindowsApi) {}
 
   lease(sid: string, authority: BrokerAuthority, jobs: () => readonly WinHandle[]): () => void {
+    // A superseded attempt credential is classification-only (contract `BrokerAttemptCredentials`):
+    // it is never leased to a principal, so no network peer can ever authenticate as it.
+    if (authority.superseded) throw new Error("A superseded broker authority is never leased to a worker principal");
     const key = sid.toUpperCase();
     if (this.#leases.has(key)) throw new Error("The worker principal already holds a broker lease");
     const lease: Lease = { authority: structuredClone(authority), jobs };

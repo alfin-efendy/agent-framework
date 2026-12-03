@@ -140,6 +140,8 @@ export class WindowsConfinementApplier implements ConfinementApplier {
   readonly #workRoot: string;
   readonly #group: string;
   readonly #lockTimeoutMs: number;
+  /** This applier holds the cross-supervisor lock for the step now running (synchronous steps only). */
+  #held = false;
   readonly #applied = new WeakMap<ConfinementSpawn, AppliedConfinement>();
   /** Run-store rights whose effective rights the worker token was verified to hold. */
   readonly #verifiedRunStore = new WeakMap<ConfinementSpawn, RunStoreRights>();
@@ -414,25 +416,57 @@ export class WindowsConfinementApplier implements ConfinementApplier {
     return this.#api.fileAces(target).some((ace) => ace.allow && same(ace.sid, sid) && (ace.mask & (FILE_ACCESS.WRITE_BITS | 0x50000000)) !== 0);
   }
 
-  /** Serialize DACL read-modify-write across supervisors sharing the work root. */
+  /**
+   * Serialize DACL read-modify-write across supervisors sharing the work root. A synchronous
+   * caller NEVER waits: inside an awaited hold (`#whileLocked`) the body runs at once,
+   * otherwise one attempt is made and a lock held elsewhere throws (the record stays and the
+   * caller retries). Every wait for the lock is asynchronous (`#whileLocked`).
+   */
   #withLock(body: () => void): void {
+    if (this.#held) { body(); return; }
+    const unlock = this.#tryLock();
+    if (!unlock) throw new Error("The worker access-list lock is held by another supervisor");
+    this.#held = true;
+    try { body(); } finally { this.#held = false; unlock(); }
+  }
+
+  /** One attempt at the cross-supervisor lock file (a lock left for over five minutes is stale). */
+  #tryLock(): (() => void) | undefined {
     const lock = path.join(this.#workRoot, "worker-leases", "dacl.lock");
     mkdirSync(path.dirname(lock), { recursive: true });
-    const deadline = Date.now() + this.#lockTimeoutMs;
-    let fd: number | undefined;
-    for (;;) {
-      try { fd = openSync(lock, "wx"); break; }
-      catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST") throw error;
-        try { if (Date.now() - statSync(lock).mtimeMs > 5 * 60_000) unlinkSync(lock); } catch { /* raced */ }
-        if (Date.now() > deadline) throw new Error("Timed out waiting for the worker DACL lock");
-        Bun.sleepSync(20);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = openSync(lock, "wx");
+        return () => { closeSync(fd); try { unlinkSync(lock); } catch { /* already gone */ } };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        try { if (Date.now() - statSync(lock).mtimeMs > 5 * 60_000) unlinkSync(lock); else return undefined; } catch { return undefined; }
       }
     }
-    try { body(); } finally {
-      closeSync(fd);
-      try { unlinkSync(lock); } catch { /* already gone */ }
-    }
+    return undefined;
   }
+
+  /** Run a synchronous step while holding the lock, WAITING for it without blocking the event loop. */
+  async #whileLocked<T>(body: () => T): Promise<T> {
+    const deadline = Date.now() + this.#lockTimeoutMs;
+    let unlock = this.#tryLock();
+    while (!unlock) {
+      if (Date.now() > deadline) throw new Error("Timed out waiting for the worker DACL lock");
+      await Bun.sleep(20);
+      unlock = this.#tryLock();
+    }
+    this.#held = true;
+    try { return body(); } finally { this.#held = false; unlock(); }
+  }
+
+  /** `apply`, waiting for the lock asynchronously. */
+  applyAsync(descriptor: EffectiveLaunchDescriptor): Promise<AppliedConfinement> { return this.#whileLocked(() => this.apply(descriptor)); }
+  /** `verifyEffective`, waiting for the lock asynchronously. */
+  verifyEffectiveAsync(descriptor: EffectiveLaunchDescriptor, token: WinHandle): Promise<EffectiveIsolation> {
+    return this.#whileLocked(() => this.verifyEffective(descriptor, token));
+  }
+  /** `release` (the access-list cleanup), waiting for the lock asynchronously. */
+  releaseAsync(descriptor: EffectiveLaunchDescriptor): Promise<void> { return this.#whileLocked(() => this.release(descriptor)); }
+  /** `fenceWrites`, waiting for the lock asynchronously. */
+  fenceWritesAsync(descriptor: EffectiveLaunchDescriptor): Promise<string> { return this.#whileLocked(() => this.fenceWrites(descriptor)); }
 }

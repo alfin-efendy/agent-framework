@@ -83,20 +83,18 @@ function lazyApi(load: () => WindowsApi): WindowsApi {
 }
 
 /**
- * The account API the launcher binds at construction (RR17-03): THIS composition's own Windows
- * API instance — the one its applier, creator and runner use — behind a wrapper that defers
- * loading, so constructing on a non-Windows host never touches the native API. A creation-time
- * token query is forwarded only when that instance offers one (a test shim does; the real API
- * does not, so the launcher then reads every creation-time token with its own native query).
+ * The account and creation-token API the launcher binds at construction (RR17-03; contract
+ * round 23): THIS composition's own Windows API instance — the one its applier, creator and
+ * runner use — behind a wrapper that defers every call, so constructing on a non-Windows host
+ * never touches the native API. The creation-time query is that instance's own token reader
+ * (`tokenFacts`), which carries the native logon type the round-23 worker-token policy
+ * requires; the launcher's built-in reader carries none, so it is never the one used here.
  */
-export function launcherWindowsApi(api: WindowsApi, load: () => WindowsApi): NonNullable<OsBoundaryLauncherBackends["windowsApi"]> {
-  let query: ((token: WinHandle) => TokenFacts) | undefined;
-  try {
-    const loaded = load() as WindowsApi & { readonly readCreationToken?: (token: WinHandle) => TokenFacts };
-    const read = loaded.readCreationToken;
-    if (typeof read === "function") query = (token) => read.call(loaded, token);
-  } catch { /* Not a Windows host: the native API is never loaded here. */ }
-  return Object.freeze({ lookupAccount: (account: string) => api.lookupAccount(account), ...(query && { readCreationToken: query }) });
+export function launcherWindowsApi(api: WindowsApi): NonNullable<OsBoundaryLauncherBackends["windowsApi"]> {
+  return Object.freeze({
+    lookupAccount: (account: string) => api.lookupAccount(account),
+    readCreationToken: (token: WinHandle): TokenFacts => api.tokenFacts(token),
+  });
 }
 
 export function composeWindowsBoundary(options: WindowsBoundaryOptions, internals: WindowsBoundaryInternals): WindowsBoundary {
@@ -120,7 +118,7 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
   const validated = nativelyValidatedIdentitySource(pool, { api: internals.api, roster, missing, leaseRoot: () => workRoot });
   const identitySource = revokingIdentitySource(validated, (workerId) => creator.releaseWorker(workerId));
   const launcher = new OsBoundaryLauncher({ identitySource, applier, bootstrapRunner, fenceObserver, platform: options.platform ?? process.platform,
-    windowsApi: launcherWindowsApi(api, internals.api) });
+    windowsApi: launcherWindowsApi(api) });
   installConfinedChildCreator(launcher, creator);
   return Object.freeze({
     launcher,

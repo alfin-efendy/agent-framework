@@ -92,6 +92,8 @@ interface LiveJob {
   readonly handle: WinHandle;
   process?: ObservedProcess;
   closed: boolean;
+  /** The job's child was resumed (it ran). A child ended while still suspended never ran. */
+  resumed?: boolean;
 }
 /** A created child that never (confirmably) reached its job and whose exit is not yet confirmed. */
 interface Orphan {
@@ -112,6 +114,8 @@ interface Session {
   receivers: number;
   /** The native creation records of the git-admin receivers, retained through sealing. */
   readonly controlReceivers: Map<number, { readonly pid: number; readonly principal: string; readonly inJob: true }>;
+  /** Settles once the session's grants, logon and effective-rights check are done (it rejects when setup failed). */
+  ready?: Promise<void>;
 }
 
 /** What remains of a worker's OS state (the fence observer's quiescence input). */
@@ -181,7 +185,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
   // ---- the launcher's interface ------------------------------------------------
 
   async open(descriptor: EffectiveLaunchDescriptor, args: readonly string[], inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess> {
-    const session = this.#session(descriptor);
+    const session = await this.#session(descriptor);
     if (session.jobs.has(OPEN_LABEL)) throw new Error("The worker's confined child was already created");
     const executable = this.pinnedExecutable(descriptor);
     return this.#spawn(session, OPEN_LABEL, executable, [executable, ...args.map(String)], inspectBeforeResume);
@@ -189,7 +193,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
 
   async bootstrap(descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness", inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess> {
     if (stage !== "probe" && stage !== "harness") throw new Error("Unknown bootstrap stage");
-    const session = this.#session(descriptor);
+    const session = await this.#session(descriptor);
     if (session.jobs.has(stageLabel(stage))) throw new Error("The bootstrap stage was already created");
     return this.#spawn(session, stageLabel(stage), this.#runtime, [this.#runtime, session.staged!.probe, stage], inspectBeforeResume);
   }
@@ -227,7 +231,9 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
 
   /** The files staged into an issued worker's home. */
   staged(descriptor: EffectiveLaunchDescriptor): StagedProbe {
-    return this.#session(descriptor).staged!;
+    const session = this.#sessions.get(descriptor);
+    if (!session?.staged || session.released) throw new Error("The worker has no live session with a staged probe");
+    return session.staged;
   }
 
   /** The digest of the pinned runtime the probe runs under. */
@@ -253,7 +259,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * released (`verifyControlReceiver`).
    */
   async receiver(descriptor: EffectiveLaunchDescriptor, purpose: "cross-run" | "git-admin" = "cross-run"): Promise<ObservedProcess> {
-    const session = this.#session(descriptor);
+    const session = await this.#session(descriptor);
     const label = "receiver:" + ++session.receivers;
     const child = this.#spawn(session, label, this.#runtime, [this.#runtime, session.staged!.probe, "receiver"]);
     if (purpose === "git-admin") {
@@ -349,7 +355,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * image from the OS); only then is it resumed. Its `cancel()` ends this process only.
    */
   async exercise(descriptor: EffectiveLaunchDescriptor, argv: readonly string[], observe: (pid: number) => void): Promise<ObservedProcess> {
-    const session = this.#session(descriptor);
+    const session = await this.#session(descriptor);
     const stage = session.jobs.get(stageLabel("harness"));
     if (!stage || stage.closed) throw new Error("The harness stage job is not live");
     const application = this.pinnedExecutable(descriptor);
@@ -455,12 +461,15 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * by the OS; it then revokes the grants and closes the token. It never yields a fence
    * witness (there is no work child to fence) and returns false — keeping the lease —
    * when a condition does not hold, when any cleanup step fails, or when this creator
-   * never issued the descriptor (an unknown worker is not a clean one).
+   * never issued the descriptor (an unknown worker is not a clean one). A work child the
+   * launcher's creation-time inspection refused was ended while still suspended — it never
+   * ran — so it does not count as received. The access-list lock is awaited, never blocking.
    */
-  releaseUnopened(descriptor: EffectiveLaunchDescriptor): boolean {
+  async releaseUnopened(descriptor: EffectiveLaunchDescriptor): Promise<boolean> {
     const session = this.#sessions.get(descriptor);
     if (!session) return this.#retired.has(descriptor);
-    if (session.jobs.has(OPEN_LABEL)) return false;
+    await session.ready?.catch(() => undefined);
+    if (session.jobs.get(OPEN_LABEL)?.resumed) return false;
     try {
       for (const job of session.jobs.values()) {
         if (!job.closed && this.#api.jobAccounting(job.handle).activeProcesses !== 0) return false;
@@ -468,7 +477,55 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     } catch {
       return false;
     }
-    return this.#cleanup(session).length === 0;
+    return (await this.#cleanupAsync(session)).length === 0;
+  }
+
+  /** `#cleanup` without blocking: jobs and orphans are awaited and the grants revoked under the awaited lock. */
+  async #cleanupAsync(session: Session): Promise<unknown[]> {
+    const api = this.#api;
+    const failures: unknown[] = [];
+    session.released = true;
+    for (const job of session.jobs.values()) {
+      if (job.closed) continue;
+      if (!await this.#endJob(job)) failures.push(new Error("A worker job was not observed empty and closed"));
+    }
+    for (const orphan of [...session.orphans]) {
+      if (!await this.#terminateConfirmedAsync(orphan.process)) { failures.push(new Error("A created worker child could not be confirmed exited")); continue; }
+      const remaining: WinHandle[] = [];
+      for (const handle of orphan.handles) { try { api.closeHandle(handle); } catch (error) { remaining.push(handle); failures.push(error); } }
+      if (remaining.length === 0) session.orphans.splice(session.orphans.indexOf(orphan), 1);
+      else orphan.handles.splice(0, orphan.handles.length, ...remaining);
+    }
+    if (session.releaseBroker) {
+      try { session.releaseBroker(); delete session.releaseBroker; } catch (error) { failures.push(error); }
+    }
+    if (session.applied) {
+      try { await this.#applier.releaseAsync(session.descriptor); session.applied = false; } catch (error) { failures.push(error); }
+    }
+    if (session.token !== undefined) {
+      try { api.closeHandle(session.token); delete session.token; } catch (error) { failures.push(error); }
+    }
+    if (failures.length === 0) {
+      this.#sessions.delete(session.descriptor);
+      this.#retired.add(session.descriptor);
+    }
+    return failures;
+  }
+
+  async #terminateConfirmedAsync(process: WinHandle): Promise<boolean> {
+    const api = this.#api;
+    try {
+      if (api.exitCode(process) !== undefined) return true;
+      api.terminateProcess(process, 1);
+      const deadline = Date.now() + this.#quiesceMs;
+      while (api.exitCode(process) === undefined) {
+        if (Date.now() > deadline) return false;
+        await Bun.sleep(10);
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -548,9 +605,12 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return digest;
   }
 
-  #session(descriptor: EffectiveLaunchDescriptor): Session {
+  /** The worker's session, set up once (later callers await the same setup); no step blocks the event loop. */
+  async #session(descriptor: EffectiveLaunchDescriptor): Promise<Session> {
     const existing = this.#sessions.get(descriptor);
     if (existing) {
+      if (existing.released) throw new Error("The worker lease was released");
+      await existing.ready;
       if (existing.released) throw new Error("The worker lease was released");
       return existing;
     }
@@ -560,13 +620,20 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
         descriptor.profile.environment.HOME !== descriptor.profile.directory || !Object.isFrozen(descriptor)) {
       throw new Error("The launch descriptor is not a complete, frozen, OS-enforced issuance");
     }
-    const api = this.#api;
     // Recorded FIRST: a failure anywhere below leaves a quarantined session whose
     // remaining state (grants, token) every later release retries until it is clean.
     const session: Session = { descriptor, jobs: new Map(), orphans: [], released: false, applied: true, receivers: 0, controlReceivers: new Map() };
     this.#sessions.set(descriptor, session);
+    session.ready = this.#setUp(session);
+    await session.ready;
+    return session;
+  }
+
+  async #setUp(session: Session): Promise<void> {
+    const { descriptor } = session;
+    const api = this.#api;
     try {
-      this.#applier.apply(descriptor);
+      await this.#applier.applyAsync(descriptor);
       api.enablePrivileges(CREATION_PRIVILEGES);
       const secret = api.readCredential(this.#credentialRef(descriptor.account));
       try { session.token = api.logonWorker(descriptor.account, secret); }
@@ -576,7 +643,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
       if (sid.toUpperCase() !== descriptor.principal.toUpperCase()) throw new Error("The logged-on worker token is not the issued principal");
       api.setTokenDefaultAccess(token, [sid, "SY", api.currentUserSid()]);
       // The effective rights the OS grants THIS token: own checkout and home only.
-      this.#applier.verifyEffective(descriptor, token);
+      await this.#applier.verifyEffectiveAsync(descriptor, token);
       session.staged = this.#stage(descriptor);
       const grant = this.#grants.get(descriptor);
       if (grant && this.#brokers) {
@@ -584,9 +651,8 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
         session.releaseBroker = this.#brokers.lease(sid, { workerId, runId: assignment.runId, stepId, attemptId: assignment.attemptId, grant },
           () => this.liveJobs(descriptor));
       }
-      return session;
     } catch (error) {
-      this.#cleanup(session); // a failed step stays recorded; the original failure is reported
+      await this.#cleanupAsync(session); // a failed step stays recorded; the original failure is reported
       throw error;
     }
   }
@@ -680,6 +746,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
         try { inspect(token); } finally { close(token); }
       }
       api.resumeThread(created.thread);
+      live.resumed = true;
       close(created.thread);
       const child = confinedProcess(api, { process: created.process, pid: created.pid, stdin: stdin.parent, stdout: stdout.parent, stderr: stderr.parent, job });
       live.process = child;

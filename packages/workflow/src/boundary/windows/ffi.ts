@@ -14,7 +14,7 @@ import { failWithCleanup, NativeFrame } from "./ffi-guards.ts";
 import {
   secretBuffer, windowsCommandLine, windowsEnvironmentBlock, WindowsApiError, WIN_ERROR, JOB_LIMIT, JOB_UI_RESTRICT_ALL,
   type FileAce, type FirewallPolicy, type FirewallRule, type JobAccounting, type JobLimits, type LocalUserInfo, type PipePair, type ProcessSpec,
-  type SecretBuffer, type TokenFacts, type WindowsApi, type WinHandle,
+  type SecretBuffer, type TokenFacts, type WindowsApi, type WinHandle, type JobProcess, logonTypeOfGroups,
 } from "./win-api.ts";
 
 const INVALID_HANDLE = 0xffffffffffffffffn;
@@ -93,6 +93,7 @@ function load(): WindowsApi {
     ReadFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     QueryFullProcessImageNameW: { args: ["u64", "u32", "ptr", "ptr"], returns: "i32" },
+    GetProcessTimes: { args: ["u64", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
   });
   const { symbols: a } = dlopen("advapi32.dll", {
     OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
@@ -196,16 +197,25 @@ function load(): WindowsApi {
     const privileges = tokenInformation(token, 3 /* TokenPrivileges */, "GetTokenInformation");
     const integrity = tokenInformation(token, 25 /* TokenIntegrityLevel */, "GetTokenInformation");
     const view = (info: Uint8Array) => new DataView(info.buffer, info.byteOffset, info.byteLength);
+    // TOKEN_GROUPS: a count, then 16-byte SID_AND_ATTRIBUTES rows from offset 8.
+    const groupRows = list(groups, 8, 16).map((at) => ({ sid: sidIn(groups, at), attributes: view(groups).getUint32(at + 8, true) }));
+    // The logon type is the logon-category group the Local Security Authority wrote into the
+    // token at logon: a mandatory group the token's holder can neither add, remove nor
+    // disable, read here through the supervisor's own TOKEN_QUERY handle (for a creation-time
+    // read, before the child ever ran). The logon session's record would say the same but
+    // needs the caller to own that session or be an administrator, which the runner is not.
+    const logonType = logonTypeOfGroups(groupRows);
+    if (logonType === undefined) fail("GetTokenInformation", 1347 /* ERROR_INVALID_LOGON_TYPE */);
     return {
       accountSid: sidIn(user, 0),
-      // TOKEN_GROUPS: a count, then 16-byte SID_AND_ATTRIBUTES rows from offset 8.
-      groups: list(groups, 8, 16).map((at) => ({ sid: sidIn(groups, at), attributes: view(groups).getUint32(at + 8, true) })),
+      groups: groupRows,
       // TOKEN_PRIVILEGES: a count, then 12-byte LUID_AND_ATTRIBUTES rows from offset 4 (the LUID as one 64-bit value).
       privileges: list(privileges, 4, 12).map((at) => ({
         luid: ((BigInt(view(privileges).getUint32(at + 4, true)) << 32n) | BigInt(view(privileges).getUint32(at, true))).toString(16).padStart(16, "0"),
         attributes: view(privileges).getUint32(at + 8, true),
       })),
       integritySid: sidIn(integrity, 0),
+      logonType: logonType!,
     };
   }
   function credential<T>(reference: string, use: (cred: Pointer) => T): T | undefined {
@@ -417,6 +427,35 @@ function load(): WindowsApi {
       const result = new Int32Array(1);
       if (!k.IsProcessInJob(process, job, result)) fail("IsProcessInJob");
       return result[0] !== 0;
+    },
+    jobProcesses(job): readonly JobProcess[] {
+      // JOBOBJECT_BASIC_PROCESS_ID_LIST: two counts, then the process ids (pointer-sized).
+      let capacity = 64;
+      for (;;) {
+        const info = new Uint8Array(8 + capacity * 8);
+        if (!k.QueryInformationJobObject(job, 3 /* JobObjectBasicProcessIdList */, info, info.length, null)) {
+          const code = k.GetLastError();
+          if (code === 234 /* ERROR_MORE_DATA */ && capacity < 65536) { capacity *= 4; continue; }
+          fail("QueryInformationJobObject", code);
+        }
+        const view = new DataView(info.buffer);
+        const assigned = view.getUint32(0, true), listed = view.getUint32(4, true);
+        if (listed < assigned) { if (capacity < 65536) { capacity *= 4; continue; } fail("QueryInformationJobObject", 234); }
+        const processes: JobProcess[] = [];
+        for (let i = 0; i < listed; i++) {
+          const pid = Number(view.getBigUint64(8 + i * 8, true));
+          const handle = k.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+          if (!handle) continue; // exited between the listing and the open: no longer a live member
+          try {
+            // A process id the job no longer holds (reused by another process) is not this job's process.
+            if (!api.inJob(handle, job)) continue;
+            const creation = new BigUint64Array(1), scratch = new BigUint64Array(3);
+            if (!k.GetProcessTimes(handle, creation, scratch.subarray(0, 1), scratch.subarray(1, 2), scratch.subarray(2, 3))) fail("GetProcessTimes");
+            processes.push({ pid, creationTime: creation[0]!.toString() });
+          } finally { k.CloseHandle(handle); }
+        }
+        return processes;
+      }
     },
     selfInJob() {
       const result = new Int32Array(1);

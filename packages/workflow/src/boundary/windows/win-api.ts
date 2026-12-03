@@ -10,16 +10,47 @@
 //
 // Errors carry only the API name and the numeric Windows error code. They never carry
 // an account secret, a credential blob or a machine path.
-import type { WindowsCreationTokenFacts } from "@afw/schemas";
+import type { WindowsInspectedCreationTokenFacts } from "@afw/schemas";
 
 /** An opaque kernel handle (process, thread, job, token or pipe end). */
 export type WinHandle = bigint;
 
 /**
  * A token's user, every group with its attributes, every privilege (raw LUID and attributes,
- * disabled ones included) and its integrity SID: the contract's creation-time token facts.
+ * disabled ones included), its integrity SID and its SECURITY_LOGON_TYPE: the contract's
+ * inspected creation-time token facts (contract round 23 requires the logon type).
  */
-export type TokenFacts = WindowsCreationTokenFacts;
+export type TokenFacts = WindowsInspectedCreationTokenFacts;
+
+/**
+ * The logon-category group SID the Local Security Authority places in every token at logon,
+ * and the SECURITY_LOGON_TYPE it stands for. A Remote Desktop token carries both INTERACTIVE
+ * and REMOTE INTERACTIVE; any other combination of categories is not a single logon type.
+ */
+export const LOGON_TYPE_GROUPS: Readonly<Record<string, number>> = Object.freeze({
+  "S-1-5-2": 3 /* Network */, "S-1-5-3": 4 /* Batch */, "S-1-5-4": 2 /* Interactive */,
+  "S-1-5-6": 5 /* Service */, "S-1-5-14": 10 /* RemoteInteractive */,
+});
+
+/**
+ * The logon type of a token from its logon-category groups (every listed group counts,
+ * whatever its attributes: a category made deny-only is still the logon's category).
+ * Undefined when the token carries no category or more than one (other than the Remote
+ * Desktop pair), so a reader fails closed rather than guessing.
+ */
+export function logonTypeOfGroups(groups: readonly { readonly sid: string }[]): number | undefined {
+  const categories = [...new Set(groups.map((group) => group.sid.toUpperCase()).filter((sid) => sid in LOGON_TYPE_GROUPS))];
+  if (categories.length === 1) return LOGON_TYPE_GROUPS[categories[0]!];
+  if (categories.length === 2 && categories.includes("S-1-5-4") && categories.includes("S-1-5-14")) return 10;
+  return undefined;
+}
+
+/** One live process of a Job Object, with the OS's creation time as its creation identity. */
+export interface JobProcess {
+  readonly pid: number;
+  /** The process creation time the OS reports (a FILETIME, decimal): distinguishes a reused process id. */
+  readonly creationTime: string;
+}
 
 /** A failed Windows call: the API name and the Windows error code, nothing else. */
 export class WindowsApiError extends Error {
@@ -214,7 +245,11 @@ export interface WindowsApi {
    * launcher's creation-time inspection of a SUSPENDED child and closes it before resuming.
    */
   openTokenForQuery(process: WinHandle): WinHandle;
-  /** A token's facts (user, groups, privileges, integrity level), read with TOKEN_QUERY. */
+  /**
+   * A token's facts (user, groups, privileges, integrity level and logon type), read with
+   * TOKEN_QUERY. The logon type comes from the token's logon-category group (`logonTypeOfGroups`);
+   * a token without exactly one category is refused.
+   */
   tokenFacts(token: WinHandle): TokenFacts;
   /** Replace a token's default DACL with full access for exactly these SIDs (worker, SYSTEM, observer). */
   setTokenDefaultAccess(token: WinHandle, sids: readonly string[]): void;
@@ -232,6 +267,12 @@ export interface WindowsApi {
   /** Whether the supervisor process itself runs inside a job. */
   selfInJob(): boolean;
   terminateJob(job: WinHandle, exitCode: number): void;
+  /**
+   * The job's own live processes as the OS lists them, each confirmed still a member of the
+   * job and identified by its creation time (a process id the job no longer holds is left out).
+   * Throws when the OS cannot answer: an empty list always means an observed empty job.
+   */
+  jobProcesses(job: WinHandle): readonly JobProcess[];
 
   // ---- processes and pipes ---------------------------------------------------
   /** An owner-only pipe; `childReads` picks the direction. */

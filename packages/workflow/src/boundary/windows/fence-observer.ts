@@ -19,7 +19,8 @@
 
 import { evidenceDigest } from "@afw/schemas";
 import type { OperationAssignment } from "../../contracts/commit-service.ts";
-import type { JobObservation, ProcessFenceObserver } from "../fence-witness.ts";
+import type { JobObservation } from "../fence-witness.ts";
+import type { EffectiveLaunchDescriptor, WorkerJobObserver, WorkerJobProcess } from "../os-launcher.ts";
 import type { WindowsConfinementApplier } from "./applier.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
 import type { JobAccounting, WindowsApi, WinHandle } from "./win-api.ts";
@@ -31,7 +32,7 @@ export interface JobObjectFenceOptions {
   readonly quiesceTimeoutMs?: number;
 }
 
-export class JobObjectFenceObserver implements ProcessFenceObserver {
+export class JobObjectFenceObserver implements WorkerJobObserver {
   readonly provisioning = WINDOWS_FENCE_PROVISIONING;
   readonly #quiesceMs: number;
   constructor(private readonly api: WindowsApi, private readonly creator: WindowsConfinedChildCreator,
@@ -60,7 +61,7 @@ export class JobObjectFenceObserver implements ProcessFenceObserver {
     // Processes linger: no new open may succeed (the write grant is revoked and verified),
     // then every non-empty job is terminated; a failed termination is never a fence.
     let revoked: string;
-    try { revoked = this.applier.fenceWrites(descriptor); } catch { return undefined; }
+    try { revoked = await this.applier.fenceWritesAsync(descriptor); } catch { return undefined; }
     for (let i = 0; i < jobs.length; i++) {
       if (before[i]!.activeProcesses === 0) continue;
       try { this.api.terminateJob(jobs[i]!, 1); } catch { return undefined; }
@@ -69,6 +70,22 @@ export class JobObjectFenceObserver implements ProcessFenceObserver {
     if (!after) return undefined;
     return witness("fenced", evidenceDigest({ fence: "afw-windows-write-fenced/2", job: descriptor.jobObject, challenge: descriptor.challenge,
       assignment: bound, before, after, revoked }));
+  }
+
+  /**
+   * The issued worker's job's OWN live processes as the OS lists them (supervisor only: the
+   * launcher's `listLiveJobProcesses` is the one caller), each confirmed a member of that job
+   * and identified by its OS creation time, so a reused process id is told apart. Undefined —
+   * never an empty list — when the worker's job is not live for this exact issuance or the OS
+   * cannot answer; an empty list is an observed empty job.
+   */
+  listLiveProcesses(descriptor: EffectiveLaunchDescriptor): readonly WorkerJobProcess[] | undefined {
+    const live = this.creator.createdJob(descriptor.assignment);
+    if (!live || live.descriptor !== descriptor) return undefined;
+    try {
+      return Object.freeze(this.api.jobProcesses(live.job).map(({ pid, creationTime }) =>
+        Object.freeze({ pid, creationIdentity: "windows-process-creation-time:" + creationTime })));
+    } catch { return undefined; }
   }
 
   /** Every job's accounting as the OS reports it (undefined when any read fails). */
