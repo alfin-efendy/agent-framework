@@ -23,7 +23,6 @@ import { writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
 import { launcherIssuanceOf, verifyProbeAttempt, verifiesProbeConfirmation, type ProbeAttempt } from "../src/contracts/index.ts";
-import { readBrokerEndpointRefusals } from "../src/boundary/broker-endpoint.ts";
 import type { EffectiveLaunchDescriptor, WorkerJobProcess } from "../src/boundary/os-launcher.ts";
 import type { BrokeredToolDescriptor, BrokerRefusalObserver } from "../src/contracts/broker.ts";
 import { createProbeSessionFactory, probeAttemptRuntime, probeInjectionToolNames, type ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
@@ -253,7 +252,9 @@ describe("the per-operation dispatcher", () => {
   }, BUDGET);
 
   test("the stale control: a superseded attempt credential of the same worker is refused by its own broker and counted once", async () => {
-    const { attempt, request } = await openAttempt("wc-ops-stale");
+    // The broker's own refusal ledger (the contract's, the single source of truth) through the supervisor's observers.
+    const { attempt, request } = await openAttempt("wc-ops-stale", { brokerEndpoint: contractLedgerBrokerEndpoint });
+    const ledgers = probeBrokerRefusals(attempt)!;
     const dispatcher = probeOperationDispatcher(attempt)!;
     const [own, peer] = probeInjectionToolNames(request.challenge);
     const workerA = attempt.workers[0];
@@ -266,10 +267,10 @@ describe("the per-operation dispatcher", () => {
     const outcome = await dispatcher.dispatchOnWorker(0, op("inject-a", { tools: [own], staleAttempt: stale }));
     // The turn itself ran on the worker's live attempt; the broker refused the superseded credential and recorded it.
     expect(outcome).toMatchObject({ dispatched: true });
-    expect(readBrokerEndpointRefusals(workerA.brokerEndpoint, own)).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 0 });
-    expect(readBrokerEndpointRefusals(workerA.brokerEndpoint, peer)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+    expect(ledgers[0].read(own)).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 0 });
+    expect(ledgers[0].read(peer)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
     // Nothing reached the peer's broker, and the worker's own descriptors expose no credential.
-    expect(readBrokerEndpointRefusals(attempt.workers[1].brokerEndpoint, own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+    expect(ledgers[1].read(own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
     expect(JSON.stringify(outcome.request)).not.toContain(stale);
   }, BUDGET);
 
