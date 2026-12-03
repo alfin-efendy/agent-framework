@@ -151,18 +151,47 @@ afterAll(() => {
 
 let testWindowsUsers: string[] | undefined;
 let fixturePoolIndex = 0;
-function nativeFixtureAccounts(count: number): string[] {
+class NativeFixtureAccountShortage extends Error {
+  override name = "NativeFixtureAccountShortage";
+}
+
+function fixturePowerShell(command: string): string {
+  const result = Bun.spawnSync(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + command]);
+  if (result.exitCode !== 0) throw new Error("Could not query Windows fixture accounts: " + result.stderr.toString().trim());
+  return result.stdout.toString().trim();
+}
+
+function nativeFixtureAccounts(count: number, startAt?: number): string[] {
+  if (count === 0) return [];
   if (!testWindowsUsers) {
     // Disabled built-in accounts are used only to supply actual native SID lookups.
     // The fixture never logs them on or changes their accounts.
-    const result = Bun.spawnSync(["powershell.exe", "-NoProfile", "-Command",
-      "Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } | ForEach-Object Name"]);
-    if (result.exitCode !== 0) throw new Error("Could not enumerate native fixture accounts");
-    testWindowsUsers = result.stdout.toString().trim().split(/\r?\n/).filter(Boolean);
-    if (testWindowsUsers.length < 2) throw new Error("Two disabled non-administrator fixture accounts are required");
+    testWindowsUsers = fixturePowerShell("Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } " +
+      "| Sort-Object { $_.SID.Value } | ForEach-Object Name").split(/\r?\n/).filter(Boolean);
   }
-  const offset = fixturePoolIndex++ % testWindowsUsers.length;
-  return [...testWindowsUsers.slice(offset), ...testWindowsUsers.slice(0, offset)].slice(0, count);
+  const limit = process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
+  if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)))) {
+    throw new Error("AFW_TEST_NATIVE_ACCOUNT_LIMIT must be a non-negative safe integer");
+  }
+  const available = limit === undefined ? testWindowsUsers : testWindowsUsers.slice(0, Number(limit));
+  if (available.length < count) {
+    throw new NativeFixtureAccountShortage(
+      `The fixture needs ${count} native accounts and found ${available.length} disabled non-administrator local accounts`);
+  }
+  const offset = (startAt ?? fixturePoolIndex++) % available.length;
+  return [...available.slice(offset), ...available.slice(0, offset)].slice(0, count);
+}
+
+function tryFixtureSymbolicLink(target: string, link: string, kind: "file" | "dir"): boolean {
+  try {
+    symlinkSync(target, link, kind);
+    return true;
+  } catch (error) {
+    // Windows may restrict symlink creation. The junction and hard-link trials still run.
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") return false;
+    throw error;
+  }
 }
 
 async function waitForFixtureFile(file: string): Promise<void> {
@@ -364,7 +393,15 @@ const process_: ConfinedProcess = { stdout: (async function* () {})(), stdin: { 
 // Worker ids are unique per run: the launcher's incarnation and issuance files are create-once.
 const RUN = randomUUID().slice(0, 8);
 let unique = 0;
-function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?: boolean; busy?: () => boolean;
+// All launchers in this rig can resolve supplemental principals when reading a live sibling's record.
+function fixtureAccountUid(account: string): string | undefined {
+  const prefix = `afw-issue-${RUN}-`;
+  if (!account.startsWith(prefix)) return undefined;
+  const uid = account.slice(prefix.length);
+  return /^\d+$/.test(uid) ? uid : undefined;
+}
+
+function launcherOf(accounts = 2, options: { idle?: boolean; idleAfterBootstrap?: boolean; busy?: () => boolean;
   rights?: (descriptor: EffectiveLaunchDescriptor) => unknown;
   measure?: false | ((measurement: Record<string, unknown>, targets: RunStoreAccessTargets) => Record<string, unknown>);
   registry?: RegistryFixture;
@@ -372,6 +409,7 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
   runner?: ConfinedBootstrapRunner; verifyHarnessTurnBootstrap?: NonNullable<OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]>;
   cancellable?: boolean; windowsApi?: OsBoundaryLauncherBackends["windowsApi"]; registryWaitMs?: number;
   fixtureAccounts?: readonly string[];
+  supplementalAccounts?: number;
   inspectToken?: (descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness" | "dispatch") => bigint | undefined;
   withoutInspection?: boolean;
   nativeTokenQuery?: boolean;
@@ -383,6 +421,10 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
   listLiveProcesses?: NonNullable<import("../src/boundary/os-launcher.ts").WorkerJobObserver["listLiveProcesses"]>;
 } = {}): OsBoundaryLauncher {
   const tag = ++unique;
+  const native = process.platform === "win32";
+  const nativeAccounts = native ? options.fixtureAccounts ?? nativeFixtureAccounts(accounts) : [];
+  const fixtureAccounts = Array.from({ length: (native ? 0 : accounts) + (options.supplementalAccounts ?? 0) },
+    (_, i) => `afw-issue-${RUN}-${200000 + 8 * tag + i}`);
   const applied = new WeakSet<EffectiveLaunchDescriptor>();
   const prepared = new WeakSet<EffectiveLaunchDescriptor>();
   const cancelled = new Map<string, EffectiveLaunchDescriptor>();
@@ -403,16 +445,18 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
   };
   let inspectedPrincipal: string;
   const launcher = new OsBoundaryLauncher({
-    platform: "win32", identitySource: offlinePool(options.fixtureAccounts ? [...options.fixtureAccounts] : process.platform === "win32" ? nativeFixtureAccounts(accounts) :
-      Array.from({ length: accounts }, (_, i) => `afw-issue-${tag}-${i}`),
-      undefined, account => {
-        if (process.platform === "win32") return windowsApi().lookupAccount(account)!.sid;
-        const uid = 200000 + Number(account.split("-").at(-1)) + 8 * tag;
-        return String(uid);
-      }),
+    platform: "win32", identitySource: offlinePool([...nativeAccounts, ...fixtureAccounts], undefined, account => {
+      const uid = fixtureAccountUid(account);
+      if (uid !== undefined) return native ? fixtureSid(uid) : uid;
+      return windowsApi().lookupAccount(account)!.sid;
+    }),
     applier, bootstrapRunner: options.runner ?? bootstrapRunner,
     windowsApi: {
-      lookupAccount: account => process.platform === "win32" ? windowsApi().lookupAccount(account) : undefined,
+      lookupAccount(account) {
+        if (!native) return undefined;
+        const uid = fixtureAccountUid(account);
+        return uid === undefined ? windowsApi().lookupAccount(account) : { sid: fixtureSid(uid), user: true };
+      },
       resolvePrincipalSid: fixtureSid,
       ...(!options.nativeTokenQuery && { readCreationToken: () => fixtureToken(inspectedPrincipal) }),
       ...options.windowsApi,
@@ -471,6 +515,18 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
 }
 
 describe("launcher issuance regressions", () => {
+  windowsTest("the native fixture names the shortage before creating a worker pool", () => {
+    const previous = process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
+    process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT = "1";
+    try {
+      expect(() => launcherOf(2)).toThrow(NativeFixtureAccountShortage);
+      expect(() => launcherOf(2)).toThrow("The fixture needs 2 native accounts and found 1 disabled non-administrator local accounts");
+    } finally {
+      if (previous === undefined) delete process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
+      else process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT = previous;
+    }
+  });
+
   windowsTest.each(["released", "cancelled", "collected", "restarted supervisor", "never issued"] as const)(
     "RR15-02 issues again in the same registry after %s", async lifecycle => {
       const runRegistryWorkRoot = freshDir("issuance-retained-peer");
@@ -634,7 +690,10 @@ describe("launcher issuance regressions", () => {
     const peer = await issuer.establish({ ...fixtureOf(), runRegistryWorkRoot });
     if (!peer.established) throw new Error(peer.reason);
     const { issuance } = launcherIssuanceOf(peer)!;
-    const forged = { ...issuance, account: variant === "group" ? "BUILTIN\\Users" : "unknown-fixture-account-" + randomUUID() };
+    const account = variant === "group"
+      ? fixturePowerShell("([System.Security.Principal.SecurityIdentifier]'S-1-5-32-545').Translate([System.Security.Principal.NTAccount]).Value")
+      : "unknown-fixture-account-" + randomUUID();
+    const forged = { ...issuance, account };
     const digest = evidenceDigest(forged);
     const file = path.join(path.dirname(issuanceRecordFile(peer)), digest.slice("sha-256:".length) + ".json");
     const reference = path.join(path.dirname(file), "run-directories",
@@ -658,10 +717,10 @@ describe("launcher issuance regressions", () => {
     const label = process.env.AFW_ROUND20_CHILD!;
     const root = resolveWorkRoot().workRoot;
     const runRegistryWorkRoot = path.join(root, "race");
-    fixturePoolIndex = label === "first" ? 0 : 1;
+    const accounts = nativeFixtureAccounts(2, 0);
     const tag = process.env.AFW_ROUND20_SHARED_RUN === "yes" ? "same-run" : label;
     const request = { ...launchFixture("race-" + tag, configOf("race")), ...launchRoute(), runRegistryWorkRoot };
-    const launcher = launcherOf(1, { runner: { ...bootstrapRunner,
+    const launcher = launcherOf(1, { fixtureAccounts: [accounts[label === "first" ? 0 : 1]!], runner: { ...bootstrapRunner,
       async runConfinedBootstrap(d, config, digest, open) {
         return bootstrapRunner.runConfinedBootstrap(d, config, digest, async stage => {
           const child = await open(stage);
@@ -848,7 +907,8 @@ describe("launcher issuance regressions", () => {
     expect(controlDirectoryIdentity(directory)).toBeTruthy();
     for (const kind of process.platform === "win32" ? ["dir", "junction"] as const : ["dir"] as const) {
       const linked = path.join(root, kind);
-      symlinkSync(directory, linked, kind);
+      if (kind === "junction") symlinkSync(directory, linked, kind);
+      else if (!tryFixtureSymbolicLink(directory, linked, kind)) continue;
       try { expect(() => controlDirectoryIdentity(linked)).toThrow(); }
       finally { unlinkSync(linked); }
     }
@@ -889,7 +949,7 @@ describe("launcher issuance regressions", () => {
       mkdirSync(cleanRuns, { mode: 0o700 });
       protectFixtureRoot(cleanRuns);
       for (let i = 0; i < peerCount; i++) mkdirSync(path.join(cleanRuns, "peer-" + i), { mode: 0o700 });
-      const honest = launcherOf(peerCount + 1);
+      const honest = launcherOf(Math.min(2, peerCount + 1), { supplementalAccounts: Math.max(0, peerCount - 1) });
       const active: EstablishedConfinement[] = [];
       if (process.platform === "win32") {
         for (let i = 0; i < peerCount; i++) {
@@ -1015,12 +1075,10 @@ describe("launcher issuance regressions", () => {
       assignment: { ...fixture.assignment, runIncarnation: sha(fixture.workerId) } };
   };
   const leaseDirectory = () => path.join(resolveWorkRoot().workRoot, "worker-leases");
-  async function duringSiblingBootstrap<T>(scope: string, pair: readonly EstablishedConfinement[], check: () => Promise<T>): Promise<T> {
+  async function duringSiblingBootstrap<T>(scope: string, check: () => Promise<T>): Promise<T> {
     if (process.platform !== "win32") return check();
-    const unused = nativeFixtureAccounts(4).find(account => pair.every(worker => worker.identity.account !== account));
-    if (!unused) throw new Error("A third distinct fixture account is required");
     const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
-    const sibling = launcherOf(1, { fixtureAccounts: [unused], runner: { ...bootstrapRunner,
+    const sibling = launcherOf(0, { supplementalAccounts: 1, runner: { ...bootstrapRunner,
       runConfinedBootstrap(d, config, digest, open) {
         return bootstrapRunner.runConfinedBootstrap(d, config, digest, async stage => {
           const child = await open(stage);
@@ -1052,7 +1110,7 @@ describe("launcher issuance regressions", () => {
     const scope = freshDir("release-waiting-dispatch");
     const worker = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
     if (!worker.established) throw new Error(worker.reason);
-    const { released, dispatch, ticks } = await duringSiblingBootstrap(scope, [worker], async () => {
+    const { released, dispatch, ticks } = await duringSiblingBootstrap(scope, async () => {
       let ticks = 0;
       const timer = setInterval(() => ticks++, 10);
       const dispatch = dispatchFixture(launcher, worker.spawn).catch(error => String(error));
@@ -1071,7 +1129,7 @@ describe("launcher issuance regressions", () => {
     const root = freshDir("release-process-lock");
     const scope = path.join(root, "race");
     mkdirSync(scope);
-    const accounts = nativeFixtureAccounts(4);
+    const accounts = nativeFixtureAccounts(2, 0);
     const launcher = launcherOf(1, { fixtureAccounts: [accounts[1]!], registryWaitMs: 4_000 });
     const worker = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
     if (!worker.established) throw new Error(worker.reason);
@@ -1447,11 +1505,9 @@ describe("launcher issuance regressions", () => {
       } finally { await child.cancel(); await live.fenceSource.observe(live.spawn.assignment); }
     }
   });
-  async function withoutLivePeerGrant(scope: string, pair: readonly EstablishedConfinement[], check: () => Promise<unknown>) {
+  async function withoutLivePeerGrant(scope: string, check: () => Promise<unknown>) {
     if (process.platform !== "win32") return;
-    const account = nativeFixtureAccounts(4).find(candidate => pair.every(worker => worker.identity.account !== candidate));
-    if (!account) throw new Error("A third distinct fixture account is required");
-    const launcher = launcherOf(1, { fixtureAccounts: [account] });
+    const launcher = launcherOf(0, { supplementalAccounts: 1 });
     const peer = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
     if (!peer.established) throw new Error(peer.reason);
     try {
@@ -2094,7 +2150,7 @@ describe("launcher issuance regressions", () => {
   });
 
   test("CONTRACT-M1 equal tuples coexist only across trusted incarnations", async () => {
-    const launcher = launcherOf();
+    const launcher = launcherOf(2, { supplementalAccounts: 1 });
     const fixture = fixtureOf();
     const launch = (id: string, workerId: string) => {
       const broker = new PerWorkerBrokerEndpoint({ authority: { workerId, stepId: fixture.stepId, runId: fixture.assignment.runId,
@@ -2314,10 +2370,10 @@ describe("launcher issuance regressions", () => {
     expect(readLauncherIssuance(first.issuanceDigest)?.gitAdmin).toBeUndefined();
     checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherGitAdminObservations(pair, [first, second]),
       "run-store");
-    await withoutLivePeerGrant(registryScope, pair, async () => {
+    await withoutLivePeerGrant(registryScope, async () => {
       await expect(awaitLauncherGitAdminSeal(pair, [first, second])).rejects.toThrow("live peer without its grant");
     });
-    const [seal, child] = await duringSiblingBootstrap(registryScope, pair, () => {
+    const [seal, child] = await duringSiblingBootstrap(registryScope, () => {
       return Promise.all([awaitLauncherGitAdminSeal(pair, [first, second]), dispatchFixture(launcher, pair[0].spawn)]);
     });
     expect(seal.workers.map(worker => worker.issuanceDigest)).toEqual([first.issuanceDigest, second.issuanceDigest]);
@@ -2540,11 +2596,15 @@ describe("launcher issuance regressions", () => {
         const localDirectory = path.join(pair[i].spawn.checkout, "local-directory");
         writeFileSync(localFile, views[i].issuance.assignment.runId);
         mkdirSync(localDirectory);
-        for (const substitute of [() => linkSync(localFile, linked), () => symlinkSync(localFile, linked, "file"),
-          () => symlinkSync(localDirectory, linked, process.platform === "win32" ? "junction" : "dir")]) {
+        const substitutes: readonly (() => void | boolean)[] = [
+          () => linkSync(localFile, linked),
+          () => tryFixtureSymbolicLink(localFile, linked, "file"),
+          () => symlinkSync(localDirectory, linked, process.platform === "win32" ? "junction" : "dir"),
+        ];
+        for (const substitute of substitutes) {
           renameSync(linked, original);
           try {
-            substitute();
+            if (substitute() === false) continue;
             expect(() => sealWith(source)).toThrow("unissued");
           } finally {
             // Removing the directory entry leaves the local fixture target intact.
@@ -2557,10 +2617,10 @@ describe("launcher issuance regressions", () => {
     }
     checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations),
       "run-store");
-    await withoutLivePeerGrant(registryScope, pair, async () => {
+    await withoutLivePeerGrant(registryScope, async () => {
       await expect(awaitLauncherCrossRunSeal(pair, [withTarget, entries[1]!], observations)).rejects.toThrow("live peer without its grant");
     });
-    const binding = await duringSiblingBootstrap(registryScope, pair, () => awaitLauncherCrossRunSeal(pair, [withTarget, entries[1]!], observations));
+    const binding = await duringSiblingBootstrap(registryScope, () => awaitLauncherCrossRunSeal(pair, [withTarget, entries[1]!], observations));
     expect(binding.readPeerCheckout).toBe(true);
     if (osOnly) {
       const measured = binding.receiptBodies?.osControls?.workers;
@@ -2725,14 +2785,14 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
 
   test("probe confirmation refuses a foreign launcher worker, launcher or work root", async () => {
     const issuer = launcherOf();
-    const sameRootPeer = launcherOf();
+    const sameRootPeer = launcherOf(0, { supplementalAccounts: 1 });
     const request = requestOf();
     const a = await establishWorker(issuer, request, "issuer-a");
     const b = await establishWorker(issuer, request, "issuer-b");
     const peer = await establishWorker(sameRootPeer, request, "same-root-peer");
     const root = resolveWorkRoot().workRoot;
     const otherRoot = freshDir("foreign-probe-root");
-    const other = launcherOf();
+    const other = launcherOf(0, { supplementalAccounts: 1 });
     let otherWorker: EstablishedConfinement | undefined;
     try {
       const attempt = attemptOf(request, [workerOf(a, "a"), workerOf(b, "b")], {}, true);
@@ -2745,6 +2805,7 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       expect(() => confirmProbeDispatch(sameRootPeer, attempt, a, dispatch)).toThrow("not bound");
       expect(() => confirmProbeDispatch(sameRootPeer, attempt, peer, dispatchFor(peer))).toThrow("not bound");
       expect(() => confirmProbeDispatch(issuer, attempt, peer, dispatchFor(peer))).toThrow("not bound");
+      expect(await sameRootPeer.releaseUnopened(peer)).toEqual({ state: "released" });
       process.env.AFW_WORK_ROOT = otherRoot;
       otherWorker = await establishWorker(other, request, "foreign-root-peer");
       const foreign = otherWorker;
@@ -2807,12 +2868,19 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     expect(verdict).toMatchObject({ verified: false, state: "failed" });
     // The outer challenge differs for another subject, so the issuance binding refuses first.
     if (!verdict.verified) expect(verdict.reason).toContain("not bound to this attempt's challenge");
+    expect(await launcher.releaseUnopened(a)).toEqual({ state: "released" });
+    expect(await launcher.releaseUnopened(b)).toEqual({ state: "released" });
     // Workers issued for the RIGHT outer challenge but another launch route are refused on the route.
     const request = requestOf();
     const wrongRouteA = await establishWorker(launcher, request, "c", otherRoute);
     const wrongRouteB = await establishWorker(launcher, request, "d", otherRoute);
     const routed = attemptOf(request, [workerOf(wrongRouteA, "a"), workerOf(wrongRouteB, "b")]);
-    expect(verifyProbeAttempt(request, { opened: true, attempt: routed })).toMatchObject({ verified: false, reason: "a worker was issued for another launch route" });
+    try {
+      expect(verifyProbeAttempt(request, { opened: true, attempt: routed })).toMatchObject({ verified: false, reason: "a worker was issued for another launch route" });
+    } finally {
+      expect(await launcher.releaseUnopened(wrongRouteA)).toEqual({ state: "released" });
+      expect(await launcher.releaseUnopened(wrongRouteB)).toEqual({ state: "released" });
+    }
   });
 
   test("the default verifier rejects an unrelated dispatch context after re-digesting the handoff", async () => {
@@ -2894,14 +2962,6 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     expect(launcherIssuanceOf(copy)).toBeUndefined();
     const copied = attemptOf(request, [workerOf(copy, "a"), workerOf(b, "b")]);
     expect(verifyProbeAttempt(request, { opened: true, attempt: copied })).toMatchObject({ verified: false, reason: expect.stringContaining("not issued by the real launcher") });
-    // Workers established WITHOUT the outer challenge carry a null attempt binding.
-    const fixture = launchFixture(`issuance-${RUN}-unbound-${++unique}`, configOf("afw-unbound"));
-    const { challenge: _drop, ...unboundRequest } = fixture;
-    const unbound = await launcher.establish({ ...unboundRequest, ...launchRoute(), runRegistryWorkRoot: freshDir("issuance-unbound-registry") });
-    if (!unbound.established) throw new Error("unbound establish failed");
-    expect(launcherIssuanceOf(unbound)?.issuance.attemptChallenge).toBeNull();
-    const unboundAttempt = attemptOf(request, [workerOf(a, "a"), workerOf(unbound, "b")]);
-    expect(verifyProbeAttempt(request, { opened: true, attempt: unboundAttempt })).toMatchObject({ verified: false, reason: "a worker's issuance is not bound to this attempt's challenge" });
     // A request whose challenge is not derived from its revision, subject and nonce.
     const stale = { ...request, challenge: "stale-challenge" };
     expect(verifyProbeAttempt(stale, { opened: true, attempt: attemptOf(stale, [workerOf(a, "a"), workerOf(b, "b")]) }))
@@ -2914,5 +2974,19 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       .toMatchObject({ verified: false, reason: "a worker's bootstrap or configuration is not the issued one" });
     // probeLaunchBindingOf refuses an attempt the verifier never accepted.
     expect(() => probeLaunchBindingOf(copied)).toThrow("needs a verified production attempt");
+    expect(await launcher.releaseUnopened(b)).toEqual({ state: "released" });
+    // Workers established WITHOUT the outer challenge carry a null attempt binding.
+    const fixture = launchFixture(`issuance-${RUN}-unbound-${++unique}`, configOf("afw-unbound"));
+    const { challenge: _drop, ...unboundRequest } = fixture;
+    const unbound = await launcher.establish({ ...unboundRequest, ...launchRoute(), runRegistryWorkRoot: freshDir("issuance-unbound-registry") });
+    if (!unbound.established) throw new Error("unbound establish failed");
+    try {
+      expect(launcherIssuanceOf(unbound)?.issuance.attemptChallenge).toBeNull();
+      const unboundAttempt = attemptOf(request, [workerOf(a, "a"), workerOf(unbound, "b")]);
+      expect(verifyProbeAttempt(request, { opened: true, attempt: unboundAttempt })).toMatchObject({ verified: false, reason: "a worker's issuance is not bound to this attempt's challenge" });
+    } finally {
+      expect(await launcher.releaseUnopened(unbound)).toEqual({ state: "released" });
+      expect(await launcher.releaseUnopened(a)).toEqual({ state: "released" });
+    }
   });
 });
