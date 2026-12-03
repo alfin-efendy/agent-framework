@@ -636,7 +636,8 @@ this section and a later section follows this section and raises the conflict.
    vocabulary.
 2. **Provisioning vocabulary** (Round A). The vocabulary is a closed set:
    - runner items `os.windows-host`, `os.worker-accounts`, `os.worker-sids`,
-     `os.worker-credential-refs`, `os.process-creation-right`, `os.egress-rule-group`;
+     `os.worker-credential-refs`, `os.process-creation-right`, `os.egress-rule-group`,
+     `os.run-registry-protected`, `os.issuance-store-protected`;
    - per-harness items `harness.<h>.installed`, `harness.<h>.version-pinned`,
      `harness.<h>.model-pinned` and `harness.<h>.auth` (the last maps to `auth-required`);
    - route items `route.pi-acp.peer`, `route.opencode-free-model.reachable`,
@@ -799,7 +800,8 @@ this section and a later section follows this section and raises the conflict.
     accounting query. It is labelled `deliverable` and never yields `os-enforced`.
   - On Linux, an explicit refusal test checks the non-Windows prerequisite.
 - **Honest exit 3:** `os.worker-accounts`, `os.worker-sids`, `os.worker-credential-refs`,
-  `os.process-creation-right`, `os.egress-rule-group`.
+  `os.process-creation-right`, `os.egress-rule-group`, `os.run-registry-protected`,
+  `os.issuance-store-protected`.
 - **Acceptance:**
   - `bun test packages/workflow/test/boundary-windows.test.ts packages/workflow/test/boundary-provisioning.test.ts packages/workflow/test/execution-boundary.test.ts packages/workflow/test/boundary-probe.test.ts`
     passes with 0 failures on Windows and Linux.
