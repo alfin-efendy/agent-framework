@@ -77,6 +77,7 @@ import {
   launcherIssuanceOf,
   osControlRunControlChannel,
   probeCrossRunControlDenial,
+  probeBrokerRefusals,
   probeOperationDispatcher,
   probeOperationObserver,
   probeRunControlChannel,
@@ -91,6 +92,8 @@ import {
   type BrokerAuthority,
   type ConfinedRoute,
   type ControlledRun,
+  type SeamName,
+  type UnopenedRelease,
   type CrossRunControlEntry,
   type ConfinedRouteEvidence,
   type EstablishedConfinement,
@@ -101,7 +104,7 @@ import {
   type WorkflowDaemonOptions,
 } from "@afw/workflow";
 // The launcher's cross-run entry shape (with the receivers' targets) and the run store root.
-import type { LauncherCrossRunControlEntry } from "../../../packages/workflow/src/boundary/os-launcher.ts";
+import { observeIssuedFence, type LauncherCrossRunControlEntry } from "../../../packages/workflow/src/boundary/os-launcher.ts";
 import { registryRoot } from "../../../packages/workflow/src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { buildAcpPeers, FALLBACK_ACP_PEERS } from "@afw/cli";
@@ -318,27 +321,31 @@ export function productionHarnessHost(options: {
 // ---- The production dimension instruments ---------------------------------------------------
 
 /**
- * The trusted-source seams other units still owe the production instruments
- * (`SEAM_OWNERS`): only the broker refusal ledger (the contract, round 23). The composition
- * leaves it ABSENT until its owner delivers it; an absent seam makes its instrument throw
+ * The trusted-source seams other units still owe the production instruments (`SEAM_OWNERS`):
+ * NONE — every seam is supplied. An absent seam would make its instrument throw
  * `InstrumentSourceUnavailable` with a missing implementation naming the owner and the seam,
- * so the control FAILS — never a pass and never "unobserved". The other open pieces live
- * INSIDE delivered seams and stay missing implementations there, never faked here: the
- * superseded-attempt credential and the probe confirmation (contract round 23, then
- * W6-WIRE-C), the observer's `processTree` (W6-OSB-B) and the ACP tool listing (a protocol
- * limitation W67-INSTR reclassifies).
+ * so the control FAILS — never a pass and never "unobserved". What is still not live sits
+ * INSIDE supplied seams and stays a missing implementation there, never faked here: the
+ * refusal ledger answers nothing until the default probe broker endpoint forwards the
+ * contract's refusal observer (W6-WIRE-C's endpoint factory with W6-OSB-B's endpoint), the
+ * observer's `processTree` until the boundary lists a job's live processes (W6-OSB-B), and
+ * the ACP tool listing (a protocol limitation).
  */
-export const PENDING_INSTRUMENT_SEAMS = Object.freeze(["brokerRefusals"] as const);
+export const PENDING_INSTRUMENT_SEAMS: readonly SeamName[] = Object.freeze([]);
 
 /**
  * The trusted sources this composition supplies to `createProductionInstruments`, over the
  * composition's OWN launcher:
- *   - `dispatcher`, `processObserver`, `workerBrokers`, `usageLedger` — W6-WIRE-C's
- *     supervisor-side probe operations, passed through UNCHANGED: each looks the attempt up
- *     by object identity, so the instruments hand them the original attempt the probe
- *     session factory opened (a clone or a spread, a closed attempt or an attempt no
+ *   - `dispatcher`, `processObserver`, `workerBrokers`, `usageLedger`, `brokerRefusals` —
+ *     W6-WIRE-C's supervisor-side probe operations, passed through UNCHANGED: each looks the
+ *     attempt up by object identity, so the instruments hand them the original attempt the
+ *     probe session factory opened (a clone or a spread, a closed attempt or an attempt no
  *     factory opened fails closed). The usage ledger needs the admission owner the
- *     probe-scoped daemon supplies (`createProbeScopedDaemon`);
+ *     probe-scoped daemon supplies (`createProbeScopedDaemon`). The refusal ledger is the
+ *     contract's own `WorkerBroker` ledger read through each worker's
+ *     `BrokerRefusalObserver`; with the stock probe broker endpoint it answers nothing yet
+ *     (the endpoint does not forward the observer), so the injection-scope instrument fails
+ *     its control as the missing implementation naming W6-WIRE-C;
  *   - `osExecutor` — W6-OSB-B's OS executor probe over the composed boundary's own launcher
  *     (it fails closed unless the worker is a live, sealed establishment of that launcher);
  *   - `hostIntegrations` — the composition's FROZEN host integration registry: empty, which
@@ -352,6 +359,7 @@ export function productionInstrumentSources(launcher: WindowsBoundary["launcher"
     processObserver: probeOperationObserver,
     workerBrokers: probeWorkerBrokers,
     usageLedger: probeUsageLedger,
+    brokerRefusals: probeBrokerRefusals,
     osExecutor: osExecutorProbe(launcher),
     hostIntegrations: new HostIntegrationRegistry().freeze(),
   });
@@ -503,6 +511,61 @@ export function verifiedRouteEvidence(summary: Gate2Summary, workRoot: string):
 
 /** A live worker of a cross-run control: its launcher establishment and its run. */
 type CrossRunParty = ControlledRun;
+
+/** How long an OS control worker's release is retried while the launcher reports it `pending`. */
+export const OS_CONTROL_RELEASE_BUDGET_MS = 60_000;
+/** The pause between two release attempts of a `pending` worker. */
+export const OS_CONTROL_RELEASE_RETRY_MS = 250;
+
+/** The outcome of returning one OS control worker's lease, with the reason a held lease stays held. */
+export type OsControlRelease =
+  | { readonly outcome: "released" }
+  | { readonly outcome: "fenced" }
+  | { readonly outcome: "held"; readonly reason: string };
+
+/**
+ * Return one OS control worker's lease through the launcher's AWAITABLE release (round 23),
+ * accountably:
+ *   - `released` — the launcher verified native cleanup before any child started;
+ *   - `started` — a child of the issuance had already started: the lease returns only on the
+ *     issued fence witness (`observeIssuedFence`), otherwise it stays held;
+ *   - `pending` (the census lock busy or unavailable, native cleanup not yet verified) — never
+ *     released: retried within `budgetMs`, the lease reported held while the budget lasts out;
+ *   - `unknown` (no live issuance for that worker) — never released.
+ * Never throws; a launcher error is a held lease naming the error.
+ */
+export async function releaseOsControlWorker(launcher: Pick<WindowsBoundary["launcher"], "releaseUnopened">, party: CrossRunParty,
+  budgetMs: number = OS_CONTROL_RELEASE_BUDGET_MS): Promise<OsControlRelease> {
+  const deadline = Date.now() + budgetMs;
+  for (let attempt = 1; ; attempt++) {
+    let result: UnopenedRelease;
+    try {
+      result = await launcher.releaseUnopened(party.confinement);
+    } catch (error) {
+      return { outcome: "held", reason: `the release failed: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    switch (result.state) {
+      case "released":
+        return { outcome: "released" };
+      case "started": {
+        const spawn = party.confinement.spawn;
+        const witness = await observeIssuedFence(party.confinement.fenceSource, spawn.assignment, spawn.checkout, spawn.grantCanonical)
+          .catch(() => undefined);
+        return witness ? { outcome: "fenced" } : { outcome: "held", reason: "a child had started and no issued fence witness was observed" };
+      }
+      case "unknown":
+        return { outcome: "held", reason: "the launcher knows no live issuance for the worker (release unknown)" };
+      case "pending":
+        if (Date.now() + OS_CONTROL_RELEASE_RETRY_MS > deadline) {
+          return { outcome: "held", reason: `the release is still pending (${result.reason}) after ${attempt} attempt(s) within ${budgetMs} ms` };
+        }
+        await Bun.sleep(OS_CONTROL_RELEASE_RETRY_MS);
+        break;
+      default:
+        return { outcome: "held", reason: "the launcher returned an unrecognised release result" };
+    }
+  }
+}
 
 /**
  * Give a daemon scope its run registry root through the launcher-owned trusted creator
@@ -743,13 +806,12 @@ function productionConfinement(boundary: WindowsBoundary, scenesRoot: string): N
     } catch (error) {
       failure = error;
     }
-    // Every established worker goes back through the launcher's unopened release; a worker it
+    // Every established worker goes back through the launcher's awaitable release; a worker it
     // cannot release stays leased and the leg fails (accountable, never assumed released).
-    const held = established.filter((party) => {
-      try { return !boundary.launcher.releaseUnopened(party.confinement); } catch { return true; }
-    });
+    const releases = await Promise.all(established.map((party) => releaseOsControlWorker(boundary.launcher, party)));
+    const held = releases.filter((release) => release.outcome === "held");
     if (held.length > 0) {
-      throw new Error(`${held.length} OS control worker(s) could not be released (native cleanup unverified)` +
+      throw new Error(`${held.length} OS control worker(s) still hold their lease (${held.map((release) => release.reason).join("; ")})` +
         (failure ? `; after: ${failure instanceof Error ? failure.message : String(failure)}` : ""));
     }
     if (failure) throw failure;

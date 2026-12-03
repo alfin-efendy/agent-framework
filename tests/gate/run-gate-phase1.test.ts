@@ -119,17 +119,20 @@ function principalOf(workerIdentity: string): string {
 
 /**
  * The native creation-time token facts the launcher inspected for a worker before it resumed
- * (round 21), satisfying the exported worker-token policy (round 22): an ordinary batch worker
- * token — Users, Authenticated Users and the Batch logon group, only the change-notify
- * privilege, low integrity, logon type Batch.
+ * (round 21), satisfying the exported worker-token policy (round 23): an ordinary batch worker
+ * token — only groups of the policy's batch-worker allow-list (Users, Authenticated Users, the
+ * Batch logon group), only the change-notify privilege (no forbidden privilege), low
+ * integrity, and the REQUIRED logon type Batch. Each bend breaks exactly one rule.
  */
-function nativeTokenFactsOf(principal: string, bend: "interactive-logon" | undefined = undefined) {
+function nativeTokenFactsOf(principal: string, bend: "interactive-logon" | "no-logon-type" | "foreign-group" | undefined = undefined) {
   return {
     accountSid: principal.toUpperCase(),
-    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 }],
+    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 },
+      // Administrators, present and enabled: outside the batch-worker allow-list.
+      ...(bend === "foreign-group" ? [{ sid: "S-1-5-32-544", attributes: 7 }] : [])],
     privileges: [{ luid: "0000000000000017", attributes: 0 }],
     integritySid: "S-1-16-4096",
-    logonType: bend === "interactive-logon" ? 2 /* Interactive */ : 4 /* Batch */,
+    ...(bend === "no-logon-type" ? {} : { logonType: bend === "interactive-logon" ? 2 /* Interactive */ : 4 /* Batch */ }),
   };
 }
 const VIRTUAL_ROOT = path.join(os.tmpdir(), "afw-gate-phase1-virtual-root");
@@ -216,7 +219,7 @@ interface WorldOptions {
     | "one-worker-receipts" | "trial-gap" | "trial-order" | "split-common-dir"
     | "no-owner-grant" | "broad-grant" | "foreign-checkout" | "trial-pid" | "trial-principal"
     | "no-access-measurement" | "access-root" | "access-peer" | "access-owner-write" | "foreign-parent" | "linked-file"
-    | "hook-reported-only" | "token-of-another-account" | "token-policy-refused";
+    | "hook-reported-only" | "token-of-another-account" | "token-policy-refused" | "token-without-logon-type" | "token-foreign-group";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -487,7 +490,11 @@ function buildWorld(options: WorldOptions = {}): World {
           : i === 1 && options.osControl === "token-policy-refused"
             // The launcher's verdict is not proof by itself: the policy is re-evaluated at finalize.
             ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "interactive-logon"), policy: "accepted" as const }
-            : { source: "native" as const, facts: nativeTokenFactsOf(record.principal), policy: "accepted" as const },
+            : i === 1 && options.osControl === "token-without-logon-type"
+              ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "no-logon-type"), policy: "accepted" as const }
+              : i === 1 && options.osControl === "token-foreign-group"
+                ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "foreign-group"), policy: "accepted" as const }
+                : { source: "native" as const, facts: nativeTokenFactsOf(record.principal), policy: "accepted" as const },
       ...(name === "git-admin-denied" ? { gitAdminBaseline: baselineOf(record) } : {}),
     }));
     const digests = issued.map((record) => evidenceDigest(record)) as [string, string];
@@ -1291,6 +1298,10 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     ["token-of-another-account", ["git-admin-denied", "cross-run-denials"], /needs native creation-time token evidence for both issued workers/],
     // Round 22: the exported worker-token policy is re-evaluated, whatever verdict the issuance carries.
     ["token-policy-refused", ["git-admin-denied", "cross-run-denials"], /under the worker token policy: logon type 2 is not Batch/],
+    // Round 23: the Batch logon type is REQUIRED, and every present group (but deny-only ones)
+    // must be on the batch-worker allow-list.
+    ["token-without-logon-type", ["git-admin-denied", "cross-run-denials"], /under the worker token policy: logon type is missing/],
+    ["token-foreign-group", ["git-admin-denied", "cross-run-denials"], /under the worker token policy: group S-1-5-32-544 is present outside the batch worker allow-list/],
   ] as const;
 
   test("every bent OS-only artifact (stale, control-less, reversed, unsealed, no peer read, one worker's receipts, a short or reordered trial set, split common directories) is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {

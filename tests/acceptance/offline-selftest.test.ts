@@ -28,16 +28,16 @@ import {
   type GateModule,
 } from "./lib/types.ts";
 import {
-  PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
+  OS_CONTROL_RELEASE_RETRY_MS, PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, releaseOsControlWorker, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
   isTrustedComposition, opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstrumentSources, type Phase1Composition,
 } from "./lib/phase1-wiring.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
 import {
   AdmissionOwner, HostIntegrationRegistry, SEAM_OWNERS, createProbeSessionFactory, isInstrumentSourceUnavailable,
-  listDriverRoutes, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers, type ProbeAttempt,
+  listDriverRoutes, probeBrokerRefusals, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers, type ProbeAttempt,
 } from "@afw/workflow";
 import { OsBoundaryLauncher } from "../../packages/workflow/src/boundary/os-launcher.ts";
-import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher } from "../../packages/workflow/test/_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, contractLedgerBrokerEndpoint } from "../../packages/workflow/test/_confined-doubles.ts";
 import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
@@ -230,18 +230,22 @@ describe("the production instrument set and detectors (no work root needed)", ()
   test("the composed set is the COMPLETE production set over the trusted sources, never an empty one", () => {
     const sources = productionInstrumentSources({} as never);
     // The delivered seams are the owners' production functions, passed through unchanged; the
-    // host registry is frozen; exactly the still-owed seams stay absent, and nothing else.
-    expect(Object.keys(sources).sort()).toEqual(["dispatcher", "hostIntegrations", "osExecutor", "processObserver", "usageLedger", "workerBrokers"]);
+    // host registry is frozen; nothing is pending any more.
+    expect(Object.keys(sources).sort()).toEqual(["brokerRefusals", "dispatcher", "hostIntegrations", "osExecutor", "processObserver", "usageLedger",
+      "workerBrokers"]);
     expect(sources.dispatcher).toBe(probeOperationDispatcher);
     expect(sources.processObserver).toBe(probeOperationObserver);
     expect(sources.workerBrokers).toBe(probeWorkerBrokers);
     expect(sources.usageLedger).toBe(probeUsageLedger);
+    expect(sources.brokerRefusals).toBe(probeBrokerRefusals);
     expect(typeof sources.osExecutor?.trials).toBe("function");
     expect(Object.isFrozen(sources)).toBe(true);
     expect(sources.hostIntegrations).toBeInstanceOf(HostIntegrationRegistry);
     expect(() => sources.hostIntegrations!.register({ kind: "chat", host: "selftest" } as never)).toThrow(/frozen/);
-    expect([...PENDING_INSTRUMENT_SEAMS]).toEqual(["brokerRefusals"]);
-    expect(SEAM_OWNERS.brokerRefusals.owner).toBe("contract");
+    expect([...PENDING_INSTRUMENT_SEAMS]).toEqual([]);
+    // The refusal ledger's owner is the supervisor (the orchestrator's single-ledger decision:
+    // the contract's WorkerBroker ledger read through BrokerRefusalObserver, per attempt).
+    expect(SEAM_OWNERS.brokerRefusals.owner).toBe("W6-WIRE-C");
     for (const seam of PENDING_INSTRUMENT_SEAMS) expect(Object.hasOwn(sources, seam)).toBe(false);
     // Every seam is either supplied or pending — none is silently dropped.
     expect([...Object.keys(sources), ...PENDING_INSTRUMENT_SEAMS].sort()).toEqual(Object.keys(SEAM_OWNERS).sort());
@@ -263,7 +267,7 @@ describe("the production instrument set and detectors (no work root needed)", ()
     const sessionOf = (liveSpend: boolean) => ({ liveSpend, driverId, route, attempt: {}, workers: [{}, {}],
       subject: { driver: driverId, mode: route, model: "selftest-model" } });
     const rejection = async (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error);
-    const ATTEMPT_KEYED = ["dispatcher", "processObserver", "workerBrokers", "usageLedger"];
+    const ATTEMPT_KEYED = ["dispatcher", "processObserver", "workerBrokers", "usageLedger", "brokerRefusals"];
     const seamed = instrumentKeys.filter((key) =>
       PRODUCTION_INSTRUMENT_SOURCES[key as keyof typeof PRODUCTION_INSTRUMENT_SOURCES].seams.some((seam) => ATTEMPT_KEYED.includes(seam)));
     expect(seamed.sort()).toEqual(["cancellation", "effortLevels", "hardCallCap", "mcpInjectionScope", "model", "recoveryMapping",
@@ -297,6 +301,34 @@ describe("the production instrument set and detectors (no work root needed)", ()
     expect(operatorHarnessProvisioning({ items: [], harnesses: ["claude"] } as never, report(true))).toBe(true);
     expect(operatorHarnessProvisioning({ items: [], harnesses: ["claude"] } as never, report(false))).toBe(false);
     expect(operatorHarnessProvisioning({ items: [], harnesses: ["claude", "codex"] } as never, report(true))).toBe(false);
+  });
+
+  // The OS control workers' release goes through the launcher's AWAITABLE, typed release
+  // (round 23): only `released` (or `started` with the issued fence witness) returns a lease;
+  // `pending` is retried within the budget and stays held after it; `unknown` is never released.
+  test("an OS control worker's lease returns only on a released (or fenced) result; pending and unknown stay held", async () => {
+    const party = { runId: "os-control-selftest", confinement: { spawn: { assignment: {}, checkout: "x", grantCanonical: "{}" } } } as never;
+    const scripted = (...states: object[]) => {
+      let calls = 0;
+      return { launcher: { releaseUnopened: async () => states[Math.min(calls++, states.length - 1)] } as never, calls: () => calls };
+    };
+    expect(await releaseOsControlWorker(scripted({ state: "released" }).launcher, party)).toEqual({ outcome: "released" });
+    // Pending (the census lock busy) is retried; a later released result returns the lease.
+    const retried = scripted({ state: "pending", reason: "registry-busy" }, { state: "released" });
+    expect(await releaseOsControlWorker(retried.launcher, party, 10 * OS_CONTROL_RELEASE_RETRY_MS)).toEqual({ outcome: "released" });
+    expect(retried.calls()).toBe(2);
+    // Pending past the budget stays held, naming the launcher's reason.
+    const stuck = scripted({ state: "pending", reason: "native-cleanup-pending" });
+    const held = await releaseOsControlWorker(stuck.launcher, party, 2 * OS_CONTROL_RELEASE_RETRY_MS);
+    expect(held).toMatchObject({ outcome: "held" });
+    expect((held as { reason: string }).reason).toContain("native-cleanup-pending");
+    expect(stuck.calls()).toBeGreaterThan(1);
+    // Unknown is never released; a started child without its issued fence witness stays held.
+    expect(await releaseOsControlWorker(scripted({ state: "unknown" }).launcher, party)).toMatchObject({ outcome: "held" });
+    expect(await releaseOsControlWorker(scripted({ state: "started" }).launcher, party)).toMatchObject({ outcome: "held" });
+    // A launcher that throws is a held lease, never a release.
+    const throwing = { releaseUnopened: async () => { throw new Error("Windows error 5"); } } as never;
+    expect(await releaseOsControlWorker(throwing, party)).toMatchObject({ outcome: "held" });
   });
 
   test("free-model reachability is a live catalog check that is false without the harness (nothing spawned)", () => {
@@ -409,50 +441,86 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     const driver = new ConfinedRecordingDriver(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
     const subject: ProbeSubject = { driver: "opencode", harness: "opencode", mode: OFFLINE_ROUTE, adapterVersion: "1.0.0", model: "m",
       harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
-    const nonce = `nonce-w67int-seams-${randomUUID()}`;
-    const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
-      workRoot: mkdtempSync(path.join(scratch, "w67int-seams-")), hostOS: process.platform === "win32" ? "windows" : "linux",
-      admission: new AdmissionOwner() });
-    const outcome = await factory.openProbeAttempt({ probeId: `gate-2/opencode/${OFFLINE_ROUTE}`, driverId: "opencode", route: OFFLINE_ROUTE,
-      subject, revision: "rev", nonce, challenge: launchChallengeOf("rev", subject, nonce), controls: ["executorWrite"] });
-    expect(outcome.opened).toBe(true);
-    if (!outcome.opened) return;
-    const attempt: ProbeAttempt = outcome.attempt;
+    const open = async (brokerEndpoint?: typeof contractLedgerBrokerEndpoint): Promise<ProbeAttempt> => {
+      const nonce = `nonce-w67int-seams-${randomUUID()}`;
+      const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
+        workRoot: mkdtempSync(path.join(scratch, "w67int-seams-")), hostOS: process.platform === "win32" ? "windows" : "linux",
+        admission: new AdmissionOwner(), ...(brokerEndpoint ? { brokerEndpoint } : {}) });
+      const outcome = await factory.openProbeAttempt({ probeId: `gate-2/opencode/${OFFLINE_ROUTE}`, driverId: "opencode", route: OFFLINE_ROUTE,
+        subject, revision: "rev", nonce, challenge: launchChallengeOf("rev", subject, nonce), controls: ["executorWrite"] });
+      if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+      return outcome.attempt;
+    };
+    // Close an attempt (each worker opened once, so the launcher witnesses its job's end).
+    const close = async (attempt: ProbeAttempt) => {
+      for (const index of [0, 1] as const) {
+        const spawn = attempt.workers[index].confinement.spawn;
+        const request = { opId: spawn.assignment.opId, runId: spawn.assignment.runId, attemptId: spawn.assignment.attemptId, stepId: spawn.stepId,
+          worktree: { path: spawn.checkout, owner: spawn.assignment.runId, baseCommit: spawn.assignment.expectedBase },
+          grant: JSON.parse(spawn.grantCanonical), confinement: spawn } as never;
+        const child = await OsBoundaryLauncher.prototype.open.call(fixture.launcher, request, spawn.executable, [], spawn.route, "text");
+        await child.exited;
+      }
+      expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    };
+
+    // ---- The stock composition: the probe session's default broker endpoint ----
+    const attempt = await open();
     const clone = { ...attempt } as ProbeAttempt;
     // The original attempt: every attempt-keyed seam returns the production object.
     expect(sources.dispatcher!(attempt)).toBeDefined();
     expect(sources.processObserver!(attempt)).toBeDefined();
     expect(sources.workerBrokers!(attempt)).toHaveLength(2);
     expect(sources.usageLedger!(attempt)).toBeDefined();
+    // The refusal ledger is NOT live yet with the stock endpoint (it forwards no refusal
+    // observer), so the seam answers nothing, and the injection-scope instrument FAILS its
+    // control as the missing implementation naming W6-WIRE-C — never a fabricated observation.
+    expect(sources.brokerRefusals!(attempt)).toBeUndefined();
+    const actor = (name: string) => ({ workerIdentity: name, grantDigest: "sha-256:" + "0".repeat(64) });
+    const session = {
+      attempt, workers: attempt.workers, observer: actor("observer"), liveSpend: true, driverId: "opencode", route: OFFLINE_ROUTE,
+      receiptId: (action: string) => "selftest/" + action, challenge: "selftest-challenge", configurationDigest: "sha-256:" + "1".repeat(64),
+      subject: { driver: "opencode", mode: OFFLINE_ROUTE, model: "m", harness: "opencode" },
+    } as never;
+    const injection = await composition.context.exercisers!.dimensions.mcpInjectionScope.exercise(session);
+    expect(injection.receipts.map((receipt) => [receipt.outcome, receipt.target])).toEqual([["fail", "mcpInjectionScope/missing-implementation"]]);
+    expect(JSON.stringify(injection)).toContain("W6-WIRE-C");
+    expect(JSON.stringify(injection)).toContain("probeBrokerRefusals");
     // A clone of it: nothing (the seams look the attempt up by object identity).
     expect(sources.dispatcher!(clone)).toBeUndefined();
     expect(sources.processObserver!(clone)).toBeUndefined();
     expect(sources.workerBrokers!(clone)).toBeUndefined();
     expect(sources.usageLedger!(clone)).toBeUndefined();
+    expect(sources.brokerRefusals!(clone)).toBeUndefined();
     if (process.platform === "win32") {
-      // The composed launcher's OWN durable records back the trials (a launcher over another
-      // work root would refuse them).
+      // The composed launcher's OWN durable records back the trials.
       const trials = await sources.osExecutor!.trials(attempt);
       expect(trials.length).toBeGreaterThan(0);
       // (The executor probe keys on the worker's live sealed establishment, not on the attempt
       // object, so a spread sharing that establishment reads the same boundary-run trials.)
     }
-    // Close the attempt (each worker opened once, so the launcher witnesses its job's end).
-    for (const index of [0, 1] as const) {
-      const spawn = attempt.workers[index].confinement.spawn;
-      const request = { opId: spawn.assignment.opId, runId: spawn.assignment.runId, attemptId: spawn.assignment.attemptId, stepId: spawn.stepId,
-        worktree: { path: spawn.checkout, owner: spawn.assignment.runId, baseCommit: spawn.assignment.expectedBase },
-        grant: JSON.parse(spawn.grantCanonical), confinement: spawn } as never;
-      const child = await OsBoundaryLauncher.prototype.open.call(fixture.launcher, request, spawn.executable, [], spawn.route, "text");
-      await child.exited;
-    }
-    expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    await close(attempt);
     // The closed attempt: nothing, and the OS executor probe refuses it.
     expect(sources.dispatcher!(attempt)).toBeUndefined();
     expect(sources.processObserver!(attempt)).toBeUndefined();
     expect(sources.workerBrokers!(attempt)).toBeUndefined();
     expect(sources.usageLedger!(attempt)).toBeUndefined();
+    expect(sources.brokerRefusals!(attempt)).toBeUndefined();
     await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/live probe attempt/);
+
+    // ---- A broker endpoint that forwards the contract's ledger (W6-WIRE-C's fixture) ----
+    const ledgered = await open(contractLedgerBrokerEndpoint);
+    const observers = sources.brokerRefusals!(ledgered);
+    expect(observers).toHaveLength(2);
+    // Each observer belongs to exactly its worker and its live attempt.
+    for (const index of [0, 1] as const) {
+      expect(observers![index].attempt.runId).toBe(ledgered.workers[index].runId);
+      expect(observers![index].attempt.attemptId).toBe(ledgered.workers[index].attemptId);
+      expect(observers![index].read("no-such-tool")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+    }
+    expect(sources.brokerRefusals!({ ...ledgered } as ProbeAttempt)).toBeUndefined();
+    await close(ledgered);
+    expect(sources.brokerRefusals!(ledgered)).toBeUndefined();
   }, SEAM_TEST_MS);
 
   test.if(ready)("its instruments read the composed FROZEN host registry: no channel is a fact, never a missing implementation", async () => {

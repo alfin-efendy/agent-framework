@@ -95,7 +95,12 @@ explicit GATE-1 boundary.
   workers as ONE OS control attempt whose runs are entries of the scene daemon's run
   registry; the supervisor's run control of exactly those two runs (built only over two live
   issuances of that attempt in that registry), the boundary's receivers with the registry
-  controls and the launcher's cross-run seal produce its record. The
+  controls and the launcher's cross-run seal produce its record. Both OS-only legs return
+  each worker through the launcher's awaitable release: a `released` result returns the
+  lease; a `started` worker returns it only on its issued fence witness; a `pending` release
+  (the census lock busy or native cleanup unverified) is retried for up to 60 s and the
+  lease is reported held meanwhile and after; an `unknown` release is never counted as
+  returned — any held lease fails the leg, naming the reason. The
   `interrupt-race-resumers` race runs as separate processes
   of `tests/acceptance/lib/phase1-race-child.ts`, each composing its own production daemon
   over the same revision. Every one of these refuses before measuring, sealing or recording
@@ -110,16 +115,18 @@ explicit GATE-1 boundary.
   attempt's sealed fallback authorization with an unauthorized-fallback trial, and the
   composition's frozen host integration registry (empty on this runner: the definite fact
   "no host channel"). Never a hook's, worker's or harness's self-report. The composition
-  supplies the delivered seams: the supervisor's per-operation probe dispatcher, job
-  observer, both workers' brokers and usage ledger (each answering only for the very attempt
+  supplies every seam: the supervisor's per-operation probe dispatcher, job observer, both
+  workers' brokers, usage ledger and refusal ledger (each answering only for the very attempt
   the probe session factory opened — a clone or a closed attempt gets nothing — with the
-  usage ledger on the probe-scoped daemon's admission owner), and the OS executor probe over
-  the composed launcher (the boundary's own permission trials for a live, sealed worker).
-  What is still owed stays a missing implementation naming its owner — never a pass, never
-  "unobserved":
-  - the contract (round 23): the broker refusal ledger (injection scope; the one seam still
-    absent), the superseded-attempt credential and the probe confirmation the dispatcher
-    sets for a never-probed route (then W6-WIRE-C and W67-INSTR);
+  usage ledger on the probe-scoped daemon's admission owner and the refusal ledger being the
+  contract's own worker-broker ledger read through each worker's refusal observer), and the
+  OS executor probe over the composed launcher (the boundary's own permission trials for a
+  live, sealed worker). What is not live yet stays a missing implementation naming its owner
+  — never a pass, never "unobserved":
+  - the refusal ledger: the stock probe broker endpoint does not forward the contract's
+    refusal observer yet, so the seam answers nothing in production and the injection-scope
+    instrument fails its control naming W6-WIRE-C, until W6-WIRE-C's default endpoint
+    factory passes the observer to W6-OSB-B's endpoint (both follow-ups are scheduled);
   - W6-OSB-B: a listing of a worker job's live processes (the observer's process tree, for
     cancellation);
   - the ACP tool listing, which the protocol does not report (W67-INSTR reclassifies it).
