@@ -16,7 +16,7 @@ import type { DimensionExerciser } from "../lib/phase1.ts";
 export const HOST_CHAT_FAILURE = "Emitting a card alone cannot establish host delivery; an unavailable channel is recorded explicitly.";
 
 function shortfall(observed: HostChatObservation, cardTag: string): string | undefined {
-  if (!observed.channel) return "the host exposes no chat posting channel";
+  if (!observed.channel) return "no chat integration is registered for the host in the composition's frozen registry";
   const card = observed.emitted;
   if (!card || !present(card.cardId) || card.tag !== cardTag) return "the plan's card was not emitted";
   const receipt = observed.hostReceipt;

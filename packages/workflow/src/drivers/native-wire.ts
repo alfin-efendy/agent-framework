@@ -1,6 +1,7 @@
 import { defaultOsBoundaryLauncher, OsBoundaryLauncher, type ConfinedProcess } from "../boundary/os-launcher.ts";
 import type { ConfinementApplier } from "../execution-boundary.ts";
-import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
+import type { OperationLookup } from "../contracts/backend-handle.ts";
+import type { TransportLookupResult } from "./wire-record.ts";
 import type { DispatchRequest } from "./types.ts";
 import type { AgyAuth } from "./agy-cli.ts";
 import type { CodexMode } from "./codex-exec.ts";
@@ -71,6 +72,8 @@ class OneShotWire {
       const read = async () => { for await (const value of frames(child)) hooks.onFrame(value); };
       const send = async () => {
         await child.stdin.write(encoder.encode(input));
+        // The arguments reached the child at launch and the input is written: the request left.
+        hooks.delivered?.([args, input]);
         await child.stdin.end();
       };
       const [, , code] = await Promise.all([read(), send(), child.exited]);
@@ -100,12 +103,14 @@ export class AgyStreamProtocol extends OneShotWire {
 class AppSession {
   private readonly incoming: AsyncGenerator<Frame>;
   private sequence = 0;
-  constructor(private readonly child: ConfinedProcess, private readonly inspect?: (payload: unknown) => void) { this.incoming = frames(child); }
+  constructor(private readonly child: ConfinedProcess, private readonly inspect?: (payload: unknown) => void,
+    private readonly delivered?: (payload: unknown) => void) { this.incoming = frames(child); }
 
   private async send(value: Frame): Promise<void> {
     const line = JSON.stringify(value) + "\n";
     this.inspect?.([value, line]);
     await this.child.stdin.write(encoder.encode(line));
+    this.delivered?.([value, line]);
   }
 
   async next(): Promise<Frame> {
@@ -167,7 +172,7 @@ export class CodexProtocol extends OneShotWire {
     const resume = await this.options.resumeThread?.(req);
     const child = await this.launcher.open(req, this.command, args, this.mode, req.schema === undefined ? "text" : "native");
     return useChild(child, hooks.signal, async () => {
-      const rpc = new AppSession(child, hooks.inspect);
+      const rpc = new AppSession(child, hooks.inspect, hooks.delivered);
       await rpc.initialize();
       const settings = { model: req.model, cwd: req.worktree.path, config: { model_reasoning_effort: req.effort } };
       const checkpointThread = (id: unknown) => {
@@ -232,7 +237,7 @@ export class CodexProtocol extends OneShotWire {
     });
   }
 
-  async lookup(query: OperationLookup): Promise<OperationLookupResult> {
+  async lookup(query: OperationLookup): Promise<TransportLookupResult> {
     if (this.mode !== "app-server" || !this.options.reconnect) return { status: "ambiguous" };
     const original = await this.options.reconnect(query);
     if (!original) return { status: "missing" };
@@ -254,12 +259,15 @@ export class CodexProtocol extends OneShotWire {
         const read = await rpc.call("thread/read", { threadId, includeTurns: true });
         await child.stdin.end();
         const thread = object(read.thread);
-        if (await child.exited !== 0 || thread?.id !== threadId || !Array.isArray(thread.turns)) return { status: "ambiguous" };
+        // The lookup ran on this fresh connection; the thread it reported there is the reattached session.
+        if (await child.exited !== 0 || thread?.id !== threadId || !Array.isArray(thread.turns)) return { status: "ambiguous", freshConnection: true };
         const matches = thread.turns.filter((turn: unknown) => object(turn)?.id === turnId);
-        if (!matches.length) return { status: "missing" };
+        if (!matches.length) return { status: "missing", freshConnection: true, reattachedSession: threadId };
         const status = object(matches[0])?.status;
-        if (matches.length !== 1 || !["inProgress","completed","failed","interrupted"].includes(String(status))) return { status:"ambiguous" };
-        return { status:"unique", acceptanceId:turnId, state:status === "inProgress" ? "pending" : "settled" };
+        if (matches.length !== 1 || !["inProgress","completed","failed","interrupted"].includes(String(status))) {
+          return { status: "ambiguous", freshConnection: true, reattachedSession: threadId };
+        }
+        return { status:"unique", acceptanceId:turnId, state:status === "inProgress" ? "pending" : "settled", freshConnection: true, reattachedSession: threadId };
       });
     } catch (err) {
       if (err instanceof NativeWireError) return { status: "ambiguous" };

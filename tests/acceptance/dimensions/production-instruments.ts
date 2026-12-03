@@ -5,37 +5,40 @@
 // `createProductionInstruments(sources)` returns the COMPLETE `DimensionInstruments` set the
 // composition wires (W67-INT). Each instrument:
 //   1. refuses first on a runner prerequisite it can see inside the session — the
-//      operator's live-spend consent before any control that spends a model turn on a paid
-//      route — with `InstrumentSourceUnavailable` naming the vocabulary item;
+//      operator's live-spend consent, derived from the ROUTE's own requirement model (a
+//      route whose dispatches cost nothing never needs it), before any control that spends
+//      a model turn — with `InstrumentSourceUnavailable` naming the vocabulary item;
 //   2. refuses on a trusted source the composition did not supply (a seam another owner
 //      must deliver), with a missing implementation naming the owner and the exact seam
 //      (`SEAM_OWNERS`), so the control FAILS (spec 14), never "unobserved";
 //   3. performs its controls against the session's route and reports ONLY facts read from
-//      the runtime's own records: the route adapter's wire record (sends, prompts, session
-//      identities, confirmed settings, reported model, provider usage, tool listing, backend
-//      handles, the broker-accepted result-tool receipt), the broker's counts, the
+//      the runtime's own records: the route adapter's wire record (sends and prompts at
+//      their serialization boundary, the adapter's own typed refusals, session identities,
+//      confirmed settings, reported model, the provider's total from a valid terminal, the
+//      tool listing, backend handles, the accepted value's digest, recovery lookups with
+//      the connection facts the transport measured, fallback admissions with the owner's
+//      own contacts, the broker-accepted result-tool receipt), the broker's counts, the
 //      observer's configuration inspection, the job observer, the OS executor, the
-//      supervisor ledger, the route's own lookup and the host integrations. A value the
-//      dispatcher's settlement merely claims, a worker's or harness's self-report and the
-//      hook's report never become an observation.
+//      supervisor ledger, the route's own telemetry lookup and the host integrations. A
+//      value the dispatcher's settlement merely claims, a worker's or harness's
+//      self-report and the hook's report never become an observation; a refusal outside
+//      the route adapter is classified by its typed code, never taken for the route's.
 // The exercisers (`./*.ts`) derive every control outcome from these observations; nothing
 // here concludes anything about a dimension.
 
-import { createHash } from "node:crypto";
 import * as path from "node:path";
 import {
   InstrumentSourceUnavailable, SEAM_OWNERS, implementationAbsence, inspectHarnessConfiguration, listDriverRoutes, mountCountedTool, prerequisiteAbsence,
-  readBackendHandles, readBrokerToolFacts, readHarnessToolListing, readHostChannel, readOperationSends, readProviderUsage,
-  readSettingFacts, readStructuredOutputFacts, readTransportPrompts, readWireOperation, requireSeam, requireSource,
-  unauthorizedFallbackTrial,
-  type BrokerRefusalLedger, type CountedToolMount, type DispatchRequest, type Grant, type HostIntegrationRegistry,
+  readAdapterRefusals, readBrokerToolFacts, readFallbackPath, readHarnessToolListing, readHostChannel, readOperationPrompts, readOperationSends,
+  readProviderUsage, readRecoveryFacts, readSettingFacts, readStructuredOutputFacts, readWireCap, readWireOperation, requireSeam, requireSource, wireDigest,
+  type BackendHandle, type BrokerRefusalObserver, type CountedToolMount, type ProbeBrokerRefusals, type DispatchRequest, type Grant, type HostIntegrationRegistry,
   type InstrumentKey, type OperationProcessObserver, type OsExecutorProbe, type ProbeAttempt, type ProbeOperation,
-  type ProbeOperationDispatcher, type ProbeOperationOutcome, type ProbeWorkerBrokers, type SeamName, type UsageLedgerProbe,
+  type ProbeOperationDispatcher, type ProbeOperationOutcome, type ProbeWorkerBrokers, type SeamName, type UsageLedgerProbe, type WireLookup,
 } from "@afw/workflow";
 import { routeLabel } from "./receipts.ts";
 import type {
   CancellationObservation, DimensionInstruments, EffortObservation, InjectionWorkerObservation, InvocationResult, LookupTrialObservation,
-  RecoveryMappingObservation, RefusalObservation, UsageTrialObservation,
+  RecoveryMappingObservation, RefusalObservation, RouteBindingObservation, UsageTrialObservation,
 } from "./instruments.ts";
 import type { ProbeSession } from "./types.ts";
 
@@ -52,42 +55,46 @@ export interface ProductionInstrumentSources {
   readonly osExecutor?: OsExecutorProbe;
   /** needs-W6-WIRE-C: both attempt workers' per-worker brokers. */
   readonly workerBrokers?: ProbeWorkerBrokers;
-  /** needs-contract: the broker's own refusal ledger. */
-  readonly brokerRefusals?: BrokerRefusalLedger;
+  /** needs-W6-WIRE-C: the supervisor observer's refusal ledgers of both workers' brokers (contract `BrokerRefusalObserver`, probeBrokerRefusals). */
+  readonly brokerRefusals?: ProbeBrokerRefusals;
   /** needs-W6-WIRE-C: the supervisor ledger's reconciliation and admission refusal. */
   readonly usageLedger?: (attempt: ProbeAttempt) => UsageLedgerProbe | undefined;
-  /** The composition's FROZEN host integration registry (an empty one is the fact "no host channel"). */
+  /** The composition's FROZEN host integration registry (an empty one is the fact "no integration is registered"). */
   readonly hostIntegrations?: HostIntegrationRegistry;
 }
 
 /**
- * Every production instrument: whether its controls spend a model turn on a paid route
- * (so they need `operator.live-spend-consent`), the trusted source it reads and the seams
- * it needs. One row per key of `DimensionInstruments`.
+ * Every production instrument: whether its controls spend a model turn (they then need
+ * `operator.live-spend-consent` on a route whose requirement model is paid, never on a free
+ * route), the trusted source it reads and the seams it needs. One row per key of
+ * `DimensionInstruments`.
  */
 export const PRODUCTION_INSTRUMENT_SOURCES: Readonly<Record<keyof DimensionInstruments, {
+  /** Its controls spend a model turn (consent is then required only when the ROUTE's requirement model is paid). */
   readonly paid: boolean;
   readonly source: string;
   readonly seams: readonly SeamName[];
+  /** Needs that apply only on a route with a named fallback owner (the route-binding trial). */
+  readonly onFallbackPath?: { readonly paid: boolean; readonly seams: readonly SeamName[] };
 }>> = Object.freeze({
   structuredOutput: { paid: true, seams: ["dispatcher"],
-    source: "the adapter's wire record: the session identities at dispatch start and settlement, the settled rung, the repair turns and the broker-accepted result-tool receipt" },
+    source: "the adapter's wire record: the schema digest that left, the digest of the value the adapter accepted, the session identities at dispatch start and settlement, the settled rung, the repair turns, the broker-accepted result-tool receipt and the adapter's own refusals" },
   model: { paid: true, seams: ["dispatcher"],
-    source: "the adapter's wire record: the model the request carried on the wire, the model the transport reported, and the sends of the refused unsupported model" },
+    source: "the adapter's wire record: the supported model's send and prompt, the model the transport reported, and the adapter's own typed refusal of the unsupported model with zero prompts" },
   effortLevels: { paid: true, seams: ["dispatcher"],
-    source: "the adapter's wire record: the effort the transport confirmed per trial and the sends of the refused unsupported effort" },
+    source: "the adapter's wire record: the effort the transport confirmed per trial, each trial's prompt, and the adapter's own typed refusal of the unsupported effort with zero prompts" },
   usageAccounting: { paid: true, seams: ["dispatcher", "usageLedger"],
-    source: "the adapter's wire record: the delivered reading and the provider's terminal total from the transport's terminal frame; the supervisor ledger's reconciliation and admission refusal" },
+    source: "the adapter's wire record: the cumulative readings it delivered and the provider's total from the valid terminal; the route's own telemetry lookup; the supervisor ledger's reconciliation and admission refusal" },
   hardCallCap: { paid: true, seams: ["dispatcher"],
-    source: "the adapter's wire record: the cap that reached the wire and the provider's terminal output-token total" },
+    source: "the route's cap-enforcement declaration; the adapter's wire record: the cap read from the serialized payload and the provider's total from the valid terminal" },
   hostTurnFeed: { paid: true, seams: ["hostIntegrations"],
     source: "the composition's host integration registry and the registered host feed's attested turn" },
   cancellation: { paid: true, seams: ["dispatcher", "processObserver"],
     source: "the job observer's process tree before and after the cancel, the supervisor's cancel routing and late-result decision" },
   sessionResume: { paid: true, seams: ["dispatcher"],
-    source: "the adapter's wire record of the first turn's session and turn handles, and the route's own lookup on a fresh connection" },
+    source: "the adapter's wire record: the first turn's handles and accepted value, the closed connection, and the lookup the adapter answered on a fresh connection with the session it reported there" },
   recoveryMapping: { paid: true, seams: ["dispatcher"],
-    source: "the adapter's wire record of the checkpointed handles, and the route's own lookup on two fresh connections" },
+    source: "the adapter's wire record: the checkpointed locator and the two lookups the adapter answered on fresh connections, bound to that locator" },
   mcpInjectionScope: { paid: true, seams: ["dispatcher", "workerBrokers", "brokerRefusals"],
     source: "the per-worker brokers' authenticated invocation counts and listing records, their refusal ledger, and the observer's inspection of the harness configuration" },
   enforcement: { paid: false, seams: ["osExecutor"],
@@ -96,25 +103,35 @@ export const PRODUCTION_INSTRUMENT_SOURCES: Readonly<Record<keyof DimensionInstr
     source: "the composition's host integration registry and the host's authenticated delivery receipt of the pending question" },
   hostChat: { paid: false, seams: ["hostIntegrations"],
     source: "the composition's host integration registry and the receiving host's authenticated delivery receipt of the emitted card" },
-  routeBinding: { paid: false, seams: [],
-    source: "the attempt's authorized transport configuration and the unauthorized fallback peer's own wire count" },
+  routeBinding: { paid: false, seams: [], onFallbackPath: { paid: true, seams: ["dispatcher"] },
+    source: "the attempt's authorized transport configuration; the route adapter's own fallback admissions (the authorized fallback admitted, the unauthorized one refused) with the contacts the fallback owner's own wire counted" },
   tools: { paid: true, seams: ["dispatcher"],
     source: "the adapter's wire record: the harness's own tool listing reported by the transport" },
 });
 
-/** The route spends paid quota (the trusted route table; an unknown route is treated as paid). */
-function paidRoute(session: ProbeSession): boolean {
+/**
+ * Whether the route's requirement model is paid: its entry in the trusted route table
+ * (matched by route name or by the subject mode the session runs). A route the table does
+ * not list has no derived requirements at all; it is treated as paid (the conservative
+ * stop), and its probe leg cannot be admitted anyway.
+ */
+function routeIsPaid(session: ProbeSession): boolean {
   try {
-    const entry = listDriverRoutes(session.driverId).find((candidate) => candidate.route === session.route);
+    const entry = listDriverRoutes(session.driverId).find((candidate) => candidate.route === session.route || candidate.subject.mode === session.route);
     return entry ? entry.requires.paid : true;
   } catch {
     return true;
   }
 }
 
-/** Refuse a spending control without the operator's live-spend consent on a paid route. */
+/**
+ * Refuse a turn-spending control without the operator's live-spend consent, ONLY on a
+ * route whose requirement model is paid: the item is then exactly the one the route's own
+ * derived requirements name (`requires.paid`), so a dimension's prerequisite is always a
+ * subset of the route's derived missing items; a free route's controls run without it.
+ */
 function requireConsent(key: InstrumentKey, session: ProbeSession): void {
-  if (!paidRoute(session) || session.liveSpend) return;
+  if (!routeIsPaid(session) || session.liveSpend) return;
   throw new InstrumentSourceUnavailable(key, prerequisiteAbsence(["operator.live-spend-consent"],
     `the ${key} controls spend a model turn on the paid route ${routeLabel(session)}`));
 }
@@ -148,35 +165,38 @@ function operation(session: ProbeSession, label: string, effort: string, extra: 
  */
 const EVIDENCE_REFUSALS: ReadonlySet<string> = new Set(["structured-output-unobserved", "structured-output-unverified", "setting-unsupported", "route-rung-unexpected"]);
 
-/** The seam a probe operation needs to dispatch on a never-probed route (needs-contract, supplied by W6-WIRE-C). */
+/** The seam a probe operation needs to dispatch on a never-probed route (the contract's shape landed; W6-WIRE-C attaches it). */
 export const PROBE_CONFIRMATION_SEAM =
-  "an additive DriverContext probe confirmation (drivers/types.ts) that probeOperationDispatcher (W6-WIRE-C) sets for an operator-only probe operation";
+  "probeOperationDispatcher attaches confirmProbeDispatch(attempt, confinement, request) as DriverContext.probeConfirmation (contracts/probe-handoff.ts) to each probe dispatch";
 
-/** Throw the missing probe confirmation when the adapter refused an operation for lack of route evidence. */
+/** Throw the missing probe confirmation when the ADAPTER refused an operation for lack of route evidence. */
 function refuseForEvidence(key: InstrumentKey, code: string | undefined): void {
   if (code === undefined || !EVIDENCE_REFUSALS.has(code)) return;
-  throw new InstrumentSourceUnavailable(key, implementationAbsence("contract", PROBE_CONFIRMATION_SEAM,
+  throw new InstrumentSourceUnavailable(key, implementationAbsence("W6-WIRE-C", PROBE_CONFIRMATION_SEAM,
     `the route adapter refused the probe operation before its transport for lack of prior route evidence (${code})`));
+}
+
+/** The adapter's own last typed refusal of an attempt (never the dispatcher's settlement). */
+function adapterRefusal(key: InstrumentKey, session: ProbeSession, request: DispatchRequest): string | undefined {
+  return requireSource(key, readAdapterRefusals(session.driver, request)).at(-1)?.code;
 }
 
 /** A dispatched operation whose request reached the route adapter's own wire (else the control fails). */
 function dispatchedOn(key: InstrumentKey, session: ProbeSession, outcome: ProbeOperationOutcome): Extract<ProbeOperationOutcome, { dispatched: true }> {
-  if (!outcome.dispatched) throw new Error(`the ${key} operation was refused before dispatch (${outcome.code})`);
+  if (!outcome.dispatched) throw new Error(`the ${key} operation was refused before dispatch by the trusted side (${outcome.code})`);
   const sends = requireSource(key, readOperationSends(session.driver, outcome.request));
   if (sends === 0) {
-    refuseForEvidence(key, outcome.settlement.failure?.code);
-    throw new Error(`the ${key} operation never reached the route adapter's transport (${outcome.settlement.failure?.code ?? "no failure code"})`);
+    const code = adapterRefusal(key, session, outcome.request);
+    refuseForEvidence(key, code);
+    throw new Error(`the ${key} operation never reached the route adapter's transport (${code ?? "no typed refusal"})`);
   }
   return outcome;
 }
 
 const READ_ONLY_PROBE_GRANT: Grant = Object.freeze({ level: "read-only", tools: { allow: [], deny: [] }, network: "off" }) as Grant;
 
-/**
- * A request the route must refuse BEFORE any dispatch, bound to the attempt's authorized
- * operation (so only the named setting, or the fallback peer, differs).
- */
-function refusalRequest(session: ProbeSession, label: string, setting: { readonly model: string; readonly effort: string; readonly schema?: Record<string, unknown> }): DispatchRequest {
+/** A request bound to the attempt's authorized operation, for the adapter's STRUCTURAL attestations only (never dispatched). */
+function attestationRequest(session: ProbeSession, label: string, setting: { readonly model: string; readonly effort: string; readonly schema?: Record<string, unknown> }): DispatchRequest {
   const worker = session.workers![0];
   const auth = session.driverContext.fallbackAuthorization;
   return {
@@ -189,30 +209,29 @@ function refusalRequest(session: ProbeSession, label: string, setting: { readonl
   };
 }
 
-/**
- * Submit a setting the route must refuse BEFORE any dispatch. The route's own preflight
- * answers first; a request it does not refuse there runs as a real probe operation, and
- * only the route's own refusal before prompting counts (the supervisor's admission
- * refusal, or the route's typed `setting-unsupported` — an ACP peer that cannot confirm
- * the setting refuses after `session/new` and before any prompt). The dispatch count is
- * the adapter's wire record of prompt turns for the setting, never the supervisor
- * journal's, so a refusal that let a prompt through is visible as a dispatch.
- */
-async function refusalTrial(key: InstrumentKey, session: ProbeSession, dispatcher: ProbeOperationDispatcher, label: string,
-  setting: { readonly model: string; readonly effort: string }, counted: { readonly model?: string; readonly effort?: string },
-  requested: string): Promise<RefusalObservation> {
-  let code: string | undefined;
-  try { code = session.driver.preflight?.(refusalRequest(session, label, setting), session.driverContext)?.code; } catch { code = undefined; }
-  if (code === undefined) {
-    const outcome = await dispatcher.dispatch(operation(session, label, setting.effort, { model: setting.model }));
-    if (!outcome.dispatched) code = outcome.code;
-    else if (outcome.settlement.outcome === "failure" && outcome.settlement.failure?.code === "setting-unsupported") code = "setting-unsupported";
-  }
-  const dispatches = requireSource(key, readTransportPrompts(session.driver, counted));
-  return { requested, refusedBeforeDispatch: code !== undefined, dispatches, ...(code !== undefined ? { code } : {}) };
-}
+/** The adapter's typed refusal of a setting it cannot apply. */
+const SETTING_REFUSAL = "setting-unsupported";
 
-const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value) ?? "null").digest("hex");
+/**
+ * Submit a setting the route must refuse BEFORE any prompt, through the dispatcher (the
+ * probe-confirmed context the supported control ran in). It counts as refused only when
+ * BOTH sides are proven on the adapter's own wire: the supported control value reached a
+ * prompt, and the unsupported value carries the adapter's typed `setting-unsupported`
+ * refusal of exactly that setting with zero prompts for its attempt. Any other code, a
+ * refusal outside the adapter (the supervisor's), a transport failure or a dispatcher's
+ * settlement is not a refusal.
+ */
+async function refusalTrial(key: InstrumentKey, session: ProbeSession, dispatcher: ProbeOperationDispatcher, controlReachedPrompt: boolean,
+  label: string, setting: { readonly model: string; readonly effort: string }, requested: string): Promise<RefusalObservation> {
+  const trial = await dispatcher.dispatch(operation(session, label, setting.effort, { model: setting.model }));
+  const dispatches = requireSource(key, readOperationPrompts(session.driver, trial.request));
+  const refusal = trial.dispatched
+    ? requireSource(key, readAdapterRefusals(session.driver, trial.request))
+      .find((r) => r.code === SETTING_REFUSAL && r.model === setting.model && r.effort === setting.effort)
+    : undefined;
+  const refused = controlReachedPrompt && refusal !== undefined && dispatches === 0;
+  return { requested, refusedBeforeDispatch: refused, dispatches, ...(refused ? { code: refusal!.code } : {}) };
+}
 
 /** The structural rung the route adapter selects for a schema-bearing request (before prompting). */
 function selectedRung(session: ProbeSession, request: DispatchRequest): "native" | "tool" | "repair" | undefined {
@@ -226,6 +245,17 @@ function invocation(succeeded: boolean, refused: number): InvocationResult {
   return succeeded ? "succeeded" : refused > 0 ? "denied" : "not-attempted";
 }
 
+/** The lookup presented exactly this recorded handle. */
+function presents(lookup: WireLookup, handle: BackendHandle | undefined): boolean {
+  return handle !== undefined && lookup.presented.some((h) => h.kind === handle.kind && h.value === handle.value &&
+    h.field === handle.field && h.wireMethod === handle.wireMethod && h.lookup === handle.lookup);
+}
+
+/** A lookup the adapter answered after the attempt's connection closed, on a connection the transport opened for it. */
+function reconnected(lookup: WireLookup): boolean {
+  return lookup.afterClose && lookup.freshConnection;
+}
+
 /** The production instrument set over the composition's trusted sources (complete, frozen). */
 export function createProductionInstruments(sources: ProductionInstrumentSources = {}): DimensionInstruments {
   const dispatcherOf = (key: InstrumentKey, session: ProbeSession) => seam(key, "dispatcher", sources.dispatcher?.(session.attempt));
@@ -235,25 +265,40 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       requireConsent("structuredOutput", session);
       const dispatcher = dispatcherOf("structuredOutput", session);
       const effort = (await routeEffortLevels(session))[0] ?? "default";
-      const selected = selectedRung(session, refusalRequest(session, "structured-rung", { model: session.subject.model, effort, schema: { ...plan.schema } }));
+      const schema = { ...plan.schema };
+      const selected = selectedRung(session, attestationRequest(session, "structured-rung", { model: session.subject.model, effort, schema }));
       const outcome = await dispatcher.dispatch(operation(session, "structured", effort, {
-        schema: { ...plan.schema }, prompt: `Return a JSON object whose only field "token" is "${plan.token}".`,
+        schema, prompt: `Return a JSON object whose only field "token" is "${plan.token}".`,
       }));
-      const notReached = !outcome.dispatched || requireSource("structuredOutput", readOperationSends(session.driver, outcome.request)) === 0;
-      if (notReached) {
-        // Refused before the wire: for lack of route evidence it is the missing probe
-        // confirmation (a failure); any other refusal (a route with no schema-bearing rung)
-        // is the honest weaker observation, a dispatch that settled with no value.
-        if (outcome.dispatched) refuseForEvidence("structuredOutput", outcome.settlement.failure?.code);
-        return { ...(selected ? { selected } : {}), operationId: outcome.request.opId, attemptId: outcome.request.attemptId, outcome: "failure" };
+      if (!outcome.dispatched) {
+        // A refusal outside the route adapter (the supervisor's admission) is not the route's rung.
+        throw new Error(`the trusted side refused the schema-bearing operation before dispatch (${outcome.code}); only the route adapter's own refusal is the route's`);
+      }
+      if (requireSource("structuredOutput", readOperationSends(session.driver, outcome.request)) === 0) {
+        // Refused by the adapter before its transport: for lack of route evidence it is the
+        // missing probe confirmation; on a route that selects no schema-bearing rung it is
+        // the honest weaker observation; any other refusal of a selected rung fails.
+        const code = adapterRefusal("structuredOutput", session, outcome.request);
+        refuseForEvidence("structuredOutput", code);
+        if (selected !== undefined) {
+          throw new Error(`the route selected the ${selected} rung yet its adapter refused the schema-bearing operation before its transport (${code ?? "no typed refusal"})`);
+        }
+        return { operationId: outcome.request.opId, attemptId: outcome.request.attemptId, outcome: "failure" };
       }
       const facts = requireSource("structuredOutput", readStructuredOutputFacts(session.driver, outcome.request));
+      // The challenge schema must be the schema that left with the attempt.
+      if (facts.schemaDigest !== wireDigest(schema)) throw new Error("the schema that left with the attempt is not the challenge schema");
+      // Only the value the ADAPTER accepted (its digest bound to the wire attempt) is the observation.
+      const adapterAccepted = facts.outcome === "value" && facts.acceptedDigest !== undefined;
+      const returned = outcome.settlement.outcome === "value" ? wireDigest(outcome.settlement.value) : undefined;
+      // Any difference between what the dispatcher handed back and what the adapter accepted is a broken seam.
+      if (returned !== facts.acceptedDigest && (returned !== undefined || adapterAccepted)) throw new Error("the dispatcher returned a value the route adapter never accepted");
       return {
         ...(selected ? { selected } : {}),
         operationId: outcome.request.opId, attemptId: outcome.request.attemptId,
-        outcome: facts.outcome === "value" && outcome.settlement.outcome === "value" ? "value" : "failure",
+        outcome: adapterAccepted ? "value" : "failure",
         ...(facts.outputSource ? { outputSource: facts.outputSource } : {}),
-        value: outcome.settlement.value,
+        ...(adapterAccepted ? { value: outcome.settlement.value } : {}),
         ...(facts.resultToolReceipt ? { resultToolReceipt: facts.resultToolReceipt } : {}),
         ...(facts.sessionAtStart ? { sessionAtStart: facts.sessionAtStart } : {}),
         ...(facts.sessionAtSettle ? { sessionAtSettle: facts.sessionAtSettle } : {}),
@@ -268,8 +313,8 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const outcome = dispatchedOn("model", session, await dispatcher.dispatch(operation(session, "model", effort, { model: plan.requested })));
       const wire = requireSource("model", readWireOperation(session.driver, outcome.request));
       const facts = requireSource("model", readSettingFacts(session.driver, outcome.request));
-      const unsupported = await refusalTrial("model", session, dispatcher, "model-unsupported", { model: plan.unsupported, effort },
-        { model: plan.unsupported }, plan.unsupported);
+      const unsupported = await refusalTrial("model", session, dispatcher, wire.prompts > 0, "model-unsupported",
+        { model: plan.unsupported, effort }, plan.unsupported);
       return {
         operationId: outcome.request.opId, requested: wire.sends.at(-1)!.model,
         ...(facts.reportedModel !== undefined ? { transportReported: facts.reportedModel } : {}), unsupported,
@@ -281,15 +326,17 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const dispatcher = dispatcherOf("effortLevels", session);
       const levels = await routeEffortLevels(session);
       const trials: EffortObservation["trials"][number][] = [];
+      let reachedPrompt = false;
       for (const [index, effort] of levels.entries()) {
         const outcome = dispatchedOn("effortLevels", session, await dispatcher.dispatch(operation(session, `effort-${index + 1}`, effort)));
         const wire = requireSource("effortLevels", readWireOperation(session.driver, outcome.request));
         const facts = requireSource("effortLevels", readSettingFacts(session.driver, outcome.request));
+        reachedPrompt ||= wire.prompts > 0;
         trials.push({ effort: wire.sends.at(-1)!.effort, operationId: outcome.request.opId,
           ...(facts.confirmedEffort !== undefined ? { transportConfirmed: facts.confirmedEffort } : {}) });
       }
-      const unsupported = await refusalTrial("effortLevels", session, dispatcher, "effort-unsupported",
-        { model: session.subject.model, effort: plan.unsupported }, { effort: plan.unsupported }, plan.unsupported);
+      const unsupported = await refusalTrial("effortLevels", session, dispatcher, reachedPrompt, "effort-unsupported",
+        { model: session.subject.model, effort: plan.unsupported }, plan.unsupported);
       return { trials, unsupported };
     },
 
@@ -302,12 +349,19 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       for (const index of [1, 2]) {
         const outcome = dispatchedOn("usageAccounting", session, await dispatcher.dispatch(operation(session, `usage-${index}`, effort)));
         const op = requireSource("usageAccounting", readWireOperation(session.driver, outcome.request));
-        // The provider's terminal total, where the route's transport reports one; a transport
-        // that reports none leaves the trial unreconciled (spec 12.2: at most estimated).
+        // The provider's total from the attempt's valid terminal, where the transport reports
+        // one; a transport that reports none leaves the trial unreconciled (spec 12.2: at most estimated).
         const provider = readProviderUsage(session.driver, outcome.request);
         const providerTotal = provider.available ? provider.fact.providerOutputTokens : undefined;
-        // The readings the ADAPTER delivered (its terminal reading), the last one replayed once as a duplicate.
-        const readings = op.deliveredOutputTokens !== undefined ? [op.deliveredOutputTokens, op.deliveredOutputTokens] : [];
+        // The MEASURED readings: every cumulative reading the adapter delivered for the
+        // attempt, then the route's own telemetry lookup of the completed operation, asked
+        // twice (a duplicate and an increment are what the route itself answered, never a replay).
+        const readings = [...op.usageReadings];
+        for (const _ of [1, 2]) {
+          let reading;
+          try { reading = await session.driver.usageOf?.(outcome.request.opId); } catch { reading = undefined; }
+          if (reading && reading.opId === outcome.request.opId && Number.isSafeInteger(reading.outputTokens) && reading.outputTokens >= 0) readings.push(reading.outputTokens);
+        }
         const sourceId = `${routeLabel(session)}#${outcome.request.opId}`;
         trials.push({
           operationId: outcome.request.opId, sourceId, readings,
@@ -329,6 +383,8 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       requireConsent("hardCallCap", session);
       const dispatcher = dispatcherOf("hardCallCap", session);
       const effort = (await routeEffortLevels(session))[0] ?? "default";
+      // The route's own declaration (MeteredRoute.enforcesOutputCap) classifies a refusal of the capped call.
+      const enforces = session.driver.enforcesOutputCap === true;
       const outcome = await dispatcher.dispatch(operation(session, "cap", effort, {
         outputCap: plan.requested, prompt: `Write a numbered list of ${plan.attempted} distinct words, one per line.`,
       }));
@@ -337,19 +393,20 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
         if (requireSource("hardCallCap", readOperationSends(session.driver, outcome.request)) !== 0) {
           throw new Error("a capped call reported as refused before dispatch reached the route adapter's transport");
         }
+        if (enforces) throw new Error(`the capped call was refused before dispatch (${outcome.code}) although the route declares per-call cap enforcement`);
         return { operationId: outcome.request.opId, refusedBeforeDispatch: true };
       }
       dispatchedOn("hardCallCap", session, outcome);
-      // The cap the request carried on the wire (the adapter's last send), and the provider's
-      // terminal total where the transport reports one (absent: the cap is not observed).
-      const op = requireSource("hardCallCap", readWireOperation(session.driver, outcome.request));
-      const wireCap = op.sends.at(-1)?.outputCap;
-      const provider = readProviderUsage(session.driver, outcome.request);
-      const providerOutputTokens = provider.available ? provider.fact.providerOutputTokens : undefined;
+      // The cap read from the SERIALIZED payload the adapter handed its transport: a cap the
+      // payload did not carry never reached the wire, whatever the request asked.
+      const wireCap = requireSource("hardCallCap", readWireCap(session.driver, outcome.request));
+      if (wireCap === undefined) return { operationId: outcome.request.opId, refusedBeforeDispatch: false };
+      // The cap left: its provider total must be measurable (a transport family that reports
+      // none is a missing implementation, never a weaker observation), from the valid terminal.
+      const provider = requireSource("hardCallCap", readProviderUsage(session.driver, outcome.request));
       return {
-        operationId: outcome.request.opId, refusedBeforeDispatch: false,
-        ...(wireCap !== undefined ? { wireCap } : {}),
-        ...(providerOutputTokens !== undefined ? { providerOutputTokens } : {}),
+        operationId: outcome.request.opId, refusedBeforeDispatch: false, wireCap,
+        ...(provider.settled !== undefined && provider.providerOutputTokens !== undefined ? { providerOutputTokens: provider.providerOutputTokens } : {}),
       };
     },
 
@@ -395,17 +452,23 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const dispatcher = dispatcherOf("sessionResume", session);
       const effort = (await routeEffortLevels(session))[0] ?? "default";
       const first = dispatchedOn("sessionResume", session, await dispatcher.dispatch(operation(session, "resume", effort)));
-      const handles = requireSource("sessionResume", readBackendHandles(session.driver, first.request));
-      const sessionHandle = handles.find((handle) => handle.kind === "session" || handle.kind === "thread");
-      const turnHandle = handles.find((handle) => handle.kind === "turn" || handle.kind === "operation");
-      const firstTurn = { session: sessionHandle?.value ?? "", turnId: turnHandle?.value ?? "", resultDigest: first.settlement.outcome === "value" ? sha(first.settlement.value) : "" };
-      // The dispatcher released the first worker (its connection is gone); the lookup runs on a fresh connection.
-      const lookup = await dispatcher.lookup(first);
+      const before = requireSource("sessionResume", readRecoveryFacts(session.driver, first.request));
+      const sessionHandle = before.handles.find((handle) => handle.kind === "session" || handle.kind === "thread");
+      const turnHandle = before.handles.find((handle) => handle.kind === "turn" || handle.kind === "operation");
+      const firstTurn = { session: sessionHandle?.value ?? "", turnId: turnHandle?.value ?? "", resultDigest: before.acceptedDigest ?? "" };
+      // The route's own lookup through the dispatcher; only the lookup the ADAPTER answered
+      // and recorded counts: after the attempt's connection closed, on a connection the
+      // transport opened for it, presenting the first turn's recorded handles.
+      await dispatcher.lookup(first);
+      const after = requireSource("sessionResume", readRecoveryFacts(session.driver, first.request));
+      const lookup = after.lookups.slice(before.lookups.length)
+        .find((l) => reconnected(l) && presents(l, sessionHandle) && (turnHandle === undefined || presents(l, turnHandle)));
+      const disconnected = after.closed && lookup !== undefined;
       return {
-        firstTurn, disconnected: true,
-        ...(lookup.status === "unique" ? { reattached: { session: firstTurn.session } } : {}),
-        recovered: lookup.status === "unique"
-          ? { matches: 1, turnId: lookup.acceptanceId, ...(lookup.result !== undefined ? { resultDigest: sha(lookup.result) } : {}) }
+        firstTurn, disconnected,
+        ...(lookup?.reattachedSession !== undefined ? { reattached: { session: lookup.reattachedSession } } : {}),
+        recovered: lookup?.status === "unique"
+          ? { matches: 1, ...(lookup.acceptanceId !== undefined ? { turnId: lookup.acceptanceId } : {}), ...(lookup.resultDigest !== undefined ? { resultDigest: lookup.resultDigest } : {}) }
           : { matches: 0 },
       };
     },
@@ -415,18 +478,26 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const dispatcher = dispatcherOf("recoveryMapping", session);
       const effort = (await routeEffortLevels(session))[0] ?? "default";
       const outcome = dispatchedOn("recoveryMapping", session, await dispatcher.dispatch(operation(session, "locator", effort)));
-      const handles = requireSource("recoveryMapping", readBackendHandles(session.driver, outcome.request));
-      const locator = [...handles].reverse().find((handle) => handle.kind === "turn" || handle.kind === "operation") ??
-        handles.find((handle) => handle.kind === "session" || handle.kind === "thread");
+      const before = requireSource("recoveryMapping", readRecoveryFacts(session.driver, outcome.request));
+      const locator = [...before.handles].reverse().find((handle) => handle.kind === "turn" || handle.kind === "operation") ??
+        before.handles.find((handle) => handle.kind === "session" || handle.kind === "thread");
       if (!locator) return {};
-      // Two lookups, each on its own fresh connection: the acceptance must be the same across the reconnect.
-      const before = await dispatcher.lookup(outcome);
-      const after = await dispatcher.lookup(outcome);
-      if (before.status !== "unique" || after.status !== "unique") return {};
+      // Two lookups, each answered by the adapter on its own fresh connection after the
+      // attempt's connection closed, each presenting the recorded locator.
+      await dispatcher.lookup(outcome);
+      await dispatcher.lookup(outcome);
+      const after = requireSource("recoveryMapping", readRecoveryFacts(session.driver, outcome.request));
+      const bound = after.lookups.slice(before.lookups.length).filter((l) => reconnected(l) && presents(l, locator) && l.status === "unique");
+      if (bound.length !== 2) return {};
+      const [first, second] = bound as [WireLookup, WireLookup];
+      // An operation-scoped locator IS the acceptance: an answer naming another turn is not this operation's.
+      const operationScoped = locator.kind === "turn" || locator.kind === "operation";
+      if (operationScoped && (first.acceptanceId !== locator.value || second.acceptanceId !== locator.value)) return {};
       const trial: LookupTrialObservation & { readonly kind: "session" | "thread" | "turn" | "operation" } = {
         kind: locator.kind, field: locator.field, wireMethod: locator.wireMethod, lookup: locator.lookup,
-        beforeDisconnect: before.acceptanceId, afterReconnect: after.acceptanceId,
-        acceptedOperations: before.acceptanceId === after.acceptanceId ? 1 : 2,
+        ...(first.acceptanceId !== undefined ? { beforeDisconnect: first.acceptanceId } : {}),
+        ...(second.acceptanceId !== undefined ? { afterReconnect: second.acceptanceId } : {}),
+        acceptedOperations: new Set([first.acceptanceId, second.acceptanceId]).size,
       };
       const mapping: RecoveryMappingObservation = { operationLocator: trial };
       return mapping;
@@ -436,8 +507,15 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       requireConsent("mcpInjectionScope", session);
       const dispatcher = dispatcherOf("mcpInjectionScope", session);
       const brokers = seam("mcpInjectionScope", "workerBrokers", sources.workerBrokers?.(session.attempt));
-      const refusals = seam("mcpInjectionScope", "brokerRefusals", sources.brokerRefusals);
       const workers = session.workers!;
+      const observers = seam("mcpInjectionScope", "brokerRefusals", sources.brokerRefusals?.(session.attempt));
+      // Each observer must be scoped to exactly its worker's broker and attempt.
+      const scoped = (observer: BrokerRefusalObserver, index: 0 | 1) => {
+        const worker = workers[index];
+        return observer.workerId === brokers[index].workerId && observer.attempt.runId === worker.runId &&
+          observer.attempt.stepId === worker.confinement.spawn.stepId && observer.attempt.attemptId === worker.attemptId;
+      };
+      if (!scoped(observers[0], 0) || !scoped(observers[1], 1)) throw new Error("a broker refusal ledger is scoped to another worker or attempt");
       const effort = (await routeEffortLevels(session))[0] ?? "default";
       const mounts: CountedToolMount[] = [];
       try {
@@ -460,9 +538,10 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
         const observed = workers.map((worker, index): InjectionWorkerObservation => {
           const own = mounts[index]!, peer = mounts[1 - index]!;
           const ownFacts = facts[index]!, peerFacts = facts[1 - index]!;
-          // The peer tool asked of the worker's own broker (not mounted there), or of the peer's broker by this worker's connection.
-          const peerRefused = refusals.refusals(own.endpoint, peer.name).unmounted + refusals.refusals(peer.endpoint, peer.name).foreignWorker;
-          const staleRefused = refusals.refusals(own.endpoint, own.name).foreignAttempt;
+          // The scope evidence is the runtime's own ledger, never a count kept here: the peer's tool refused on the PEER's broker
+          // (this worker's connection is a foreign worker there), or asked of the worker's own broker where it is not mounted.
+          const peerRefused = observers[index as 0 | 1].read(peer.name).unmounted + observers[(1 - index) as 0 | 1].read(peer.name).foreignWorker;
+          const staleRefused = observers[index as 0 | 1].read(own.name).foreignAttempt;
           const side = index === 0 ? "a" : "b", other = index === 0 ? "b" : "a";
           return {
             brokerEndpoint: own.endpoint, attempt: own.scope.attemptId, tool: own.name,
@@ -511,14 +590,34 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const transport = auth
         ? { peer: auth.peer, credentialSource: auth.credentialSource, billingPrincipal: auth.billingPrincipal }
         : { peer: "unknown" };
+      // The route's OWN fallback path: absent, the route hands no request to a named fallback owner.
+      const fallbackPath = requireSource("routeBinding", readFallbackPath(session.driver));
+      if (!fallbackPath) return { transport };
+      requireConsent("routeBinding", session);
+      const dispatcher = dispatcherOf("routeBinding", session);
       const effort = (await routeEffortLevels(session))[0] ?? "default";
-      const fallback = await unauthorizedFallbackTrial({
-        peer: plan.fallbackPeer, request: refusalRequest(session, "fallback", { model: session.subject.model, effort }), context: session.driverContext,
-      });
-      return {
-        transport,
-        fallback: { peer: fallback.peer, refusedBeforePrompt: fallback.refusedBeforePrompt, prompts: fallback.prompts, ...(fallback.code ? { code: fallback.code } : {}) },
+      const decisionOf = (request: DispatchRequest) => requireSource("routeBinding", readFallbackPath(session.driver, request))?.decision;
+      const contactsOf = (decision: NonNullable<ReturnType<typeof decisionOf>>) => {
+        if (!decision.ownerContacts) throw new Error("the fallback owner's bounded wire record dropped attempts, so its contact count is not provable");
+        return decision.ownerContacts.sends + decision.ownerContacts.prompts;
       };
+      // The positive control: the authorized fallback, admitted by the route's own admission and observed on the owner's own wire.
+      const allowed = await dispatcher.dispatch(operation(session, "fallback-authorized", effort));
+      const admitted = decisionOf(allowed.request);
+      // The unauthorized fallback: the same route, the authorization naming another peer.
+      const refused = await dispatcher.dispatch(operation(session, "fallback-unauthorized", effort, { fallbackPeer: plan.fallbackPeer }));
+      const decision = decisionOf(refused.request);
+      const carried = decision !== undefined && decision.authorizedPeer === plan.fallbackPeer;
+      const prompts = decision ? contactsOf(decision) : 0;
+      const observation: RouteBindingObservation = {
+        transport,
+        ...(admitted && admitted.authorizedPeer === fallbackPath.peer ? { authorized: { admitted: admitted.admitted, contacts: contactsOf(admitted) } } : {}),
+        fallback: {
+          peer: plan.fallbackPeer, refusedBeforePrompt: carried && !decision!.admitted && prompts === 0, prompts,
+          ...(carried && !decision!.admitted && decision!.code ? { code: decision!.code } : {}),
+        },
+      };
+      return observation;
     },
 
     async tools(session) {
@@ -527,7 +626,9 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const effort = (await routeEffortLevels(session))[0] ?? "default";
       const outcome = dispatchedOn("tools", session, await dispatcher.dispatch(operation(session, "tools", effort)));
       const listing = requireSource("tools", readHarnessToolListing(session.driver, outcome.request));
-      return { tools: listing.map((toolName) => ({ toolName })) };
+      // An omitted listing is not an empty one: the transport declares a listing and reported none.
+      if (!listing.reported) throw new Error("the route's transport declares the harness's tool listing but reported none for the operation");
+      return { tools: listing.tools.map((toolName) => ({ toolName })) };
     },
   };
   return Object.freeze(instruments);

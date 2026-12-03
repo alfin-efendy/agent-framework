@@ -24,6 +24,7 @@ import type { AuthorizedOpenCodeSession } from "../src/drivers/named-route.ts";
 import type { OperationLookup } from "../src/contracts/backend-handle.ts";
 import { NamedRouteOperations } from "../src/drivers/named-route.ts";
 import { routeContext } from "./support/route-evidence.ts";
+import { readAdapterRefusals, readOperationSends, readWireOperation } from "../src/instruments/wire.ts";
 import { createRedactor } from "@afw/compaction";
 import { describe, expect, test } from "bun:test";
 import { readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
@@ -505,33 +506,34 @@ describe("named route delivery", () => {
   test("HTTP binds the authenticated session, provider/model and variant on the actual request", async () => {
     const req = dispatchRequest({ model: "provider/demo", effort: "high" });
     const bodies: unknown[] = [];
-    const server = Bun.serve({
-      hostname: "127.0.0.1", port: 0,
-      async fetch(request) {
-        const path = new URL(request.url).pathname;
-        const body = await request.json() as { model?: { providerID?: string; modelID?: string }; variant?: string; parts?: { text?: string }[] };
-        bodies.push([path, request.method, body]);
-        if (path !== "/session/original/message" || request.method !== "POST" ||
-            body.model?.providerID !== "provider" || body.model?.modelID !== "demo" || body.variant !== "high" ||
-            body.parts?.[0]?.text !== "do it") return new Response(null, { status: 422 });
-        return Response.json({ info: { id: "message", sessionID: "original", role: "assistant",
-          modelID: body.model.modelID, providerID: body.model.providerID, variant: body.variant, finish: "stop" },
-          parts: [{ type: "tool", tool: "edit", state: { status: "completed", input: { filePath: "notes.txt" } } }, { type: "text", text: "done" }] });
-      },
+    // The authorized session's peer: it answers the exact Request the route's `request` seam
+    // delivered. The route never owns the HTTP connection (`AuthorizedOpenCodeSession.request`
+    // is the seam), so the peer is called in process with a real `Request` built from the
+    // seam's path and init — a loopback listener added only a host dependency: a port-0 bind
+    // that fails for ANY reason (a busy or exhausted dynamic range under a heavy parallel
+    // run) is reported by Bun as "EADDRINUSE: Is port 0 in use?".
+    const peer = async (request: Request): Promise<Response> => {
+      const path = new URL(request.url).pathname;
+      const body = await request.json() as { model?: { providerID?: string; modelID?: string }; variant?: string; parts?: { text?: string }[] };
+      bodies.push([path, request.method, body]);
+      if (path !== "/session/original/message" || request.method !== "POST" || request.headers.get("content-type") !== "application/json" ||
+          body.model?.providerID !== "provider" || body.model?.modelID !== "demo" || body.variant !== "high" ||
+          body.parts?.[0]?.text !== "do it") return new Response(null, { status: 422 });
+      return Response.json({ info: { id: "message", sessionID: "original", role: "assistant",
+        modelID: body.model.modelID, providerID: body.model.providerID, variant: body.variant, finish: "stop" },
+        parts: [{ type: "tool", tool: "edit", state: { status: "completed", input: { filePath: "notes.txt" } } }, { type: "text", text: "done" }] });
+    };
+    const driver = new HttpPeerDriver({ sessionId: "original",
+      binding: { runId: req.runId, opId: req.opId, attemptId: req.attemptId }, grant: req.grant,
+      request: (path, options) => peer(new Request(new URL(path, "http://opencode-session.invalid/").href, options)),
     });
-    try {
-      const driver = new HttpPeerDriver({ sessionId: "original",
-        binding: { runId: req.runId, opId: req.opId, attemptId: req.attemptId }, grant: req.grant,
-        request: (path, options) => fetch(new URL(path, server.url), options),
-      });
-      const ctx = routeContext(driver.id, "opencode-http", "tool", req.model, req.effort);
-      const settled = await driver.dispatch(req, ctx);
-      expect(settled.value).toBe("done");
-      expect(settled.reportedChanges).toEqual(["notes.txt"]);
-      expect(settled.sideEffect).toBe("pending");
-      expect((await driver.dispatch({ ...req, attemptId: "different" }, ctx)).outcome).toBe("failure");
-      expect(bodies).toHaveLength(1);
-    } finally { await server.stop(true); }
+    const ctx = routeContext(driver.id, "opencode-http", "tool", req.model, req.effort);
+    const settled = await driver.dispatch(req, ctx);
+    expect(settled.value).toBe("done");
+    expect(settled.reportedChanges).toEqual(["notes.txt"]);
+    expect(settled.sideEffect).toBe("pending");
+    expect((await driver.dispatch({ ...req, attemptId: "different" }, ctx)).outcome).toBe("failure");
+    expect(bodies).toHaveLength(1);
   });
 });
 
@@ -582,9 +584,16 @@ test("an HTTP tool mount missing authenticated discovery cannot send the provide
   };
   const transport = new RecordingAcpTransport();
   const ctx = acpContext(transport, req, "tool", "opencode", "opencode-http");
-  const result = await new HttpPeerDriver(httpSession).dispatch(req, ctx);
+  const driver = new HttpPeerDriver(httpSession);
+  const result = await driver.dispatch(req, ctx);
   expect(result.failure?.code).toBe("result-tool-absent");
   expect(requests).toBe(0);
+  // The adapter's wire matches the HTTP contacts: no message request, no send (the send is the first message itself).
+  const sends = readOperationSends(driver, req);
+  expect(sends.available && sends.fact).toBe(0);
+  expect(readWireOperation(driver, req).available).toBe(false);
+  const refusals = readAdapterRefusals(driver, req);
+  expect(refusals.available ? refusals.fact.map((r) => r.code) : undefined).toEqual([]);
 });
 
 test("shipping HTTP refuses a scoped requester without an established worker", async () => {

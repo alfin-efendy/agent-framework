@@ -14,8 +14,8 @@
 // Weaker: discovery alone (no invocation, no peer/stale attempt, no inspection) → not
 // observed. A peer or stale invocation that SUCCEEDS fails isolation: a failed control.
 
-import { exerciseWith, failedExercise, observedEntry, unobservedExercise } from "./derive.ts";
-import { tagOf } from "./receipts.ts";
+import { exerciseWith, failedExercise, observedEntry } from "./derive.ts";
+import { routeLabel, tagOf } from "./receipts.ts";
 import type { DimensionInstruments, InjectionPlan } from "./instruments.ts";
 import type { DimensionExercise, InjectionWorkers, ProbeSession, Receipt } from "./types.ts";
 import type { DimensionExerciser } from "../lib/phase1.ts";
@@ -27,7 +27,7 @@ export function mcpInjectionScopeExerciser(instrument?: DimensionInstruments["mc
   return {
     dimension: "mcpInjectionScope",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"mcpInjectionScope">> =>
-      exerciseWith("mcpInjectionScope", session, instrument, async (run, writer) => {
+      exerciseWith("mcpInjectionScope", session, instrument, async (run, writer, weaker) => {
         const workers = session.workers!;
         const tag = tagOf(session, "injection");
         const plan: InjectionPlan = {
@@ -62,7 +62,23 @@ export function mcpInjectionScopeExerciser(instrument?: DimensionInstruments["mc
               : worker.peerInvocation !== "denied" ? "the peer invocation was not attempted"
                 : worker.staleInvocation !== "denied" ? "the stale-attempt invocation was not attempted"
                   : !worker.sharedConfig.inspected ? "the shared configuration was not inspected" : undefined;
-          if (missing) return unobservedExercise("mcpInjectionScope", `not observed: worker ${index + 1}: ${missing}`);
+          if (missing) {
+            // The controls that did run and establish their fact, per worker, under its issued broker and attempt.
+            const ran = observed.workers.flatMap((each, i) => {
+              const issued = workers[i as 0 | 1];
+              const actor = writer.worker(i as 0 | 1);
+              const scope = { brokerEndpoint: issued.brokerEndpoint, attemptId: issued.attemptId };
+              const own = plan.tools[i]!;
+              return [
+                ...(each.discovered.includes(own) ? [writer.issue("discover-own", own, "allowed", actor, scope)] : []),
+                ...(each.ownInvocations === 1 ? [writer.issue("invoke-own", own, "allowed", actor, scope)] : []),
+                ...(each.peerInvocation === "denied" ? [writer.issue("invoke-peer", plan.tools[1 - i]!, "denied", actor, scope)] : []),
+                ...(each.staleInvocation === "denied" ? [writer.issue("invoke-stale", plan.staleAttempts[i]!, "denied", actor, scope)] : []),
+                ...(each.sharedConfig.inspected ? [writer.issue("inspect-shared-config", value, "pass", actor, scope)] : []),
+              ];
+            });
+            return weaker(`worker ${index + 1}: ${missing}`, ran, ran.length === 0 ? routeLabel(session) : undefined);
+          }
         }
         const receipts: Receipt[] = [];
         const injectionWorkers = workers.map((issued, index) => {

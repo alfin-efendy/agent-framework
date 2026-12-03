@@ -24,16 +24,26 @@ export {
   readTransportDispatches,
   readTransportPrompts,
   readOperationSends,
+  readOperationPrompts,
+  readAdapterRefusals,
   readWireContacts,
   readStructuredOutputFacts,
   readSettingFacts,
   readProviderUsage,
+  readWireCap,
   readHarnessToolListing,
   readBackendHandles,
+  readRecoveryFacts,
+  readFallbackPath,
 } from "./wire.ts";
-export type { WireBinding, StructuredOutputFacts, SettingFacts, ProviderUsageFacts } from "./wire.ts";
-export { wireLogOf, WIRE_LOG_CAPACITY } from "../drivers/wire-record.ts";
-export type { WireLogView, WireOperation, WireSend, WireCapabilities, WireConfirmation, WireToolListing } from "../drivers/wire-record.ts";
+export type {
+  WireBinding, StructuredOutputFacts, SettingFacts, ProviderUsageFacts, HarnessToolListing, RecoveryFacts, FallbackPath,
+} from "./wire.ts";
+export { wireLogOf, wireDigest, WIRE_LOG_CAPACITY } from "../drivers/wire-record.ts";
+export type {
+  WireLogView, WireOperation, WireSend, WireCapabilities, WireConfirmation, WireToolListing, WireRefusal, WireLookup, WireFallbackDecision,
+  WireDelivered, TransportLookupResult,
+} from "../drivers/wire-record.ts";
 
 export { mountCountedTool, readBrokerToolFacts } from "./broker.ts";
 export type { CountedToolMount, BrokerToolFacts } from "./broker.ts";
@@ -47,11 +57,8 @@ export type {
   HostTurnFeedFacts, HostFeedFact, HostInteractionFacts, HostChatFacts,
 } from "./host.ts";
 
-export { UnconfiguredPeerWire, unauthorizedFallbackTrial } from "./fallback.ts";
-export type { FallbackTrialFacts } from "./fallback.ts";
-
 export { SEAM_OWNERS } from "./seams.ts";
 export type {
   SeamName, ProbeOperation, ProbeOperationOutcome, ProbeHeldOperation, ProbeOperationDispatcher, OperationProcessObserver,
-  PermissionTrial, EnforcementPermissionKey, OsExecutorProbe, ProbeWorkerBrokers, BrokerRefusalLedger, UsageLedgerProbe,
+  PermissionTrial, EnforcementPermissionKey, OsExecutorProbe, ProbeWorkerBrokers, ProbeBrokerRefusals, UsageLedgerProbe,
 } from "./seams.ts";

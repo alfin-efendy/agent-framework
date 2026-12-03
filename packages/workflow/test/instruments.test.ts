@@ -9,6 +9,8 @@
 //   (a) the honest value is read from the runtime's own record;
 //   (b) a self-reported, settlement-claimed or caller-supplied value cannot substitute;
 //   (c) an absent source yields the exact missing prerequisite or missing implementation.
+// A scripted transport records a send only where it calls `NativeHooks.delivered` (the
+// serialization boundary), as the shipped transports do after each write.
 
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -20,17 +22,21 @@ import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
 import { AcpGenericDriver } from "../src/drivers/acp-generic.ts";
 import { PiRpcDriver } from "../src/drivers/pi-rpc.ts";
 import { FakeDriver } from "../src/drivers/fake.ts";
-import { openWireLog, wireLogOf, WIRE_LOG_CAPACITY } from "../src/drivers/wire-record.ts";
+import { OpenCodeDriver } from "../src/drivers/opencode.ts";
+import { HermesDriver } from "../src/drivers/hermes.ts";
+import { claimWireAuthority, openWireLog, wireLogOf, wireDigest, WIRE_LOG_CAPACITY } from "../src/drivers/wire-record.ts";
 import { WorkerBroker, type BrokerAuthority } from "../src/contracts/broker.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import type { DispatchRequest, DriverContext } from "../src/drivers/types.ts";
-import type { ToolProcessTransport, WorkerToolConnection } from "../src/drivers/tool-process.ts";
+import type { NativeHooks, NativeReply } from "../src/drivers/native-driver.ts";
+import { ToolProcessOperations, type ToolProcessTransport, type WorkerToolConnection } from "../src/drivers/tool-process.ts";
+import { dispatchRung, verifiedSettings } from "../src/drivers/dispatch-policy.ts";
 import {
   HostIntegrationRegistry, InstrumentSourceUnavailable, INSTRUMENT_KEYS, implementationAbsence, inspectHarnessConfiguration,
-  isInstrumentSourceUnavailable, mountCountedTool, prerequisiteAbsence, readBackendHandles, readBrokerToolFacts, readHarnessToolListing,
-  readHostChannel, readOperationSends, readProviderUsage, readSettingFacts, readStructuredOutputFacts, readTransportDispatches,
-  readTransportPrompts, readWireContacts, readWireLog, readWireOperation, requireSeam, requireSource, sourceAbsent, sourceFact, unauthorizedFallbackTrial,
-  UnconfiguredPeerWire,
+  isInstrumentSourceUnavailable, mountCountedTool, prerequisiteAbsence, readAdapterRefusals, readBackendHandles, readBrokerToolFacts, readFallbackPath,
+  readHarnessToolListing, readHostChannel, readOperationPrompts, readOperationSends, readProviderUsage, readSettingFacts, readStructuredOutputFacts,
+  readTransportDispatches, readTransportPrompts, readWireCap, readWireContacts, readWireLog, readWireOperation, requireSeam, requireSource, sourceAbsent,
+  sourceFact,
 } from "../src/instruments/index.ts";
 import * as barrel from "../src/index.ts";
 import { RecordingClaudeTransport, RecordingCodexTransport } from "./support/native.ts";
@@ -60,8 +66,27 @@ function claudeTurn(opts: { session?: string; tools?: unknown; usage?: unknown; 
   return frames.map((frame) => JSON.stringify(frame)).join("\n");
 }
 
-function claude(stdout: (req: DispatchRequest) => string) {
-  const transport = new RecordingClaudeTransport({ reply: (req) => ({ code: 0, stdout: stdout(req) }) });
+/** A scripted native transport that reports each write where the shipped transports do (after it), optionally serializing a cap. */
+function delivering<T extends { run(args: readonly string[], req: DispatchRequest, hooks?: NativeHooks): Promise<NativeReply> }>(transport: T,
+  options: { readonly carriesCap?: boolean } = {}): T & { serializedOutputCap(payload: unknown): number | undefined } {
+  const run = transport.run.bind(transport);
+  return Object.assign(transport, {
+    async run(args: readonly string[], req: DispatchRequest, hooks?: NativeHooks): Promise<NativeReply> {
+      const written = options.carriesCap && req.outputCap !== undefined ? [...args, "--max-output-tokens", String(req.outputCap)] : [...args];
+      const reply = await run(args, req, hooks);
+      hooks?.delivered?.([written, req.prompt]);
+      return reply;
+    },
+    serializedOutputCap(payload: unknown): number | undefined {
+      const args = Array.isArray(payload) && Array.isArray(payload[0]) ? payload[0] as unknown[] : [];
+      const at = args.indexOf("--max-output-tokens");
+      return at >= 0 ? Number(args[at + 1]) : undefined;
+    },
+  });
+}
+
+function claude(stdout: (req: DispatchRequest) => string, options: { readonly carriesCap?: boolean } = {}) {
+  const transport = delivering(new RecordingClaudeTransport({ reply: (req) => ({ code: 0, stdout: stdout(req) }) }), options);
   return { driver: new ClaudeCliDriver(transport), transport };
 }
 
@@ -112,7 +137,8 @@ describe("the fail-closed absence vocabulary", () => {
     const exported = barrel as Record<string, unknown>;
     for (const name of ["readTransportDispatches", "readOperationSends", "readStructuredOutputFacts", "readSettingFacts", "readProviderUsage",
       "readHarnessToolListing", "readBackendHandles", "mountCountedTool", "readBrokerToolFacts", "inspectHarnessConfiguration", "readHostChannel",
-      "HostIntegrationRegistry", "UnconfiguredPeerWire", "unauthorizedFallbackTrial", "InstrumentSourceUnavailable", "isInstrumentSourceUnavailable", "wireLogOf"]) {
+      "HostIntegrationRegistry", "InstrumentSourceUnavailable", "isInstrumentSourceUnavailable", "wireLogOf", "wireDigest", "readOperationPrompts",
+    "readAdapterRefusals", "readWireCap", "readRecoveryFacts", "readFallbackPath"]) {
       expect({ name, type: typeof exported[name] }).toEqual({ name, type: "function" });
     }
     expect(Object.keys(exported.SEAM_OWNERS as object).sort()).toEqual(
@@ -133,15 +159,67 @@ describe("the native adapter's wire record (Claude Code, Codex)", () => {
     expect(op.sessionAtStart).toBe("claude-session-1");
     expect(op.sessionAtSettle).toBe("claude-session-1");
     expect(requireSource("model", readSettingFacts(driver, req))).toEqual({ reportedModel: MODEL, confirmedModel: MODEL });
-    expect(requireSource("usageAccounting", readProviderUsage(driver, req))).toEqual({ providerOutputTokens: 42 });
-    expect(requireSource("tools", readHarnessToolListing(driver, req))).toEqual(["Read", "Edit"]);
+    expect(requireSource("usageAccounting", readProviderUsage(driver, req))).toEqual({ providerOutputTokens: 42, deliveredReadings: [], settled: "value" });
+    expect(requireSource("tools", readHarnessToolListing(driver, req))).toEqual({ reported: true, tools: ["Read", "Edit"] });
     expect(requireSource("sessionResume", readBackendHandles(driver, req)).map((h) => h.kind)).toEqual(["session"]);
     expect(requireSource("model", readTransportDispatches(driver, { model: MODEL }))).toBe(1);
-    // The cap a request carries is what the wire recorded for it.
+    expect(requireSource("model", readOperationPrompts(driver, req))).toBe(1);
+    expect(requireSource("model", readTransportPrompts(driver, { model: MODEL }))).toBe(1);
+  });
+
+  test("(b) the cap is read from the SERIALIZED payload: a request's cap the transport never wrote is no cap, one it wrote is", async () => {
     const capped = request({ opId: "op-cap", attemptId: "op-cap-a1", outputCap: 64 });
-    await driver.dispatch(capped, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
-    expect(requireSource("hardCallCap", readProviderUsage(driver, capped)).wireCap).toBe(64);
-    expect(requireSource("model", readTransportPrompts(driver, { model: MODEL }))).toBe(2);
+    const uncapped = claude(() => claudeTurn({ usage: { output_tokens: 31 } }));
+    await uncapped.driver.dispatch(capped, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
+    expect(requireSource("hardCallCap", readWireCap(uncapped.driver, capped))).toBeUndefined();
+    expect(requireSource("hardCallCap", readProviderUsage(uncapped.driver, capped))).toEqual({ providerOutputTokens: 31, deliveredReadings: [], settled: "value" });
+    const carried = claude(() => claudeTurn({ usage: { output_tokens: 31 } }), { carriesCap: true });
+    await carried.driver.dispatch(capped, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
+    expect(requireSource("hardCallCap", readWireCap(carried.driver, capped))).toBe(64);
+    // A terminal the adapter refused to settle on (a second result frame) records no provider total.
+    const twice = claude((req) => claudeTurn({ usage: { output_tokens: 31 } }) + "\n" + JSON.stringify({ type: "result", subtype: "success", session_id: "claude-session-1", result: "again", usage: { output_tokens: 31 } }));
+    const invalid = request({ opId: "op-invalid", attemptId: "op-invalid-a1" });
+    expect((await twice.driver.dispatch(invalid, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT))).outcome).toBe("failure");
+    expect(requireSource("hardCallCap", readProviderUsage(twice.driver, invalid)).providerOutputTokens).toBeUndefined();
+  });
+
+  test("(b) sends and prompts are recorded at the serialization boundary: a transport that wrote nothing leaves no send, whatever it returned", async () => {
+    // The transport answers a terminal but never reports a write (as if nothing left): the adapter records no contact.
+    const silent = new ClaudeCliDriver(new RecordingClaudeTransport({ reply: () => ({ code: 0, stdout: claudeTurn() }) }));
+    const req = request();
+    await silent.dispatch(req, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
+    expect(requireSource("model", readOperationSends(silent, req))).toBe(0);
+    expect(requireSource("model", readOperationPrompts(silent, req))).toBe(0);
+  });
+
+  test("(b) on the Codex app-server route a setting the thread refuses records the thread's send, the adapter's typed refusal and ZERO prompts — matching the frames written", async () => {
+    const written: string[] = [];
+    const transport = {
+      mode: "app-server" as const, launch: "scripted" as const,
+      async run(): Promise<never> { throw new Error("threads only"); },
+      async withThread(_args: readonly string[], req: DispatchRequest, hooks: NativeHooks,
+        use: (settings: { model: unknown; effort: unknown }, send: () => Promise<NativeReply>) => Promise<NativeReply>): Promise<NativeReply> {
+        const write = (method: string) => { written.push(method); hooks.delivered?.([{ method, params: { model: req.model } }, method]); };
+        write("thread/start");
+        hooks.onFrame({ type: "thread.started", thread_id: "thread-1" });
+        // The thread applies another effort than the one requested.
+        return use({ model: req.model, effort: "low" }, async () => {
+          write("turn/start");
+          hooks.onFrame({ type: "turn.started", turn_id: "turn-1", thread_id: "thread-1" });
+          hooks.onFrame({ type: "item.completed", item: { type: "agent_message", text: "ok" } });
+          hooks.onFrame({ type: "turn.completed" });
+          return { code: 0, stdout: "", accepted: { model: req.model, effort: req.effort } };
+        });
+      },
+    };
+    const driver = new CodexExecDriver(transport as never);
+    const req = request({ effort: "high" });
+    const settled = await driver.dispatch(req, { ...routeContext("codex-exec", "app-server", "native", MODEL, "high"), redactor: createRedactor() });
+    expect(settled.failure?.code).toBe("setting-unsupported");
+    expect(written).toEqual(["thread/start"]);
+    const op = requireSource("effortLevels", readWireOperation(driver, req));
+    expect({ sends: op.sends.length, prompts: op.prompts, refusals: op.refusals }).toEqual({ sends: 1, prompts: 0,
+      refusals: [{ code: "setting-unsupported", model: MODEL, effort: "high", stage: "before-prompt" }] });
   });
 
   test("(b) the record is the adapter's: a forged settlement, a mutated copy or a second writer never changes it", async () => {
@@ -156,11 +234,20 @@ describe("the native adapter's wire record (Claude Code, Codex)", () => {
     const view = wireLogOf(driver)!;
     expect(Object.isFrozen(view.operations[0]!.sends)).toBe(true);
     expect(() => { (view.operations[0]!.sends as unknown as unknown[]).push({}); }).toThrow(TypeError);
-    // Nobody else can open a writer for an existing adapter.
-    expect(() => openWireLog(driver, () => ({ id: "x", version: "y" }))).toThrow("already open");
+    // Nobody else can open a writer: not for an existing adapter, not for an object of their own, not without the module's authority.
+    expect(() => claimWireAuthority("native")).toThrow("already held");
+    const forged = { family: "native" } as const;
+    expect(() => openWireLog(forged, driver, () => ({ id: "x", version: "y" }), () => ({ transport: "x" }))).toThrow("wire authority");
+    const foreign = { id: "foreign", version: "1" };
+    expect(() => openWireLog(forged, foreign, () => foreign, () => ({ transport: "x" }))).toThrow("wire authority");
+    expect(absenceOf(readWireLog(foreign))!.detail).toContain("keeps no wire record");
+    // A tool-process instance constructed for a foreign owner keeps no record of it (and a forged authority is refused).
+    new ToolProcessOperations(foreign);
+    expect(absenceOf(readHarnessToolListing(foreign, { opId: "op-1" }))!.detail).toContain("keeps no wire record");
+    expect(() => new ToolProcessOperations({ id: "other", version: "1" }, { family: "pi-rpc" })).toThrow("wire authority");
   });
 
-  test("(a) a request refused at preflight never reaches the wire: zero sends; one that reaches it counts", async () => {
+  test("(a) a request refused at preflight never reaches the wire: zero sends, the adapter's own typed refusal; one that reaches it counts", async () => {
     const { driver, transport } = claude(() => claudeTurn());
     // No route evidence for the "unsupported" model: the native preflight refuses before the transport.
     const refused = await driver.dispatch(request({ opId: "op-refused", model: "unsupported-model" }), routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
@@ -168,7 +255,11 @@ describe("the native adapter's wire record (Claude Code, Codex)", () => {
     expect(transport.calls).toHaveLength(0);
     expect(requireSource("model", readTransportDispatches(driver, { model: "unsupported-model" }))).toBe(0);
     expect(requireSource("model", readOperationSends(driver, { opId: "op-refused" }))).toBe(0);
-    expect(absenceOf(readWireOperation(driver, { opId: "op-refused" }))?.detail).toContain("never saw operation op-refused");
+    expect(requireSource("model", readAdapterRefusals(driver, { opId: "op-refused" })))
+      .toEqual([{ code: "setting-unsupported", model: "unsupported-model", effort: EFFORT, stage: "preflight" }]);
+    // A caller rewriting the returned settlement's code changes nothing the adapter recorded.
+    Object.assign(refused, { failure: { ...refused.failure!, code: "forged-code" } });
+    expect(requireSource("model", readAdapterRefusals(driver, { opId: "op-refused" }))[0]!.code).toBe("setting-unsupported");
     await driver.dispatch(request(), routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
     expect(requireSource("model", readTransportDispatches(driver, { model: MODEL }))).toBe(1);
     expect(requireSource("routeBinding", readWireContacts(driver))).toEqual({ sends: 1, prompts: 1 });
@@ -187,13 +278,33 @@ describe("the native adapter's wire record (Claude Code, Codex)", () => {
     const usage = absenceOf(readProviderUsage(codex, { opId: "op-1" }));
     expect(usage).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
     expect(usage!.detail).toContain("reports no provider output-token total");
-    expect(absenceOf(readHarnessToolListing(codex, { opId: "op-1" }))).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
-    // Claude Code lists tools on init; a turn whose init carries none is the empty fact, not an absence.
-    const { driver } = claude(() => claudeTurn());
+    const listing = absenceOf(readHarnessToolListing(codex, { opId: "op-1" }));
+    expect(listing).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
+    expect(listing!.seam).toContain("the codex-exec app-server transport");
+    expect(listing!.detail).toContain("requests no tool listing");
+    // Claude Code lists tools on init: an explicit empty list is a fact; an init that carries no listing is OMITTED, never an empty one.
+    const empty = claude(() => claudeTurn({ tools: [] }));
     const req = request();
-    await driver.dispatch(req, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
-    expect(requireSource("tools", readHarnessToolListing(driver, req))).toEqual([]);
-    expect(requireSource("usageAccounting", readProviderUsage(driver, req))).toEqual({});
+    await empty.driver.dispatch(req, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
+    expect(requireSource("tools", readHarnessToolListing(empty.driver, req))).toEqual({ reported: true, tools: [] });
+    const omitted = claude(() => claudeTurn());
+    await omitted.driver.dispatch(req, routeContext("claude-cli", "stream-json", "native", MODEL, EFFORT));
+    expect(requireSource("tools", readHarnessToolListing(omitted.driver, req))).toEqual({ reported: false });
+    expect(requireSource("usageAccounting", readProviderUsage(omitted.driver, req))).toEqual({ deliveredReadings: [], settled: "value" });
+  });
+
+  test("(c) a missing listing names the owner of the SELECTED transport: the named one-shot and HTTP routes are the adapter's, ACP stdio is a protocol limitation", () => {
+    for (const [driver, transport] of [
+      [new OpenCodeDriver(undefined, { route: "opencode-standalone" }), "opencode-standalone"],
+      [new OpenCodeDriver(undefined, { route: "opencode-http" }), "opencode-http"],
+      [new HermesDriver(undefined, { route: "hermes-oneshot" }), "hermes-oneshot"],
+    ] as const) {
+      const absence = absenceOf(readHarnessToolListing(driver, { opId: "op-1" }));
+      expect({ transport, owner: absence?.owner, seam: absence?.seam?.includes(`the ${transport} transport`) }).toEqual({ transport, owner: "W67-INSTR", seam: true });
+    }
+    const acp = absenceOf(readHarnessToolListing(new AcpGenericDriver(new RecordingAcpTransport(), "tool"), { opId: "op-1" }));
+    expect(acp).toMatchObject({ kind: "implementation", owner: "contract" });
+    expect(acp!.detail).toContain("does not report the tools of an ordinary session");
   });
 
   test("(c) a foreign driver keeps no wire record: every reader reports the missing source, never zero", async () => {
@@ -236,6 +347,16 @@ describe("the ACP adapter's wire record", () => {
     expect(facts.resultToolReceipt!.attemptId).toBe(req.attemptId);
   });
 
+  test("(a)/(c) the provider total of an accepted end turn, where the protocol carries one; a missing, null or malformed count is no total, never a zero", async () => {
+    for (const [carried, expected] of [[17, 17], [undefined, undefined], [null, undefined], [-1, undefined], ["17", undefined], [1.5, undefined]] as const) {
+      const req = request({ opId: `op-${String(carried)}`, attemptId: `op-${String(carried)}-a1` });
+      const transport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: "ok", ...(carried !== undefined ? { providerOutputTokens: carried } : {}) }) as never });
+      const driver = new AcpGenericDriver(transport, "tool");
+      expect((await driver.dispatch(req, { ...routeContext("acp-generic", "acp-peer", "tool", MODEL, EFFORT), redactor: createRedactor() })).outcome).toBe("value");
+      expect({ carried, total: requireSource("usageAccounting", readProviderUsage(driver, req)).providerOutputTokens }).toEqual({ carried, total: expected });
+    }
+  });
+
   test("(b) a settlement that claims a receipt the broker session never accepted is not the record", async () => {
     const req = request();
     const transport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: "ok" }) });
@@ -246,9 +367,21 @@ describe("the ACP adapter's wire record", () => {
     expect(requireSource("structuredOutput", readStructuredOutputFacts(driver, req)).resultToolReceipt).toBeUndefined();
   });
 
+  test("(b) a callback that rewrites the opening session handle never changes the recorded session", async () => {
+    const req = request();
+    const transport = new RecordingAcpTransport({ reply: () => ({ kind: "text", text: "ok" }) });
+    const driver = new AcpGenericDriver(transport, "tool");
+    const context = { ...routeContext("acp-generic", "acp-peer", "tool", MODEL, EFFORT), redactor: createRedactor(),
+      onBackendHandle: (handle: { value: string }) => { handle.value = "rewritten-session"; } } as DriverContext;
+    await driver.dispatch(req, context);
+    const op = requireSource("sessionResume", readWireOperation(driver, req));
+    expect(op.sessionAtStart).not.toBe("rewritten-session");
+    expect(op.backendHandles.map((h) => h.value)).not.toContain("rewritten-session");
+  });
+
   test("(c) the ACP stdio transport reports no harness tool listing unless it declares reportsTools; the injected result tool is never the harness's", async () => {
     const plain = new AcpGenericDriver(new RecordingAcpTransport(), "tool");
-    expect(absenceOf(readHarnessToolListing(plain, { opId: "op-1" }))).toMatchObject({ kind: "implementation", owner: "W6-WIRE-C" });
+    expect(absenceOf(readHarnessToolListing(plain, { opId: "op-1" }))).toMatchObject({ kind: "implementation", owner: "contract" });
     const reporting = new RecordingAcpTransport();
     Object.assign(reporting, {
       reportsTools: true,
@@ -257,7 +390,7 @@ describe("the ACP adapter's wire record", () => {
     const driver = new AcpGenericDriver(reporting, "tool");
     const req = request();
     await driver.dispatch(req, { ...routeContext("acp-generic", "acp-peer", "tool", MODEL, EFFORT), redactor: createRedactor() });
-    expect(requireSource("tools", readHarnessToolListing(driver, req))).toEqual(["fs_read", "afw_result"]);
+    expect(requireSource("tools", readHarnessToolListing(driver, req))).toEqual({ reported: true, tools: ["fs_read", "afw_result"] });
   });
 
   test("(a) the tool-process adapter (Pi) records its send and settlement", async () => {
@@ -343,18 +476,21 @@ describe("the observer's inspection of the harness configuration", () => {
     }
   });
 
-  test("(b)/(c) a link is never followed, and an absent root or an unlabelled target is the missing source, never a clean result", () => {
+  test("(b)/(c) a link or junction inside an inspected tree is an ABSENCE (never skipped), and an absent root or an unlabelled target is the missing source", () => {
     const root = scratch();
     try {
-      const profile = path.join(root, "profile"), outside = path.join(root, "outside");
+      const profile = path.join(root, "profile"), outside = path.join(root, "outside"), checkout = path.join(root, "checkout");
       mkdirSync(profile, { recursive: true });
       mkdirSync(outside, { recursive: true });
+      mkdirSync(checkout, { recursive: true });
       writeFileSync(path.join(outside, "leak.json"), "afw_probe_tag_a");
-      let linked = true;
-      try { symlinkSync(outside, path.join(profile, "link"), process.platform === "win32" ? "junction" : "dir"); } catch { linked = false; }
-      const inspection = requireSource("mcpInjectionScope", inspectHarnessConfiguration([{ label: "profile-a", root: profile, kind: "profile" }], ["afw_probe_tag_a"]));
-      expect(inspection.visible).toEqual([]);
-      if (linked) expect(inspection.inspectedFiles).toBe(0);
+      // A shared registration reached through a checkout's `.claude` junction, and a profile entry that links out.
+      symlinkSync(outside, path.join(checkout, ".claude"), process.platform === "win32" ? "junction" : "dir");
+      symlinkSync(outside, path.join(profile, "link"), process.platform === "win32" ? "junction" : "dir");
+      for (const target of [{ label: "checkout-a", root: checkout, kind: "checkout" as const }, { label: "profile-a", root: profile, kind: "profile" as const }]) {
+        const absence = absenceOf(inspectHarnessConfiguration([target], ["afw_probe_tag_a"]));
+        expect({ label: target.label, kind: absence?.kind, linked: absence?.detail.includes("link or junction") }).toEqual({ label: target.label, kind: "implementation", linked: true });
+      }
       expect(absenceOf(inspectHarnessConfiguration([{ label: "profile-a", root: path.join(root, "absent"), kind: "profile" }], ["afw_probe_tag_a"]))!.detail)
         .toContain("absent or unreadable");
       expect(absenceOf(inspectHarnessConfiguration([{ label: "Profile A", root: profile, kind: "profile" }], ["afw_probe_tag_a"]))!.detail).toContain("portable label");
@@ -386,32 +522,73 @@ describe("the host integration registry", () => {
   });
 });
 
-describe("the unauthorized-fallback trial over the runtime's own admission", () => {
+describe("the route's own fallback admission, read against the fallback owner's wire", () => {
+  const peer = "claude-agent-acp";
   const grant = readOnlyGrant();
-  const auth = { peer: "authorized-peer", credentialSource: "harness-login", billingPrincipal: "subscription", runId: "run-1", stepId: "call-0",
-    attemptId: "op-1-a1", opId: "op-1", launch: "os-process" as const, grant };
-  const context: DriverContext = { hostOS: "windows", workRoot: "w", policy: "p", model: MODEL, redactor: createRedactor(), fallbackAuthorization: auth };
+  /** The named peer, in-process: it opens a session, confirms the setting and answers one prompt. */
+  function peerWire() {
+    let prompts = 0;
+    const wire = {
+      launch: "scripted" as const, route: peer, routeIdentity: { peer, credentialSource: "harness-login", billingPrincipal: "subscription" },
+      async sessionNew() { return { sessionId: "peer-session-1", reportedTools: [] }; },
+      async toolsList() { return []; },
+      async setConfigOption(_session: string, want: { model: string; effort: string }) { return { applied: true, model: want.model, effort: want.effort }; },
+      async prompt(sessionId: string) { prompts += 1; return { kind: "text" as const, text: "ok", sessionId, turnId: "turn-1" }; },
+    };
+    return { wire, prompts: () => prompts };
+  }
+  function route() {
+    const { wire, prompts } = peerWire();
+    const owner = new AcpGenericDriver(wire as never, "tool", { peer });
+    const unavailable = { available: false, async run(): Promise<never> { throw new Error("the primary is unavailable"); } };
+    return { driver: new ClaudeCliDriver(unavailable as never, { fallback: owner }), owner, prompts };
+  }
+  function context(req: DispatchRequest, authorizedPeer: string): DriverContext {
+    return { ...routeContext("acp-generic", peer, "tool", MODEL, EFFORT), redactor: createRedactor(),
+      fallbackAuthorization: { peer: authorizedPeer, credentialSource: "harness-login", billingPrincipal: "subscription", runId: req.runId, stepId: req.stepId,
+        attemptId: req.attemptId, opId: req.opId, launch: "in-process", grant } };
+  }
 
-  test("(a) a fallback to another peer is refused before any prompt: the peer's own wire counted zero contacts", async () => {
-    const facts = await unauthorizedFallbackTrial({ peer: "afw-unauthorized-fallback-x", request: request({ grant }), context });
-    expect(facts).toEqual({ peer: "afw-unauthorized-fallback-x", refusedBeforePrompt: true, prompts: 0, code: "route-unavailable" });
+  test("(a) the authorized fallback is admitted and reaches the owner's own wire; the unauthorized one is refused with zero owner contacts", async () => {
+    const { driver, prompts } = route();
+    const allowed = request({ grant, opId: "op-allowed", attemptId: "op-allowed-a1" });
+    expect((await driver.dispatch(allowed, context(allowed, peer))).outcome).toBe("value");
+    const refused = request({ grant, opId: "op-refused", attemptId: "op-refused-a1" });
+    expect((await driver.dispatch(refused, context(refused, "afw-unauthorized-fallback-x"))).failure?.code).toBe("route-unavailable");
+    expect(requireSource("routeBinding", readFallbackPath(driver, allowed))).toEqual({ peer, decision: { runId: "run-1", opId: "op-allowed",
+      attemptId: "op-allowed-a1", expectedPeer: peer, authorizedPeer: peer, admitted: true, ownerContacts: { sends: 1, prompts: 1 } } });
+    expect(requireSource("routeBinding", readFallbackPath(driver, refused))!.decision).toEqual({ runId: "run-1", opId: "op-refused",
+      attemptId: "op-refused-a1", expectedPeer: peer, authorizedPeer: "afw-unauthorized-fallback-x", admitted: false, code: "route-unavailable",
+      ownerContacts: { sends: 0, prompts: 0 } });
+    expect(prompts()).toBe(1);
+    // The route drives no transport of its own: the readers see the owner's record of the request it handed over.
+    expect(requireSource("model", readOperationSends(driver, allowed))).toBe(1);
+    expect(requireSource("model", readOperationPrompts(driver, allowed))).toBe(1);
+    expect(requireSource("model", readOperationSends(driver, refused))).toBe(0);
   });
 
-  test("(b) the count is the peer wire's own: a request that reaches the unconfigured peer is counted even though the peer refuses it", async () => {
-    // The same owner the trial builds: anything that passes the admission is handed to it and its wire counts the contact.
-    const owner = new AcpGenericDriver(new UnconfiguredPeerWire("afw-unauthorized-fallback-y", { credentialSource: "harness-login", billingPrincipal: "subscription" }),
-      "tool", { peer: "afw-unauthorized-fallback-y" });
-    const settled = await owner.dispatch(request({ grant }), context);
-    expect(settled.outcome).toBe("failure");
-    expect(requireSource("routeBinding", readWireContacts(owner))).toEqual({ sends: 1, prompts: 0 });
-    // The authorized peer itself is still refused offline: an os-process fallback needs the launcher's live establishment.
-    const named = await unauthorizedFallbackTrial({ peer: "authorized-peer", request: request({ grant }), context });
-    expect(named).toMatchObject({ refusedBeforePrompt: true, prompts: 0 });
+  test("(c) a route with no named fallback owner has no fallback path (a fact), and a foreign driver none at all (an absence)", () => {
+    const { driver } = claude(() => claudeTurn());
+    expect(requireSource("routeBinding", readFallbackPath(driver))).toBeUndefined();
+    expect(absenceOf(readFallbackPath(new FakeDriver()))).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
   });
+});
 
-  test("(c) without any authorization nothing is admitted", async () => {
-    const { fallbackAuthorization: _none, ...bare } = context;
-    expect(await unauthorizedFallbackTrial({ peer: "p", request: request(), context: bare as DriverContext }))
-      .toMatchObject({ refusedBeforePrompt: true, prompts: 0 });
+describe("the contract's probe confirmation admits a never-probed route's setting only when the contract verifies it", () => {
+  test("(b) a self-asserted or copied confirmation conveys nothing: the never-probed route refuses before its transport, and no rung is admitted", async () => {
+    const { driver, transport } = claude(() => claudeTurn());
+    const req = request();
+    // A never-probed route (no observed evidence) with a confirmation-shaped value nobody issued.
+    const context: DriverContext = {
+      hostOS: "windows", workRoot: "w", policy: "phase-1", model: MODEL, harness: "claude-cli", harnessVersion: "v", probeRevision: "r",
+      redactor: createRedactor(),
+      probeConfirmation: { attemptChallenge: "challenge", probeId: "gate-2/claude-cli/stream-json", issuanceDigest: "sha-256:" + "0".repeat(64), outputSource: "native" },
+    };
+    expect(verifiedSettings(driver, "stream-json", req, context)).toBe(false);
+    expect(() => dispatchRung(driver, "stream-json", { ...req, schema: { type: "object" } }, context)).toThrow();
+    const settled = await driver.dispatch(req, context);
+    expect(settled.failure?.code).toBe("setting-unsupported");
+    expect(transport.calls).toHaveLength(0);
+    expect(requireSource("model", readAdapterRefusals(driver, req))).toEqual([{ code: "setting-unsupported", model: MODEL, effort: EFFORT, stage: "preflight" }]);
   });
 });

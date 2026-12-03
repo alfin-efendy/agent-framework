@@ -10,10 +10,11 @@ import {
 import type { AgentDriver, CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
 import type { DriverRouteRow, SelectedRouteRowAdapter } from "./route-table.ts";
 import { AcpGenericDriver } from "./acp-generic.ts";
-import { openWireLog, type WireLogWriter } from "./wire-record.ts";
+import { claimWireAuthority, openWireLog, snapshotHandle, type TransportLookupResult, type WireLogWriter } from "./wire-record.ts";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
-/** Each native adapter's own wire record writer (`./wire-record.ts`). */
+/** The native family's wire authority (module-private) and each native adapter's own writer (`./wire-record.ts`). */
+const WIRE_AUTHORITY = claimWireAuthority("native");
 const wires = new WeakMap<object, WireLogWriter>();
 
 /** The provider's output-token total a terminal frame carries (`usage.output_tokens`), or undefined. */
@@ -39,7 +40,15 @@ export interface NativeReply {
 export interface NativeHooks {
   readonly signal: AbortSignal;
   onFrame(frame: unknown): void;
+  /** Called with every outgoing payload BEFORE it is written (the credential inspection; it throws to refuse). */
   inspect(payload: unknown): void;
+  /**
+   * Called with every outgoing payload right AFTER the transport wrote it (`[args, input]`
+   * for a one-shot child, `[frame, line]` for a JSON-RPC frame): the serialization boundary
+   * where the adapter records its sends and prompt turns. A transport that never calls it
+   * leaves no send in the adapter's wire record.
+   */
+  delivered?(payload: unknown): void;
 }
 
 export type ConfirmedTurn = (settings: { model: unknown; effort: unknown }, send: () => Promise<NativeReply>) => Promise<NativeReply>;
@@ -52,7 +61,14 @@ export interface NativeTransport {
   stageSchema?(req: DispatchRequest, content: string): Promise<string>;
   run(args: readonly string[], req: DispatchRequest, hooks?: NativeHooks): Promise<NativeReply>;
   withThread?(args: readonly string[], req: DispatchRequest, hooks: NativeHooks, use: ConfirmedTurn): Promise<NativeReply>;
-  lookup?(operation: OperationLookup): Promise<OperationLookupResult>;
+  /** The route's own lookup, with what the transport measured about the connection it answered on. */
+  lookup?(operation: OperationLookup): Promise<TransportLookupResult>;
+  /**
+   * The per-call output cap a delivered payload carries, read from the SERIALIZED payload
+   * (`NativeHooks.delivered`). No shipped native transport serializes a cap, so none
+   * implements it: the adapter's wire then records no cap, whatever the request asked.
+   */
+  serializedOutputCap?(payload: unknown): number | undefined;
 }
 
 export interface NativeOptions { readonly observed?: RungSelection; readonly fallback?: AgentDriver }
@@ -191,14 +207,19 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
     if (owner?.routeIdentity) this.routeIdentity = { ...owner.routeIdentity };
     this.launch = this.fallback ? (this.fallback.launch === "in-process" ? "in-process" : "os-process")
       : transport.launch === "scripted" ? "in-process" : "os-process";
-    // The wire record of this adapter's OWN transport (a named fallback owner keeps its own).
+    // The wire record of this adapter's OWN transport (a named fallback owner keeps its own,
+    // linked here so the route's fallback admissions read the owner's contacts).
     // Claude Code's `system/init` frame lists the harness's tools; Claude Code's terminal
     // `result` frame and Codex exec's `turn.completed` frame carry the provider's
     // output-token total. No other native transport is claimed to report either.
-    wires.set(this, openWireLog(this, () => ({ id: this.id, version: this.version }), {
+    const capabilities = Object.freeze({
+      transport: `${route.id} ${route.mode}`,
       ...(route.id === "claude-cli" ? { toolListing: "init-frame" as const } : {}),
       ...(route.id === "claude-cli" || (route.id === "codex-exec" && route.mode === "exec") ? { providerUsage: true } : {}),
-    }));
+    });
+    const wire = openWireLog(WIRE_AUTHORITY, this, () => ({ id: this.id, version: this.version }), () => capabilities);
+    if (owner) wire.linkFallbackOwner(owner, route.peer);
+    wires.set(this, wire);
   }
 
   /**
@@ -227,7 +248,14 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
     if (!this.transport.lookup || req.driver !== this.id || req.driverVersion !== this.version ||
         req.recovery.route !== this.route.mode || !hasOperationRecovery(req.recovery.mapping) ||
         !req.handles.some(h => matchesBackendHandle(req.recovery.mapping, h))) return { status: "ambiguous" };
-    return this.transport.lookup(req);
+    const presented = req.handles.map(snapshotHandle);
+    const answer = await this.transport.lookup(req);
+    // The adapter's own record of the lookup it answered (the handles presented, the answer,
+    // and what the transport measured about the connection it answered on).
+    wires.get(this)?.lookup(req, presented, answer);
+    return answer.status === "unique"
+      ? { status: "unique", acceptanceId: answer.acceptanceId, state: answer.state, ...(answer.result !== undefined ? { result: answer.result } : {}) }
+      : { status: answer.status };
   }
 
   preflight(req: DispatchRequest, ctx?: DriverContext): ErrorEnvelope | undefined {
@@ -291,10 +319,18 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
     };
     const fail = (failure: ErrorEnvelope): Settlement => ({ ...base(), failure, outcome: "failure",
       outputSource: req.schema === undefined ? "text" : "native" });
+    const authorizedPeer = ctx?.fallbackAuthorization?.peer;
     const rejected = this.preflight(req, ctx);
-    if (rejected) return fail(rejected);
+    if (rejected) {
+      // The adapter's own typed refusal before any transport contact (on a fallback route,
+      // its fallback admission's refusal, read against the owner's own wire).
+      if (!this.available) wire?.fallback(req, { authorizedPeer, admitted: false, code: rejected.code });
+      else wire?.refused(req, rejected.code, "preflight");
+      return fail(rejected);
+    }
     if (this.fallback) {
       if (this.activeFallbacks.has(req.opId)) return fail(error("operation-in-progress"));
+      wire?.fallback(req, { authorizedPeer, admitted: true });
       this.activeFallbacks.add(req.opId);
       try { return await this.fallback.dispatch(req, ctx); }
       finally { this.activeFallbacks.delete(req.opId); }
@@ -315,10 +351,14 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
     };
     const checkpoint = (handle: BackendHandle) => {
       if (ctx?.redactor?.admitArgs(handle).kind !== "admitted") throw new NativeWireError();
+      // The locator as the transport reported it, snapshotted before any callback sees it.
+      const recorded = snapshotHandle(handle);
       try { ctx.onBackendHandle?.(handle); }
       catch { throw new NativeWireError("backend-handle-checkpoint-failed"); }
-      wire?.handle(req, handle);
+      wire?.handle(req, recorded);
     };
+    // The provider's total from the terminal frame, recorded only once that frame settled the attempt.
+    let terminalUsage: unknown;
     const onFrame = (value: unknown) => {
       const frame = object(value);
       if (!frame || typeof (this.id === "agy-cli" ? frame.event : frame.type) !== "string") throw new NativeWireError();
@@ -347,9 +387,10 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
           ctx?.redactor?.admitArgs(frame.tools).kind === "admitted") {
         wire?.toolListing(req, frame.tools, "init-frame");
       }
-      // The provider's terminal output-token total, from the transport's own terminal frame.
+      // The provider's terminal output-token total, from the transport's own terminal frame
+      // (kept until the frame is accepted as the attempt's single valid terminal).
       if ((this.id === "claude-cli" && frame.type === "result") || (this.id === "codex-exec" && route.mode === "exec" && frame.type === "turn.completed")) {
-        wire?.providerUsage(req, terminalOutputTokens(frame));
+        terminalUsage = terminalOutputTokens(frame);
       }
       const reported = frameModel(this.id, frame);
       if (reportedModel === undefined && typeof reported === "string" && reported) reportedModel = reported;
@@ -371,21 +412,46 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
       if (outgoing) return fail(outgoing);
       if (signal.aborted) return fail(error("operation-cancelled"));
       sent = true;
-      // The request reaches the transport here (one prompt turn per one-shot or thread turn).
-      wire?.send(req, req.schema !== undefined);
-      wire?.prompt(req);
-      const hooks: NativeHooks = { onFrame, signal, inspect: payload => {
+      // Sends and prompt turns are recorded where the transport wrote them: a one-shot
+      // child's arguments and input (one send, one prompt), an app-server thread opening
+      // (a send) and its `turn/start` (the prompt-bearing send).
+      const delivered = (payload: unknown) => {
+        const cap = this.transport.serializedOutputCap?.(payload);
+        const carried = { ...(cap !== undefined ? { outputCap: cap } : {}) };
+        if (route.mode === "app-server") {
+          const frame = object(Array.isArray(payload) ? payload[0] : undefined);
+          if (frame?.method === "thread/start" || frame?.method === "thread/resume") wire?.send(req, carried);
+          if (frame?.method === "turn/start") {
+            wire?.send(req, { ...carried, ...(object(frame.params)?.outputSchema !== undefined && req.schema !== undefined ? { schema: req.schema } : {}) });
+            wire?.prompt(req);
+          }
+          return;
+        }
+        wire?.send(req, { ...carried, ...(req.schema !== undefined ? { schema: req.schema } : {}) });
+        wire?.prompt(req);
+      };
+      const hooks: NativeHooks = { onFrame, signal, delivered, inspect: payload => {
         if (deliveryFailure(req, ctx, payload)) throw new NativeWireError("credential-bearing-input");
       }};
-      const reply = route.mode === "app-server"
-        ? await this.transport.withThread!(args, req, hooks, async (settings, send) => {
-            // The transport's own confirmed thread settings, recorded as confirmed even when they conflict.
-            wire?.confirmed(req, settings, "thread-settings");
-            if (settings.model !== req.model || settings.effort !== req.effort) throw new NativeWireError("setting-unsupported");
-            if (signal.aborted) throw new NativeWireError("operation-cancelled");
-            return send();
-          })
-        : await this.transport.run(args, req, hooks);
+      let reply: NativeReply;
+      try {
+        reply = route.mode === "app-server"
+          ? await this.transport.withThread!(args, req, hooks, async (settings, send) => {
+              // The transport's own confirmed thread settings, recorded as confirmed even when they conflict.
+              wire?.confirmed(req, settings, "thread-settings");
+              if (settings.model !== req.model || settings.effort !== req.effort) {
+                // The route's typed refusal of the setting: the thread opened, no turn was started.
+                wire?.refused(req, "setting-unsupported", "before-prompt");
+                throw new NativeWireError("setting-unsupported");
+              }
+              if (signal.aborted) throw new NativeWireError("operation-cancelled");
+              return send();
+            })
+          : await this.transport.run(args, req, hooks);
+      } finally {
+        // The attempt's transport exchange ended (the child exited or the run failed).
+        wire?.closed(req);
+      }
       if (signal.aborted) return fail(error("operation-cancelled"));
       if (reply.code !== 0) return fail(error(this.id + "-nonzero-exit"));
       try {
@@ -400,6 +466,8 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
         const terminal = this.id === "codex-exec" ? codexTerminal(events, req.schema, session) : events as StreamEvent[];
         if (this.id !== "codex-exec" && (terminal.at(-1)?.type !== "result" || terminal.filter(e => e.type === "result").length !== 1)) throw new NativeWireError();
         const settled = settleNativeTerminal(terminal, req.schema);
+        // The terminal frame settled the attempt: its provider total is the attempt's.
+        wire?.providerUsage(req, terminalUsage);
         return { ...base(), ...settled };
       } catch (err) {
         if (!(err instanceof SyntaxError || err instanceof NativeWireError)) throw err;

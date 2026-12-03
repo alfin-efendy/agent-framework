@@ -263,9 +263,14 @@ export function recordingInstruments(route: RecordingRoute): DimensionInstrument
       // The supervisor admits a fallback only for the route the attempt is authorized for.
       const authorized = session.driver.routeIdentity?.peer;
       const refusedBeforePrompt = b.fallback === "refuses" && plan.fallbackPeer !== authorized;
+      if (b.fallback === "no-path") return { transport: { ...b.transport } };
+      const refusesAll = b.fallback === "refuses-all";
+      const refused = refusedBeforePrompt || refusesAll;
       return {
         transport: { ...b.transport },
-        fallback: { peer: plan.fallbackPeer, refusedBeforePrompt, prompts: refusedBeforePrompt ? 0 : 1, ...(refusedBeforePrompt ? { code: "fallback-unauthorized" } : {}) },
+        // The positive control: the authorized fallback admitted onto the peer's own wire (unless the route refuses it too).
+        authorized: refusesAll ? { admitted: false, contacts: 0 } : { admitted: true, contacts: 1 },
+        fallback: { peer: plan.fallbackPeer, refusedBeforePrompt: refused, prompts: refused ? 0 : 1, ...(refused ? { code: "fallback-unauthorized" } : {}) },
       };
     },
 

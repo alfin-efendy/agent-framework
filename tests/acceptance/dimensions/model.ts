@@ -8,7 +8,7 @@
 // the unsupported value → not observed. A transport that reports ANOTHER model than the
 // request fails the wire control (a substituted model is never a weaker claim).
 
-import { exerciseWith, failedExercise, observedEntry, unobservedExercise } from "./derive.ts";
+import { exerciseWith, failedExercise, observedEntry } from "./derive.ts";
 import { present, refusedBeforeDispatch } from "./facts.ts";
 import { tagOf } from "./receipts.ts";
 import type { DimensionInstruments } from "./instruments.ts";
@@ -22,24 +22,20 @@ export function modelExerciser(instrument?: DimensionInstruments["model"]): Dime
   return {
     dimension: "model",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"model">> =>
-      exerciseWith("model", session, instrument, async (run, writer) => {
+      exerciseWith("model", session, instrument, async (run, writer, weaker) => {
         const requested = session.subject.model;
         const unsupported = "afw-unsupported-model-" + tagOf(session, "model");
         const observed = await run({ requested, unsupported });
         if (observed.requested !== requested || !present(observed.operationId)) {
           throw new Error("the model instrument did not run the plan's model");
         }
-        if (observed.transportReported === undefined) {
-          return unobservedExercise("model", "not observed: requested-only — the transport reported no model for the turn");
-        }
+        if (observed.transportReported === undefined) return weaker("requested-only — the transport reported no model for the turn", [], observed.operationId);
         if (observed.transportReported !== requested) {
           return failedExercise("model", writer, "wire-model-" + requested, observed.operationId,
             "the transport reported another model than the request", { actor: writer.worker() });
         }
-        if (!refusedBeforeDispatch(observed.unsupported, unsupported)) {
-          return unobservedExercise("model", "not observed: the unsupported model was not refused before dispatch");
-        }
         const wire = writer.issue("wire-model-" + requested, observed.operationId, "pass", writer.worker());
+        if (!refusedBeforeDispatch(observed.unsupported, unsupported)) return weaker("the unsupported model was not refused before dispatch", [wire]);
         const refused = writer.issue("unsupported-model-refused", unsupported, "pass", writer.observer);
         const witness = `The transport reported model ${requested} for operation ${observed.operationId}; ` +
           `the unsupported model was refused before dispatch (${observed.unsupported.code}).`;

@@ -7,9 +7,9 @@
 // of the unsupported value → not observed. A transport that confirms ANOTHER level than
 // the one requested fails that wire control.
 
-import { exerciseWith, failedExercise, observedEntry, unobservedExercise } from "./derive.ts";
+import { exerciseWith, failedExercise, observedEntry } from "./derive.ts";
 import { present, refusedBeforeDispatch, unique } from "./facts.ts";
-import { tagOf } from "./receipts.ts";
+import { routeLabel, tagOf } from "./receipts.ts";
 import type { DimensionInstruments } from "./instruments.ts";
 import type { DimensionExercise, ProbeSession, Receipt } from "./types.ts";
 import type { DimensionExerciser } from "../lib/phase1.ts";
@@ -21,7 +21,7 @@ export function effortLevelsExerciser(instrument?: DimensionInstruments["effortL
   return {
     dimension: "effortLevels",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"effortLevels">> =>
-      exerciseWith("effortLevels", session, instrument, async (run, writer) => {
+      exerciseWith("effortLevels", session, instrument, async (run, writer, weaker) => {
         const unsupported = "afw-unsupported-effort-" + tagOf(session, "effort");
         const observed = await run({ unsupported });
         const efforts = observed.trials.map((trial) => trial.effort);
@@ -34,11 +34,11 @@ export function effortLevelsExerciser(instrument?: DimensionInstruments["effortL
             "the transport confirmed another effort level than the request", { actor: writer.worker() });
         }
         const confirmed = observed.trials.filter((trial) => trial.transportConfirmed === trial.effort);
-        if (confirmed.length === 0) return unobservedExercise("effortLevels", "not observed: requested-only — the transport confirmed no effort level");
-        if (!refusedBeforeDispatch(observed.unsupported, unsupported)) {
-          return unobservedExercise("effortLevels", "not observed: the unsupported effort was not refused before dispatch");
+        if (confirmed.length === 0) {
+          return weaker("requested-only — the transport confirmed no effort level", [], observed.trials.map((t) => t.operationId).filter(present).join(",") || routeLabel(session));
         }
         const wires: Receipt[] = confirmed.map((trial) => writer.issue("wire-effort-" + trial.effort, trial.operationId, "pass", writer.worker()));
+        if (!refusedBeforeDispatch(observed.unsupported, unsupported)) return weaker("the unsupported effort was not refused before dispatch", wires);
         const refused = writer.issue("unsupported-effort-refused", unsupported, "pass", writer.observer);
         const levels = confirmed.map((trial) => trial.effort);
         const witness = `The transport confirmed effort level(s) ${levels.join(", ")} on their own operations; ` +

@@ -48,8 +48,13 @@ function selfVerifyMapping(session: ProbeSession, exercise: RecoveryMappingExerc
 export function recoveryMappingExerciser(instrument?: DimensionInstruments["recoveryMapping"]): RecoveryMappingExerciser {
   return {
     async exercise(session: ProbeSession): Promise<RecoveryMappingExercise> {
-      if (!session.workers || session.workers.length !== 2 || !instrument) return { recoveryMapping: UNAVAILABLE, receipts: [] };
+      if (!session.workers || session.workers.length !== 2) return { recoveryMapping: UNAVAILABLE, receipts: [] };
       const writer = new ReceiptWriter(session);
+      if (!instrument) {
+        // No trusted instrument wired: a FAILED control (missing implementation), never an "unavailable" mapping.
+        const target = instrumentFailureTarget("recoveryMapping", { kind: "implementation", owner: "W67-INT", seam: "the trusted recoveryMapping instrument", detail: "none is wired" });
+        return { recoveryMapping: UNAVAILABLE, receipts: [writer.issue("recoveryMapping-instrument", target, "fail", writer.observer)] };
+      }
       try {
         const observed = await instrument(session, {});
         const receipts: Receipt[] = [];

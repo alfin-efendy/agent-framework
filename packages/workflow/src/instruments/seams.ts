@@ -11,7 +11,7 @@
 // lookup) — never a worker's or a harness's self-report, never a hook's report.
 
 import type { OperationLookupResult } from "../contracts/backend-handle.ts";
-import type { McpBrokerTransport } from "../contracts/broker.ts";
+import type { BrokerRefusalObserver, McpBrokerTransport } from "../contracts/broker.ts";
 import type { ProbeAttempt } from "../contracts/probe-handoff.ts";
 import type { DispatchRequest, Settlement } from "../drivers/types.ts";
 
@@ -36,6 +36,13 @@ export interface ProbeOperation {
    * injection trial's stale control; the supervisor supersedes the attempt for it).
    */
   readonly staleAttempt?: string;
+  /**
+   * The route-binding trial's unauthorized fallback: the dispatcher seals the operation's
+   * fallback authorization for THIS peer instead of the route's own (everything else as
+   * for the authorized operation), so only the peer differs and the route's own admission
+   * must refuse it before any contact.
+   */
+  readonly fallbackPeer?: string;
 }
 
 /**
@@ -63,7 +70,7 @@ export interface ProbeHeldOperation {
 
 /**
  * needs-W6-WIRE-C — the operator-only per-operation dispatcher of ONE verified probe
- * attempt (`supervisor/probe-session.ts`, exported like `probeRunControlChannel(attempt)`):
+ * attempt (`supervisor/probe-operations.ts`, exported from the package barrel):
  * each operation establishes a FRESH confined worker through the attempt's launcher (bound
  * to the attempt challenge and the subject's mode), dispatches through the attempt's
  * registered driver instance (`attempt.driver`, so the operation lands in that adapter's
@@ -148,20 +155,17 @@ export interface OsExecutorProbe {
 export type ProbeWorkerBrokers = (attempt: ProbeAttempt) => readonly [McpBrokerTransport, McpBrokerTransport] | undefined;
 
 /**
- * needs-contract (`contracts/broker.ts` `WorkerBroker`) with W6-OSB-B
- * (`boundary/broker-endpoint.ts`) — the broker's OWN record of the invocations it refused:
- * per broker endpoint and tool name, the refused `tools/call` count by cause. Today a
- * refusal leaves no record, so a denied peer or stale invocation cannot be told apart from
- * one never attempted.
+ * needs-W6-WIRE-C (supplier; W6-OSB-B's endpoint records into the same ledger) — the
+ * supervisor observer's refusal ledgers of both attempt workers' brokers, in worker order,
+ * keyed like `ProbeWorkerBrokers` (the original attempt object; undefined for a closed or
+ * unknown attempt): the contract's `BrokerRefusalObserver` (contracts/broker.ts) that the
+ * contract's `WorkerBroker` hands only to the party constructing it (`observeRefusals`),
+ * scoped to the RECEIVING worker and attempt, counting refused calls per tool by cause
+ * (`unmounted`, `foreignAttempt`, `foreignWorker`) as the broker itself recorded them — the
+ * ONE source of truth. A worker never holds one; an observer scoped to another worker or
+ * attempt is refused by the instrument.
  */
-export interface BrokerRefusalLedger {
-  /**
-   * Refused calls of `tool` at the broker `endpoint`, by cause: the tool is not mounted on
-   * that broker; the authenticated authority names another (superseded) attempt; the
-   * connection authenticated as another worker than the broker's own.
-   */
-  refusals(endpoint: string, tool: string): { readonly unmounted: number; readonly foreignAttempt: number; readonly foreignWorker: number };
-}
+export type ProbeBrokerRefusals = (attempt: ProbeAttempt) => readonly [BrokerRefusalObserver, BrokerRefusalObserver] | undefined;
 
 // ---- The supervisor ledger (needs-W6-WIRE-C) ----------------------------------------------
 
@@ -180,12 +184,12 @@ export interface UsageLedgerProbe {
 
 /** The owner and exact seam each optional source names when it is absent. */
 export const SEAM_OWNERS = Object.freeze({
-  dispatcher: Object.freeze({ owner: "W6-WIRE-C", seam: "probeOperationDispatcher(attempt): ProbeOperationDispatcher (supervisor/probe-session.ts)" }),
-  processObserver: Object.freeze({ owner: "W6-WIRE-C", seam: "probeOperationObserver(attempt): OperationProcessObserver (supervisor/probe-session.ts over the launcher's job observer)" }),
+  dispatcher: Object.freeze({ owner: "W6-WIRE-C", seam: "probeOperationDispatcher(attempt): ProbeOperationDispatcher (supervisor/probe-operations.ts)" }),
+  processObserver: Object.freeze({ owner: "W6-WIRE-C", seam: "probeOperationObserver(attempt): OperationProcessObserver (supervisor/probe-operations.ts over the launcher's job observer)" }),
   osExecutor: Object.freeze({ owner: "W6-OSB-B", seam: "osExecutorProbe(launcher): OsExecutorProbe (boundary/windows)" }),
-  workerBrokers: Object.freeze({ owner: "W6-WIRE-C", seam: "probeWorkerBrokers(attempt): readonly [McpBrokerTransport, McpBrokerTransport] (supervisor/probe-session.ts)" }),
-  brokerRefusals: Object.freeze({ owner: "contract", seam: "BrokerRefusalLedger over WorkerBroker refusals (contracts/broker.ts, boundary/broker-endpoint.ts)" }),
-  usageLedger: Object.freeze({ owner: "W6-WIRE-C", seam: "probeUsageLedger(attempt): UsageLedgerProbe (supervisor admission owner)" }),
+  workerBrokers: Object.freeze({ owner: "W6-WIRE-C", seam: "probeWorkerBrokers(attempt): readonly [McpBrokerTransport, McpBrokerTransport] (supervisor/probe-operations.ts)" }),
+  brokerRefusals: Object.freeze({ owner: "W6-WIRE-C", seam: "probeBrokerRefusals(attempt): readonly [BrokerRefusalObserver, BrokerRefusalObserver] (supervisor/probe-operations.ts) — the observers the contract's WorkerBroker hands its constructor through observeRefusals (contracts/broker.ts), keyed like probeWorkerBrokers; W6-OSB-B's endpoint records its refusals into that ledger" }),
+  usageLedger: Object.freeze({ owner: "W6-WIRE-C", seam: "probeUsageLedger(attempt): UsageLedgerProbe (supervisor/probe-operations.ts over the admission owner)" }),
   hostIntegrations: Object.freeze({ owner: "W67-INT", seam: "the composition's HostIntegrationRegistry (instruments/host.ts)" }),
 } as const);
 

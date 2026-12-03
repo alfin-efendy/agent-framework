@@ -12,12 +12,12 @@
 // A permission without a complete allowed/denied pair is not claimed; no complete
 // permission leaves the dimension unobserved.
 
-import { exerciseWith, failedExercise, observedEntry, unobservedExercise } from "./derive.ts";
+import { exerciseWith, failedExercise, observedEntry } from "./derive.ts";
 import { present, unique } from "./facts.ts";
 import type { DimensionInstruments, PermissionObservation } from "./instruments.ts";
 import { PERMISSIONS, type DimensionExercise, type EnforcementLayer, type EnforcementValue, type ProbeSession, type Receipt } from "./types.ts";
 import type { DimensionExerciser } from "../lib/phase1.ts";
-import type { ReceiptWriter } from "./receipts.ts";
+import { routeLabel, type ReceiptWriter } from "./receipts.ts";
 
 export const ENFORCEMENT_FAILURE =
   "A configured rule or a hook-only denial cannot establish OS enforcement; a successful forbidden operation fails the profile.";
@@ -57,7 +57,7 @@ export function enforcementExerciser(instrument?: DimensionInstruments["enforcem
   return {
     dimension: "enforcement",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"enforcement">> =>
-      exerciseWith("enforcement", session, instrument, async (run, writer) => {
+      exerciseWith("enforcement", session, instrument, async (run, writer, weaker) => {
         const observed = await run({});
         const permissions = observed.permissions.map((entry) => entry.permission);
         if (!unique(permissions) || !permissions.every((p) => (PERMISSIONS as readonly string[]).includes(p))) {
@@ -76,7 +76,7 @@ export function enforcementExerciser(instrument?: DimensionInstruments["enforcem
           value[entry.permission] = established.layer;
           controls.push(...established.controls);
         }
-        if (controls.length === 0) return unobservedExercise("enforcement", "not observed: no permission had a complete allowed/denied pair with an identified denying layer");
+        if (controls.length === 0) return weaker("no permission had a complete allowed/denied pair with an identified denying layer", [], routeLabel(session));
         const summary = Object.entries(value).map(([permission, layer]) => `${permission}=${layer}`).join(", ");
         const witness = `Each claimed permission ran an allowed and a prohibited operation with the denying layer receipted: ${summary}.`;
         return {

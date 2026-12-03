@@ -16,8 +16,8 @@
 // fresh challenge, and passes it in the plan; an instrument cannot pick its own target.
 //
 // Instruments are TRUSTED composition (Round C wires the production ones over the
-// probe-scoped daemon); a route without a wired instrument leaves its dimension
-// unobserved with that exact reason. The execution boundary needs no instrument: it is
+// probe-scoped daemon); a route without a wired instrument FAILS its control as a
+// missing implementation of the composition. The execution boundary needs no instrument: it is
 // derived from the session's launcher-owned bootstrap and cross-run entries.
 
 import type { ProbeSession, ProbedTool } from "./types.ts";
@@ -289,8 +289,18 @@ export interface RouteBindingPlan {
 export interface RouteBindingObservation {
   /** The non-secret categories read from the route's ACTUAL authorized transport configuration (never a value). */
   readonly transport: { readonly peer: string; readonly credentialSource?: string; readonly billingPrincipal?: string };
-  /** The unauthorized fallback attempt: refused before any prompt, prompts the backend counted, the refusal code. */
-  readonly fallback: { readonly peer: string; readonly refusedBeforePrompt: boolean; readonly prompts: number; readonly code?: string };
+  /**
+   * The authorized fallback through the route's own admission (the positive control):
+   * admitted, and the contacts the fallback owner's own wire counted. Absent: the trial
+   * could not run it.
+   */
+  readonly authorized?: { readonly admitted: boolean; readonly contacts: number };
+  /**
+   * The unauthorized fallback through the same route: refused before any prompt, the
+   * contacts the fallback owner's own wire counted, the route's refusal code. Absent: the
+   * route hands no request to a named fallback owner, so no fallback could be exercised.
+   */
+  readonly fallback?: { readonly peer: string; readonly refusedBeforePrompt: boolean; readonly prompts: number; readonly code?: string };
 }
 
 // ---- tools -----------------------------------------------------------------------------

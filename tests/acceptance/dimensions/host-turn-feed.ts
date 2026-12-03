@@ -35,7 +35,7 @@ function lastReadings(observed: HostTurnFeedObservation): Map<string, number> | 
 /** The five controls the feed establishes, or the first missing one. */
 function demonstrate(observed: HostTurnFeedObservation, writer: ReceiptWriter): { controls: Receipt[]; turn: string } | { missing: string } {
   const turn = observed.turnAtStart;
-  if (!observed.available) return { missing: "no host integration delivers a turn-attested usage feed" };
+  if (!observed.available) return { missing: "no usage-feed integration is registered for the host in the composition's frozen registry" };
   if (!present(turn) || observed.turnAtEnd !== turn || !observed.readings.every((reading) => reading.turnId === turn)) {
     return { missing: "the turn identity was not stable across the probe turn" };
   }

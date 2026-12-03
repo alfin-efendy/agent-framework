@@ -12,8 +12,9 @@
 //                  admit was refused before dispatch.
 // Otherwise the dimension stays unobserved.
 
-import { exerciseWith, observedEntry, unobservedExercise } from "./derive.ts";
+import { exerciseWith, observedEntry } from "./derive.ts";
 import { isCount, present, refusedBeforeDispatch, unique } from "./facts.ts";
+import { routeLabel } from "./receipts.ts";
 import type { DimensionInstruments, UsageTrialObservation } from "./instruments.ts";
 import type { AccountingTrials, DimensionExercise, ProbeSession } from "./types.ts";
 import type { DimensionExerciser } from "../lib/phase1.ts";
@@ -39,7 +40,7 @@ export function usageAccountingExerciser(instrument?: DimensionInstruments["usag
   return {
     dimension: "usageAccounting",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"usageAccounting">> =>
-      exerciseWith("usageAccounting", session, instrument, async (run, writer) => {
+      exerciseWith("usageAccounting", session, instrument, async (run, writer, weaker) => {
         const observed = await run({});
         const trials = observed.trials;
         const ops = trials.map((t) => t.operationId).join(",") || "none";
@@ -72,7 +73,7 @@ export function usageAccountingExerciser(instrument?: DimensionInstruments["usag
           const witness = `No usage counts were delivered; a call the ledger could not admit was refused before dispatch (${admission.code}).`;
           return { dimension: "usageAccounting", entry: observedEntry("usageAccounting", "admission-only", [refusal], witness, USAGE_FAILURE), receipts: [refusal] };
         }
-        return unobservedExercise("usageAccounting", "not observed: no usage counts and no pre-dispatch refusal were observed");
+        return weaker("no usage counts and no pre-dispatch refusal were observed", [], trials.map((t) => t.operationId).filter(present).join(",") || routeLabel(session));
       }),
   };
 }

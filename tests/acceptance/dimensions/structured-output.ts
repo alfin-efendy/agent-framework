@@ -11,9 +11,9 @@
 // a mismatched receipt or a changed repair session → not observed.
 
 import { createHash } from "node:crypto";
-import { exerciseWith, observedEntry, unobservedExercise } from "./derive.ts";
+import { exerciseWith, observedEntry } from "./derive.ts";
 import { present } from "./facts.ts";
-import { tagOf } from "./receipts.ts";
+import { routeLabel, tagOf } from "./receipts.ts";
 import type { DimensionInstruments, StructuredOutputObservation } from "./instruments.ts";
 import type { DimensionExercise, ProbeSession } from "./types.ts";
 import type { DimensionExerciser } from "../lib/phase1.ts";
@@ -61,13 +61,15 @@ export function structuredOutputExerciser(instrument?: DimensionInstruments["str
   return {
     dimension: "structuredOutput",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"structuredOutput">> =>
-      exerciseWith("structuredOutput", session, instrument, async (run, writer) => {
+      exerciseWith("structuredOutput", session, instrument, async (run, writer, weaker) => {
         const token = "afw-probe-" + tagOf(session, "structured-output");
         const schema = { type: "object", required: ["token"], additionalProperties: false, properties: { token: { const: token } } };
         const observed = await run({ token, schema });
         const missing = shortfall(observed, token);
         const selected = observed.selected;
-        if (missing || selected === undefined) return unobservedExercise("structuredOutput", "not observed: " + (missing ?? "the route selected no schema-bearing rung"));
+        if (missing || selected === undefined) {
+          return weaker(missing ?? "the route selected no schema-bearing rung", [], present(observed.operationId) ? observed.operationId : routeLabel(session));
+        }
         const accepted = writer.issue("accepted-" + selected, observed.attemptId, "pass", writer.worker());
         const witness = `Attempt ${observed.attemptId} (operation ${observed.operationId}) settled through the ${selected} rung selected before prompting, ` +
           "and the trusted side accepted exactly the probe token.";

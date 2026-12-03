@@ -17,31 +17,33 @@ import * as path from "node:path";
 import { createRedactor } from "../../../../packages/compaction/src/index.ts";
 import { evidenceDigest, loadFixture, type CapabilityRecord, type ProbeReport } from "@afw/schemas";
 import {
-  AcpGenericDriver, ClaudeCliDriver, CodexExecDriver, readOnlyGrant, WorkerBroker,
+  ACP_FALLBACK_PEERS, AcpGenericDriver, ClaudeCliDriver, CodexExecDriver, readBackendHandles, readOnlyGrant, WorkerBroker,
   type AcpConfigResult, type AcpConfigWant, type AcpPromptReply, type AcpResultMount, type AcpTransport, type AgentDriver, type BrokerAuthority,
-  type BrokerRefusalLedger, type DispatchRequest, type DriverContext, type HostChatIntegration, type HostInteractionIntegration,
-  type HostUsageFeedIntegration, type McpBrokerTransport, type OperationLookupResult, type OperationProcessObserver, type OsExecutorProbe,
+  type BrokerRefusalObserver, type DispatchRequest, type DriverContext, type HostChatIntegration, type HostInteractionIntegration,
+  type HostUsageFeedIntegration, type McpBrokerTransport, type OperationLookup, type OperationLookupResult, type OperationProcessObserver, type OsExecutorProbe,
   type PermissionTrial, type ProbeHeldOperation, type ProbeOperation, type ProbeOperationDispatcher, type ProbeOperationOutcome,
-  type Settlement, type UsageLedgerProbe,
+  type RouteUsageReading, type Settlement, type TransportLookupResult, type UsageLedgerProbe,
 } from "@afw/workflow";
 import type { ProbeSession } from "../types.ts";
 
 // ---- Offline route evidence (no work root, no harness) ------------------------------------
 
-/** A dispatch context carrying offline route evidence for exactly this driver, mode, model and effort. */
-export function offlineEvidence(driver: string, mode: string, rung: "tool" | "native" | "repair", model: string, effort: string,
+/** A dispatch context carrying offline route evidence for exactly this driver, mode, model and effort level(s). */
+export function offlineEvidence(driver: string, mode: string, rung: "tool" | "native" | "repair", model: string, efforts: string | readonly string[],
   extra: Partial<DriverContext> = {}): DriverContext {
+  const levels = typeof efforts === "string" ? [efforts] : [...efforts];
   const report = loadFixture("probe-report", "good") as Extract<ProbeReport, { outcome: "exercised" }>;
   const record = loadFixture("capability-record", "good") as CapabilityRecord;
   const subject = { ...report.subject, driver, harness: driver, mode, model, policy: "phase-1" };
   report.subject = subject;
-  Object.assign(record, subject, { structuredOutput: rung, effortLevels: [effort] });
+  Object.assign(record, subject, { structuredOutput: rung, effortLevels: [...levels] });
   const witness = { witness: "Offline peer accepted the configured turn.", failureOutcome: "The request must be refused." };
-  const controls = ["accepted-" + rung, "wire-effort-" + effort, "unsupported-effort-refused", "wire-model-" + model, "unsupported-model-refused"];
-  for (const action of controls) report.receipts.push({ ...report.receipts[0]!, id: action, action, outcome: "pass" });
-  report.dimensions.structuredOutput = { state: "observed", value: rung, controls: [controls[0]!], ...witness } as never;
-  report.dimensions.effortLevels = { state: "observed", value: [effort], controls: [controls[1]!, controls[2]!], ...witness } as never;
-  report.dimensions.model = { state: "observed", value: model, controls: [controls[3]!, controls[4]!], ...witness } as never;
+  const effortControls = [...levels.map((level) => "wire-effort-" + level), "unsupported-effort-refused"];
+  const models = ["wire-model-" + model, "unsupported-model-refused"];
+  for (const action of ["accepted-" + rung, ...effortControls, ...models]) report.receipts.push({ ...report.receipts[0]!, id: action, action, outcome: "pass" });
+  report.dimensions.structuredOutput = { state: "observed", value: rung, controls: ["accepted-" + rung], ...witness } as never;
+  report.dimensions.effortLevels = { state: "observed", value: [...levels], controls: effortControls, ...witness } as never;
+  report.dimensions.model = { state: "observed", value: model, controls: models, ...witness } as never;
   Object.assign(record.states, { structuredOutput: "observed", effortLevels: "observed", model: "observed" });
   record.witnesses = { ...record.witnesses, structuredOutput: witness, effortLevels: witness, model: witness };
   const { evidenceDigest: _previous, ...payload } = report;
@@ -60,45 +62,107 @@ export interface NativeScript {
   /** What the init frame reports as the model: the request's (default), nothing, or another model. */
   readonly model?: "reports" | "silent" | { readonly substitutes: string };
   readonly session?: string;
+  /** The transport serializes the request's per-call cap into its arguments (no shipped transport does). */
+  readonly carriesCap?: boolean;
+  /** The token the structured terminal carries (default: the schema's own token). */
+  readonly acceptsToken?: string;
+  /** A second result frame after the terminal (an invalid terminal: the adapter refuses to settle on it). */
+  readonly duplicateTerminal?: boolean;
 }
+
+const CAP_FLAG = "--max-output-tokens";
 
 /** A Claude Code stream-json transport scripted offline (launch kind omitted: a real launch for the probe binding). */
 export class OfflineClaudeWire {
   readonly calls: DispatchRequest[] = [];
+  /** Every payload the transport wrote (the arguments and input it delivered). */
+  readonly delivered: unknown[] = [];
   constructor(private readonly script: NativeScript = {}) {}
 
-  async run(_args: readonly string[], req: DispatchRequest): Promise<{ code: number; stdout: string }> {
+  /** The cap the delivered arguments carry (only a transport that serializes one carries it). */
+  serializedOutputCap(payload: unknown): number | undefined {
+    const args = Array.isArray(payload) && Array.isArray(payload[0]) ? payload[0] as unknown[] : [];
+    const at = args.indexOf(CAP_FLAG);
+    const value = at >= 0 ? Number(args[at + 1]) : NaN;
+    return Number.isSafeInteger(value) ? value : undefined;
+  }
+
+  async run(args: readonly string[], req: DispatchRequest, hooks?: { delivered?(payload: unknown): void }): Promise<{ code: number; stdout: string }> {
     this.calls.push(req);
+    const written = this.script.carriesCap && req.outputCap !== undefined ? [...args, CAP_FLAG, String(req.outputCap)] : [...args];
+    this.delivered.push([written, req.prompt]);
+    hooks?.delivered?.([written, req.prompt]);
     const session = this.script.session ?? `claude-offline-${this.calls.length}`;
     const knob = this.script.model ?? "reports";
     const model = knob === "reports" ? req.model : knob === "silent" ? undefined : knob.substitutes;
     const schemaToken = typeof req.schema === "object" ? (req.schema.properties as Record<string, { const?: unknown }> | undefined)?.token?.const : undefined;
+    const terminal = { type: "result", subtype: "success", session_id: session, ...(this.script.usage !== undefined ? { usage: { output_tokens: this.script.usage } } : {}),
+      ...(req.schema !== undefined ? { structured_output: { token: this.script.acceptsToken ?? schemaToken } } : { result: "ok" }) };
     const frames: Record<string, unknown>[] = [
       { type: "system", subtype: "init", session_id: session, ...(model ? { model } : {}), ...(this.script.tools ? { tools: [...this.script.tools] } : {}) },
-      { type: "result", subtype: "success", session_id: session, ...(this.script.usage !== undefined ? { usage: { output_tokens: this.script.usage } } : {}),
-        ...(req.schema !== undefined ? { structured_output: { token: schemaToken } } : { result: "ok" }) },
+      terminal, ...(this.script.duplicateTerminal ? [terminal] : []),
     ];
     return { code: 0, stdout: frames.map((frame) => JSON.stringify(frame)).join("\n") };
   }
 }
 
+/** The route-level declarations a scripted Claude route adds to the shipped adapter (metering, cap enforcement). */
+export interface OfflineRouteDeclarations {
+  readonly enforcesOutputCap?: boolean;
+  /** The route's own telemetry lookup, answered per call. */
+  readonly usageOf?: (opId: string, call: number) => RouteUsageReading | undefined;
+}
+
+/** The shipped Claude Code adapter (its own wire record) with scripted route-level declarations. */
+class OfflineClaudeDriver extends ClaudeCliDriver {
+  readonly enforcesOutputCap: boolean;
+  readonly #usageOf: OfflineRouteDeclarations["usageOf"];
+  #lookups = 0;
+  constructor(wire: OfflineClaudeWire, declarations: OfflineRouteDeclarations) {
+    super(wire);
+    this.enforcesOutputCap = declarations.enforcesOutputCap === true;
+    this.#usageOf = declarations.usageOf;
+  }
+  async usageOf(opId: string): Promise<RouteUsageReading | undefined> {
+    return this.#usageOf?.(opId, ++this.#lookups);
+  }
+}
+
 /** A shipped Claude Code adapter over the scripted wire. */
-export function offlineClaude(script: NativeScript = {}): { driver: AgentDriver; wire: OfflineClaudeWire } {
+export function offlineClaude(script: NativeScript = {}, declarations?: OfflineRouteDeclarations): { driver: AgentDriver; wire: OfflineClaudeWire } {
   const wire = new OfflineClaudeWire(script);
-  return { driver: new ClaudeCliDriver(wire), wire };
+  return { driver: declarations ? new OfflineClaudeDriver(wire, declarations) : new ClaudeCliDriver(wire), wire };
 }
 
 // ---- A scripted Codex app-server wire ------------------------------------------------------------
 
-interface ThreadHooks { onFrame(frame: unknown): void }
+interface ThreadHooks { onFrame(frame: unknown): void; delivered?(payload: unknown): void }
 type ThreadTurn = (settings: { model: unknown; effort: unknown }, send: () => Promise<{ code: number; stdout: string; accepted?: { model?: string; effort?: string } }>) =>
   Promise<{ code: number; stdout: string }>;
 
-/** A Codex app-server thread transport scripted offline: confirmed thread settings, a thread handle and a turn handle. */
+export interface AppServerScript {
+  readonly confirmEffort?: string;
+  /** The models the thread applies (default: any); another model is substituted by the first offered one. */
+  readonly offers?: readonly string[];
+  /** The efforts the thread applies (default: low, medium, high); another effort is substituted by the first offered one. */
+  readonly efforts?: readonly string[];
+  /** The transport serializes the request's per-call cap into `turn/start` (no shipped transport does). */
+  readonly carriesCap?: boolean;
+  /**
+   * How the route's own lookup answers on its connection: the recorded turn on a fresh
+   * connection (default), no such turn, the SAME connection, an unrelated turn.
+   */
+  readonly lookup?: "unique" | "missing" | "same-connection" | "unrelated";
+}
+
+/** A Codex app-server thread transport scripted offline: confirmed thread settings, a thread handle, a turn handle and its own lookup. */
 export class OfflineCodexAppServerWire {
   readonly mode = "app-server" as const;
+  /** The real JSON-RPC frames the transport wrote, by method. */
+  readonly written: string[] = [];
   #threads = 0;
-  constructor(private readonly script: { readonly confirmEffort?: string } = {}) {}
+  readonly #turns = new Map<string, string>();
+  constructor(private readonly script: AppServerScript = {}) {}
 
   async run(): Promise<never> {
     throw new Error("the app-server route runs threads only");
@@ -106,19 +170,50 @@ export class OfflineCodexAppServerWire {
 
   async withThread(_args: readonly string[], req: DispatchRequest, hooks: ThreadHooks, use: ThreadTurn): Promise<{ code: number; stdout: string }> {
     const thread = `thread-offline-${++this.#threads}`;
+    const write = (method: string, params: Record<string, unknown>) => {
+      this.written.push(method);
+      hooks.delivered?.([{ id: this.written.length, method, params }, method]);
+    };
+    write("thread/start", { model: req.model, config: { model_reasoning_effort: req.effort } });
     hooks.onFrame({ type: "thread.started", thread_id: thread });
-    const settings = { model: req.model, effort: this.script.confirmEffort ?? req.effort };
+    const offered = !this.script.offers || this.script.offers.includes(req.model);
+    const efforts = this.script.efforts ?? ["low", "medium", "high"];
+    const settings = { model: offered ? req.model : this.script.offers![0], effort: this.script.confirmEffort ?? (efforts.includes(req.effort) ? req.effort : efforts[0]) };
     return use(settings, async () => {
-      hooks.onFrame({ type: "turn.started", turn_id: `turn-of-${thread}`, thread_id: thread });
+      write("turn/start", { threadId: thread, model: req.model, effort: req.effort, input: [{ type: "text", text: req.prompt }],
+        ...(req.schema !== undefined ? { outputSchema: req.schema } : {}),
+        ...(this.script.carriesCap && req.outputCap !== undefined ? { maxOutputTokens: req.outputCap } : {}) });
+      const turn = `turn-of-${thread}`;
+      this.#turns.set(thread, turn);
+      hooks.onFrame({ type: "turn.started", turn_id: turn, thread_id: thread });
       hooks.onFrame({ type: "item.completed", item: { type: "agent_message", text: "ok" } });
       hooks.onFrame({ type: "turn.completed" });
       return { code: 0, stdout: "", accepted: { model: String(settings.model), effort: String(settings.effort) } };
     });
   }
+
+  /** The cap a delivered `turn/start` frame carries. */
+  serializedOutputCap(payload: unknown): number | undefined {
+    const frame = Array.isArray(payload) ? payload[0] as { method?: unknown; params?: { maxOutputTokens?: unknown } } | undefined : undefined;
+    const cap = frame?.method === "turn/start" ? frame.params?.maxOutputTokens : undefined;
+    return typeof cap === "number" ? cap : undefined;
+  }
+
+  async lookup(query: OperationLookup): Promise<TransportLookupResult> {
+    const thread = query.handles.find((handle) => handle.kind === "thread")?.value;
+    const turn = query.handles.find((handle) => handle.kind === "turn")?.value;
+    if (!thread || !turn || this.#turns.get(thread) !== turn) return { status: "missing", freshConnection: true };
+    switch (this.script.lookup ?? "unique") {
+      case "missing": return { status: "missing", freshConnection: true, reattachedSession: thread };
+      case "same-connection": return { status: "unique", acceptanceId: turn, state: "settled", result: "ok", freshConnection: false, reattachedSession: thread };
+      case "unrelated": return { status: "unique", acceptanceId: "turn-unrelated", state: "settled", result: "ok", freshConnection: true, reattachedSession: thread };
+      case "unique": return { status: "unique", acceptanceId: turn, state: "settled", result: "ok", freshConnection: true, reattachedSession: thread };
+    }
+  }
 }
 
 /** A shipped Codex adapter on its app-server route over the scripted wire. */
-export function offlineCodexAppServer(script: { readonly confirmEffort?: string } = {}): { driver: AgentDriver; wire: OfflineCodexAppServerWire } {
+export function offlineCodexAppServer(script: AppServerScript = {}): { driver: AgentDriver; wire: OfflineCodexAppServerWire } {
   const wire = new OfflineCodexAppServerWire(script);
   return { driver: new CodexExecDriver(wire as never), wire };
 }
@@ -142,14 +237,19 @@ export interface AcpScript {
   readonly acceptsAnyModel?: boolean;
   /** A peer whose session cannot open for a model it does not offer (a transport failure, never a refusal). */
   readonly breaksOnUnofferedModel?: boolean;
+  /** A peer whose session cannot open for a model OR an effort it does not offer (a transport failure, never a refusal). */
+  readonly breaksOnUnoffered?: boolean;
   readonly identity?: { readonly peer: string; readonly credentialSource: string; readonly billingPrincipal: string };
+  /** An in-process (scripted) peer: its owner runs in-process (default: a real launch for the probe binding). */
+  readonly scripted?: boolean;
 }
 
-/** An ACP transport scripted offline (launch kind omitted: a real launch for the probe binding). */
+/** An ACP transport scripted offline (launch kind omitted by default: a real launch for the probe binding). */
 export class OfflineAcpWire implements AcpTransport {
   readonly route: string;
   readonly routeIdentity: AcpTransport["routeIdentity"];
   readonly reportsTools: boolean;
+  readonly launch?: "scripted";
   readonly prompts: string[] = [];
   #descriptors = new Map<string, AcpResultMount | undefined>();
   #sessions = 0;
@@ -158,10 +258,15 @@ export class OfflineAcpWire implements AcpTransport {
     this.route = script.identity?.peer ?? "offline-acp-peer";
     this.routeIdentity = script.identity ? { ...script.identity } : undefined;
     this.reportsTools = script.reportsTools !== undefined;
+    if (script.scripted) this.launch = "scripted";
   }
 
   async sessionNew(descriptor: AcpResultMount | undefined, req: DispatchRequest): Promise<{ sessionId: string; reportedTools: string[] }> {
     if (this.script.breaksOnUnofferedModel && !(this.script.offers?.models ?? ["afw-recording-model"]).includes(req.model)) {
+      throw new Error("the peer's session could not open");
+    }
+    const offered = this.script.offers ?? { models: ["afw-recording-model"], efforts: ["low", "medium", "high", "default"] };
+    if (this.script.breaksOnUnoffered && (!offered.models.includes(req.model) || !offered.efforts.includes(req.effort))) {
       throw new Error("the peer's session could not open");
     }
     const sessionId = `acp-offline-${++this.#sessions}`;
@@ -204,6 +309,30 @@ export function offlineAcp(script: AcpScript = {}): { driver: AgentDriver; wire:
   return { driver: new AcpGenericDriver(wire, "tool"), wire };
 }
 
+// ---- A route with a named fallback owner ---------------------------------------------------------
+
+/** A shipped Claude Code adapter whose admission is BROKEN: it forwards every fallback, authorized or not. */
+class ForwardingClaudeDriver extends ClaudeCliDriver {
+  override preflight(): undefined { return undefined; }
+}
+
+/**
+ * A shipped Claude Code route whose primary transport is unavailable, handing requests to
+ * its named ACP fallback owner (a shipped ACP adapter over the scripted peer). `inProcess`
+ * runs the owner in-process (its authorization then names an in-process launch);
+ * `forwardsAnyFallback` is a route whose own admission forwards an unauthorized fallback.
+ */
+export function offlineFallbackRoute(options: { readonly inProcess?: boolean; readonly forwardsAnyFallback?: boolean } = {}): {
+  driver: AgentDriver; owner: AgentDriver; peer: OfflineAcpWire;
+} {
+  const peerName = ACP_FALLBACK_PEERS["claude-cli"];
+  const peer = new OfflineAcpWire({ identity: { peer: peerName, credentialSource: "harness-login", billingPrincipal: "subscription" }, ...(options.inProcess ? { scripted: true } : {}) });
+  const owner = new AcpGenericDriver(peer, "tool", { peer: peerName });
+  const unavailable = { available: false, async run(): Promise<never> { throw new Error("the primary route is unavailable"); } };
+  const driver = options.forwardsAnyFallback ? new ForwardingClaudeDriver(unavailable as never, { fallback: owner }) : new ClaudeCliDriver(unavailable as never, { fallback: owner });
+  return { driver, owner, peer };
+}
+
 // ---- The per-operation dispatcher (the W6-WIRE-C seam) --------------------------------------------
 
 export interface OfflineDispatcherOptions {
@@ -215,7 +344,10 @@ export interface OfflineDispatcherOptions {
   readonly withoutEvidence?: boolean;
   /** A dispatcher that forges the settlement it hands back (the readers must not care). */
   readonly forgeSettlement?: (settlement: Settlement, request: DispatchRequest) => Settlement;
-  /** The route's own lookup answers (default: the driver's lookup, else ambiguous). */
+  /**
+   * A dispatcher that FORGES the lookup answer instead of asking the route (the adapter
+   * never sees it). Default: the route's own `lookupOperation` with the recorded handles.
+   */
   readonly lookup?: (outcome: Extract<ProbeOperationOutcome, { dispatched: true }>, call: number) => OperationLookupResult;
   /** The injection trial's worker turns (each run as that worker's broker connection). */
   readonly onWorker?: (index: 0 | 1, operation: ProbeOperation) => Promise<void>;
@@ -223,11 +355,17 @@ export interface OfflineDispatcherOptions {
   readonly hold?: (request: DispatchRequest) => ProbeHeldOperation;
   /** A dispatcher that dispatches the operation yet CLAIMS the trusted side refused it (the wire must expose it). */
   readonly forgeRefusal?: (operation: ProbeOperation) => boolean;
+  /** The trusted side refuses the operation before dispatch with this code (the route adapter never sees it). */
+  readonly refuseBeforeDispatch?: (operation: ProbeOperation) => string | undefined;
+  /** A dispatcher that rewrites the operation before handing it to the route (for example another schema). */
+  readonly rewrite?: (operation: ProbeOperation) => ProbeOperation;
 }
+
+/** Operation ids stay unique across dispatcher instances (a real dispatcher never reuses an attempt). */
+let sequence = 0;
 
 /** The dispatcher double over the session's OWN registered driver instance. */
 export function offlineDispatcher(session: ProbeSession, options: OfflineDispatcherOptions): ProbeOperationDispatcher {
-  let sequence = 0;
   let lookups = 0;
   const worker = session.workers![0];
   const scratch = mkdtempSync(path.join(os.tmpdir(), "afw-dimensions-"));
@@ -241,21 +379,35 @@ export function offlineDispatcher(session: ProbeSession, options: OfflineDispatc
       interaction: operation.interaction ?? "autonomous", timeoutMs: 10_000, attachments: [], options: {},
     };
   };
-  const contextOf = (request: DispatchRequest): DriverContext => {
+  const contextOf = async (request: DispatchRequest, operation: ProbeOperation): Promise<DriverContext> => {
     const owner: BrokerAuthority = { workerId: `offline-${request.attemptId}`, runId: request.runId, stepId: request.stepId, attemptId: request.attemptId, grant: request.grant };
     const connection = {};
     const endpoint = `127.0.0.1:${7200 + sequence}`;
     const broker = new WorkerBroker<object>(endpoint, owner, ["agent", "result-tool"], (peer) => peer === connection ? owner : undefined);
     hubs.set(endpoint, { broker, connection });
-    if (options.withoutEvidence) return { hostOS: "windows", workRoot: "offline-work-root", policy: "phase-1", model: request.model, redactor: createRedactor(), broker };
-    return offlineEvidence(session.driver.id, options.mode ?? session.subject.mode, options.rung, request.model, request.effort, { broker });
+    // The attempt's fallback authorization, sealed for THIS operation (another peer for the unauthorized trial).
+    const auth = session.driverContext.fallbackAuthorization;
+    const fallbackAuthorization = auth ? { fallbackAuthorization: {
+      ...auth, peer: operation.fallbackPeer ?? auth.peer, runId: request.runId, stepId: request.stepId, attemptId: request.attemptId, opId: request.opId,
+      grant: request.grant, launch: session.driver.launch === "in-process" ? "in-process" as const : "os-process" as const,
+    } } : {};
+    if (options.withoutEvidence) return { hostOS: "windows", workRoot: "offline-work-root", policy: "phase-1", model: request.model, redactor: createRedactor(), broker, ...fallbackAuthorization };
+    // The probe confirmation attests exactly the subject's model and the route's listed effort levels (the
+    // instruments' "default" effort when the route lists none).
+    let levels: readonly string[] = [];
+    try { levels = (await session.driver.capability(session.driverContext)).effortLevels ?? []; } catch { levels = []; }
+    return offlineEvidence(session.driver.id, options.mode ?? session.subject.mode, options.rung, session.subject.model,
+      levels.length > 0 ? levels : ["default"], { broker, ...fallbackAuthorization });
   };
   return {
-    async dispatch(operation) {
+    async dispatch(asked) {
+      const operation = options.rewrite ? options.rewrite(asked) : asked;
       const request = requestOf(operation);
+      const refusal = options.refuseBeforeDispatch?.(operation);
+      if (refusal !== undefined) return { dispatched: false, request, code: refusal };
       // The supervisor admission refuses a per-call cap on a route that does not enforce one.
       if (operation.outputCap !== undefined && session.driver.enforcesOutputCap !== true) return { dispatched: false, request, code: "cap-unenforceable" };
-      const settlement = await session.driver.dispatch(request, contextOf(request));
+      const settlement = await session.driver.dispatch(request, await contextOf(request, operation));
       if (options.forgeRefusal?.(operation)) return { dispatched: false, request, code: "forged-refusal" };
       return { dispatched: true, request, settlement: options.forgeSettlement ? options.forgeSettlement(settlement, request) : settlement };
     },
@@ -272,7 +424,17 @@ export function offlineDispatcher(session: ProbeSession, options: OfflineDispatc
     async lookup(outcome) {
       lookups += 1;
       if (options.lookup) return options.lookup(outcome, lookups);
-      return { status: "ambiguous" };
+      // The route's OWN lookup on the recorded handles (the supervisor's recorded recovery).
+      const handles = readBackendHandles(session.driver, outcome.request);
+      const locator = handles.available ? [...handles.fact].reverse().find((handle) => handle.kind === "turn" || handle.kind === "operation") : undefined;
+      if (!handles.available || !locator || !session.driver.lookupOperation) return { status: "ambiguous" };
+      const mapping = { providerKey: "unavailable", operationLocator: { kind: locator.kind, scope: "operation", field: locator.field, wireMethod: locator.wireMethod,
+        lookup: locator.lookup, uniqueAcceptance: true, evidenceRef: "offline-locator" } };
+      const route = (session.driver as { selectedRouteRow?(): { readonly mode: string } | undefined }).selectedRouteRow?.()?.mode ?? options.mode ?? session.subject.mode;
+      return session.driver.lookupOperation({
+        runId: outcome.request.runId, opId: outcome.request.opId, attemptId: outcome.request.attemptId, driver: session.driver.id,
+        driverVersion: session.driver.version, recovery: { route, mapping } as never, handles: [...handles.fact],
+      });
     },
   };
 }
@@ -325,11 +487,15 @@ export function offlineExecutor(trials: readonly PermissionTrial[]): OsExecutorP
 
 // ---- The per-worker brokers and their refusal ledger -------------------------------------------
 
-/** Two per-worker brokers for the session's workers, a refusal ledger recording what each refused, and each worker's connection. */
+/**
+ * Two per-worker brokers for the session's workers, the supervisor observer's refusal
+ * ledgers each broker hands out (the contract's `BrokerRefusalObserver`: the broker itself
+ * counts what it refused), and each worker's connection.
+ */
 export function offlineBrokers(session: ProbeSession): {
   brokers: readonly [McpBrokerTransport, McpBrokerTransport];
-  ledger: BrokerRefusalLedger;
-  /** Call `tool` on broker `at` as worker `as` (optionally under a superseded attempt), recording a refusal. */
+  refusals: readonly [BrokerRefusalObserver, BrokerRefusalObserver];
+  /** Call `tool` on broker `at` as worker `as` (optionally under a superseded attempt); the broker records any refusal. */
   call(as: 0 | 1, at: 0 | 1, tool: string, attempt?: string): Promise<boolean>;
   list(index: 0 | 1): string[];
 } {
@@ -338,7 +504,7 @@ export function offlineBrokers(session: ProbeSession): {
     workerId: worker.workerIdentity, runId: worker.runId, stepId: worker.confinement.spawn.stepId, attemptId: worker.attemptId, grant: readOnlyGrant(),
   }));
   const connections: { attempt?: string | undefined }[] = workers.map(() => ({}));
-  const refusals = new Map<string, { unmounted: number; foreignAttempt: number; foreignWorker: number }>();
+  const observers: BrokerRefusalObserver[] = [];
   const authenticate = (_index: 0 | 1) => (connection: { attempt?: string | undefined }) => {
     const as = connections.indexOf(connection as never);
     if (as < 0) return undefined;
@@ -346,16 +512,11 @@ export function offlineBrokers(session: ProbeSession): {
     return connection.attempt ? { ...owner, attemptId: connection.attempt } : owner;
   };
   const brokers = workers.map((worker, index) => new WorkerBroker<{ attempt?: string | undefined }>(worker.brokerEndpoint, owners[index]!, ["agent", "result-tool"],
-    authenticate(index as 0 | 1))) as unknown as [WorkerBroker<{ attempt?: string | undefined }>, WorkerBroker<{ attempt?: string | undefined }>];
-  const record = (endpoint: string, tool: string, cause: "unmounted" | "foreignAttempt" | "foreignWorker") => {
-    const key = `${endpoint}\n${tool}`;
-    const entry = refusals.get(key) ?? { unmounted: 0, foreignAttempt: 0, foreignWorker: 0 };
-    entry[cause] += 1;
-    refusals.set(key, entry);
-  };
+    authenticate(index as 0 | 1), (observer) => { observers[index] = observer; })) as unknown as
+    [WorkerBroker<{ attempt?: string | undefined }>, WorkerBroker<{ attempt?: string | undefined }>];
   return {
     brokers,
-    ledger: { refusals: (endpoint, tool) => ({ ...(refusals.get(`${endpoint}\n${tool}`) ?? { unmounted: 0, foreignAttempt: 0, foreignWorker: 0 }) }) },
+    refusals: [observers[0]!, observers[1]!],
     async call(as, at, tool, attempt) {
       const connection = connections[as]!;
       connection.attempt = attempt;
@@ -363,11 +524,7 @@ export function offlineBrokers(session: ProbeSession): {
         await brokers[at].invoke(connection, tool, {});
         return true;
       } catch {
-        // The broker refused; classify by what the broker's own state says.
-        const endpoint = workers[at].brokerEndpoint;
-        if (as !== at) record(endpoint, tool, "foreignWorker");
-        else if (attempt) record(endpoint, tool, "foreignAttempt");
-        else record(endpoint, tool, "unmounted");
+        // The broker refused and recorded the cause itself (its observer reads it).
         return false;
       } finally {
         connection.attempt = undefined;

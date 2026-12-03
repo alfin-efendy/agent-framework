@@ -39,7 +39,8 @@ export interface RecordingBehaviour {
   readonly hostChat: "round-trip" | "send-only" | "absent";
   /** The categories the route's authorized transport configuration actually carries. */
   readonly transport: { readonly peer: string; readonly credentialSource?: string; readonly billingPrincipal?: string };
-  readonly fallback: "refuses" | "prompts";
+  /** The fallback path: refuses the unauthorized fallback, forwards it, refuses even the authorized one, or none exists. */
+  readonly fallback: "refuses" | "prompts" | "refuses-all" | "no-path";
   readonly tools: readonly ProbedTool[];
 }
 

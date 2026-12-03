@@ -2,28 +2,42 @@
 // section 5 "Dimensions", Round C W67-INSTR).
 //
 // Every shipped adapter (the native, ACP and tool-process drivers) records, at the moment
-// it talks to its transport, the facts the GATE-2 dimension instruments measure: each
-// request it handed to the wire (the transport send: the model, effort, output cap and
-// whether a schema travelled), each prompt turn, the session identity the transport
-// reported when the operation started and when it settled, the setting the transport
-// itself confirmed applying, the model id the transport reported, the provider's terminal
-// output-token total from the transport's own terminal frame, the tool listing the harness
-// itself reported, the backend handles the transport checkpointed, the receipt the
-// broker-invoked result-tool session accepted, the repair turns run in the session and the
-// settlement outcome.
+// it talks to its transport, the facts the GATE-2 dimension instruments measure:
+//   - each SEND, at its serialization boundary (the payload the transport handed to the
+//     wire): the model and effort, whether an author schema left (and its digest) and
+//     the per-call output cap read from the SERIALIZED payload — never the request's
+//     intent;
+//   - each PROMPT turn, where the prompt-bearing payload left (an app-server `turn/start`,
+//     an ACP `session/prompt`, an HTTP message, a one-shot child's input);
+//   - the adapter's own typed REFUSALS of an attempt before any prompt (its preflight in
+//     the dispatch path, a setting the transport would not confirm);
+//   - the session identity at start and settlement, the setting the transport confirmed,
+//     the model it reported, the provider's output-token total from a VALID terminal, the
+//     tool listing the harness reported, the backend handles (snapshotted before any
+//     callback sees them), the broker-accepted result-tool receipt, the repair turns, the
+//     settlement (with the digest of the accepted value) and the cumulative output-token
+//     readings the adapter delivered;
+//   - whether the attempt's transport connection closed, and every recovery LOOKUP the
+//     adapter answered for the attempt (the handles presented, the answer, whether the
+//     transport opened a fresh connection for it and the session it reported there);
+//   - for a route that hands requests to a named fallback owner, each fallback admission
+//     decision, with the contacts the owner's own wire counted.
 //
 // Nothing here is a self-report: a worker's text, a harness's claim about itself, an
-// exerciser's input and the hook's report never reach this record. A request refused
-// before the transport (preflight, a missing evidence check, a credential inspection)
-// leaves no send, so a count of zero sends is the wire's own answer to "was it dispatched".
+// exerciser's input, a dispatcher's settlement and the hook's report never reach this
+// record.
 //
-// One writer per adapter: `openWireLog(adapter)` hands the single writer to the adapter
-// at construction and refuses a second open for the same object, so nobody else can add
-// facts to an existing adapter's record. Readers get a deep-frozen copy (`wireLogOf`); a
-// foreign driver (a test double, a library driver) keeps no record and the readers in
-// `../instruments/` report that as a missing source, never as zero.
+// One writer per adapter, and only for a shipped adapter: `openWireLog` needs a wire
+// authority, and each authority is claimed exactly once by the shipped adapter module of
+// its family (`claimWireAuthority`), which keeps it module-private. Another module can
+// neither open a record for an object of its own nor a second record for an adapter.
+// Readers get a deep-frozen copy (`wireLogOf`); a foreign driver (a test double, a library
+// driver) keeps no record and the readers in `../instruments/` report that as a missing
+// source, never as zero.
 
-import type { BackendHandle } from "../contracts/backend-handle.ts";
+import { createHash } from "node:crypto";
+import { canonicalJson } from "@afw/schemas";
+import type { BackendHandle, OperationBinding, OperationLookupResult } from "../contracts/backend-handle.ts";
 import type { DispatchRequest, OutputSource, ResultToolReceipt, Settlement } from "./types.ts";
 
 /** How the transport confirmed an applied setting. */
@@ -32,15 +46,62 @@ export type WireConfirmation = "set-config-option" | "thread-settings" | "init-f
 /** How the harness reported its own tool listing. */
 export type WireToolListing = "init-frame" | "session/new";
 
-/** One request the adapter handed to its transport (the wire send). */
+/** The sha-256 (hex) over the canonical JSON of a value: the digest the record keeps of schemas, values and lookup results. */
+export function wireDigest(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value === undefined ? null : value)).digest("hex");
+}
+
+/** What one send carried, read by the adapter from the payload it serialized. */
+export interface WireDelivered {
+  /** The author schema the payload carried (absent: none left). */
+  readonly schema?: unknown;
+  /** The per-call output cap the SERIALIZED payload carried (absent: none). */
+  readonly outputCap?: number;
+}
+
+/** One request payload the adapter handed to its transport (the wire send). */
 export interface WireSend {
   readonly model: string;
   readonly effort: string;
-  /** The per-call output cap the request carried on the wire (`DispatchRequest.outputCap`). */
-  readonly outputCap?: number;
-  /** Whether an author schema travelled with the request. */
+  /** Whether an author schema left with this payload. */
   readonly schema: boolean;
+  /** The digest of the author schema that left (`wireDigest`). */
+  readonly schemaDigest?: string;
+  /** The per-call output cap read from the serialized payload (absent: the payload carried none). */
+  readonly outputCap?: number;
 }
+
+/** The adapter's own typed refusal of an attempt before any prompt. */
+export interface WireRefusal {
+  readonly code: string;
+  readonly model: string;
+  readonly effort: string;
+  /** `preflight`: before any transport contact; `before-prompt`: after the session opened, before any prompt. */
+  readonly stage: "preflight" | "before-prompt";
+}
+
+/** One recovery lookup the adapter answered for an attempt. */
+export interface WireLookup {
+  /** The backend handles the lookup presented (snapshotted). */
+  readonly presented: readonly BackendHandle[];
+  readonly status: OperationLookupResult["status"];
+  readonly acceptanceId?: string;
+  readonly state?: "pending" | "settled";
+  /** The digest of the result the lookup recovered (absent: it recovered none). */
+  readonly resultDigest?: string;
+  /** The transport answered on a connection it opened for the lookup (never the dispatch's). */
+  readonly freshConnection: boolean;
+  /** The session identity the fresh connection's transport reported (absent: it reported none). */
+  readonly reattachedSession?: string;
+  /** The attempt had settled and its transport connection had closed before the lookup. */
+  readonly afterClose: boolean;
+}
+
+/** A transport's answer to a lookup, with what the transport measured about its own connection. */
+export type TransportLookupResult = OperationLookupResult & {
+  readonly freshConnection?: boolean;
+  readonly reattachedSession?: string;
+};
 
 /** Everything the adapter's wire recorded for one operation attempt. */
 export interface WireOperation {
@@ -51,6 +112,8 @@ export interface WireOperation {
   readonly sends: readonly WireSend[];
   /** Prompt turns delivered to the transport for this attempt (a repair retry included). */
   readonly prompts: number;
+  /** The adapter's own typed refusals of this attempt before any prompt. */
+  readonly refusals: readonly WireRefusal[];
   /** The first session (or thread) identity the transport reported for the operation. */
   readonly sessionAtStart?: string;
   /** The session identity the transport reported with the terminal settlement. */
@@ -59,24 +122,47 @@ export interface WireOperation {
   readonly confirmed?: { readonly model?: string; readonly effort?: string; readonly via: WireConfirmation };
   /** The model id the transport reported for the turn (the admitted `observedModel`). */
   readonly reportedModel?: string;
-  /** The provider's terminal output-token total, read from the transport's own terminal frame. */
+  /** The provider's output-token total from the transport's own VALID terminal frame. */
   readonly providerOutputTokens?: number;
-  /** The cumulative output-token reading the adapter delivered with the settlement (`usage.outputTokens`). */
-  readonly deliveredOutputTokens?: number;
-  /** The tools the harness itself listed for the operation's session. */
+  /** Every cumulative output-token reading the adapter delivered for the attempt (`usage.outputTokens`), in order. */
+  readonly usageReadings: readonly number[];
+  /** The tools the harness itself listed (absent: it reported no listing; an empty list is an explicit empty listing). */
   readonly toolListing?: { readonly tools: readonly string[]; readonly via: WireToolListing };
-  /** The backend handles the transport checkpointed, in order. */
+  /** The backend handles the transport checkpointed, in order (snapshots taken before any callback). */
   readonly backendHandles: readonly BackendHandle[];
   /** The receipt the broker-invoked result-tool session accepted (never the settlement's own claim). */
   readonly resultToolReceipt?: ResultToolReceipt;
   /** Repair turns run inside the operation's session before the acceptance. */
   readonly repairTurns: number;
-  /** The settlement the adapter returned for the attempt. */
-  readonly settled?: { readonly outcome: Settlement["outcome"]; readonly outputSource: OutputSource; readonly failureCode?: string };
+  /** The attempt's transport connection closed (the child exited, the session was closed). */
+  readonly closed: boolean;
+  /** Every recovery lookup the adapter answered for the attempt, in order. */
+  readonly lookups: readonly WireLookup[];
+  /** The settlement the adapter returned for the attempt, with the digest of the value it accepted. */
+  readonly settled?: {
+    readonly outcome: Settlement["outcome"]; readonly outputSource: OutputSource; readonly failureCode?: string; readonly acceptedDigest?: string;
+  };
+}
+
+/** One fallback admission decision of a route that hands requests to a named fallback owner. */
+export interface WireFallbackDecision {
+  readonly runId: string;
+  readonly opId: string;
+  readonly attemptId: string;
+  /** The peer the route's fallback owner is bound to. */
+  readonly expectedPeer: string;
+  /** The peer the dispatch context's authorization named (absent: none). */
+  readonly authorizedPeer?: string;
+  readonly admitted: boolean;
+  readonly code?: string;
+  /** The sends and prompts the fallback owner's OWN wire recorded for the attempt (absent: its bounded record dropped attempts). */
+  readonly ownerContacts?: { readonly sends: number; readonly prompts: number };
 }
 
 /** What an adapter's transport family can report at all (a missing capability is a missing source). */
 export interface WireCapabilities {
+  /** The selected transport (`acp-stdio`, a named route, or `<driver> <mode>` for a native wire). */
+  readonly transport: string;
   /** The transport reports the harness's own tool listing, and how. */
   readonly toolListing?: WireToolListing;
   /** The transport's terminal frame carries the provider's output-token total. */
@@ -91,24 +177,61 @@ export interface WireLogView {
   readonly operations: readonly WireOperation[];
   /** Attempts dropped from the bounded record (a reader never treats a dropped attempt as absent evidence). */
   readonly evicted: number;
+  /** The route's named fallback owner and its admission decisions (absent: the route has no fallback path). */
+  readonly fallback?: { readonly peer: string; readonly decisions: readonly WireFallbackDecision[] };
 }
 
 /** The writer an adapter receives once, at construction. */
 export interface WireLogWriter {
-  send(req: DispatchRequest, schema: boolean): void;
+  send(req: DispatchRequest, delivered: WireDelivered): void;
   prompt(req: DispatchRequest): void;
+  refused(req: DispatchRequest, code: string, stage: WireRefusal["stage"]): void;
   sessionStart(req: DispatchRequest, session: string): void;
   confirmed(req: DispatchRequest, setting: { readonly model?: unknown; readonly effort?: unknown }, via: WireConfirmation): void;
+  /** Record the provider's total of a terminal frame the adapter ACCEPTED as the attempt's valid terminal. */
   providerUsage(req: DispatchRequest, outputTokens: unknown): void;
   toolListing(req: DispatchRequest, tools: readonly unknown[], via: WireToolListing): void;
+  /** Record a handle snapshot (take it with `snapshotHandle` BEFORE any callback sees the handle). */
   handle(req: DispatchRequest, handle: BackendHandle): void;
   resultReceipt(req: DispatchRequest, receipt: ResultToolReceipt | undefined): void;
   repairTurn(req: DispatchRequest): void;
+  closed(req: DispatchRequest): void;
+  lookup(binding: OperationBinding, presented: readonly BackendHandle[], result: TransportLookupResult): void;
+  /** Bind the route's named fallback owner (another shipped adapter) once. */
+  linkFallbackOwner(owner: object, peer: string): void;
+  fallback(req: DispatchRequest, decision: { readonly authorizedPeer?: string | undefined; readonly admitted: boolean; readonly code?: string | undefined }): void;
   settled(req: DispatchRequest, settlement: Settlement): void;
 }
 
 /** The bound on recorded attempts per adapter (the oldest is dropped first). */
 export const WIRE_LOG_CAPACITY = 512;
+
+/** A shipped adapter family (one wire authority each). */
+export type WireFamily = "native" | "acp" | "pi-rpc" | "copilot";
+
+/** The capability a shipped adapter module holds to open its adapters' wire records. */
+export interface WireAuthority { readonly family: WireFamily }
+
+const claimed = new Set<WireFamily>();
+const authorities = new WeakSet<object>();
+
+/**
+ * Claim the wire authority of one shipped adapter family. Each family's authority is
+ * claimed exactly once — by its shipped adapter module, at load, which keeps it private —
+ * so a second claim (by anyone) throws.
+ */
+export function claimWireAuthority(family: WireFamily): WireAuthority {
+  if (claimed.has(family)) throw new Error(`the ${family} wire authority is already held by its shipped adapter module`);
+  claimed.add(family);
+  const authority: WireAuthority = Object.freeze({ family });
+  authorities.add(authority);
+  return authority;
+}
+
+/** A frozen copy of a backend handle, taken before any callback can change it. */
+export function snapshotHandle(handle: BackendHandle): BackendHandle {
+  return Object.freeze(structuredClone(handle));
+}
 
 interface MutableOperation {
   runId: string;
@@ -116,25 +239,31 @@ interface MutableOperation {
   attemptId: string;
   sends: WireSend[];
   prompts: number;
+  refusals: WireRefusal[];
   sessionAtStart?: string;
   sessionAtSettle?: string;
   confirmed?: { model?: string; effort?: string; via: WireConfirmation };
   reportedModel?: string;
   providerOutputTokens?: number;
-  deliveredOutputTokens?: number;
+  usageReadings: number[];
   toolListing?: { tools: string[]; via: WireToolListing };
   backendHandles: BackendHandle[];
   resultToolReceipt?: ResultToolReceipt;
   repairTurns: number;
-  settled?: { outcome: Settlement["outcome"]; outputSource: OutputSource; failureCode?: string };
+  closed: boolean;
+  lookups: WireLookup[];
+  settled?: { outcome: Settlement["outcome"]; outputSource: OutputSource; failureCode?: string; acceptedDigest?: string };
 }
 
 interface Log {
   /** The adapter's identity, read when the record is read (a subclass sets its id after the base constructor). */
   readonly identity: () => { readonly id: string; readonly version: string };
-  readonly capabilities: WireCapabilities;
+  /** The transport's capabilities, read when the record is read (the selected route is a subclass's). */
+  readonly capabilities: () => WireCapabilities;
   readonly operations: Map<string, MutableOperation>;
   evicted: number;
+  fallbackOwner?: { readonly owner: object; readonly peer: string };
+  readonly fallbacks: Map<string, Omit<WireFallbackDecision, "ownerContacts">>;
 }
 
 const logs = new WeakMap<object, Log>();
@@ -147,6 +276,10 @@ function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+function count(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
     Object.freeze(value);
@@ -155,37 +288,52 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+function bounded<V>(map: Map<string, V>, onEvict?: () => void): void {
+  while (map.size > WIRE_LOG_CAPACITY) {
+    map.delete(map.keys().next().value as string);
+    onEvict?.();
+  }
+}
+
 /**
- * Open the single wire record of one adapter (called by the adapter's constructor). A
- * second open for the same object throws, so no other caller can obtain a writer for an
- * adapter that already exists.
+ * Open the single wire record of one shipped adapter (called by the adapter's constructor
+ * with its module's wire authority). A foreign authority, or a second open for the same
+ * object, throws.
  */
-export function openWireLog(adapter: object, identity: () => { readonly id: string; readonly version: string },
-  capabilities: WireCapabilities = {}): WireLogWriter {
+export function openWireLog(authority: WireAuthority, adapter: object, identity: () => { readonly id: string; readonly version: string },
+  capabilities: () => WireCapabilities): WireLogWriter {
+  if (!authorities.has(authority)) throw new Error("only a shipped adapter module's wire authority opens a wire record");
   if (logs.has(adapter)) throw new Error("the adapter's wire record is already open");
-  const log: Log = { identity, capabilities: Object.freeze({ ...capabilities }), operations: new Map(), evicted: 0 };
+  const log: Log = { identity, capabilities, operations: new Map(), evicted: 0, fallbacks: new Map() };
   logs.set(adapter, log);
-  // The attempt's record; created only by a send (a refused request never creates one).
-  const existing = (req: DispatchRequest) => log.operations.get(keyOf(req));
+  const create = (req: DispatchRequest): MutableOperation => {
+    let op = log.operations.get(keyOf(req));
+    if (!op) {
+      op = { runId: req.runId, opId: req.opId, attemptId: req.attemptId, sends: [], prompts: 0, refusals: [], usageReadings: [],
+        backendHandles: [], repairTurns: 0, closed: false, lookups: [] };
+      log.operations.set(keyOf(req), op);
+      bounded(log.operations, () => { log.evicted += 1; });
+    }
+    return op;
+  };
+  // The attempt's record; created only by a send or a refusal (any other fact needs one first).
+  const existing = (req: Pick<DispatchRequest, "runId" | "opId" | "attemptId">) => log.operations.get(keyOf(req));
   return Object.freeze({
-    send(req: DispatchRequest, schema: boolean) {
-      const current = log;
-      let op = current.operations.get(keyOf(req));
-      if (!op) {
-        op = { runId: req.runId, opId: req.opId, attemptId: req.attemptId, sends: [], prompts: 0, backendHandles: [], repairTurns: 0 };
-        current.operations.set(keyOf(req), op);
-        while (current.operations.size > WIRE_LOG_CAPACITY) {
-          const oldest = current.operations.keys().next().value as string;
-          current.operations.delete(oldest);
-          current.evicted += 1;
-        }
-      }
-      op.sends.push({ model: req.model, effort: req.effort, schema,
-        ...(typeof req.outputCap === "number" ? { outputCap: req.outputCap } : {}) });
+    send(req: DispatchRequest, delivered: WireDelivered) {
+      const op = create(req);
+      const cap = count(delivered.outputCap);
+      op.sends.push({ model: req.model, effort: req.effort, schema: delivered.schema !== undefined,
+        ...(delivered.schema !== undefined ? { schemaDigest: wireDigest(delivered.schema) } : {}),
+        ...(cap !== undefined ? { outputCap: cap } : {}) });
     },
     prompt(req: DispatchRequest) {
       const op = existing(req);
       if (op) op.prompts += 1;
+    },
+    refused(req: DispatchRequest, code: string, stage: WireRefusal["stage"]) {
+      const typed = text(code);
+      if (!typed) return;
+      create(req).refusals.push({ code: typed, model: req.model, effort: req.effort, stage });
     },
     sessionStart(req: DispatchRequest, session: string) {
       const op = existing(req);
@@ -201,7 +349,8 @@ export function openWireLog(adapter: object, identity: () => { readonly id: stri
     },
     providerUsage(req: DispatchRequest, outputTokens: unknown) {
       const op = existing(req);
-      if (op && typeof outputTokens === "number" && Number.isSafeInteger(outputTokens) && outputTokens >= 0) op.providerOutputTokens = outputTokens;
+      const total = count(outputTokens);
+      if (op && total !== undefined) op.providerOutputTokens = total;
     },
     toolListing(req: DispatchRequest, tools: readonly unknown[], via: WireToolListing) {
       const op = existing(req);
@@ -211,9 +360,10 @@ export function openWireLog(adapter: object, identity: () => { readonly id: stri
     handle(req: DispatchRequest, handle: BackendHandle) {
       const op = existing(req);
       if (!op) return;
-      op.backendHandles.push(structuredClone(handle));
-      if ((handle.kind === "session" || handle.kind === "thread") && op.sessionAtStart === undefined) {
-        const id = text(handle.value);
+      const copy = structuredClone(handle);
+      op.backendHandles.push(copy);
+      if ((copy.kind === "session" || copy.kind === "thread") && op.sessionAtStart === undefined) {
+        const id = text(copy.value);
         if (id) op.sessionAtStart = id;
       }
     },
@@ -227,6 +377,41 @@ export function openWireLog(adapter: object, identity: () => { readonly id: stri
       const op = existing(req);
       if (op) op.repairTurns += 1;
     },
+    closed(req: DispatchRequest) {
+      const op = existing(req);
+      if (op) op.closed = true;
+    },
+    lookup(binding: OperationBinding, presented: readonly BackendHandle[], result: TransportLookupResult) {
+      const op = existing(binding);
+      if (!op) return;
+      const unique = result.status === "unique";
+      const acceptanceId = unique ? text(result.acceptanceId) : undefined;
+      const reattached = text(result.reattachedSession);
+      op.lookups.push({
+        presented: presented.map((handle) => structuredClone(handle)), status: result.status,
+        ...(acceptanceId !== undefined ? { acceptanceId } : {}),
+        ...(unique ? { state: result.state } : {}),
+        ...(unique && result.result !== undefined ? { resultDigest: wireDigest(result.result) } : {}),
+        freshConnection: result.freshConnection === true,
+        ...(reattached !== undefined ? { reattachedSession: reattached } : {}),
+        afterClose: op.settled !== undefined && op.closed,
+      });
+    },
+    linkFallbackOwner(owner: object, peer: string) {
+      if (log.fallbackOwner || !text(peer)) return;
+      log.fallbackOwner = Object.freeze({ owner, peer });
+    },
+    fallback(req: DispatchRequest, decision: { readonly authorizedPeer?: string | undefined; readonly admitted: boolean; readonly code?: string | undefined }) {
+      if (!log.fallbackOwner) return;
+      const authorizedPeer = text(decision.authorizedPeer);
+      const code = text(decision.code);
+      log.fallbacks.set(keyOf(req), {
+        runId: req.runId, opId: req.opId, attemptId: req.attemptId, expectedPeer: log.fallbackOwner.peer,
+        ...(authorizedPeer !== undefined ? { authorizedPeer } : {}), admitted: decision.admitted === true,
+        ...(code !== undefined ? { code } : {}),
+      });
+      bounded(log.fallbacks);
+    },
     settled(req: DispatchRequest, settlement: Settlement) {
       const op = existing(req);
       if (!op) return;
@@ -234,24 +419,46 @@ export function openWireLog(adapter: object, identity: () => { readonly id: stri
       if (session) op.sessionAtSettle = session;
       const model = text(settlement.observedModel);
       if (model) op.reportedModel = model;
-      const delivered = (settlement.usage as { readonly outputTokens?: unknown } | undefined)?.outputTokens;
-      if (typeof delivered === "number" && Number.isSafeInteger(delivered) && delivered >= 0) op.deliveredOutputTokens = delivered;
+      const delivered = count((settlement.usage as { readonly outputTokens?: unknown } | undefined)?.outputTokens);
+      if (delivered !== undefined) op.usageReadings.push(delivered);
       op.settled = { outcome: settlement.outcome, outputSource: settlement.outputSource,
-        ...(settlement.failure?.code ? { failureCode: settlement.failure.code } : {}) };
+        ...(settlement.failure?.code ? { failureCode: settlement.failure.code } : {}),
+        ...(settlement.outcome === "value" ? { acceptedDigest: wireDigest(settlement.value) } : {}) };
     },
   });
 }
 
-/**
- * The deep-frozen copy of one adapter's wire record, or undefined for an object that
- * keeps none (a foreign driver, a test double). Every read is a fresh copy.
- */
-export function wireLogOf(adapter: object): WireLogView | undefined {
+/** The contacts one adapter's own wire recorded for an attempt (undefined: its bounded record dropped attempts). */
+function contactsOf(adapter: object, binding: Pick<DispatchRequest, "runId" | "opId" | "attemptId">): { sends: number; prompts: number } | undefined {
   const log = logs.get(adapter);
   if (!log) return undefined;
-  const { id, version } = log.identity();
+  const op = log.operations.get(keyOf(binding));
+  if (op) return { sends: op.sends.length, prompts: op.prompts };
+  return log.evicted > 0 ? undefined : { sends: 0, prompts: 0 };
+}
+
+/**
+ * The deep-frozen copy of one adapter's wire record, or undefined for an object that
+ * keeps none (a foreign driver, a test double). Every read is a fresh copy. A route that
+ * hands its requests to a named fallback owner never drives a transport of its own: its
+ * operations and capabilities are the OWNER's record (the transport its requests reach),
+ * with the route's own fallback admissions beside them.
+ */
+export function wireLogOf(adapter: object): WireLogView | undefined {
+  const own = logs.get(adapter);
+  if (!own) return undefined;
+  const { id, version } = own.identity();
+  const linked = own.fallbackOwner;
+  const log = (linked && logs.get(linked.owner)) || own;
+  const fallback = linked ? {
+    peer: linked.peer,
+    decisions: [...own.fallbacks.values()].map((decision) => {
+      const contacts = contactsOf(linked.owner, decision);
+      return { ...decision, ...(contacts ? { ownerContacts: contacts } : {}) };
+    }),
+  } : undefined;
   return deepFreeze(structuredClone({
-    driver: { id: String(id), version: String(version) }, capabilities: { ...log.capabilities },
-    operations: [...log.operations.values()], evicted: log.evicted,
+    driver: { id: String(id), version: String(version) }, capabilities: { ...log.capabilities() },
+    operations: [...log.operations.values()], evicted: log.evicted, ...(fallback ? { fallback } : {}),
   }) as WireLogView);
 }

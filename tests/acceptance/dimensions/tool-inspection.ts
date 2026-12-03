@@ -3,9 +3,10 @@
 // Each tool the harness itself listed on the route becomes one probed tool row with one
 // passing `tool-inspected` receipt (recorded by the observer, target = the tool name).
 // Rows come only from what the probe observed, never from a fixed table. A malformed,
-// duplicated or schema-invalid listing, or an instrument failure, is a FAILED control
-// and yields the reason-bearing EMPTY result. No live workers, no wired instrument or an
-// empty listing yields the empty result with its exact reason. The GATE-2 engine
+// duplicated or schema-invalid listing, an instrument failure, or no wired instrument (a
+// missing implementation), is a FAILED control and yields the reason-bearing EMPTY
+// result. No live workers or an explicit empty listing yields the empty result with its
+// exact reason. The GATE-2 engine
 // serializes an exercised route only through the contract's `inspectedTools` guard, so
 // an empty result can never become an exercised report.
 
@@ -25,9 +26,10 @@ export function toolInspector(instrument?: DimensionInstruments["tools"]): ToolI
   return {
     async inspect(session: ProbeSession): Promise<ToolInspection> {
       if (!session.workers || session.workers.length !== 2) return noTools("the route has no two established confined workers, so no tool was inspected");
-      if (!instrument) return noTools("no trusted tools instrument is wired for this route, so no tool was inspected");
       const writer = new ReceiptWriter(session);
       const failed = (reason: string) => noTools(reason, [writer.issue("tool-inspected", "tool-listing", "fail", writer.observer)]);
+      // No trusted instrument wired: a FAILED inspection (missing implementation), never an empty listing.
+      if (!instrument) return failed("failed control tool-inspected: missing implementation (W67-INT: the trusted tools instrument): no trusted tools instrument is wired for this route, so no tool was inspected");
       let tools: readonly ProbedTool[];
       try {
         tools = (await instrument(session, {})).tools;

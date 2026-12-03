@@ -1,6 +1,7 @@
 import { makeErrorEnvelope, type ErrorEnvelope } from "@afw/mcp-kit";
 import { verifyCapabilityEvidence } from "@afw/schemas";
 import { establishedWorkerFor } from "../boundary/os-launcher.ts";
+import { verifiesProbeConfirmation } from "../contracts/probe-handoff.ts";
 import { grantCanonicalString } from "../permissions/grant.ts";
 import { isObservedModelId } from "../routing/label.ts";
 import type { RungSelection } from "../structured/native.ts";
@@ -53,9 +54,23 @@ function observedReport(driver: DriverVersion, mode: string, req: DispatchReques
   return report;
 }
 
+/**
+ * The contract's probe confirmation (`DriverContext.probeConfirmation`, contracts/probe-handoff.ts):
+ * the supervisor's probe dispatcher attaches it to the ONE dispatch that measures this route,
+ * and `verifiesProbeConfirmation` accepts it only for that live launcher issuance, route,
+ * exact setting (model, effort, schema, options, cap) and output source. A copied or
+ * self-asserted value conveys nothing. A verified confirmation admits a never-probed route's
+ * setting and its structural rung for exactly that dispatch; nothing else is admitted.
+ */
+function confirmedProbe(driver: DriverVersion, mode: string, req: DispatchRequest, ctx?: DriverContext): boolean {
+  if (!ctx?.probeConfirmation) return false;
+  try { return verifiesProbeConfirmation(driver, mode, req, ctx); } catch { return false; }
+}
+
 export function dispatchRung(driver: DriverVersion, mode: string, req: DispatchRequest, ctx?: DriverContext,
   observed?: RungSelection): OutputSource {
   if (req.schema === undefined) return "text";
+  if (confirmedProbe(driver, mode, req, ctx)) return ctx!.probeConfirmation!.outputSource;
   const dim = observedReport(driver, mode, req, ctx, observed).dimensions.structuredOutput;
   if (dim.state !== "observed") throw new Error("Missing output observation");
   return dim.value === "tool" ? "result-tool" : dim.value;
@@ -63,6 +78,7 @@ export function dispatchRung(driver: DriverVersion, mode: string, req: DispatchR
 
 export function verifiedSettings(driver: DriverVersion, mode: string, req: DispatchRequest, ctx?: DriverContext,
   observed?: RungSelection): boolean {
+  if (confirmedProbe(driver, mode, req, ctx)) return true;
   try {
     const { model, effortLevels } = observedReport(driver, mode, req, ctx, observed).dimensions;
     return model.state === "observed" && model.value === req.model &&

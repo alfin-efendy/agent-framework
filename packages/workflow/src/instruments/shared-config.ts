@@ -8,7 +8,8 @@
 //   - the harness configuration files shared through the checkouts (the project-level
 //     configuration every worker's checkout carries from the same base): ANY attempt-only
 //     tool visible there is a shared registration.
-// The walk is bounded (depth, file count, file size), never follows a link or junction and
+// The walk is bounded (depth, file count, file size); a link or junction met inside an
+// inspected tree is an ABSENCE (never skipped: the harness would follow it), and it
 // never descends into `.git` or `node_modules`. It reports tool names and labels only —
 // never a machine path — so its result can travel into evidence.
 
@@ -63,10 +64,14 @@ export function inspectHarnessConfiguration(targets: readonly ConfigurationTarge
   if (names.length === 0) return absent("no attempt-only tool name was given to look for");
   let files = 0;
   const visible: VisibleTool[] = [];
+  // A link or junction inside an inspected tree leads where the harness would follow it:
+  // the inspection cannot vouch for what it did not read, so it is an absence, never skipped.
+  const linked = (label: string) => `a configuration entry of ${label} is a link or junction the inspection does not follow (what the worker loads through it is undetermined)`;
   const scanFile = (file: string, label: string): string | undefined => {
     let stat;
     try { stat = lstatSync(file); } catch { return `a configuration entry of ${label} could not be read`; }
-    if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+    if (stat.isSymbolicLink()) return linked(label);
+    if (!stat.isFile()) return undefined;
     if (stat.size > LIMITS.bytes) return `a configuration file of ${label} exceeds the inspection bound`;
     files += 1;
     if (files > LIMITS.files) return "the inspection exceeded its file bound";
@@ -80,7 +85,7 @@ export function inspectHarnessConfiguration(targets: readonly ConfigurationTarge
   const walk = (entry: string, label: string, depth: number): string | undefined => {
     let stat;
     try { stat = lstatSync(entry); } catch { return `a configuration entry of ${label} could not be read`; }
-    if (stat.isSymbolicLink()) return undefined;
+    if (stat.isSymbolicLink()) return linked(label);
     if (stat.isFile()) return scanFile(entry, label);
     if (!stat.isDirectory()) return undefined;
     if (depth > LIMITS.depth) return `the configuration tree of ${label} exceeds the inspection depth`;

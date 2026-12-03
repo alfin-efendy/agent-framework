@@ -2,6 +2,12 @@ import { ACP_FALLBACK_PEERS, AcpGenericDriver } from "./acp-generic.ts";
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { attestWriterRung, authorizedFallback, deliveryFailure, type WriterOutputSource } from "./dispatch-policy.ts";
 import { ToolProcessOperations, toolFailure, type ToolProcessTransport, type ToolReply } from "./tool-process.ts";
+import { claimWireAuthority, openWireLog, type WireLogWriter } from "./wire-record.ts";
+
+/** The Copilot adapter module's wire authority (module-private; `./wire-record.ts`). */
+const WIRE_AUTHORITY = claimWireAuthority("copilot");
+/** The fallback admissions of a Copilot instance that hands requests to the named ACP peer. */
+const fallbackWires = new WeakMap<object, WireLogWriter>();
 import { DRIVER_ADAPTER_VERSION, type DriverRouteRow, type SelectedRouteRowAdapter } from "./route-table.ts";
 import type { AgentDriver, DispatchRequest, DriverContext, Settlement } from "./types.ts";
 import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
@@ -32,7 +38,7 @@ export class CopilotDriver implements AgentDriver, SelectedRouteRowAdapter {
   private readonly primary: CopilotTransport;
   private readonly useFallback: boolean;
   private readonly fallback: AgentDriver | undefined;
-  private readonly operations = new ToolProcessOperations(this);
+  private readonly operations: ToolProcessOperations;
   private readonly activeFallbacks = new Set<string>();
 
   constructor(primary: CopilotTransport, fallback?: AgentDriver) {
@@ -42,6 +48,16 @@ export class CopilotDriver implements AgentDriver, SelectedRouteRowAdapter {
     this.id = this.fallback instanceof AcpGenericDriver && this.fallback.routeIdentity?.peer === acpPeer ? this.fallback.id : "copilot";
     this.launch = this.useFallback ? this.fallback?.launch ?? "os-process" :
       primary.launch === "scripted" ? "in-process" : "os-process";
+    if (this.useFallback) {
+      // The fallback route keeps its own record of the admissions it decided, linked to the
+      // named peer owner's wire (whose record counts the contacts).
+      this.operations = new ToolProcessOperations();
+      const wire = openWireLog(WIRE_AUTHORITY, this, () => ({ id: this.id, version: this.version }), () => ({ transport: `copilot fallback ${acpPeer}` }));
+      if (this.fallback instanceof AcpGenericDriver && this.fallback.routeIdentity?.peer === acpPeer) wire.linkFallbackOwner(this.fallback, acpPeer);
+      fallbackWires.set(this, wire);
+    } else {
+      this.operations = new ToolProcessOperations(this, WIRE_AUTHORITY);
+    }
   }
 
   /**
@@ -86,12 +102,19 @@ export class CopilotDriver implements AgentDriver, SelectedRouteRowAdapter {
   async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     if (!this.useFallback) return this.operations.run(this, jsonMode, this.primary, buildCopilotArgs(req), req, ctx);
     const owner = this.fallback;
+    const wire = fallbackWires.get(this);
+    const authorizedPeer = ctx?.fallbackAuthorization?.peer;
     if (!owner || this.preflight(req, ctx)) {
+      wire?.fallback(req, { authorizedPeer, admitted: false, code: "route-unavailable" });
       return toolFailure(this.id, acpPeer, req, "route-unavailable", "The named Copilot ACP peer lacks a matching attempt authorization.");
     }
     const unsafe = deliveryFailure(req, ctx);
-    if (unsafe) return toolFailure(this.id, acpPeer, req, unsafe.code, unsafe.message);
+    if (unsafe) {
+      wire?.fallback(req, { authorizedPeer, admitted: false, code: unsafe.code });
+      return toolFailure(this.id, acpPeer, req, unsafe.code, unsafe.message);
+    }
     if (this.activeFallbacks.has(req.opId)) return toolFailure(this.id, acpPeer, req, "operation-active", "The operation is already active.");
+    wire?.fallback(req, { authorizedPeer, admitted: true });
     this.activeFallbacks.add(req.opId);
     try { return await owner.dispatch(req, ctx); }
     finally { this.activeFallbacks.delete(req.opId); }

@@ -31,7 +31,7 @@
 
 import { relativeWorktreePath } from "./worktree-path.ts";
 import { confinedNamedRoutes, type NamedRouteOperations, type NamedRouteOptions } from "./named-route.ts";
-import { openWireLog, type WireLogWriter } from "./wire-record.ts";
+import { claimWireAuthority, openWireLog, snapshotHandle, type WireLogWriter } from "./wire-record.ts";
 import { admittedObservedModel, attestWriterRung, deliveryFailure, dispatchRung, type WriterOutputSource } from "./dispatch-policy.ts";
 import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
 import type { BrokeredMount } from "../contracts/broker.ts";
@@ -78,6 +78,11 @@ export type AcpPromptReply = (
      * fails the attempt) and it becomes the settlement's `observedModel`.
      */
     readonly model?: string;
+    /**
+     * The provider's output-token total of the end turn, where the protocol carries one
+     * (absent: none; a missing, null or malformed count is never a zero).
+     */
+    readonly providerOutputTokens?: number;
   };
 
 export interface AcpResultMount extends ResultToolDescriptor {
@@ -534,7 +539,8 @@ export class AcpPermissionBroker {
   }
 }
 
-/** Each ACP-based adapter's own wire record writer (`./wire-record.ts`). */
+/** The ACP family's wire authority (module-private) and each ACP-based adapter's own writer (`./wire-record.ts`). */
+const WIRE_AUTHORITY = claimWireAuthority("acp");
 const wires = new WeakMap<object, WireLogWriter>();
 
 function settingUnsupported(detail: string): ErrorEnvelope {
@@ -580,12 +586,18 @@ export abstract class AcpDriverBase implements AgentDriver {
     this.launch = transport?.launch === "scripted" ? "in-process" : "os-process";
     this.now = opts.now ?? (() => Date.now());
     this.permissionDeadlineMs = opts.permissionDeadlineMs;
-    // The wire record of this adapter's transport. An ACP session lists the harness's own
-    // tools only through `session/new`'s reported tools, and only a transport that declares
-    // it surfaces them (`reportsTools`); the `tools/list` probe answers the injected result
-    // tool, which is the framework's, never the harness's.
-    wires.set(this, openWireLog(this, () => ({ id: this.id, version: this.version }),
-      transport?.reportsTools === true ? { toolListing: "session/new" } : {}));
+    // The wire record of this adapter's transport, read against the SELECTED route (a
+    // subclass's routes are known only after construction). An ACP session lists the
+    // harness's own tools only through `session/new`'s reported tools, and only a transport
+    // that declares it surfaces them (`reportsTools`); the `tools/list` probe answers the
+    // injected result tool, which is the framework's, never the harness's. A named route
+    // (a one-shot child, an authorized HTTP session) reports no listing.
+    wires.set(this, openWireLog(WIRE_AUTHORITY, this, () => ({ id: this.id, version: this.version }), () => {
+      const route = this.selectedRoute();
+      return route.kind === "acp"
+        ? { transport: "acp-stdio", providerUsage: true, ...(this.transport?.reportsTools === true ? { toolListing: "session/new" as const } : {}) }
+        : { transport: route.name };
+    }));
   }
 
   abstract capability(ctx: DriverContext): Promise<CapabilityRecord>;
@@ -648,18 +660,26 @@ export abstract class AcpDriverBase implements AgentDriver {
     const fail = (code: string, message: string, sessionId?: string) => this.failureSettlement(req,
       makeErrorEnvelope({ code, message, remediation: "Verify this attempt's route and worker configuration.", retriable: false }), source, sessionId, observedModel);
     const refused = this.preflight(req, ctx);
-    if (refused) return this.failureSettlement(req, refused, source);
+    if (refused) {
+      wire?.refused(req, refused.code, "preflight");
+      return this.failureSettlement(req, refused, source);
+    }
     if (route.kind !== "acp") return this.named.dispatch(this, route.name, this.mode, req, ctx, wire);
     const transport = this.transport!;
+    // The adapter's own typed refusals before any transport contact.
+    const refuse = (code: string, message: string) => { wire?.refused(req, code, "preflight"); return fail(code, message); };
     try {
       const observed = dispatchRung(this, route.name, req, ctx);
-      if (observed !== source) return fail("structured-output-unverified", "Observed rung differs from the selected mode.");
+      if (observed !== source) return refuse("structured-output-unverified", "Observed rung differs from the selected mode.");
       source = observed;
-    } catch { return fail("structured-output-unverified", "A matching structured output observation is required."); }
+    } catch { return refuse("structured-output-unverified", "A matching structured output observation is required."); }
     const rejected = deliveryFailure(req, ctx);
-    if (rejected) return this.failureSettlement(req, rejected, source);
-    if (source === "result-tool" && !ctx?.broker) return fail("result-tool-absent", "The worker has no authenticated result broker.");
-    if (this.active.has(req.opId)) return fail("operation-active", "The operation is already active.");
+    if (rejected) {
+      wire?.refused(req, rejected.code, "preflight");
+      return this.failureSettlement(req, rejected, source);
+    }
+    if (source === "result-tool" && !ctx?.broker) return refuse("result-tool-absent", "The worker has no authenticated result broker.");
+    if (this.active.has(req.opId)) return refuse("operation-active", "The operation is already active.");
     const owner: { controller: AbortController; sessionId?: string } = { controller: new AbortController() };
     this.active.set(req.opId, owner);
     let mount: BrokeredMount | undefined;
@@ -697,6 +717,8 @@ export abstract class AcpDriverBase implements AgentDriver {
           if (reported !== undefined) observedModel = reported;
           if (reply.model !== req.model) throw new Error("setting-receipt-conflict");
         }
+        // The provider's total from the accepted end-turn (absent when the protocol carried none).
+        wire?.providerUsage(req, reply.providerOutputTokens);
         for (const target of reply.reportedChanges ?? []) {
           const relative = relativeWorktreePath(req.worktree.path, target);
           if (relative) changes.add(relative);
@@ -720,14 +742,16 @@ export abstract class AcpDriverBase implements AgentDriver {
       }
       check();
       // The request reaches the transport here: `session/new` opens the peer's session.
-      wire?.send(req, source !== "text");
+      wire?.send(req, { ...(source !== "text" ? { schema: req.schema } : {}) });
       const { sessionId, reportedTools } = await transport.sessionNew(descriptor, req, source, owner.controller.signal);
       if (!sessionId) throw new Error("Missing ACP session");
       owner.sessionId = sessionId;
       if (deliveryFailure(req, ctx, sessionId)) return fail("credential-bearing-input", "The peer returned an unsafe session locator.");
       const sessionHandle = { kind: "session" as const, value: sessionId, wireMethod: "session/new", field: "sessionId", lookup: "session/load" };
+      // The opening session as the transport reported it, snapshotted before any callback sees it.
+      const recorded = snapshotHandle(sessionHandle);
       ctx?.onBackendHandle?.(sessionHandle);
-      wire?.handle(req, sessionHandle);
+      wire?.handle(req, recorded);
       // The harness's own advertised tools (only a transport that declares `reportsTools`
       // surfaces them; the framework's injected result tool is never the harness's).
       if (transport.reportsTools === true && Array.isArray(reportedTools) && !deliveryFailure(req, ctx, reportedTools)) {
@@ -736,7 +760,11 @@ export abstract class AcpDriverBase implements AgentDriver {
       if (owner.controller.signal.aborted) { await transport.cancel?.(sessionId); check(); }
       const negotiation = await this.negotiate(sessionId, req, ctx);
       observedModel = negotiation.model;
-      if (negotiation.failure) return this.failureSettlement(req, negotiation.failure, source, sessionId, observedModel);
+      if (negotiation.failure) {
+        // The route's typed refusal of the setting: the session opened, no prompt was sent.
+        wire?.refused(req, negotiation.failure.code, "before-prompt");
+        return this.failureSettlement(req, negotiation.failure, source, sessionId, observedModel);
+      }
       let rung: RungSettlement;
       if (session && descriptor) {
         const listed = await transport.toolsList(sessionId);
@@ -778,7 +806,11 @@ export abstract class AcpDriverBase implements AgentDriver {
     } finally {
       clearTimeout(timeout);
       ctx?.signal?.removeEventListener("abort", stop);
-      if (owner.sessionId) transport.closeSession?.(owner.sessionId);
+      if (owner.sessionId && transport.closeSession) {
+        transport.closeSession(owner.sessionId);
+        // The attempt's peer session is closed.
+        wire?.closed(req);
+      }
       this.active.delete(req.opId);
       await mount?.unmount();
     }
@@ -864,7 +896,13 @@ export abstract class AcpDriverBase implements AgentDriver {
   async lookupOperation(query: OperationLookup): Promise<OperationLookupResult> {
     if (query.driver !== this.id || query.driverVersion !== this.version || query.recovery.route !== this.selectedRoute().name ||
       this.selectedRoute().name !== "opencode-http") return { status: "ambiguous" };
-    return this.named.lookup(query);
+    const presented = query.handles.map(snapshotHandle);
+    const answer = await this.named.lookup(query);
+    // The adapter's own record of the lookup it answered.
+    wires.get(this)?.lookup(query, presented, answer);
+    return answer.status === "unique"
+      ? { status: "unique", acceptanceId: answer.acceptanceId, state: answer.state, ...(answer.result !== undefined ? { result: answer.result } : {}) }
+      : { status: answer.status };
   }
 
   async cancel(opId: string): Promise<CancelResult> {

@@ -7,7 +7,7 @@
 // A route that refuses a capped call before dispatch, or a request that never carried
 // the cap on the wire, leaves the dimension unobserved.
 
-import { exerciseWith, observedEntry, unobservedExercise } from "./derive.ts";
+import { exerciseWith, observedEntry } from "./derive.ts";
 import { isCount, present } from "./facts.ts";
 import type { DimensionInstruments } from "./instruments.ts";
 import type { CallCapTrial, DimensionExercise, ProbeSession } from "./types.ts";
@@ -22,13 +22,13 @@ export function hardCallCapExerciser(instrument?: DimensionInstruments["hardCall
   return {
     dimension: "hardCallCap",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"hardCallCap">> =>
-      exerciseWith("hardCallCap", session, instrument, async (run, writer) => {
+      exerciseWith("hardCallCap", session, instrument, async (run, writer, weaker) => {
         const plan = { ...CALL_CAP_PLAN };
         const observed = await run(plan);
         if (!present(observed.operationId)) throw new Error("the cap instrument reported no operation");
-        if (observed.refusedBeforeDispatch) return unobservedExercise("hardCallCap", "not observed: the route refuses a per-call cap before dispatch");
-        if (observed.wireCap !== plan.requested) return unobservedExercise("hardCallCap", "not observed: the requested cap never reached the wire");
-        if (!isCount(observed.providerOutputTokens)) return unobservedExercise("hardCallCap", "not observed: the provider reported no output-token total");
+        if (observed.refusedBeforeDispatch) return weaker("the route refuses a per-call cap before dispatch", [], observed.operationId);
+        if (observed.wireCap !== plan.requested) return weaker("the requested cap never reached the wire", [], observed.operationId);
+        if (!isCount(observed.providerOutputTokens)) return weaker("the provider reported no output-token total", [], observed.operationId);
         const within = observed.providerOutputTokens <= plan.requested;
         const trial: CallCapTrial = { requested: plan.requested, attempted: plan.attempted, providerOutputTokens: observed.providerOutputTokens };
         const control = writer.issue("over-limit-request", observed.operationId, "pass", writer.observer);

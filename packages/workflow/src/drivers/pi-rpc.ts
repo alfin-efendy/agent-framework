@@ -1,6 +1,10 @@
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { attestWriterRung, authorizedFallback, type WriterOutputSource } from "./dispatch-policy.ts";
 import { ToolProcessOperations, toolFailure, type ToolProcessTransport, type ToolReply } from "./tool-process.ts";
+import { claimWireAuthority } from "./wire-record.ts";
+
+/** The Pi adapter module's wire authority (module-private; `./wire-record.ts`). */
+const WIRE_AUTHORITY = claimWireAuthority("pi-rpc");
 import { DRIVER_ADAPTER_VERSION, type DriverRouteRow, type SelectedRouteRowAdapter } from "./route-table.ts";
 import type { AgentDriver, DispatchRequest, DriverContext, Settlement } from "./types.ts";
 import { makeErrorEnvelope, type ErrorEnvelope } from "@afw/mcp-kit";
@@ -57,7 +61,7 @@ export class PiRpcDriver implements AgentDriver, SelectedRouteRowAdapter {
   readonly launch: "os-process" | "in-process";
   private readonly owner: PiTransport;
   private readonly useFallback: boolean;
-  private readonly operations = new ToolProcessOperations(this);
+  private readonly operations = new ToolProcessOperations(this, WIRE_AUTHORITY);
 
   constructor(primary: PiTransport, fallback?: PiTransport) {
     this.useFallback = primary.available === false;

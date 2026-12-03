@@ -18,7 +18,7 @@ import type { DimensionExerciser } from "../lib/phase1.ts";
 export const INTERACTION_FAILURE = "Sending a question alone cannot establish the round trip; an unavailable channel is recorded explicitly.";
 
 function shortfall(observed: InteractionObservation, question: string): string | undefined {
-  if (!observed.channel) return "the route exposes no interaction channel";
+  if (!observed.channel) return "no interaction integration is registered for the host in the composition's frozen registry";
   const asked = observed.asked;
   if (!asked || !present(asked.questionId) || !present(asked.operationId) || asked.question !== question) return "the plan's question was not raised";
   if (observed.delivered?.questionId !== asked.questionId) return "the host returned no delivery receipt for the question (sending alone)";

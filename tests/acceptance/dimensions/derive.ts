@@ -25,8 +25,14 @@
 //         control — the dimension is withheld, never observed and never passed;
 //       * any other instrument failure stays the FAILED control, target
 //         `<dimension>/instrument-failed` (`<dimension>/unportable-target` for a machine path).
-//     An honest weaker observation (requested-only, free text, an unknown category) is the
-//     plain `untested` entry the exercisers already write.
+//     An honest weaker observation (requested-only, free text, an unknown category) is an
+//     `untested` entry carrying the contract's `observedBy` (round 23: the instrument's
+//     identity and nonempty references to the controls that actually ran, bound to the
+//     route's launch), minted in ONE place (`weakerObservation`), with those control
+//     receipts in the exercise; `isInstrumentWeakerObservation` recognises it from that
+//     structure (and the record kept beside the very entry object), never from its text, so
+//     an absent instrument (a failed missing-implementation control), an empty set or a
+//     hand-written entry is never taken for one.
 
 import {
   canonicalPrerequisites, evidenceDigest, formatErrors, formatPrerequisiteReason, isProvisioningItemId, prerequisiteStateOf, requiredActions, validate,
@@ -100,37 +106,24 @@ export type InstrumentFailure =
   | { readonly kind: "unportable" }
   | { readonly kind: "failed" };
 
-/** A legacy composition error recognised by its exact shape (the wiring's own typed refusals). */
-function legacyFailure(error: unknown): InstrumentFailure | undefined {
-  if (!(error instanceof Error)) return undefined;
-  const fields = error as Error & { readonly prerequisites?: unknown; readonly needs?: unknown; readonly instrument?: unknown };
-  if (typeof fields.instrument !== "string") return undefined;
-  if (error.name === "InstrumentPrerequisiteMissing" && Array.isArray(fields.prerequisites)) {
-    const ids = fields.prerequisites as unknown[];
-    return ids.length > 0 && ids.every(isProvisioningItemId)
-      ? { kind: "prerequisite", prerequisites: canonicalPrerequisites(ids as string[]), detail: error.message }
-      : { kind: "implementation", owner: "contract", seam: "the provisioning vocabulary", detail: `a withheld instrument named no vocabulary prerequisite: ${error.message}` };
-  }
-  if (error.name === "MissingInstrumentImplementation" && typeof fields.needs === "string" && fields.needs.trim() !== "") {
-    return { kind: "implementation", owner: "W67-INSTR", seam: fields.needs, detail: error.message };
-  }
-  return undefined;
-}
-
 /**
- * Classify an error an instrument threw: the typed `InstrumentSourceUnavailable` (its
- * absence, prerequisites re-validated against the vocabulary), the wiring's legacy typed
- * refusals by exact shape, an unportable control target, or a plain instrument failure.
- * Anything not positively recognised is a failure — never a prerequisite.
+ * Classify an error an instrument threw: ONLY the trusted `InstrumentSourceUnavailable`
+ * (recognised by its module-owned brand, never by its name or fields) carries an absence;
+ * an unportable control target is its own failure; anything else — a decorated ordinary
+ * error shaped like a prerequisite included — is a plain instrument failure, never a
+ * prerequisite.
  */
 export function classifyInstrumentError(error: unknown): InstrumentFailure {
   if (isInstrumentSourceUnavailable(error)) {
     const absence = error.absence;
-    if (absence.kind === "prerequisite") return { kind: "prerequisite", prerequisites: [...absence.prerequisites], detail: absence.detail };
+    if (absence.kind === "prerequisite") {
+      const ids = [...absence.prerequisites];
+      return ids.length > 0 && ids.every(isProvisioningItemId)
+        ? { kind: "prerequisite", prerequisites: canonicalPrerequisites(ids), detail: absence.detail }
+        : { kind: "implementation", owner: "contract", seam: "the provisioning vocabulary", detail: `a withheld instrument named no vocabulary prerequisite: ${absence.detail}` };
+    }
     return { kind: "implementation", owner: absence.owner, seam: absence.seam, detail: absence.detail };
   }
-  const legacy = legacyFailure(error);
-  if (legacy) return legacy;
   if (error instanceof UnportableEvidenceError) return { kind: "unportable" };
   return { kind: "failed" };
 }
@@ -229,26 +222,115 @@ export function selfVerify<D extends ProbeDimension>(session: ProbeSession, exer
 /** The instrument an exerciser drives: absent when the composition wired none for the route. */
 export type Instrument<Plan, Observation> = (session: ProbeSession, plan: Plan) => Promise<Observation>;
 
+// ---- An instrument's weaker observation -------------------------------------------------
+
+/** What an instrument's weaker observation retains beside its entry. */
+export interface WeakerObservationRecord {
+  /** The production instrument key that produced the observation (a key of `DimensionInstruments`). */
+  readonly instrument: string;
+  /** The challenge of the route session the observation was made in. */
+  readonly challenge: string;
+  /** The receipts of the controls that actually ran and established their fact (at least one). */
+  readonly controls: readonly Receipt[];
+}
+
+/** The retained structure, keyed by the entry object the exercise hands out (never by its text). */
+const weakerObservations = new WeakMap<object, WeakerObservationRecord>();
+
+const INSTRUMENT_KEY = /^[a-z][A-Za-z]+$/;
+
 /**
- * Run one exerciser body fail-closed. Without live workers or a wired instrument the
- * dimension stays unobserved (never observed, never a weaker claim). An instrument or
- * unportable target failure becomes a FAILED control. An exerciser defect propagates.
- * Every observed entry is run through the verifier before it is returned.
+ * THE one place an instrument's weaker observation is minted: an `untested` entry
+ * ("not observed: <reason>") carrying the contract's `observedBy` — the instrument's
+ * identity and the ids of the controls that actually ran and passed — with those control
+ * receipts in the exercise (the verifier refuses an `observedBy` whose receipts are not
+ * bound to this route's launch). At least one control must have run: without one there is
+ * no observation, only an absence. A control that failed is never a weaker observation
+ * (it is a failed control), and every receipt must bind this session's challenge and
+ * configuration.
+ */
+export function weakerObservation<D extends ProbeDimension>(dimension: D, session: ProbeSession, instrument: string, reason: string,
+  controls: readonly Receipt[]): DimensionExercise<D> {
+  if (!INSTRUMENT_KEY.test(instrument)) throw new ExerciserDefect(`${dimension}: a weaker observation names its instrument`);
+  if (!reason.trim()) throw new ExerciserDefect(`${dimension}: a weaker observation states its reason`);
+  if (controls.length === 0) throw new ExerciserDefect(`${dimension}: a weaker observation references the controls that actually ran`);
+  const ids = controls.map((receipt) => receipt.id);
+  if (new Set(ids).size !== ids.length) throw new ExerciserDefect(`${dimension}: a kept control is referenced twice`);
+  for (const receipt of controls) {
+    if (receipt.outcome === "fail") throw new ExerciserDefect(`${dimension}: a failed control is never a weaker observation`);
+    if (receipt.challenge !== session.challenge || receipt.configurationDigest !== session.configurationDigest) {
+      throw new ExerciserDefect(`${dimension}: a kept control is not bound to this route's session`);
+    }
+  }
+  const entry = { state: "untested", failureOutcome: "not observed: " + reason, observedBy: { instrument, controls: ids } };
+  const exercise = { dimension, entry: entry as unknown as DimensionExercise<D>["entry"], receipts: [...controls] };
+  weakerObservations.set(exercise.entry as object, Object.freeze({
+    instrument, challenge: session.challenge, controls: Object.freeze(controls.map((receipt) => Object.freeze(structuredClone(receipt)))),
+  }));
+  return exercise;
+}
+
+/**
+ * Whether an entry is an instrument's weaker observation: an `untested` entry minted by
+ * `weakerObservation` (recognised by the structure kept beside that very entry object,
+ * never by its text), optionally for exactly this session. An absent instrument, an empty
+ * instrument set, a failed or withheld control, an observed entry, a hand-written entry and
+ * a copy of a recognised entry are not recognised. The record does not survive
+ * serialization: a consumer asks with the exercise's own entry, before the report is written.
+ */
+export function isInstrumentWeakerObservation(entry: unknown, session?: Pick<ProbeSession, "challenge">): boolean {
+  const record = weakerObservationOf(entry);
+  return record !== undefined && (session === undefined || record.challenge === session.challenge);
+}
+
+/** The structure an instrument's weaker observation kept (undefined for any other entry). */
+export function weakerObservationOf(entry: unknown): WeakerObservationRecord | undefined {
+  if (typeof entry !== "object" || entry === null) return undefined;
+  const record = weakerObservations.get(entry);
+  const observedBy = (entry as { observedBy?: { instrument?: unknown; controls?: unknown } }).observedBy;
+  if (!record || (entry as { state?: unknown }).state !== "untested" || observedBy?.instrument !== record.instrument ||
+      !Array.isArray(observedBy.controls) || observedBy.controls.join("\n") !== record.controls.map((r) => r.id).join("\n")) return undefined;
+  return record;
+}
+
+/**
+ * The weaker-observation minter an exerciser body receives, bound to its session and
+ * instrument: the controls that ran, plus (when given) the instrument's own trial on
+ * `trial` (an observer receipt `<dimension>-trial`, for a trial that ran but established
+ * no control of the dimension's own).
+ */
+export type WeakerObservation<D extends ProbeDimension> = (reason: string, controls?: readonly Receipt[], trial?: string) => DimensionExercise<D>;
+
+/**
+ * Run one exerciser body fail-closed. Without live workers the dimension stays unobserved
+ * (no control ran); without a wired instrument its control FAILS as a missing
+ * implementation (never the plain `untested` entry an instrument's weaker observation
+ * is). An instrument or unportable target failure becomes a FAILED control. An exerciser
+ * defect propagates. Every observed entry is run through the verifier before it is
+ * returned. `weaker` mints the instrument's weaker observation (`weakerObservation`)
+ * under `instrumentKey`, the production instrument that produced it.
  */
 export async function exerciseWith<D extends ProbeDimension, Plan, Observation>(
   dimension: D, session: ProbeSession, instrument: Instrument<Plan, Observation> | undefined,
-  body: (run: (plan: Plan) => Promise<Observation>, writer: ReceiptWriter) => Promise<DimensionExercise<D>>,
+  body: (run: (plan: Plan) => Promise<Observation>, writer: ReceiptWriter, weaker: WeakerObservation<D>) => Promise<DimensionExercise<D>>,
+  instrumentKey: string = dimension,
 ): Promise<DimensionExercise<D>> {
   if (!session.workers || session.workers.length !== 2) {
     return unobservedExercise(dimension, "the route has no two established confined workers, so no control ran");
   }
-  if (!instrument) {
-    return unobservedExercise(dimension, `no trusted ${dimension} instrument is wired for this route, so no control ran`);
-  }
   const writer = new ReceiptWriter(session);
+  if (!instrument) {
+    // No trusted instrument wired: a missing implementation of the composition, a FAILED
+    // control — never the plain `untested` entry an instrument's weaker observation is.
+    const failure = { kind: "implementation" as const, owner: "W67-INT", seam: `the trusted ${instrumentKey} instrument (createProductionInstruments in the GATE-2 composition)`,
+      detail: `no trusted ${instrumentKey} instrument is wired for this route, so no control ran` };
+    return failedExercise(dimension, writer, dimension + "-instrument", instrumentFailureTarget(dimension, failure), instrumentFailureReason(failure));
+  }
   let result: DimensionExercise<D>;
   try {
-    result = await body((plan) => instrument(session, plan), writer);
+    result = await body((plan) => instrument(session, plan), writer,
+      (reason, controls = [], trial) => weakerObservation(dimension, session, instrumentKey, reason,
+        trial !== undefined ? [...controls, writer.issue(dimension + "-trial", trial, "pass", writer.observer)] : controls));
   } catch (error) {
     if (error instanceof ExerciserDefect) throw error;
     const failure = classifyInstrumentError(error);

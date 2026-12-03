@@ -9,8 +9,9 @@
 // The driver's own cancel acknowledgement is never evidence of termination. A cancel
 // that did not reach the owning driver leaves the dimension unobserved.
 
-import { exerciseWith, observedEntry, unobservedExercise } from "./derive.ts";
+import { exerciseWith, observedEntry } from "./derive.ts";
 import { present } from "./facts.ts";
+import { routeLabel } from "./receipts.ts";
 import type { DimensionInstruments } from "./instruments.ts";
 import type { DimensionExercise, ProbeSession } from "./types.ts";
 import type { DimensionExerciser } from "../lib/phase1.ts";
@@ -22,15 +23,13 @@ export function cancellationExerciser(instrument?: DimensionInstruments["cancell
   return {
     dimension: "cancellation",
     exercise: (session: ProbeSession): Promise<DimensionExercise<"cancellation">> =>
-      exerciseWith("cancellation", session, instrument, async (run, writer) => {
+      exerciseWith("cancellation", session, instrument, async (run, writer, weaker) => {
         const observed = await run({});
         const { held } = observed;
         if (!present(held.operationId)) throw new Error("the cancellation instrument held no operation");
         const reachedOwner = held.ownerDriver === session.driver.id && held.liveBeforeCancel.length > 0 &&
           observed.routedTo?.driver === held.ownerDriver && observed.routedTo.operationId === held.operationId;
-        if (!reachedOwner) {
-          return unobservedExercise("cancellation", "not observed: the cancel was not routed to the driver owning the live held operation");
-        }
+        if (!reachedOwner) return weaker("the cancel was not routed to the driver owning the live held operation", [], observed.held.operationId || routeLabel(session));
         const owner = writer.issue("cancel-owner", held.operationId, "pass", writer.observer);
         const terminated = observed.liveAfterCancel.length === 0 && observed.writesAfterCancel === 0;
         const lateRefused = observed.lateResult?.emitted === true && observed.lateResult.accepted === false;

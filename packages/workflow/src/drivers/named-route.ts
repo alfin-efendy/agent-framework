@@ -8,7 +8,7 @@ import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } fr
 import type { BrokeredMount } from "../contracts/broker.ts";
 import { admittedObservedModel, deliveryFailure, dispatchRung, verifiedSettings } from "./dispatch-policy.ts";
 import type { DispatchRequest, DriverContext, OutputSource, Settlement } from "./types.ts";
-import type { WireLogWriter } from "./wire-record.ts";
+import { snapshotHandle, type TransportLookupResult, type WireLogWriter } from "./wire-record.ts";
 
 export interface AuthorizedOpenCodeSession {
   readonly sessionId: string;
@@ -125,7 +125,7 @@ export class NamedRouteOperations {
     return { opId, cancelled: controller ? "best-effort" as const : "unknown" as const };
   }
 
-  async lookup(query: OperationLookup): Promise<OperationLookupResult> {
+  async lookup(query: OperationLookup): Promise<TransportLookupResult> {
     const session = this.options.httpSession;
     const mapping = query.recovery.mapping;
     if (!session || query.recovery.route !== "opencode-http" || query.runId !== session.binding.runId ||
@@ -149,7 +149,9 @@ export class NamedRouteOperations {
       if (!response.ok) return { status: "ambiguous" };
       const { info } = await response.json() as Json;
       if (info?.role !== "assistant" || info.id !== message || info.sessionID !== session.sessionId) return { status: "ambiguous" };
-      return { status: "unique", acceptanceId: message, state: info.finish || info.error ? "settled" : "pending" };
+      // Answered over the same authorized HTTP session (no reconnect): the session it reported is recorded, no fresh connection.
+      return { status: "unique", acceptanceId: message, state: info.finish || info.error ? "settled" : "pending", freshConnection: false,
+        reattachedSession: info.sessionID };
     } catch { return { status: "ambiguous" }; }
   }
 
@@ -177,8 +179,10 @@ export class NamedRouteOperations {
 
   /**
    * Dispatch one named-route operation. `wire` is the owning adapter's wire record writer
-   * (`./wire-record.ts`): the send is recorded where the request reaches the child or the
-   * authorized HTTP session, and each prompt turn where it is delivered.
+   * (`./wire-record.ts`): the send is recorded once the request reached the child (its
+   * process started with the arguments) or, on the authorized HTTP session, with the first
+   * message request; each prompt turn where it is delivered; the adapter's own typed
+   * refusals before any contact.
    */
   async dispatch(driver: Driver, route: string, mode: "tool" | "repair", req: DispatchRequest, ctx?: DriverContext,
     wire?: WireLogWriter): Promise<Settlement> {
@@ -198,23 +202,28 @@ export class NamedRouteOperations {
       ...base, outcome: "failure",
       failure: makeErrorEnvelope({ code, message, remediation: "Verify the selected worker route and settings.", retriable: false })
     });
+    // The adapter's own typed refusals before any contact with the route.
+    const refuse = (settled: Settlement): Settlement => {
+      if (settled.failure) wire?.refused(req, settled.failure.code, "preflight");
+      return settled;
+    };
     try {
       if (dispatchRung(driver, route, req, ctx) !== source) throw new Error();
-    } catch { return failure("structured-output-unverified", "The selected route has no matching output observation."); }
+    } catch { return refuse(failure("structured-output-unverified", "The selected route has no matching output observation.")); }
     const refused = this.preflight(driver, route, req, ctx);
-    if (refused) return { ...base, outcome: "failure", failure: refused };
-    if (!ctx) return failure("setting-unsupported", "No route context is available.");
+    if (refused) return refuse({ ...base, outcome: "failure", failure: refused });
+    if (!ctx) return refuse(failure("setting-unsupported", "No route context is available."));
     const invalid = deliveryFailure(req, ctx);
-    if (invalid) return { ...base, outcome: "failure", failure: invalid };
+    if (invalid) return refuse({ ...base, outcome: "failure", failure: invalid });
     const pair = settings(req.model);
     if (!pair || (route === "opencode-free-model" && !/^opencode\/[a-z0-9][a-z0-9.-]*-free$/.test(req.model)))
-      return failure("setting-unsupported", "The model does not identify an eligible provider and model on this route.");
+      return refuse(failure("setting-unsupported", "The model does not identify an eligible provider and model on this route."));
     const http = route === "opencode-http";
     const session = this.options.httpSession;
     if (source === "result-tool" && (!http || !session?.installResultTool || !ctx.broker))
-      return failure("result-tool-absent", "Wave 6 GATE-2 requires a verified per-session installation of the assigned worker tool on this route.");
-    if (!http && source === "repair") return failure("route-unavailable", "Wave 6 GATE-2 requires evidence of a bounded retry on the same session before selecting repair here.");
-    if (this.active.has(req.opId)) return failure("operation-active", "The operation is already active.");
+      return refuse(failure("result-tool-absent", "Wave 6 GATE-2 requires a verified per-session installation of the assigned worker tool on this route."));
+    if (!http && source === "repair") return refuse(failure("route-unavailable", "Wave 6 GATE-2 requires evidence of a bounded retry on the same session before selecting repair here."));
+    if (this.active.has(req.opId)) return refuse(failure("operation-active", "The operation is already active."));
     const owner = new AbortController();
     this.active.set(req.opId, owner);
     const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(req.timeoutMs), ...(ctx.signal ? [ctx.signal] : [])]);
@@ -233,20 +242,24 @@ export class NamedRouteOperations {
         const args = hermes ? ["chat", "-q", req.prompt, "--oneshot", "--format", "stream-json", "-m", pair.modelID, "--provider", pair.providerID, "--reasoning", req.effort] :
           ["run", "--standalone", "--format", "json", "--model", req.model + "#" + req.effort];
         const rejected = deliveryFailure(req, ctx, args);
-        if (rejected) return { ...base, outcome: "failure", failure: rejected };
-        wire?.send(req, source !== "text");
-        wire?.prompt(req);
+        if (rejected) return refuse({ ...base, outcome: "failure", failure: rejected });
         const child = await this.options.launcher.open(req, hermes ? "hermes" : "opencode", args, route, source);
-        const reply = await cliResult(child, hermes, req, ctx, signal, changes);
-        reportedModel = reply.model;
-        return { ...base, ...settleText(reply.text, reply.sessionId), ...observedEffects() };
+        // The child started with the request's arguments (the prompt travels with them, or on its input).
+        wire?.send(req, { ...(source !== "text" ? { schema: req.schema } : {}) });
+        wire?.prompt(req);
+        try {
+          const reply = await cliResult(child, hermes, req, ctx, signal, changes);
+          reportedModel = reply.model;
+          return { ...base, ...settleText(reply.text, reply.sessionId), ...observedEffects() };
+        } finally { wire?.closed(req); }
       }
       const bound = session!;
-      if (deliveryFailure(req, ctx, bound.sessionId)) return failure("credential-bearing-input", "Unsafe session locator.");
-      wire?.send(req, source !== "text");
+      if (deliveryFailure(req, ctx, bound.sessionId)) return refuse(failure("credential-bearing-input", "Unsafe session locator."));
       const sessionHandle: BackendHandle = { kind: "session", value: bound.sessionId, wireMethod: "POST /session/:id/message", field: "sessionID", lookup: "GET /session/:id" };
+      // The authorized session's locator, snapshotted before any callback sees it; recorded with the first message.
+      const recordedSession = snapshotHandle(sessionHandle);
       ctx.onBackendHandle?.(sessionHandle);
-      wire?.handle(req, sessionHandle);
+      let sentOnce = false;
       const binding = { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId };
       const tool = source === "result-tool" ? new ResultToolSession(binding, req.schema!) : undefined;
       if (tool) {
@@ -261,6 +274,12 @@ export class NamedRouteOperations {
         if (deliveryFailure(req, ctx, body)) throw new Error("delivery refused");
         signal.throwIfAborted();
         accepting = true;
+        if (!sentOnce) {
+          // The first message request carries the operation to the authorized session.
+          sentOnce = true;
+          wire?.send(req, { ...(source !== "text" ? { schema: req.schema } : {}) });
+          wire?.handle(req, recordedSession);
+        }
         wire?.prompt(req);
         if (attemptId !== req.attemptId) wire?.repairTurn(req);
         const response = await bound.request("/session/" + encodeURIComponent(bound.sessionId) + "/message",
@@ -278,9 +297,10 @@ export class NamedRouteOperations {
           for (const part of parts) observeEdit(part, changes, req, ctx);
           this.accepted.add(info.id);
           const handle: BackendHandle = { kind: "turn", value: info.id, wireMethod: "POST /session/:id/message", field: "info.id", lookup: "GET /session/:id/message/:messageID" };
+          const recordedTurn = snapshotHandle(handle);
           const report = ctx.observed?.report;
           if (report?.outcome === "exercised" && matchesBackendHandle(report.recoveryMapping, handle)) ctx.onBackendHandle?.(handle);
-          wire?.handle(req, handle);
+          wire?.handle(req, recordedTurn);
           reportedModel = eventModel(info.modelID, info.providerID);
         }
         return { sessionId: info.sessionID, turnId: info.id, text: parts.filter(p => p.type === "text").map(p => p.text).join("") };

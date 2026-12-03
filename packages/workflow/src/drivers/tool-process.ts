@@ -4,7 +4,7 @@ import type { BrokeredMount } from "../contracts/broker.ts";
 import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } from "../structured/result-tool.ts";
 import { admittedObservedModel, dispatchRung, deliveryFailure, verifiedSettings } from "./dispatch-policy.ts";
 import type { CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
-import { openWireLog, type WireLogWriter } from "./wire-record.ts";
+import { openWireLog, type WireAuthority, type WireLogWriter } from "./wire-record.ts";
 
 export interface ToolReply {
   readonly text: string;
@@ -46,9 +46,14 @@ export class ToolProcessOperations {
   /** The owning adapter's wire record writer (`./wire-record.ts`); absent for an ownerless instance. */
   private readonly wire: WireLogWriter | undefined;
 
-  /** `owner` is the adapter whose wire record this instance writes (opened once, here). */
-  constructor(owner?: { readonly id: string; readonly version: string }) {
-    this.wire = owner ? openWireLog(owner, () => ({ id: owner.id, version: owner.version })) : undefined;
+  /**
+   * `owner` is the adapter whose wire record this instance writes, opened once, here, with
+   * the owner module's wire `authority` (without one no record is kept).
+   */
+  constructor(owner?: { readonly id: string; readonly version: string }, authority?: WireAuthority) {
+    this.wire = owner && authority
+      ? openWireLog(authority, owner, () => ({ id: owner.id, version: owner.version }), () => ({ transport: `${owner.id} tool-process` }))
+      : undefined;
   }
 
   async run(driver: { id: string; version: string }, mode: string, transport: ToolProcessTransport,
@@ -62,15 +67,17 @@ export class ToolProcessOperations {
     args: readonly string[], req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     const wire = this.wire;
     const fail = (code: string, message: string) => toolFailure(driver.id, mode, req, code, message);
+    // The adapter's own typed refusals before any contact with the worker transport.
+    const refuse = (code: string, message: string) => { wire?.refused(req, code, "preflight"); return fail(code, message); };
     let source;
     try { source = dispatchRung(driver, mode, req, ctx); }
-    catch { return fail("structured-output-unobserved", "GATE-2 evidence for this worker route is required."); }
-    if (source !== "text" && source !== "result-tool") return fail("structured-output-unobserved", "This transport requires the tool rung.");
-    if (!ctx || !verifiedSettings(driver, mode, req, ctx)) return fail("setting-unsupported", "The selected model and effort have no matching wire observation.");
+    catch { return refuse("structured-output-unobserved", "GATE-2 evidence for this worker route is required."); }
+    if (source !== "text" && source !== "result-tool") return refuse("structured-output-unobserved", "This transport requires the tool rung.");
+    if (!ctx || !verifiedSettings(driver, mode, req, ctx)) return refuse("setting-unsupported", "The selected model and effort have no matching wire observation.");
     const unsafe = deliveryFailure(req, ctx, args);
-    if (unsafe) return fail(unsafe.code, unsafe.message);
-    if (source === "result-tool" && !ctx.broker) return fail("result-tool-absent", "An authenticated worker broker is required before tool discovery.");
-    if (this.active.has(req.opId)) return fail("operation-active", "A turn with this operation identity is already active.");
+    if (unsafe) return refuse(unsafe.code, unsafe.message);
+    if (source === "result-tool" && !ctx.broker) return refuse("result-tool-absent", "An authenticated worker broker is required before tool discovery.");
+    if (this.active.has(req.opId)) return refuse("operation-active", "A turn with this operation identity is already active.");
     const controller = new AbortController();
     const deadline = AbortSignal.timeout(req.timeoutMs);
     const signal = AbortSignal.any([controller.signal, deadline, ...(ctx.signal ? [ctx.signal] : [])]);
@@ -86,7 +93,7 @@ export class ToolProcessOperations {
       if (descriptor && deliveryFailure(req, ctx, descriptor)) return fail("credential-bearing-input", "The mounted tool descriptor failed delivery inspection.");
       signal.throwIfAborted();
       // The request reaches the transport here: the worker connection is opened for it.
-      wire?.send(req, source !== "text");
+      wire?.send(req, { ...(source !== "text" ? { schema: req.schema } : {}) });
       connection = await transport.connect(args, descriptor, req, ctx, signal);
       if (mount && (!await connection.discover(mount) || !mount.wasListed?.())) {
         return fail("result-tool-absent", "The worker did not discover the result tool on its own authenticated connection.");
@@ -122,7 +129,11 @@ export class ToolProcessOperations {
             fail("native-decode-failed", "The worker connection failed before a valid terminal settlement.");
       return { ...result, sideEffect: prompted && req.grant.level !== "read-only" ? "pending" : "none" };
     } finally {
-      try { await connection?.close(); }
+      try {
+        await connection?.close();
+        // The attempt's worker connection is closed.
+        if (connection) wire?.closed(req);
+      }
       finally { try { await mount?.unmount(); } finally { this.active.delete(req.opId); } }
     }
   }
