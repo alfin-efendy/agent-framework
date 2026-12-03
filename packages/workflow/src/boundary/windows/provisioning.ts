@@ -11,7 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isIP } from "node:net";
 import { RUNNER_PROVISIONING_ITEMS, type ProvisioningCheck, type ProvisioningReport } from "@afw/schemas";
-import { ACE_INHERIT, BATCH_LOGON_RIGHT, CREATION_PRIVILEGES, FILE_ACCESS, type FileAce, type FirewallPolicy, type FirewallRule, type WindowsApi } from "./win-api.ts";
+import { ACE_INHERIT, BATCH_LOGON_RIGHT, CREATION_PRIVILEGES, FILE_ACCESS, type FileAce, type FileSecurity, type FirewallPolicy, type FirewallRule, type WindowsApi } from "./win-api.ts";
 
 export type RunnerProvisioningItem = typeof RUNNER_PROVISIONING_ITEMS[number];
 
@@ -73,11 +73,11 @@ export const ISSUANCE_STORE_ITEM = "os.issuance-store-protected";
 export const RUNNER_ITEM_REMEDIATION: Readonly<Record<RunnerProvisioningItem | typeof RUN_REGISTRY_ITEM | typeof ISSUANCE_STORE_ITEM, string>> = Object.freeze({
   [ISSUANCE_STORE_ITEM]: "protect the issuance store (the worker-leases directory under the work root) and every directory under it: " +
     "disable inheritance so that each one's only allow entries are SYSTEM, Administrators and the runner account itself (no Users, " +
-    "Authenticated Users, Local account, This Organization or other allow, and no callback or object entry); the applier adds each " +
-    "worker's explicit inheritable deny-all",
+    "Authenticated Users, Local account, This Organization or other allow, and no callback or object entry), and make each one owned " +
+    "by SYSTEM, Administrators or the runner account; the applier adds each worker's explicit inheritable deny-all",
   [RUN_REGISTRY_ITEM]: "protect the run registry root (the runs directory under the work root): disable its inheritance so that its only " +
-    "allow entries are SYSTEM, Administrators and the runner account itself (no Users, Authenticated Users or other allow); " +
-    "the applier adds each worker's explicit inheritable deny-all",
+    "allow entries are SYSTEM, Administrators and the runner account itself (no Users, Authenticated Users or other allow), and make " +
+    "it owned by SYSTEM, Administrators or the runner account; the applier adds each worker's explicit inheritable deny-all",
   "os.windows-host": "run the confined backend on a Windows host (Windows 8 or later, for nested Job Objects)",
   "os.worker-accounts": "create at least two distinct, enabled, non-administrator local worker accounts, grant each the batch logon right, " +
     "list them in " + WORKER_ACCOUNTS_ENV + ", and give the work root no access entry for them or for Everyone, Authenticated Users, Users or BATCH",
@@ -165,7 +165,8 @@ export function runRegistryLayoutError(api: WindowsApi, registryRoot: string, ru
 
 /**
  * The shared allow-list of a directory in the trusted root (the run registry root, the
- * issuance store): a local, non-link directory whose DACL is PROTECTED (no inherited entry),
+ * issuance store): a local, non-link directory OWNED by SYSTEM, Administrators or the runner
+ * account (contract round 20 checks the owner natively), whose DACL is PROTECTED (no inherited entry),
  * carries no non-plain entry (callback, object, ...), allows only SYSTEM, Administrators or
  * the runner account, denies only through workers' explicit inheritable deny-alls, and lists
  * its explicit denies before its explicit allows. The first defect, or undefined.
@@ -173,10 +174,13 @@ export function runRegistryLayoutError(api: WindowsApi, registryRoot: string, ru
 function protectedDirectoryError(api: WindowsApi, directory: string, runner: string, name: string): string | undefined {
   const stat = lstatSync(directory, { throwIfNoEntry: false });
   if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return name + " is not a local directory";
-  let security: { readonly protected: boolean; readonly aces: readonly FileAce[] };
+  let security: FileSecurity;
   try { security = api.fileSecurity(directory); } catch { return name + "'s descriptor could not be read"; }
   if (!security.protected) return name + " inherits entries (its descriptor is not protected)";
   const administrative = [...ADMINISTRATIVE_SIDS, runner];
+  const owner = security.ownerSid;
+  if (!owner) return name + "'s owner could not be read";
+  if (!administrative.some((sid) => same(sid, owner))) return name + " is owned by an account other than SYSTEM, Administrators or the runner";
   let allowSeen = false;
   for (const ace of security.aces) {
     if (ace.aceType !== undefined) return name + " carries a non-plain (callback, object or other) entry";

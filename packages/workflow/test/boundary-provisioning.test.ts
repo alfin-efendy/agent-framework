@@ -213,16 +213,22 @@ describe("the run registry root's descriptor (os.run-registry-protected)", () =>
     // The shim keeps a protected descriptor free of inherited entries and in canonical order, so these
     // two answers are given by the emulated OS directly (a descriptor a real protected DACL cannot hold).
     ["an inherited entry", (api: FakeWindowsApi, root: string) => { const security = api.fileSecurity(root);
-      api.fileSecurity = () => ({ protected: true, aces: [...security.aces, { sid: "S-1-5-18", allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: true }] }); },
+      api.fileSecurity = () => ({ ...security, protected: true, aces: [...security.aces, { sid: "S-1-5-18", allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: true }] }); },
       "inherited entry"],
     ["a partial deny", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.WRITE_BITS, flags: 3, inherited: false }); },
       "not a worker's inheritable deny-all"],
     ["a non-inheritable deny", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 0, inherited: false }); },
       "not a worker's inheritable deny-all"],
     ["a deny after an allow", (api: FakeWindowsApi, root: string) => { const security = api.fileSecurity(root);
-      api.fileSecurity = () => ({ protected: true, aces: [...security.aces, { sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }] }); },
+      api.fileSecurity = () => ({ ...security, protected: true, aces: [...security.aces, { sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }] }); },
       "canonical order"],
     ["a missing root", (_api: FakeWindowsApi, root: string) => { rmSync(root, { recursive: true, force: true }); }, "not a local directory"],
+    // Round 20: the launcher checks the owner natively; another account's (or an unreadable) owner is refused.
+    ["a root owned by a worker account", (api: FakeWindowsApi, root: string) => { api.owners.set(path.resolve(root), "S-1-5-21-100-200-300-7001"); },
+      "owned by an account other than"],
+    ["a root owned by Users", (api: FakeWindowsApi, root: string) => { api.owners.set(path.resolve(root), "S-1-5-32-545"); }, "owned by an account other than"],
+    ["a root whose owner cannot be read", (api: FakeWindowsApi, root: string) => { const security = api.fileSecurity(root);
+      api.fileSecurity = () => ({ protected: true, aces: security.aces }); }, "owner could not be read"],
     ["a callback allow", (api: FakeWindowsApi, root: string) => { api.aces.get(path.resolve(root))!.push({ sid: "", allow: false, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false, aceType: 9 }); },
       "non-plain"],
   ] as const)("%s is refused", (_name, damage, reason) => {
@@ -235,6 +241,9 @@ describe("the run registry root's descriptor (os.run-registry-protected)", () =>
   test.skipIf(process.platform !== "win32")("natively: an icacls-protected root is sound, an inheriting directory is refused", () => {
     const { root } = provisioned();
     expect(runRegistryLayoutError(windowsApi(), root, nativeRunner())).toBeUndefined();
+    // The native reader reports the descriptor's owner: the scratch root's creator, the running account.
+    expect(windowsApi().fileSecurity(root).ownerSid).toBe(nativeRunner().toUpperCase());
+    expect(runRegistryLayoutError(windowsApi(), root, "S-1-5-21-100-200-300-7001")).toContain("owned by an account other than");
     const inheriting = path.join(suiteRoot("registry-inheriting-"), "runs");
     mkdirSync(inheriting);
     expect(runRegistryLayoutError(windowsApi(), inheriting, nativeRunner())).toContain("not protected");
@@ -283,11 +292,13 @@ describe("the issuance store's descriptors (os.issuance-store-protected)", () =>
     ["a callback entry", (api, directory) => { api.aces.get(path.resolve(directory))!.push({ sid: "", allow: false, mask: FILE_ACCESS.MODIFY, flags: 3, inherited: false, aceType: 9 }); },
       "non-plain"],
     ["an inherited entry", (api, directory) => { const read = api.fileSecurity.bind(api), key = path.resolve(directory);
-      api.fileSecurity = (target) => path.resolve(target) === key ? { protected: true, aces: [...read(target).aces, { sid: "S-1-5-18", allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: true }] } : read(target); },
+      api.fileSecurity = (target) => path.resolve(target) === key ? { ...read(target), protected: true, aces: [...read(target).aces, { sid: "S-1-5-18", allow: true, mask: FILE_ACCESS.ALL, flags: 3, inherited: true }] } : read(target); },
       "inherited entry"],
     ["a deny after an allow", (api, directory) => { const read = api.fileSecurity.bind(api), key = path.resolve(directory);
-      api.fileSecurity = (target) => path.resolve(target) === key ? { protected: true, aces: [...read(target).aces, { sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }] } : read(target); },
+      api.fileSecurity = (target) => path.resolve(target) === key ? { ...read(target), protected: true, aces: [...read(target).aces, { sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 3, inherited: false }] } : read(target); },
       "canonical order"],
+    ["a directory owned by a worker account", (api, directory) => { api.owners.set(path.resolve(directory), "S-1-5-21-100-200-300-7001"); },
+      "owned by an account other than"],
     ["a partial deny", (api, directory) => { api.aces.get(path.resolve(directory))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.WRITE_BITS, flags: 3, inherited: false }); },
       "not a worker's inheritable deny-all"],
     ["a non-inheritable deny", (api, directory) => { api.aces.get(path.resolve(directory))!.unshift({ sid: "S-1-5-21-100-200-300-7001", allow: false, mask: FILE_ACCESS.ALL, flags: 0, inherited: false }); },

@@ -511,14 +511,21 @@ function load(): WindowsApi {
       return api.fileSecurity(path).aces;
     },
     fileSecurity(path) {
-      const { descriptor, dacl } = namedDacl(path);
+      const owner = new Uint8Array(8), daclSlot = new Uint8Array(8), slot = new Uint8Array(8);
+      const status = a.GetNamedSecurityInfoW(wide(path), 1 /* SE_FILE_OBJECT */, 1 | 4 /* OWNER | DACL */, owner, null, daclSlot, null, slot);
+      if (status !== 0) fail("GetNamedSecurityInfoW", status);
+      const descriptor = pointerAt(slot);
       try {
+        const dacl = (read.ptr(ptr(daclSlot), 0) || 0) as Pointer | 0;
+        const ownerPointer = read.ptr(ptr(owner), 0) as Pointer;
+        // The owner points into the descriptor (freed below); a descriptor without one reports none.
+        const ownerSid = ownerPointer ? sidString(ownerPointer).toUpperCase() : undefined;
         const control = new Uint16Array(1), revision = new Uint32Array(1);
         if (!a.GetSecurityDescriptorControl(descriptor, control, revision)) fail("GetSecurityDescriptorControl");
         const isProtected = (control[0]! & 0x1000 /* SE_DACL_PROTECTED */) !== 0;
         // A NULL DACL grants everyone everything.
-        if (!dacl) return { protected: isProtected, aces: [{ sid: "S-1-1-0", allow: true, mask: 0x1f01ff, flags: 0x3, inherited: false }] };
-        return { protected: isProtected, aces: acesOf(dacl).map((entry) => entry.ace) };
+        const aces = !dacl ? [{ sid: "S-1-1-0", allow: true, mask: 0x1f01ff, flags: 0x3, inherited: false }] : acesOf(dacl).map((entry) => entry.ace);
+        return { protected: isProtected, aces, ...(ownerSid && { ownerSid }) };
       } finally { k.LocalFree(descriptor); }
     },
     effectiveAccess(path, token) {

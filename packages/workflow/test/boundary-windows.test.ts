@@ -10,7 +10,7 @@
 // `os-enforced`). On Linux the production construction refuses with the non-Windows
 // prerequisite.
 
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { closeSync, constants as fsConstants, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
   symlinkSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
@@ -28,7 +28,7 @@ import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
   bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile,
   installConfinedChildCreator, launcherIssuanceOf,
-  NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController, readLauncherIssuance,
+  NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController,
   type GitAdminTrialObservation, type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
@@ -58,8 +58,9 @@ import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts
 import { failWithCleanup, NativeFrame } from "../src/boundary/windows/ffi-guards.ts";
 import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
-import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isProbeProcess, launchFixture, offlinePool, probeProgram,
-  type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
+import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isolateLauncherWorkRoot, isProbeProcess, launchFixture,
+  offlinePool, probeProgram, type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
+import { issuanceStoreLayoutError, runRegistryLayoutError } from "../src/boundary/windows/provisioning.ts";
 
 // Round 16: the launcher reads the run store's NATIVE permissions itself — Windows DACLs, or
 // POSIX ACLs with a numeric uid principal on Linux. This rig emulates the Windows backend with
@@ -67,6 +68,16 @@ import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgr
 // shim mirrors its entries into the real DACLs. Tests that need a launcher issuance are
 // therefore Windows-host-only; on Linux the refusal itself is asserted (see the run-store rights).
 const NATIVE_RUN_STORE = process.platform === "win32";
+/** The launcher's specific refusal of the Windows backend's issuance on a POSIX host (round 20 names each cause). */
+const POSIX_RUN_STORE_REFUSAL = "The measured run-store access disagrees with the run-store directory permissions: native root or owner permissions differ from the issuance";
+
+// Round 20: the launcher keeps its issuance store under the CONFIGURED work root, refuses an
+// unprotected store (checking its owner natively) and takes its create-once locks inside the
+// protected store and registry root. This suite therefore establishes against its own scratch work
+// root, whose store is protected HERE — before any describe body, rig or establishment — and every
+// rig protects its registry root when it is built (see `rig()`). The configured root's store is never touched.
+const LAUNCHER_ROOT = process.platform === "win32" ? isolateLauncherWorkRoot("win-launcher-root-") : undefined;
+afterAll(() => LAUNCHER_ROOT?.restore());
 
 const RUN = randomUUID().slice(0, 8);
 const PINNED = "sha-256:" + "e".repeat(64);
@@ -125,7 +136,8 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
   const fence = new JobObjectFenceObserver(api, creator, applier, { quiesceTimeoutMs: 100 });
   const pool = offlinePool(accounts, root, (account) => api.accounts.get(account)!);
   const identity = revokingIdentitySource(pool, (id) => creator.releaseWorker(id));
-  const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence,
+  // Round 21: the launcher resolves accounts through the SAME Windows API the backends use (here the shim).
+  const launcher = new OsBoundaryLauncher({ platform: "win32", windowsApi: api, identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence,
     ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}) });
   installConfinedChildCreator(launcher, creator);
   const r: Rig = { root, api, applier, brokers, creator, runner, fence, launcher, sids, pool, identity };
@@ -149,6 +161,22 @@ async function establish(r: Rig, tag: string, grant?: Grant): Promise<Establishe
 
 const settle = () => Bun.sleep(40);
 const indexAfter = (calls: readonly string[], name: string, from: number) => calls.indexOf(name, from);
+
+describe("the launcher's issuance store and registry root are protected before any establishment (round 20)", () => {
+  test.skipIf(!NATIVE_RUN_STORE)("the suite's scratch store is protected and natively owned, and a rig's registry root is protected before its first establishment", () => {
+    const native = windowsApi();
+    const runner = native.currentUserSid();
+    expect(LAUNCHER_ROOT).toBeDefined();
+    const { workRoot, configured } = LAUNCHER_ROOT!;
+    // The launcher resolves THIS scratch root, a directory under the configured root (never the configured root itself).
+    expect(path.resolve(resolveWorkRoot().workRoot)).toBe(path.resolve(workRoot));
+    expect(path.relative(configured, workRoot).split(path.sep)[0]).toBe("suites");
+    expect(issuanceStoreLayoutError(native, workRoot, runner)).toBeUndefined();
+    expect(native.fileSecurity(path.join(workRoot, "worker-leases")).ownerSid).toBe(runner.toUpperCase());
+    const r = rig();
+    expect(runRegistryLayoutError(native, path.join(r.root, "runs"), runner)).toBeUndefined();
+  });
+});
 
 describe("the Windows confined child creator over the WindowsApi shim", () => {
   test.skipIf(!NATIVE_RUN_STORE)("establish logs the ISSUED principal on, wipes the secret, and resumes each suspended stage only after its job assignment is confirmed", async () => {
@@ -1085,7 +1113,7 @@ describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under 
     expect(measurements[0].observation.pid).not.toBe(measurements[1].observation.pid);
     for (const worker of [a, b]) {
       expect(launcherIssuanceOf(worker)!.issuance.gitAdmin).toEqual(binding);
-      expect(readLauncherIssuance(launcherIssuanceOf(worker)!.issuanceDigest)?.gitAdmin).toEqual(binding);
+      expect(r.launcher.readIssuance(launcherIssuanceOf(worker)!.issuanceDigest)?.gitAdmin).toEqual(binding);
     }
   });
 
@@ -1134,7 +1162,8 @@ describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under 
     writeFileSync(positive, "rewritten later");
     expect(() => bindLauncherGitAdminObservations([a, b], [x, y])).toThrow(/complete git-admin trial set/);
     writeFileSync(positive, bytes);
-    expect(readLauncherIssuance(x.issuanceDigest)?.gitAdmin).toBeUndefined();
+    expect(r.launcher.readIssuance(x.issuanceDigest)).toBeDefined();
+    expect(r.launcher.readIssuance(x.issuanceDigest)?.gitAdmin).toBeUndefined();
     // The measured pair seals.
     expect(bindLauncherGitAdminObservations([a, b], [x, y]).workers.map((worker) => worker.trials?.length)).toEqual([5, 5]);
   });
@@ -1210,7 +1239,8 @@ describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under 
     expect(first.trials.every((trial) => path.dirname(trial.target).startsWith(common))).toBe(true); // the issued directory, never the rewritten one
     expect(readdirSync(other).some((entry) => entry === "config.lock")).toBe(false);
     expect(() => bindLauncherGitAdminObservations([a, b], [first.observation, second.observation])).toThrow();
-    expect(readLauncherIssuance(first.observation.issuanceDigest)?.gitAdmin).toBeUndefined();
+    expect(r.launcher.readIssuance(first.observation.issuanceDigest)).toBeDefined();
+    expect(r.launcher.readIssuance(first.observation.issuanceDigest)?.gitAdmin).toBeUndefined();
   });
 
   test("a common directory replaced after issuance is refused by the observer before any trial", async () => {
@@ -1287,7 +1317,7 @@ describe("the run-store rights: a subtree deny on the registry and read-only acc
   test.skipIf(NATIVE_RUN_STORE)("on a non-Windows host the Windows backend's issuance is refused: the run store's native permissions are POSIX", async () => {
     const r = rig();
     const outcome = await r.launcher.establish(request(r, "posix-host"));
-    expect(outcome).toMatchObject({ established: false, state: "failed", reason: "The measured run-store access disagrees with the run-store directory permissions" });
+    expect(outcome).toMatchObject({ established: false, state: "failed", reason: POSIX_RUN_STORE_REFUSAL });
     expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
   });
 
@@ -1995,7 +2025,7 @@ describe("the loaded components are exactly the expected set on both launcher br
       // is free — never "busy" — and the native POSIX check then refuses the SID principal).
       const sound = await r.launcher.establish(request(r, "overlap-sound-" + branch + "-" + unique));
       if (NATIVE_RUN_STORE) expect(sound.established).toBe(true);
-      else expect(sound).toMatchObject({ established: false, state: "failed", reason: "The measured run-store access disagrees with the run-store directory permissions" });
+      else expect(sound).toMatchObject({ established: false, state: "failed", reason: POSIX_RUN_STORE_REFUSAL });
     });
   }
 
@@ -2039,7 +2069,8 @@ describe("the production construction always supplies every backend", () => {
     expect(ids).toContain("os.worker-accounts");
     expect(outcome.prerequisite).not.toMatch(/Wave|creator|implement|applier|runner|observer/i);
     expect(provisioning().checks.map((check) => check.id)).toEqual(["os.windows-host", "os.worker-accounts", "os.worker-sids",
-      "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group"]);
+      "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group", "os.run-registry-protected",
+      "os.issuance-store-protected"]);
   });
 
   test("the public construction accepts no identity pool: a supplied one is ignored and the launcher stays unprovisioned", async () => {

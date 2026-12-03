@@ -167,6 +167,11 @@ export interface FirewallPolicy {
 export interface FileSecurity {
   /** True when the DACL is protected (it inherits nothing from its parent). */
   readonly protected: boolean;
+  /**
+   * The descriptor's owner SID (upper case). Absent only when a reader cannot report it; a check
+   * that needs the owner then fails closed.
+   */
+  readonly ownerSid?: string;
   /** Every ACE in order (inherited ones included). */
   readonly aces: readonly FileAce[];
 }

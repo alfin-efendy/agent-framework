@@ -78,6 +78,47 @@ export function suiteRoot(label: string): string {
   return mkdtempSync(path.join(base, label));
 }
 
+/**
+ * Protect one SCRATCH directory under the work root the way the operator protects the run
+ * registry root and the issuance store: inheritance removed, and the only entries are full allows
+ * for SYSTEM, Administrators and the running account (the directory's creator, hence its owner).
+ * Windows only; anything outside the work root is refused.
+ */
+export function protectScratchDirectory(directory: string): void {
+  const key = path.resolve(directory);
+  const relative = path.relative(path.resolve(resolveWorkRoot().workRoot), key);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new Error("Only a scratch directory under the work root may be protected");
+  }
+  mkdirSync(key, { recursive: true });
+  const grants = ["S-1-5-18", "S-1-5-32-544", windowsApi().currentUserSid()].map((sid) => "*" + sid + ":(OI)(CI)F");
+  const result = spawnSync("icacls", [key, "/inheritance:r", "/grant:r", ...grants], { encoding: "utf8" });
+  if (result.status !== 0) throw new Error("The scratch directory could not be protected");
+}
+
+/**
+ * Round 20: the launcher keeps its issuance store at worker-leases under the CONFIGURED work root,
+ * refuses a store that is not protected (and checks the store's owner natively), and takes its
+ * create-once locks inside that store and inside the protected registry root. A suite that
+ * establishes through the Windows launcher therefore runs against its own scratch work root, whose
+ * store is protected here, before any establishment or lock. The configured root's own store is an
+ * operator matter and is never touched. Windows only (elsewhere the launcher keeps no Windows
+ * store); `restore` puts the configured work root back.
+ */
+export function isolateLauncherWorkRoot(label: string): { readonly workRoot: string; readonly configured: string; restore(): void } {
+  const variable = process.env.AFW_WORK_ROOT;
+  const configured = path.resolve(resolveWorkRoot().workRoot);
+  const workRoot = suiteRoot(label);
+  const restore = () => {
+    if (variable === undefined) delete process.env.AFW_WORK_ROOT;
+    else process.env.AFW_WORK_ROOT = variable;
+  };
+  process.env.AFW_WORK_ROOT = workRoot;
+  try { protectScratchDirectory(path.join(workRoot, "worker-leases")); }
+  catch (error) { restore(); throw error; }
+  return { workRoot, configured, restore };
+}
+
 export function offlinePool(accounts: readonly string[], workRoot = suiteRoot("lease-"),
   principal = (account: string) => account.toLowerCase()) {
   class FixturePool extends PooledIdentitySource {
@@ -152,6 +193,8 @@ export class FakeWindowsApi implements WindowsApi {
   runnerSid = "S-1-5-21-100-200-300-1001";
   /** Account -> SID of the worker accounts the shim knows. */
   readonly accounts = new Map<string, string>();
+  /** Recorded owners by resolved path (the runner owns everything else, as the creator would). */
+  readonly owners = new Map<string, string>();
   /** Override the token user a logon returns (to simulate a principal mismatch). */
   logonSid: string | undefined;
   privileges = ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeChangeNotifyPrivilege"];
@@ -337,7 +380,8 @@ export class FakeWindowsApi implements WindowsApi {
   fileSecurity(target: string): FileSecurity {
     this.#call("fileSecurity");
     const key = path.resolve(target);
-    return { protected: this.protectedPaths.has(key), aces: this.#acl(key) };
+    // A directory's owner is its creator (the runner) unless a test records another one.
+    return { protected: this.protectedPaths.has(key), aces: this.#acl(key), ownerSid: this.owners.get(key) ?? this.runnerSid };
   }
   /** An access check for MAXIMUM_ALLOWED over the canonical DACL, for the token's user and its groups. */
   effectiveAccess(target: string, token: WinHandle): number {
@@ -411,12 +455,8 @@ export class FakeWindowsApi implements WindowsApi {
   provisionRegistryRoot(root: string) {
     const key = path.resolve(root);
     mkdirSync(key, { recursive: true });
-    if (process.platform === "win32") {
-      // The real DACL names the real running account (the launcher reads it natively).
-      const grants = ["S-1-5-18", "S-1-5-32-544", windowsApi().currentUserSid()].map((sid) => "*" + sid + ":(OI)(CI)F");
-      const result = spawnSync("icacls", [key, "/inheritance:r", "/grant:r", ...grants], { encoding: "utf8" });
-      if (result.status !== 0) throw new Error("The scratch run registry root could not be protected");
-    }
+    // The real DACL names the real running account (the launcher reads it natively).
+    if (process.platform === "win32") protectScratchDirectory(key);
     // The shim's own record names the shim's runner account (what its `currentUserSid()` reports).
     this.protectedPaths.add(key);
     this.aces.set(key, [...(this.aces.get(key) ?? []).filter((ace) => !ace.inherited),
