@@ -4,7 +4,7 @@ import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMIT
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
-import { harnessName, routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
+import { harnessName, routeArgvDigest, routeExerciseOf, type RouteExercise } from "./route-exercise.ts";
 import { BOOTSTRAP_COMPONENTS, isBootstrapComponent } from "./worker-profile.ts";
 
 function digest(value: unknown): string {
@@ -171,12 +171,16 @@ export interface TrustedBootstrapObservation {
 /**
  * The canonical kind of a registered route exercise (the contract's harness-stage kind):
  * a route's own model-free protocol handshake or interaction is `protocol-handshake`, a
- * one-shot route's own diagnostic is `diagnostic`. Nothing maps to `harness-turn` (a
- * registered exercise is never a harness turn), and an unknown kind maps to nothing.
+ * one-shot route's own diagnostic is `diagnostic`, and a registered harness turn
+ * (`route-exercise.ts` `harnessTurnOf`) is `harness-turn`. An unknown kind maps to nothing. A
+ * model-free exercise's kind is always one of the first two.
  */
-export function canonicalExerciseKind(kind: string): "protocol-handshake" | "diagnostic" | undefined {
+export function canonicalExerciseKind(kind: RouteExercise["kind"]): "protocol-handshake" | "diagnostic";
+export function canonicalExerciseKind(kind: string): "protocol-handshake" | "diagnostic" | "harness-turn" | undefined;
+export function canonicalExerciseKind(kind: string): "protocol-handshake" | "diagnostic" | "harness-turn" | undefined {
   if (kind === "protocol-handshake" || kind === "offline-handshake" || kind === "no-model-interaction") return "protocol-handshake";
   if (kind === "diagnostic") return "diagnostic";
+  if (kind === "harness-turn") return "harness-turn";
   return undefined;
 }
 
