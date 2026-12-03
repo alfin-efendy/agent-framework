@@ -439,14 +439,22 @@ export async function releaseConfinedWorker(launcher: ConfinedWorkerLauncher["la
 }
 
 /**
- * Why a release is still held — the launcher's own named condition, never a guess:
- * `registry-busy` / `registry-unavailable` / `native-cleanup-pending` (its pending unopened
- * release), `fence-unavailable` / `creator-release-timeout` (its typed fence result for a
- * started worker: no witness yet, or the creator's bounded release still running — both
- * retriable), `unknown` (no live issuance answers) or `release-failed` (the release threw).
+ * Why a release is still held — the launcher's own named condition, never a guess. Every
+ * pending reason the launcher's typed results state is recorded as given and is RETRIABLE:
+ *   - its pending unopened release: `registry-busy`, `registry-unavailable`,
+ *     `native-cleanup-pending`;
+ *   - its typed fence result for a started worker: `fence-unavailable` (no witness yet),
+ *     `creator-release-timeout` (the creator's bounded release still running),
+ *     `creator-release-rejected` (the creator's release rejected early; a retry may invoke it
+ *     again) and `native-cleanup-pending` (the envelope still applied after its revocation);
+ *   - either path: `owner-grant-revocation-unverified` (the owner directory's descriptor, re-read
+ *     natively, still grants the principal).
+ * Then `unknown` (no live issuance answers) or `release-failed` (the release threw). The union
+ * is a superset of every reason the contract has stated (the last three pending ones since
+ * contract round 26), so a release typed by either revision is held with its own reason.
  */
 export type ConfinedHeldReason = "registry-busy" | "registry-unavailable" | "native-cleanup-pending" | "fence-unavailable"
-  | "creator-release-timeout" | "unknown" | "release-failed";
+  | "creator-release-timeout" | "creator-release-rejected" | "owner-grant-revocation-unverified" | "unknown" | "release-failed";
 
 /** A release's outcome with the reason of a release still held at its budget. */
 export type ConfinedReleaseResult =
@@ -456,9 +464,9 @@ export type ConfinedReleaseResult =
 /**
  * `releaseConfinedWorker` with the reason of a held result (the same semantics). A started
  * worker is returned only on the launcher's typed fence result (round 25:
- * `observeIssuedFenceResult`): `fenced` returns it; a `pending` result — the fence not
- * observable yet, or `creator-release-timeout` — is held and retried within the budget,
- * never treated as fenced.
+ * `observeIssuedFenceResult`): `fenced` returns it; ANY `pending` result — whatever reason it
+ * names — is held with that reason and retried within the budget, never treated as fenced.
+ * A pending unopened release is retried the same way.
  */
 export async function releaseConfinedWorkerResult(launcher: ConfinedWorkerLauncher["launcher"], confinement: EstablishedConfinement,
   assignment: OperationAssignment, checkout: string, grant: Grant, options: ConfinedReleaseOptions = {}): Promise<ConfinedReleaseResult> {

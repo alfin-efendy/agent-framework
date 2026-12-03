@@ -181,6 +181,8 @@ export interface ConfinedLauncherFixture {
   readonly releasedUnopened: string[];
   /** Whether the applier still holds the envelope on this descriptor. */
   applied(descriptor: EffectiveLaunchDescriptor): boolean;
+  /** Remove every owner-directory grant an `ownerGrantStays` revocation kept; how many there were. */
+  revokeKeptOwnerGrants(): number;
   /** The supervisor seam over this launcher with the offline route resolver. */
   seam(routeIdentityRoute?: string): ConfinedWorkerLauncher;
   /** How many times the rig itself laid out a scope registry root (zero when `operatorProtection: false`). */
@@ -191,7 +193,19 @@ let unique = 0;
 
 /** Build the real launcher over the test backends (unique accounts per fixture). */
 export function confinedLauncher(options: {
+  /**
+   * How many NATIVE accounts the pool holds (default 2): on Windows, disabled non-administrator
+   * local users whose SIDs the OS resolves; on a POSIX host, accounts with native uids. A fixture
+   * never asks for more than the host has: it fails with `NativeFixtureAccountsUnavailable`.
+   */
   readonly accounts?: number;
+  /**
+   * Additional accounts whose principals are SYNTHESIZED (default 0), for a test that genuinely
+   * needs more live workers at once than two native accounts: each resolves only through the
+   * launcher's composed Windows API double (as every principal of the POSIX-host rig does), never
+   * through an account the host is assumed to have. They follow the native accounts in the pool.
+   */
+  readonly syntheticAccounts?: number;
   readonly platform?: string;
   /**
    * How the OS resolves an account to its principal (default: each account is its own
@@ -229,6 +243,13 @@ export function confinedLauncher(options: {
   readonly creatorRelease?: (workerId: string) => void | Promise<void>;
   /** The launcher's stated budget for the creator's release. */
   readonly creatorReleaseWaitMs?: number;
+  /** While this answers true, the applier's revocation leaves the envelope applied (its native cleanup still pending). */
+  readonly revocationFails?: (descriptor: EffectiveLaunchDescriptor) => boolean;
+  /**
+   * While this answers true, a revocation leaves the principal's grant on its owner run
+   * directory in place (`revokeKeptOwnerGrants` removes it later).
+   */
+  readonly ownerGrantStays?: (descriptor: EffectiveLaunchDescriptor) => boolean;
 } = {}): ConfinedLauncherFixture {
   const inspectTokens = options.creationTokenInspection ?? NATIVE_TOKEN_INSPECTION;
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
@@ -251,9 +272,24 @@ export function confinedLauncher(options: {
     const uid = 400_000 + (fixtureNumber % 100_000) * 8 + index;
     return String(uid === process.getuid?.() ? uid + 1 : uid);
   };
-  const accounts = process.platform === "win32" ? disabledWindowsUsers(options.accounts ?? 4)
-    : Array.from({ length: options.accounts ?? 4 }, (_, i) => `afw-cd-${tag}-${i}`);
-  const mapping = options.sharedPrincipal ? () => nativePrincipal(accounts[0]!) : options.principal ?? nativePrincipal;
+  const nativeCount = options.accounts ?? 2;
+  const native = process.platform === "win32" ? disabledWindowsUsers(nativeCount) : posixNativeAccounts(tag, nativeCount);
+  // Synthesized accounts take the slots after the native ones (their uid on a POSIX host; on
+  // Windows the synthetic SID the composed account lookup answers for that uid).
+  const synthetic = new Map<string, number>(Array.from({ length: options.syntheticAccounts ?? 0 }, (_, i) =>
+    [`afw-cd-${tag}-synthetic-${nativeCount + i}`, nativeCount + i]));
+  if (synthetic.size > 0 && !inspectTokens) throw new Error("synthesized fixture accounts resolve only through the composed Windows API double (creation token inspection on)");
+  const syntheticUid = (index: number) => {
+    const uid = 400_000 + (fixtureNumber % 100_000) * 8 + index;
+    return String(uid === process.getuid?.() ? uid + 1 : uid);
+  };
+  const syntheticPrincipal = (account: string) => {
+    const index = synthetic.get(account)!;
+    return process.platform === "win32" ? tokenSidOf(syntheticUid(index)) : syntheticUid(index);
+  };
+  const accounts = [...native, ...synthetic.keys()];
+  const resolveNative = (account: string) => synthetic.has(account) ? syntheticPrincipal(account) : nativePrincipal(account);
+  const mapping = options.sharedPrincipal ? () => resolveNative(accounts[0]!) : options.principal ?? resolveNative;
   const resolvePrincipal = (account: string) => mapping(account).trim().toLowerCase();
   class FixturePool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
@@ -272,12 +308,16 @@ export function confinedLauncher(options: {
   // The creator-owned applier lifecycle the launcher observes (`appliedTo`): applied when
   // the creator runs the bootstrap, revoked only by a verified unopened release.
   const appliedSet = new WeakSet<EffectiveLaunchDescriptor>();
+  const keptOwnerGrants = new Set<EffectiveLaunchDescriptor>();
   const applier = {
     provisioning: "confined-dispatch-test-applier",
     applyBeforeLaunch(d: EffectiveLaunchDescriptor) { applyRunStoreEntries(d, protectScopeRoot); appliedSet.add(d); },
     revokeAfterRelease(d: EffectiveLaunchDescriptor) {
+      if (options.revocationFails?.(d)) return;
       appliedSet.delete(d);
-      revokeRunStoreEntries(d);
+      const keep = options.ownerGrantStays?.(d) ?? false;
+      if (keep) keptOwnerGrants.add(d);
+      revokeRunStoreEntries(d, keep);
     },
     // The active envelope with the run-store rights this applier verified (contract round 14),
     // derived from the issued facts — never echoed from the descriptor's own claim: a deny on
@@ -318,7 +358,8 @@ export function confinedLauncher(options: {
     // The composed token API: the launcher reads each presented handle's facts through it; a
     // uid principal (a POSIX-host rig) resolves to the synthetic SID its reading carries.
     ...(inspectTokens ? { windowsApi: {
-      lookupAccount: (name: string) => process.platform === "win32" ? windowsApi().lookupAccount(name) : undefined,
+      lookupAccount: (name: string) => synthetic.has(name) ? { sid: tokenSidOf(syntheticUid(synthetic.get(name)!)), user: true }
+        : process.platform === "win32" ? windowsApi().lookupAccount(name) : undefined,
       resolvePrincipalSid: (principal: string) => /^\d+$/.test(principal) ? tokenSidOf(principal) : undefined,
       readCreationToken(token: WinHandle): WindowsInspectedCreationTokenFacts {
         const principal = tokens.get(token);
@@ -405,6 +446,12 @@ export function confinedLauncher(options: {
   return {
     launcher, opened, established, releasedUnopened, operatorProtections: () => operatorProtections,
     applied: (descriptor) => appliedSet.has(descriptor),
+    revokeKeptOwnerGrants() {
+      const kept = [...keptOwnerGrants];
+      keptOwnerGrants.clear();
+      for (const descriptor of kept) revokeRunStoreEntries(descriptor);
+      return kept.length;
+    },
     seam(route = OFFLINE_ROUTE): ConfinedWorkerLauncher {
       return {
         launcher: {
@@ -728,16 +775,18 @@ function applyRunStoreEntries(d: EffectiveLaunchDescriptor, protectScopeRoot: (r
     unnamed(ACL_MASK, 5), unnamed(ACL_OTHER, 0)]);
 }
 
-function revokeRunStoreEntries(d: EffectiveLaunchDescriptor): void {
+/** Remove the worker's run-store entries (`keepOwnerGrant`: all but its owner directory's grant). */
+function revokeRunStoreEntries(d: EffectiveLaunchDescriptor, keepOwnerGrant = false): void {
   const owner = path.resolve(resolveWorkRoot().workRoot, d.runDirectory);
   const attempt = (step: () => void) => { try { step(); } catch { /* each entry is removed independently */ } };
   if (process.platform === "win32") {
     const api = windowsApi();
     const sid = d.principal.toUpperCase();
-    attempt(() => api.removeFileAces(owner, sid, true));
+    if (!keepOwnerGrant) attempt(() => api.removeFileAces(owner, sid, true));
     attempt(() => api.removeFileAces(d.registryDirectory, sid, false));
     return;
   }
+  if (keepOwnerGrant) return;
   attempt(() => { (libc ??= libcApi()).removexattr(cString(owner), cString("system.posix_acl_access")); });
   attempt(() => chmodSync(owner, 0o700));
 }
@@ -782,6 +831,31 @@ function nativeOwnerGrant(directory: string): { readonly principal: string; read
 }
 
 /**
+ * The test-only cap on native fixture accounts, read at each fixture's construction: with
+ * `AFW_TEST_NATIVE_ACCOUNT_LIMIT=N` set, every fixture behaves as if the host had only its first
+ * N such accounts (on Windows its first N disabled non-administrator local users; on a POSIX host
+ * N native-uid accounts), so a test that needs more native accounts at once fails here exactly
+ * as on a smaller runner. Unset: the host's own count (unbounded on a POSIX host, whose native
+ * principals are uids).
+ */
+export function nativeAccountLimit(): number | undefined {
+  const raw = process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
+  if (raw === undefined || raw.trim() === "") return undefined;
+  if (!/^\d+$/.test(raw.trim())) throw new Error(`AFW_TEST_NATIVE_ACCOUNT_LIMIT must be a non-negative integer (got "${raw}")`);
+  return Number(raw.trim());
+}
+
+/** A fixture asked for more native accounts at once than the host (or the test-only limit) offers. */
+export class NativeFixtureAccountsUnavailable extends Error {
+  override readonly name = "NativeFixtureAccountsUnavailable";
+  constructor(readonly needed: number, readonly available: number, readonly limit: number | undefined) {
+    super(`the fixture needs ${needed} native accounts at once, but ${process.platform === "win32"
+      ? `the host has ${available} disabled non-administrator local accounts`
+      : `${available} native-uid accounts are available`}${limit === undefined ? "" : ` (AFW_TEST_NATIVE_ACCOUNT_LIMIT=${limit})`}`);
+  }
+}
+
+/**
  * Disabled, non-administrator built-in local users (Windows): they only supply native SID
  * lookups for fixture principals; no fixture ever logs one on or changes it. Listed ONCE when
  * this module loads (outside every test's time budget); empty elsewhere.
@@ -791,16 +865,28 @@ const DISABLED_WINDOWS_USERS: readonly string[] = (() => {
   const listed = Bun.spawnSync(["powershell.exe", "-NoProfile", "-Command",
     "Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } | ForEach-Object Name"]);
   if (listed.exitCode !== 0) throw new Error("the disabled local fixture accounts could not be listed");
-  const users = listed.stdout.toString().trim().split(/\r?\n/).filter(Boolean);
-  if (users.length < 2) throw new Error("two disabled non-administrator local accounts are required for the fixture principals");
-  return Object.freeze(users);
+  return Object.freeze(listed.stdout.toString().trim().split(/\r?\n/).filter(Boolean));
 })();
 let disabledUserOffset = 0;
-/** Up to `count` disabled local users, rotated so consecutive fixtures start on different accounts. */
+/**
+ * Exactly `count` of the host's first disabled local users (within the test-only limit), rotated
+ * so consecutive fixtures start on different accounts — or the named refusal when there are fewer
+ * (never fewer accounts than asked).
+ */
 function disabledWindowsUsers(count: number): string[] {
-  const users = DISABLED_WINDOWS_USERS;
+  const limit = nativeAccountLimit();
+  const users = limit === undefined ? DISABLED_WINDOWS_USERS : DISABLED_WINDOWS_USERS.slice(0, limit);
+  if (count > users.length) throw new NativeFixtureAccountsUnavailable(count, users.length, limit);
+  if (count === 0) return [];
   const offset = disabledUserOffset++ % users.length;
-  return [...users.slice(offset), ...users.slice(0, offset)].slice(0, Math.min(count, users.length));
+  return [...users.slice(offset), ...users.slice(0, offset)].slice(0, count);
+}
+
+/** `count` native-uid accounts of a POSIX-host fixture, within the test-only limit when it is set. */
+function posixNativeAccounts(tag: string, count: number): string[] {
+  const limit = nativeAccountLimit();
+  if (limit !== undefined && count > limit) throw new NativeFixtureAccountsUnavailable(count, limit, limit);
+  return Array.from({ length: count }, (_, i) => `afw-cd-${tag}-${i}`);
 }
 
 /** The operator's layout of a scope registry root: Windows protected administrative descriptor; POSIX 0700 + deny-all default ACL. */

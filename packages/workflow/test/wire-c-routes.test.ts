@@ -157,6 +157,9 @@ describe("the exercise KIND is recorded through the launcher's trusted harness-s
     expect(diagnostic.outcome.receipts.harnessStage).toMatchObject({ kind: "diagnostic", exercise: "codex-exec/version" });
     const handshake = await establishTuple(fixture, "app-server", "codex", "kind-hand");
     expect(handshake.outcome.established && handshake.outcome.receipts.harnessStage?.kind).toBe("protocol-handshake");
+    // Both leases return (unopened) before the next tuple is established: two native accounts suffice.
+    expect(await fixture.launcher.releaseUnopened(diagnostic.outcome)).toEqual({ state: "released" });
+    if (handshake.outcome.established) expect(await fixture.launcher.releaseUnopened(handshake.outcome)).toEqual({ state: "released" });
     // A forged harness record for a tuple the registry does not cover is refused by the
     // launcher's own verifier before any issuance.
     const unregistered = await establishTuple(fixture, "exec", "not-a-harness", "kind-none");

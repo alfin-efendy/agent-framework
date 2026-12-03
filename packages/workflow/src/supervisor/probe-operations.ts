@@ -24,7 +24,7 @@ import type {
 } from "../instruments/seams.ts";
 import { implementationAbsence, InstrumentSourceUnavailable } from "../instruments/source.ts";
 import { routeMetering } from "./budget-metering.ts";
-import { GrantCheckedBroker } from "./confined-dispatch.ts";
+import { GrantCheckedBroker, type ConfinedHeldReason, type ConfinedReleaseResult } from "./confined-dispatch.ts";
 import { probeAttemptRuntime, type ProbeAttemptRuntime, type ProbeLeasedWorker } from "./probe-session.ts";
 
 const LABEL = /^[a-z0-9][a-z0-9-]*$/;
@@ -43,6 +43,16 @@ const LATE_RESULT_MS = 10_000;
 
 /** The worker of each held operation a dispatcher handed out (its runtime and its fresh worker). */
 const heldWorkers = new WeakMap<ProbeHeldOperation, { readonly runtime: ProbeAttemptRuntime; readonly worker: ProbeLeasedWorker }>();
+/**
+ * A probe operation's outcome whose fresh worker's release is still held (RC-5): additive to
+ * the seam's outcome, naming the launcher's reason; the worker is kept, retried and listed by
+ * `probeHeldReleases(attempt)` until it settles.
+ */
+export type ProbeOperationOutcomeWithRelease = ProbeOperationOutcome & { readonly workerHeld?: { readonly reason: ConfinedHeldReason } };
+function withWorkerRelease(outcome: ProbeOperationOutcome, release: ConfinedReleaseResult): ProbeOperationOutcomeWithRelease {
+  return release.release === "held" ? { ...outcome, workerHeld: Object.freeze({ reason: release.reason }) } : outcome;
+}
+
 /** The usage ledger probe of each attempt (its turn is opened once, on the daemon's admission owner). */
 const usageProbes = new WeakMap<ProbeAttemptRuntime, UsageLedgerProbe>();
 /** The attempt workers whose one held operation was already dispatched, per attempt (across every dispatcher of it). */
@@ -165,17 +175,20 @@ export function probeOperationDispatcher(attempt: ProbeAttempt): ProbeOperationD
         throw new Error("attempt-only tools and a superseded attempt run only on the attempt's own workers (dispatchOnWorker)");
       }
       const fresh = await runtime.establishFresh(operation.label, operation.schema);
+      let outcome: ProbeOperationOutcome;
       try {
         const request = operationRequest(fresh, operation, fresh.opId);
         const context = contextOf(fresh, request, operation, new AbortController().signal);
-        if (!context) return { dispatched: false, request, code: "fallback-unsealed" };
-        const code = refusedBefore(request, operation, context);
-        if (code !== undefined) return { dispatched: false, request, code };
-        const settlement = await runtime.driver.dispatch(request, context);
-        return { dispatched: true, request, settlement };
-      } finally {
+        const code = context ? refusedBefore(request, operation, context) : "fallback-unsealed";
+        outcome = code !== undefined ? { dispatched: false, request, code }
+          : { dispatched: true, request, settlement: await runtime.driver.dispatch(request, context!) };
+      } catch (error) {
         await runtime.releaseWorker(fresh);
+        throw error;
       }
+      // The operation's worker is released accountably; one still held is kept under the
+      // attempt's held-release bookkeeping, and the outcome says so (RC-5).
+      return withWorkerRelease(outcome, await runtime.releaseWorker(fresh));
     },
 
     async dispatchOnWorker(index, operation) {

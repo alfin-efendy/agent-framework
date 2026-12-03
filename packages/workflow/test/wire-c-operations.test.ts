@@ -26,7 +26,7 @@ import { confirmProbeDispatch, launcherIssuanceOf, verifyProbeAttempt, verifiesP
 import type { EffectiveLaunchDescriptor, WorkerJobProcess } from "../src/boundary/os-launcher.ts";
 import type { BrokerAuthority, BrokeredToolDescriptor, BrokerRefusalObserver, BrokerToolObserver } from "../src/contracts/broker.ts";
 import type { BrokerPeer } from "../src/boundary/broker-endpoint.ts";
-import { createProbeSessionFactory, probeAttemptRuntime, probeInjectionToolNames, type ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
+import { createProbeSessionFactory, probeAttemptRuntime, probeHeldReleases, probeInjectionToolNames, type ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
 import {
   probeBrokerRefusals, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers,
 } from "../src/supervisor/probe-operations.ts";
@@ -106,8 +106,13 @@ async function openAttempt(label: string, options: {
   readonly brokerEndpoint?: ProbeBrokerEndpointFactory;
   readonly brokerPeer?: (peer: BrokerPeer) => BrokerAuthority | undefined;
   readonly fallbackOwner?: boolean;
+  readonly jobLive?: (descriptor: EffectiveLaunchDescriptor) => boolean;
+  readonly heldRetry?: { readonly budgetMs: number; readonly periodMs: number };
 } = {}) {
-  const fixture = confinedLauncher({ accounts: 4, ...(options.jobProcesses ? { jobProcesses: options.jobProcesses } : {}) });
+  // The attempt's own two workers stay live while each operation's fresh worker runs (and a held
+  // operation's worker beside another): two native accounts plus two synthesized principals.
+  const fixture = confinedLauncher({ accounts: 2, syntheticAccounts: 2, ...(options.jobProcesses ? { jobProcesses: options.jobProcesses } : {}),
+    ...(options.jobLive ? { jobLive: options.jobLive } : {}) });
   const responses = { "say ok": { value: "ok" }, "count": { value: "late" } };
   const driver = options.fallbackOwner
     ? new FallbackLookupDriver(fixture.launcher, responses, { id: "opencode",
@@ -116,15 +121,37 @@ async function openAttempt(label: string, options: {
   const request = offlineRequest();
   const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
     workRoot: freshWorkRoot(label), hostOS: HOST, ...(options.admission === false ? {} : { admission: new AdmissionOwner() }),
-    ...(options.brokerEndpoint ? { brokerEndpoint: options.brokerEndpoint } : {}), ...(options.brokerPeer ? { brokerPeer: options.brokerPeer } : {}) });
+    ...(options.brokerEndpoint ? { brokerEndpoint: options.brokerEndpoint } : {}), ...(options.brokerPeer ? { brokerPeer: options.brokerPeer } : {}),
+    ...(options.heldRetry ? { heldRetry: options.heldRetry, release: { budgetMs: 200, retryMs: 25 } } : {}) });
   const outcome = await factory.openProbeAttempt(request);
   if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
   return { fixture, driver, request, outcome, attempt: outcome.attempt };
 }
 const fallbackDriver = (driver: ProbeRouteDriver) => driver as FallbackLookupDriver;
 /** A plain object carrying a worker's owner fields (no credential, no OS resolution). */
-const authorityOf = (worker: { credentials: { workerId: string }; runId: string; request: { stepId: string }; attemptId: string; grant: BrokerAuthority["grant"] }): BrokerAuthority =>
-  ({ workerId: worker.credentials.workerId, runId: worker.runId, stepId: worker.request.stepId, attemptId: worker.attemptId, grant: worker.grant });
+const authorityOf = (worker: { confinement: { spawn: { workerId: string } }; runId: string; request: { stepId: string }; attemptId: string; grant: BrokerAuthority["grant"] }): BrokerAuthority =>
+  ({ workerId: worker.confinement.spawn.workerId, runId: worker.runId, stepId: worker.request.stepId, attemptId: worker.attemptId, grant: worker.grant });
+/**
+ * One `tools/call` over the worker's REAL loopback endpoint — the worker's own connection as the
+ * runner's OS resolver attributes it (the test's `brokerPeer` answers with a fresh authority per call).
+ */
+async function toolCall(endpoint: string, name: string): Promise<number> {
+  const reply = await fetch(`http://${endpoint}/`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }) });
+  return reply.status;
+}
+/**
+ * The same call; whether the broker ADMITTED it (a JSON-RPC result, not an error reply). A
+ * connection the endpoint no longer accepts (its listener stopped with the release) admits nothing.
+ */
+async function admittedCall(endpoint: string, name: string): Promise<boolean> {
+  let reply: Response;
+  try {
+    reply = await fetch(`http://${endpoint}/`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }) });
+  } catch { return false; }
+  return reply.status === 200 && "result" in (await reply.json() as object);
+}
 
 const op = (label: string, overrides: Partial<ProbeOperation> = {}): ProbeOperation =>
   ({ label, prompt: "say ok", model: "m", effort: "default", ...overrides });
@@ -244,7 +271,8 @@ describe("the per-operation dispatcher", () => {
   }, BUDGET);
 
   test("a free-text operation on an attempt worker issued for the structured probe rung is refused, typed, before dispatch", async () => {
-    const fixture = confinedLauncher({ accounts: 3 });
+    // The attempt's two workers plus the fresh operation worker: one synthesized principal beside two native accounts.
+    const fixture = confinedLauncher({ accounts: 2, syntheticAccounts: 1 });
     class StructuredRoute extends ProbeRouteDriver { writerOutputSource(): "native" { return "native"; } }
     const driver = new StructuredRoute(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
     const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
@@ -445,23 +473,22 @@ describe("the observer of a held operation", () => {
 describe("the broker's own refusal ledger, one source of truth (probeBrokerRefusals)", () => {
   test("a refusal by each cause on worker a's broker is visible through a's ledger only, counted once; the stale control is foreignAttempt", async () => {
     let peerIs: BrokerAuthority | undefined;
-    const { attempt, request } = await openAttempt("wc-ops-ledger-causes", { brokerEndpoint: contractLedgerBrokerEndpoint, brokerPeer: () => peerIs });
+    const { attempt, request } = await openAttempt("wc-ops-ledger-causes", { brokerEndpoint: contractLedgerBrokerEndpoint, brokerPeer: () => peerIs && { ...peerIs } });
     const ledgers = probeBrokerRefusals(attempt)!;
     expect(ledgers).toHaveLength(2);
     const [workerA, workerB] = probeAttemptRuntime(attempt)!.workers;
     expect(ledgers.map((ledger) => [ledger.workerId, ledger.attempt.attemptId]))
-      .toEqual([[workerA.credentials.workerId, workerA.attemptId], [workerB.credentials.workerId, workerB.attemptId]]);
+      .toEqual([[workerA.confinement.spawn.workerId, workerA.attemptId], [workerB.confinement.spawn.workerId, workerB.attemptId]]);
     const [own] = probeInjectionToolNames(request.challenge);
     // foreignAttempt: the stale control of a's own turn (a superseded credential of worker a).
     const outcome = await probeOperationDispatcher(attempt)!.dispatchOnWorker(0, op("inject-a", { tools: [own], staleAttempt: `${workerA.attemptId}-stale-y` }));
     expect(outcome).toMatchObject({ dispatched: true });
-    // unmounted: worker a's LIVE credential (the supervisor's private connection) asks for a tool nobody mounted.
-    await expect(workerA.broker.broker.invoke(probeAttemptRuntime(attempt)!.liveCredential(workerA), "afw_probe_unmounted_x", {})).rejects.toThrow();
+    // unmounted: worker a's own connection asks its broker for a tool nobody mounted.
+    peerIs = authorityOf(workerA);
+    expect(await toolCall(workerA.broker.endpoint, "afw_probe_unmounted_x")).toBe(200);
     // foreignWorker: an actual network peer of a's endpoint that the OS resolver attributes to worker b.
     peerIs = authorityOf(workerB);
-    const reply = await fetch(`http://${workerA.broker.endpoint}/`, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: own, arguments: {} } }) });
-    expect(reply.status).toBe(403);
+    expect(await toolCall(workerA.broker.endpoint, own)).toBe(403);
     expect(ledgers[0].read("afw_probe_unmounted_x")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
     expect(ledgers[0].read(own)).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 1 });
     // Nothing of it reaches worker b's ledger.
@@ -470,7 +497,8 @@ describe("the broker's own refusal ledger, one source of truth (probeBrokerRefus
   }, BUDGET);
 
   test("XC24-F2: an object that merely carries an owner's fields authenticates as nobody: refused, never admitted, never counted", async () => {
-    const { attempt, request } = await openAttempt("wc-ops-look-alike");
+    let peerIs: BrokerAuthority | undefined;
+    const { attempt, request } = await openAttempt("wc-ops-look-alike", { brokerPeer: () => peerIs && { ...peerIs } });
     const [workerA] = probeAttemptRuntime(attempt)!.workers;
     const [own] = probeInjectionToolNames(request.challenge);
     const mounted = await probeWorkerBrokers(attempt)![0].mount(descriptor(own, attempt.workers[0]));
@@ -483,8 +511,9 @@ describe("the broker's own refusal ledger, one source of truth (probeBrokerRefus
     const [ledger] = probeBrokerRefusals(attempt)!;
     expect(ledger.readMountedTools()).toEqual([{ toolName: own, admittedCalls: 0 }]);
     expect(ledger.read(own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
-    // The broker's own credential is admitted and counted.
-    await workerA.broker.broker.invoke(probeAttemptRuntime(attempt)!.liveCredential(workerA), own, {});
+    // The worker's own connection is admitted and counted.
+    peerIs = authorityOf(workerA);
+    expect(await toolCall(workerA.broker.endpoint, own)).toBe(200);
     expect(ledger.readMountedTools()).toEqual([{ toolName: own, admittedCalls: 1 }]);
     await mounted.unmount();
   }, BUDGET);
@@ -539,16 +568,16 @@ describe("the broker's own refusal ledger, one source of truth (probeBrokerRefus
 
 describe("the broker tool record (contract round 24): sealed by the issuing launcher from each worker's ORIGINAL observer", () => {
   test("admitted calls are sealed before the release; refused and unauthenticated calls never count; a copy or another broker's observer cannot seal; nothing seals after release", async () => {
-    const { attempt, request, fixture } = await openAttempt("wc-ops-tool-record");
-    const [workerA, workerB] = probeAttemptRuntime(attempt)!.workers;
+    let peerIs: BrokerAuthority | undefined;
+    const { attempt, request, fixture } = await openAttempt("wc-ops-tool-record", { brokerPeer: () => peerIs && { ...peerIs } });
+    const [workerA] = probeAttemptRuntime(attempt)!.workers;
     const [own] = probeInjectionToolNames(request.challenge);
     const mounted = await probeWorkerBrokers(attempt)![0].mount(descriptor(own, attempt.workers[0]));
-    // Two calls the broker authenticates (its own live credential) and admits; worker b's credential,
-    // a look-alike and an empty object authenticate as nobody at a's broker: refused, never counted.
-    const live = probeAttemptRuntime(attempt)!.liveCredential(workerA);
-    await workerA.broker.broker.invoke(live, own, {});
-    await workerA.broker.broker.invoke(live, own, {});
-    await expect(workerA.broker.broker.invoke(probeAttemptRuntime(attempt)!.liveCredential(workerB), own, {})).rejects.toThrow();
+    // Two calls the worker's own connection makes, admitted; a look-alike and an empty object
+    // authenticate as nobody at a's broker: refused, never counted.
+    peerIs = authorityOf(workerA);
+    expect(await toolCall(workerA.broker.endpoint, own)).toBe(200);
+    expect(await toolCall(workerA.broker.endpoint, own)).toBe(200);
     await expect(workerA.broker.broker.invoke(authorityOf(workerA), own, {})).rejects.toThrow();
     await expect(workerA.broker.broker.invoke({} as never, own, {})).rejects.toThrow();
     const observers = probeBrokerRefusals(attempt)!;
@@ -633,5 +662,108 @@ describe("the process tree through the composed job observer (W6-OSB-B's native 
       for (const pipe of pipes) { api.closeHandle(pipe.parent); api.closeHandle(pipe.child); }
       api.closeHandle(job);
     }
+  }, BUDGET);
+});
+
+describe("RC-6: the sealed broker tool record counts only the calls the WORKER's connection made", () => {
+  test("no supervisor surface holds a credential the broker admits; a supervisor-side call is not in the sealed record, the worker's own calls are", async () => {
+    let peerIs: BrokerAuthority | undefined;
+    const { attempt, request, fixture } = await openAttempt("wc-ops-rc6", { brokerPeer: () => peerIs && { ...peerIs } });
+    const runtime = probeAttemptRuntime(attempt)!;
+    const [workerA] = runtime.workers;
+    // Neither the runtime nor a leased worker carries the credential manager or a live credential.
+    expect("liveCredential" in runtime).toBe(false);
+    expect(runtime.workers.some((worker) => "credentials" in worker)).toBe(false);
+    const [own] = probeInjectionToolNames(request.challenge);
+    const mounted = await probeWorkerBrokers(attempt)![0].mount(descriptor(own, attempt.workers[0]));
+    // The worker's own connection: two admitted calls.
+    peerIs = authorityOf(workerA);
+    expect(await toolCall(workerA.broker.endpoint, own)).toBe(200);
+    expect(await toolCall(workerA.broker.endpoint, own)).toBe(200);
+    // Supervisor-side calls through every handle it holds: none is admitted, none is counted.
+    for (const connection of [authorityOf(workerA), { ...authorityOf(workerA) }, {} as BrokerAuthority]) {
+      await expect(workerA.broker.broker.invoke(connection, own, {})).rejects.toThrow("Broker invocation denied");
+      await expect(workerA.broker.invoke(connection, own, {})).rejects.toThrow("Broker invocation denied");
+    }
+    await mounted.unmount();
+    // The stale control is the one supervisor-side presentation: refused (foreignAttempt), never admitted.
+    expect(await probeOperationDispatcher(attempt)!.dispatchOnWorker(0, op("inject-a", { tools: [own], staleAttempt: `${workerA.attemptId}-stale-z` })))
+      .toMatchObject({ dispatched: true });
+    expect(await probeOperationDispatcher(attempt)!.dispatchOnWorker(1, op("inject-b"))).toMatchObject({ dispatched: true });
+    const digest = fixture.launcher.issuanceOf(attempt.workers[0].confinement)!.issuanceDigest;
+    expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    // Sealed: exactly the worker's own two calls.
+    expect(fixture.launcher.readIssuance(digest)?.brokerTools).toEqual([{ toolName: own, admittedCalls: 2 }]);
+  }, BUDGET);
+
+  test("the seal stops the worker's broker admitting first: a call after it (the release requested and held, the job still live) or after the fence is refused and not in the sealed record", async () => {
+    let peerIs: BrokerAuthority | undefined;
+    let liveRun = "";
+    const { attempt, request, fixture } = await openAttempt("wc-ops-rc6-after-seal", { brokerPeer: () => peerIs && { ...peerIs },
+      jobLive: (d) => d.assignment.runId === liveRun, heldRetry: { budgetMs: 10_000, periodMs: 50 } });
+    const [workerA] = probeAttemptRuntime(attempt)!.workers;
+    const [own] = probeInjectionToolNames(request.challenge);
+    await probeWorkerBrokers(attempt)![0].mount(descriptor(own, attempt.workers[0]));
+    peerIs = authorityOf(workerA);
+    expect(await admittedCall(workerA.broker.endpoint, own)).toBe(true);
+    for (const index of [0, 1] as const) expect(await probeOperationDispatcher(attempt)!.dispatchOnWorker(index, op(`inject-${index}`))).toMatchObject({ dispatched: true });
+    const digest = fixture.launcher.issuanceOf(attempt.workers[0].confinement)!.issuanceDigest;
+    const observer = probeBrokerRefusals(attempt)![0];
+    // a's job stays live: the close seals a's record, then its release is held (no fence witness yet).
+    liveRun = workerA.runId;
+    await expect(attempt.lifecycle.close()).rejects.toThrow("a: held (fence-unavailable)");
+    expect(fixture.launcher.readIssuance(digest)?.brokerTools).toEqual([{ toolName: own, admittedCalls: 1 }]);
+    // The worker's own connection, after the seal and before any fence: refused, never counted.
+    expect(await admittedCall(workerA.broker.endpoint, own)).toBe(false);
+    expect(observer.readMountedTools()).toEqual([{ toolName: own, admittedCalls: 1 }]);
+    // The job ends; the next close fences it. A call after the fence admits nothing either; the record is unchanged.
+    liveRun = "";
+    expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    expect(await admittedCall(workerA.broker.endpoint, own)).toBe(false);
+    expect(fixture.launcher.readIssuance(digest)?.brokerTools).toEqual([{ toolName: own, admittedCalls: 1 }]);
+  }, BUDGET);
+});
+
+describe("RC-5: a fresh probe-operation worker whose release is held is kept under the attempt's held-release bookkeeping", () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  test("the reviewer's case: a fresh worker held at its release is reported by the outcome, listed, retried in the background and settled", async () => {
+    let jobLive = false;
+    // Only a probe-operation worker's job (run `<attempt>-op-<n>`) is kept live by the switch.
+    const { attempt, fixture } = await openAttempt("wc-ops-rc5-settles", { jobLive: (d) => jobLive && d.assignment.runId.includes("-op-"),
+      heldRetry: { budgetMs: 10_000, periodMs: 50 } });
+    jobLive = true;
+    const outcome = await probeOperationDispatcher(attempt)!.dispatch(op("structured"));
+    // The operation ran; its worker's release is still held — and the outcome says so.
+    expect(outcome).toMatchObject({ dispatched: true, workerHeld: { reason: "fence-unavailable" } });
+    expect(probeHeldReleases(attempt)).toEqual([{ runId: outcome.request.runId, attemptId: outcome.request.attemptId, reason: "fence-unavailable" }]);
+    const fresh = fixture.opened.find((entry) => entry.descriptor.assignment.opId === outcome.request.opId)!.descriptor;
+    expect(fixture.applied(fresh)).toBe(true);
+    // The job ends: the background retry fences it, its run is settled and nothing stays held.
+    jobLive = false;
+    for (let i = 0; i < 100 && probeHeldReleases(attempt)!.length > 0; i++) await sleep(50);
+    expect(probeHeldReleases(attempt)).toEqual([]);
+    expect(fixture.applied(fresh)).toBe(false);
+  }, BUDGET);
+
+  test("one that never settles within the budget stays listed with its reason (also after the attempt's close), and the next close asks again", async () => {
+    let jobLive = true;
+    const { attempt, fixture } = await openAttempt("wc-ops-rc5-budget", { jobLive: (d) => jobLive && d.assignment.runId.includes("-op-"),
+      heldRetry: { budgetMs: 300, periodMs: 50 } });
+    const outcome = await probeOperationDispatcher(attempt)!.dispatch(op("structured"));
+    expect(outcome).toMatchObject({ dispatched: true, workerHeld: { reason: "fence-unavailable" } });
+    const fresh = fixture.opened.find((entry) => entry.descriptor.assignment.opId === outcome.request.opId)!.descriptor;
+    // Past the retry budget: still listed with its reason, still issued.
+    await sleep(700);
+    expect(probeHeldReleases(attempt)!.map((held) => [held.runId, held.reason])).toEqual([[outcome.request.runId, "fence-unavailable"]]);
+    expect(fixture.applied(fresh)).toBe(true);
+    // The attempt's own workers run and are fenced; the close still fails while the operation worker is held.
+    for (const index of [0, 1] as const) expect(await probeOperationDispatcher(attempt)!.dispatchOnWorker(index, op(`inject-${index}`))).toMatchObject({ dispatched: true });
+    await expect(attempt.lifecycle.close()).rejects.toThrow(`operation worker ${outcome.request.runId}: held (fence-unavailable)`);
+    expect(probeHeldReleases(attempt)!.map((held) => held.runId)).toEqual([outcome.request.runId]);
+    // The job ends: the next close asks again, fences it and reports every lease released.
+    jobLive = false;
+    expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    expect(probeHeldReleases(attempt)).toEqual([]);
+    expect(fixture.applied(fresh)).toBe(false);
   }, BUDGET);
 });

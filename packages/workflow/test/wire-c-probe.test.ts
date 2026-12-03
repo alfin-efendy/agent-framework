@@ -34,7 +34,10 @@ import { grantCanonicalString } from "../src/permissions/grant.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
-import { ConfinedRecordingDriver, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher, hasTrustedRegistryLayout, tokenSidOf } from "./_confined-doubles.ts";
+import {
+  ConfinedRecordingDriver, NativeFixtureAccountsUnavailable, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher,
+  hasTrustedRegistryLayout, tokenSidOf,
+} from "./_confined-doubles.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { markLogExecution } from "../src/supervisor/log-relay.ts";
 import { createRunDirectory, createRunScopedDirectory, ensureTrustedRegistryRoot, RunRegistryRootMissing } from "../src/supervisor/registry-root.ts";
@@ -80,7 +83,8 @@ function streamEvidence(request: ProbeAttemptRequest) {
 
 /** The STOCK probe-scoped daemon over the real launcher fixture (only the binary lookup is the test's). */
 async function stockProbes(label: string, options: { fixture?: ReturnType<typeof confinedLauncher>; evidence?: ReturnType<typeof streamEvidence> } = {}) {
-  const fixture = options.fixture ?? confinedLauncher({
+  // The attempt's two workers stay live while a probe operation's fresh worker runs: one synthesized principal beside two native accounts.
+  const fixture = options.fixture ?? confinedLauncher({ syntheticAccounts: 1,
     childStdout: () => JSON.stringify({ type: "result", subtype: "success", structured_output: { ok: true }, session_id: "s-1" }) + "\n",
   });
   const workRoot = freshWorkRoot(label);
@@ -107,6 +111,52 @@ async function openWorker(launcher: OsBoundaryLauncher, attempt: ProbeAttempt, i
     spawn.outputSource as "text" | "native" | "result-tool" | "repair");
   await child.exited;
 }
+
+describe("the fixture's native accounts: never more than the host offers (AFW_TEST_NATIVE_ACCOUNT_LIMIT)", () => {
+  /** Run with the test-only limit set to `limit` (or unset), restoring the caller's value. */
+  function withLimit<T>(limit: string | undefined, run: () => T): T {
+    const previous = process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
+    if (limit === undefined) delete process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
+    else process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT = limit;
+    try { return run(); } finally {
+      if (previous === undefined) delete process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
+      else process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT = previous;
+    }
+  }
+
+  test("asked for more native accounts than the (simulated) host has, a fixture fails with the named error stating both counts — never with fewer accounts", () => {
+    withLimit("1", () => {
+      let error: unknown;
+      try { confinedLauncher({ accounts: 2 }); } catch (thrown) { error = thrown; }
+      expect(error).toBeInstanceOf(NativeFixtureAccountsUnavailable);
+      expect(error).toMatchObject({ name: "NativeFixtureAccountsUnavailable", needed: 2, available: 1, limit: 1 });
+      expect((error as Error).message).toContain("needs 2 native accounts at once");
+      expect((error as Error).message).toContain("AFW_TEST_NATIVE_ACCOUNT_LIMIT=1");
+      // The default pool is two native accounts: refused the same way under a limit of one.
+      expect(() => confinedLauncher()).toThrow(NativeFixtureAccountsUnavailable);
+      // Within the limit, synthesized principals add live workers without another native account.
+      expect(() => confinedLauncher({ accounts: 1, syntheticAccounts: 2 })).not.toThrow();
+    });
+    withLimit("two", () => expect(() => confinedLauncher()).toThrow("AFW_TEST_NATIVE_ACCOUNT_LIMIT must be a non-negative integer"));
+  });
+
+  test("a probe attempt opens over ONE native account and one synthesized principal; the synthesized principal resolves only through the composed account lookup", async () => {
+    await withLimit("1", async () => {
+      const fixture = confinedLauncher({ accounts: 1, syntheticAccounts: 1 });
+      const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+        drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
+        workRoot: freshWorkRoot("wc-accounts-synthetic"), hostOS: HOST });
+      const outcome = await factory.openProbeAttempt(offlineRequest());
+      if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+      const accounts = outcome.attempt.workers.map((worker) => launcherIssuanceOf(worker.confinement)!.issuance.account);
+      expect(new Set(accounts).size).toBe(2);
+      const synthetic = accounts.filter((account) => account.includes("-synthetic-"));
+      expect(synthetic).toHaveLength(1);
+      // The host itself knows no such account.
+      if (process.platform === "win32") expect(windowsApi().lookupAccount(synthetic[0]!)).toBeUndefined();
+    });
+  }, 30_000);
+});
 
 describe("RB-B02: the stock factory resolves the exact requested tuple (key and mode verified separately)", () => {
   test("a stock Pi RPC positive opens both workers on `pi --mode rpc` and verifies through the default check", async () => {
@@ -547,8 +597,8 @@ describe("contract round 11: the daemon scope is handed to the launcher as the t
 });
 
 describe("the supervisor-side run control of the probe runs (spec 7.2): only the OS-attested owner, never the sealed entry", () => {
-  async function openAttempt(label: string) {
-    const fixture = confinedLauncher({ accounts: 4 });
+  async function openAttempt(label: string, accounts: { readonly accounts: number; readonly syntheticAccounts?: number } = { accounts: 2 }) {
+    const fixture = confinedLauncher(accounts);
     const workRoot = freshWorkRoot(label);
     const factory = createProbeSessionFactory({ launcher: fixture.launcher,
       drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route, workRoot, hostOS: HOST });
@@ -600,7 +650,8 @@ describe("the supervisor-side run control of the probe runs (spec 7.2): only the
 
   test("a run of another attempt, or no run at all, is refused", async () => {
     const first = await openAttempt("wc-ctl-foreign-a");
-    const second = await openAttempt("wc-ctl-foreign-b");
+    // Both attempts stay live: the second's two principals are synthesized (the first holds both native accounts).
+    const second = await openAttempt("wc-ctl-foreign-b", { accounts: 0, syntheticAccounts: 2 });
     denied(await first.channel.control(second.owner(0), "status", second.runId(0)));
     denied(await first.channel.control(first.owner(0), "stop", second.runId(0)));
     denied(await first.channel.control(first.owner(0), "result", "run-that-does-not-exist"));
@@ -703,13 +754,18 @@ describe("the supervisor-side run control of an OS control attempt's two runs (G
   });
 
   test("it is built only over the two live workers of one OS control attempt in that daemon scope's run registry", async () => {
-    const fixture = confinedLauncher({ accounts: 4 });
+    const fixture = confinedLauncher({ accounts: 2 });
     const { scope, pair } = await establishOsControlPair(fixture, "wc-osc-construct");
     // Swapped run ids, another daemon scope, a single run twice.
     expect(() => osControlRunControlChannel([{ ...pair[0], runId: pair[1].runId }, { ...pair[1], runId: pair[0].runId }], scope))
       .toThrow("issued run");
     expect(() => osControlRunControlChannel(pair, freshWorkRoot("wc-osc-other-scope"))).toThrow("issued run");
     expect(() => osControlRunControlChannel([pair[0], pair[0]], scope)).toThrow("one OS control attempt");
+    // A released lease is not a live worker.
+    expect(await fixture.launcher.releaseUnopened(pair[1].confinement)).toEqual({ state: "released" });
+    expect(() => osControlRunControlChannel(pair, scope)).toThrow("no live launcher issuance");
+    // The pair's leases return before the probe attempt takes its two principals.
+    expect(await fixture.launcher.releaseUnopened(pair[0].confinement)).toEqual({ state: "released" });
     // A probe attempt's two workers are not an OS control attempt.
     const factory = createProbeSessionFactory({ launcher: fixture.launcher,
       drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
@@ -720,9 +776,6 @@ describe("the supervisor-side run control of an OS control attempt's two runs (G
       readonly [ControlledRun, ControlledRun];
     expect(() => osControlRunControlChannel(probeRuns, path.dirname(path.join(resolveWorkRoot().workRoot, ...probe.attempt.runStore.split("/")))))
       .toThrow("one OS control attempt");
-    // A released lease is not a live worker.
-    expect(await fixture.launcher.releaseUnopened(pair[1].confinement)).toEqual({ state: "released" });
-    expect(() => osControlRunControlChannel(pair, scope)).toThrow("no live launcher issuance");
   });
 });
 
@@ -812,7 +865,8 @@ describe("RR18-03: a registry root removed after it was ensured is never recreat
   });
 
   test("a probe operation's worker whose daemon-scope root vanished after the attempt opened fails with the named reason, and no root comes back", async () => {
-    const fixture = confinedLauncher({ accounts: 4 });
+    // The attempt's two workers stay live while the operation's worker is set up: one synthesized principal for it.
+    const fixture = confinedLauncher({ accounts: 2, syntheticAccounts: 1 });
     const workRoot = freshWorkRoot("wc-rr18-probe");
     const driver = new ConfinedRecordingDriver(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
     const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
@@ -888,7 +942,8 @@ describe("contract round 23 (RR18-02, XC22-m1): every release is requested, awai
     const hold = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
     // Attempt 1 issues bootstraps 1 and 2; attempt 2's first establishment (3) is held inside its census lock.
-    const fixture = confinedLauncher({ accounts: 4, holdBootstrap: { at: 3, until: hold.promise, entered: entered.resolve } });
+    // Two attempts overlap (the first's two workers live while the second establishes): the second's principals are synthesized.
+    const fixture = confinedLauncher({ accounts: 2, syntheticAccounts: 2, holdBootstrap: { at: 3, until: hold.promise, entered: entered.resolve } });
     const workRoot = freshWorkRoot("wc-r23-sibling");
     const first = await scopeFactory(fixture, workRoot).openProbeAttempt(offlineRequest());
     if (!first.opened) throw new Error(`the first attempt did not open: ${first.reason}`);
