@@ -52,6 +52,52 @@ export interface JobProcess {
   readonly creationTime: string;
 }
 
+/** A Job Object's notification on its completion port: the message and the process id it names. */
+export interface JobPortMessage {
+  readonly message: number;
+  readonly pid: number;
+}
+
+/** The job messages the harness-turn timeline reads (JOB_OBJECT_MSG_*). */
+export const JOB_MESSAGE = Object.freeze({ NEW_PROCESS: 6, EXIT_PROCESS: 7, ABNORMAL_EXIT_PROCESS: 8 });
+
+/** What the observer reads from a process it opened and HOLDS (its handle pins the process id). */
+export interface PinnedProcessFacts {
+  /** The OS creation time (a FILETIME, decimal). */
+  readonly creationTime: string;
+  /** The OS exit time and exit code, once the process has exited. */
+  readonly exitTime?: string;
+  readonly exitCode?: number;
+  /** The parent process id the OS records for it. */
+  readonly parentPid: number;
+  /** The full image path (the observer reduces it to a base name for any record). */
+  readonly image: string;
+  /** The token user SID. */
+  readonly principal: string;
+  /** The command line the process was created with. */
+  readonly commandLine: string;
+}
+
+/** One job message as the watcher thread saw it: a new member arrives opened (its handle held) with its facts, or as a gap. */
+export interface JobWatchEvent {
+  readonly message: number;
+  readonly pid: number;
+  /** When the watcher saw it (ISO). */
+  readonly at: string;
+  readonly member?: { readonly handle: WinHandle; readonly facts: PinnedProcessFacts };
+  /** Why a new member could not be opened or read (a gap). */
+  readonly error?: string;
+}
+
+/** A job's completion port watched on a thread of its own. */
+export interface JobWatch {
+  /** Every event delivered so far (each once). */
+  take(): readonly JobWatchEvent[];
+  /** Resolves once every message queued on the port so far was delivered (bounded by `timeoutMs`; false when it was not). */
+  drain(timeoutMs: number): Promise<boolean>;
+  close(): void;
+}
+
 /** A failed Windows call: the API name and the Windows error code, nothing else. */
 export class WindowsApiError extends Error {
   constructor(readonly api: string, readonly code: number) {
@@ -275,6 +321,18 @@ export interface WindowsApi {
    * shortened, and an empty list always means an observed empty job.
    */
   jobProcesses(job: WinHandle): readonly JobProcess[];
+  /**
+   * An I/O completion port associated with the job, to be done BEFORE any process is assigned:
+   * the OS then posts every member's arrival (with its process id) and exit on it.
+   */
+  associateJobPort(job: WinHandle): WinHandle;
+  /** The next message the job posted on its port, waiting at most `timeoutMs` (default 0: never blocks); undefined when none came. */
+  nextJobMessage(port: WinHandle, timeoutMs?: number): JobPortMessage | undefined;
+  /**
+   * Watch the job's port on a thread of its own: each new member is opened and its facts read the
+   * moment the OS reports it (a short-lived member cannot exit unseen); the observer holds the handles.
+   */
+  watchJob(port: WinHandle): JobWatch;
 
   // ---- processes and pipes ---------------------------------------------------
   /** An owner-only pipe; `childReads` picks the direction. */
@@ -304,6 +362,8 @@ export interface WindowsApi {
   effectiveAccess(path: string, token: WinHandle): number;
   /** Add an explicit allow (replacing this SID's allows) or deny ACE, inheritable to children. */
   setFileAce(path: string, sid: string, allow: boolean, mask: number): void;
+  /** Replace a path's DACL with the given SDDL DACL, protected (it inherits nothing from its parent). */
+  setProtectedDacl(path: string, sddl: string): void;
   /** Remove every EXPLICIT allow (or deny) ACE of a SID from a path's DACL. */
   removeFileAces(path: string, sid: string, allow: boolean): void;
 
@@ -319,6 +379,12 @@ export interface WindowsApi {
   processTokenFacts(pid: number, jobs: readonly WinHandle[]): TokenFacts | undefined;
   /** The full image path of a live process, read from the OS (undefined when it cannot be opened). */
   processImage(pid: number): string | undefined;
+  /** Open a process for limited query and synchronize and HOLD the handle (pinning its id); throws when it cannot be opened. */
+  openProcessPinned(pid: number): WinHandle;
+  /** The facts of a pinned process, read through that handle (throws when any of them cannot be read). */
+  pinnedProcessFacts(process: WinHandle): PinnedProcessFacts;
+  /** A pinned process's exit time and code once it has exited (undefined while it runs); throws when they cannot be read. */
+  pinnedProcessExit(process: WinHandle): { readonly exitTime: string; readonly exitCode: number } | undefined;
 
   // ---- egress rules ----------------------------------------------------------
   /** The EFFECTIVE (active-store) policy of a Windows Firewall rule group and every block-override rule. */

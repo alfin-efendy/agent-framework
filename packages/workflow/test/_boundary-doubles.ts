@@ -10,7 +10,7 @@ export { InProcessPolicyBoundary as TestDoubleBoundary } from "../src/execution-
 import { fenceEvidenceDigest, type FenceObservation } from "../src/boundary/fence-witness.ts";
 import type { FenceBinding, OperationAssignment, WriterFenceSource, WriterFenceWitness } from "../src/contracts/commit-service.ts";
 import {
-  secretBuffer, WindowsApiError, JOB_LIMIT, JOB_UI_RESTRICT_ALL, ACE_INHERIT_ONLY,
+  secretBuffer, WindowsApiError, JOB_LIMIT, JOB_MESSAGE, JOB_UI_RESTRICT_ALL, ACE_INHERIT_ONLY, type JobPortMessage, type JobWatch, type JobWatchEvent, type PinnedProcessFacts,
   type CreatedProcess, type FileAce, type FileSecurity, type TokenFacts, type FirewallPolicy, type FirewallRule, type LocalUserInfo, type PipePair, type ProcessSpec,
   type SecretBuffer, type WindowsApi, type WinHandle,
 } from "../src/boundary/windows/win-api.ts";
@@ -171,12 +171,14 @@ export interface FakeProcess {
   suspended: boolean;
   exited?: number;
   jobs: Set<WinHandle>;
+  /** The parent process id the shim reports (the observer's parent chain). */
+  parentPid?: number;
   stdin?: FakePipe;
   stdout?: FakePipe;
   buffer: string;
   chain: Promise<void>;
 }
-interface FakeJob { limitFlags: number; activeProcessLimit: number; ui: number; members: Set<FakeProcess>; total: number }
+interface FakeJob { limitFlags: number; activeProcessLimit: number; ui: number; members: Set<FakeProcess>; total: number; port?: WinHandle }
 
 const SECRET_MARKER = "afw-shim-secret-value";
 
@@ -356,6 +358,68 @@ export class FakeWindowsApi implements WindowsApi {
     j.members.add(p);
     j.total++;
     p.jobs.add(job);
+    if (j.port !== undefined) this.#portQueues.get(j.port)?.push({ message: JOB_MESSAGE.NEW_PROCESS, pid: p.pid });
+  }
+  readonly #portQueues = new Map<WinHandle, JobPortMessage[]>();
+  readonly #pinned = new Map<WinHandle, FakeProcess>();
+  /** The protected DACLs set through the shim (path -> SDDL), as the shim records them. */
+  readonly protectedDacls = new Map<string, string>();
+  setProtectedDacl(target: string, sddl: string): void {
+    this.#call("setProtectedDacl");
+    if (this.failOn.has("setProtectedDacl")) throw new WindowsApiError("SetNamedSecurityInfoW", this.failOn.get("setProtectedDacl")!);
+    this.protectedDacls.set(target, sddl);
+  }
+  associateJobPort(job: WinHandle): WinHandle {
+    this.#call("associateJobPort");
+    const j = this.jobs.get(job);
+    if (!j || !this.open.has(job)) throw new WindowsApiError("SetInformationJobObject", 6);
+    const port = this.#handle();
+    j.port = port;
+    this.#portQueues.set(port, []);
+    return port;
+  }
+  /** The shim's watcher: synchronous (each new member is opened when the events are taken). */
+  watchJob(port: WinHandle): JobWatch {
+    this.#call("watchJob");
+    const take = (): JobWatchEvent[] => {
+      const events: JobWatchEvent[] = [];
+      for (let message = this.nextJobMessage(port); message; message = this.nextJobMessage(port)) {
+        const at = new Date().toISOString();
+        if (message.message !== JOB_MESSAGE.NEW_PROCESS) { events.push({ ...message, at }); continue; }
+        try {
+          const handle = this.openProcessPinned(message.pid);
+          events.push({ ...message, at, member: { handle, facts: this.pinnedProcessFacts(handle) } });
+        } catch (error) { events.push({ ...message, at, error: (error as Error).message }); }
+      }
+      return events;
+    };
+    return { take, drain: async () => true, close: () => {} };
+  }
+  nextJobMessage(port: WinHandle, _timeoutMs = 0): JobPortMessage | undefined {
+    this.#call("nextJobMessage");
+    if (!this.open.has(port)) throw new WindowsApiError("GetQueuedCompletionStatus", 6);
+    return this.#portQueues.get(port)?.shift();
+  }
+  openProcessPinned(pid: number): WinHandle {
+    this.#call("openProcessPinned");
+    const p = this.processes.find((x) => x.pid === pid);
+    if (!p || this.failOn.has("openProcessPinned")) throw new WindowsApiError("OpenProcess", this.failOn.get("openProcessPinned") ?? 87);
+    const handle = this.#handle();
+    this.#pinned.set(handle, p);
+    return handle;
+  }
+  pinnedProcessExit(process: WinHandle): { readonly exitTime: string; readonly exitCode: number } | undefined {
+    this.#call("pinnedProcessExit");
+    const p = this.#pinned.get(process);
+    if (!p || !this.open.has(process)) throw new WindowsApiError("GetExitCodeProcess", 6);
+    return p.exited === undefined ? undefined : { exitTime: String(BigInt(p.creationTime) + 10_000_000n), exitCode: p.exited };
+  }
+  pinnedProcessFacts(process: WinHandle): PinnedProcessFacts {
+    this.#call("pinnedProcessFacts");
+    const p = this.#pinned.get(process);
+    if (!p || !this.open.has(process)) throw new WindowsApiError("GetProcessTimes", 6);
+    return { creationTime: p.creationTime, parentPid: p.parentPid ?? 4, image: p.spec.application, principal: p.sid, commandLine: p.spec.argv.join(" "),
+      ...(p.exited !== undefined ? { exitTime: String(BigInt(p.creationTime) + 10_000_000n), exitCode: p.exited } : {}) };
   }
   inJob(process: WinHandle, job: WinHandle) {
     this.#call("inJob");
@@ -572,7 +636,12 @@ export class FakeWindowsApi implements WindowsApi {
   leaked(): WinHandle[] { return [...this.open]; }
 
   #exit(p: FakeProcess, code: number): void {
-    if (p.exited === undefined) p.exited = code;
+    if (p.exited !== undefined) return;
+    p.exited = code;
+    for (const job of p.jobs) {
+      const port = this.jobs.get(job)?.port;
+      if (port !== undefined) this.#portQueues.get(port)?.push({ message: JOB_MESSAGE.EXIT_PROCESS, pid: p.pid });
+    }
   }
   #feed(p: FakeProcess): void {
     if (p.suspended || p.exited !== undefined || !p.stdin) return;

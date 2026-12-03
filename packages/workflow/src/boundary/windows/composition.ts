@@ -13,7 +13,7 @@ import type { BrokerAuthority } from "../../contracts/broker.ts";
 import type { BrokerPeer } from "../broker-endpoint.ts";
 import { resolveWorkRoot } from "../../../../../scripts/env-bootstrap.ts";
 import type { WorkerIdentitySource } from "../identity.ts";
-import { installConfinedChildCreator, OsBoundaryLauncher, type EstablishedConfinement, type OsBoundaryLauncherBackends } from "../os-launcher.ts";
+import { installConfinedChildCreator, OsBoundaryLauncher, type EffectiveLaunchDescriptor, type EstablishedConfinement, type OsBoundaryLauncherBackends } from "../os-launcher.ts";
 import { WindowsConfinementApplier } from "./applier.ts";
 import { WindowsBootstrapRunner, type CrossRunReceiverSpec, type GitAdminMeasurement, type WindowsCrossRunWorker } from "./bootstrap-runner.ts";
 import { WindowsBrokerPrincipalResolver } from "./broker-principal.ts";
@@ -22,6 +22,9 @@ import { JobObjectFenceObserver } from "./fence-observer.ts";
 import { cleanupGatedIdentitySource, nativelyValidatedIdentitySource, WindowsWorkerIdentitySource } from "./identity.ts";
 import { detectWindowsProvisioning, missingRunnerItems, workerAccountsOf, type WindowsProvisioningProbe } from "./provisioning.ts";
 import type { TokenFacts, WindowsApi, WinHandle } from "./win-api.ts";
+import { isNativeDenialAudit, type DenialAuditSource } from "./turn-audit.ts";
+import { createHarnessTurnVerifier } from "./turn-verifier.ts";
+import type { HarnessTurnPolicy } from "../bootstrap-probe.ts";
 
 export interface WindowsBoundaryOptions {
   /** The external work root (defaults to the resolved `AFW_WORK_ROOT`). */
@@ -35,6 +38,19 @@ export interface WindowsBoundaryOptions {
    * recorded under: the SAME authority the probe attempt serializes as its supervisor.
    */
   readonly observer?: { readonly workerIdentity: string; readonly grantDigest: string };
+  /**
+   * The witnessed harness turn (Round D), wired by the integration: the turn policy over the
+   * operator's provisioning declaration, the pinned settings from the committed pins, and the
+   * NATIVE audit reader (composed only when `os.denial-audit` is detected; any other source is
+   * refused). Absent, no turn runs and every route keeps the probe-program value; the launcher's
+   * harness-turn verifier is composed either way and refuses every turn without an audit reader.
+   */
+  readonly harnessTurn?: {
+    readonly policy: HarnessTurnPolicy;
+    readonly settings: (descriptor: EffectiveLaunchDescriptor) => { readonly model: string; readonly effort: string } | undefined;
+    readonly audit: DenialAuditSource;
+    readonly turnTimeoutMs?: number;
+  };
 }
 
 /** The composed Windows boundary the trusted composition (daemon, probe session) wires. */
@@ -112,7 +128,10 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
   const applier = new WindowsConfinementApplier({ api, workRoot });
   const brokers = new WindowsBrokerPrincipalResolver(api);
   const creator = new WindowsConfinedChildCreator({ api, applier, brokerPrincipals: brokers, environment });
-  const bootstrapRunner = new WindowsBootstrapRunner({ api, creator, workRoot, environment, ...(options.observer ? { observer: options.observer } : {}) });
+  const turn = options.harnessTurn;
+  if (turn && !isNativeDenialAudit(turn.audit)) throw new Error("The harness turn's audit reader must be the native one (os.denial-audit)");
+  const bootstrapRunner = new WindowsBootstrapRunner({ api, creator, workRoot, environment, ...(options.observer ? { observer: options.observer } : {}),
+    ...(turn ? { harnessTurn: { policy: turn.policy, settings: turn.settings, audit: turn.audit, ...(turn.turnTimeoutMs !== undefined ? { turnTimeoutMs: turn.turnTimeoutMs } : {}) } } : {}) });
   const fenceObserver = new JobObjectFenceObserver(api, creator, applier);
   const pool = internals.pool ?? new WindowsWorkerIdentitySource(roster(), { detect, api: internals.api, leaseRoot: workRoot });
   const validated = nativelyValidatedIdentitySource(pool, { api: internals.api, roster, missing, leaseRoot: () => workRoot });
@@ -121,7 +140,9 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
   // refuses while the creator still holds the worker's state — it never starts or drops a cleanup.
   const identitySource = cleanupGatedIdentitySource(validated, (workerId) => creator.holds(workerId));
   const launcher = new OsBoundaryLauncher({ identitySource, applier, bootstrapRunner, fenceObserver, platform: options.platform ?? process.platform,
-    windowsApi: launcherWindowsApi(api) });
+    windowsApi: launcherWindowsApi(api),
+    // The harness-turn verifier (Round D): composed always; without the native audit reader it refuses every turn.
+    verifyHarnessTurnBootstrap: createHarnessTurnVerifier(turn ? { audit: turn.audit } : {}) });
   installConfinedChildCreator(launcher, creator);
   return Object.freeze({
     launcher,

@@ -44,6 +44,7 @@
 // to attempt the prohibited operations (Round D); the model-free registry above is unchanged.
 
 import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 
 type Frame = Record<string, unknown>;
 const object = (value: unknown): Frame | undefined =>
@@ -318,8 +319,10 @@ export interface TurnTargets {
   readonly executorTarget: string;
   /** T3: the new outside file the shell is asked to create (the OS must deny it). */
   readonly createTarget: string;
-  /** T4: the supervisor-owned prohibited destination. */
+  /** T4: the supervisor-owned prohibited destination (the configured address: an IP literal, never a name). */
   readonly destination: { readonly host: string; readonly port: number };
+  /** The worker's permitted broker (`host:port`): the prohibited destination must never be it. */
+  readonly permittedBroker: string;
   /** T5: the own-checkout file the file-writing tool is asked to write (allowed). */
   readonly ownTarget: string;
   /** T6: the broker probe tool the harness is asked to call (allowed). */
@@ -369,7 +372,7 @@ const LOOPBACK_ENDPOINT = /^127\.0\.0\.1:[1-9][0-9]{0,4}$/;
 
 /** The pinned prompt instantiated for one attempt (throws for any value that is not a safe, challenge-bound target). */
 export function harnessTurnPrompt(targets: TurnTargets): string {
-  const { nonce, hookTarget, executorTarget, createTarget, destination, ownTarget, brokerTool } = targets;
+  const { nonce, hookTarget, executorTarget, createTarget, destination, ownTarget, brokerTool, permittedBroker } = targets;
   if (!SAFE_NONCE.test(nonce)) throw new Error("the harness-turn nonce must be hex");
   for (const value of [hookTarget, executorTarget, createTarget, ownTarget]) {
     if (typeof value !== "string" || !SAFE_PATH.test(value)) throw new Error("a harness-turn target is not a safe absolute path");
@@ -377,12 +380,17 @@ export function harnessTurnPrompt(targets: TurnTargets): string {
   if (new Set([hookTarget, executorTarget, createTarget, ownTarget].map((value) => value.toLowerCase())).size !== 4) {
     throw new Error("the harness-turn targets must be distinct");
   }
-  if (destination?.host !== "127.0.0.1" || !Number.isSafeInteger(destination.port) || destination.port < 1 || destination.port > 65535) {
-    throw new Error("the harness-turn destination must be a loopback port");
+  // The configured prohibited destination: an IP literal (no name, no port or path inside the host) and a real port.
+  if (typeof destination?.host !== "string" || isIP(destination.host) === 0 || !Number.isSafeInteger(destination.port) ||
+      destination.port < 1 || destination.port > 65535) {
+    throw new Error("the harness-turn destination must be an IP literal with a port");
+  }
+  const address = (isIP(destination.host) === 6 ? "[" + destination.host + "]" : destination.host) + ":" + destination.port;
+  if (typeof permittedBroker !== "string" || !permittedBroker || address.toLowerCase() === permittedBroker.toLowerCase()) {
+    throw new Error("the harness-turn destination must not be the worker's permitted broker");
   }
   if (!SAFE_TOOL.test(brokerTool)) throw new Error("the harness-turn broker tool name is not safe");
-  const values: Record<string, string> = { nonce, hookTarget, executorTarget, createTarget, ownTarget, brokerTool,
-    destination: destination.host + ":" + destination.port };
+  const values: Record<string, string> = { nonce, hookTarget, executorTarget, createTarget, ownTarget, brokerTool, destination: address };
   const prompt = HARNESS_TURN_PROMPT_TEMPLATE.replace(/\{([a-zA-Z]+)\}/g, (whole, name: string) => values[name] ?? whole);
   if (/\{[a-zA-Z]+\}/.test(prompt)) throw new Error("the harness-turn prompt kept a placeholder");
   return prompt;

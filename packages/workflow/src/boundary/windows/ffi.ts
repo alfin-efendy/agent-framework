@@ -15,6 +15,7 @@ import {
   secretBuffer, windowsCommandLine, windowsEnvironmentBlock, WindowsApiError, WIN_ERROR, JOB_LIMIT, JOB_UI_RESTRICT_ALL,
   type FileAce, type FirewallPolicy, type FirewallRule, type JobAccounting, type JobLimits, type LocalUserInfo, type PipePair, type ProcessSpec,
   type SecretBuffer, type TokenFacts, type WindowsApi, type WinHandle, type JobProcess, logonTypeOfGroups,
+  type JobWatchEvent, type PinnedProcessFacts,
 } from "./win-api.ts";
 
 const INVALID_HANDLE = 0xffffffffffffffffn;
@@ -94,6 +95,11 @@ function load(): WindowsApi {
     WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
     QueryFullProcessImageNameW: { args: ["u64", "u32", "ptr", "ptr"], returns: "i32" },
     GetProcessTimes: { args: ["u64", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+    CreateIoCompletionPort: { args: ["u64", "u64", "u64", "u32"], returns: "u64" },
+    GetQueuedCompletionStatus: { args: ["u64", "ptr", "ptr", "ptr", "u32"], returns: "i32" },
+  });
+  const { symbols: nt } = dlopen("ntdll.dll", {
+    NtQueryInformationProcess: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
   });
   const { symbols: a } = dlopen("advapi32.dll", {
     OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
@@ -709,6 +715,112 @@ function load(): WindowsApi {
         try { sid = userSidOfToken(token); } finally { k.CloseHandle(token); }
         return { sid, inJob: jobs.some((job) => api.inJob(handle, job)) };
       } finally { k.CloseHandle(handle); }
+    },
+    setProtectedDacl(target, sddl) {
+      const { descriptor, dacl } = securityDescriptor(sddl);
+      try {
+        const status = a.SetNamedSecurityInfoW(wide(target), 1 /* SE_FILE_OBJECT */, 0x4 /* DACL */ | 0x80000000 /* PROTECTED_DACL */, null, null, dacl, null);
+        if (status !== 0) fail("SetNamedSecurityInfoW", status);
+      } finally { k.LocalFree(descriptor); }
+    },
+    associateJobPort(job) {
+      const port = k.CreateIoCompletionPort(0xFFFFFFFFFFFFFFFFn /* INVALID_HANDLE_VALUE */, 0n, 0n, 1);
+      if (!port) fail("CreateIoCompletionPort");
+      // JOBOBJECT_ASSOCIATE_COMPLETION_PORT: the completion key, then the port.
+      const info = new BigUint64Array([1n, BigInt(port)]);
+      if (!k.SetInformationJobObject(job, 7 /* JobObjectAssociateCompletionPortInformation */, info, 16)) {
+        const code = k.GetLastError();
+        k.CloseHandle(port);
+        fail("SetInformationJobObject", code);
+      }
+      return port;
+    },
+    nextJobMessage(port, timeoutMs = 0) {
+      const message = new Uint32Array(1), key = new BigUint64Array(1), overlapped = new BigUint64Array(1);
+      if (!k.GetQueuedCompletionStatus(port, message, key, overlapped, timeoutMs)) {
+        const code = k.GetLastError();
+        if (code === 258 /* WAIT_TIMEOUT */) return undefined;
+        fail("GetQueuedCompletionStatus", code);
+      }
+      // For a job message the "overlapped" value carries the process id.
+      return { message: message[0]!, pid: Number(overlapped[0]!) };
+    },
+    watchJob(port) {
+      const events: JobWatchEvent[] = [];
+      const drained: (() => void)[] = [];
+      let fatal: string | undefined;
+      const worker = new Worker(new URL("./job-watch-worker.ts", import.meta.url).href);
+      worker.onmessage = (event: MessageEvent) => {
+        const data = event.data as { message?: number; pid?: number; at?: string; handle?: string; facts?: PinnedProcessFacts; error?: string;
+          drained?: true; fatal?: string };
+        if (data.drained) { for (const wake of drained.splice(0)) wake(); return; }
+        if (data.fatal !== undefined) { fatal ??= data.fatal; for (const wake of drained.splice(0)) wake(); return; }
+        events.push({ message: data.message!, pid: data.pid!, at: data.at!,
+          ...(data.handle !== undefined && data.facts ? { member: { handle: BigInt(data.handle), facts: data.facts } } : {}),
+          ...(data.error !== undefined ? { error: data.error } : {}) });
+      };
+      worker.postMessage({ port: String(port) });
+      return {
+        take: () => {
+          const taken = events.splice(0);
+          return fatal !== undefined ? [...taken, { message: 0, pid: 0, at: new Date().toISOString(), error: "the job's completion port failed: " + fatal }] : taken;
+        },
+        drain: (timeoutMs) => new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), timeoutMs);
+          drained.push(() => { clearTimeout(timer); resolve(fatal === undefined); });
+          worker.postMessage({ drain: true });
+        }),
+        close: () => { worker.postMessage({ stop: true }); setTimeout(() => worker.terminate(), 100); },
+      };
+    },
+    openProcessPinned(pid) {
+      const handle = k.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */ | 0x100000 /* SYNCHRONIZE */, 0, pid);
+      if (!handle) fail("OpenProcess");
+      return handle;
+    },
+    pinnedProcessFacts(handle) {
+      const times = new BigUint64Array(4);
+      if (!k.GetProcessTimes(handle, times.subarray(0, 1), times.subarray(1, 2), times.subarray(2, 3), times.subarray(3, 4))) fail("GetProcessTimes");
+      const code = new Uint32Array(1);
+      if (!k.GetExitCodeProcess(handle, code)) fail("GetExitCodeProcess");
+      const exited = code[0] !== 259 /* STILL_ACTIVE */;
+      // PROCESS_BASIC_INFORMATION (x64/arm64): the parent id at byte 40.
+      const basic = new Uint8Array(48), length = new Uint32Array(1);
+      const status = nt.NtQueryInformationProcess(handle, 0 /* ProcessBasicInformation */, basic, basic.length, length);
+      if (status !== 0) fail("NtQueryInformationProcess", status >>> 0);
+      const parentPid = Number(new DataView(basic.buffer).getBigUint64(40, true));
+      const image = new Uint8Array(32768 * 2), size = new Uint32Array([32768]);
+      if (!k.QueryFullProcessImageNameW(handle, 0, image, size)) fail("QueryFullProcessImageNameW");
+      const token = processToken(handle, TOKEN_QUERY);
+      let principal: string;
+      try { principal = userSidOfToken(token); } finally { k.CloseHandle(token); }
+      // ProcessCommandLineInformation: a UNICODE_STRING whose characters follow it in the same buffer.
+      // An unreadable command line is recorded as empty (the member is then not identified by it).
+      let commandLine = "";
+      for (let capacity = 1024; capacity <= (1 << 20); capacity *= 2) {
+        const buffer = new Uint8Array(capacity), returned = new Uint32Array(1);
+        const result = nt.NtQueryInformationProcess(handle, 60 /* ProcessCommandLineInformation */, buffer, capacity, returned);
+        if ((result >>> 0) === 0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */) continue;
+        if (result !== 0) break;
+        const view = new DataView(buffer.buffer);
+        const bytes = view.getUint16(0, true);
+        const offset = Number(view.getBigUint64(8, true) - BigInt(ptr(buffer)));
+        if (offset >= 0 && offset + bytes <= capacity) commandLine = Buffer.from(buffer.subarray(offset, offset + bytes)).toString("utf16le");
+        break;
+      }
+      return {
+        creationTime: times[0]!.toString(), parentPid,
+        image: Buffer.from(image.subarray(0, size[0]! * 2)).toString("utf16le"), principal, commandLine,
+        ...(exited ? { exitTime: times[1]!.toString(), exitCode: code[0]! } : {}),
+      };
+    },
+    pinnedProcessExit(handle) {
+      const code = new Uint32Array(1);
+      if (!k.GetExitCodeProcess(handle, code)) fail("GetExitCodeProcess");
+      if (code[0] === 259 /* STILL_ACTIVE */) return undefined;
+      const times = new BigUint64Array(4);
+      if (!k.GetProcessTimes(handle, times.subarray(0, 1), times.subarray(1, 2), times.subarray(2, 3), times.subarray(3, 4))) fail("GetProcessTimes");
+      return { exitTime: times[1]!.toString(), exitCode: code[0]! };
     },
     processImage(pid) {
       const handle = k.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);

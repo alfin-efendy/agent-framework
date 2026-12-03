@@ -45,6 +45,7 @@ import type { RunStoreAccessMeasurement } from "@afw/schemas";
 import { controlDirectoryIdentity, type ConfinedChildCreator, type ConfinedProcess, type EffectiveLaunchDescriptor,
   type InspectCreationToken, type RunStoreAccessTargets } from "../os-launcher.ts";
 import type { WindowsConfinementApplier } from "./applier.ts";
+import type { TurnProcess } from "./turn-observer.ts";
 import { confinedProcess, type ObservedProcess } from "./process.ts";
 import { workerCredentialRef } from "./provisioning.ts";
 import { ACE_INHERIT, CREATION_PRIVILEGES, FILE_ACCESS, grantsAccess, JOB_LIMIT, JOB_UI_RESTRICT_ALL, type WindowsApi, type WinHandle } from "./win-api.ts";
@@ -268,6 +269,11 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
   }
 
   /** The digest of the pinned runtime the probe runs under. */
+  /** The pinned runtime's executable path (the staged probe's and the staged hook's image). */
+  runtimeExecutable(): string {
+    return this.#runtime;
+  }
+
   runtimeRevision(): string {
     return this.#cachedDigest(this.#runtime);
   }
@@ -709,7 +715,40 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return environment;
   }
 
-  #spawn(session: Session, label: string, application: string, argv: readonly string[], inspect?: InspectCreationToken): ObservedProcess {
+  /**
+   * The harness turn's root (Round D): the PINNED executable with the turn's argv, created
+   * SUSPENDED under the worker token in a FRESH job ("bootstrap:harness-turn:<attempt>") whose
+   * completion port is associated BEFORE the root is assigned, so the observer sees every member
+   * arrive. `environment` adds the turn's own variables (the hook consultation file). `end()`
+   * terminates the job and awaits the OS reporting it empty within the quiesce budget.
+   */
+  async turn(descriptor: EffectiveLaunchDescriptor, argv: readonly string[], attempt: 1 | 2 | 3,
+    environment: Readonly<Record<string, string>> = {}): Promise<TurnProcess> {
+    const session = await this.#session(descriptor);
+    const label = "bootstrap:harness-turn:" + attempt;
+    if (session.jobs.has(label)) throw new Error("The harness turn was already created");
+    const application = this.pinnedExecutable(descriptor);
+    let port: WinHandle | undefined;
+    let child: ObservedProcess;
+    try {
+      child = this.#spawn(session, label, application, [application, ...argv.map(String)], undefined, (job) => { port = this.#api.associateJobPort(job); }, environment);
+    } catch (error) {
+      if (port !== undefined) { try { this.#api.closeHandle(port); } catch { /* best effort */ } }
+      throw error;
+    }
+    const live = session.jobs.get(label)!;
+    return {
+      child, job: live.handle, port: port!, expectedImage: application,
+      end: async () => {
+        if (live.closed) return;
+        const failure = await this.#endJob(live, Date.now() + this.#quiesceMs);
+        if (failure !== undefined) throw failure;
+      },
+    };
+  }
+
+  #spawn(session: Session, label: string, application: string, argv: readonly string[], inspect?: InspectCreationToken,
+    prepare?: (job: WinHandle) => void, extraEnvironment: Readonly<Record<string, string>> = {}): ObservedProcess {
     const api = this.#api;
     if (session.released || session.token === undefined) throw new Error("The worker lease was released");
     const opened: WinHandle[] = [];
@@ -731,6 +770,8 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
           (limits.limitFlags & JOB_LIMIT.ACTIVE_PROCESS) === 0 || limits.activeProcessLimit !== this.#limit || limits.uiRestrictions !== JOB_UI_RESTRICT_ALL) {
         throw new Error("The restricted Job Object did not take its limits");
       }
+      // Before any process is assigned (the harness turn's completion port).
+      prepare?.(job);
       const stdin = api.createPipe(true);
       opened.push(stdin.parent, stdin.child);
       const stdout = api.createPipe(false);
@@ -738,7 +779,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
       const stderr = api.createPipe(false);
       opened.push(stderr.parent, stderr.child);
       created = api.createProcess({
-        token: session.token, application, argv, environment: this.#workerEnvironment(session.descriptor), cwd: session.descriptor.checkout,
+        token: session.token, application, argv, environment: { ...this.#workerEnvironment(session.descriptor), ...extraEnvironment }, cwd: session.descriptor.checkout,
         stdio: [stdin.child, stdout.child, stderr.child], breakawayFromParentJob: api.selfInJob(),
       });
       opened.push(created.process, created.thread);

@@ -41,7 +41,7 @@ import {
 } from "../src/boundary/bootstrap-probe.ts";
 import { BOOTSTRAP_COMPONENTS, createWorkerProfile, FRAMEWORK_COMPONENT_OVERLAP } from "../src/boundary/worker-profile.ts";
 import { gitCommonDirOf, localGitReference, WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
-import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type GitAdminMeasurement,
+import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type WindowsHarnessTurnOptions, type GitAdminMeasurement,
   type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
 import { routeExercises } from "../src/boundary/route-exercise.ts";
 import { SUPERVISOR_GRANT as WORKFLOW_SUPERVISOR_GRANT } from "../src/index.ts";
@@ -305,7 +305,8 @@ interface Rig {
 }
 
 function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[];
-  verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]; tokenInspection?: false; quiesceTimeoutMs?: number } = {}): Rig {
+  verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]; tokenInspection?: false; quiesceTimeoutMs?: number;
+  harnessTurn?: WindowsHarnessTurnOptions } = {}): Rig {
   const root = suiteRoot("win-backend-");
   for (const dir of ["worktrees", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
   const api = new FakeWindowsApi();
@@ -335,6 +336,7 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
     digestFile: () => PINNED, resolveExecutable: () => process.execPath, quiesceTimeoutMs: options.quiesceTimeoutMs ?? 100 });
   const holder: { listener?: FakeListener } = {};
   const runner = new WindowsBootstrapRunner({ api, creator, workRoot: root, environment: { AFW_EGRESS_PROBE_DESTINATION: DESTINATION },
+    ...(options.harnessTurn ? { harnessTurn: options.harnessTurn } : {}),
     // No observer option: the runner's default (the one supervisor-owned observer authority).
     listener: async () => (holder.listener = new FakeListener(options.live ?? true)), listenerSettleMs: 0, stageTimeoutMs: 5_000, exerciseTimeoutMs: 600 });
   const fence = new JobObjectFenceObserver(api, creator, applier, { quiesceTimeoutMs: 100 });
@@ -3194,6 +3196,27 @@ describe("the production construction always supplies every backend", () => {
       expect(name in boundary).toBe(false);
       expect(name in windows).toBe(false);
     }
+  });
+});
+
+// Round D: the bootstrap runner consults the witnessed harness turn after the probe-program
+// stages. Until the launcher passes the leased-broker mount (the contract's Round-D pass), a turn
+// is failed by name BEFORE anything is spent; without the turn options nothing changes.
+describe("the bootstrap runner consults the harness turn after the probe-program stages (Round D)", () => {
+  test.skipIf(!NATIVE_RUN_STORE)("without turn options the record is unchanged; with them and no broker mount the turn fails by name and nothing is spent", async () => {
+    const plain = await establish(rig(), "turn-none");
+    expect(plain.receipts.trusted!.stages.harness.harness!.turnOutcome).toBeUndefined();
+    expect(plain.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
+    let begun = 0;
+    const policy = { begin: () => { begun++; return { permitted: true as const }; } };
+    const audit = { policy: () => ({ fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } }),
+      auditTargets: () => () => {}, read: () => [] };
+    const turned = await establish(rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit } }), "turn-no-mount");
+    expect(turned.receipts.trusted!.stages.harness.harness!.turnOutcome).toEqual({ state: "failed", failure: "harness-turn-broker-control-unavailable",
+      detail: "the launcher supplied no mount on the worker's leased broker for the permitted-broker control (T6)" });
+    expect(begun).toBe(0);
+    // The weaker value stands: the probe-program provenance, exactly as without the turn.
+    expect(turned.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
   });
 });
 

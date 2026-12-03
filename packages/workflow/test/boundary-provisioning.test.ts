@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { RUNNER_PROVISIONING_ITEMS, type ProvisioningReport } from "@afw/schemas";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
-import { renderProvisionCheck, runProvisionCheck } from "../../../scripts/provision-check.ts";
+import { renderProvisionCheck, renderTurnItems, runProvisionCheck } from "../../../scripts/provision-check.ts";
 import { classifyProvisioning, EMPTY_PROVISIONING_DECLARATION, parseProvisioningDeclaration } from "@afw/schemas";
 import {
   detectWindowsProvisioning, egressProbeDestination, missingRunnerItems, RUNNER_ITEM_REMEDIATION, workerAccountsOf, workerCredentialRef,
@@ -448,5 +448,27 @@ describe("scripts/provision-check.ts", () => {
     const json = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "..", "..", "..", "scripts", "provision-check.ts"), "--json"], { env, stdout: "pipe" });
     expect(json.exitCode).toBe(3);
     expect(JSON.parse(json.stdout.toString()).classification.exit).toBe(3);
+    // Round D: the harness-turn item is reported in its own section, detected read-only on this host.
+    expect(output).toMatch(/(present|missing) {3}os\.denial-audit/);
+    expect(JSON.parse(json.stdout.toString()).turn.id).toBe("os.denial-audit");
   }, 60_000);
+
+  // Round D (decision D4): os.denial-audit is a separate, turn-only item; a missing one turns an
+  // otherwise complete runner into exit 3, never into a failure, and prints its remediation.
+  test("the harness-turn item: its own section, exit 3 when it alone is missing, and no machine path", () => {
+    const all = report(RUNNER_PROVISIONING_ITEMS);
+    const present = runProvisionCheck({ workRoot: () => WORK_ROOT, detect: () => all, declaration: () => EMPTY_PROVISIONING_DECLARATION,
+      detectTurn: () => ({ id: "os.denial-audit", present: true }) });
+    expect(present.exit).toBe(0);
+    expect(present.lines).toContain("  present   os.denial-audit");
+    const missing = runProvisionCheck({ workRoot: () => WORK_ROOT, detect: () => all, declaration: () => EMPTY_PROVISIONING_DECLARATION,
+      detectTurn: () => ({ id: "os.denial-audit", present: false, reason: "the effective audit policy cannot be read", remediation: "enable the audit subcategories" }) });
+    expect(missing.exit).toBe(3);
+    expect(missing.lines.join("\n")).toContain("missing   os.denial-audit -- the effective audit policy cannot be read; enable the audit subcategories");
+    // A regression or an unusable check keeps its own exit.
+    const declared = runProvisionCheck({ workRoot: () => WORK_ROOT, detect: () => report(["os.windows-host"]),
+      declaration: () => parseProvisioningDeclaration(JSON.stringify({ items: ["os.worker-accounts"] })), detectTurn: () => ({ id: "os.denial-audit", present: false }) });
+    expect(declared.exit).toBe(1);
+    expect(renderTurnItems({ id: "os.denial-audit", present: false, reason: "r" }).join("\n")).not.toMatch(/[A-Za-z]:[\\/]|\/home\//);
+  });
 });

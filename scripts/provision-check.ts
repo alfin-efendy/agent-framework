@@ -12,6 +12,11 @@
  * Each missing item is printed with its remediation. The output carries no secret,
  * no credential reference value and no machine path (`--json` prints the same report).
  *
+ * The harness-turn item `os.denial-audit` (Round D, decision D4: a separate list, consulted only
+ * by the turn policy and the seven harness-dependent GATE-3 legs) is detected natively and
+ * read-only — the effective audit policy and the security log are read, nothing is enabled — and
+ * reported in its own section; when it is missing and every runner item is present the exit is 3.
+ *
  * Usage: bun run scripts/provision-check.ts [--json]
  */
 
@@ -19,12 +24,22 @@ import { classifyProvisioning, readProvisioningDeclaration, type ProvisioningCla
 import { resolveWorkRoot } from "./env-bootstrap.ts";
 import { windowsApi } from "../packages/workflow/src/boundary/windows/ffi.ts";
 import { defaultProvisioningProbe, detectWindowsProvisioning } from "../packages/workflow/src/boundary/windows/provisioning.ts";
+import { DENIAL_AUDIT_ITEM, DENIAL_AUDIT_REMEDIATION, detectDenialAudit, type DenialAuditDetection } from "../packages/workflow/src/boundary/windows/turn-audit.ts";
 
 export interface ProvisionCheckResult {
   readonly exit: 0 | 1 | 2 | 3;
   readonly lines: readonly string[];
   readonly report?: ProvisioningReport;
   readonly classification?: ProvisioningClassification;
+  /** The harness-turn item's detection (decision D4), when it was run. */
+  readonly turn?: DenialAuditDetection;
+}
+
+/** The harness-turn section (pure): the item and, when missing, why and its remediation. */
+export function renderTurnItems(turn: DenialAuditDetection): string[] {
+  const lines = ["afw provision-check: harness-turn items (consulted only by the turn policy and the harness-dependent GATE-3 legs)"];
+  lines.push(turn.present ? `  present   ${turn.id}` : `  missing   ${turn.id} -- ${turn.reason ?? "not detected"}; ${turn.remediation ?? DENIAL_AUDIT_REMEDIATION}`);
+  return lines;
 }
 
 /** Render a detection report against a declaration (pure; the script's whole decision). */
@@ -47,6 +62,8 @@ export function runProvisionCheck(deps: {
   readonly workRoot: () => string;
   readonly detect: (workRoot: string) => ProvisioningReport;
   readonly declaration: (workRoot: string) => ReturnType<typeof readProvisioningDeclaration>;
+  /** The harness-turn item's native, read-only detection (absent: not reported). */
+  readonly detectTurn?: () => DenialAuditDetection;
 }): ProvisionCheckResult {
   let workRoot: string;
   try { workRoot = deps.workRoot(); }
@@ -56,7 +73,12 @@ export function runProvisionCheck(deps: {
   catch { return { exit: 2, lines: ["afw provision-check: the provisioning declaration is unreadable or malformed"] }; }
   const report = deps.detect(workRoot);
   const classification = classifyProvisioning(report, declaration);
-  return { exit: classification.exit, lines: renderProvisionCheck(report, classification), report, classification };
+  const lines = renderProvisionCheck(report, classification);
+  if (!deps.detectTurn) return { exit: classification.exit, lines, report, classification };
+  const turn = deps.detectTurn();
+  const exit = classification.exit === 0 && !turn.present ? 3 : classification.exit;
+  return { exit, lines: [...lines, ...renderTurnItems(turn), ...(exit !== classification.exit ? [`result: ${DENIAL_AUDIT_ITEM} missing (unsupported until provisioned); exit 3`] : [])],
+    report, classification, turn };
 }
 
 if (import.meta.main) {
@@ -64,9 +86,11 @@ if (import.meta.main) {
     workRoot: () => resolveWorkRoot().workRoot,
     detect: (workRoot) => detectWindowsProvisioning(defaultProvisioningProbe(workRoot, windowsApi)),
     declaration: readProvisioningDeclaration,
+    detectTurn: () => process.platform === "win32" ? detectDenialAudit()
+      : { id: DENIAL_AUDIT_ITEM, present: false, reason: "not a Windows host", remediation: DENIAL_AUDIT_REMEDIATION },
   });
   if (process.argv.includes("--json")) {
-    process.stdout.write(JSON.stringify({ exit: result.exit, report: result.report ?? null, classification: result.classification ?? null }, null, 2) + "\n");
+    process.stdout.write(JSON.stringify({ exit: result.exit, report: result.report ?? null, classification: result.classification ?? null, turn: result.turn ?? null }, null, 2) + "\n");
   } else {
     process.stdout.write(result.lines.join("\n") + "\n");
   }

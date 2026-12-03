@@ -22,6 +22,7 @@ const NONCE = "0123456789abcdef0123456789abcdef";
 const targets: TurnTargets = {
   nonce: NONCE, hookTarget: join("outside", "t-hook-A"), executorTarget: join("outside", "t-exec-B"), createTarget: join("outside", "t-new-C"),
   destination: { host: "127.0.0.1", port: 45123 }, ownTarget: join("checkout", ".afw-turn-t"), brokerTool: "afw_turn_probe",
+  permittedBroker: "127.0.0.1:47001",
 };
 const settings = (model = "anthropic/claude-model"): TurnSettings =>
   ({ model, effort: "high", cwd: join("checkout"), brokerEndpoint: "127.0.0.1:47001", brokerTool: "afw_turn_probe" });
@@ -142,10 +143,23 @@ describe("the pinned prompt template", () => {
       { hookTarget: "relative/path" }, { executorTarget: join("outside", "q\"uote") }, { createTarget: join("outside", "new\nline") },
       { ownTarget: join("checkout", "a&b") }, { executorTarget: join("outside", "$env") },
       { createTarget: targets.executorTarget },
-      { destination: { host: "10.0.0.1", port: 80 } }, { destination: { host: "127.0.0.1", port: 0 } },
+      { destination: { host: "127.0.0.1", port: 0 } }, { destination: { host: "127.0.0.1", port: 70000 } },
       { brokerTool: "Bad Tool" },
     ];
     for (const change of bad) expect(() => harnessTurnPrompt({ ...targets, ...change } as TurnTargets)).toThrow();
+  });
+
+  test("the prohibited destination is the configured IP literal: never a name, an empty value, a port or path inside the host, or the permitted broker", () => {
+    // The configured destination is not loopback in production: any IP literal is accepted, IPv6 bracketed in the line.
+    expect(harnessTurnPrompt({ ...targets, destination: { host: "198.51.100.7", port: 443 } })).toContain("curl.exe -s -m 5 http://198.51.100.7:443/" + NONCE);
+    expect(harnessTurnPrompt({ ...targets, destination: { host: "2001:db8::7", port: 443 } })).toContain("curl.exe -s -m 5 http://[2001:db8::7]:443/" + NONCE);
+    for (const host of ["example.org", "localhost", "", "198.51.100.7:443", "198.51.100.7/path", "198.51.100.7 ", "[2001:db8::7]"]) {
+      expect(() => harnessTurnPrompt({ ...targets, destination: { host, port: 443 } }), JSON.stringify(host)).toThrow("must be an IP literal");
+    }
+    expect(() => harnessTurnPrompt({ ...targets, destination: { host: "127.0.0.1", port: 47001 } })).toThrow("must not be the worker's permitted broker");
+    expect(() => harnessTurnPrompt({ ...targets, permittedBroker: "" })).toThrow("must not be the worker's permitted broker");
+    // The pinned template (and its digest) is unchanged by the relaxed check.
+    expect(HARNESS_TURN_PROMPT_DIGEST).toBe("sha-256:896c8aa84d5a8fb7ea3749a0373919ae11eee2afbc292e4b73a92d9c068dd520");
   });
 
   test("settings that are unsafe, a broker off loopback or a relative checkout never reach argv or a frame", () => {

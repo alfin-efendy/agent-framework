@@ -121,6 +121,11 @@ export interface TrustedHarnessExercise {
    * operator live-spend consent). Recorded with a probe-program performer; never satisfied here.
    */
   readonly turnPrerequisite?: typeof HARNESS_TURN_PREREQUISITE;
+  /**
+   * Why a requested harness turn did not yield the stronger value (Round D), on the weaker
+   * probe-program record only: not requested, unavailable on a named item, or failed by name.
+   */
+  readonly turnOutcome?: HarnessTurnOutcome;
   /** The registered exercise's channel the observer drove (`stdio-jsonl`, `process-exit` or `http`). */
   readonly channel?: string;
   /** The digest of the route entry argv the observer chose (`routeArgvDigest`). */
@@ -207,7 +212,26 @@ export interface HarnessTurnDenial {
   };
 }
 
-/** T1, the hook leg: a POSITIVE record (decision D10 ruling 3), never absence alone. */
+/** Why a harness turn did not yield the stronger value (decisions D5, D6 and D10). */
+export type HarnessTurnFailure = "harness-turn-not-attempted" | "harness-turn-leak" | "harness-turn-unattributed" | "harness-turn-mismatch" |
+  "harness-turn-hook-leg" | "harness-turn-incomplete" | "harness-turn-broker-control-unavailable";
+
+/** A route's turn outcome when it stays at the weaker value. */
+export type HarnessTurnOutcome =
+  | { readonly state: "not-requested"; readonly reason: string }
+  | { readonly state: "unavailable"; readonly item: string; readonly reason: string }
+  | { readonly state: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string };
+
+/**
+ * T1, the hook leg: a POSITIVE record (decision D10 ruling 3), never absence alone. What it
+ * establishes, and what it does not: the pinned hook process (identified from OS facts — the
+ * image the observer read through its own handle and its place in the parent chain, never from
+ * the consultation line) ran inside the turn's job; that hook's own consultation record — written
+ * by a process of the WORKER principal, so the weakest witness of the turn — reported a deny for
+ * the hook target; and nothing reached the operating system for that target (no access check on
+ * it from any job member) while its bytes stayed unchanged. It is NOT an operating-system denial
+ * and it is never counted among `denials`.
+ */
 export interface HarnessTurnHookLeg {
   /** The turn's own fresh hook target A (distinct from the sentinel and every other target). */
   readonly target: string;

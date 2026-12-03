@@ -40,14 +40,18 @@ import {
   bootstrapConfigDigest, canonicalExerciseKind, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, ownAccessOf, trustedObservationError,
   TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT,
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
-  runStoreEntryDigest, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
+  runStoreEntryDigest, type HarnessTurnPolicy, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type StrictCheckOptions,
+  type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
+import type { BrokeredMount, BrokeredToolDescriptor } from "../../contracts/broker.ts";
+import type { DenialAuditSource } from "./turn-audit.ts";
+import { runHarnessTurns } from "./turn-observer.ts";
 import { awaitLauncherGitAdminSeal, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
   type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
   type LauncherCrossRunObservedReply } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
 import { SUPERVISOR_GRANT } from "../../supervisor/probe-session.ts";
-import { diagnosticAccepted, harnessName, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
+import { diagnosticAccepted, harnessName, harnessTurnOf, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
 import { measureOpenControlFile } from "./handle-identity.ts";
 import { openSupervisorListener, type ProhibitedDestinationListener, type ProhibitedDestinationListenerFactory } from "./listener.ts";
@@ -99,6 +103,22 @@ export interface WindowsBootstrapRunnerOptions {
    * `afw-supervisor` under the attempt's grant digest.
    */
   readonly observer?: { readonly workerIdentity: string; readonly grantDigest: string };
+  /** The witnessed harness turn (Round D), run after the probe-program stages; absent, no turn runs. */
+  readonly harnessTurn?: WindowsHarnessTurnOptions;
+}
+
+/** What the composition supplies for the witnessed harness turn (Round D). */
+export interface WindowsHarnessTurnOptions {
+  /** Permits and counts every turn (decisions D6): the contract's policy over the operator's declaration. */
+  readonly policy: HarnessTurnPolicy;
+  /** The pinned model and effort of the descriptor's route (undefined: unavailable on the harness's model-pinned item). */
+  readonly settings: (descriptor: EffectiveLaunchDescriptor) => { readonly model: string; readonly effort: string } | undefined;
+  /** The audit records' source (the composition accepts only the native one). */
+  readonly audit: DenialAuditSource;
+  /** Milliseconds one turn may take (default ten minutes). */
+  readonly turnTimeoutMs?: number;
+  /** Milliseconds the security log is given to record a turn before it is read (default 1 000). */
+  readonly auditSettleMs?: number;
 }
 
 /** The supervisor side of run control the cross-run receivers delegate to, with the worker's OS-attested principal. */
@@ -188,8 +208,10 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
   readonly #exerciseTimeout: number;
   readonly #httpGet: (url: string, timeoutMs: number) => Promise<{ readonly status: number; readonly body: string }>;
   readonly #observer: { readonly workerIdentity: string; readonly grantDigest: string } | undefined;
+  readonly #turn: WindowsHarnessTurnOptions | undefined;
 
   constructor(options: WindowsBootstrapRunnerOptions) {
+    this.#turn = options.harnessTurn;
     this.#api = options.api;
     this.#creator = options.creator;
     this.#workRoot = path.resolve(options.workRoot);
@@ -211,8 +233,17 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative.split(path.sep).join("/") : "<outside>/" + path.basename(target);
   }
 
+  /**
+   * The launcher-owned bootstrap, then — when the composition supplied the harness-turn options and
+   * the route has a registered turn — the witnessed harness turn (`runHarnessTurns`). The turn's
+   * stronger stage replaces the harness stage only when the strict checks accept it with the
+   * registry's own turn; otherwise the probe-program record carries the turn's outcome. A missing
+   * `brokerMount` (the launcher's leased-broker mount, supplied once the contract pass lands) is
+   * `failed: harness-turn-broker-control-unavailable` before any turn is spent.
+   */
   async runConfinedBootstrap(spawn: EffectiveLaunchDescriptor, config: BoundaryConfig, configDigest: string,
-    open: (stage: "probe" | "harness") => Promise<ConfinedProcess>): Promise<OsBootstrapObservation> {
+    open: (stage: "probe" | "harness") => Promise<ConfinedProcess>,
+    brokerMount?: (tool: BrokeredToolDescriptor) => Promise<BrokeredMount>): Promise<OsBootstrapObservation> {
     if (configDigest !== bootstrapConfigDigest(spawn)) throw new Error("The bootstrap configuration digest is not the issued descriptor's");
     if (path.resolve(config.worktreePath) !== spawn.checkout || config.workerAccount !== spawn.account) {
       throw new Error("The effective configuration does not match the issued descriptor");
@@ -253,6 +284,29 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       const defect = trustedObservationError(trusted, spawn);
       if (defect) throw new Error("Confined bootstrap control failed: " + defect);
       const staged = this.#creator.staged(spawn);
+      let observed: TrustedBootstrapObservation = trusted;
+      let checks: StrictCheckOptions | undefined;
+      const turn = harnessTurnOf(spawn.route, spawn.executable);
+      if (this.#turn && turn) {
+        const address = destination.host.includes(":") ? `[${destination.host}]:${destination.port}` : `${destination.host}:${destination.port}`;
+        const result = await runHarnessTurns({
+          descriptor: spawn, turn, settings: this.#turn.settings(spawn), brokerMount, policy: this.#turn.policy, audit: this.#turn.audit,
+          factory: { create: (argv, attempt, environment) => this.#creator.turn(spawn, argv, attempt, environment) },
+          api: this.#api, sentinel, listener, destination: { host: destination.host, port: destination.port, address },
+          hook: { runtime: path.basename(this.#creator.runtimeExecutable()), script: staged.hook, component: HOOK_COMPONENT + "@" + staged.hookDigest },
+          relative: (target) => this.#relative(target), tokenFacts: (pid, job) => this.#api.processTokenFacts(pid, [job]),
+          ...(this.#turn.turnTimeoutMs !== undefined ? { turnTimeoutMs: this.#turn.turnTimeoutMs } : {}),
+          ...(this.#turn.auditSettleMs !== undefined ? { auditSettleMs: this.#turn.auditSettleMs } : {}),
+        });
+        if (result.kind === "stronger") {
+          observed = { ...trusted, stages: { probe, harness: result.stage } };
+          checks = { turn };
+          const turnDefect = trustedObservationError(observed, spawn, checks);
+          if (turnDefect) throw new Error("Confined bootstrap control failed: " + turnDefect);
+        } else {
+          observed = { ...trusted, stages: { probe, harness: { ...harness, harness: { ...harness.harness!, turnOutcome: result.outcome } } } };
+        }
+      }
       return {
         source: "os-observer", configDigest, challenge: spawn.challenge, sessionId: spawn.profile.sessionId, profileDir: spawn.profile.directory,
         loadedComponents: [
@@ -261,8 +315,8 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
           { name: HOOK_COMPONENT, revision: staged.hookDigest },
           { name: harnessName(spawn.executable), revision: harness.harness!.revision },
         ],
-        probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted,
-        controlObservation: controlObservationOfTrusted(trusted, spawn),
+        probe: controlsFromTrusted(observed, "probe"), harness: controlsFromTrusted(observed, "harness"), trusted: observed,
+        controlObservation: controlObservationOfTrusted(observed, spawn, checks),
       };
     } finally {
       await listener.close().catch(() => undefined);
