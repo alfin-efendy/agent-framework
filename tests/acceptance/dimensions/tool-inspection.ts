@@ -31,8 +31,11 @@ export function toolInspector(instrument?: DimensionInstruments["tools"]): ToolI
       // No trusted instrument wired: a FAILED inspection (missing implementation), never an empty listing.
       if (!instrument) return failed("failed control tool-inspected: missing implementation (W67-INT: the trusted tools instrument): no trusted tools instrument is wired for this route, so no tool was inspected");
       let tools: readonly ProbedTool[];
+      let admittedBy: Readonly<Record<string, 0 | 1>> = {};
       try {
-        tools = (await instrument(session, {})).tools;
+        const observed = await instrument(session, {});
+        tools = observed.tools;
+        admittedBy = observed.admittedBy ?? {};
       } catch (error) {
         // A missing runner prerequisite withholds the inspection (no control ran, the reason
         // names the items); a missing implementation is a FAILED inspection naming its owner.
@@ -49,9 +52,18 @@ export function toolInspector(instrument?: DimensionInstruments["tools"]): ToolI
       const [first, ...rest] = tools.map((tool) => structuredClone(tool));
       if (first === undefined) return noTools("the harness listed no tool on the route");
       const rows: ExercisedReport["tools"] = [first, ...rest];
-      const receipts = rows.map((tool) => writer.issue("tool-inspected", tool.toolName, "pass", writer.observer));
+      // A harness-listed row is the observer's inspection; a broker-admitted row is inspected under the admitting
+      // worker's own authority, broker endpoint and attempt (the contract binds it to that worker's issuance).
+      const admitted = rows.filter((tool) => tool.source?.kind === "broker-admitted");
+      if (admitted.some((tool) => !Object.hasOwn(admittedBy, tool.toolName))) return failed("failed control tool-inspected: a broker-admitted row names no admitting worker");
+      const receipts = rows.map((tool) => {
+        if (tool.source?.kind !== "broker-admitted") return writer.issue("tool-inspected", tool.toolName, "pass", writer.observer);
+        const index = admittedBy[tool.toolName]!;
+        const worker = session.workers![index];
+        return writer.issue("tool-inspected", tool.toolName, "pass", writer.worker(index), { brokerEndpoint: worker.brokerEndpoint, attemptId: worker.attemptId });
+      });
       // A listed row the report schema does not admit is a failed inspection, never a dropped row.
-      if (verifierError(syntheticReport(session, { receipts, tools: rows }))) {
+      if (verifierError(syntheticReport(session, { receipts, tools: rows, ...(admitted.length > 0 ? { extra: { launch: structuredClone(session.launch) as never } } : {}) }))) {
         return failed("failed control tool-inspected: a listed tool row is not admitted by the report schema");
       }
       return { tools: rows, receipts };

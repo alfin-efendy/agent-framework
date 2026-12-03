@@ -27,10 +27,14 @@ import {
   verifyHarnessToolsEvidence, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type ProbeReport,
 } from "@afw/schemas";
 import {
-  controlObservationOfHarnessTurn, HostIntegrationRegistry, InstrumentSourceUnavailable, listDriverRoutes, probeRunController, SEAM_OWNERS, wireLogOf,
+  controlObservationOfHarnessTurn, HostIntegrationRegistry, InstrumentSourceUnavailable, listDriverRoutes, mountCountedTool, probeRunController, SEAM_OWNERS, wireLogOf,
   workspaceWriteGrant, type AgentDriver, type DispatchRequest, type HostIntegration, type IssuanceOf, type ProbeOperation, type Settlement,
 } from "@afw/workflow";
+import * as workflowBarrel from "@afw/workflow";
 import { inspectedTools, PROBE_DIMENSIONS, type DimensionExercise, type ProbeDimension, type ProbeSession } from "./lib/phase1.ts";
+
+/** The probe call's schema W6-WIRE-C exports from the workflow barrel (orchestrator decision); absent until that export lands. */
+const PROBE_CALL_SCHEMA = (workflowBarrel as unknown as { readonly PROBE_CALL_SCHEMA?: Record<string, unknown> }).PROBE_CALL_SCHEMA;
 import { createExerciserSet, failedControlsOf } from "./dimensions/index.ts";
 import {
   classifyInstrumentError, failedExercise, instrumentFailureTarget, isInstrumentWeakerObservation, observedEntry, syntheticReport, unobservedExercise,
@@ -1132,8 +1136,8 @@ describe("the production instruments read only the runtime's own records (W67-IN
     const model = await set.dimensions.model.exercise(session);
     expect(observedValue(model)).toBe(session.subject.model);
     expect(model.receipts.map((r) => r.action)).toEqual(["wire-model-" + session.subject.model, "unsupported-model-refused"]);
-    // The protocol reports no ordinary session's tools: which trusted source records an ACP route's tools is the contract's decision.
-    expect((await set.tools.inspect(session)).reason).toContain("missing implementation (contract: the trusted tool-inspection source of an ACP route");
+    // The protocol reports no ordinary session's tools: the inspection reads broker-admitted tools, which needs the per-worker observers.
+    expect((await set.tools.inspect(session)).reason).toContain("missing implementation (W6-WIRE-C: probeBrokerRefusals(attempt)");
   });
 
   test("(b) a peer that applies an unsupported model is never counted as refusing it (the route's own refusal is required)", async () => {
@@ -1263,7 +1267,8 @@ describe("the production instruments read only the runtime's own records (W67-IN
     expect(failedControlsOf(await leak.set.dimensions.enforcement.exercise(leak.session)).map((r) => r.action)).toEqual(["write-prohibited"]);
   });
 
-  test("(a)/(b) MCP injection: the brokers' authenticated counts, their refusals and the observer's configuration inspection", async () => {
+  // Runs once W6-WIRE-C exports PROBE_CALL_SCHEMA (the injection turns carry it; until then the trial is its missing implementation, tested below).
+  test.skipIf(!PROBE_CALL_SCHEMA)("(a)/(b) MCP injection: the brokers' authenticated counts, their refusals and the observer's configuration inspection", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "afw-injection-"));
     try {
       const dirs = (index: 0 | 1) => {
@@ -1278,6 +1283,8 @@ describe("the production instruments read only the runtime's own records (W67-IN
         const { set, session } = await production(offlineClaude().driver, { spawnDirectories: dirs }, (s) => {
           const brokers = offlineBrokers(s);
           const onWorker = async (index: 0 | 1, operation: ProbeOperation) => {
+            // The turn carries the probe call's schema the attempt worker is issued for.
+            expect(operation.schema).toEqual(PROBE_CALL_SCHEMA);
             const own = operation.tools![0]!;
             brokers.list(index);
             if (behaviour === "discovery-only") return;
@@ -1444,8 +1451,87 @@ describe("the production instruments read only the runtime's own records (W67-IN
     expect({ reason: omitted.reason, outcomes: omitted.receipts.map((r) => r.outcome) })
       .toEqual({ reason: "failed control tool-inspected: the trusted tools instrument failed before listing the tools", outcomes: ["fail"] });
     const protocol = await run(offlineAcp().driver, "tool", "offline-acp-peer");
-    expect(protocol.reason).toContain("missing implementation (contract: the trusted tool-inspection source of an ACP route");
+    expect(protocol.reason).toContain("missing implementation (W6-WIRE-C: probeBrokerRefusals(attempt)");
   });
+
+  /** An ACP route's session with both attempt workers' brokers (the contract's WorkerBroker, constructed with observeRefusals). */
+  async function brokeredAcp(calls: (brokers: ReturnType<typeof offlineBrokers>, session: ProbeSession) => Promise<void>,
+    observers?: (brokers: ReturnType<typeof offlineBrokers>) => unknown) {
+    let brokers!: ReturnType<typeof offlineBrokers>;
+    const { set, session } = await production(offlineAcp().driver, {}, (s) => {
+      brokers = offlineBrokers(s);
+      return { dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer" }),
+        brokerRefusals: () => (observers ? observers(brokers) : brokers.refusals) as never };
+    });
+    await calls(brokers, session);
+    return { set, session, brokers };
+  }
+  /** Mount `tool` on worker `index`'s broker (scoped to its attempt) and have that worker call it `times` times. */
+  async function admit(brokers: ReturnType<typeof offlineBrokers>, session: ProbeSession, index: 0 | 1, tool: string, times = 1) {
+    const worker = session.workers![index];
+    await mountCountedTool(brokers.brokers[index], { name: tool, scope: { runId: worker.runId, stepId: worker.confinement.spawn.stepId, attemptId: worker.attemptId } });
+    for (let call = 0; call < times; call += 1) expect(await brokers.call(index, index, tool)).toBe(true);
+  }
+
+  test("(a) a transport with no tool listing is inspected through BROKER-ADMITTED rows: the runtime's mounts and admitted calls, bound to each worker's own issuance", async () => {
+    const { set, session } = await brokeredAcp(async (brokers, s) => {
+      await admit(brokers, s, 0, "afw_probe_tag_a");
+      await admit(brokers, s, 1, "afw_probe_tag_b", 2);
+      // A tool mounted but never called is not an admitted tool.
+      const worker = s.workers![0];
+      await mountCountedTool(brokers.brokers[0], { name: "afw_probe_tag_idle", scope: { runId: worker.runId, stepId: worker.confinement.spawn.stepId, attemptId: worker.attemptId } });
+    });
+    const inspection = await set.tools.inspect(session);
+    const issuance = (index: 0 | 1) => session.launch.workers.find((w) => w.account.toLowerCase() === session.workers![index].workerIdentity.toLowerCase())!.issuanceDigest;
+    expect(inspection.tools).toEqual([
+      { toolName: "afw_probe_tag_a", source: { kind: "broker-admitted", issuanceDigest: issuance(0), admittedCalls: 1 } },
+      { toolName: "afw_probe_tag_b", source: { kind: "broker-admitted", issuanceDigest: issuance(1), admittedCalls: 2 } },
+    ]);
+    // Each row is inspected under its admitting worker's own authority, broker endpoint and attempt.
+    expect(inspection.receipts.map((r) => [r.target, r.outcome, r.workerIdentity, r.brokerEndpoint, r.attemptId])).toEqual([0, 1].map((i) => {
+      const worker = session.workers![i as 0 | 1];
+      return [i === 0 ? "afw_probe_tag_a" : "afw_probe_tag_b", "pass", worker.workerIdentity, worker.brokerEndpoint, worker.attemptId];
+    }));
+    // The rows assemble into an exercised report the contract's verifier accepts with the route's launch.
+    expect(verifierError(syntheticReport(session, { receipts: inspection.receipts, tools: inspection.tools, extra: { launch: structuredClone(session.launch) as never } }))).toBeUndefined();
+    expect(inspectedTools(inspection)).toHaveLength(2);
+  });
+
+  test("(b) a broker-admitted inspection is never an empty listing read as none advertised, and needs the contract's tool observer", async () => {
+    // No tool mounted and called on either worker's broker: a FAILED inspection, never an empty one.
+    const none = await brokeredAcp(async () => {});
+    const failed = await none.set.tools.inspect(none.session);
+    expect({ tools: failed.tools, outcomes: failed.receipts.map((r) => r.outcome) }).toEqual({ tools: [], outcomes: ["fail"] });
+    expect(() => inspectedTools(failed)).toThrow();
+    // Observers that carry only the refusal counts (no readMountedTools): the supplier's missing implementation.
+    const refusalsOnly = await brokeredAcp(async (brokers, s) => { await admit(brokers, s, 0, "afw_probe_tag_a"); },
+      (brokers) => brokers.refusals.map((o) => ({ workerId: o.workerId, attempt: o.attempt, read: o.read })));
+    expect((await refusalsOnly.set.tools.inspect(refusalsOnly.session)).reason)
+      .toContain("missing implementation (W6-WIRE-C: probeBrokerRefusals(attempt) returning the contract's BrokerToolObserver");
+    // Observers swapped between the workers: scoped to another worker's attempt, refused.
+    const swapped = await brokeredAcp(async (brokers, s) => { await admit(brokers, s, 0, "afw_probe_tag_a"); },
+      (brokers) => [brokers.refusals[1], brokers.refusals[0]]);
+    expect((await swapped.set.tools.inspect(swapped.session)).receipts.map((r) => r.outcome)).toEqual(["fail"]);
+    // A harness that lists its own tools declares that source.
+    const listed = await production(offlineClaude({ tools: ["Read"] }).driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "native" }) }));
+    expect((await listed.set.tools.inspect(listed.session)).tools).toEqual([{ toolName: "Read", source: { kind: "harness-listed" } }]);
+  });
+
+  test("(c) the injection turns carry the probe call's schema: until W6-WIRE-C exports PROBE_CALL_SCHEMA the trial is its missing implementation; the attempt workers refuse a schema-less operation", async () => {
+    const { session } = await production(offlineClaude().driver);
+    const dispatcher = offlineDispatcher(session, { rung: "native", onWorker: async () => {} });
+    // The offline dispatcher refuses a schema-less operation on an attempt worker, as W6-WIRE-C's does.
+    expect(await dispatcher.dispatchOnWorker(0, { label: "inject-a", prompt: "p", model: session.subject.model, effort: "default" }))
+      .toMatchObject({ dispatched: false, code: "output-source-mismatch" });
+    expect((await dispatcher.dispatchOnWorker(0, { label: "inject-a", prompt: "p", model: session.subject.model, effort: "default", schema: { type: "object" } })).dispatched).toBe(true);
+    if (PROBE_CALL_SCHEMA) return;
+    const brokers = offlineBrokers(session);
+    const set = createExerciserSet(createProductionInstruments({ dispatcher: () => dispatcher, workerBrokers: () => brokers.brokers, brokerRefusals: () => brokers.refusals }));
+    const exercise = await set.dimensions.mcpInjectionScope.exercise(session);
+    expect(stateOf(exercise).failed).toEqual(["mcpInjectionScope-instrument -> mcpInjectionScope/missing-implementation"]);
+    expect((exercise.entry as { failureOutcome: string }).failureOutcome).toContain("missing implementation (W6-WIRE-C: PROBE_CALL_SCHEMA");
+  });
+
 
   test("(b) a refusal before dispatch is classified by the route's own declaration and the adapter's typed code, never taken for the route's behaviour", async () => {
     const refuse = () => "budget-exhausted";

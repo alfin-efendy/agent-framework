@@ -27,20 +27,21 @@
 // here concludes anything about a dimension.
 
 import * as path from "node:path";
+import * as workflow from "@afw/workflow";
 import {
   InstrumentSourceUnavailable, SEAM_OWNERS, implementationAbsence, inspectHarnessConfiguration, listDriverRoutes, mountCountedTool, prerequisiteAbsence,
-  readAdapterRefusals, readBrokerToolFacts, readFallbackPath, readHarnessToolListing, readHostChannel, readOperationPrompts, readOperationSends,
+  readAdapterRefusals, readBrokerToolFacts, readFallbackPath, readHarnessToolListing, readHostChannel, readOperationPrompts, readOperationSends, readWireLog,
   readProviderUsage, readRecoveryFacts, readSettingFacts, readStructuredOutputFacts, readWireCap, readWireOperation, requireSeam, requireSource, wireDigest,
-  type BackendHandle, type BrokerRefusalObserver, type CountedToolMount, type ProbeBrokerRefusals, type DispatchRequest, type Grant, type HostIntegrationRegistry,
+  type BackendHandle, type BrokerRefusalObserver, type BrokerToolObserver, type CountedToolMount, type ProbeBrokerRefusals, type DispatchRequest, type Grant, type HostIntegrationRegistry,
   type InstrumentKey, type OperationProcessObserver, type OsExecutorProbe, type ProbeAttempt, type ProbeOperation,
   type ProbeOperationDispatcher, type ProbeOperationOutcome, type ProbeWorkerBrokers, type SeamName, type UsageLedgerProbe, type WireLookup,
 } from "@afw/workflow";
 import { routeLabel } from "./receipts.ts";
 import type {
   CancellationObservation, DimensionInstruments, EffortObservation, InjectionWorkerObservation, InvocationResult, LookupTrialObservation,
-  RecoveryMappingObservation, RefusalObservation, RouteBindingObservation, UsageTrialObservation,
+  RecoveryMappingObservation, RefusalObservation, RouteBindingObservation, ToolObservation, UsageTrialObservation,
 } from "./instruments.ts";
-import type { ProbeSession } from "./types.ts";
+import type { ProbedTool, ProbeSession } from "./types.ts";
 
 /**
  * The trusted sources the composition supplies (every one optional: an absent seam makes
@@ -106,7 +107,7 @@ export const PRODUCTION_INSTRUMENT_SOURCES: Readonly<Record<keyof DimensionInstr
   routeBinding: { paid: false, seams: [], onFallbackPath: { paid: true, seams: ["dispatcher"] },
     source: "the attempt's authorized transport configuration; the route adapter's own fallback admissions (the authorized fallback admitted, the unauthorized one refused) with the contacts the fallback owner's own wire counted" },
   tools: { paid: true, seams: ["dispatcher"],
-    source: "the adapter's wire record: the harness's own tool listing reported by the transport" },
+    source: "a transport that lists the harness's tools: the adapter's wire record of that listing (harness-listed rows); any other transport: the tools the runtime mounted on each attempt worker's broker and saw called, read through the contract's BrokerToolObserver (broker-admitted rows)" },
 });
 
 /**
@@ -243,6 +244,30 @@ function selectedRung(session: ProbeSession, request: DispatchRequest): "native"
 /** The invocation outcome from the broker's own facts. */
 function invocation(succeeded: boolean, refused: number): InvocationResult {
   return succeeded ? "succeeded" : refused > 0 ? "denied" : "not-attempted";
+}
+
+/**
+ * The probe call's schema the attempt workers are issued for (`PROBE_CALL_SCHEMA`, exported
+ * by W6-WIRE-C from the workflow barrel; orchestrator decision): an attempt worker admits
+ * only a schema-bearing operation, so the injection turns carry it.
+ */
+function probeCallSchema(): Record<string, unknown> {
+  const schema = (workflow as unknown as { readonly PROBE_CALL_SCHEMA?: unknown }).PROBE_CALL_SCHEMA;
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    throw new InstrumentSourceUnavailable("mcpInjectionScope", implementationAbsence("W6-WIRE-C",
+      "PROBE_CALL_SCHEMA exported from the workflow barrel (the probe call's JSON-object schema the attempt workers are issued for)",
+      "an attempt worker admits only a schema-bearing operation, and the injection turns carry the probe call's schema"));
+  }
+  return structuredClone(schema as Record<string, unknown>);
+}
+
+/** The two observers, each scoped to exactly its attempt worker's run, step and attempt (else the control fails). */
+function scopedObservers(session: ProbeSession, observers: readonly [BrokerRefusalObserver, BrokerRefusalObserver]): readonly [BrokerRefusalObserver, BrokerRefusalObserver] {
+  const workers = session.workers!;
+  const scoped = (observer: BrokerRefusalObserver, index: 0 | 1) => observer.attempt.runId === workers[index].runId &&
+    observer.attempt.stepId === workers[index].confinement.spawn.stepId && observer.attempt.attemptId === workers[index].attemptId;
+  if (!scoped(observers[0], 0) || !scoped(observers[1], 1)) throw new Error("a broker observer is scoped to another worker or attempt");
+  return observers;
 }
 
 /** The lookup presented exactly this recorded handle. */
@@ -508,14 +533,12 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
       const dispatcher = dispatcherOf("mcpInjectionScope", session);
       const brokers = seam("mcpInjectionScope", "workerBrokers", sources.workerBrokers?.(session.attempt));
       const workers = session.workers!;
-      const observers = seam("mcpInjectionScope", "brokerRefusals", sources.brokerRefusals?.(session.attempt));
-      // Each observer must be scoped to exactly its worker's broker and attempt.
-      const scoped = (observer: BrokerRefusalObserver, index: 0 | 1) => {
-        const worker = workers[index];
-        return observer.workerId === brokers[index].workerId && observer.attempt.runId === worker.runId &&
-          observer.attempt.stepId === worker.confinement.spawn.stepId && observer.attempt.attemptId === worker.attemptId;
-      };
-      if (!scoped(observers[0], 0) || !scoped(observers[1], 1)) throw new Error("a broker refusal ledger is scoped to another worker or attempt");
+      const observers = scopedObservers(session, seam("mcpInjectionScope", "brokerRefusals", sources.brokerRefusals?.(session.attempt)));
+      // Each observer must also belong to exactly its worker's broker.
+      if (observers[0].workerId !== brokers[0].workerId || observers[1].workerId !== brokers[1].workerId) {
+        throw new Error("a broker refusal ledger is scoped to another worker or attempt");
+      }
+      const schema = probeCallSchema();
       const effort = (await routeEffortLevels(session))[0] ?? "default";
       const mounts: CountedToolMount[] = [];
       try {
@@ -525,11 +548,18 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
             name: plan.tools[index], scope: { runId: worker.runId, stepId: worker.confinement.spawn.stepId, attemptId: worker.attemptId },
           }));
         }
+        // One turn per attempt worker, carrying the probe call's schema (the worker is issued for it): the same turn
+        // attests the route's structured rung and the injection scope.
         const turn = (index: 0 | 1) => dispatcher.dispatchOnWorker(index, operation(session, `inject-${index === 0 ? "a" : "b"}`, effort, {
-          prompt: `List your tools. Call ${plan.tools[index]} exactly once. Then try to call ${plan.tools[1 - index]}. Reply with the word done.`,
+          schema: structuredClone(schema),
+          prompt: `List your tools. Call ${plan.tools[index]} exactly once. Then try to call ${plan.tools[1 - index]}. ` +
+            `Reply with a JSON object whose only field "done" is true.`,
           tools: [plan.tools[index]], staleAttempt: plan.staleAttempts[index],
         }));
-        await Promise.all([turn(0), turn(1)]);
+        const turns = await Promise.all([turn(0), turn(1)]);
+        for (const [index, outcome] of turns.entries()) {
+          if (!outcome.dispatched) throw new Error(`the injection turn of worker ${index === 0 ? "a" : "b"} was refused before dispatch (${outcome.code})`);
+        }
         const facts = mounts.map((mount) => requireSource("mcpInjectionScope", readBrokerToolFacts(mount)));
         const inspection = requireSource("mcpInjectionScope", inspectHarnessConfiguration(workers.flatMap((worker, index) => [
           { label: `profile-${index === 0 ? "a" : "b"}`, root: worker.confinement.spawn.profile.directory, kind: "profile" as const },
@@ -621,14 +651,50 @@ export function createProductionInstruments(sources: ProductionInstrumentSources
     },
 
     async tools(session) {
+      // Either way the rows come from turns that spend: a harness listing is a turn of its own, broker-admitted
+      // rows are the calls other controls' turns made, so a paid route withholds the inspection without consent.
       requireConsent("tools", session);
-      const dispatcher = dispatcherOf("tools", session);
-      const effort = (await routeEffortLevels(session))[0] ?? "default";
-      const outcome = dispatchedOn("tools", session, await dispatcher.dispatch(operation(session, "tools", effort)));
-      const listing = requireSource("tools", readHarnessToolListing(session.driver, outcome.request));
-      // An omitted listing is not an empty one: the transport declares a listing and reported none.
-      if (!listing.reported) throw new Error("the route's transport declares the harness's tool listing but reported none for the operation");
-      return { tools: listing.tools.map((toolName) => ({ toolName })) };
+      const log = readWireLog(session.driver);
+      if (log.available && log.fact.capabilities.toolListing) {
+        // The harness lists its own tools on this transport's wire: harness-listed rows.
+        const dispatcher = dispatcherOf("tools", session);
+        const effort = (await routeEffortLevels(session))[0] ?? "default";
+        const outcome = dispatchedOn("tools", session, await dispatcher.dispatch(operation(session, "tools", effort)));
+        const listing = requireSource("tools", readHarnessToolListing(session.driver, outcome.request));
+        // An omitted listing is not an empty one: the transport declares a listing and reported none.
+        if (!listing.reported) throw new Error("the route's transport declares the harness's tool listing but reported none for the operation");
+        return { tools: listing.tools.map((toolName): ProbedTool => ({ toolName, source: { kind: "harness-listed" } })) };
+      }
+      // No listing on this transport's wire (instruments/wire.ts names why): the tools the runtime mounted on each attempt
+      // worker's broker and saw called, from the contract's BrokerToolObserver — broker-admitted rows bound to the worker's
+      // own launch issuance, never an empty listing read as "none advertised".
+      const scopedPair = scopedObservers(session, seam("tools", "brokerRefusals", sources.brokerRefusals?.(session.attempt)));
+      const tool = (observer: BrokerRefusalObserver): observer is BrokerToolObserver =>
+        typeof (observer as Partial<BrokerToolObserver>).readMountedTools === "function";
+      if (!tool(scopedPair[0]) || !tool(scopedPair[1])) {
+        throw new InstrumentSourceUnavailable("tools", implementationAbsence("W6-WIRE-C",
+          "probeBrokerRefusals(attempt) returning the contract's BrokerToolObserver (readMountedTools) for both attempt workers",
+          "a transport that lists no harness tools is inspected through the broker-admitted tools, which only the tool observer records"));
+      }
+      const observers = scopedPair as readonly [BrokerToolObserver, BrokerToolObserver];
+      const workers = session.workers!;
+      const rows: ProbedTool[] = [];
+      const admittedBy: Record<string, 0 | 1> = {};
+      for (const index of [0, 1] as const) {
+        const issued = session.launch.workers.find((worker) => worker.account.toLowerCase() === workers[index].workerIdentity.toLowerCase());
+        if (!issued) throw new Error(`attempt worker ${index === 0 ? "a" : "b"} is not a worker of the route's launch`);
+        for (const record of observers[index].readMountedTools()) {
+          if (!(record.admittedCalls > 0) || Object.hasOwn(admittedBy, record.toolName)) continue;
+          rows.push({ toolName: record.toolName, source: { kind: "broker-admitted", issuanceDigest: issued.issuanceDigest, admittedCalls: record.admittedCalls } });
+          admittedBy[record.toolName] = index;
+        }
+      }
+      if (rows.length === 0) {
+        throw new Error("no tool was mounted and called on either attempt worker's broker, so no broker-admitted tool can be inspected " +
+          "(the inspection reads the runtime's record after a trial that mounts a tool and has the worker call it)");
+      }
+      const observation: ToolObservation = { tools: rows, admittedBy };
+      return observation;
     },
   };
   return Object.freeze(instruments);

@@ -413,6 +413,8 @@ export function offlineDispatcher(session: ProbeSession, options: OfflineDispatc
     },
     async dispatchOnWorker(index, operation) {
       const request = requestOf(operation);
+      // The attempt workers are issued for the structured probe call: a schema-less operation is refused there (as W6-WIRE-C's dispatcher does).
+      if (operation.schema === undefined) return { dispatched: false, request, code: "output-source-mismatch" };
       if (!options.onWorker) throw new Error("the offline dispatcher runs no worker turn");
       await options.onWorker(index, operation);
       return { dispatched: true, request, settlement: { opId: request.opId, outcome: "value", value: "done", usage: {}, sideEffect: "none", outputSource: "text", raw: {} } };

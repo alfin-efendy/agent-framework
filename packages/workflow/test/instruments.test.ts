@@ -31,6 +31,7 @@ import type { DispatchRequest, DriverContext } from "../src/drivers/types.ts";
 import type { NativeHooks, NativeReply } from "../src/drivers/native-driver.ts";
 import { ToolProcessOperations, type ToolProcessTransport, type WorkerToolConnection } from "../src/drivers/tool-process.ts";
 import { dispatchRung, verifiedSettings } from "../src/drivers/dispatch-policy.ts";
+import type { ProbeConfirmation } from "../src/contracts/probe-handoff.ts";
 import {
   HostIntegrationRegistry, InstrumentSourceUnavailable, INSTRUMENT_KEYS, implementationAbsence, inspectHarnessConfiguration,
   isInstrumentSourceUnavailable, mountCountedTool, prerequisiteAbsence, readAdapterRefusals, readBackendHandles, readBrokerToolFacts, readFallbackPath,
@@ -301,13 +302,19 @@ describe("the native adapter's wire record (Claude Code, Codex)", () => {
     ] as const) {
       const absence = absenceOf(readHarnessToolListing(driver, { opId: "op-1" }));
       expect({ transport, owner: absence?.owner, seam: absence?.seam?.includes(`the ${transport} transport`) }).toEqual({ transport, owner: "W67-INSTR", seam: true });
+      // A missing provider total on a named route is this adapter's transport too, never the ACP stdio transport's owner.
+      const usage = absenceOf(readProviderUsage(driver, { opId: "op-1" }));
+      expect({ transport, owner: usage?.owner, seam: usage?.seam?.includes(`the ${transport} transport`) }).toEqual({ transport, owner: "W67-INSTR", seam: true });
     }
     const acp = absenceOf(readHarnessToolListing(new AcpGenericDriver(new RecordingAcpTransport(), "tool"), { opId: "op-1" }));
-    expect(acp).toMatchObject({ kind: "implementation", owner: "contract" });
+    expect(acp).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
+    expect(acp!.seam).toContain("the tool inspection reads broker-admitted rows instead");
     expect(acp!.detail).toContain("does not report the tools of an ordinary session");
   });
 
   test("(c) a foreign driver keeps no wire record: every reader reports the missing source, never zero", async () => {
+    // No driver instance at all is the same absence, never a crash.
+    expect(absenceOf(readWireLog(undefined as never))).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
     const fake = new FakeDriver();
     for (const reading of [readWireLog(fake), readTransportDispatches(fake, { model: MODEL }), readWireOperation(fake, { opId: "op-1" }), readWireContacts(fake)]) {
       expect(absenceOf(reading)).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
@@ -381,7 +388,7 @@ describe("the ACP adapter's wire record", () => {
 
   test("(c) the ACP stdio transport reports no harness tool listing unless it declares reportsTools; the injected result tool is never the harness's", async () => {
     const plain = new AcpGenericDriver(new RecordingAcpTransport(), "tool");
-    expect(absenceOf(readHarnessToolListing(plain, { opId: "op-1" }))).toMatchObject({ kind: "implementation", owner: "contract" });
+    expect(absenceOf(readHarnessToolListing(plain, { opId: "op-1" }))).toMatchObject({ kind: "implementation", owner: "W67-INSTR" });
     const reporting = new RecordingAcpTransport();
     Object.assign(reporting, {
       reportsTools: true,
@@ -578,11 +585,13 @@ describe("the contract's probe confirmation admits a never-probed route's settin
   test("(b) a self-asserted or copied confirmation conveys nothing: the never-probed route refuses before its transport, and no rung is admitted", async () => {
     const { driver, transport } = claude(() => claudeTurn());
     const req = request();
-    // A never-probed route (no observed evidence) with a confirmation-shaped value nobody issued.
+    // A never-probed route (no observed evidence) with a confirmation-shaped value the contract never minted: the brand
+    // makes such a value unrepresentable without a deliberate cast, and the runtime refuses it all the same.
+    const forged = { attemptChallenge: "challenge", probeId: "gate-2/claude-cli/stream-json", issuanceDigest: "sha-256:" + "0".repeat(64),
+      outputSource: "native" } as unknown as ProbeConfirmation;
     const context: DriverContext = {
       hostOS: "windows", workRoot: "w", policy: "phase-1", model: MODEL, harness: "claude-cli", harnessVersion: "v", probeRevision: "r",
-      redactor: createRedactor(),
-      probeConfirmation: { attemptChallenge: "challenge", probeId: "gate-2/claude-cli/stream-json", issuanceDigest: "sha-256:" + "0".repeat(64), outputSource: "native" },
+      redactor: createRedactor(), probeConfirmation: forged,
     };
     expect(verifiedSettings(driver, "stream-json", req, context)).toBe(false);
     expect(() => dispatchRung(driver, "stream-json", { ...req, schema: { type: "object" } }, context)).toThrow();

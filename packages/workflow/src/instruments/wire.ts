@@ -34,7 +34,9 @@ const WIRE_RECORD = "the shipped adapter's wire record (drivers/wire-record.ts)"
  * Why each shipped transport the adapters drive reports no harness tool listing (the
  * frames the adapter reads on that wire). Claude Code's `system/init` frame is the only
  * native listing; an ACP stdio session lists tools through `session/new` once its
- * transport surfaces them.
+ * transport surfaces them. On every transport below the tool inspection reads
+ * broker-admitted rows instead (the tools the runtime mounted on each attempt worker's
+ * broker and saw called, through the contract's `BrokerToolObserver`).
  */
 const NO_TOOL_LISTING: Readonly<Record<string, string>> = Object.freeze({
   "codex-exec exec": "the Codex exec JSONL stream the adapter reads carries thread.started, turn.started, item.completed and turn.completed events, none of which lists the harness's tools",
@@ -58,18 +60,19 @@ function transportOwner(log: WireLogView): { readonly owner: string; readonly wh
 }
 
 /**
- * The owner of a missing harness tool listing: on an ACP stdio route it is a PROTOCOL
- * limitation (the protocol reports no ordinary session's tools), so the decision of which
- * trusted source records an ACP route's tools is the contract's; elsewhere it is the
- * selected transport's owner.
+ * The owner of a missing harness tool listing: this unit, which inspects broker-admitted
+ * rows in its place (round 24). On ACP stdio the listing is a PROTOCOL limitation (the
+ * protocol reports no ordinary session's tools); elsewhere the wire the adapter drives
+ * carries none (`NO_TOOL_LISTING`).
  */
 function listingOwner(log: WireLogView): { readonly owner: string; readonly where: string } {
-  return log.capabilities.transport === "acp-stdio"
-    ? { owner: "contract", where: "the trusted tool-inspection source of an ACP route (the protocol reports no session tool listing)" }
-    : transportOwner(log);
+  return { owner: "W67-INSTR", where: `the ${log.capabilities.transport} transport of the ${log.driver.id} adapter (the tool inspection reads broker-admitted rows instead)` };
 }
 
 function logOf(driver: object): InstrumentReading<WireLogView> {
+  if (driver === null || typeof driver !== "object") {
+    return sourceAbsent(implementationAbsence("W67-INSTR", WIRE_RECORD, "the route names no driver instance, so no wire record can be read"));
+  }
   const log = wireLogOf(driver);
   if (!log) {
     const id = (driver as { readonly id?: unknown }).id;

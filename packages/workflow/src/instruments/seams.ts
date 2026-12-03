@@ -162,7 +162,11 @@ export type ProbeWorkerBrokers = (attempt: ProbeAttempt) => readonly [McpBrokerT
  * contract's `WorkerBroker` hands only to the party constructing it (`observeRefusals`),
  * scoped to the RECEIVING worker and attempt, counting refused calls per tool by cause
  * (`unmounted`, `foreignAttempt`, `foreignWorker`) as the broker itself recorded them — the
- * ONE source of truth. A worker never holds one; an observer scoped to another worker or
+ * ONE source of truth — and, when the supplier returns the round-24 `BrokerToolObserver`
+ * (W6-WIRE-C widens it), the history of the tools the runtime mounted on that broker with
+ * their authenticated admitted calls (`readMountedTools()`), the source of the
+ * broker-admitted tool rows; an observer without it is a missing implementation of the
+ * tool inspection. A worker never holds one; an observer scoped to another worker or
  * attempt is refused by the instrument.
  */
 export type ProbeBrokerRefusals = (attempt: ProbeAttempt) => readonly [BrokerRefusalObserver, BrokerRefusalObserver] | undefined;
@@ -188,7 +192,7 @@ export const SEAM_OWNERS = Object.freeze({
   processObserver: Object.freeze({ owner: "W6-WIRE-C", seam: "probeOperationObserver(attempt): OperationProcessObserver (supervisor/probe-operations.ts over the launcher's job observer)" }),
   osExecutor: Object.freeze({ owner: "W6-OSB-B", seam: "osExecutorProbe(launcher): OsExecutorProbe (boundary/windows)" }),
   workerBrokers: Object.freeze({ owner: "W6-WIRE-C", seam: "probeWorkerBrokers(attempt): readonly [McpBrokerTransport, McpBrokerTransport] (supervisor/probe-operations.ts)" }),
-  brokerRefusals: Object.freeze({ owner: "W6-WIRE-C", seam: "probeBrokerRefusals(attempt): readonly [BrokerRefusalObserver, BrokerRefusalObserver] (supervisor/probe-operations.ts) — the observers the contract's WorkerBroker hands its constructor through observeRefusals (contracts/broker.ts), keyed like probeWorkerBrokers; W6-OSB-B's endpoint records its refusals into that ledger" }),
+  brokerRefusals: Object.freeze({ owner: "W6-WIRE-C", seam: "probeBrokerRefusals(attempt): readonly [BrokerToolObserver, BrokerToolObserver] (supervisor/probe-operations.ts) — the observers the contract's WorkerBroker hands its constructor through observeRefusals (contracts/broker.ts: refusal counts by cause and readMountedTools(), the mount history with admitted calls), keyed like probeWorkerBrokers; W6-OSB-B's endpoint records into that ledger" }),
   usageLedger: Object.freeze({ owner: "W6-WIRE-C", seam: "probeUsageLedger(attempt): UsageLedgerProbe (supervisor/probe-operations.ts over the admission owner)" }),
   hostIntegrations: Object.freeze({ owner: "W67-INT", seam: "the composition's HostIntegrationRegistry (instruments/host.ts)" }),
 } as const);

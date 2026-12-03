@@ -306,8 +306,14 @@ export interface RouteBindingObservation {
 // ---- tools -----------------------------------------------------------------------------
 
 export interface ToolObservation {
-  /** The tools the harness itself listed on the route (names, parameters, observed behaviour). */
+  /**
+   * The inspected tool rows, each declaring its source (round 24): `harness-listed` (the
+   * harness's own listing on the transport's wire) or `broker-admitted` (a tool the runtime
+   * mounted on an attempt worker's broker and saw called, bound to that worker's issuance).
+   */
   readonly tools: readonly ProbedTool[];
+  /** For each broker-admitted row, the attempt worker whose broker admitted its calls. */
+  readonly admittedBy?: Readonly<Record<string, 0 | 1>>;
 }
 
 /** The trusted instruments of one composition (any may be absent: its dimension stays unobserved). */
