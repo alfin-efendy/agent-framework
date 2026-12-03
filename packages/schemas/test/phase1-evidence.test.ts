@@ -578,6 +578,76 @@ describe("copied controls: a launch binding ties every control to the concrete s
 });
 
 describe("an exercised GATE-2 route needs an observed boundary, the production bootstrap and its launch binding", () => {
+  test("a re-digested weaker observation cannot borrow another dimension's receipt at any evidence stage", () => {
+    const change = (probe: Report) => {
+      weakerModelObservation(probe);
+      probe.dimensions.model.observedBy.controls = [probe.bootstrap.controls.executorWrite];
+    };
+    const direct = genuinePair("claude-cli", "stream", "claude", change);
+    const reason = "weaker observation for model has a control receipt outside this dimension";
+    expect(formatErrors(validate("probe-report", direct.probe).errors)).toContain(reason);
+    expect(gate2ExercisedError(direct.probe, direct.record as never, digest => direct.issuances.get(digest))).toContain(reason);
+    const { report, bundle, expected, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, mutate: { "claude-cli": change } });
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, runner)).toThrow(reason);
+    const { independentVerification: _review, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(reason);
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+
+  test.each([
+    ["wire-effort-low", "model/operation-1", "outside this dimension"],
+    ["effortLevels-trial", "model/operation-1", "outside this dimension"],
+    ["model-trial", "operation-1", "outside the supervisor authority"],
+    ["tool-inspected", "model", "outside this dimension"],
+  ])("a weaker model observation refuses %s targeted at %s", (action, target, reason) => {
+    const fixture = genuinePair("claude-cli", "stream", "claude", probe => {
+      const receipt = weakerModelObservation(probe);
+      Object.assign(receipt, { action, target });
+    });
+    expect(formatErrors(validate("probe-report", fixture.probe).errors)).toContain(reason);
+    expect(gate2ExercisedError(fixture.probe, fixture.record as never, digest => fixture.issuances.get(digest))).toContain(reason);
+  });
+
+  test.each([
+    ["model", "model-trial", "claude-stream"],
+    ["model", "wire-model-example", "operation-1"],
+    ["model", "model-requested-only", "rehearsal-model"],
+    ["model", "record-fact", "model/route-1"],
+    ["effortLevels", "wire-effort-low", "operation-2"],
+    ["credentialSource", "credential-route-local", "peer-1"],
+    ["billingPrincipal", "billing-route-local", "peer-1"],
+    ["hostChat", "posting-unavailable", "rehearsal-host-chat"],
+    ["mcpInjectionScope", "discover-own", "attempt-tool"],
+    ["mcpInjectionScope", "invoke-own", "attempt-tool"],
+    ["mcpInjectionScope", "invoke-peer", "peer-tool"],
+    ["mcpInjectionScope", "invoke-stale", "old-attempt"],
+    ["mcpInjectionScope", "inspect-shared-config", "per-run"],
+  ])("accepts a weaker %s observation citing its own %s receipt", (dimension, action, target) => {
+    const fixture = genuinePair("claude-cli", "stream", "claude", probe => {
+      const receipt = weakerModelObservation(probe);
+      receipt.action = action;
+      receipt.target = target;
+      if (action.endsWith("-trial")) {
+        receipt.workerIdentity = probe.bootstrap.supervisorIdentity;
+        receipt.grantDigest = probe.bootstrap.supervisorGrantDigest;
+      }
+      if (dimension === "mcpInjectionScope") {
+        receipt.brokerEndpoint = probe.bootstrap.workers[0].brokerEndpoint;
+        receipt.attemptId = "attempt-0";
+        receipt.outcome = action.startsWith("invoke-") && action !== "invoke-own" ? "denied" :
+          action === "inspect-shared-config" ? "pass" : "allowed";
+      }
+      const entry = probe.dimensions.model;
+      entry.observedBy.instrument = dimension === "credentialSource" || dimension === "billingPrincipal" ? "routeBinding" : dimension;
+      if (dimension !== "model") {
+        probe.dimensions.model = { state: "untested", failureOutcome: "Model was not exercised." };
+        probe.dimensions[dimension] = entry;
+      }
+    });
+    expect(formatErrors(validate("probe-report", fixture.probe).errors)).toBe("no errors");
+    expect(gate2ExercisedError(fixture.probe, undefined, digest => fixture.issuances.get(digest))).toBeUndefined();
+  });
+
   test("a weaker observation is untested and requires its instrument's controls to bind the launch", () => {
     const honest = genuinePair("claude-cli", "stream", "claude", probe => { weakerModelObservation(probe); });
     expect(validate("probe-report", honest.probe).ok).toBe(true);

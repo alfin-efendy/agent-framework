@@ -16,6 +16,7 @@ import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunRece
 import type { ProbeSubject, WindowsCreationTokenFacts, WindowsInspectedCreationTokenFacts } from "@afw/schemas";
 import { workerTokenPolicyNegatives } from "../../schemas/test/_worker-token-policy.ts";
 import { awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, createTrustedRegistryRoot, readLauncherControlObservation } from "@afw/workflow";
+import * as workflow from "@afw/workflow";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
 import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance, verifiesWindowsRegistrySecurity,
   type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
@@ -44,6 +45,19 @@ function freshDir(label: string) {
   const suites = path.join(resolveWorkRoot().workRoot, "suites");
   mkdirSync(suites, { recursive: true });
   return mkdtempSync(path.join(suites, label));
+}
+
+async function observeReleaseWithinFixtureBudget(worker: EstablishedConfinement) {
+  const { assignment, checkout, grantCanonical } = worker.spawn;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      workflow.observeIssuedFenceResult(worker.fenceSource, assignment, checkout, grantCanonical),
+      new Promise<never>((_resolve, reject) => {
+        watchdog = setTimeout(() => reject(new Error("The launcher did not bound the fixture creator release")), 1_000);
+      }),
+    ]);
+  } finally { clearTimeout(watchdog); }
 }
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 const configOf = (account: string): BoundaryConfig =>
@@ -364,6 +378,7 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
   beforeResume?: () => Promise<void>;
   afterResume?: () => Promise<void>;
   releaseWorker?: () => Promise<void>;
+  creatorReleaseWaitMs?: number;
   listLiveProcesses?: NonNullable<import("../src/boundary/os-launcher.ts").WorkerJobObserver["listLiveProcesses"]>;
 } = {}): OsBoundaryLauncher {
   const tag = ++unique;
@@ -400,6 +415,7 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
       ...options.windowsApi,
     },
     ...(options.registryWaitMs !== undefined && { registryWaitMs: options.registryWaitMs }),
+    ...(options.creatorReleaseWaitMs !== undefined && { creatorReleaseWaitMs: options.creatorReleaseWaitMs }),
     ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}),
     fenceObserver: { provisioning: "issuance-test-observer", ...(options.listLiveProcesses && { listLiveProcesses: options.listLiveProcesses }), observe(assignment) {
       const descriptor = cancelled.get(assignment.runId);
@@ -1151,8 +1167,86 @@ describe("launcher issuance regressions", () => {
     expect(launcherIssuanceOf(worker)).toBeUndefined();
   });
 
+  test("creator release timeout drops the registry lock and keeps the principal held until a retry confirms cleanup", async () => {
+    const cleanup = Promise.withResolvers<void>();
+    let calls = 0;
+    const launcher = launcherOf(1, { cancellable: true, creatorReleaseWaitMs: 25, releaseWorker() {
+      calls++;
+      return cleanup.promise;
+    } });
+    const scope = freshDir("creator-release-timeout");
+    const worker = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    if (!worker.established) throw new Error(worker.reason);
+    const { assignment, registryDirectory } = worker.spawn;
+    const observe = () => observeReleaseWithinFixtureBudget(worker);
+    const child = await dispatchFixture(launcher, worker.spawn);
+    await child.cancel();
+    try {
+      await expect(observe()).resolves.toEqual({ state: "pending", reason: "creator-release-timeout" });
+      expect(existsSync(path.join(registryDirectory, ".afw-establishment.lock"))).toBe(false);
+      expect(launcher.issuanceOf(worker)).toBeDefined();
+      const contender = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+      expect(contender).toMatchObject({ established: false, state: "busy" });
+      await expect(worker.fenceSource.observe(assignment)).resolves.toBeUndefined();
+      expect(calls).toBe(1);
+    } finally { cleanup.resolve(); }
+    const completed = await observe();
+    expect(completed).toMatchObject({ state: "fenced", witness: { observation: "terminated" } });
+    expect(Reflect.set(completed, "state", "pending")).toBe(false);
+    expect(await observe()).toEqual(completed);
+    expect(calls).toBe(1);
+    expect(launcher.issuanceOf(worker)).toBeUndefined();
+    const next = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    if (!next.established) throw new Error(next.reason);
+    try { expect(next.identity.principal).toBe(worker.identity.principal); }
+    finally { expect(await launcher.releaseUnopened(next)).toEqual({ state: "released" }); }
+  });
+
+  test("a permanently unsettled creator release permits another principal to establish in the same registry", async () => {
+    const launcher = launcherOf(2, { cancellable: true, creatorReleaseWaitMs: 25, releaseWorker: () => new Promise<void>(() => {}) });
+    const scope = freshDir("creator-release-unsettled");
+    const worker = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    if (!worker.established) throw new Error(worker.reason);
+    const { assignment } = worker.spawn;
+    const child = await dispatchFixture(launcher, worker.spawn);
+    await child.cancel();
+    await expect(observeReleaseWithinFixtureBudget(worker)).resolves.toEqual({ state: "pending", reason: "creator-release-timeout" });
+    const next = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    if (!next.established) throw new Error(next.reason);
+    try {
+      expect(next.identity.principal).not.toBe(worker.identity.principal);
+      expect(launcher.issuanceOf(worker)).toBeDefined();
+    } finally { expect(await launcher.releaseUnopened(next)).toEqual({ state: "released" }); }
+  });
+
+  test.each(["before timeout", "after timeout"] as const)("creator release rejection %s keeps the lease and permits cleanup retry", async timing => {
+    const first = Promise.withResolvers<void>();
+    const cause = new Error("fixture cleanup rejected");
+    let calls = 0;
+    const launcher = launcherOf(1, { cancellable: true, creatorReleaseWaitMs: 25, releaseWorker() {
+      if (++calls !== 1) return Promise.resolve();
+      return timing === "before timeout" ? Promise.reject(cause) : first.promise;
+    } });
+    const worker = await launcher.establish(fixtureOf());
+    if (!worker.established) throw new Error(worker.reason);
+    const { registryDirectory } = worker.spawn;
+    const observe = () => observeReleaseWithinFixtureBudget(worker);
+    const child = await dispatchFixture(launcher, worker.spawn);
+    await child.cancel();
+    if (timing === "before timeout") await expect(observe()).rejects.toBe(cause);
+    else {
+      await expect(observe()).resolves.toEqual({ state: "pending", reason: "creator-release-timeout" });
+      first.reject(cause);
+      await Bun.sleep(0);
+    }
+    expect(existsSync(path.join(registryDirectory, ".afw-establishment.lock"))).toBe(false);
+    expect(launcher.issuanceOf(worker)).toBeDefined();
+    await expect(observe()).resolves.toMatchObject({ state: "fenced", witness: { observation: "terminated" } });
+    expect(calls).toBe(2);
+    expect(launcher.issuanceOf(worker)).toBeUndefined();
+  });
+
   test("only the leased broker observer can seal positive counts for the launched worker", async () => {
-    const launcher = launcherOf(1, { cancellable: true });
     const fixture = fixtureOf();
     fixture.broker.close();
     const owner = { workerId: fixture.workerId, stepId: fixture.stepId, attemptId: fixture.assignment.attemptId,
@@ -1160,17 +1254,16 @@ describe("launcher issuance regressions", () => {
     let observer!: BrokerRefusalObserver;
     let substitute!: BrokerRefusalObserver;
     const authenticate = (connection: string) => connection === "private" ? owner : undefined;
-    // Model the endpoint forwarding its construction-time observer to the supervisor.
-    class ObservedEndpoint extends PerWorkerBrokerEndpoint<string> {
-      override readonly broker;
-      constructor() {
-        super({ authority: owner, callbacks: ["result-tool"] }, authenticate);
-        this.broker = new WorkerBroker(this.endpoint, owner, ["result-tool"], authenticate, reader => { observer = reader; });
-      }
-    }
-    const broker = new ObservedEndpoint();
-    new WorkerBroker(broker.endpoint, owner, ["result-tool"], authenticate, reader => { substitute = reader; });
-    const worker = await launcher.establish({ ...fixture, broker, config: { ...fixture.config, brokerEndpoint: broker.endpoint } });
+    const broker = new PerWorkerBrokerEndpoint({ authority: owner, callbacks: ["result-tool"],
+      observeRefusals: reader => { observer = reader; } }, authenticate);
+    const replacement = new WorkerBroker(broker.endpoint, owner, ["result-tool"], authenticate, reader => { substitute = reader; });
+    const original = broker.broker;
+    const launcher = launcherOf(1, { cancellable: true, runner: { ...bootstrapRunner, runConfinedBootstrap(...args) {
+      Object.defineProperty(broker, "broker", { value: replacement });
+      return bootstrapRunner.runConfinedBootstrap(...args);
+    } } });
+    const worker = await launcher.establish({ ...fixture, broker, config: { ...fixture.config, brokerEndpoint: broker.endpoint } })
+      .finally(() => Object.defineProperty(broker, "broker", { value: original }));
     if (!worker.established) throw new Error(worker.reason);
     const issuanceDigest = launcher.issuanceOf(worker)!.issuanceDigest;
     const descriptor = { scope: owner, kind: "result-tool" as const, inputSchema: {}, invoke: () => "accepted" };
@@ -1185,7 +1278,14 @@ describe("launcher issuance regressions", () => {
       expect(launcher.recordBrokerToolCalls(worker, substitute)).toBeUndefined();
       expect(launcher.recordBrokerToolCalls(worker, { ...observer })).toBeUndefined();
       expect(new OsBoundaryLauncher().recordBrokerToolCalls(worker, observer)).toBeUndefined();
-      expect(launcher.recordBrokerToolCalls(worker, observer)).toEqual([{ toolName: "control", admittedCalls: 1 }]);
+      await replacement.mount({ ...descriptor, name: "replacement-control" });
+      await replacement.invoke("private", "replacement-control", null);
+      Object.defineProperty(broker, "broker", { value: replacement });
+      try {
+        expect(launcher.recordBrokerToolCalls(worker, substitute)).toBeUndefined();
+        expect(launcher.readIssuance(issuanceDigest)?.brokerTools).toBeUndefined();
+        expect(launcher.recordBrokerToolCalls(worker, observer)).toEqual([{ toolName: "control", admittedCalls: 1 }]);
+      } finally { Object.defineProperty(broker, "broker", { value: original }); }
       expect(launcher.recordBrokerToolCalls(worker, observer)).toEqual([{ toolName: "control", admittedCalls: 1 }]);
     } finally {
       await child.cancel();
@@ -1196,6 +1296,35 @@ describe("launcher issuance regressions", () => {
     expect(readLauncherIssuance(issuanceDigest)?.brokerTools).toEqual(recorded);
     expect(launcher.recordBrokerToolCalls(worker, observer)).toBeUndefined();
   });
+
+  test.each(["another worker", "another run", "another step", "a superseded attempt"] as const)(
+    "the launcher declines counts from the claimed endpoint's broker when it observes %s", async mismatch => {
+      const launcher = launcherOf(1, { cancellable: true });
+      const fixture = fixtureOf();
+      const { broker } = fixture;
+      const owner = { workerId: fixture.workerId, stepId: fixture.stepId, attemptId: fixture.assignment.attemptId,
+        runId: fixture.assignment.runId, grant: fixture.config.grant };
+      const field = { "another worker": "workerId", "another run": "runId", "another step": "stepId", "a superseded attempt": "attemptId" } as const;
+      const foreign = { ...owner, [field[mismatch]]: "older-or-unrelated" };
+      let observer!: BrokerRefusalObserver;
+      const replacement = new WorkerBroker(broker.endpoint, foreign, ["result-tool"], () => foreign, reader => { observer = reader; });
+      await replacement.mount({ name: "foreign-control", kind: "result-tool", scope: foreign, inputSchema: {}, invoke: () => "accepted" });
+      await replacement.invoke("private", "foreign-control", null);
+      const original = broker.broker;
+      Object.defineProperty(broker, "broker", { value: replacement });
+      try {
+        const worker = await launcher.establish(fixture);
+        if (!worker.established) throw new Error(worker.reason);
+        const child = await dispatchFixture(launcher, worker.spawn);
+        try {
+          expect(launcher.recordBrokerToolCalls(worker, observer)).toBeUndefined();
+          expect(launcher.readIssuance(launcher.issuanceOf(worker)!.issuanceDigest)?.brokerTools).toBeUndefined();
+        } finally {
+          await child.cancel();
+          await worker.fenceSource.observe(worker.spawn.assignment);
+        }
+      } finally { Object.defineProperty(broker, "broker", { value: original }); }
+    });
 
   test("the supervisor's job listing distinguishes unavailable, an empty job, and a live process", async () => {
     for (const processes of [undefined, [], [{ pid: 73, creationIdentity: "fixture-creation-1" }]]) {

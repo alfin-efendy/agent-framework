@@ -11,6 +11,7 @@ import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evi
   verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, gate3SelectionOf, routeMissingItems, requiresHarnessTurn,
   type ConfinementRecord, type OsControlConfinementRecord, type SupervisorHandlerRequest } from "@afw/schemas";
 import type { Grant, HarnessToolsRegistry, IpcRequestEnvelope } from "@afw/schemas";
+import * as workflow from "@afw/workflow";
 import {
   MAX_NESTING_DEPTH,
   PER_TREE_AGENT_CAP,
@@ -70,7 +71,7 @@ import {
 } from "../../../tests/acceptance/lib/phase1.ts";
 import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
-import { FIXTURE_RUNNER, fullBundle, substituteCrossRunBody, substituteSentinel, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
+import { FIXTURE_RUNNER, fullBundle, substituteCrossRunBody, substituteSentinel, unavailablePair, weakerModelObservation } from "../../schemas/test/_phase1-evidence.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { budgetObservationsOf, replayBudget } from "../src/journal/replay.ts";
 import { Journal } from "../src/journal/journal.ts";
@@ -81,6 +82,17 @@ import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { registryRoot, RunRegistry } from "../src/contracts/run-registry.ts";
 
 const registryTest = process.platform === "win32" || process.platform === "linux" ? test : test.skip;
+test("the workflow barrel verifies broker observer provenance and refuses a lookalike or a sibling broker", () => {
+  const owner = { workerId: "fixture-worker", runId: "fixture-run", stepId: "fixture-step", attemptId: "fixture-attempt", grant: readOnlyGrant() };
+  let observer!: BrokerRefusalObserver;
+  const broker = new WorkerBroker("fixture-broker", owner, [], () => owner, reader => { observer = reader; });
+  const sibling = new WorkerBroker("fixture-sibling", owner, [], () => owner);
+  expect(workflow.brokerObserverBelongsTo(observer, broker)).toBe(true);
+  expect(workflow.brokerObserverBelongsTo({ ...observer }, broker)).toBe(false);
+  expect(workflow.brokerObserverBelongsTo(observer, sibling)).toBe(false);
+  expect(Reflect.apply(workflow.brokerObserverBelongsTo, undefined, [{ ...observer }, undefined])).toBe(false);
+});
+
 registryTest.each(["missing root", "creator-made root", "missing scope"] as const)("XC21-M1 put handles a %s", async scenario => {
   const scope = mkdtempSync(path.join(resolveWorkRoot().workRoot, "registry-put-"));
   try {
@@ -1288,6 +1300,16 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     const { report, context } = standaloneFixture({ mutate: { "claude-cli": substituteSentinel } });
     expect(context.gate3.exercised.size).toBe(0);
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("fail");
+  });
+  test("standalone aggregation refuses a route whose weaker observation uses another dimension's control", () => {
+    const honest = standaloneFixture({ mutate: { "claude-cli": probe => { weakerModelObservation(probe); } } });
+    expect(aggregatePhase1("GATE-3", gate3Of(honest.report), undefined, honest.context).outcome).toBe("pass");
+    const changed = standaloneFixture({ mutate: { "claude-cli": probe => {
+      weakerModelObservation(probe);
+      probe.dimensions.model.observedBy.controls = [probe.bootstrap.controls.executorWrite];
+    } } });
+    expect(changed.context.gate3.exercised.size).toBe(0);
+    expect(aggregatePhase1("GATE-3", gate3Of(changed.report), undefined, changed.context).outcome).toBe("fail");
   });
   test("CONTRACT-M4 all gate verification paths reject rehashed cross-run results", () => {
     const mutate = (probe: Fixture, record: Fixture) => {

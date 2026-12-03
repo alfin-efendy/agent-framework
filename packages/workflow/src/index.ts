@@ -388,9 +388,9 @@ export type {
 export { RealGitRunner, RealClaudeTransport, TransportBoundaryError } from "./transports.ts";
 
 export { WorkerBroker, JournalAdmissionStore, SharedAdmissionAuthority, replayBudgetObservations } from "./contracts/index.ts";
-export { BrokerAttemptCredentials, confirmProbeDispatch, verifiesProbeConfirmation } from "./contracts/index.ts";
+export { BrokerAttemptCredentials, brokerObserverBelongsTo, confirmProbeDispatch, observeIssuedFenceResult, verifiesProbeConfirmation } from "./contracts/index.ts";
 export type { BrokerAttemptCredential, BrokerRefusalLedger, BrokerRefusalObserver, BrokerToolObserver, InstanceIssuanceView, ProbeConfirmation,
-  UnopenedRelease, WorkerJobObserver, WorkerJobProcess, WorkerJobProcesses } from "./contracts/index.ts";
+  IssuedFenceResult, UnopenedRelease, WorkerJobObserver, WorkerJobProcess, WorkerJobProcesses } from "./contracts/index.ts";
 export { prepareOperationRecovery, lookupRecordedOperation, readOperationLookup } from "./drivers/operation-recovery.ts";
 
 // --- Wave 2 runtime core ------------------------------------------------------

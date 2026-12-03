@@ -196,6 +196,7 @@ export {
   verifyLegEvidence,
   verifyCodexPortableDecision,
   gate2ExercisedError,
+  weakerObservationReceiptMatchesDimension,
   reportRouteInventory,
   mintReviewReceipt,
   parseReviewReceipt,

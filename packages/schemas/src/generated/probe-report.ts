@@ -100,7 +100,7 @@ failureOutcome: string
 observedBy?: {
 instrument: string
 /**
- * IDs of executed control receipts bound to this route's launch.
+ * IDs of controls the named instrument ran for this dimension, bound to this route's launch. Each receipt names this dimension in its action or target, uses one of its recognized control actions, or is the supervisor's passing <dimension>-trial receipt. A control referenced by another observed dimension cannot support this observation.
  *
  * @minItems 1
  */

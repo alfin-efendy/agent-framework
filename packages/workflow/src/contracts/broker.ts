@@ -34,9 +34,11 @@ export interface BrokerToolObserver extends BrokerRefusalObserver {
 
 const observerBrokers = new WeakMap<BrokerRefusalObserver, object>();
 
-/** The launcher checks observer identity against the actual broker leased to the worker. */
+/** Consumers holding a worker's broker MUST check this provenance before trusting an
+ * observer. Matching worker and attempt fields alone does not establish provenance. */
 export function brokerObserverBelongsTo(observer: BrokerRefusalObserver, broker: object): observer is BrokerToolObserver {
-  return observerBrokers.get(observer) === broker;
+  const issuer = observerBrokers.get(observer);
+  return issuer !== undefined && issuer === broker;
 }
 
 declare const brokerCredential: unique symbol;

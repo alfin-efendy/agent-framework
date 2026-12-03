@@ -308,6 +308,8 @@ export interface OsBoundaryLauncherBackends {
   readonly platform?: string;
   /** Maximum time to wait for a busy registry or issuance-store lock. */
   readonly registryWaitMs?: number;
+  /** Maximum time to await creator cleanup per fence observation, in milliseconds. Defaults to 30,000. */
+  readonly creatorReleaseWaitMs?: number;
   /** The same account API used by the composed Windows creator and identity source. */
   readonly windowsApi?: Pick<WindowsApi, "lookupAccount"> & {
     /** Query the suspended child's account SID, every group SID and raw attributes, every
@@ -366,7 +368,7 @@ function writeIssuanceFile(file: string, content: string): void {
 interface IssuedWorker {
   readonly binding: FenceBinding;
   readonly generationFile: string;
-  readonly observe: (assignment: OperationAssignment) => Promise<IssuedFenceWitness | undefined>;
+  readonly observe: (assignment: OperationAssignment) => Promise<IssuedFenceResult>;
 }
 const issuedWorkers = new WeakMap<WriterFenceSource, IssuedWorker>();
 const admissions = new WeakMap<ConfinementSpawn, (req: DispatchRequest, mode: string) => boolean>();
@@ -1746,22 +1748,49 @@ export function installConfinedChildCreator(launcher: OsBoundaryLauncher, creato
   installCreator(launcher, creator);
 }
 
-/** Only this module can register a source. Capture looks up the independently
- * issued subject and generation before consulting its original observation method. */
-export async function observeIssuedFence(source: WriterFenceSource | undefined, assignment: OperationAssignment,
-  checkout: string, grantCanonical: string): Promise<IssuedFenceWitness | undefined> {
+export type IssuedFenceResult =
+  | { readonly state: "fenced"; readonly witness: IssuedFenceWitness }
+  | { readonly state: "pending"; readonly reason: "fence-unavailable" | "creator-release-timeout" };
+const fenceUnavailable = Object.freeze({ state: "pending", reason: "fence-unavailable" } as const);
+const creatorReleaseTimeout = Object.freeze({ state: "pending", reason: "creator-release-timeout" } as const);
+
+/** Observe the independently issued subject and generation. A creator release timeout
+ * keeps the lease held and allows another observation to retry the wait. */
+export async function observeIssuedFenceResult(source: WriterFenceSource | undefined, assignment: OperationAssignment,
+  checkout: string, grantCanonical: string): Promise<IssuedFenceResult> {
   const worker = source && issuedWorkers.get(source);
   if (!worker || !isDeepStrictEqual(assignment, worker.binding.assignment) ||
-      worker.binding.checkout !== path.resolve(checkout) || worker.binding.grantCanonical !== grantCanonical) return;
+      worker.binding.checkout !== path.resolve(checkout) || worker.binding.grantCanonical !== grantCanonical) return fenceUnavailable;
   const expected = fenceBindingDigest(worker.binding);
-  try { if (readFileSync(worker.generationFile, "utf8") !== expected) return; } catch { return; }
-  const seen = await worker.observe(assignment);
-  return seen?.bindingDigest === expected ? seen : undefined;
+  try {
+    if (readFileSync(worker.generationFile, "utf8") !== expected) return fenceUnavailable;
+  } catch { return fenceUnavailable; }
+  const result = await worker.observe(assignment);
+  if (result.state === "fenced" && result.witness.bindingDigest !== expected) return fenceUnavailable;
+  return result;
+}
+
+/** Capture needs a completed witness. Pending release provides no witness. */
+export async function observeIssuedFence(source: WriterFenceSource | undefined, assignment: OperationAssignment,
+  checkout: string, grantCanonical: string): Promise<IssuedFenceWitness | undefined> {
+  const result = await observeIssuedFenceResult(source, assignment, checkout, grantCanonical);
+  return result.state === "fenced" ? result.witness : undefined;
 }
 
 const invalidWindowsHandle = 0xffffffffffffffffn;
 const registryEstablishmentLock = (registry: string) => path.join(registry, ".afw-establishment.lock");
 const defaultRegistryWaitMs = 60_000;
+const defaultCreatorReleaseWaitMs = 30_000;
+
+async function creatorReleaseCompleted(cleanup: Promise<void>, waitMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      cleanup.then(() => true),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), waitMs); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
 class RegistryBusyError extends Error {
   constructor(message: string, readonly holderPid?: number) { super(message); }
 }
@@ -2019,7 +2048,7 @@ async function prepareWindowsIssuanceStore(workRoot: string, supervisor: string,
 
 type Handle = { descriptor: EffectiveLaunchDescriptor; workRoot: string; runDirectoryIdentity: string | undefined;
   registry: RegistryLockTarget | undefined; creationToken: Extract<IssuedCreationToken, { source: "native" }>;
-  broker: object | undefined;
+  readonly leasedBroker: object | undefined;
   started: boolean; opening?: Promise<void>; childCreated: boolean; releaseRequested: boolean;
   revocation?: Promise<UnopenedRelease>; release(): void };
 export class OsBoundaryLauncher {
@@ -2032,6 +2061,7 @@ export class OsBoundaryLauncher {
   readonly #readCreationToken: (token: WinHandle) => WindowsCreationTokenFacts | undefined;
   readonly #resolvePrincipalSid: NonNullable<OsBoundaryLauncherBackends["windowsApi"]>["resolvePrincipalSid"];
   readonly #registryWaitMs: number;
+  readonly #creatorReleaseWaitMs: number;
   #canInspectToken = false;
   // Only the runner integration may install the child creator. A caller-supplied
   // policy applier or bootstrap result can never enable native process creation.
@@ -2053,6 +2083,10 @@ export class OsBoundaryLauncher {
     this.#resolvePrincipalSid = api?.resolvePrincipalSid?.bind(api);
     this.#registryWaitMs = backends.registryWaitMs ?? defaultRegistryWaitMs;
     if (!Number.isSafeInteger(this.#registryWaitMs) || this.#registryWaitMs < 0) throw new Error("Invalid registry wait budget");
+    this.#creatorReleaseWaitMs = backends.creatorReleaseWaitMs ?? defaultCreatorReleaseWaitMs;
+    if (!Number.isSafeInteger(this.#creatorReleaseWaitMs) || this.#creatorReleaseWaitMs < 1 || this.#creatorReleaseWaitMs > 2_147_483_647) {
+      throw new Error("Invalid creator release wait budget");
+    }
   }
 
   #tokenInspection(descriptor: EffectiveLaunchDescriptor, expected?: WindowsCreationTokenFacts, authorizeResume?: () => void) {
@@ -2108,7 +2142,11 @@ export class OsBoundaryLauncher {
   recordBrokerToolCalls(confinement: EstablishedConfinement, observer: BrokerRefusalObserver): readonly BrokerToolCallRecord[] | undefined {
     const view = instanceLauncherIssuanceOf(this, confinement);
     const handle = this.#handles.get(confinement.spawn);
-    if (!view?.issuance.attemptChallenge || !handle?.childCreated || !handle.broker || !brokerObserverBelongsTo(observer, handle.broker)) return;
+    if (!view?.issuance.attemptChallenge || !handle?.childCreated || !handle.leasedBroker ||
+        !brokerObserverBelongsTo(observer, handle.leasedBroker)) return;
+    const { assignment, stepId } = view.issuance;
+    if (observer.workerId !== handle.descriptor.workerId || observer.attempt.runId !== assignment.runId ||
+        observer.attempt.stepId !== stepId || observer.attempt.attemptId !== assignment.attemptId) return;
     const { workRoot, issuanceDigest } = view;
     const file = brokerToolsFile(workRoot, issuanceDigest);
     if (process.platform === "win32") verifyWindowsIssuanceStore(workRoot, windowsApi().currentUserSid());
@@ -2177,7 +2215,7 @@ export class OsBoundaryLauncher {
     }
     if (missing === CREATION_TOKEN_INSPECTION_REQUIRED) return refused("failed", missing);
     if (missing && missing !== CONFINED_CREATION_PREREQUISITE) return refused("unsupported", missing);
-    const { workerId, assignment, stepId, executable, executableRevision, route, config } = request;
+    const { workerId, assignment, stepId, executable, executableRevision, route, config, broker } = request;
     const deadline = assignment?.deadlineAt;
     const until = Math.min(Date.now() + this.#registryWaitMs, typeof deadline === "number" && Number.isFinite(deadline) ? deadline : Infinity);
     const osAttempt = request.osControlAttempt;
@@ -2200,8 +2238,11 @@ export class OsBoundaryLauncher {
       return refused("failed", "A complete launch assignment, route, executable revision and checkout are required");
     }
     let releaseBroker: () => void;
+    let leasedBroker: object | undefined;
     try {
-      releaseBroker = claimWorkerBroker(request.broker, { workerId, stepId, runId: assignment.runId,
+      // Pin the broker in launcher-private state at claim time, before any awaited work.
+      leasedBroker = broker instanceof PerWorkerBrokerEndpoint ? broker.broker : undefined;
+      releaseBroker = claimWorkerBroker(broker, { workerId, stepId, runId: assignment.runId,
         attemptId: assignment.attemptId, grant: config.grant }, config.brokerEndpoint);
     } catch (err) { return refused("failed", (err as Error).message); }
     let workRoot: string;
@@ -2361,38 +2402,49 @@ export class OsBoundaryLauncher {
         this.#handles.delete(descriptor);
         admissions.delete(descriptor);
       };
-      const handle: Handle = { descriptor, workRoot, runDirectoryIdentity, registry, creationToken,
-        broker: request.broker instanceof PerWorkerBrokerEndpoint ? request.broker.broker : undefined,
+      const handle: Handle = { descriptor, workRoot, runDirectoryIdentity, registry, creationToken, leasedBroker,
         started: false, childCreated: false, releaseRequested: false, release: close };
-      const fenceObserver = this.backends.fenceObserver;
-      let fence: Promise<IssuedFenceWitness | undefined> | undefined;
-      const observeAndRelease = (a: OperationAssignment) => fence ??= (async () => {
+      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, () => {});
+      let creatorRelease: Promise<void> | undefined;
+      let fence: Promise<IssuedFenceResult> | undefined;
+      const observeAndRelease = (a: OperationAssignment) => fence ??= (async (): Promise<IssuedFenceResult> => {
         try {
-          const observed = new LauncherFenceSource(fenceObserver, binding, () => {});
           const witness = await observed.observe(a);
-          if (!witness) { fence = undefined; return; }
-          await this.#creator?.releaseWorker?.(descriptor.workerId);
+          if (!witness) { fence = undefined; return fenceUnavailable; }
+          // A timed-out creator may still be cleaning up. Follow that same promise on
+          // retry and only invoke the creator again if its previous cleanup rejected.
+          creatorRelease ??= Promise.resolve().then(() => this.#creator?.releaseWorker?.(descriptor.workerId)).catch(error => {
+            creatorRelease = undefined;
+            throw error;
+          });
+          if (!await creatorReleaseCompleted(creatorRelease, this.#creatorReleaseWaitMs)) {
+            fence = undefined;
+            return creatorReleaseTimeout;
+          }
           const applier = this.backends.applier;
           if (applier?.appliedTo?.(descriptor)) applier.revokeAfterRelease?.(descriptor);
           if (applier?.appliedTo?.(descriptor)) throw new Error("Fenced worker cleanup still holds the issued run-store grant");
           close();
-          return witness;
+          return Object.freeze({ state: "fenced", witness });
         } catch (error) {
           fence = undefined;
           throw error;
         }
       })();
-      const observe = async (a: OperationAssignment) => {
+      const observe = async (a: OperationAssignment): Promise<IssuedFenceResult> => {
         await handle.opening;
-        if (!handle.childCreated || !isDeepStrictEqual(a, binding.assignment)) return;
+        if (!handle.childCreated || !isDeepStrictEqual(a, binding.assignment)) return fenceUnavailable;
         if (!registry || !issuanceState.live) return observeAndRelease(a);
         let unlock: () => void;
         try { unlock = await awaitRegistryLock(registry, Date.now() + this.#registryWaitMs, true); }
-        catch (error) { if (error instanceof RegistryBusyError) return; throw error; }
+        catch (error) { if (error instanceof RegistryBusyError) return fenceUnavailable; throw error; }
         try { return await observeAndRelease(a); }
         finally { unlock(); }
       };
-      const fenceSource: WriterFenceSource = Object.freeze({ observe });
+      const fenceSource: WriterFenceSource = Object.freeze({ async observe(a: OperationAssignment) {
+        const result = await observe(a);
+        return result.state === "fenced" ? result.witness : undefined;
+      } });
       const boundary: WorkerExecutionBoundary = Object.freeze({
         id: "os-enforced", confinement: "os-enforced", spawnParameters: () => descriptor,
         writableRoots: () => [...descriptor.writableRoots],
