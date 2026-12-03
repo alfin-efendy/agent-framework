@@ -15,7 +15,7 @@ import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type Conf
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
 import { grantAllowsWrite, grantCanonicalString, readOnlyGrant } from "../permissions/grant.ts";
 import type { DispatchRequest } from "../drivers/types.ts";
-import { brokerObserverBelongsTo, type BrokerRefusalObserver } from "../contracts/broker.ts";
+import { brokerObserverBelongsTo, WorkerBroker, type BrokerRefusalObserver } from "../contracts/broker.ts";
 import type { FenceBinding, IssuedFenceWitness, OperationAssignment, WriterFenceSource } from "../contracts/commit-service.ts";
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import { registryRoot, runRegistryEntryPath, RUN_REGISTRY_ENTRY_FILENAME } from "../contracts/run-registry.ts";
@@ -149,11 +149,15 @@ export interface WorkerJobObserver extends ProcessFenceObserver {
     Promise<readonly WorkerJobProcess[] | undefined>;
 }
 
+type OwnerGrantReleasePending = { readonly state: "pending"; readonly reason: "owner-grant-revocation-unverified" };
+const ownerGrantReleasePending: OwnerGrantReleasePending = Object.freeze({ state: "pending", reason: "owner-grant-revocation-unverified" });
+
 export type UnopenedRelease =
   | { readonly state: "released" }
   | { readonly state: "started" }
   | { readonly state: "unknown" }
-  | { readonly state: "pending"; readonly reason: "registry-busy" | "registry-unavailable" | "native-cleanup-pending" };
+  | { readonly state: "pending"; readonly reason: "registry-busy" | "registry-unavailable" | "native-cleanup-pending" }
+  | OwnerGrantReleasePending;
 export interface RunStoreAccessTargets {
   readonly registryRoot: string;
   readonly ownerDirectory: string;
@@ -910,6 +914,26 @@ function verifiedWindowsSecurity(handle: bigint | undefined, role: RegistryDirec
   const result = handle === undefined ? undefined : windowsDirectorySecurity(handle);
   if (!result) throw new Error(role + " descriptor could not be read");
   return result;
+}
+
+/** Re-read the same owner directory after cleanup. Unknown ACEs cannot prove absence
+ * of a Windows grant. On Linux inspect the named user's access and default ACLs. */
+function ownerGrantRevoked(directory: string, identity: string, principal: string): boolean {
+  try {
+    return readLocalDirectory(directory, (opened, info, handle) => {
+      if (info.identity !== identity) return false;
+      if (process.platform === "win32") {
+        const sid = principal.toUpperCase();
+        const security = verifiedWindowsSecurity(handle, "owner");
+        return security.ownerSid.toUpperCase() !== sid &&
+          security.aces.every(ace => ace.type === 1 || (ace.type === 0 && ace.sid?.toUpperCase() !== sid));
+      }
+      const uid = Number(principal);
+      return Number.isSafeInteger(uid) && uid > 0 && uid < 0xffffffff && statSync(opened).uid !== uid &&
+        (["access", "default"] as const).every(kind =>
+          !posixDirectoryAcl(opened, kind)?.some(ace => ace.tag === 2 && ace.id === uid && ace.permissions !== 0));
+    }, true);
+  } catch { return false; }
 }
 
 function requireWindowsLayout(security: WindowsRegistrySecurity, role: RegistryDirectoryRole,
@@ -1750,12 +1774,15 @@ export function installConfinedChildCreator(launcher: OsBoundaryLauncher, creato
 
 export type IssuedFenceResult =
   | { readonly state: "fenced"; readonly witness: IssuedFenceWitness }
-  | { readonly state: "pending"; readonly reason: "fence-unavailable" | "creator-release-timeout" };
+  | { readonly state: "pending"; readonly reason: "fence-unavailable" | "creator-release-timeout" | "creator-release-rejected" | "native-cleanup-pending" }
+  | OwnerGrantReleasePending;
 const fenceUnavailable = Object.freeze({ state: "pending", reason: "fence-unavailable" } as const);
 const creatorReleaseTimeout = Object.freeze({ state: "pending", reason: "creator-release-timeout" } as const);
+const creatorReleaseRejected = Object.freeze({ state: "pending", reason: "creator-release-rejected" } as const);
+const nativeCleanupPending = Object.freeze({ state: "pending", reason: "native-cleanup-pending" } as const);
 
-/** Observe the independently issued subject and generation. A creator release timeout
- * keeps the lease held and allows another observation to retry the wait. */
+/** Observe the independently issued subject and generation. A pending result keeps
+ * the lease held and allows another observation to retry cleanup. */
 export async function observeIssuedFenceResult(source: WriterFenceSource | undefined, assignment: OperationAssignment,
   checkout: string, grantCanonical: string): Promise<IssuedFenceResult> {
   const worker = source && issuedWorkers.get(source);
@@ -1765,9 +1792,11 @@ export async function observeIssuedFenceResult(source: WriterFenceSource | undef
   try {
     if (readFileSync(worker.generationFile, "utf8") !== expected) return fenceUnavailable;
   } catch { return fenceUnavailable; }
-  const result = await worker.observe(assignment);
-  if (result.state === "fenced" && result.witness.bindingDigest !== expected) return fenceUnavailable;
-  return result;
+  try {
+    const result = await worker.observe(assignment);
+    if (result.state === "fenced" && result.witness.bindingDigest !== expected) return fenceUnavailable;
+    return result;
+  } catch { return fenceUnavailable; }
 }
 
 /** Capture needs a completed witness. Pending release provides no witness. */
@@ -2046,9 +2075,9 @@ async function prepareWindowsIssuanceStore(workRoot: string, supervisor: string,
   } finally { unlock(); }
 }
 
-type Handle = { descriptor: EffectiveLaunchDescriptor; workRoot: string; runDirectoryIdentity: string | undefined;
+type Handle = { descriptor: EffectiveLaunchDescriptor; workRoot: string; runDirectoryIdentity: string;
   registry: RegistryLockTarget | undefined; creationToken: Extract<IssuedCreationToken, { source: "native" }>;
-  readonly leasedBroker: object | undefined;
+  readonly leasedBroker: WorkerBroker<unknown>;
   started: boolean; opening?: Promise<void>; childCreated: boolean; releaseRequested: boolean;
   revocation?: Promise<UnopenedRelease>; release(): void };
 export class OsBoundaryLauncher {
@@ -2238,10 +2267,15 @@ export class OsBoundaryLauncher {
       return refused("failed", "A complete launch assignment, route, executable revision and checkout are required");
     }
     let releaseBroker: () => void;
-    let leasedBroker: object | undefined;
+    let leasedBroker: WorkerBroker<unknown>;
     try {
-      // Pin the broker in launcher-private state at claim time, before any awaited work.
-      leasedBroker = broker instanceof PerWorkerBrokerEndpoint ? broker.broker : undefined;
+      // Only a fixed own data property can identify the same broker before and after claim.
+      const property = broker instanceof PerWorkerBrokerEndpoint && Object.getOwnPropertyDescriptor(broker, "broker");
+      if (!property || !Object.hasOwn(property, "value") || property.writable !== false ||
+          property.configurable !== false || !(property.value instanceof WorkerBroker)) {
+        throw new Error("A live loopback broker listener with a fixed broker binding is required");
+      }
+      leasedBroker = property.value;
       releaseBroker = claimWorkerBroker(broker, { workerId, stepId, runId: assignment.runId,
         attemptId: assignment.attemptId, grant: config.grant }, config.brokerEndpoint);
     } catch (err) { return refused("failed", (err as Error).message); }
@@ -2270,7 +2304,11 @@ export class OsBoundaryLauncher {
     let leaveRegistry: (() => void) | undefined;
     let registry: RegistryLockTarget | undefined;
     let leaveLiveIssuance: (() => void) | undefined;
-    const release = () => { releaseBroker(); this.identities.release(workerId); };
+    const release = () => {
+      leasedBroker.close();
+      releaseBroker();
+      this.identities.release(workerId);
+    };
     try {
       const registryScope = request.runRegistryWorkRoot ?? workRoot;
       if (!path.isAbsolute(registryScope)) throw new Error("The assigned daemon work root must be absolute");
@@ -2377,7 +2415,9 @@ export class OsBoundaryLauncher {
       const applied = this.backends.applier?.appliedTo?.(descriptor);
       if (!applied) throw new Error("The worker envelope is idle after bootstrap cleanup");
       if (!appliedRunStoreRights(applied, descriptor)) throw new Error("The worker envelope does not establish the issued run-store rights");
-      const runDirectoryIdentity = process.platform === "win32" ? controlDirectoryIdentity(path.dirname(runStoreEntry)) : undefined;
+      const ownerDirectory = path.dirname(runStoreEntry);
+      const ownerDirectoryIdentity = controlDirectoryIdentity(ownerDirectory);
+      const runDirectoryIdentity = supervisor ? ownerDirectoryIdentity : undefined;
       const runStoreAccess = this.#measureRunStoreAccess(descriptor, workRoot, runDirectoryIdentity);
       const binding: FenceBinding = { assignment: descriptor.assignment, checkout: descriptor.checkout,
         grantCanonical: descriptor.grantCanonical, jobObject: descriptor.jobObject, challenge: descriptor.challenge };
@@ -2402,44 +2442,54 @@ export class OsBoundaryLauncher {
         this.#handles.delete(descriptor);
         admissions.delete(descriptor);
       };
-      const handle: Handle = { descriptor, workRoot, runDirectoryIdentity, registry, creationToken, leasedBroker,
+      const handle: Handle = { descriptor, workRoot, runDirectoryIdentity: ownerDirectoryIdentity, registry, creationToken, leasedBroker,
         started: false, childCreated: false, releaseRequested: false, release: close };
-      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, () => {});
+      // Keep the observer's history readable and stop broker admission when the native
+      // fence is first witnessed, even if the creator or registry still holds the lease.
+      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, () => leasedBroker.close());
+      let witness: IssuedFenceWitness | undefined;
       let creatorRelease: Promise<void> | undefined;
       let fence: Promise<IssuedFenceResult> | undefined;
-      const observeAndRelease = (a: OperationAssignment) => fence ??= (async (): Promise<IssuedFenceResult> => {
+      const lockReleaseRegistry = async () => registry && awaitRegistryLock(registry, Date.now() + this.#registryWaitMs, true);
+      const observeAndRelease = async (a: OperationAssignment): Promise<IssuedFenceResult> => {
+        if (!witness) {
+          const unlock = await lockReleaseRegistry();
+          try { witness = await observed.observe(a); }
+          finally { unlock?.(); }
+          if (!witness) return fenceUnavailable;
+        }
+        // Wait without the registry lock. Subsequent attempts follow the same cleanup
+        // until it completes or rejects. A rejection permits another creator call.
+        creatorRelease ??= Promise.resolve().then(() => this.#creator?.releaseWorker?.(descriptor.workerId)).catch(error => {
+          creatorRelease = undefined;
+          throw error;
+        });
         try {
-          const witness = await observed.observe(a);
-          if (!witness) { fence = undefined; return fenceUnavailable; }
-          // A timed-out creator may still be cleaning up. Follow that same promise on
-          // retry and only invoke the creator again if its previous cleanup rejected.
-          creatorRelease ??= Promise.resolve().then(() => this.#creator?.releaseWorker?.(descriptor.workerId)).catch(error => {
-            creatorRelease = undefined;
-            throw error;
-          });
-          if (!await creatorReleaseCompleted(creatorRelease, this.#creatorReleaseWaitMs)) {
-            fence = undefined;
-            return creatorReleaseTimeout;
-          }
+          if (!await creatorReleaseCompleted(creatorRelease, this.#creatorReleaseWaitMs)) return creatorReleaseTimeout;
+        } catch { return creatorReleaseRejected; }
+        let unlock: (() => void) | undefined;
+        try {
+          unlock = await lockReleaseRegistry();
           const applier = this.backends.applier;
           if (applier?.appliedTo?.(descriptor)) applier.revokeAfterRelease?.(descriptor);
-          if (applier?.appliedTo?.(descriptor)) throw new Error("Fenced worker cleanup still holds the issued run-store grant");
+          if (applier?.appliedTo?.(descriptor)) return nativeCleanupPending;
+          if (!ownerGrantRevoked(ownerDirectory, ownerDirectoryIdentity, descriptor.principal)) return ownerGrantReleasePending;
           close();
           return Object.freeze({ state: "fenced", witness });
         } catch (error) {
-          fence = undefined;
-          throw error;
-        }
-      })();
+          return error instanceof RegistryBusyError ? fenceUnavailable : nativeCleanupPending;
+        } finally { unlock?.(); }
+      };
       const observe = async (a: OperationAssignment): Promise<IssuedFenceResult> => {
         await handle.opening;
         if (!handle.childCreated || !isDeepStrictEqual(a, binding.assignment)) return fenceUnavailable;
-        if (!registry || !issuanceState.live) return observeAndRelease(a);
-        let unlock: () => void;
-        try { unlock = await awaitRegistryLock(registry, Date.now() + this.#registryWaitMs, true); }
-        catch (error) { if (error instanceof RegistryBusyError) return fenceUnavailable; throw error; }
-        try { return await observeAndRelease(a); }
-        finally { unlock(); }
+        return fence ??= observeAndRelease(a).then(result => {
+          if (result.state !== "fenced") fence = undefined;
+          return result;
+        }, () => {
+          fence = undefined;
+          return fenceUnavailable;
+        });
       };
       const fenceSource: WriterFenceSource = Object.freeze({ async observe(a: OperationAssignment) {
         const result = await observe(a);
@@ -2564,6 +2614,10 @@ export class OsBoundaryLauncher {
     }
     try {
       if (!await this.#cleanUnopened(handle.descriptor)) return { state: "pending", reason: "native-cleanup-pending" };
+      const { registryDirectory, assignment, principal } = handle.descriptor;
+      if (!ownerGrantRevoked(path.join(registryDirectory, assignment.runId), handle.runDirectoryIdentity, principal)) {
+        return ownerGrantReleasePending;
+      }
       handle.release();
       return { state: "released" };
     } catch {

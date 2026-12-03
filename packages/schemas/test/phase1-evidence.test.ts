@@ -578,6 +578,51 @@ describe("copied controls: a launch binding ties every control to the concrete s
 });
 
 describe("an exercised GATE-2 route needs an observed boundary, the production bootstrap and its launch binding", () => {
+  test.each([
+    ["model", "model-request-recorded", "effortLevels"],
+    ["structuredOutput", "structuredOutput-requested", "model"],
+  ])("one %s receipt cannot name and be cited by another dimension", (owner, action, other) => {
+    const change = (probe: Report) => {
+      const receipt = weakerModelObservation(probe);
+      Object.assign(receipt, { action, target: other + "/operation" });
+      if (action.endsWith("-trial")) Object.assign(receipt, {
+        workerIdentity: probe.bootstrap.supervisorIdentity, grantDigest: probe.bootstrap.supervisorGrantDigest,
+      });
+      const entry = probe.dimensions.model;
+      probe.dimensions.model = { state: "untested", failureOutcome: "Model was not exercised." };
+      probe.dimensions[owner] = entry;
+      probe.dimensions[other] = clone(entry);
+    };
+    const direct = genuinePair("claude-cli", "stream", "claude", change);
+    const reason = "outside this dimension";
+    expect(formatErrors(validate("probe-report", direct.probe).errors)).toContain(reason);
+    expect(() => verifyCapabilityEvidence(direct.record, direct.probe)).toThrow(reason);
+    expect(gate2ExercisedError(direct.probe, direct.record as never, digest => direct.issuances.get(digest))).toContain(reason);
+    const { report, bundle, expected, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, mutate: { "claude-cli": change } });
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, issuanceOf, runner)).toThrow(reason);
+    const { independentVerification: _review, ...candidate } = report;
+    expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toContain(reason);
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
+
+  test("two observed dimensions cannot cite the same otherwise valid control", () => {
+    const fixture = genuinePair("claude-cli", "stream", "claude", probe => {
+      const controls = (key: string, actions: string[]) => actions.map(action => {
+        const id = action === "unauthorized-fallback-refused" ? action : key + "-route";
+        if (!probe.receipts.some((receipt: Report) => receipt.id === id)) {
+          probe.receipts.push({ ...probe.receipts[0], id, action, target: "operation", outcome: "pass" });
+        }
+        return id;
+      });
+      const witness = { state: "observed", witness: "Observed on the wire", failureOutcome: "Wire control failed" };
+      probe.dimensions.credentialSource = { ...witness, value: "harness-login",
+        controls: controls("credentialSource", ["credential-route-harness-login", "unauthorized-fallback-refused"]) };
+      probe.dimensions.billingPrincipal = { ...witness, value: "subscription",
+        controls: controls("billingPrincipal", ["billing-route-subscription", "unauthorized-fallback-refused"]) };
+    });
+    expect(formatErrors(validate("probe-report", fixture.probe).errors)).toContain("receipt is cited by more than one dimension");
+  });
+
   test("a re-digested weaker observation cannot borrow another dimension's receipt at any evidence stage", () => {
     const change = (probe: Report) => {
       weakerModelObservation(probe);
@@ -595,6 +640,10 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
   });
 
   test.each([
+    ["model-trial", "effortLevels/operation-1", "outside this dimension"],
+    ["wire-model-example", "effortLevels", "outside this dimension"],
+    ["record-fact", "model/operation-1", "outside this dimension"],
+    ["record-fact", "text about model/operation-1", "outside this dimension"],
     ["wire-effort-low", "model/operation-1", "outside this dimension"],
     ["effortLevels-trial", "model/operation-1", "outside this dimension"],
     ["model-trial", "operation-1", "outside the supervisor authority"],
@@ -612,7 +661,7 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
     ["model", "model-trial", "claude-stream"],
     ["model", "wire-model-example", "operation-1"],
     ["model", "model-requested-only", "rehearsal-model"],
-    ["model", "record-fact", "model/route-1"],
+    ["model", "model-requested-only", "model/route-1"],
     ["effortLevels", "wire-effort-low", "operation-2"],
     ["credentialSource", "credential-route-local", "peer-1"],
     ["billingPrincipal", "billing-route-local", "peer-1"],

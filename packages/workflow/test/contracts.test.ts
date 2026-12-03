@@ -93,6 +93,21 @@ test("the workflow barrel verifies broker observer provenance and refuses a look
   expect(Reflect.apply(workflow.brokerObserverBelongsTo, undefined, [{ ...observer }, undefined])).toBe(false);
 });
 
+test("a closed broker stays closed even if public properties are written", async () => {
+  const owner = { workerId: "fixture-worker", runId: "fixture-run", stepId: "fixture-step", attemptId: "fixture-attempt", grant: readOnlyGrant() };
+  let observer!: BrokerRefusalObserver;
+  const broker = new WorkerBroker("fixture-broker", owner, ["result-tool"], () => owner, reader => { observer = reader; });
+  const tool = { scope: owner, name: "result", kind: "result-tool" as const, inputSchema: {}, invoke: () => "accepted" };
+  await broker.mount(tool);
+  await expect(broker.invoke(null, tool.name, null)).resolves.toBe("accepted");
+  broker.close();
+  Reflect.set(broker, "closed", false);
+  expect(workflow.brokerObserverBelongsTo(observer, broker)).toBe(true);
+  await expect(broker.mount(tool)).rejects.toThrow("Broker mount denied");
+  await expect(broker.invoke(null, tool.name, null)).rejects.toThrow("Broker invocation denied");
+  expect(broker.isClosed).toBe(true);
+});
+
 registryTest.each(["missing root", "creator-made root", "missing scope"] as const)("XC21-M1 put handles a %s", async scenario => {
   const scope = mkdtempSync(path.join(resolveWorkRoot().workRoot, "registry-put-"));
   try {

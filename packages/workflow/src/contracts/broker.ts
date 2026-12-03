@@ -35,7 +35,9 @@ export interface BrokerToolObserver extends BrokerRefusalObserver {
 const observerBrokers = new WeakMap<BrokerRefusalObserver, object>();
 
 /** Consumers holding a worker's broker MUST check this provenance before trusting an
- * observer. Matching worker and attempt fields alone does not establish provenance. */
+ * observer. Matching worker and attempt fields alone does not establish provenance.
+ * Provenance survives close so the counts stay readable. Read the backing broker's
+ * `isClosed` property to determine whether it has stopped admitting calls. */
 export function brokerObserverBelongsTo(observer: BrokerRefusalObserver, broker: object): observer is BrokerToolObserver {
   const issuer = observerBrokers.get(observer);
   return issuer !== undefined && issuer === broker;
@@ -121,7 +123,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   private readonly allowed: ReadonlySet<BrokeredCallbackKind>;
   readonly #refusals?: Map<string, Record<keyof BrokerRefusalLedger, number>>;
   readonly #admittedCalls?: Map<string, number>;
-  private closed = false;
+  #closed = false;
 
   constructor(readonly endpoint: string, owner: BrokerAuthority, callbacks: readonly BrokeredCallbackKind[],
     private readonly authenticate: (connection: Connection) => BrokerAuthority | undefined,
@@ -145,8 +147,10 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
 
   permittedCallbacks() { return [...this.allowed]; }
 
+  get isClosed(): boolean { return this.#closed; }
+
   async mount(descriptor: BrokeredToolDescriptor): Promise<BrokeredMount> {
-    if (this.closed || !sameAttempt(descriptor.scope, this.scope) || !this.allowed.has(descriptor.kind)
+    if (this.#closed || !sameAttempt(descriptor.scope, this.scope) || !this.allowed.has(descriptor.kind)
       || !descriptor.name || this.tools.has(descriptor.name)) throw new Error("Broker mount denied");
     const name = descriptor.name;
     const mounted = { ...descriptor, invoke: descriptor.invoke.bind(descriptor) };
@@ -185,8 +189,9 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   }
 
   private authority(connection:Connection, tool?: string):BrokerAuthority {
+    if (this.#closed) throw new Error("Broker invocation denied");
     const authority = this.authenticate(connection);
-    if (this.closed || !authority) throw new Error("Broker invocation denied");
+    if (this.#closed || !authority) throw new Error("Broker invocation denied");
     if (authority.workerId !== this.workerId) return this.deny("foreignWorker", tool);
     if (authority.superseded || !sameAttempt(authority, this.scope)) return this.deny("foreignAttempt", tool);
     if (grantCanonicalString(authority.grant) !== this.grant) throw new Error("Broker invocation denied");
@@ -217,7 +222,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   }
 
   close() {
-    this.closed = true;
+    this.#closed = true;
     this.tools.clear();
     for (const discovery of this.discovery.values()) discovery.notify(false);
     this.discovery.clear();

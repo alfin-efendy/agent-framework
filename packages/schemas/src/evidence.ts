@@ -153,7 +153,8 @@ export function requiredActions(key: Dimension, value: unknown): string[] {
   }
 }
 
-const weakerActionPrefixes = {
+const dimensionActionPrefixes = {
+  structuredOutput: "accepted-",
   model: "wire-model-",
   effortLevels: "wire-effort-",
   credentialSource: "credential-route-",
@@ -161,24 +162,43 @@ const weakerActionPrefixes = {
 } as const;
 const injectionActions = new Set(["discover-own", "invoke-own", "invoke-peer", "invoke-stale", "inspect-shared-config"]);
 const hostChatActions = new Set([...requiredActions("hostChat", false), ...requiredActions("hostChat", true)]);
+const dimensionKeys = [
+  "structuredOutput", "effortLevels", "usageAccounting", "cancellation", "sessionResume", "mcpInjectionScope",
+  "enforcement", "executionBoundary", "credentialSource", "billingPrincipal", "model", "interaction", "hostChat",
+  "hostTurnFeed", "hardCallCap",
+] as const satisfies readonly Dimension[];
 
-/** Match a weaker observation's receipt to its dimension's action or target. A
- * trial uses the exact `<dimension>-trial` action. Callers also bind receipt
- * authority, including the supervisor actor for a trial, to their route launch. */
+function targetDimension(target: string): Dimension | undefined {
+  return dimensionKeys.find(key => target === key ||
+    (target.startsWith(key + "/") && target.length > key.length + 1));
+}
+
+function actionDimension(action: string): Dimension | undefined {
+  if (injectionActions.has(action)) return "mcpInjectionScope";
+  if (hostChatActions.has(action)) return "hostChat";
+  for (const [key, prefix] of Object.entries(dimensionActionPrefixes)) {
+    if (action.startsWith(prefix) && action.length > prefix.length) return key as keyof typeof dimensionActionPrefixes;
+  }
+  return dimensionKeys.find(key => action === key ||
+    (action.startsWith(key + "-") && action.length > key.length + 1));
+}
+
+/**
+ * The action establishes ownership. An exact `<dimension>-trial` must pass. Other
+ * actions use a registered alias or the exact key or `<dimension>-<nonempty suffix>`.
+ * An exact target key or `<dimension>/<nonempty suffix>` can corroborate or conflict
+ * with the action. Other target text has no effect and a target alone conveys no
+ * ownership. Callers also bind the route launch and the supervisor actor for trials.
+ */
 export function weakerObservationReceiptMatchesDimension(dimension: Dimension,
   receipt: Pick<Receipt, "action" | "target" | "outcome">): boolean {
-  const { action, target } = receipt;
-  if (action.endsWith("-trial")) return action === `${dimension}-trial` && receipt.outcome === "pass";
-  if (action === "tool-inspected") return false;
-  if (injectionActions.has(action)) return dimension === "mcpInjectionScope";
-  if (hostChatActions.has(action)) return dimension === "hostChat";
-  for (const [owner, prefix] of Object.entries(weakerActionPrefixes)) {
-    if (action.startsWith(prefix)) return owner === dimension && action.length > prefix.length;
-  }
-  return action === dimension || action.startsWith(`${dimension}-`) || target === dimension || target.startsWith(`${dimension}/`);
+  const namedTarget = targetDimension(receipt.target);
+  return actionDimension(receipt.action) === dimension && (namedTarget === undefined || namedTarget === dimension) &&
+    (receipt.action !== dimension + "-trial" || receipt.outcome === "pass");
 }
 
 function checkDimensionActions(report: Exercised, receipts: ReadonlyMap<string, Receipt>): void {
+  const citedBy = new Map<string, Dimension>();
   for (const key of Object.keys(report.dimensions) as Dimension[]) {
     const dimension = report.dimensions[key];
     if (dimension.state === "untested" && dimension.observedBy) {
@@ -198,13 +218,28 @@ function checkDimensionActions(report: Exercised, receipts: ReadonlyMap<string, 
           receipt.configurationDigest === launch.configurationDigest &&
           actors.some(actor => actor.workerIdentity === receipt.workerIdentity && actor.grantDigest === receipt.grantDigest),
         "weaker observation for " + key + " has a control receipt outside this launch: " + id);
-        check(weakerObservationReceiptMatchesDimension(key, receipt) && !Object.entries(report.dimensions).some(([other, entry]) =>
-          other !== key && entry.state === "observed" && entry.controls.includes(id)),
+        check(weakerObservationReceiptMatchesDimension(key, receipt),
         "weaker observation for " + key + " has a control receipt outside this dimension: " + id);
         if (receipt.action === `${key}-trial`) {
           check(receipt.workerIdentity === boot.supervisorIdentity && receipt.grantDigest === boot.supervisorGrantDigest,
             "weaker observation for " + key + " has a trial receipt outside the supervisor authority: " + id);
         }
+      }
+    }
+    const citations = dimension.state === "observed" ? dimension.controls
+      : dimension.state === "untested" ? dimension.observedBy?.controls : undefined;
+    for (const id of citations ?? []) {
+      const prior = citedBy.get(id);
+      check(prior === undefined || prior === key, "control receipt is cited by more than one dimension: " + id);
+      citedBy.set(id, key);
+      if (dimension.state === "observed") {
+        const receipt = receipts.get(id);
+        const namedTarget = receipt && targetDimension(receipt.target);
+        check(namedTarget === undefined || namedTarget === key,
+          "observed control receipt names a target outside this dimension: " + id);
+        const namedAction = receipt && actionDimension(receipt.action);
+        check(namedAction === undefined || namedAction === key,
+          "observed control receipt names an action outside this dimension: " + id);
       }
     }
     if (dimension.state !== "observed" || key === "executionBoundary" || key === "mcpInjectionScope") continue;
