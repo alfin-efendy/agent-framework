@@ -61,8 +61,9 @@ only way to reach the GATE-2 and GATE-3 assemblers (`tests/acceptance/gates/gate
 `tests/acceptance/gates/gate-3-cross-harness.ts`), and both refuse any composition the
 wiring did not mint, and one whose HEAD moved or whose tree became dirty since. The
 composition's trusted data (the provisioning capture, the pins, the declaration) is
-deep-frozen and every read hands out a copy; its seams, callbacks and exercisers are
-frozen, so nothing can be substituted after minting. The Phase-0 gates and their offline
+deep-frozen and every read hands out a copy; its seams, callbacks and exercisers — and the
+one launcher instance itself — are frozen, so nothing can be substituted after minting. The
+Phase-0 gates and their offline
 fixtures load only on the Phase-0 path, the GATE-1 fixture table only behind the runner's
 explicit GATE-1 boundary.
 
@@ -132,6 +133,13 @@ explicit GATE-1 boundary.
   its honest stop (a missing implementation naming the owner, or the definite fact "no
   channel") — never a pass, never "unobserved":
   <!-- not-yet-live:begin -->
+  - **harness-worker denials — the witnessed harness turn that gives a route the stronger
+    executionBoundary value** (W6-OSB-B): live when the boundary ships the harness-turn
+    route exercise and the composition supplies the launcher's harness-turn verifier; until
+    then the seven harness-dependent GATE-3 legs (narrowed-grant-os-denial,
+    writers-two-harnesses, negative-writers, interrupt-race-resumers, exact-two-commit-merge,
+    cross-model-live, same-family-rejected-live) stay withheld on probe.harness-turn on ANY
+    runner, provisioned or not — a missing implementation, not an operator item.
   - **harness tool listings for transports whose wire carries none (Codex exec and
     app-server, Antigravity, OpenCode one-shot and HTTP, Hermes, Pi, Copilot, ACP stdio)**
     (W67-INSTR): live when a control on the route has had the worker call a mounted tool,
@@ -227,6 +235,19 @@ reason is a failure.
    `--report <AFW_WORK_ROOT>/suites/gate/<revision>/gate-report.json` to keep the tree clean.
 
 ## Operator provisioning (what remains before a real pass)
+
+**Not an operator item — a missing implementation first.** No production path produces
+harness-worker denials yet (the witnessed harness turn that gives a route the stronger
+executionBoundary value): the Windows composition's launcher has no harness-turn verifier
+and the boundary has no harness-turn route exercise. Until the boundary unit ships both and
+the composition wires the verifier, the derived prerequisite `probe.harness-turn` cannot be
+met, so the seven harness-dependent GATE-3 legs (narrowed-grant-os-denial,
+writers-two-harnesses, negative-writers, interrupt-race-resumers, exact-two-commit-merge,
+cross-model-live, same-family-rejected-live) stay withheld on `probe.harness-turn` on ANY
+runner, provisioned or not, with consent or without — and the Phase-1 exit gate cannot pass.
+No provisioning below changes that. The offline self-test derives this from the composed
+launcher and the boundary's route exercises and fails if the not-yet-live list says
+otherwise.
 
 - **Worker identities and the OS envelope** (`os.*`): the low-privilege worker accounts,
   their SIDs, their credentials in the runner's OS credential store (referenced by name

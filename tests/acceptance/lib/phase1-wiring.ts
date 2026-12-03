@@ -331,6 +331,9 @@ export function productionHarnessHost(options: {
  */
 export const PENDING_INSTRUMENT_SEAMS: readonly SeamName[] = Object.freeze([]);
 
+/** The capability of `NOT_YET_LIVE` that the harness-turn facts decide (RC-1). */
+export const HARNESS_WORKER_DENIALS = "harness-worker denials — the witnessed harness turn that gives a route the stronger executionBoundary value";
+
 /** One capability the composition supplies but that does not yet produce facts in production. */
 export interface NotYetLive {
   /** The seam or capability. */
@@ -351,6 +354,14 @@ export interface NotYetLive {
  */
 export const NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
   Object.freeze({
+    capability: HARNESS_WORKER_DENIALS,
+    owner: "W6-OSB-B",
+    liveWhen: "the boundary ships the harness-turn route exercise and the composition supplies the launcher's harness-turn verifier; " +
+      "until then the seven harness-dependent GATE-3 legs (narrowed-grant-os-denial, writers-two-harnesses, negative-writers, " +
+      "interrupt-race-resumers, exact-two-commit-merge, cross-model-live, same-family-rejected-live) stay withheld on " +
+      "probe.harness-turn on ANY runner, provisioned or not — a missing implementation, not an operator item",
+  }),
+  Object.freeze({
     capability: "harness tool listings for transports whose wire carries none (Codex exec and app-server, Antigravity, OpenCode one-shot " +
       "and HTTP, Hermes, Pi, Copilot, ACP stdio)",
     owner: "W67-INSTR",
@@ -370,6 +381,27 @@ export const NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
       "read the definite fact \"no host channel\")",
   }),
 ]);
+
+
+/** The three facts that decide whether a production composition can produce harness-worker denials. */
+export interface HarnessTurnFacts {
+  /** The composed launcher carries the harness-turn verifier backend (`verifyHarnessTurnBootstrap`). */
+  readonly launcherHasHarnessTurnVerifier: boolean;
+  /** The kinds of the boundary's registered route exercises. */
+  readonly routeExerciseKinds: readonly string[];
+  /** The bootstrap observer accepts a harness-turn exercise kind (`canonicalExerciseKind("harness-turn")`). */
+  readonly harnessTurnKindAccepted: boolean;
+}
+
+/**
+ * Whether harness-worker denials (the stronger executionBoundary value) can be produced: only
+ * when the launcher verifies a harness turn AND the boundary has a harness-turn route exercise
+ * AND the bootstrap observer accepts that kind. While false, `NOT_YET_LIVE` must name the gap
+ * (the offline self-test derives the facts from the composition and enforces it both ways).
+ */
+export function harnessWorkerDenialsLive(facts: HarnessTurnFacts): boolean {
+  return facts.launcherHasHarnessTurnVerifier && facts.routeExerciseKinds.includes("harness-turn") && facts.harnessTurnKindAccepted;
+}
 
 /**
  * The trusted sources this composition supplies to `createProductionInstruments`, over the
@@ -947,6 +979,10 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   // ONE boundary, ONE launcher for every transport, every daemon and every gate leg.
   const boundary = createWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY } });
   const launcher = boundary.launcher;
+  // RC-7: the one launcher instance is frozen too (its state lives in private fields), so no
+  // own-property shadow of `issuanceOf`, `readIssuance` or `readControlObservation` can make
+  // the composed executor probe accept another launcher's attempt after minting.
+  Object.freeze(launcher);
   const hostOS = process.platform === "win32" ? "windows" : process.platform;
 
   // The committed pins at the revision, the operator declaration and the live-spend flag.

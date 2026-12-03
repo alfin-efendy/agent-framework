@@ -28,7 +28,7 @@ import {
   type GateModule,
 } from "./lib/types.ts";
 import {
-  NOT_YET_LIVE, OS_CONTROL_RELEASE_RETRY_MS, PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, releaseOsControlWorker, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
+  HARNESS_WORKER_DENIALS, NOT_YET_LIVE, OS_CONTROL_RELEASE_RETRY_MS, harnessWorkerDenialsLive, PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, releaseOsControlWorker, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
   isTrustedComposition, opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstrumentSources, type Phase1Composition,
 } from "./lib/phase1-wiring.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
@@ -334,6 +334,7 @@ describe("the production instrument set and detectors (no work root needed)", ()
   // XC24-F7: one overall deadline covers the release, its retries and the fence wait; a null or
   // malformed result is held with a named reason instead of throwing; a started worker returns
   // its lease only on the contract's typed fence result reading `fenced`.
+  const RELEASE_DEADLINE_TEST_MS = 15_000;
   test("a release or fence that never settles, a null or malformed result, and a pending fence all leave the lease held", async () => {
     const party = { runId: "os-control-selftest", confinement: { spawn: { assignment: {}, checkout: "x", grantCanonical: "{}" } } } as never;
     const budget = 4 * OS_CONTROL_RELEASE_RETRY_MS;
@@ -374,7 +375,9 @@ describe("the production instrument set and detectors (no work root needed)", ()
       .toContain("no recognisable result");
     // The stock fence reader on a worker it never issued is pending (fence-unavailable): held.
     expect(reasonOf(await releaseOsControlWorker(releasing({ state: "started" }), party, budget))).toContain("fence-unavailable");
-  });
+    // RC-9: its injected deadlines run out on purpose four times (about 1 s each): 3.76 s
+    // measured on every run on both hosts, over bun's 5 s default; at least three times that.
+  }, RELEASE_DEADLINE_TEST_MS);
 
   // XC24-F6: the runbook's "not yet live" block is exactly the exported list, entry for entry.
   test("the runbook's not-yet-live list is exactly NOT_YET_LIVE", async () => {
@@ -388,6 +391,17 @@ describe("the production instrument set and detectors (no work root needed)", ()
     for (const entry of NOT_YET_LIVE) expect(Object.isFrozen(entry)).toBe(true);
     // What became live is no longer listed.
     expect(NOT_YET_LIVE.some((entry) => /refusal ledger|process (tree|listing)/i.test(entry.capability))).toBe(false);
+  });
+
+  // RC-1: harness-worker denials are live only when all three facts hold; any one missing keeps
+  // the gap (the composition-derived check below enforces the list against the real facts).
+  test("harness-worker denials are live only with the launcher's verifier, a harness-turn exercise and its accepted kind", () => {
+    const all = { launcherHasHarnessTurnVerifier: true, routeExerciseKinds: ["protocol-handshake", "harness-turn"], harnessTurnKindAccepted: true };
+    expect(harnessWorkerDenialsLive(all)).toBe(true);
+    expect(harnessWorkerDenialsLive({ ...all, launcherHasHarnessTurnVerifier: false })).toBe(false);
+    expect(harnessWorkerDenialsLive({ ...all, routeExerciseKinds: ["protocol-handshake", "diagnostic"] })).toBe(false);
+    expect(harnessWorkerDenialsLive({ ...all, harnessTurnKindAccepted: false })).toBe(false);
+    expect(NOT_YET_LIVE.map((entry) => entry.capability)).toContain(HARNESS_WORKER_DENIALS);
   });
 
   test("free-model reachability is a live catalog check that is false without the harness (nothing spawned)", () => {
@@ -443,6 +457,24 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   // shared Windows runner from fresh work roots; generous for a loaded runner's spawns, and
   // at least three times the slowest.
   const SEAM_TEST_MS = 15_000;
+
+  // RC-1: the list is derived against the truth, not trusted. The three facts are read from the
+  // composed launcher (its harness-turn verifier backend), the boundary's route exercises and the
+  // bootstrap observer; while they do not allow harness-worker denials the list MUST name the
+  // gap, and once they do the entry MUST be gone — the list cannot go stale in either direction.
+  test.if(ready)("NOT_YET_LIVE names the harness-worker denial gap exactly while the composition cannot produce them", async () => {
+    const composition = compose();
+    const { routeExercises } = await import("../../packages/workflow/src/boundary/route-exercise.ts");
+    const { canonicalExerciseKind } = await import("../../packages/workflow/src/boundary/bootstrap-probe.ts");
+    const backends = (composition.boundary.launcher as unknown as { backends?: Record<string, unknown> }).backends ?? {};
+    const facts = {
+      launcherHasHarnessTurnVerifier: typeof backends["verifyHarnessTurnBootstrap"] === "function",
+      routeExerciseKinds: [...new Set(routeExercises().map((exercise) => exercise.kind as string))],
+      harnessTurnKindAccepted: canonicalExerciseKind("harness-turn") !== undefined,
+    };
+    const listed = NOT_YET_LIVE.some((entry) => entry.capability === HARNESS_WORKER_DENIALS);
+    expect({ facts, listed }).toEqual({ facts, listed: !harnessWorkerDenialsLive(facts) });
+  });
 
   test.if(ready)("binds the clean HEAD it read itself and is not stale", () => {
     const composition = compose();
@@ -569,17 +601,27 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     // The OS executor probe is bound to the COMPOSED launcher: it consults that launcher's own
     // issuance accessor for the attempt's dispatch worker and refuses an attempt another launcher
     // instance (the fixture's) issued, while the probe over the issuing launcher reads trials.
-    const composed = composition.boundary.launcher as unknown as { issuanceOf: (confinement: unknown) => unknown };
+    await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/issued by this launcher|live establishment/);
+    // The sources' executor probe consults exactly the launcher the sources are built over (a
+    // launcher constructed for this test records the consultation; the composition builds them
+    // over its own launcher, the one `launcherFactory` hands every leg).
     const consulted: unknown[] = [];
-    const original = composed.issuanceOf;
-    composed.issuanceOf = (confinement: unknown) => { consulted.push(confinement); return original.call(composed, confinement); };
-    try {
-      await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/issued by this launcher|live establishment/);
-    } finally {
-      delete (composed as { issuanceOf?: unknown }).issuanceOf;
-    }
+    const recording = { issuanceOf: (confinement: unknown) => { consulted.push(confinement); return undefined; },
+      readIssuance: () => undefined, readControlObservation: () => undefined };
+    await expect(productionInstrumentSources(recording as never).osExecutor!.trials(attempt)).rejects.toThrow(/issued by this launcher/);
     expect(consulted).toEqual([attempt.workers[0].confinement]);
-    expect(composed.issuanceOf).toBe(original);
+    expect(composition.context.launcherFactory()).toBe(composition.boundary.launcher);
+    // RC-7: the composed launcher instance is frozen — a shadow of its accessors throws and has
+    // no effect, so the composed probe can never be made to accept another launcher's attempt.
+    const composed = composition.boundary.launcher as unknown as Record<string, unknown>;
+    expect(Object.isFrozen(composed)).toBe(true);
+    for (const accessor of ["issuanceOf", "readIssuance", "readControlObservation"]) {
+      const before = composed[accessor];
+      expect(() => { composed[accessor] = () => ({ issuanceDigest: "forged", issuance: {} }); }).toThrow(TypeError);
+      expect(composed[accessor]).toBe(before);
+      expect(Object.hasOwn(composed, accessor)).toBe(false);
+    }
+    await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/issued by this launcher|live establishment/);
     if (process.platform === "win32") expect((await osExecutorProbe(fixture.launcher).trials(attempt)).length).toBeGreaterThan(0);
     await close(attempt);
     // The closed attempt: nothing, and the OS executor probe refuses it.
