@@ -122,12 +122,25 @@ function principalOf(workerIdentity: string): string {
  * (round 21), satisfying the exported worker-token policy (round 23): an ordinary batch worker
  * token — only groups of the policy's batch-worker allow-list (Users, Authenticated Users, the
  * Batch logon group), only the change-notify privilege (no forbidden privilege), low
- * integrity, and the REQUIRED logon type Batch. Each bend breaks exactly one rule.
+ * integrity, the REQUIRED logon type Batch, and (round 24) EXACTLY ONE usable logon-session
+ * SID carrying the logon-ID attributes. Each bend breaks exactly one rule.
  */
-function nativeTokenFactsOf(principal: string, bend: "interactive-logon" | "no-logon-type" | "foreign-group" | undefined = undefined) {
+type TokenBend = "interactive-logon" | "no-logon-type" | "foreign-group" | "no-logon-session" | "two-logon-sessions" | "deny-only-second-logon-session";
+/** SE_GROUP_LOGON_ID | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY. */
+const LOGON_ID_ATTRIBUTES = 0xc0000007;
+/** The same logon-ID entry marked SE_GROUP_USE_FOR_DENY_ONLY (and not enabled). */
+const DENY_ONLY_LOGON_ID_ATTRIBUTES = 0xc0000010;
+const LOGON_SESSION_SID = "S-1-5-5-0-123456";
+const SECOND_LOGON_SESSION_SID = "S-1-5-5-0-654321";
+function nativeTokenFactsOf(principal: string, bend: TokenBend | undefined = undefined) {
+  const logonSessions = bend === "no-logon-session" ? []
+    : bend === "two-logon-sessions" ? [{ sid: LOGON_SESSION_SID, attributes: LOGON_ID_ATTRIBUTES }, { sid: SECOND_LOGON_SESSION_SID, attributes: LOGON_ID_ATTRIBUTES }]
+      : bend === "deny-only-second-logon-session"
+        ? [{ sid: LOGON_SESSION_SID, attributes: LOGON_ID_ATTRIBUTES }, { sid: SECOND_LOGON_SESSION_SID, attributes: DENY_ONLY_LOGON_ID_ATTRIBUTES }]
+        : [{ sid: LOGON_SESSION_SID, attributes: LOGON_ID_ATTRIBUTES }];
   return {
     accountSid: principal.toUpperCase(),
-    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 },
+    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 }, ...logonSessions,
       // Administrators, present and enabled: outside the batch-worker allow-list.
       ...(bend === "foreign-group" ? [{ sid: "S-1-5-32-544", attributes: 7 }] : [])],
     privileges: [{ luid: "0000000000000017", attributes: 0 }],
@@ -219,7 +232,8 @@ interface WorldOptions {
     | "one-worker-receipts" | "trial-gap" | "trial-order" | "split-common-dir"
     | "no-owner-grant" | "broad-grant" | "foreign-checkout" | "trial-pid" | "trial-principal"
     | "no-access-measurement" | "access-root" | "access-peer" | "access-owner-write" | "foreign-parent" | "linked-file"
-    | "hook-reported-only" | "token-of-another-account" | "token-policy-refused" | "token-without-logon-type" | "token-foreign-group";
+    | "hook-reported-only" | "token-of-another-account" | "token-policy-refused" | "token-without-logon-type" | "token-foreign-group"
+    | "token-without-logon-session" | "token-two-logon-sessions" | "token-deny-only-second-logon-session";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -494,7 +508,13 @@ function buildWorld(options: WorldOptions = {}): World {
               ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "no-logon-type"), policy: "accepted" as const }
               : i === 1 && options.osControl === "token-foreign-group"
                 ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "foreign-group"), policy: "accepted" as const }
-                : { source: "native" as const, facts: nativeTokenFactsOf(record.principal), policy: "accepted" as const },
+                : i === 1 && options.osControl === "token-without-logon-session"
+                  ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "no-logon-session"), policy: "accepted" as const }
+                  : i === 1 && options.osControl === "token-two-logon-sessions"
+                    ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "two-logon-sessions"), policy: "accepted" as const }
+                    : i === 1 && options.osControl === "token-deny-only-second-logon-session"
+                      ? { source: "native" as const, facts: nativeTokenFactsOf(record.principal, "deny-only-second-logon-session"), policy: "accepted" as const }
+                      : { source: "native" as const, facts: nativeTokenFactsOf(record.principal), policy: "accepted" as const },
       ...(name === "git-admin-denied" ? { gitAdminBaseline: baselineOf(record) } : {}),
     }));
     const digests = issued.map((record) => evidenceDigest(record)) as [string, string];
@@ -1302,6 +1322,14 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     // must be on the batch-worker allow-list.
     ["token-without-logon-type", ["git-admin-denied", "cross-run-denials"], /under the worker token policy: logon type is missing/],
     ["token-foreign-group", ["git-admin-denied", "cross-run-denials"], /under the worker token policy: group S-1-5-32-544 is present outside the batch worker allow-list/],
+    // Round 24: EXACTLY ONE usable logon-session SID; a missing or extra entry is named, and a
+    // deny-only second entry counts as extra.
+    ["token-without-logon-session", ["git-admin-denied", "cross-run-denials"],
+      /under the worker token policy: expected exactly one logon-session SID; logon-session SIDs: none/],
+    ["token-two-logon-sessions", ["git-admin-denied", "cross-run-denials"],
+      /under the worker token policy: expected exactly one logon-session SID; logon-session SIDs: S-1-5-5-0-123456, S-1-5-5-0-654321/],
+    ["token-deny-only-second-logon-session", ["git-admin-denied", "cross-run-denials"],
+      /under the worker token policy: expected exactly one logon-session SID; logon-session SIDs: S-1-5-5-0-123456, S-1-5-5-0-654321/],
   ] as const;
 
   test("every bent OS-only artifact (stale, control-less, reversed, unsealed, no peer read, one worker's receipts, a short or reordered trial set, split common directories) is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {

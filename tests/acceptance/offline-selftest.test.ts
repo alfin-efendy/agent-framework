@@ -37,6 +37,7 @@ import {
   listDriverRoutes, probeBrokerRefusals, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers, type ProbeAttempt,
 } from "@afw/workflow";
 import { OsBoundaryLauncher } from "../../packages/workflow/src/boundary/os-launcher.ts";
+import { osExecutorProbe } from "../../packages/workflow/src/boundary/windows/index.ts";
 import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, contractLedgerBrokerEndpoint } from "../../packages/workflow/test/_confined-doubles.ts";
 import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
@@ -426,8 +427,8 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   // probe session factory opened (here over W6-WIRE-C's confined launcher fixture with the real
   // factory and an admission owner, since this runner cannot establish through the real
   // backends), by object identity: a clone or spread of that attempt and the closed attempt get
-  // nothing. On Windows the OS executor probe over the composition's OWN launcher returns the
-  // boundary's own permission trials for the live attempt and refuses it once closed.
+  // nothing. On Windows the OS executor probe over the composition's OWN launcher refuses an attempt
+  // another launcher instance established (round 24 binds durable reads to the issuing launcher).
   test.if(ready)("its wired seams answer for the attempt a probe session factory opened, never for a clone or a closed attempt", async () => {
     const composition = compose();
     const sources = composition.instrumentSources;
@@ -493,11 +494,12 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     expect(sources.usageLedger!(clone)).toBeUndefined();
     expect(sources.brokerRefusals!(clone)).toBeUndefined();
     if (process.platform === "win32") {
-      // The composed launcher's OWN durable records back the trials.
-      const trials = await sources.osExecutor!.trials(attempt);
-      expect(trials.length).toBeGreaterThan(0);
-      // (The executor probe keys on the worker's live sealed establishment, not on the attempt
-      // object, so a spread sharing that establishment reads the same boundary-run trials.)
+      // Round 24: the launcher's durable reads are bound to the ISSUING launcher instance and its
+      // own work root. The composed probe (over the composition's own launcher) refuses this
+      // attempt, which another launcher instance (the fixture's) established ...
+      await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/sealed control observation|live establishment/);
+      // ... while the boundary's own probe over the issuing launcher reads its trials.
+      expect((await osExecutorProbe(fixture.launcher).trials(attempt)).length).toBeGreaterThan(0);
     }
     await close(attempt);
     // The closed attempt: nothing, and the OS executor probe refuses it.
