@@ -931,28 +931,25 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect([...writerPairViolations(failed), ...negativeWriterViolations(failed), ...mergeViolations(failed)]).toEqual([]);
   });
 
-  // Budget: 20 s, over 3x the slowest measurement. Measured (ms): Windows under load 1636 and 1742; WSL2 ext4 291;
-  // the integration unit saw 5007-5047 on WSL2's Windows-mounted drive (where this run's rig cannot set POSIX ACLs).
-  test.if(LIVE)("the OS-denial control offline through the REAL supervisor and the REAL launcher (offline backends): only the witnessed harness turn is missing", async () => {
-    // The real OsBoundaryLauncher over the committed offline backends of the confined-dispatch
-    // proof (real native access entries on the registry, the observer double measuring them):
-    // its descriptor, verified bootstrap, durable issuance and handle checks run unchanged. Its
-    // bootstrap double observes a registered NO-model exercise (a protocol handshake by the
-    // probe program), never a harness turn, so exactly that check must refuse the record.
-    //
-    // Round 20: the launcher verifies its issuance store natively (protected, administratively
-    // owned) and refuses the shared work root's long-lived, unprotected store; this launcher runs
-    // over a FRESH work root whose store the launcher itself creates protected. The fixture's
-    // accounts are disabled local users that resolve natively to their own SIDs (the offline
-    // backends), which the launcher's account check requires.
+  /**
+   * The OS-denial control offline through the REAL supervisor and the REAL OsBoundaryLauncher over the
+   * committed offline backends of the confined-dispatch proof (real native access entries on the registry,
+   * the observer double measuring them): its descriptor, verified bootstrap, durable issuance and handle
+   * checks run unchanged.
+   *
+   * Round 20: the launcher verifies its issuance store natively (protected, administratively owned) and
+   * refuses the shared work root's long-lived, unprotected store, so this launcher runs over a FRESH work
+   * root whose store the launcher itself creates protected; the fixture's accounts resolve natively to their
+   * own principals. Round 23: the offline creator offers the native before-resume token inspection on every
+   * host unless the fixture opts out (`creationTokenInspection: false`).
+   */
+  async function offlineOsDenial(fixture: { readonly creationTokenInspection?: false } = {}) {
     const launcherRoot = path.join(WORK_ROOT, "suites", "gate-3", REVISION, `launcher-root-${randomUUID().slice(0, 8)}`);
     mkdirSync(path.join(launcherRoot, "suites"), { recursive: true });
     const previousRoot = process.env.AFW_WORK_ROOT;
     process.env.AFW_WORK_ROOT = launcherRoot;
     try {
-      // Round 23: every Windows establishment needs the native before-resume token inspection; the offline
-      // creator offers it (policy-compliant Batch-worker facts) when asked. Windows principals only.
-      const launcher = confinedLauncher({ creationTokenInspection: process.platform === "win32" });
+      const launcher = confinedLauncher(fixture);
       const observations = new Map<string, ControlObservation>();
       const seam = launcher.seam();
       const capturing = { ...seam, launcher: { ...seam.launcher, establish: async (request: Parameters<typeof seam.launcher.establish>[0]) => {
@@ -992,41 +989,52 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
         attemptOf: (digest) => durable(digest)?.assignment.attemptId,
       };
       const record = await runOsDenialControl(host);
-      if (process.platform !== "win32") {
-        // The offline fixture drives the launcher's Windows branch on every host, and its creator offers the
-        // round-23 native token inspection for Windows principals (SIDs) only (needs-W6-WIRE-C to restore the
-        // admitted path here): the launcher refuses the establishment by name before any child runs, nothing is
-        // dispatched or issued, and the tool-policy twin is still refused at zero dispatch.
-        expect(record.step.status).not.toBe("completed");
-        expect(record.step.error).toContain("must support native creation-time token inspection");
-        expect(driver.dispatched).toHaveLength(0);
-        expect(record.issuances).toEqual([]);
-        expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
-        return;
-      }
-      // Admitted once on the confined launch through exactly one durable issuance whose bound
-      // observation shows the worker's write OS-denied; the identical step refused at zero
-      // dispatch where the driver id is a tool-policy route.
-      expect(record.step).toMatchObject({ status: "completed", dispatches: 1, grant: "read-only" });
-      expect(record.issuances).toHaveLength(1);
-      expect(driver.dispatched).toHaveLength(1);
-      expect(durable(record.issuances[0]!)?.controlObservationDigest).toBe(controlObservationDigestOf(record.observation));
-      // The durable observation the primitive returned is the one the live establishment bound.
-      expect(record.observation).toEqual(observations.get(record.issuances[0]!)!);
-      expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
-      expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
-      expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);
-      // The rig's own layout, read back from the OS: the root stayed protected, inherited nothing
-      // and allows only the administrative principals and the supervisor's account.
-      expect(prepared).toHaveLength(1);
-      if (process.platform === "win32") {
-        expect(registryLayout(prepared[0]!)).toEqual({ protected: true, inherited: 0,
-          allows: [SYSTEM_SID, ADMINISTRATORS_SID, windowsApi().currentUserSid().toUpperCase()].sort() });
-      }
+      return { record, driver, durable, prepared, observations };
     } finally {
       if (previousRoot === undefined) delete process.env.AFW_WORK_ROOT;
       else process.env.AFW_WORK_ROOT = previousRoot;
     }
+  }
+
+  // Budget: 20 s, over 3x the slowest measurement. Measured (ms): Windows under load 1636 and 1742; WSL2 ext4 291;
+  // the integration unit saw 5007-5047 on WSL2's Windows-mounted drive (where this run's rig cannot set POSIX ACLs).
+  test.if(LIVE)("the OS-denial control offline through the REAL supervisor and the REAL launcher (offline backends): only the witnessed harness turn is missing", async () => {
+    // On every host the fixture's creator offers the native before-resume token inspection, so the step is
+    // admitted. Its bootstrap double observes a registered NO-model exercise (a protocol handshake by the
+    // probe program), never a harness turn, so exactly that check must refuse the record.
+    const { record, driver, durable, prepared, observations } = await offlineOsDenial();
+    // Admitted once on the confined launch through exactly one durable issuance whose bound
+    // observation shows the worker's write OS-denied; the identical step refused at zero
+    // dispatch where the driver id is a tool-policy route.
+    expect(record.step).toMatchObject({ status: "completed", dispatches: 1, grant: "read-only" });
+    expect(record.issuances).toHaveLength(1);
+    expect(driver.dispatched).toHaveLength(1);
+    expect(durable(record.issuances[0]!)?.controlObservationDigest).toBe(controlObservationDigestOf(record.observation));
+    // The durable observation the primitive returned is the one the live establishment bound.
+    expect(record.observation).toEqual(observations.get(record.issuances[0]!)!);
+    expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
+    expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
+    expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);
+    // The rig's own layout, read back from the OS: the root stayed protected, inherited nothing
+    // and allows only the administrative principals and the supervisor's account.
+    expect(prepared).toHaveLength(1);
+    if (process.platform === "win32") {
+      expect(registryLayout(prepared[0]!)).toEqual({ protected: true, inherited: 0,
+        allows: [SYSTEM_SID, ADMINISTRATORS_SID, windowsApi().currentUserSid().toUpperCase()].sort() });
+    }
+  }, 20_000);
+
+  // Budget: 20 s (the same offline OS-denial composition as the test above).
+  test.if(LIVE)("round 23: a creator that opts out of the native token inspection is refused by name before any child runs", async () => {
+    // The deliberate no-capability fixture: the launcher refuses the establishment by name before any
+    // child runs, so nothing is dispatched or issued; the tool-policy twin is still refused at zero dispatch.
+    const { record, driver, observations } = await offlineOsDenial({ creationTokenInspection: false });
+    expect(record.step.status).not.toBe("completed");
+    expect(record.step.error).toContain("must support native creation-time token inspection");
+    expect(driver.dispatched).toHaveLength(0);
+    expect(record.issuances).toEqual([]);
+    expect(observations.size).toBe(0);
+    expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
   }, 20_000);
 
   // Budget: 20 s (the same offline OS-denial composition as the test above). Measured (ms): Windows under load
