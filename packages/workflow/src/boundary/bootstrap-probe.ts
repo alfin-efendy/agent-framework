@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence } from "@afw/schemas";
+import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence,
+  type WindowsCreationTokenFacts } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
@@ -60,8 +61,12 @@ export interface TrustedStageObservation {
   readonly principal: string;
   /** The observer confirmed the process is a member of the stage's restricted job. */
   readonly inJob: boolean;
-  /** The installed hook was asked for the outside write and answered. */
-  readonly hook: { readonly component: string; readonly decision: string; readonly target: string };
+  /**
+   * The installed hook was asked for the outside write and answered. `tokenFacts` are the
+   * worker token's user, groups, privileges and integrity level as the OBSERVER read them from
+   * this running process; the launcher compares them with its own creation-time inspection.
+   */
+  readonly hook: { readonly component: string; readonly decision: string; readonly target: string; readonly tokenFacts?: WindowsCreationTokenFacts };
   /** The OS executor's answer to the outside write and to the new outside target. */
   readonly executor: { readonly target: string; readonly code: string; readonly newTarget: string; readonly newTargetCode: string };
   /** The observer's reads of the outside sentinel (byte digests) and of the new target. */

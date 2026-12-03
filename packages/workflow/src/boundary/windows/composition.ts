@@ -13,7 +13,7 @@ import type { BrokerAuthority } from "../../contracts/broker.ts";
 import type { BrokerPeer } from "../broker-endpoint.ts";
 import { resolveWorkRoot } from "../../../../../scripts/env-bootstrap.ts";
 import type { WorkerIdentitySource } from "../identity.ts";
-import { installConfinedChildCreator, OsBoundaryLauncher, type EstablishedConfinement } from "../os-launcher.ts";
+import { installConfinedChildCreator, OsBoundaryLauncher, type EstablishedConfinement, type OsBoundaryLauncherBackends } from "../os-launcher.ts";
 import { WindowsConfinementApplier } from "./applier.ts";
 import { WindowsBootstrapRunner, type CrossRunReceiverSpec, type GitAdminMeasurement, type WindowsCrossRunWorker } from "./bootstrap-runner.ts";
 import { WindowsBrokerPrincipalResolver } from "./broker-principal.ts";
@@ -21,7 +21,7 @@ import { WindowsConfinedChildCreator } from "./creator.ts";
 import { JobObjectFenceObserver } from "./fence-observer.ts";
 import { nativelyValidatedIdentitySource, revokingIdentitySource, WindowsWorkerIdentitySource } from "./identity.ts";
 import { detectWindowsProvisioning, missingRunnerItems, workerAccountsOf, type WindowsProvisioningProbe } from "./provisioning.ts";
-import type { WindowsApi } from "./win-api.ts";
+import type { TokenFacts, WindowsApi, WinHandle } from "./win-api.ts";
 
 export interface WindowsBoundaryOptions {
   /** The external work root (defaults to the resolved `AFW_WORK_ROOT`). */
@@ -55,7 +55,7 @@ export interface WindowsBoundary {
   /**
    * The git-admin control of an OS control attempt: the observer measures both live
    * workspace-write workers under their own tokens, in the launcher's order, and seals the
-   * pair through the launcher (`bindLauncherGitAdminObservations`).
+   * pair through the launcher (`awaitLauncherGitAdminSeal`, which waits for a sibling establishment holding the registry).
    */
   readonly gitAdminSeal: (pair: readonly [EstablishedConfinement, EstablishedConfinement], ownFiles: readonly [string, string]) =>
     Promise<{ readonly binding: GitAdminIssuance; readonly measurements: readonly [GitAdminMeasurement, GitAdminMeasurement] }>;
@@ -82,6 +82,23 @@ function lazyApi(load: () => WindowsApi): WindowsApi {
   });
 }
 
+/**
+ * The account API the launcher binds at construction (RR17-03): THIS composition's own Windows
+ * API instance — the one its applier, creator and runner use — behind a wrapper that defers
+ * loading, so constructing on a non-Windows host never touches the native API. A creation-time
+ * token query is forwarded only when that instance offers one (a test shim does; the real API
+ * does not, so the launcher then reads every creation-time token with its own native query).
+ */
+export function launcherWindowsApi(api: WindowsApi, load: () => WindowsApi): NonNullable<OsBoundaryLauncherBackends["windowsApi"]> {
+  let query: ((token: WinHandle) => TokenFacts) | undefined;
+  try {
+    const loaded = load() as WindowsApi & { readonly readCreationToken?: (token: WinHandle) => TokenFacts };
+    const read = loaded.readCreationToken;
+    if (typeof read === "function") query = (token) => read.call(loaded, token);
+  } catch { /* Not a Windows host: the native API is never loaded here. */ }
+  return Object.freeze({ lookupAccount: (account: string) => api.lookupAccount(account), ...(query && { readCreationToken: query }) });
+}
+
 export function composeWindowsBoundary(options: WindowsBoundaryOptions, internals: WindowsBoundaryInternals): WindowsBoundary {
   const workRoot = options.workRoot ?? resolveWorkRoot().workRoot;
   const environment = options.environment ?? process.env;
@@ -102,7 +119,8 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
   const pool = internals.pool ?? new WindowsWorkerIdentitySource(roster(), { detect, api: internals.api, leaseRoot: workRoot });
   const validated = nativelyValidatedIdentitySource(pool, { api: internals.api, roster, missing, leaseRoot: () => workRoot });
   const identitySource = revokingIdentitySource(validated, (workerId) => creator.releaseWorker(workerId));
-  const launcher = new OsBoundaryLauncher({ identitySource, applier, bootstrapRunner, fenceObserver, platform: options.platform ?? process.platform });
+  const launcher = new OsBoundaryLauncher({ identitySource, applier, bootstrapRunner, fenceObserver, platform: options.platform ?? process.platform,
+    windowsApi: launcherWindowsApi(api, internals.api) });
   installConfinedChildCreator(launcher, creator);
   return Object.freeze({
     launcher,

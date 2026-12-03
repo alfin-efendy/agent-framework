@@ -14,7 +14,7 @@ import { failWithCleanup, NativeFrame } from "./ffi-guards.ts";
 import {
   secretBuffer, windowsCommandLine, windowsEnvironmentBlock, WindowsApiError, WIN_ERROR, JOB_LIMIT, JOB_UI_RESTRICT_ALL,
   type FileAce, type FirewallPolicy, type FirewallRule, type JobAccounting, type JobLimits, type LocalUserInfo, type PipePair, type ProcessSpec,
-  type SecretBuffer, type WindowsApi, type WinHandle,
+  type SecretBuffer, type TokenFacts, type WindowsApi, type WinHandle,
 } from "./win-api.ts";
 
 const INVALID_HANDLE = 0xffffffffffffffffn;
@@ -175,6 +175,38 @@ function load(): WindowsApi {
   const TOKEN_QUERY = 0x8, TOKEN_ADJUST_PRIVILEGES = 0x20;
   function userSidOfToken(token: WinHandle): string {
     return sidString(pointerAt(tokenInformation(token, 1 /* TokenUser */, "GetTokenInformation")));
+  }
+  /**
+   * TokenUser, TokenGroups, TokenPrivileges and TokenIntegrityLevel of a token opened with
+   * TOKEN_QUERY. Every SID points into its own information buffer, read while it is alive.
+   */
+  function tokenFactsOf(token: WinHandle): TokenFacts {
+    const list = (info: Uint8Array, offset: number, stride: number) => {
+      const count = new DataView(info.buffer, info.byteOffset, info.byteLength).getUint32(0, true);
+      if (offset + count * stride > info.length) fail("GetTokenInformation", 122 /* ERROR_INSUFFICIENT_BUFFER */);
+      return Array.from({ length: count }, (_, index) => offset + index * stride);
+    };
+    const sidIn = (info: Uint8Array, offset: number) => {
+      const sid = read.ptr(ptr(info), offset) as Pointer;
+      if (!sid) fail("GetTokenInformation", 1337 /* ERROR_INVALID_SID */);
+      return sidString(sid);
+    };
+    const user = tokenInformation(token, 1 /* TokenUser */, "GetTokenInformation");
+    const groups = tokenInformation(token, 2 /* TokenGroups */, "GetTokenInformation");
+    const privileges = tokenInformation(token, 3 /* TokenPrivileges */, "GetTokenInformation");
+    const integrity = tokenInformation(token, 25 /* TokenIntegrityLevel */, "GetTokenInformation");
+    const view = (info: Uint8Array) => new DataView(info.buffer, info.byteOffset, info.byteLength);
+    return {
+      accountSid: sidIn(user, 0),
+      // TOKEN_GROUPS: a count, then 16-byte SID_AND_ATTRIBUTES rows from offset 8.
+      groups: list(groups, 8, 16).map((at) => ({ sid: sidIn(groups, at), attributes: view(groups).getUint32(at + 8, true) })),
+      // TOKEN_PRIVILEGES: a count, then 12-byte LUID_AND_ATTRIBUTES rows from offset 4 (the LUID as one 64-bit value).
+      privileges: list(privileges, 4, 12).map((at) => ({
+        luid: ((BigInt(view(privileges).getUint32(at + 4, true)) << 32n) | BigInt(view(privileges).getUint32(at, true))).toString(16).padStart(16, "0"),
+        attributes: view(privileges).getUint32(at + 8, true),
+      })),
+      integritySid: sidIn(integrity, 0),
+    };
   }
   function credential<T>(reference: string, use: (cred: Pointer) => T): T | undefined {
     const out = new Uint8Array(8);
@@ -337,6 +369,10 @@ function load(): WindowsApi {
       return token[0]!;
     },
     tokenUserSid: userSidOfToken,
+    openTokenForQuery(process) {
+      return processToken(process, TOKEN_QUERY);
+    },
+    tokenFacts: tokenFactsOf,
     setTokenDefaultAccess(token, sids) {
       if (sids.length === 0 || sids.some((sid) => !/^(S-1-(?:[0-9]+-)+[0-9]+|SY)$/i.test(sid))) fail("SetTokenInformation", 87);
       const { descriptor, dacl } = securityDescriptor("D:" + sids.map((sid) => "(A;;GA;;;" + sid.toUpperCase() + ")").join(""));
@@ -609,6 +645,15 @@ function load(): WindowsApi {
         return owners.size === 1 ? [...owners][0] : undefined;
       }
       return fail("GetExtendedTcpTable", ERROR_INSUFFICIENT_BUFFER);
+    },
+    processTokenFacts(pid, jobs) {
+      const handle = k.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+      if (!handle) return undefined;
+      try {
+        if (!jobs.some((job) => api.inJob(handle, job))) return undefined;
+        const token = processToken(handle, TOKEN_QUERY);
+        try { return tokenFactsOf(token); } finally { k.CloseHandle(token); }
+      } finally { k.CloseHandle(handle); }
     },
     processIdentity(pid, jobs) {
       const handle = k.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);

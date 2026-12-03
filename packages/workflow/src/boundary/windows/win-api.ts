@@ -10,9 +10,16 @@
 //
 // Errors carry only the API name and the numeric Windows error code. They never carry
 // an account secret, a credential blob or a machine path.
+import type { WindowsCreationTokenFacts } from "@afw/schemas";
 
 /** An opaque kernel handle (process, thread, job, token or pipe end). */
 export type WinHandle = bigint;
+
+/**
+ * A token's user, every group with its attributes, every privilege (raw LUID and attributes,
+ * disabled ones included) and its integrity SID: the contract's creation-time token facts.
+ */
+export type TokenFacts = WindowsCreationTokenFacts;
 
 /** A failed Windows call: the API name and the Windows error code, nothing else. */
 export class WindowsApiError extends Error {
@@ -202,6 +209,13 @@ export interface WindowsApi {
   logonWorker(account: string, secret: SecretBuffer): WinHandle;
   /** The security identifier of a token's user. */
   tokenUserSid(token: WinHandle): string;
+  /**
+   * A TOKEN_QUERY-only handle to a process's primary token. The creator borrows it for the
+   * launcher's creation-time inspection of a SUSPENDED child and closes it before resuming.
+   */
+  openTokenForQuery(process: WinHandle): WinHandle;
+  /** A token's facts (user, groups, privileges, integrity level), read with TOKEN_QUERY. */
+  tokenFacts(token: WinHandle): TokenFacts;
   /** Replace a token's default DACL with full access for exactly these SIDs (worker, SYSTEM, observer). */
   setTokenDefaultAccess(token: WinHandle, sids: readonly string[]): void;
 
@@ -255,6 +269,11 @@ export interface WindowsApi {
   tcpOwnerPid(address: string, port: number): number | undefined;
   /** A live process's token user SID, and whether it belongs to any of the given jobs. */
   processIdentity(pid: number, jobs: readonly WinHandle[]): { readonly sid: string; readonly inJob: boolean } | undefined;
+  /**
+   * The token facts of a live process as the OBSERVER reads them from the OS (undefined when
+   * the process cannot be opened or belongs to none of the given jobs).
+   */
+  processTokenFacts(pid: number, jobs: readonly WinHandle[]): TokenFacts | undefined;
   /** The full image path of a live process, read from the OS (undefined when it cannot be opened). */
   processImage(pid: number): string | undefined;
 

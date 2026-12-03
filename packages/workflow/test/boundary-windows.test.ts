@@ -20,7 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS,
   gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_PREREQUISITE, isProvisioningItemId, ownerRunStoreGrantDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  serializeRegistryEntry, validate,
+  isWindowsCreationTokenFacts, serializeRegistryEntry, validate,
   type ControlObservation, type RunStoreAccessMeasurement, type RunStoreRights, verifiesRunStoreAccess,
 } from "@afw/schemas";
 import capabilityFixture from "../../schemas/test-fixtures/capability-record/good.json";
@@ -29,7 +29,7 @@ import {
   bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile,
   installConfinedChildCreator, launcherIssuanceOf,
   NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController,
-  type GitAdminTrialObservation, type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
+  type ConfinedChildCreator, type GitAdminTrialObservation, type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
   type EffectiveLaunchDescriptor, type EstablishedConfinement,
 } from "../src/boundary/os-launcher.ts";
 import {
@@ -52,9 +52,9 @@ import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts"
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
 import { revokingIdentitySource } from "../src/boundary/windows/identity.ts";
 import { createWindowsBoundary, runSamePrincipalMechanismSelfTest } from "../src/boundary/windows/index.ts";
-import { composeWindowsBoundary } from "../src/boundary/windows/composition.ts";
+import { composeWindowsBoundary, launcherWindowsApi } from "../src/boundary/windows/composition.ts";
 import { workerCredentialRef } from "../src/boundary/windows/provisioning.ts";
-import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts";
+import { FILE_ACCESS, WindowsApiError, type TokenFacts } from "../src/boundary/windows/win-api.ts";
 import { failWithCleanup, NativeFrame } from "../src/boundary/windows/ffi-guards.ts";
 import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
@@ -101,7 +101,7 @@ interface Rig {
 }
 
 function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[];
-  verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"] } = {}): Rig {
+  verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]; tokenInspection?: false } = {}): Rig {
   const root = suiteRoot("win-backend-");
   for (const dir of ["worktrees", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
   const api = new FakeWindowsApi();
@@ -139,10 +139,22 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
   // Round 21: the launcher resolves accounts through the SAME Windows API the backends use (here the shim).
   const launcher = new OsBoundaryLauncher({ platform: "win32", windowsApi: api, identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence,
     ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}) });
-  installConfinedChildCreator(launcher, creator);
+  installConfinedChildCreator(launcher, options.tokenInspection === false ? withoutTokenInspection(creator) : creator);
   const r: Rig = { root, api, applier, brokers, creator, runner, fence, launcher, sids, pool, identity };
   Object.defineProperty(r, "listener", { get: () => holder.listener });
   return r;
+}
+
+/** The same creator without the creation-time token capability (it never borrows a token). */
+function withoutTokenInspection(creator: WindowsConfinedChildCreator): ConfinedChildCreator {
+  return {
+    open: (descriptor, args) => creator.open(descriptor, args),
+    bootstrap: (descriptor, stage) => creator.bootstrap(descriptor, stage),
+    finishBootstrap: (descriptor) => creator.finishBootstrap(descriptor),
+    releaseUnopened: (descriptor) => creator.releaseUnopened(descriptor),
+    measureRunStoreAccess: (descriptor, paths) => creator.measureRunStoreAccess(descriptor, paths),
+    verifyControlReceiver: (descriptor, pid) => creator.verifyControlReceiver(descriptor, pid),
+  };
 }
 
 function request(r: Rig, tag: string, grant: Grant = workspaceWriteGrant(), route = "app-server", executable = "codex") {
@@ -175,6 +187,128 @@ describe("the launcher's issuance store and registry root are protected before a
     expect(native.fileSecurity(path.join(workRoot, "worker-leases")).ownerSid).toBe(runner.toUpperCase());
     const r = rig();
     expect(runRegistryLayoutError(native, path.join(r.root, "runs"), runner)).toBeUndefined();
+  });
+});
+
+// Round 21: the creator hands the launcher a borrowed TOKEN_QUERY-only handle to every worker
+// child's SUSPENDED token exactly once; the launcher reads it natively (here through the composed
+// shim, as production reads through its own query) and compares it with the observer's read of
+// the running probe (`hook.tokenFacts`). A throwing inspection ends the child before it runs.
+describe("the creation-time token inspection (round 21)", () => {
+  test.skipIf(!NATIVE_RUN_STORE)("each suspended stage's token is borrowed query-only once, closed before resume, and the launcher records the native facts", async () => {
+    const r = rig();
+    const borrowedAtResume: number[] = [];
+    const resume = r.api.resumeThread.bind(r.api);
+    r.api.resumeThread = (thread) => {
+      borrowedAtResume.push([...r.api.queryOnlyTokens].filter((token) => r.api.open.has(token)).length);
+      resume(thread);
+    };
+    const outcome = await establish(r, "token-native");
+    const calls = r.api.calls;
+    let from = 0;
+    for (let stage = 0; stage < 2; stage++) {
+      for (const name of ["createProcess", "assignToJob", "inJob", "openTokenForQuery", "readCreationToken", "closeHandle", "resumeThread"]) {
+        from = indexAfter(calls, name, from);
+        expect(from).toBeGreaterThanOrEqual(0);
+      }
+    }
+    expect(calls.filter((name) => name === "openTokenForQuery")).toHaveLength(2);
+    expect(calls.filter((name) => name === "readCreationToken")).toHaveLength(2);
+    // No borrowed handle was open when any child resumed, and every one is closed now.
+    expect(borrowedAtResume.every((open) => open === 0)).toBe(true);
+    expect(r.api.queryOnlyTokens.size).toBe(2);
+    for (const token of r.api.queryOnlyTokens) expect(r.api.open.has(token)).toBe(false);
+    const facts = r.api.tokenFactsOf(r.sids[0]!);
+    for (const stage of ["probe", "harness"] as const) expect(outcome.receipts.trusted!.stages[stage].hook.tokenFacts).toEqual(facts);
+    expect(calls.filter((name) => name === "processTokenFacts")).toHaveLength(2);
+    const issued = launcherIssuanceOf(outcome)!;
+    expect(issued.issuance.creationToken).toEqual({ source: "native", facts });
+    expect(r.launcher.readIssuance(issued.issuanceDigest)?.creationToken).toEqual({ source: "native", facts });
+    // The worker's own child: the same borrowed, query-only handle, exactly once, before it runs.
+    const seen: bigint[] = [];
+    const child = await r.creator.open(outcome.spawn, ["--print"], (token) => {
+      seen.push(token);
+      expect(r.api.tokenFacts(token)).toEqual(facts);
+      expect(() => r.api.setTokenDefaultAccess(token, [facts.accountSid])).toThrow("Windows error 5");
+      expect(r.api.processes.at(-1)!.suspended).toBe(true);
+    });
+    expect(seen).toHaveLength(1);
+    expect(r.api.open.has(seen[0]!)).toBe(false);
+    await child.cancel();
+  });
+
+  test.skipIf(!NATIVE_RUN_STORE).each([
+    ["an extra group", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-32-544", attributes: 0x10 }] })],
+    ["a changed group attribute", (facts: TokenFacts) => ({ ...facts, groups: facts.groups.map((group, i) => i === 0 ? { ...group, attributes: 0x10 } : group) })],
+    ["an extra privilege", (facts: TokenFacts) => ({ ...facts, privileges: [...facts.privileges, { luid: "0000000000000014", attributes: 3 }] })],
+    ["a missing privilege", (facts: TokenFacts) => ({ ...facts, privileges: [] })],
+  ] as const)("a running probe whose token shows %s against the creation-time read is refused", async (_name, change) => {
+    const r = rig();
+    r.api.runningTokenFacts = (p) => change(r.api.tokenFactsOf(p.sid));
+    const outcome = await r.launcher.establish(request(r, "token-differs-" + unique));
+    expect(outcome).toMatchObject({ established: false, state: "failed", reason: expect.stringContaining("creation-time token") });
+    expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+  });
+
+  test.skipIf(!NATIVE_RUN_STORE)("a creator without the capability yields the hook-reported-only marker (never native)", async () => {
+    const r = rig({ tokenInspection: false });
+    const outcome = await establish(r, "token-hook-only");
+    const facts = r.api.tokenFactsOf(r.sids[0]!);
+    expect(r.api.calls).not.toContain("openTokenForQuery");
+    expect(r.api.calls).not.toContain("readCreationToken");
+    const issued = launcherIssuanceOf(outcome)!;
+    expect(issued.issuance.creationToken).toEqual({ source: "hook-reported-only", probe: facts, harness: facts });
+    expect(r.launcher.readIssuance(issued.issuanceDigest)?.creationToken).toEqual({ source: "hook-reported-only", probe: facts, harness: facts });
+  });
+
+  test.skipIf(!NATIVE_RUN_STORE).each([
+    ["the token cannot be borrowed", "openTokenForQuery"],
+    ["the launcher's inspection throws", "readCreationToken"],
+  ] as const)("when %s the suspended child is ended before it ever runs", async (_name, failing) => {
+    const r = rig();
+    r.api.failOn.set(failing, 5);
+    const outcome = await r.launcher.establish(request(r, "token-abort-" + unique));
+    expect(outcome).toMatchObject({ established: false, state: "failed" });
+    expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
+    const probes = r.api.processes.filter((p) => isProbeProcess(p.spec));
+    expect(probes).toHaveLength(1);
+    expect(probes[0]!.suspended).toBe(true);
+    expect(probes[0]!.exited).toBeDefined();
+    expect(r.api.calls).not.toContain("resumeThread");
+    for (const token of r.api.queryOnlyTokens) expect(r.api.open.has(token)).toBe(false);
+    expect(r.api.doubleCloses).toEqual([]);
+  });
+
+  // The real API, on the same principal (no worker account is needed): a SUSPENDED child of this
+  // process, never resumed, read through the borrowed handle and through the observer's path.
+  test.skipIf(process.platform !== "win32")("natively: the borrowed handle is query-only and its facts equal the observer's read of the same suspended child", () => {
+    const api = windowsApi();
+    const job = api.createJob();
+    const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)];
+    let created: { process: bigint; thread: bigint; pid: number } | undefined;
+    try {
+      api.configureJob(job, 4);
+      created = api.createProcess({ application: process.execPath, argv: [process.execPath, "-e", "0"], environment: { SystemRoot: process.env.SystemRoot ?? "" },
+        cwd: process.cwd(), stdio: [pipes[0]!.child, pipes[1]!.child, pipes[2]!.child], breakawayFromParentJob: false });
+      api.assignToJob(job, created.process);
+      const token = api.openTokenForQuery(created.process);
+      try {
+        const facts = api.tokenFacts(token);
+        expect(isWindowsCreationTokenFacts(facts)).toBe(true);
+        expect(facts.accountSid).toBe(api.currentUserSid());
+        expect(facts.groups.length).toBeGreaterThan(0);
+        // SeChangeNotifyPrivilege (LUID 23) is held by every interactive token.
+        expect(facts.privileges.map((privilege) => privilege.luid)).toContain("0000000000000017");
+        expect(api.processTokenFacts(created.pid, [job])).toEqual(facts);
+        expect(api.processTokenFacts(created.pid, [])).toBeUndefined();
+        // Changing the token's default DACL needs TOKEN_ADJUST_DEFAULT, which a query-only handle lacks.
+        expect(() => api.setTokenDefaultAccess(token, [facts.accountSid])).toThrow("Windows error 5");
+      } finally { api.closeHandle(token); }
+    } finally {
+      if (created) { try { api.terminateProcess(created.process, 1); } catch { /* exited */ } api.closeHandle(created.thread); api.closeHandle(created.process); }
+      for (const pipe of pipes) { api.closeHandle(pipe.parent); api.closeHandle(pipe.child); }
+      api.closeHandle(job);
+    }
   });
 });
 
@@ -1116,6 +1250,43 @@ describe.skipIf(!NATIVE_RUN_STORE)("the git-admin observation is measured under 
       expect(r.launcher.readIssuance(launcherIssuanceOf(worker)!.issuanceDigest)?.gitAdmin).toEqual(binding);
     }
   });
+
+  test("the seal WAITS for a sibling establishment that holds the registry mid-bootstrap, then seals the measured pair", async () => {
+    const accounts = [`afw-w1-${RUN}-${++unique}`, `afw-w2-${RUN}-${unique}`, `afw-w3-${RUN}-${unique}`];
+    const r = rig({ accounts });
+    const { a, b, ownFiles } = await gitAdminPair(r, "sibling-wait");
+    // The sibling's probe answers nothing until released: its establishment holds the registry lock meanwhile.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const base = r.api.program;
+    r.api.program = (spec) => {
+      const program = base(spec);
+      return async (command, p) => {
+        if (p.sid === r.sids[2] && command.op === "hello") await gate;
+        return program(command, p);
+      };
+    };
+    const sibling = r.launcher.establish(request(r, "sibling-holder"));
+    const until = Date.now() + 10_000;
+    while (!r.api.processes.some((p) => p.sid === r.sids[2] && isProbeProcess(p.spec)) && Date.now() < until) await Bun.sleep(10);
+    expect(r.api.processes.some((p) => p.sid === r.sids[2] && isProbeProcess(p.spec))).toBe(true);
+    const receivers = () => r.api.processes.filter((p) => p.spec.argv.at(-1) === "receiver" && (p.sid === r.sids[0] || p.sid === r.sids[1]));
+    const before = receivers().length;
+    let settled = false;
+    const sealing = r.runner.gitAdminSeal([a, b], ownFiles).finally(() => { settled = true; });
+    // Both measurements finish (their receivers have exited) while the sibling still holds the registry.
+    const measured = Date.now() + 20_000;
+    while ((receivers().length < before + 2 || receivers().some((p) => p.exited === undefined)) && !settled && Date.now() < measured) await Bun.sleep(20);
+    await Bun.sleep(500);
+    expect(receivers().length).toBeGreaterThanOrEqual(before + 2);
+    expect(settled).toBe(false);
+    release();
+    const established = await sibling;
+    expect(established.established).toBe(true);
+    const { binding } = await sealing;
+    expect(binding.workers).toHaveLength(2);
+    for (const worker of [a, b]) expect(r.launcher.readIssuance(launcherIssuanceOf(worker)!.issuanceDigest)?.gitAdmin).toEqual(binding);
+  }, 30_000);
 
   test("the launcher refuses a substituted, swapped, reordered, reused or unmeasured trial and seals only the measured pair", async () => {
     const r = rig();
@@ -2084,8 +2255,10 @@ describe("the production construction always supplies every backend", () => {
 
   // OSB-M2: whatever pool the composition holds, nothing it claims bypasses native roster
   // and principal validation; it stops before any native creation.
+  let composedRoot = "";
   function composed(arrange: (api: FakeWindowsApi, accounts: string[], sids: string[]) => { pool: WorkerIdentitySource; env?: Record<string, string> }) {
     const root = workRoot();
+    composedRoot = root;
     const api = new FakeWindowsApi();
     const accounts = [`afw-m2-${RUN}-${++unique}-a`, `afw-m2-${RUN}-${unique}-b`];
     const sids = accounts.map((_, i) => `S-1-5-21-31-32-33-${4000 + unique * 10 + i}`);
@@ -2104,6 +2277,49 @@ describe("the production construction always supplies every backend", () => {
     api.provisionRegistryRoot(path.join(root, "worker-leases"));
     return { root, api, boundary, accounts, sids, environment };
   }
+
+  // RR17-03: the launcher binds the composition's OWN Windows API instance at construction.
+  test("the launcher's account API is the composition's own instance, deferred, and forwards a creation-time query only when the instance has one", () => {
+    const shim = new FakeWindowsApi();
+    shim.accounts.set("afw-composed", "S-1-5-21-41-42-43-4001");
+    const bound = launcherWindowsApi(shim, () => shim);
+    expect(Object.isFrozen(bound)).toBe(true);
+    expect(bound.lookupAccount("afw-composed")).toEqual({ sid: "S-1-5-21-41-42-43-4001", user: true });
+    expect(shim.calls).toContain("lookupAccount");
+    const created = shim.createProcess({ application: "x", argv: ["x"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
+    const token = shim.openTokenForQuery(created.process);
+    expect(bound.readCreationToken?.(token)).toEqual(shim.tokenFactsOf(shim.runnerSid));
+    expect(shim.calls).toContain("readCreationToken");
+    // An instance without the query (the real API's shape): the launcher keeps its own native query.
+    const plain = Object.assign(new FakeWindowsApi(), { readCreationToken: undefined });
+    expect("readCreationToken" in launcherWindowsApi(plain, () => plain)).toBe(false);
+    // A host whose native API cannot load: nothing is loaded at construction; a lookup fails then.
+    const unloadable = () => { throw new WindowsApiError("platform", 50); };
+    const deferred = launcherWindowsApi(new Proxy({} as FakeWindowsApi, { get: () => unloadable }), unloadable);
+    expect("readCreationToken" in deferred).toBe(false);
+    expect(() => deferred.lookupAccount("anyone")).toThrow("platform");
+  });
+
+  test.skipIf(process.platform !== "win32")("natively: the real API offers no creation-time query, and the bound lookup resolves the running account", () => {
+    const bound = launcherWindowsApi(windowsApi(), windowsApi);
+    expect("readCreationToken" in bound).toBe(false);
+    expect(bound.lookupAccount(process.env.USERNAME ?? "")?.sid).toBe(windowsApi().currentUserSid());
+  });
+
+  test.skipIf(!NATIVE_RUN_STORE)("the composed launcher resolves the issued account through the composition's own API instance", async () => {
+    const lookups: string[] = [];
+    const { root, boundary, accounts } = composed((api, names, sids) => {
+      const lookup = api.lookupAccount.bind(api);
+      api.lookupAccount = (account) => { lookups.push(new Error("lookup").stack ?? ""); return lookup(account); };
+      return { pool: offlinePool(names, composedRoot, (account) => sids[names.indexOf(account)]!) };
+    });
+    expect(accounts).toHaveLength(2);
+    expect(boundary.launcher.provisioned()).toBe(true);
+    const outcome = await boundary.launcher.establish(request({ root } as Rig, "rr17-03-" + unique));
+    if (!outcome.established) expect(outcome.reason).not.toContain("account does not resolve");
+    else boundary.launcher.releaseUnopened(outcome);
+    expect(lookups.some((stack) => stack.includes("requireWindowsIssuanceAccount"))).toBe(true);
+  });
 
   test("a supplied pool claiming provisioned with an INCOMPLETE roster stops before native creation", async () => {
     const { root, api, boundary } = composed((_api, accounts, sids) => ({
@@ -2156,7 +2372,7 @@ describe("the production construction always supplies every backend", () => {
   test("no barrel exports the creator class, the install seam, the internal composition or a test double", async () => {
     const boundary = await import("../src/boundary/index.ts");
     const windows = await import("../src/boundary/windows/index.ts");
-    for (const name of ["WindowsConfinedChildCreator", "installConfinedChildCreator", "composeWindowsBoundary", "FakeWindowsApi", "probeProgram", "windowsApi",
+    for (const name of ["WindowsConfinedChildCreator", "installConfinedChildCreator", "composeWindowsBoundary", "launcherWindowsApi", "FakeWindowsApi", "probeProgram", "windowsApi",
       "WindowsBootstrapRunner", "measureOpenControlFile", "offlinePool", "launchFixture"]) {
       expect(name in boundary).toBe(false);
       expect(name in windows).toBe(false);

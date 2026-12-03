@@ -11,7 +11,7 @@ import { fenceEvidenceDigest, type FenceObservation } from "../src/boundary/fenc
 import type { FenceBinding, OperationAssignment, WriterFenceSource, WriterFenceWitness } from "../src/contracts/commit-service.ts";
 import {
   secretBuffer, WindowsApiError, JOB_LIMIT, JOB_UI_RESTRICT_ALL, ACE_INHERIT_ONLY,
-  type CreatedProcess, type FileAce, type FileSecurity, type FirewallPolicy, type FirewallRule, type LocalUserInfo, type PipePair, type ProcessSpec,
+  type CreatedProcess, type FileAce, type FileSecurity, type TokenFacts, type FirewallPolicy, type FirewallRule, type LocalUserInfo, type PipePair, type ProcessSpec,
   type SecretBuffer, type WindowsApi, type WinHandle,
 } from "../src/boundary/windows/win-api.ts";
 import type { ListenerAccept, ProhibitedDestinationListener } from "../src/boundary/windows/listener.ts";
@@ -197,6 +197,13 @@ export class FakeWindowsApi implements WindowsApi {
   readonly owners = new Map<string, string>();
   /** Override the token user a logon returns (to simulate a principal mismatch). */
   logonSid: string | undefined;
+  /** TOKEN_QUERY-only handles (a borrowed creation-time token): any change through them is refused. */
+  readonly queryOnlyTokens = new Set<WinHandle>();
+  /** The emulated facts of every token of a principal (groups and privileges in canonical order). */
+  tokenFactsOf: (sid: string) => TokenFacts = (sid) => ({ accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192",
+    groups: [{ sid: "S-1-5-11", attributes: 7 }, { sid: "S-1-5-32-545", attributes: 7 }], privileges: [{ luid: "0000000000000017", attributes: 3 }] });
+  /** What the OBSERVER reads from a RUNNING process (by default its token's facts): a test may make it differ. */
+  runningTokenFacts: ((process: FakeProcess) => TokenFacts | undefined) | undefined;
   privileges = ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeChangeNotifyPrivilege"];
   firewall: FirewallPolicy = firewallPolicyOf([]);
   /** Paths whose DACL is protected (they inherit nothing from their parent). */
@@ -258,7 +265,43 @@ export class FakeWindowsApi implements WindowsApi {
     return token;
   }
   tokenUserSid(token: WinHandle) { this.#call("tokenUserSid"); return this.tokens.get(token)!; }
-  setTokenDefaultAccess(_token: WinHandle, _sids: readonly string[]) { this.#call("setTokenDefaultAccess"); }
+  setTokenDefaultAccess(token: WinHandle, _sids: readonly string[]) {
+    this.#call("setTokenDefaultAccess");
+    // TOKEN_ADJUST_DEFAULT is not among a query-only handle's rights.
+    if (this.queryOnlyTokens.has(token)) throw new WindowsApiError("SetTokenInformation", 5);
+  }
+  openTokenForQuery(process: WinHandle) {
+    this.#call("openTokenForQuery");
+    const p = this.processes.find((x) => x.process === process && x.exited === undefined);
+    if (!p || !this.open.has(process)) throw new WindowsApiError("OpenProcessToken", 6);
+    const token = this.#handle();
+    this.tokens.set(token, p.sid);
+    this.queryOnlyTokens.add(token);
+    return token;
+  }
+  tokenFacts(token: WinHandle): TokenFacts {
+    this.#call("tokenFacts");
+    return this.#factsOfOpenToken(token);
+  }
+  /**
+   * The launcher's composed creation-time query (the shim is composed as the launcher's
+   * `windowsApi`). The real API has no such member: the launcher then reads natively.
+   */
+  readCreationToken(token: WinHandle): TokenFacts {
+    this.#call("readCreationToken");
+    return this.#factsOfOpenToken(token);
+  }
+  #factsOfOpenToken(token: WinHandle): TokenFacts {
+    const sid = this.open.has(token) ? this.tokens.get(token) : undefined;
+    if (!sid) throw new WindowsApiError("GetTokenInformation", 6);
+    return structuredClone(this.tokenFactsOf(sid));
+  }
+  processTokenFacts(pid: number, jobs: readonly WinHandle[]) {
+    this.#call("processTokenFacts");
+    const p = this.processes.find((x) => x.pid === pid && x.exited === undefined);
+    if (!p || !jobs.some((job) => p.jobs.has(job))) return undefined;
+    return structuredClone(this.runningTokenFacts?.(p) ?? this.tokenFactsOf(p.sid));
+  }
   createJob() {
     this.#call("createJob");
     const job = this.#handle();

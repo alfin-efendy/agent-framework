@@ -38,7 +38,7 @@ import type { OperationAssignment } from "../../contracts/commit-service.ts";
 import type { Grant } from "../../permissions/grant.ts";
 import type { RunStoreAccessMeasurement } from "@afw/schemas";
 import { controlDirectoryIdentity, type ConfinedChildCreator, type ConfinedProcess, type EffectiveLaunchDescriptor,
-  type RunStoreAccessTargets } from "../os-launcher.ts";
+  type InspectCreationToken, type RunStoreAccessTargets } from "../os-launcher.ts";
 import type { WindowsConfinementApplier } from "./applier.ts";
 import { confinedProcess, type ObservedProcess } from "./process.ts";
 import { workerCredentialRef } from "./provisioning.ts";
@@ -139,6 +139,12 @@ export function defaultProbeSources(): { probe: string; hookAdapter: string; hoo
 }
 
 export class WindowsConfinedChildCreator implements ConfinedChildCreator {
+  /**
+   * The launcher may inspect every worker child's token natively before it runs: `open` and
+   * `bootstrap` hand its inspection a borrowed TOKEN_QUERY-only handle to the suspended child's
+   * token exactly once, and a throwing inspection ends the child before ResumeThread.
+   */
+  readonly supportsCreationTokenInspection = true as const;
   readonly #api: WindowsApi;
   readonly #applier: WindowsConfinementApplier;
   readonly #brokers: BrokerPrincipalLeases | undefined;
@@ -174,18 +180,18 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
 
   // ---- the launcher's interface ------------------------------------------------
 
-  async open(descriptor: EffectiveLaunchDescriptor, args: readonly string[]): Promise<ConfinedProcess> {
+  async open(descriptor: EffectiveLaunchDescriptor, args: readonly string[], inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess> {
     const session = this.#session(descriptor);
     if (session.jobs.has(OPEN_LABEL)) throw new Error("The worker's confined child was already created");
     const executable = this.pinnedExecutable(descriptor);
-    return this.#spawn(session, OPEN_LABEL, executable, [executable, ...args.map(String)]);
+    return this.#spawn(session, OPEN_LABEL, executable, [executable, ...args.map(String)], inspectBeforeResume);
   }
 
-  async bootstrap(descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness"): Promise<ConfinedProcess> {
+  async bootstrap(descriptor: EffectiveLaunchDescriptor, stage: "probe" | "harness", inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess> {
     if (stage !== "probe" && stage !== "harness") throw new Error("Unknown bootstrap stage");
     const session = this.#session(descriptor);
     if (session.jobs.has(stageLabel(stage))) throw new Error("The bootstrap stage was already created");
-    return this.#spawn(session, stageLabel(stage), this.#runtime, [this.#runtime, session.staged!.probe, stage]);
+    return this.#spawn(session, stageLabel(stage), this.#runtime, [this.#runtime, session.staged!.probe, stage], inspectBeforeResume);
   }
 
   async finishBootstrap(descriptor: EffectiveLaunchDescriptor): Promise<boolean> {
@@ -622,7 +628,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return environment;
   }
 
-  #spawn(session: Session, label: string, application: string, argv: readonly string[]): ObservedProcess {
+  #spawn(session: Session, label: string, application: string, argv: readonly string[], inspect?: InspectCreationToken): ObservedProcess {
     const api = this.#api;
     if (session.released || session.token === undefined) throw new Error("The worker lease was released");
     const opened: WinHandle[] = [];
@@ -665,6 +671,14 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
       live = { handle: job, closed: false };
       session.jobs.set(label, live);
       forget(job);
+      // The launcher's creation-time inspection: called once, synchronously, with a borrowed
+      // TOKEN_QUERY-only handle to the SUSPENDED child's token, which this creator closes. A
+      // failed open or a throwing inspection ends the job below, so the child never runs.
+      if (inspect) {
+        const token = api.openTokenForQuery(created.process);
+        opened.push(token);
+        try { inspect(token); } finally { close(token); }
+      }
       api.resumeThread(created.thread);
       close(created.thread);
       const child = confinedProcess(api, { process: created.process, pid: created.pid, stdin: stdin.parent, stdout: stdout.parent, stderr: stderr.parent, job });

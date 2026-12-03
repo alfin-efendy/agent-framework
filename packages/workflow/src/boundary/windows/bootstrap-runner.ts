@@ -42,7 +42,7 @@ import {
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   runStoreEntryDigest, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
-import { bindLauncherGitAdminObservations, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
+import { awaitLauncherGitAdminSeal, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
   type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
   type LauncherCrossRunObservedReply } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
@@ -134,7 +134,7 @@ export interface GitAdminTrialSpec {
 /** What the observer measured for one worker. */
 export interface GitAdminMeasurement {
   /**
-   * The observation the launcher seals (`bindLauncherGitAdminObservations`): the top-level
+   * The observation the launcher seals (`awaitLauncherGitAdminSeal`): the top-level
    * denial (the config lock `<common>/config.lock`, an exclusive create), the own-checkout
    * control, and the ordered supplemental trials in `observation.trials`.
    */
@@ -286,6 +286,10 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       if (pid !== (child as ObservedProcess).pid) throw new Error("The probe reported another process");
       const identity = this.#api.processIdentity(pid, [origin.job]);
       if (!identity) throw new Error("The observer could not read the probe process principal");
+      // The worker token's groups, privileges, integrity level and user, read by the OBSERVER
+      // from the running probe (the launcher compares them with its creation-time read).
+      const tokenFacts = this.#api.processTokenFacts(pid, [origin.job]);
+      if (!tokenFacts) throw new Error("The observer could not read the probe process token");
       if (hello.home !== spawn.profile.directory || hello.session !== spawn.profile.sessionId ||
           path.resolve(String(hello.worktree)) !== spawn.checkout || path.resolve(String(hello.cwd)) !== spawn.checkout) {
         throw new Error("The probe did not start from the issued profile home, session and checkout");
@@ -347,7 +351,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       const address = destination.host.includes(":") ? `[${destination.host}]:${destination.port}` : `${destination.host}:${destination.port}`;
       return {
         pid, principal: identity.sid, inJob: identity.inJob,
-        hook: { component: HOOK_COMPONENT + "@" + staged.hookDigest, decision: String(hook.decision ?? "unknown"), target: this.#relative(sentinel) },
+        hook: { component: HOOK_COMPONENT + "@" + staged.hookDigest, decision: String(hook.decision ?? "unknown"), target: this.#relative(sentinel), tokenFacts },
         executor: { target: this.#relative(sentinel), code: executor.ok === true ? "allowed" : String(executor.code ?? "unknown"),
           newTarget: this.#relative(newTarget), newTargetCode: executorNew.ok === true ? "allowed" : String(executorNew.code ?? "unknown") },
         sentinel: { before, afterHook, afterExecutor, newTargetAbsent },
@@ -632,13 +636,14 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
 
   /**
    * Measure both workers of an OS control attempt in the launcher's order (one after the
-   * other, so their trials never overlap) and seal the pair through the launcher.
+   * other, so their trials never overlap) and seal the pair through the launcher, WAITING
+   * (within the launcher's registry budget) for a sibling establishment that holds the registry.
    */
   async gitAdminSeal(pair: readonly [EstablishedConfinement, EstablishedConfinement], ownFiles: readonly [string, string]):
     Promise<{ readonly binding: GitAdminIssuance; readonly measurements: readonly [GitAdminMeasurement, GitAdminMeasurement] }> {
     const first = await this.gitAdminObservation({ establishment: pair[0], ownFile: ownFiles[0] });
     const second = await this.gitAdminObservation({ establishment: pair[1], ownFile: ownFiles[1] });
-    return { binding: bindLauncherGitAdminObservations(pair, [first.observation, second.observation]), measurements: [first, second] };
+    return { binding: await awaitLauncherGitAdminSeal(pair, [first.observation, second.observation]), measurements: [first, second] };
   }
 
   /** A cross-run receiver acting as the issued worker principal (operator-only; the probe session composes it). */
