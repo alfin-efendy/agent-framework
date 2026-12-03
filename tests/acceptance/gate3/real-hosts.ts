@@ -24,7 +24,7 @@ import { createScene, readJournal, sceneCli, WRITER_GRANT, type ComposedScene, t
 import type { CutPlan } from "./cutting.ts";
 import type { SequenceHost, WriterRoute } from "./sequence.ts";
 
-/** Where the real scenes live: `<work root>/suites/gate-3/<revision>/scenes`. */
+/** Where the real scenes live: `<work root>/suites/gate-3/<revision>/scenes` (the composition admits GATE-3 daemons only there). */
 function scenesRoot(ctx: Phase1Context): string {
   return path.join(ctx.workRoot, ...gateEvidenceDir("gate-3", ctx.revision).split("/"), "scenes");
 }

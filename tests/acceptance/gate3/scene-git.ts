@@ -69,6 +69,9 @@ export function initSceneRepo(repo: string, privateDir: string, files: Readonly<
   git(repo, privateDir, ["init", "-b", "main"]);
   git(repo, privateDir, ["config", "core.autocrlf", "false"]);
   git(repo, privateDir, ["config", "core.safecrlf", "false"]);
+  // The quarantine refs and their reflogs are the deepest files a scene writes; Git for Windows
+  // creates paths past 260 characters only with long-path support (ignored elsewhere).
+  git(repo, privateDir, ["config", "core.longpaths", "true"]);
   // Every ref move is logged, so promotions are counted from git itself, never the journal.
   git(repo, privateDir, ["config", "core.logAllRefUpdates", "always"]);
   for (const [name, content] of Object.entries(files)) {

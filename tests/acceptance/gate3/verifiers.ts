@@ -15,7 +15,8 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import {
   canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, OS_CROSS_RUN_PAIRED_ACTIONS,
-  osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest, verifiesRunStoreAccess,
+  isWindowsCreationTokenFacts, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
+  verifiesRunStoreAccess,
   type ConfinementRecord, type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifier, type LegArtifactVerifiers,
   type OsControlConfinementRecord, type OsCrossRunWorkerReceipts, type ProbeReport, type RequiredRealLeg,
 } from "@afw/schemas";
@@ -405,6 +406,14 @@ function osControlVerifier(): LegArtifactVerifier {
       if (Object.values(observation.controls ?? {}).some((receipt) => receipt.outcome === "fail")) return `${who} observed a failed control`;
     }
     if (issued[0].principal.toLowerCase() === issued[1].principal.toLowerCase()) return "the two OS workers ran as one principal";
+    // Round 21: both workers' native creation-time token facts, independently inspected by the launcher
+    // (account SID = the issued principal); a hook-reported-only token is never native evidence.
+    for (const [i, launch] of issued.entries()) {
+      const token = launch.creationToken;
+      if (token?.source !== "native" || !isWindowsCreationTokenFacts(token.facts) || token.facts.accountSid !== launch.principal.toUpperCase()) {
+        return `worker ${i + 1} carries no native creation-time token evidence for its issued principal`;
+      }
+    }
     // Round 15: the launcher's INDEPENDENT effective-access measurement must confirm the issued rights.
     for (const [i, launch] of issued.entries()) {
       const rights = launch.runStoreRights, measured = launch.runStoreAccess;

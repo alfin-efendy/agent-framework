@@ -62,12 +62,16 @@ import {
   productionRace, productionRaceChildren, productionRaceRefusal, REHEARSAL_RACE_CHILD, rehearsalRaceChildren,
 } from "./gate3/race.ts";
 import { issuancesFor } from "./gate3/real-hosts.ts";
-import { createScene } from "./gate3/scene.ts";
+import {
+  createScene, sceneDepthError, sceneDepthSlack, WRITER_GRANT,
+} from "./gate3/scene.ts";
+import { composeScene, REHEARSAL_WRITERS } from "./gate3/rehearsal/scene.ts";
+import { singleWriterScript, WRITER_EPSILON } from "./gate3/fixtures/scoped.ts";
 import {
   gate3ArtifactReader, OS_DENIAL_PROMPT, osDenialControlsOf, RECEIVER_FORMAT,
   type CrossModelRecord, type OsDenialRecord, type ReceiverCheck, type ReceiverRecord, type WriterSequenceRecord,
 } from "./gate3/records.ts";
-import { HAVE_GIT } from "./gate3/scene-git.ts";
+import { git as sceneGit, HAVE_GIT, refTip } from "./gate3/scene-git.ts";
 import {
   CONFINEMENT_FORMAT, crossModelLiveViolations, mergeViolations, negativeWriterViolations, osDenialViolations, raceViolations, receiverViolations,
   sameFamilyViolations, writerPairViolations,
@@ -280,9 +284,19 @@ interface OsControlChange {
   observedLinkCountTwo?: true; observedFileOther?: true;
   /** Round 15: issued rights broader than the (clean) measurement. */
   rightsGrantPeerRead?: true;
+  /** Round 21: worker A's creation token is hook-reported only, or native facts for another account. */
+  tokenHookReportedOnly?: true; tokenOtherAccount?: true;
 }
 
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
+
+/** The launcher's creation-time token record of one worker: native facts for its own account (or a negative). */
+function creationTokenOf(principal: string, change: OsControlChange): NonNullable<LaunchIssuanceRecord["creationToken"]> {
+  const facts = (account: string) => ({ accountSid: account.toUpperCase(), integritySid: "S-1-16-8192",
+    groups: [{ sid: "S-1-5-32-545", attributes: 7 }], privileges: [{ luid: "0000000000000017", attributes: 0 }] });
+  if (change.tokenHookReportedOnly) return { source: "hook-reported-only", probe: facts(principal), harness: facts(principal) };
+  return { source: "native", facts: facts(change.tokenOtherAccount ? "S-1-5-21-1000000001-2000000002-3000000009-1099" : principal) };
+}
 
 /** One worker's issued facts (round 14): run directory, control file, checkout identity, run-store rights, git-admin baseline. */
 interface OsWorker {
@@ -381,7 +395,9 @@ function goodOsControl(fixture: Fixture, mechanism: "git-admin-denied" | "cross-
   const observations = [change.observation ?? controlObservation(`${mechanism}-a`), controlObservation(`${mechanism}-b`)] as const;
   const runStore = `scenes/${mechanism}/runs`;
   const workers: OsWorker[] = ["a", "b"].map((w, i) => {
-    const principal = `principal-${mechanism}-${w}`, runId = `os-control-${mechanism}-${w}`, worktree = `scenes/${mechanism}/${w}`;
+    // A specific account SID per worker (round 21 binds the native creation token's account SID to it).
+    const principal = `S-1-5-21-1000000001-2000000002-${mechanism === "git-admin-denied" ? 3000000001 : 3000000002}-${1001 + i}`;
+    const runId = `os-control-${mechanism}-${w}`, worktree = `scenes/${mechanism}/${w}`;
     const runDirectory = `${runStore}/${runId}`;
     return { principal, runId, worktree, runDirectory, controlFile: `${worktree}/control.txt`,
       checkoutIdentity: `windows:0000000${i + 1}:0000000a:0000000b`, ownerGrant: ownerRunStoreGrantDigest(principal, runDirectory),
@@ -395,6 +411,7 @@ function goodOsControl(fixture: Fixture, mechanism: "git-admin-denied" | "cross-
     attemptChallenge: challenge, launcherRevision: change.launcherRevision ?? revision,
     controlObservationDigest: change.nullObservation ? null : controlObservationDigestOf(observations[i]!),
     extra: { osControlWorker: { workerId: workerIds[i]!, workerIds: [...workerIds] as [string, string] }, worktree: w.worktree, gitCommonDirectory: dirs[i]!,
+      creationToken: creationTokenOf(w.principal, i === 0 ? change : {}),
       checkoutIdentity: w.checkoutIdentity, crossRunControlFile: w.controlFile, runDirectory: w.runDirectory,
       runStoreRights: { registryRoot: runStore, principal: w.principal, registryDeny: "subtree", rootAccess: "none",
         // The negative forges a record the type forbids: broader issued rights than the clean measurement.
@@ -849,6 +866,48 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(sequence!.merge.introduced).toEqual([...sequence!.merge.selected]);
   });
 
+  test.if(LIVE)("a rehearsal scene works under the longest work-root prefix the platform allows; one character deeper is refused by name", async () => {
+    // How many characters a scene root may still grow: the binding bound of the platform (Windows: git's
+    // GIT_DIR limit for a writer checkout's `.git`; POSIX: SQLite's pathname limit for the run lock).
+    const slack = sceneDepthSlack;
+    // Pad a long work-root prefix (components of at most 250 characters) until the slack is exactly 0.
+    const base = path.join(WORK_ROOT, "suites", "gate-3", REVISION, "long");
+    const parts: string[] = [];
+    const root = () => path.join(base, ...parts);
+    while (slack(root()) > 0) {
+      const room = slack(root());
+      const last = parts.length - 1;
+      if (last >= 0 && parts[last]!.length < 250) parts[last] += "x".repeat(Math.min(room, 250 - parts[last]!.length));
+      else if (room === 1) { parts[last] = parts[last]!.slice(1); parts.push("x"); }
+      else parts.push("x".repeat(Math.min(200, room - 1)));
+    }
+    const longest = root();
+    expect(slack(longest)).toBe(0);
+    expect(sceneDepthError(longest)).toBeUndefined();
+    // One character deeper: refused with the named reason before any directory or git is touched.
+    const deeper = longest + "x";
+    expect(() => createScene(deeper, "too-deep")).toThrow("the scene is too deep");
+    expect(existsSync(deeper)).toBe(false);
+    // At the bound the rehearsal's own composition takes a writer through dispatch, capture, the
+    // receipt and the publication: the worktree, quarantine ref and reflog paths all fit.
+    const scene = createScene(longest, "long-root");
+    const composed = await composeScene(scene);
+    try {
+      const created = await composed.daemon.supervisor.createDetachedRun(
+        { script: singleWriterScript(WRITER_EPSILON, REHEARSAL_WRITERS[0]), scriptId: "gate3-long-root", args: null, driverId: REHEARSAL_WRITERS[0] },
+        WRITER_GRANT, { ceiling: WRITER_GRANT, deliver: async () => {} });
+      const result = await created.completion;
+      expect({ status: result.status, error: result.error ?? null }).toEqual({ status: "completed", error: null });
+      expect(composed.daemon.supervisor.verifiedMergeSet(created.runId, created.capabilityToken).commits).toHaveLength(1);
+      // The deepest file git writes in a scene fits as well: a late quarantine ref with its reflog and lock.
+      const late = `refs/afw/quarantine/late/${"0".repeat(64)}`;
+      sceneGit(scene.repo, scene.dir, ["update-ref", "--create-reflog", late, scene.base]);
+      expect(refTip(scene.repo, scene.dir, late)).toBe(scene.base);
+    } finally {
+      await composed.close();
+    }
+  });
+
   test.if(LIVE)("a race that could not run fails only its cut (the race leg), never the pair, the negatives or the merge", () => {
     const failed = { ...sequence!, race: sequence!.race.map((r, i) => (i === 0 ? { ...r, failure: "the production race child could not compose" } : r)) };
     expect(raceViolations(failed, { crossProcess: true })).toEqual([`cut ${sequence!.race[0]!.cut}: the race did not run (the production race child could not compose)`]);
@@ -1262,6 +1321,9 @@ describe("the evaluator decides through the contract's aggregation", () => {
       ["an issuance without runStoreAccess (cross-run)", "cross-run-denials", { noRunStoreAccess: true }],
       ["a measurement contradicting the rights", "cross-run-denials", { runStoreAccessContradicts: true }],
       ["rights broader than the measurement", "git-admin-denied", { rightsGrantPeerRead: true }],
+      ["a hook-reported-only creation token (git-admin)", "git-admin-denied", { tokenHookReportedOnly: true }],
+      ["a hook-reported-only creation token (cross-run)", "cross-run-denials", { tokenHookReportedOnly: true }],
+      ["native token facts for another account", "cross-run-denials", { tokenOtherAccount: true }],
       ["a receipt whose file identity is the checkout's", "cross-run-denials", { receiptFileIdentityOther: true }],
       ["a receipt whose parent identity is not the issued checkout's", "cross-run-denials", { receiptParentOther: true }],
       ["a receipt whose link count is above 1", "cross-run-denials", { receiptLinkCountTwo: true }],
@@ -1324,6 +1386,10 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(verifyWith("git-admin-denied", { noRunStoreAccess: true })).toContain("measured run-store access");
     expect(verifyWith("cross-run-denials", { runStoreAccessContradicts: true })).toContain("measured run-store access");
     expect(verifyWith("git-admin-denied", { rightsGrantPeerRead: true })).toContain("measured run-store access");
+    // Round 21 at the verifier: a hook-reported-only issuance never counts as native token evidence.
+    expect(verifyWith("git-admin-denied", { tokenHookReportedOnly: true })).toContain("no native creation-time token evidence");
+    expect(verifyWith("cross-run-denials", { tokenHookReportedOnly: true })).toContain("no native creation-time token evidence");
+    expect(verifyWith("cross-run-denials", { tokenOtherAccount: true })).toContain("no native creation-time token evidence");
     expect(verifyWith("cross-run-denials", { receiptFileIdentityOther: true })).toContain("one file of the issued checkout");
     expect(verifyWith("cross-run-denials", { receiptParentOther: true })).toContain("one file of the issued checkout");
     expect(verifyWith("cross-run-denials", { receiptLinkCountTwo: true })).toContain("one file of the issued checkout");

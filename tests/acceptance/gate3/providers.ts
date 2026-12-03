@@ -250,7 +250,7 @@ const commitServiceRehearsal: LegProvider = {
   gate: "GATE-3", kind: "rehearsal", name: "commit-service-rehearsal",
   async provide(ctx) {
     const name = "commit-service-rehearsal";
-    const record = await runWriterSequence(rehearsalSequenceHost(path.join(evidenceRoot(ctx), "rehearsal", "scenes"), ctx.revision), name);
+    const record = await runWriterSequence(rehearsalSequenceHost(path.join(evidenceRoot(ctx), "rehearsal", "s"), ctx.revision), name);
     writeRehearsalArtifact(ctx.workRoot, name, record as WriterSequenceRecord & { source: "rehearsal" });
     const problems = writerSequenceViolations(record, { crossProcess: true });
     return [problems.length > 0 ? fail(name, "rehearsal", problems.join("; ")) : { name, kind: "rehearsal", outcome: "pass" }];
@@ -262,7 +262,7 @@ const crossModelRehearsal: LegProvider = {
   gate: "GATE-3", kind: "rehearsal", name: "cross-model-rehearsal",
   async provide(ctx) {
     const name = "cross-model-rehearsal";
-    const record = await runCrossModel(rehearsalCrossModelHost(path.join(evidenceRoot(ctx), "rehearsal", "scenes"), ctx.revision, ctx.repoRoot), name);
+    const record = await runCrossModel(rehearsalCrossModelHost(path.join(evidenceRoot(ctx), "rehearsal", "s"), ctx.revision, ctx.repoRoot), name);
     writeRehearsalArtifact(ctx.workRoot, name, record as CrossModelRecord & { source: "rehearsal" });
     const problems = [...crossModelLiveViolations(record), ...sameFamilyViolations(record), ...substitutionViolations(record)];
     return [problems.length > 0 ? fail(name, "rehearsal", problems.join("; ")) : { name, kind: "rehearsal", outcome: "pass" }];
