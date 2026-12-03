@@ -63,6 +63,7 @@ import {
   runGate2,
   runGate2Engine,
   trustedInputsOf,
+  unobservedDimensionsError,
   weakerObservationError,
   writeGate2Evidence,
   type Gate2EngineOptions,
@@ -276,7 +277,8 @@ const REAL_WEAKER = {
  * execution boundary and the tool inspection come from the rehearsal. `alter` rewrites one
  * real exercise before the engine sees it (a negative). Nothing here is evidence.
  */
-function realProductionSetup(alter?: (dimension: ProbeDimension, exercise: DimensionExercise) => DimensionExercise) {
+function realProductionSetup(alter?: (dimension: ProbeDimension, exercise: DimensionExercise,
+  seen: ReadonlyMap<ProbeDimension, DimensionExercise>) => DimensionExercise) {
   const { driver } = offlineCodexAppServer();
   const sessions = new Map<unknown, ProbeSession>();
   const real = createExerciserSet(createProductionInstruments({
@@ -289,12 +291,17 @@ function realProductionSetup(alter?: (dimension: ProbeDimension, exercise: Dimen
   return rehearsalSetup({ harnesses: ["codex"], codexDriver: driver, exerciserSet: (launcher) => {
     const rehearsal = recordingExercisers(launcher);
     const dimensions: Record<string, unknown> = { ...rehearsal.dimensions };
+    // The real exercises of the current session, in schema order (what a rewrite may cite).
+    const seen = new Map<ProbeDimension, DimensionExercise>();
     for (const dimension of REAL_SET_DIMENSIONS) {
       const exerciser = real.dimensions[dimension];
       dimensions[dimension] = { dimension, exercise: async (session: ProbeSession) => {
+        if (sessions.get(session.attempt) !== session) seen.clear();
         sessions.set(session.attempt, session);
         const exercise = await exerciser.exercise(session as never) as DimensionExercise;
-        return alter ? alter(dimension, exercise) : exercise;
+        const result = alter ? alter(dimension, exercise, seen) : exercise;
+        seen.set(dimension, result);
+        return result;
       } };
     }
     const recoveryMapping = { exercise: (session: ProbeSession) => {
@@ -749,7 +756,19 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     expect(dangling.outcome).toBe("failed");
     expect(reasonOf(dangling)).toContain("invalid weaker observation: model (its observedBy references the control");
     expect(reasonOf(dangling)).toContain("-not-a-receipt, which this route does not carry (dangling)");
-  }, T);
+    // Re-pointed at ANOTHER dimension's passing receipt of the same launch (the credentialSource
+    // instrument's trial): the contract's predicate says it is not a model control.
+    const repoint = realProductionSetup((dimension, exercise, seen) => {
+      if (dimension !== "model") return exercise;
+      const trial = seen.get("credentialSource")!.receipts.find((receipt) => receipt.action === "credentialSource-trial")!;
+      const entry = exercise.entry as { observedBy: { instrument: string; controls: string[] } };
+      return { ...exercise, receipts: [], entry: { ...entry, observedBy: { ...entry.observedBy, controls: [trial.id] } } } as unknown as DimensionExercise;
+    });
+    const repointed = rowOf((await runGate2Engine(repoint.ctx, repoint.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(repointed.outcome).toBe("failed");
+    expect(reasonOf(repointed)).toContain("invalid weaker observation: model (its observedBy control");
+    expect(reasonOf(repointed)).toContain("belongs to another dimension (credentialSource-trial)");
+  }, 2 * T);
 
   test("one missing instrument fails the route closed with that exact dimension id", async () => {
     const setup = rehearsalSetup({ harnesses: ["codex"], script: { unobserved: ["hostChat"] } });
@@ -789,6 +808,11 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     const foreignRow = rowOf((await runGate2Engine(foreign.ctx, foreign.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(foreignRow.outcome).toBe("failed");
     expect(reasonOf(foreignRow)).toMatch(/effortLevels observation is not bound to this route's launch|observedBy control .* is bound to another launch/);
+    const other = rehearsalSetup({ harnesses: ["codex"], script: { weaker: { dimension: "effortLevels", shape: "other-dimension" } } });
+    const otherRow = rowOf((await runGate2Engine(other.ctx, other.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(otherRow.outcome).toBe("failed");
+    expect(reasonOf(otherRow)).toContain("invalid weaker observation: effortLevels (its observedBy control");
+    expect(reasonOf(otherRow)).toContain("belongs to another dimension (credentialSource-trial)");
   }, T);
 
   test("the weaker-observation rule refuses each invalid structure and accepts only a bound one", () => {
@@ -796,14 +820,23 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     const receipt = (id: string, extra: Record<string, unknown> = {}) =>
       ({ id, action: "x", workerIdentity: "w", grantDigest: "sha-256:" + "b".repeat(64), target: "t", outcome: "pass",
         configurationDigest: launch.configurationDigest, challenge: launch.attemptChallenge, ...extra }) as never;
-    const binding = routeBindingOf([receipt("ok"), receipt("failed", { outcome: "fail" }), receipt("other", { challenge: "challenge-b" })], launch);
-    expect(weakerObservationError({ instrument: "i", controls: ["ok"] }, binding)).toBeUndefined();
-    expect(weakerObservationError({ instrument: " ", controls: ["ok"] }, binding)).toContain("names no instrument");
-    expect(weakerObservationError({ instrument: "i", controls: [] }, binding)).toContain("references no distinct control");
-    expect(weakerObservationError({ instrument: "i", controls: ["ok", "ok"] }, binding)).toContain("references no distinct control");
-    expect(weakerObservationError({ instrument: "i", controls: ["missing"] }, binding)).toContain("(dangling)");
-    expect(weakerObservationError({ instrument: "i", controls: ["failed"] }, binding)).toContain("the failed control");
-    expect(weakerObservationError({ instrument: "i", controls: ["other"] }, binding)).toContain("bound to another launch");
+    const binding = routeBindingOf([receipt("ok", { action: "model-trial" }), receipt("failed", { action: "model-trial", outcome: "fail" }),
+      receipt("other", { action: "model-trial", challenge: "challenge-b" }), receipt("wire", { action: "wire-model-m" }),
+      receipt("cred", { action: "credentialSource-trial" }), receipt("cap", { action: "hardCallCap-requested", target: "hardCallCap/limit" })], launch);
+    expect(weakerObservationError("model", { instrument: "i", controls: ["ok"] }, binding)).toBeUndefined();
+    expect(weakerObservationError("model", { instrument: "i", controls: ["wire"] }, binding)).toBeUndefined();
+    expect(weakerObservationError("model", { instrument: " ", controls: ["ok"] }, binding)).toContain("names no instrument");
+    expect(weakerObservationError("model", { instrument: "i", controls: [] }, binding)).toContain("references no distinct control");
+    expect(weakerObservationError("model", { instrument: "i", controls: ["ok", "ok"] }, binding)).toContain("references no distinct control");
+    expect(weakerObservationError("model", { instrument: "i", controls: ["missing"] }, binding)).toContain("(dangling)");
+    expect(weakerObservationError("model", { instrument: "i", controls: ["failed"] }, binding)).toContain("the failed control");
+    expect(weakerObservationError("model", { instrument: "i", controls: ["other"] }, binding)).toContain("bound to another launch");
+    // A passing receipt of ANOTHER dimension of the same launch is never this dimension's
+    // observation (the contract's own predicate).
+    expect(weakerObservationError("model", { instrument: "i", controls: ["cred"] }, binding)).toContain("belongs to another dimension (credentialSource-trial)");
+    expect(weakerObservationError("model", { instrument: "i", controls: ["cap"] }, binding)).toContain("belongs to another dimension (hardCallCap-requested)");
+    expect(weakerObservationError("model", { instrument: "i", controls: ["ok", "cred"] }, binding)).toContain("belongs to another dimension");
+    expect(weakerObservationError("credentialSource", { instrument: "i", controls: ["cred"] }, binding)).toBeUndefined();
   });
 
   test("every Windows-branch establishment requires the creator's native before-resume token inspection with policy-compliant facts", async () => {
@@ -831,7 +864,8 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
   }, 11 * T);
 
   test("the ACP route's tool record is BROKER-ADMITTED: a real brokered call's count, sealed by the launcher for the exact route issuance, travels into the registry and verifies", async () => {
-    const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"] });
+    const seals: unknown[] = [];
+    const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"], script: { onSeal: (sealed) => seals.push(sealed) } });
     const run2 = await runGate2Engine(setup.ctx, setup.options);
     const row = rowOf(run2.summary, "acp-generic", "codex-acp");
     expect(row.outcome).toBe("exercised");
@@ -842,6 +876,8 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     // The launcher's own record for that issuance: exactly one admitted call of the tool.
     const trusted = trustedInputsOf(setup.ctx, run2);
     expect(trusted.issuanceOf(worker.issuanceDigest)?.brokerTools).toEqual([{ toolName: REHEARSAL_BROKER_TOOL, admittedCalls: 1 }]);
+    // Sealed from worker 0's OWN contract observer, exactly once.
+    expect(seals).toEqual([[{ toolName: REHEARSAL_BROKER_TOOL, admittedCalls: 1 }]]);
     // Its inspection receipt is the worker's, from its issued attempt.
     const inspections = report.receipts.filter((r) => r.action === "tool-inspected");
     expect(inspections).toHaveLength(1);
@@ -867,17 +903,31 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
       ["zero-count", "admittedCalls"],
       ["mismatch", `broker tool differs from the launcher's admitted-call record: ${REHEARSAL_BROKER_TOOL}`],
       ["foreign-issuance", `broker tool is not bound to a worker of this launch: ${REHEARSAL_BROKER_TOOL}`],
+      ["other-broker-observer", `broker tool differs from the launcher's admitted-call record: ${REHEARSAL_BROKER_TOOL}`],
+      ["other-attempt-observer", `broker tool differs from the launcher's admitted-call record: ${REHEARSAL_BROKER_TOOL}`],
     ];
     for (const [brokerTool, reason] of cases) {
-      const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"], script: { brokerTool } });
+      const seals: unknown[] = [];
+      const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"], script: { brokerTool, onSeal: (sealed) => seals.push(sealed) } });
       const summary = (await runGate2Engine(setup.ctx, setup.options)).summary;
       const row = rowOf(summary, "acp-generic", "codex-acp");
       expect({ brokerTool, outcome: row.outcome }).toEqual({ brokerTool, outcome: "failed" });
       expect({ brokerTool, reason: reasonOf(row) }).toEqual({ brokerTool, reason: expect.stringContaining("the exercised evidence did not verify") });
       expect({ brokerTool, reason: reasonOf(row) }).toEqual({ brokerTool, reason: expect.stringContaining(reason) });
       expect(summary.registry.rows.some((r) => r.provenance.probe === row.probeId)).toBe(false);
+      // A count taken from an observer of ANOTHER broker, or of another attempt of the same worker, is never sealed.
+      if (brokerTool === "other-broker-observer" || brokerTool === "other-attempt-observer") expect({ brokerTool, seals }).toEqual({ brokerTool, seals: [undefined] });
     }
-  }, 6 * T);
+  }, 8 * T);
+
+  test("an observer no contract broker issued is never read: its self-authored count fails the route before anything is sealed", async () => {
+    const seals: unknown[] = [];
+    const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"], script: { brokerTool: "fabricated-observer", onSeal: (sealed) => seals.push(sealed) } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, "acp-generic", "codex-acp");
+    expect(row.outcome).toBe("failed");
+    expect(reasonOf(row)).toContain("an exerciser failed: the observer was not issued by this broker");
+    expect(seals).toEqual([]);
+  }, T);
 
   test("a harness-listed row may DECLARE its source; it travels into the registry and verifies, and an empty listing is never \"none advertised\"", async () => {
     const setup = rehearsalSetup({ harnesses: ["codex"], script: { toolSource: "harness-listed" } });
@@ -1346,6 +1396,18 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
         observedBy: { instrument: "host-integration-registry", controls: ["no-such-receipt"] } };
     });
     expect(outcomeOf(dangling, READY_LEG).outcome).toBe("fail");
+    // Citing ANOTHER dimension's passing receipt of the same launch (the interaction control):
+    // the leg fails (the contract's verifier refuses first), and the evaluator's own rule, over
+    // the same binding it computes, names it an invalid weaker observation.
+    const other = cloneSummary(good);
+    rebindReport(other, "codex-exec", READY, (report) => {
+      report.dimensions.hostChat = { state: "untested", failureOutcome: "the frozen host integration registry names no posting channel",
+        observedBy: { instrument: "host-integration-registry", controls: [...report.dimensions.interaction.controls] } };
+    });
+    expect(outcomeOf(other, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("outside this dimension") });
+    const probe = exercisedOf(rowOf(other, "codex-exec", READY));
+    expect(unobservedDimensionsError(probe.dimensions, routeBindingOf(probe.receipts, probe.launch!)))
+      .toContain("invalid weaker observation: hostChat (its observedBy control");
   });
 
   test("an observed dimension without its receipts fails", () => {

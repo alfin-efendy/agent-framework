@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dlopen } from "bun:ffi";
-import { evidenceDigest, isProvisioningItemId, ownerRunStoreGrantDigest, prerequisiteStateOf, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+import { evidenceDigest, isProvisioningItemId, type BrokerToolCallRecord, ownerRunStoreGrantDigest, prerequisiteStateOf, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights, type WindowsInspectedCreationTokenFacts,
 } from "@afw/schemas";
 import {
@@ -53,7 +53,10 @@ import {
   type ProbeAttemptWorker,
   type BrokerAuthority,
   type BrokerRefusalObserver,
+  type BrokerToolObserver,
   type Settlement,
+  brokerObserverBelongsTo,
+  WorkerBroker,
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
 import {
@@ -1123,7 +1126,10 @@ export interface ExerciserScript {
    * observer's receipt instead of the issued attempt's, no brokered call made (nothing
    * sealed), a zero count, a count other than the sealed one, or another route's issuance.
    */
-  readonly brokerTool?: "no-receipt" | "observer-receipt" | "no-call" | "zero-count" | "mismatch" | "foreign-issuance";
+  readonly brokerTool?: "no-receipt" | "observer-receipt" | "no-call" | "zero-count" | "mismatch" | "foreign-issuance" |
+    "other-broker-observer" | "other-attempt-observer" | "fabricated-observer";
+  /** Observes what the launcher sealed for the ACP route's worker (undefined: it sealed nothing). */
+  readonly onSeal?: (sealed: readonly BrokerToolCallRecord[] | undefined) => void;
   /** No trusted instrument is composed for these dimensions: they stay `untested` (a missing implementation). */
   readonly unobserved?: readonly ProbeDimension[];
   /**
@@ -1139,10 +1145,11 @@ export interface ExerciserScript {
    * This dimension's instrument records a weaker observation in the given SHAPE: `bound` (an
    * `untested` entry with `observedBy` referencing a control bound to this launch: the honest
    * weaker observation), `absent` (the instrument's phrasing alone, no `observedBy`),
-   * `dangling` (`observedBy` referencing a control the route does not carry) or `foreign`
-   * (`observedBy` referencing a control bound to another launch).
+   * `dangling` (`observedBy` referencing a control the route does not carry), `foreign`
+   * (`observedBy` referencing a control bound to another launch) or `other-dimension`
+   * (`observedBy` referencing a passing receipt of ANOTHER dimension of the same launch).
    */
-  readonly weaker?: { readonly dimension: ProbeDimension; readonly shape: "bound" | "absent" | "dangling" | "foreign" };
+  readonly weaker?: { readonly dimension: ProbeDimension; readonly shape: "bound" | "absent" | "dangling" | "foreign" | "other-dimension" };
   /** This dimension's trusted source is not composed: the instrument's failed `<dim>/missing-implementation` control. */
   readonly missingImplementationFor?: ProbeDimension;
   /** This dimension claims a FORGED witness without any control (no receipt behind it). */
@@ -1453,8 +1460,10 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
       const { shape } = script.weaker;
       const failureOutcome = `not observed: requested-only — the rehearsal transport confirmed no ${dimension} value`;
       if (shape === "absent") return { dimension, entry: { state: "untested", failureOutcome }, receipts: [] } as unknown as DimensionExercise<D>;
-      const control = receiptOf(session, `${dimension}-requested-only`, actorOf(session), `rehearsal-${dimension}`, "pass",
-        shape === "foreign" ? { challenge: sha(`another route's launch ${dimension}`) } : {});
+      const control = shape === "other-dimension"
+        ? receiptOf(session, "credentialSource-trial", session.observer, "rehearsal-credentialSource", "pass")
+        : receiptOf(session, `${dimension}-requested-only`, actorOf(session), `rehearsal-${dimension}`, "pass",
+          shape === "foreign" ? { challenge: sha(`another route's launch ${dimension}`) } : {});
       const observedBy = { instrument: `rehearsal-${dimension}-instrument`, controls: [shape === "dangling" ? `${control.id}-elsewhere` : control.id] };
       return { dimension, entry: { state: "untested", failureOutcome, observedBy },
         receipts: shape === "dangling" ? [] : [control] } as unknown as DimensionExercise<D>;
@@ -1529,7 +1538,7 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
         issued.push(...own);
         if (script.emptyInspection !== undefined) return { tools: [], reason: script.emptyInspection, receipts: [] };
         // The generic ACP client's stdio wire reports no tool listing: the runtime's own record.
-        if (session.driverId === "acp-generic") return brokerAdmittedInspection(launcher, session, script.brokerTool, foreign);
+        if (session.driverId === "acp-generic") return brokerAdmittedInspection(launcher, session, script, foreign);
         const receipt = receiptOf(session, "tool-inspected", session.observer, tool, "pass");
         return { tools: [{ toolName: tool, parameters: [{ name: "value", type: "object", required: true }],
           ...(script.toolSource ? { source: { kind: script.toolSource } } : {}) }], receipts: [receipt] };
@@ -1553,18 +1562,53 @@ export const REHEARSAL_BROKER_TOOL = "afw_rehearsal_acp_tool";
  * endpoint and attempt id). A `defect` produces one known-bad variant.
  */
 async function brokerAdmittedInspection(launcher: OsBoundaryLauncher, session: ProbeSession,
-  defect: ExerciserScript["brokerTool"], foreignIssuance: string | undefined): Promise<ToolInspection> {
+  script: ExerciserScript, foreignIssuance: string | undefined): Promise<ToolInspection> {
+  const defect = script.brokerTool;
   const worker = session.workers?.[0];
   const lease = worker && rehearsalBrokerLeases.get(worker.confinement);
   const view = worker && launcherIssuanceOf(worker.confinement);
   if (!worker || !lease || !view) throw new Error("the ACP route's worker carries no live broker lease");
-  await lease.endpoint.mount({ name: REHEARSAL_BROKER_TOOL, kind: "agent", inputSchema: { type: "object" },
-    scope: { runId: lease.authority.runId, stepId: lease.authority.stepId, attemptId: lease.authority.attemptId },
-    invoke: () => ({ accepted: true }) });
-  if (defect !== "no-call") await lease.endpoint.invoke(lease.authority, REHEARSAL_BROKER_TOOL, { value: {} });
-  const sealed = launcher.recordBrokerToolCalls(worker.confinement, lease.observer)?.find((record) => record.toolName === REHEARSAL_BROKER_TOOL);
-  const sealedCalls = sealed?.admittedCalls ?? 0;
-  const admittedCalls = defect === "zero-count" ? 0 : defect === "mismatch" ? sealedCalls + 1 : defect === "no-call" ? 1 : sealedCalls;
+  const tool = (authority: BrokerAuthority) => ({ name: REHEARSAL_BROKER_TOOL, kind: "agent" as const, inputSchema: { type: "object" },
+    scope: { runId: authority.runId, stepId: authority.stepId, attemptId: authority.attemptId }, invoke: () => ({ accepted: true }) });
+  await lease.endpoint.mount(tool(lease.authority));
+  // The observer whose count is offered to the launcher: worker 0's own, unless a known-bad rig
+  // offers one of ANOTHER broker (worker 1's, its call admitted there) or of ANOTHER attempt of
+  // the same worker (a contract broker of its own). A count read from an observer directly is
+  // read only after its provenance is verified.
+  let sealWith = lease.observer;
+  let claimed: number | undefined;
+  if (defect === "other-broker-observer") {
+    const peer = session.workers?.[1] && rehearsalBrokerLeases.get(session.workers[1].confinement);
+    if (!peer) throw new Error("the ACP route's second worker carries no live broker lease");
+    await peer.endpoint.mount(tool(peer.authority));
+    await peer.endpoint.invoke(peer.authority, REHEARSAL_BROKER_TOOL, { value: {} });
+    sealWith = peer.observer;
+    claimed = admittedCallsOf(peer.observer, peer.endpoint.broker);
+  } else if (defect === "fabricated-observer") {
+    // A self-authored observer claiming the worker's identity, attempt and a count: no contract
+    // broker issued it, so its count is never read.
+    const fabricated = Object.freeze({ workerId: lease.authority.workerId, attempt: Object.freeze({ runId: lease.authority.runId,
+      stepId: lease.authority.stepId, attemptId: lease.authority.attemptId }), read: () => Object.freeze({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 }),
+      readMountedTools: () => Object.freeze([Object.freeze({ toolName: REHEARSAL_BROKER_TOOL, admittedCalls: 1 })]) });
+    claimed = admittedCallsOf(fabricated, lease.endpoint.broker);
+    sealWith = fabricated;
+  } else if (defect === "other-attempt-observer") {
+    let superseded: BrokerRefusalObserver | undefined;
+    const authority: BrokerAuthority = { ...lease.authority, attemptId: `${lease.authority.attemptId}-superseded` };
+    const broker = new WorkerBroker<unknown>(lease.endpoint.endpoint, authority, ["agent"], (connection) => connection as never,
+      (handed) => { superseded = handed; });
+    await broker.mount(tool(authority));
+    await broker.invoke(authority, REHEARSAL_BROKER_TOOL, { value: {} });
+    sealWith = superseded!;
+    claimed = admittedCallsOf(superseded!, broker);
+    broker.close();
+  } else if (defect !== "no-call") {
+    await lease.endpoint.invoke(lease.authority, REHEARSAL_BROKER_TOOL, { value: {} });
+  }
+  const sealedRecords = launcher.recordBrokerToolCalls(worker.confinement, sealWith);
+  script.onSeal?.(sealedRecords);
+  const sealedCalls = sealedRecords?.find((record) => record.toolName === REHEARSAL_BROKER_TOOL)?.admittedCalls ?? 0;
+  const admittedCalls = claimed ?? (defect === "zero-count" ? 0 : defect === "mismatch" ? sealedCalls + 1 : defect === "no-call" ? 1 : sealedCalls);
   const issuanceDigest = defect === "foreign-issuance" ? foreignIssuance ?? sha("no other route was inspected") : view.issuanceDigest;
   const receipt = defect === "observer-receipt"
     ? receiptOf(session, "tool-inspected", session.observer, REHEARSAL_BROKER_TOOL, "pass")
@@ -1572,6 +1616,12 @@ async function brokerAdmittedInspection(launcher: OsBoundaryLauncher, session: P
       { brokerEndpoint: worker.brokerEndpoint, attemptId: worker.attemptId });
   return { tools: [{ toolName: REHEARSAL_BROKER_TOOL, parameters: [{ name: "value", type: "object", required: true }],
     source: { kind: "broker-admitted", issuanceDigest, admittedCalls } }], receipts: defect === "no-receipt" ? [] : [receipt] };
+}
+
+/** The admitted calls of the rehearsal tool an observer counted, read only from an observer of exactly this broker. */
+function admittedCallsOf(observer: BrokerRefusalObserver, broker: object): number {
+  if (!brokerObserverBelongsTo(observer, broker)) throw new Error("the observer was not issued by this broker");
+  return (observer as BrokerToolObserver).readMountedTools().find((record) => record.toolName === REHEARSAL_BROKER_TOOL)?.admittedCalls ?? 0;
 }
 
 /** A small file whose bytes stand in for a harness binary on PATH (the route resolver hashes it). */

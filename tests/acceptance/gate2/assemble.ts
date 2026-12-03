@@ -14,7 +14,7 @@
 //   - `assembleRegistry`: the harness-tools registry rows are exactly the tools of the
 //     exercised reports, each with the report's subject and provenance.
 
-import { evidenceDigest } from "@afw/schemas";
+import { evidenceDigest, weakerObservationReceiptMatchesDimension } from "@afw/schemas";
 import type {
   CapabilityRecord,
   HarnessToolsRegistry,
@@ -213,11 +213,15 @@ export function routeBindingOf(receipts: readonly ProbeReceipt[], launch: RouteB
  * (undefined when it is). The HONEST WEAKER OBSERVATION (plan section 5: requested-only
  * effort or model, free text, an unknown category, an absent channel) is recognised by its
  * STRUCTURE only: `observedBy` names the instrument and references at least one control,
- * each a receipt THIS route carries, not failed, and bound to this route's launch (its
- * attempt challenge and configuration digest). A dangling reference or a receipt of another
- * launch is refused. The instrument's phrasing is never consulted.
+ * each a receipt THIS route carries, not failed, bound to this route's launch (its attempt
+ * challenge and configuration digest) and belonging to THIS dimension by the contract's own
+ * predicate (`weakerObservationReceiptMatchesDimension`: the dimension's actions or targets,
+ * a trial only as `<dimension>-trial`). A dangling reference, a receipt of another launch and
+ * a passing receipt of ANOTHER dimension are refused. (The contract's verifier, which the
+ * session and the evaluator also run, adds that no other dimension's observed entry cites the
+ * control and that a trial carries the supervisor's authority.) The phrasing is never consulted.
  */
-export function weakerObservationError(observedBy: unknown, binding: RouteBinding): string | undefined {
+export function weakerObservationError(dimension: ProbeDimension, observedBy: unknown, binding: RouteBinding): string | undefined {
   const value = observedBy as { readonly instrument?: unknown; readonly controls?: unknown } | null;
   if (!value || typeof value !== "object" || typeof value.instrument !== "string" || value.instrument.trim() === "") {
     return "its observedBy names no instrument";
@@ -231,6 +235,9 @@ export function weakerObservationError(observedBy: unknown, binding: RouteBindin
     if (receipt.outcome === "fail") return `its observedBy references the failed control ${id}`;
     if (receipt.challenge !== binding.launch.attemptChallenge || receipt.configurationDigest !== binding.launch.configurationDigest) {
       return `its observedBy control ${id} is bound to another launch`;
+    }
+    if (!weakerObservationReceiptMatchesDimension(dimension, receipt)) {
+      return `its observedBy control ${id} belongs to another dimension (${receipt.action})`;
     }
   }
   return undefined;
@@ -291,7 +298,7 @@ function dimensionStopsOf(dimensions: Partial<Exercised["dimensions"]> | undefin
         Array.isArray(entry.controls) && entry.controls.length > 0) continue;
     // The honest weaker observation: an `untested` entry WITH a valid `observedBy` (by structure only).
     if (entry?.state === "untested" && entry.observedBy !== undefined) {
-      const invalid = weakerObservationError(entry.observedBy, binding);
+      const invalid = weakerObservationError(dimension, entry.observedBy, binding);
       if (invalid === undefined) continue;
       invalidWeaker.push(`${dimension} (${invalid})`);
       continue;
