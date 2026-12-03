@@ -31,6 +31,7 @@ import {
   type ProbeReceipt,
   type ProbeReport,
   type ProbeSubject,
+  type ProvisioningItemId,
 } from "@afw/schemas";
 import type { CrossRunControlEntry } from "@afw/workflow";
 import {
@@ -52,6 +53,7 @@ import {
   engineBinding,
   engineFailure,
   failedReport,
+  unavailableReport,
   type ReceiptBinding,
   type RouteExercise,
 } from "./assemble.ts";
@@ -83,6 +85,8 @@ export interface Gate2SessionOptions {
 /** One exercised-or-failed route the session produced. */
 export interface SessionResult {
   readonly report: ProbeReport;
+  /** An unavailable report's canonical prerequisite ids (the route's instrumented dimensions stopped only on them). */
+  readonly prerequisites?: readonly ProvisioningItemId[];
   /** Diagnostics for a failure (redacted), kept beside the evidence, never evidence itself. */
   readonly diagnostics?: { readonly reason: string; readonly unverified?: ProbeReport };
 }
@@ -194,6 +198,12 @@ options: Gate2SessionOptions = {}): Promise<SessionResult> {
     if (failure) return failure;
     const assembly = assembleExercised({ probeId: route.probeId, revision: ctx.revision, subject: route.subject,
       launch: session.launch, exercise: exercise! });
+    if (!assembly.ok && assembly.prerequisites) {
+      // Every stop is a valid prerequisite stop: the route is WITHHELD on exactly those
+      // canonical ids (unavailable), never failed — provisioning is not an implementation failure.
+      return { report: unavailableReport(route.probeId, ctx.revision, route.subject, assembly.prerequisites),
+        prerequisites: assembly.prerequisites, diagnostics: { reason: redactPaths(assembly.reason, ctx) } };
+    }
     if (!assembly.ok) return fail(observer, "assemble-report", assembly.reason, assembly.failedControl);
     const report = assembly.report;
     if (carriesMachinePath(canonicalJson(report), ctx)) {

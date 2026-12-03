@@ -13,6 +13,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync 
 import * as path from "node:path";
 import {
   ACP_PEER_HARNESS,
+  canonicalPrerequisites,
   canonicalJson,
   evidenceDigest,
   harnessItems,
@@ -623,6 +624,32 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
       "(no trusted instrument observation): hostChat (no trusted hostChat instrument is composed for this route") } });
   }, T);
 
+  test("an HONEST WEAKER observation (the instrument's `not observed:` finding) counts as observed: the route is exercised", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { weakerFor: "effortLevels" } });
+    const run2 = await runGate2Engine(setup.ctx, setup.options);
+    const row = rowOf(run2.summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("exercised");
+    expect(exercisedOf(row).dimensions.effortLevels).toEqual({ state: "untested",
+      failureOutcome: "not observed: requested-only — the rehearsal transport confirmed no effortLevels value" });
+    expect(legOf(evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2)).legs, probeLeg("codex-exec", READY)).outcome).toBe("pass");
+  }, T);
+
+  test("a missing implementation is the instrument's failed `<dim>/missing-implementation` control, reported by name", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { missingImplementationFor: "cancellation" } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("failed");
+    expect((row.report as Extract<ProbeReport, { outcome: "failed" }>).failedControl)
+      .toMatchObject({ action: "cancellation-instrument", target: "cancellation/missing-implementation", outcome: "fail" });
+    expect(reasonOf(row)).toContain("missing implementation (cancellation): failed control cancellation-instrument: missing implementation");
+  }, T);
+
+  test("a forged witness without controls is no observation: the route fails closed naming the dimension", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { forgedWitness: "hostChat" } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "1 instrumented dimension(s) have no observation from the composed instrument set: hostChat — missing implementation") } });
+  }, T);
+
   test("an observation bound to another route's launch is refused, naming its dimension", async () => {
     const setup = rehearsalSetup({ harnesses: ["codex"], script: { foreignRoute: "effortLevels" } });
     const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
@@ -630,12 +657,61 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
       "the effortLevels observation is not bound to this route's launch (an observation for another route)") } });
   }, T);
 
-  test("a dimension that needs a runner prerequisite fails closed, reported apart from a missing implementation", async () => {
-    const setup = rehearsalSetup({ harnesses: ["codex"], script: { prerequisiteFor: "interaction" } });
+  test("a route whose only stops are prerequisite stops is WITHHELD on exactly those canonical ids in vocabulary order, never failed", async () => {
+    // Two dimensions stop on two runner items, named out of vocabulary order across dimensions.
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { prerequisites: { interaction: "operator.live-spend-consent", hostChat: "os.egress-rule-group" } } });
+    const run2 = await runGate2Engine(setup.ctx, setup.options);
+    const row = rowOf(run2.summary, READY_ROUTE.driver, READY_ROUTE.route);
+    const ids: ProvisioningItemId[] = ["os.egress-rule-group", "operator.live-spend-consent"];
+    expect(canonicalPrerequisites([...ids].reverse())).toEqual(ids);
+    expect(row.outcome).toBe("unavailable");
+    expect(row.prerequisites).toEqual(ids);
+    expect((row.report as Extract<ProbeReport, { outcome: "unavailable" }>).prerequisite)
+      .toEqual({ state: "unsupported", reason: "missing prerequisites: os.egress-rule-group, operator.live-spend-consent" });
+    // The probe-leg rule still judges the row: detection found both items present here, so the
+    // withheld row contradicts the derivation and its leg FAILS (a prerequisite stop never passes).
+    expect(legOf(evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2)).legs, probeLeg("codex-exec", READY)))
+      .toMatchObject({ outcome: "fail", reason: expect.stringContaining("must name exactly its derived missing items") });
+    // A harness-auth-only stop is auth-required.
+    const auth = rehearsalSetup({ harnesses: ["codex"], script: { prerequisites: { model: "harness.codex.auth" } } });
+    const authRow = rowOf((await runGate2Engine(auth.ctx, auth.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(authRow).toMatchObject({ outcome: "unavailable", prerequisites: ["harness.codex.auth"],
+      report: { prerequisite: { state: "auth-required", reason: "missing prerequisites: harness.codex.auth" } } });
+  }, T);
+
+  test("a real failure is never downgraded by a prerequisite stop: it stays FAILED and still lists the prerequisites", async () => {
+    const implementation = rehearsalSetup({ harnesses: ["codex"],
+      script: { prerequisites: { interaction: "operator.live-spend-consent" }, missingImplementationFor: "cancellation" } });
+    const missing = rowOf((await runGate2Engine(implementation.ctx, implementation.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(missing.outcome).toBe("failed");
+    expect((missing.report as Extract<ProbeReport, { outcome: "failed" }>).failedControl).toMatchObject({ target: "cancellation/missing-implementation" });
+    expect(reasonOf(missing)).toContain("missing runner prerequisite: interaction (operator.live-spend-consent)");
+    const control = rehearsalSetup({ harnesses: ["codex"], script: { prerequisites: { interaction: "operator.live-spend-consent" }, failControl: "structuredOutput" } });
+    const failed = rowOf((await runGate2Engine(control.ctx, control.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(failed.outcome).toBe("failed");
+    expect((failed.report as Extract<ProbeReport, { outcome: "failed" }>).failedControl).toMatchObject({ action: "accepted-native", outcome: "fail" });
+    expect(reasonOf(failed)).toContain("the control accepted-native failed — missing runner prerequisite: interaction (operator.live-spend-consent)");
+    // A bare missing instrument next to a prerequisite stop stays a missing implementation (failed).
+    const bare = rehearsalSetup({ harnesses: ["codex"], script: { prerequisites: { interaction: "operator.live-spend-consent" }, unobserved: ["hostChat"] } });
+    const bareRow = rowOf((await runGate2Engine(bare.ctx, bare.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(bareRow.outcome).toBe("failed");
+    expect(reasonOf(bareRow)).toContain("missing implementation (no trusted instrument observation): hostChat");
+    expect(reasonOf(bareRow)).toContain("missing runner prerequisite: interaction (unsupported: operator.live-spend-consent)");
+  }, T);
+
+  test("an unknown prerequisite id is refused: the route fails, never withheld on it", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { prerequisites: { interaction: "operator.unheard-of-consent" } } });
     const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row.outcome).toBe("failed");
-    expect(reasonOf(row)).toContain("missing runner prerequisite: interaction (auth-required: operator consent for the interaction control)");
-    expect(reasonOf(row)).not.toContain("missing implementation");
+    expect(reasonOf(row)).toContain("invalid prerequisite stop: interaction (names the unknown prerequisite id(s) operator.unheard-of-consent (not in the provisioning vocabulary))");
+  }, T);
+
+  test("an ordinary error shaped like a prerequisite refusal is no prerequisite: the route fails", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { throwPrerequisiteShaped: "interaction" } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("failed");
+    expect(row.prerequisites).toBeUndefined();
+    expect(reasonOf(row)).toContain("an exerciser failed: operator.live-spend-consent is missing");
   }, T);
 
   test("an exerciser that throws, or no exerciser set, is a FAILED report — never unsupported", async () => {
@@ -956,6 +1032,16 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     });
     expect(outcomeOf(bad, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining(
       "1 instrumented dimension(s) have no observation from the composed instrument set: hostChat — missing implementation") });
+  });
+
+  test("an exercised row whose dimension is the instrument's honest weaker observation passes its leg", () => {
+    const weaker = cloneSummary(good);
+    rebindReport(weaker, "codex-exec", READY, (report) => {
+      const ids: string[] = report.dimensions.hostChat.controls;
+      report.receipts = report.receipts.filter((r: { id: string }) => !ids.includes(r.id));
+      report.dimensions.hostChat = { state: "untested", failureOutcome: "not observed: the frozen host integration registry names no posting channel" };
+    });
+    expect(outcomeOf(weaker, READY_LEG).outcome).toBe("pass");
   });
 
   test("an observed dimension without its receipts fails", () => {

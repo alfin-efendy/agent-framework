@@ -137,6 +137,7 @@ export async function runGate2Engine(ctx: Phase1Context, options: Gate2EngineOpt
       } else {
         const result = await exerciseRoute(ctx, { driver, route: entry.route, subject, probeId }, { issuanceOf, policy }, options);
         report = result.report;
+        if (result.prerequisites) prerequisites = result.prerequisites;
         if (result.diagnostics) diagnostics.push({ driver, route: entry.route, ...result.diagnostics });
       }
       const record = deriveCapabilityRecord(report);

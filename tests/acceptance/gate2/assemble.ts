@@ -28,8 +28,10 @@ import type {
   RouteEntry,
 } from "@afw/schemas";
 import {
+  canonicalPrerequisites,
   formatPrerequisiteReason,
   inspectedTools,
+  isProvisioningItemId,
   pinKeyOf,
   prerequisiteStateOf,
   routeSubject,
@@ -128,10 +130,48 @@ export interface RouteExercise {
   readonly tools: ToolInspection;
 }
 
-/** The outcome of assembling an exercised report: the report, or the failure that replaces it. */
+/**
+ * The outcome of assembling an exercised report: the report; the PREREQUISITE-ONLY stop
+ * (every stop is a valid prerequisite stop: the route is withheld on exactly those
+ * canonical ids, never failed); or the failure that replaces it (any failed control or
+ * missing implementation, with any prerequisite stops still listed in its reason).
+ */
 export type ExercisedAssembly =
   | { readonly ok: true; readonly report: Exercised }
-  | { readonly ok: false; readonly failedControl?: ProbeReceipt; readonly reason: string };
+  | { readonly ok: false; readonly prerequisites: readonly ProvisioningItemId[]; readonly reason: string; readonly failedControl?: never }
+  | { readonly ok: false; readonly failedControl?: ProbeReceipt; readonly reason: string; readonly prerequisites?: never };
+
+/** A dimension's prerequisite stop (`auth-required` / `unsupported`): its canonical ids, or why it is no valid stop. */
+export interface PrerequisiteStop {
+  readonly dimension: ProbeDimension;
+  readonly ids: readonly ProvisioningItemId[];
+  /** Set when the entry is not a valid prerequisite stop (no id, an id outside the vocabulary, a state the ids do not yield). */
+  readonly invalid?: string;
+}
+
+/** The prerequisite stops among a route's dimensions, each validated against the provisioning vocabulary. */
+export function prerequisiteStopsOf(dimensions: Partial<Exercised["dimensions"]> | undefined): PrerequisiteStop[] {
+  const stops: PrerequisiteStop[] = [];
+  for (const dimension of GATE2_INSTRUMENTED_DIMENSIONS) {
+    const entry = dimensions?.[dimension] as { readonly state?: string; readonly prerequisite?: unknown } | undefined;
+    if (entry?.state !== "auth-required" && entry?.state !== "unsupported") continue;
+    const named = typeof entry.prerequisite === "string" ? entry.prerequisite.split(",").map((id) => id.trim()).filter(Boolean) : [];
+    const unknown = named.filter((id) => !isProvisioningItemId(id));
+    const ids = named.filter(isProvisioningItemId);
+    const invalid = named.length === 0 ? "names no prerequisite id"
+      : unknown.length > 0 ? `names the unknown prerequisite id(s) ${unknown.join(", ")} (not in the provisioning vocabulary)`
+        : entry.state !== prerequisiteStateOf(ids) ? `records the state ${entry.state}, which its prerequisite ids do not yield` : undefined;
+    stops.push({ dimension, ids: canonicalPrerequisites(ids), ...(invalid ? { invalid } : {}) });
+  }
+  return stops;
+}
+
+/** The listing a failure reason keeps for the route's valid prerequisite stops ("" when there are none). */
+function prerequisiteNoteOf(stops: readonly PrerequisiteStop[]): string {
+  const valid = stops.filter((stop) => stop.invalid === undefined);
+  return valid.length === 0 ? ""
+    : ` — missing runner prerequisite: ${valid.map((stop) => `${stop.dimension} (${stop.ids.join(", ")})`).join("; ")}`;
+}
 
 function single<T>(values: readonly (T | undefined)[], name: string): { value?: T; error?: string } {
   const present = values.filter((v): v is T => v !== undefined);
@@ -158,37 +198,74 @@ export const GATE2_INSTRUMENTED_DIMENSIONS: readonly ProbeDimension[] = PROBE_DI
 const UNOBSERVED_STATES: ReadonlySet<string> = new Set(["untested", "auth-required", "unsupported"]);
 
 /**
+ * The HONEST WEAKER OBSERVATION as the trusted dimension instruments record it (plan
+ * section 5: requested-only effort or model, free text, an unknown category, an absent
+ * channel): the plain `untested` entry whose reason is the instrument's own finding,
+ * phrased `not observed: <finding>` by the exercisers (tests/acceptance/dimensions). The
+ * schema allows no witness or controls on an `untested` entry, so this phrasing is the
+ * only mark that an instrument ran; an absent instrument ("no trusted <dim> instrument is
+ * wired"), absent workers, or any other reason is NOT an observation (fail closed).
+ */
+const WEAKER_OBSERVATION = /^not observed: \S/;
+
+/** The instrument's failed control that marks a missing implementation (`<dim>-instrument` → `<dim>/missing-implementation`). */
+export function missingImplementationControlOf(dimension: ProbeDimension, receipts: readonly ProbeReceipt[]): ProbeReceipt | undefined {
+  return receipts.find((r) => r.outcome === "fail" && r.action === `${dimension}-instrument` && r.target === `${dimension}/missing-implementation`);
+}
+
+/**
  * Why a route's dimensions do not make it exercised (undefined when every instrumented
  * dimension carries an observation from the composed instrument set). An exercised route
- * needs an observation — the claimed or the weaker value — for every instrumented
- * dimension; anything else fails closed and names the exact dimension ids:
- * - `untested`: the composed instrument set produced no observation for it, which is a
- *   MISSING IMPLEMENTATION (spec section 14: a failure, never `unsupported`);
- * - `auth-required` / `unsupported`: the dimension needs a runner prerequisite, named.
+ * needs an observation for every instrumented dimension: the claimed value (an observed
+ * entry with its witness and controls) or the honest weaker observation (an `untested`
+ * entry carrying the instrument's finding, which counts as the weakest honest value).
+ * Anything else fails closed and names the exact dimension ids:
+ * - a MISSING IMPLEMENTATION: no instrument observation exists at all (a bare `untested`
+ *   without the instrument's finding, a forged witness without controls, no entry), or the
+ *   instrument's failed `<dim>/missing-implementation` control (which already fails the
+ *   route as a failed control; see `assembleExercised`);
+ * - a MISSING PREREQUISITE: `auth-required` / `unsupported` with the prerequisite named,
+ *   reported apart.
  */
 export function unobservedDimensionsError(dimensions: Partial<Exercised["dimensions"]> | undefined): string | undefined {
-  const missingImplementation: string[] = [];
-  const missingPrerequisite: string[] = [];
-  for (const dimension of GATE2_INSTRUMENTED_DIMENSIONS) {
-    const entry = dimensions?.[dimension] as { readonly state?: string; readonly failureOutcome?: string; readonly prerequisite?: string;
-      readonly witness?: unknown; readonly controls?: unknown } | undefined;
-    // An observation is recognised by its shape (no unobserved state, a witness and its
-    // controls); rule 2.4 keeps the observed state's name inside the record derivation.
-    if (entry?.state !== undefined && !UNOBSERVED_STATES.has(entry.state) && typeof entry.witness === "string" && entry.witness.trim() !== "" &&
-        Array.isArray(entry.controls) && entry.controls.length > 0) continue;
-    if (entry?.state === "auth-required" || entry?.state === "unsupported") {
-      missingPrerequisite.push(`${dimension} (${entry.state}: ${entry.prerequisite ?? "no prerequisite named"})`);
-    } else {
-      missingImplementation.push(`${dimension} (${entry?.failureOutcome ?? "no dimension entry"})`);
-    }
-  }
-  const ids = [...missingImplementation, ...missingPrerequisite].map((detail) => detail.slice(0, detail.indexOf(" (")));
+  const { missingImplementation, invalidPrerequisite, missingPrerequisite } = dimensionStopsOf(dimensions);
+  const ids = [...missingImplementation, ...invalidPrerequisite, ...missingPrerequisite].map((detail) => detail.slice(0, detail.indexOf(" (")));
   if (ids.length === 0) return undefined;
   return [
     `the route is not exercised: ${ids.length} instrumented dimension(s) have no observation from the composed instrument set: ${ids.join(", ")}`,
     ...(missingImplementation.length > 0 ? [`missing implementation (no trusted instrument observation): ${missingImplementation.join("; ")}`] : []),
+    ...(invalidPrerequisite.length > 0 ? [`invalid prerequisite stop: ${invalidPrerequisite.join("; ")}`] : []),
     ...(missingPrerequisite.length > 0 ? [`missing runner prerequisite: ${missingPrerequisite.join("; ")}`] : []),
   ].join(" — ");
+}
+
+/** The dimensions that stop a route, by kind: missing implementations, invalid prerequisite stops and valid prerequisite stops. */
+function dimensionStopsOf(dimensions: Partial<Exercised["dimensions"]> | undefined): {
+  readonly missingImplementation: string[]; readonly invalidPrerequisite: string[]; readonly missingPrerequisite: string[];
+} {
+  const missingImplementation: string[] = [];
+  const missingPrerequisite: string[] = [];
+  const invalidPrerequisite: string[] = [];
+  const stops = new Map(prerequisiteStopsOf(dimensions).map((stop) => [stop.dimension, stop]));
+  for (const dimension of GATE2_INSTRUMENTED_DIMENSIONS) {
+    const entry = dimensions?.[dimension] as { readonly state?: string; readonly failureOutcome?: string; readonly prerequisite?: string;
+      readonly witness?: unknown; readonly controls?: unknown } | undefined;
+    // The claimed value is recognised by its shape (no unobserved state, a witness and its
+    // controls); rule 2.4 keeps the observed state's name inside the record derivation.
+    if (entry?.state !== undefined && !UNOBSERVED_STATES.has(entry.state) && typeof entry.witness === "string" && entry.witness.trim() !== "" &&
+        Array.isArray(entry.controls) && entry.controls.length > 0) continue;
+    // The honest weaker observation: the plain `untested` entry with the instrument's finding.
+    if (entry?.state === "untested" && Object.keys(entry).length === 2 && typeof entry.failureOutcome === "string" &&
+        WEAKER_OBSERVATION.test(entry.failureOutcome)) continue;
+    if (entry?.state === "auth-required" || entry?.state === "unsupported") {
+      const stop = stops.get(dimension)!;
+      if (stop.invalid) invalidPrerequisite.push(`${dimension} (${stop.invalid})`);
+      else missingPrerequisite.push(`${dimension} (${entry.state}: ${stop.ids.join(", ")})`);
+    } else {
+      missingImplementation.push(`${dimension} (${entry?.failureOutcome ?? "no dimension entry"})`);
+    }
+  }
+  return { missingImplementation, invalidPrerequisite, missingPrerequisite };
 }
 
 export function assembleExercised(input: {
@@ -209,6 +286,10 @@ export function assembleExercised(input: {
   }
   const missing = PROBE_DIMENSIONS.filter((d) => !byDimension.has(d));
   if (missing.length > 0) return { ok: false, reason: `no exerciser result for the dimension(s) ${missing.join(", ")}` };
+  const dimensions = Object.fromEntries(PROBE_DIMENSIONS.map((d) => [d, byDimension.get(d)!.entry])) as unknown as Exercised["dimensions"];
+  // A failure is never downgraded to a prerequisite: it stays the failure, and any valid
+  // prerequisite stops are still listed in its reason.
+  const note = prerequisiteNoteOf(prerequisiteStopsOf(dimensions));
   const receipts: ProbeReceipt[] = [
     ...PROBE_DIMENSIONS.flatMap((d) => byDimension.get(d)!.receipts),
     ...exercise.recovery.receipts,
@@ -219,33 +300,48 @@ export function assembleExercised(input: {
     if (ids.has(receipt.id)) return { ok: false, reason: `the receipt id ${receipt.id} was issued twice` };
     ids.add(receipt.id);
   }
+  // A missing implementation (the instrument's failed `<dim>/missing-implementation`
+  // control) is named as such, before any other failed control.
+  for (const dimension of PROBE_DIMENSIONS) {
+    const item = byDimension.get(dimension)!;
+    const missing = missingImplementationControlOf(dimension, item.receipts);
+    if (missing) {
+      const detail = (item.entry as { readonly failureOutcome?: string }).failureOutcome ?? "no reason recorded";
+      return { ok: false, failedControl: missing, reason: `missing implementation (${dimension}): ${detail}${note}` };
+    }
+  }
   const failedControl = receipts.find((r) => r.outcome === "fail");
-  if (failedControl) return { ok: false, failedControl, reason: `the control ${failedControl.action} failed` };
+  if (failedControl) return { ok: false, failedControl, reason: `the control ${failedControl.action} failed${note}` };
   const items = PROBE_DIMENSIONS.map((d) => byDimension.get(d)!);
   const bootstrap = single(items.map((i) => i.bootstrap), "bootstrap observations");
   const callCapTrial = single(items.map((i) => i.callCapTrial), "call-cap trials");
   const injectionWorkers = single(items.map((i) => i.injectionWorkers), "injection workers");
   const accountingTrials = single(items.map((i) => i.accountingTrials), "accounting trials");
   const conflict = [bootstrap, callCapTrial, injectionWorkers, accountingTrials].find((s) => s.error);
-  if (conflict?.error) return { ok: false, reason: conflict.error };
+  if (conflict?.error) return { ok: false, reason: conflict.error + note };
   // THE inspection guard: a reason-bearing empty inspection is NOT exercisable (never an exercised tool list).
   let tools: Exercised["tools"];
   try {
     tools = inspectedTools(exercise.tools);
   } catch (error) {
-    return { ok: false, reason: `the route is not exercisable: ${(error as Error).message}` };
+    return { ok: false, reason: `the route is not exercisable: ${(error as Error).message}${note}` };
   }
   // An observation counts for THIS route only: every receipt a dimension carries binds the
   // session's challenge and configuration digest (an observation made for another route,
   // or replayed from one, is refused here with its dimension named).
   for (const item of items) {
     if (item.receipts.some((r) => r.challenge !== input.launch.attemptChallenge || r.configurationDigest !== input.launch.configurationDigest)) {
-      return { ok: false, reason: `the ${item.dimension} observation is not bound to this route's launch (an observation for another route)` };
+      return { ok: false, reason: `the ${item.dimension} observation is not bound to this route's launch (an observation for another route)${note}` };
     }
   }
-  const dimensions = Object.fromEntries(PROBE_DIMENSIONS.map((d) => [d, byDimension.get(d)!.entry])) as unknown as Exercised["dimensions"];
+  const stops = dimensionStopsOf(dimensions);
   const unobserved = unobservedDimensionsError(dimensions);
-  if (unobserved) return { ok: false, reason: unobserved };
+  if (unobserved && (stops.missingImplementation.length > 0 || stops.invalidPrerequisite.length > 0)) return { ok: false, reason: unobserved };
+  if (unobserved) {
+    // PREREQUISITE-ONLY: the route is withheld on exactly the canonical ids its dimensions name.
+    const prerequisites = canonicalPrerequisites(prerequisiteStopsOf(dimensions).flatMap((stop) => stop.ids));
+    return { ok: false, prerequisites, reason: `${unobserved}: withheld on ${formatPrerequisiteReason(prerequisites)}` };
+  }
   const report = withDigest({
     probeId: input.probeId,
     revision: input.revision,

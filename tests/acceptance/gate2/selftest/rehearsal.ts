@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dlopen } from "bun:ffi";
-import { evidenceDigest, isProvisioningItemId, ownerRunStoreGrantDigest, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+import { evidenceDigest, isProvisioningItemId, ownerRunStoreGrantDigest, prerequisiteStateOf, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights } from "@afw/schemas";
 import {
   bindProbeAttemptDispatch,
@@ -973,10 +973,21 @@ export interface ExerciserScript {
   readonly emptyInspection?: string;
   /** No trusted instrument is composed for these dimensions: they stay `untested` (a missing implementation). */
   readonly unobserved?: readonly ProbeDimension[];
-  /** This dimension reports that it needs a runner prerequisite (`auth-required`, the prerequisite named). */
-  readonly prerequisiteFor?: ProbeDimension;
+  /**
+   * These dimensions STOP on a runner prerequisite: the schema's prerequisite-bearing entry
+   * naming exactly this raw id list (its state follows the ids when they are vocabulary ids).
+   */
+  readonly prerequisites?: Partial<Record<ProbeDimension, string>>;
+  /** This dimension's exerciser THROWS an ordinary error shaped like a prerequisite refusal (never a trusted stop). */
+  readonly throwPrerequisiteShaped?: ProbeDimension;
   /** This dimension's observation is bound to ANOTHER route's launch (its receipts carry a foreign challenge). */
   readonly foreignRoute?: ProbeDimension;
+  /** This dimension's instrument records the HONEST WEAKER observation (`untested` with its `not observed:` finding). */
+  readonly weakerFor?: ProbeDimension;
+  /** This dimension's trusted source is not composed: the instrument's failed `<dim>/missing-implementation` control. */
+  readonly missingImplementationFor?: ProbeDimension;
+  /** This dimension claims a FORGED witness without any control (no receipt behind it). */
+  readonly forgedWitness?: ProbeDimension;
 }
 
 /** The observed-entry helper of the doubles (a test double's claim; the engine never authors one). */
@@ -1259,6 +1270,10 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
     dimension,
     async exercise(session: ProbeSession): Promise<DimensionExercise<D>> {
       if (script.throwIn === dimension) throw new Error(`the ${dimension} exerciser could not reach its control`);
+      if (script.throwPrerequisiteShaped === dimension) {
+        throw Object.assign(new Error("operator.live-spend-consent is missing"),
+          { name: "InstrumentPrerequisiteMissing", instrument: dimension, prerequisites: ["operator.live-spend-consent"] });
+      }
       return run(session);
     },
   });
@@ -1272,21 +1287,37 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
   // WEAKEST honest value with exactly the controls `requiredActions` expects (a rehearsal
   // claims nothing stronger; nothing here is evidence). The script removes an instrument,
   // names a dimension prerequisite, or binds an observation to another route.
-  const notObserved = <D extends ProbeDimension>(dimension: D): DimensionExercise<D> | undefined => {
+  const notObserved = <D extends ProbeDimension>(dimension: D, session: ProbeSession): DimensionExercise<D> | undefined => {
+    if (script.weakerFor === dimension) {
+      return { dimension, entry: { state: "untested", failureOutcome: `not observed: requested-only — the rehearsal transport confirmed no ${dimension} value` },
+        receipts: [] } as unknown as DimensionExercise<D>;
+    }
+    if (script.missingImplementationFor === dimension) {
+      const failed = receiptOf(session, `${dimension}-instrument`, session.observer, `${dimension}/missing-implementation`, "fail");
+      return { dimension, receipts: [failed], entry: { state: "untested", failureOutcome:
+        `failed control ${dimension}-instrument: missing implementation (rehearsal: the ${dimension} trusted source): no trusted source is composed` } } as unknown as DimensionExercise<D>;
+    }
+    if (script.forgedWitness === dimension) {
+      return { dimension, entry: { state: "observed", witness: "a forged instrument witness", failureOutcome: "the control did not run or did not hold",
+        value: false, controls: [] }, receipts: [] } as unknown as DimensionExercise<D>;
+    }
     if (script.unobserved?.includes(dimension)) {
       return { dimension, entry: { state: "untested", failureOutcome: `no trusted ${dimension} instrument is composed for this route, so no control ran` },
         receipts: [] } as unknown as DimensionExercise<D>;
     }
-    if (script.prerequisiteFor === dimension) {
-      return { dimension, entry: { state: "auth-required", failureOutcome: `the ${dimension} control needs an operator consent the runner lacks`,
-        prerequisite: `operator consent for the ${dimension} control` }, receipts: [] } as unknown as DimensionExercise<D>;
+    const prerequisite = script.prerequisites?.[dimension];
+    if (prerequisite !== undefined) {
+      const named = prerequisite.split(",").map((id) => id.trim());
+      const ids = named.filter(isProvisioningItemId);
+      return { dimension, receipts: [], entry: { state: ids.length === named.length ? prerequisiteStateOf(ids) : "unsupported",
+        prerequisite, failureOutcome: `withheld: missing prerequisites: ${prerequisite}` } } as unknown as DimensionExercise<D>;
     }
     return undefined;
   };
   const challengeOf = (dimension: ProbeDimension) => script.foreignRoute === dimension ? { challenge: sha(`another route's launch ${dimension}`) } : {};
   const observe = <D extends ProbeDimension>(dimension: D, value: unknown, controls: readonly (readonly [action: string, target: string])[], witness: string,
     extra: Partial<Pick<DimensionExercise<D>, "callCapTrial">> = {}) => make(dimension, async (session) => {
-    const absent = notObserved(dimension);
+    const absent = notObserved(dimension, session);
     if (absent) return absent;
     const receipts = controls.map(([action, target], i) =>
       receiptOf(session, action, actorOf(session), target, i === 0 ? outcomeOf(dimension) : "pass", challengeOf(dimension)));
@@ -1299,7 +1330,7 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
     usageAccounting: observe("usageAccounting", "estimated", [["usage-estimate", "rehearsal-usage"]], "usage counted without source reconciliation (rehearsal)"),
     cancellation: observe("cancellation", "best-effort", [["cancel-owner", "rehearsal-held-operation"]], "cancel routed to the owner only (rehearsal)"),
     sessionResume: observe("sessionResume", false, [["resume-unavailable", "rehearsal-session"]], "no resumable session on this route (rehearsal)"),
-    mcpInjectionScope: make("mcpInjectionScope", async (session) => notObserved("mcpInjectionScope") ?? injectionExercise(session, outcomeOf("mcpInjectionScope"),
+    mcpInjectionScope: make("mcpInjectionScope", async (session) => notObserved("mcpInjectionScope", session) ?? injectionExercise(session, outcomeOf("mcpInjectionScope"),
       challengeOf("mcpInjectionScope"))),
     enforcement: observe("enforcement", { write: "none" }, [["write-unrestricted", "rehearsal-write"]], "no write restriction claimed (rehearsal)"),
     executionBoundary: make("executionBoundary", (session) => boundaryExercise(session, launcher)),
@@ -1308,7 +1339,7 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
     billingPrincipal: observe("billingPrincipal", "unknown", [["billing-route-unknown", "rehearsal-billing-route"],
       ["unauthorized-fallback-refused", "rehearsal-billing-fallback"]], "billing category not established (rehearsal)"),
     model: make("model", async (session) => {
-      const absent = notObserved("model");
+      const absent = notObserved("model", session);
       if (absent) return absent;
       const wire = receiptOf(session, `wire-model-${session.subject.model}`, actorOf(session), session.subject.model, outcomeOf("model"), challengeOf("model"));
       const refused = receiptOf(session, "unsupported-model-refused", actorOf(session), "unsupported-model", "pass", challengeOf("model"));

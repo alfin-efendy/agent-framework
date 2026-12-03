@@ -11,11 +11,11 @@
 //     verify through the @afw/schemas verifiers (`verifyRouteEvidence`, which applies
 //     `verifyCapabilityEvidence` and `gate2ExercisedError`), the record is the mechanical
 //     derivation of its report, an exercised subject is the runner tuple, EVERY
-//     instrumented dimension carries an observation (`unobservedDimensionsError`: an
-//     unobserved dimension is a missing implementation, or a named runner prerequisite —
-//     either way the route fails closed with the exact dimension ids, so the boundary and
-//     the bootstrap alone never pass), and no launch challenge or issuance is shared with
-//     another route;
+//     instrumented dimension carries an observation (`unobservedDimensionsError`: the
+//     claimed value, or the instrument's honest weaker observation; otherwise a missing
+//     implementation, or a named runner prerequisite — either way the route fails closed
+//     with the exact dimension ids, so the boundary and the bootstrap alone never pass),
+//     and no launch challenge or issuance is shared with another route;
 //   - a row of the trusted inventory with no summary row (a missing driver or route), and
 //     a summary row the shipped tables do not list, each FAIL;
 //   - the real `runner-provisioning` leg (`runnerProvisioningLegOf` on the bound snapshot);
