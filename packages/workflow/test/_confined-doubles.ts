@@ -20,7 +20,6 @@ import * as path from "node:path";
 import { evidenceDigest, ownerRunStoreGrantDigest, type WindowsCreationTokenFacts, type WindowsInspectedCreationTokenFacts } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
-import { WorkerBroker } from "../src/contracts/broker.ts";
 import type { ProbeBrokerConnection, ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
 import { controlFileIdentityFromHandle, installConfinedChildCreator, type ControlFileIdentity, type WorkerJobProcess } from "../src/boundary/os-launcher.ts";
 import { registryRoot, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
@@ -152,18 +151,17 @@ export function compliantWorkerTokenFacts(sid: string): WindowsInspectedCreation
 }
 
 /**
- * A probe broker endpoint whose worker broker is the CONTRACT's own `WorkerBroker`, built with
- * the supervisor's `observeRefusals` (contracts/broker.ts), standing in until the boundary's
- * endpoint forwards that callback itself (needs-W6-OSB-B). The endpoint stays the real
- * listener the launcher claims; only its broker is the contract's, so its refusal ledger is
- * the broker's own.
+ * The boundary's own probe broker endpoint forwarding the supervisor's `observeRefusals` to
+ * the contract's `WorkerBroker` it constructs — the same construction as the probe session's
+ * default since W6-OSB-B's endpoint forwards the callback. Kept under this name for the
+ * consumers that pass it explicitly (the integration's self-test).
  */
-export const contractLedgerBrokerEndpoint: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) => {
-  const endpoint = new PerWorkerBrokerEndpoint<ProbeBrokerConnection>(config, authenticate, networkConnection);
-  const broker = new WorkerBroker<ProbeBrokerConnection>(endpoint.endpoint, structuredClone(config.authority), config.callbacks, authenticate, observeRefusals);
-  Object.defineProperty(endpoint, "broker", { value: broker, writable: false, configurable: true, enumerable: true });
-  return endpoint;
-};
+export const contractLedgerBrokerEndpoint: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) =>
+  new PerWorkerBrokerEndpoint<ProbeBrokerConnection>({ ...config, observeRefusals }, authenticate, networkConnection);
+
+/** A probe broker endpoint that hands the supervisor NO observer (the callback is dropped). */
+export const silentBrokerEndpoint: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection) =>
+  new PerWorkerBrokerEndpoint<ProbeBrokerConnection>({ authority: config.authority, callbacks: config.callbacks }, authenticate, networkConnection);
 
 const idle = (text = ""): ConfinedProcess => ({
   stdout: (async function* () { if (text) yield new TextEncoder().encode(text); })(),

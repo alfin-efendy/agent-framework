@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { evidenceDigest, verifyCapabilityEvidence } from "@afw/schemas";
 import type { BackendHandle, DispatchRecovery } from "../contracts/backend-handle.ts";
 import { lookupRecordedOperation } from "../drivers/operation-recovery.ts";
-import type { BrokerRefusalObserver, McpBrokerTransport } from "../contracts/broker.ts";
+import type { BrokerToolObserver, McpBrokerTransport } from "../contracts/broker.ts";
 import { confirmProbeDispatch, type ProbeAttempt, type ProbeConfirmation } from "../contracts/probe-handoff.ts";
 import type { AdmissionRequest } from "../contracts/admission.ts";
 import type { DispatchRequest, DriverContext } from "../drivers/types.ts";
@@ -134,7 +134,7 @@ export function probeOperationDispatcher(attempt: ProbeAttempt): ProbeOperationD
   };
   // The contract's probe confirmation, minted only for a dispatch that IS this route's probe.
   const confirmationFor = (target: ProbeLeasedWorker, request: DispatchRequest): ProbeConfirmation | undefined => {
-    try { return confirmProbeDispatch(attempt, target.confinement, request); } catch { return undefined; }
+    try { return confirmProbeDispatch(runtime.launcher, attempt, target.confinement, request); } catch { return undefined; }
   };
   /**
    * ONE context per operation (the preflight and the dispatch see the same one), with the
@@ -387,12 +387,12 @@ export const probeWorkerBrokers: ProbeWorkerBrokers = (attempt) => {
  * broker handed over no ledger (the boundary's endpoint does not forward one yet:
  * needs-W6-OSB-B). A worker never holds one.
  */
-export function probeBrokerRefusals(attempt: ProbeAttempt): readonly [BrokerRefusalObserver, BrokerRefusalObserver] | undefined {
+export function probeBrokerRefusals(attempt: ProbeAttempt): readonly [BrokerToolObserver, BrokerToolObserver] | undefined {
   const runtime = liveRuntime(attempt);
   if (!runtime) return undefined;
   const [a, b] = runtime.workers;
   if (!a.refusals || !b.refusals) return undefined;
-  return Object.freeze([a.refusals, b.refusals]) as readonly [BrokerRefusalObserver, BrokerRefusalObserver];
+  return Object.freeze([a.refusals, b.refusals]) as readonly [BrokerToolObserver, BrokerToolObserver];
 }
 
 /**

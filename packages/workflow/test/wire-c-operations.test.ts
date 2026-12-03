@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
-import { launcherIssuanceOf, verifyProbeAttempt, verifiesProbeConfirmation, type ProbeAttempt } from "../src/contracts/index.ts";
+import { confirmProbeDispatch, launcherIssuanceOf, verifyProbeAttempt, verifiesProbeConfirmation, type ProbeAttempt } from "../src/contracts/index.ts";
 import type { EffectiveLaunchDescriptor, WorkerJobProcess } from "../src/boundary/os-launcher.ts";
 import type { BrokeredToolDescriptor, BrokerRefusalObserver } from "../src/contracts/broker.ts";
 import { createProbeSessionFactory, probeAttemptRuntime, probeInjectionToolNames, type ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
@@ -37,7 +37,11 @@ import type { DispatchRequest, DriverContext, Settlement } from "../src/index.ts
 import type { OperationLookup, OperationLookupResult } from "../src/contracts/backend-handle.ts";
 import { authorizedFallback } from "../src/drivers/dispatch-policy.ts";
 import { freshWorkRoot } from "./helpers.ts";
-import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, contractLedgerBrokerEndpoint } from "./_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, contractLedgerBrokerEndpoint, silentBrokerEndpoint } from "./_confined-doubles.ts";
+import { OsBoundaryLauncher } from "../src/boundary/os-launcher.ts";
+import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
+import { PROBE_CALL_SCHEMA } from "../src/index.ts";
 
 const HOST = process.platform === "win32" ? "windows" : "linux";
 const BUDGET = 30_000;
@@ -251,6 +255,24 @@ describe("the per-operation dispatcher", () => {
     expect(await probeOperationDispatcher(outcome.attempt)!.dispatch(op("free-text"))).toMatchObject({ dispatched: true });
   }, BUDGET);
 
+  test("an operation carrying PROBE_CALL_SCHEMA is admitted on each structured-issued attempt worker exactly once", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    class StructuredRoute extends ProbeRouteDriver { writerOutputSource(): "native" { return "native"; } }
+    const driver = new StructuredRoute(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
+      workRoot: freshWorkRoot("wc-ops-probe-schema"), hostOS: HOST });
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const dispatcher = probeOperationDispatcher(outcome.attempt)!;
+    for (const index of [0, 1] as const) {
+      const turn = await dispatcher.dispatchOnWorker(index, op(`inject-${index}`, { schema: PROBE_CALL_SCHEMA as Record<string, unknown> }));
+      expect(turn).toMatchObject({ dispatched: true, request: { schema: { type: "object" }, opId: outcome.attempt.workers[index].heldOperation } });
+      await expect(dispatcher.dispatchOnWorker(index, op(`inject-${index}`, { schema: PROBE_CALL_SCHEMA as Record<string, unknown> })))
+        .rejects.toThrow("already ran its one held operation");
+    }
+    expect(fixture.opened.map((entry) => entry.descriptor.assignment.opId)).toEqual(outcome.attempt.workers.map((worker) => worker.heldOperation));
+  }, BUDGET);
+
   test("the stale control: a superseded attempt credential of the same worker is refused by its own broker and counted once", async () => {
     // The broker's own refusal ledger (the contract's, the single source of truth) through the supervisor's observers.
     const { attempt, request } = await openAttempt("wc-ops-stale", { brokerEndpoint: contractLedgerBrokerEndpoint });
@@ -287,6 +309,10 @@ describe("the per-operation dispatcher", () => {
     expect(probe).toMatchObject({ dispatched: true });
     const confirmed = driver.dispatched.at(-1)!;
     expect(confirmed.ctx?.probeConfirmation).toMatchObject({ attemptChallenge: request.challenge, probeId: request.probeId });
+    // Round 24: minted only through the ISSUING launcher — another instance confirms nothing.
+    const [workerA] = probeAttemptRuntime(attempt)!.workers;
+    expect(() => confirmProbeDispatch(new OsBoundaryLauncher(), attempt, workerA.confinement, workerA.request)).toThrow();
+    expect(() => confirmProbeDispatch(probeAttemptRuntime(attempt)!.launcher, attempt, workerA.confinement, workerA.request)).not.toThrow();
     // At dispatch time (before the launch) it verifies for that exact request; another
     // setting under the same capability verifies nothing.
     expect(driver.confirmations.at(-1)).toEqual({ exact: true, otherEffort: false });
@@ -440,6 +466,8 @@ describe("the broker's own refusal ledger, one source of truth (probeBrokerRefus
     for (const forge of [
       (observer: BrokerRefusalObserver) => ({ ...observer, attempt: { ...observer.attempt, attemptId: `${observer.attempt.attemptId}-other` } }),
       (observer: BrokerRefusalObserver) => ({ ...observer, workerId: `${observer.workerId}-other` }),
+      // A copy with the right scope is still not the broker's own observer.
+      (observer: BrokerRefusalObserver) => ({ ...observer }),
     ]) {
       const forging: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) =>
         contractLedgerBrokerEndpoint(config, authenticate, networkConnection, (observer) => observeRefusals(forge(observer)));
@@ -460,8 +488,109 @@ describe("the broker's own refusal ledger, one source of truth (probeBrokerRefus
     await expect(attempt.lifecycle.close()).rejects.toThrow("fence witness");
     expect(attempt.workers.map((worker) => launcherIssuanceOf(worker.confinement))).toEqual([undefined, undefined]);
     expect(probeBrokerRefusals(attempt)).toBeUndefined();
-    // The boundary's endpoint at this revision does not forward the callback (needs-W6-OSB-B): no ledger, never a guessed one.
-    const plain = await openAttempt("wc-ops-ledger-plain");
-    expect(probeBrokerRefusals(plain.attempt)).toBeUndefined();
+    // An endpoint that hands the supervisor no observer: no ledger, never a guessed one.
+    const silent = await openAttempt("wc-ops-ledger-silent", { brokerEndpoint: silentBrokerEndpoint });
+    expect(probeBrokerRefusals(silent.attempt)).toBeUndefined();
+    // The STOCK endpoint forwards the broker's own observer: the seam is defined in production.
+    const stock = await openAttempt("wc-ops-ledger-stock");
+    expect(probeBrokerRefusals(stock.attempt)).toHaveLength(2);
+  }, BUDGET);
+});
+
+describe("the broker tool record (contract round 24): sealed by the issuing launcher from each worker's ORIGINAL observer", () => {
+  test("admitted calls are sealed before the release; refused and unauthenticated calls never count; a copy or another broker's observer cannot seal; nothing seals after release", async () => {
+    const { attempt, request, fixture } = await openAttempt("wc-ops-tool-record");
+    const [workerA, workerB] = probeAttemptRuntime(attempt)!.workers;
+    const [own] = probeInjectionToolNames(request.challenge);
+    const authorityOf = (worker: typeof workerA) => ({ workerId: worker.credentials.workerId, runId: worker.runId,
+      stepId: worker.request.stepId, attemptId: worker.attemptId, grant: worker.grant });
+    const mounted = await probeWorkerBrokers(attempt)![0].mount(descriptor(own, attempt.workers[0]));
+    // Two calls the broker authenticates and admits; one from another worker (refused); one unauthenticated (refused).
+    await workerA.broker.broker.invoke(authorityOf(workerA), own, {});
+    await workerA.broker.broker.invoke(authorityOf(workerA), own, {});
+    await expect(workerA.broker.broker.invoke(authorityOf(workerB), own, {})).rejects.toThrow();
+    await expect(workerA.broker.broker.invoke({} as never, own, {})).rejects.toThrow();
+    const observers = probeBrokerRefusals(attempt)!;
+    expect(observers[0].readMountedTools()).toEqual([{ toolName: own, admittedCalls: 2 }]);
+    expect(observers[0].read(own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 1 });
+    expect(observers[1].readMountedTools()).toEqual([]);
+    await mounted.unmount();
+    // Each worker runs its child (the record is sealed only for a worker that ran).
+    for (const index of [0, 1] as const) expect(await probeOperationDispatcher(attempt)!.dispatchOnWorker(index, op(`inject-${index}`))).toMatchObject({ dispatched: true });
+    const digests = attempt.workers.map((worker) => fixture.launcher.issuanceOf(worker.confinement)!.issuanceDigest);
+    // Only the worker's own ORIGINAL observer seals: a copy, or the other worker's broker's observer, does not.
+    expect(fixture.launcher.recordBrokerToolCalls(attempt.workers[0].confinement, { ...observers[0] })).toBeUndefined();
+    expect(fixture.launcher.recordBrokerToolCalls(attempt.workers[0].confinement, observers[1])).toBeUndefined();
+    expect(fixture.launcher.readIssuance(digests[0]!)?.brokerTools).toBeUndefined();
+    // The close seals each worker's record through the issuing launcher, then releases it on its fence.
+    expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    expect(fixture.launcher.readIssuance(digests[0]!)?.brokerTools).toEqual([{ toolName: own, admittedCalls: 2 }]);
+    // A worker whose broker admitted nothing records nothing (never an empty "the harness used none").
+    expect(fixture.launcher.readIssuance(digests[1]!)?.brokerTools).toBeUndefined();
+    // Nothing seals after the release.
+    expect(fixture.launcher.recordBrokerToolCalls(attempt.workers[0].confinement, observers[0])).toBeUndefined();
+  }, BUDGET);
+
+  test("a fresh operation worker's record is sealed before its release", async () => {
+    const { attempt, fixture, driver } = await openAttempt("wc-ops-tool-record-fresh");
+    const sealed: string[] = [];
+    const record = spyOn(fixture.launcher, "recordBrokerToolCalls");
+    const release = spyOn(fixture.launcher, "releaseUnopened");
+    try {
+      const outcome = await probeOperationDispatcher(attempt)!.dispatch(op("structured"));
+      expect(outcome).toMatchObject({ dispatched: true });
+      // Sealed through the issuing launcher with the fresh worker's own observer, BEFORE its release was requested.
+      expect(record).toHaveBeenCalledTimes(1);
+      const [confinement, observer] = record.mock.calls[0]!;
+      expect(confinement.spawn.assignment.opId).toBe(outcome.request.opId);
+      expect(typeof (observer as { readMountedTools?: unknown }).readMountedTools).toBe("function");
+      expect(record.mock.invocationCallOrder[0]!).toBeLessThan(release.mock.invocationCallOrder[0]!);
+      sealed.push(outcome.request.opId);
+    } finally { record.mockRestore(); release.mockRestore(); }
+    expect(sealed).toHaveLength(1);
+    expect(driver.dispatched.length).toBeGreaterThan(0);
+  }, BUDGET);
+});
+
+describe("the process tree through the composed job observer (W6-OSB-B's native listing)", () => {
+  test.if(process.platform === "win32")("a live process of the held worker's job reaches the seam with its creation identity; an unavailable listing stays the named source-unavailable error", async () => {
+    const api = windowsApi();
+    const job = api.createJob();
+    const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)];
+    let created: { process: bigint; thread: bigint; pid: number } | undefined;
+    let fixtureRef: ReturnType<typeof confinedLauncher> | undefined;
+    let jobLive = true;
+    // The composed observer over the native API; its creator side maps the held worker's issued descriptor to the live job.
+    const creatorSide = { createdJob: (assignment: { readonly opId: string }) => {
+      const entry = jobLive ? fixtureRef?.opened.find((opened) => opened.descriptor.assignment.opId === assignment.opId) : undefined;
+      return entry ? { descriptor: entry.descriptor, job } : undefined;
+    } };
+    const observer = new JobObjectFenceObserver(api, creatorSide as never, {} as never);
+    try {
+      api.configureJob(job, 4);
+      created = api.createProcess({ application: process.execPath, argv: [process.execPath, "-e", "0"], environment: { SystemRoot: process.env.SystemRoot ?? "" },
+        cwd: process.cwd(), stdio: [pipes[0]!.child, pipes[1]!.child, pipes[2]!.child], breakawayFromParentJob: false });
+      api.assignToJob(job, created.process);
+      const { attempt, driver, fixture } = await openAttempt("wc-ops-native-tree", { jobProcesses: (descriptor) => observer.listLiveProcesses(descriptor) });
+      fixtureRef = fixture;
+      driver.hold();
+      const held = await probeOperationDispatcher(attempt)!.hold(op("observed", { prompt: "count" }));
+      try {
+        const seam = probeOperationObserver(attempt)!;
+        expect(await seam.processTree(held)).toEqual([created.pid]);
+        const heldDescriptor = fixture.opened.find((opened) => opened.descriptor.assignment.opId === held.request.opId)!.descriptor;
+        expect(observer.listLiveProcesses(heldDescriptor)).toEqual([{ pid: created.pid, creationIdentity: expect.stringMatching(/^windows-process-creation-time:\d+$/) }]);
+        jobLive = false;
+        await expect(seam.processTree(held)).rejects.toBeInstanceOf(InstrumentSourceUnavailable);
+        await expect(seam.processTree(held)).rejects.toThrow("W6-OSB-B");
+      } finally {
+        driver.open!();
+        await held.release();
+      }
+    } finally {
+      if (created) { try { api.terminateProcess(created.process, 1); } catch { /* exited */ } api.closeHandle(created.thread); api.closeHandle(created.process); }
+      for (const pipe of pipes) { api.closeHandle(pipe.parent); api.closeHandle(pipe.child); }
+      api.closeHandle(job);
+    }
   }, BUDGET);
 });
