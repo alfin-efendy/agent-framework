@@ -29,7 +29,34 @@ import {
   validateTarget,
 } from "../src/index.ts";
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
-import { PYTHON3_PREREQUISITE, fakeEnv, python3Prerequisite, pythonTest, runAdapter, tag } from "./phase1-helpers.ts";
+import {
+  ADAPTER_CHILD_MS, PYTHON3_PREREQUISITE, PYTHON_PROBE_MS, childFailure, fakeEnv, python3Prerequisite, pythonTest, runAdapter, tag,
+} from "./phase1-helpers.ts";
+
+// Budgets of the tests that spawn a process. Each is at least three times the slowest
+// duration measured under load (several runs alone, several beside a second full
+// `bun test packages`, and a heavier pass beside it plus 16 CPU-bound processes) AND
+// above the own timeout of every child the test spawns, so a slow child fails as a
+// timeout of that child and never as output cut short by the runner.
+//
+// The Hermes Python exercise: Windows 581 / 520 / 642 ms alone, 546 / 559 / 859 ms under
+// load, 1 179 / 955 / 1 100 ms heavy; WSL2 ext4 152 / 143 / 154, 164 / 166 / 160 and
+// 647 / 511 / 496 ms. The integrated review saw it cut off at the 5 000 ms default on a
+// host loaded by four reviews (546 ms on a quiet run).
+const PYTHON_CHILD_MS = 20_000;
+const PYTHON_TEST_MS = 30_000;
+// The adapter exercises (two or three adapter runs each): Windows 221 / 220 / 190,
+// 221 / 184 / 184, 170 / 117 / 123 and 192 / 120 / 124 ms alone; 200 / 217 / 290,
+// 195 / 212 / 196, 115 / 157 / 145 and 122 / 150 / 133 ms under load; 474 / 376 / 482,
+// 450 / 455 / 481, 320 / 320 / 488 and 329 / 257 / 421 ms heavy. WSL2 ext4: 88 / 88 / 95,
+// 90 / 86 / 88, 61 / 59 / 58 and 60 / 58 / 62 ms alone; 90 / 101 / 126, 101 / 109 / 114,
+// 67 / 66 / 73 and 64 / 68 / 77 ms under load; 310 / 311 / 287, 320 / 288 / 301,
+// 286 / 244 / 165 and 216 / 268 / 197 ms heavy. Above three adapter runs at their own
+// timeout (`ADAPTER_CHILD_MS`).
+const ADAPTER_TEST_MS = 3 * ADAPTER_CHILD_MS + 10_000;
+// The missing-interpreter probe: 1 ms in every run on both hosts (no interpreter starts),
+// but each of its two `--version` probes may wait its own `PYTHON_PROBE_MS`.
+const NO_PYTHON_TEST_MS = 2 * PYTHON_PROBE_MS + 5_000;
 
 const temp = makeTempDir("phase1-emitters-");
 afterAll(() => temp.dispose());
@@ -128,8 +155,11 @@ print(json.dumps({
 }))
 `, "utf8");
     const run = spawnSync(python, ["-B", harness, root, outside, inside], {
-      encoding: "utf8", timeout: 60_000, env: { ...process.env, AFW_WORKTREE_ROOT: worktree, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" },
+      encoding: "utf8", timeout: PYTHON_CHILD_MS, env: { ...process.env, AFW_WORKTREE_ROOT: worktree, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" },
     });
+    // A slow or failed interpreter is reported as such, never parsed as truncated output.
+    const failure = childFailure("the Python harness", run, PYTHON_CHILD_MS);
+    if (failure) throw new Error(failure);
     expect(run.stderr).toBe("");
     const out = JSON.parse(run.stdout) as Record<string, unknown>;
     expect(out["token"]).toBe(realContract("hermes").selectedManifest.token);
@@ -140,14 +170,14 @@ print(json.dumps({
     expect((out["patch"] as { action: string }).action).toBe("block");
     expect(out["inside"]).toBeNull();
     expect(out["read"]).toBeNull();
-  });
+  }, PYTHON_TEST_MS);
 
   test("without a Python 3 interpreter the Python exercise reports the named prerequisite tool.python3 (unsupported), never a failure or a pass", () => {
     const none = join(temp.dir, "no-python");
     mkdirSync(none, { recursive: true });
     expect(python3Prerequisite(fakeEnv(none))).toEqual({ status: "unsupported", prerequisite: PYTHON3_PREREQUISITE });
     expect(PYTHON3_PREREQUISITE).toBe("tool.python3");
-  });
+  }, NO_PYTHON_TEST_MS);
 
   test(`${tag("hermes-validator")} rejects a string skill path, a literal env value, a missing token and an unknown field`, () => {
     const strPath = mutated("hermes", (r) => writeFileSync(join(r, "__init__.py"), readFileSync(join(r, "__init__.py"), "utf8")
@@ -194,7 +224,7 @@ describe("the Antigravity native root", () => {
     expect(deny.reason).toContain("outside the active worktree");
     expect(JSON.parse(runAdapter(adapter, { toolCall: { name: "write_file", args: { Path: inside } }, workspacePaths: [worktree] }))).toEqual({ decision: "allow" });
     expect(JSON.parse(runAdapter(adapter, { toolCall: { name: "view_file", args: { Path: outside } }, workspacePaths: [worktree] }))).toEqual({ decision: "allow" });
-  });
+  }, ADAPTER_TEST_MS);
 
   test(`${tag("antigravity-validator")} rejects a schema-external field, a variable in command, an absolute hook command and a commands directory`, () => {
     expect(errorsOf("antigravity", mutated("antigravity", (r) => editJson(join(r, "plugin.json"), (v) => { v["hooks"] = "./hooks.json"; })))).toContain("closed v1 schema");
@@ -279,7 +309,7 @@ describe("the native Codex root", () => {
     expect(String(specific["permissionDecisionReason"])).toContain("afw:hook:deny-outside-worktree");
     expect(runAdapter(adapter, { hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: { command: patch("inside.txt") }, cwd: worktree })).toBe("");
     expect(runAdapter(adapter, { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git status" }, cwd: worktree })).toBe("");
-  });
+  }, ADAPTER_TEST_MS);
 
   test(`${tag("codex-native")} the validator rejects a competing manifest, a missing env forward and a non-node hook command`, () => {
     expect(errorsOf("codex", mutated("codex", (r) => writeFileSync(join(r, "plugin.json"), "{}\n")))).toContain("compete");
@@ -303,7 +333,7 @@ describe("the portable root's Copilot CLI and Cursor pieces", () => {
     expect(deny.permissionDecision).toBe("deny");
     expect(deny.permissionDecisionReason).toContain("outside the active worktree");
     expect(runAdapter(join(root, COPILOT_HOOK_ADAPTER), { toolName: "create", toolArgs: JSON.stringify({ path: inside, file_text: "x" }), cwd: worktree })).toBe("");
-  });
+  }, ADAPTER_TEST_MS);
 
   test(`${tag("cursor-portable-install")} the Cursor manifest names its own hook file and the adapter always answers a permission`, () => {
     const root = realRootOf("portable");
@@ -314,7 +344,7 @@ describe("the portable root's Copilot CLI and Cursor pieces", () => {
     const deny = JSON.parse(runAdapter(join(root, CURSOR_HOOK_ADAPTER), { tool_name: "Write", tool_input: { file_path: outside }, workspace_roots: [worktree] }));
     expect(deny.permission).toBe("deny");
     expect(JSON.parse(runAdapter(join(root, CURSOR_HOOK_ADAPTER), { tool_name: "Write", tool_input: { file_path: inside }, workspace_roots: [worktree] }))).toEqual({ permission: "allow" });
-  });
+  }, ADAPTER_TEST_MS);
 
   test(`${tag("portable")} the portable validator rejects a Cursor hook on the Claude hook file and a broken Copilot hook file`, () => {
     expect(errorsOf("portable", mutated("portable", (r) => editJson(join(r, CURSOR_MANIFEST), (v) => { v["hooks"] = "./hooks/hooks.json"; })))).toContain("Cursor's own hook file");

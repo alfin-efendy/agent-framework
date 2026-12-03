@@ -5,7 +5,7 @@
 // nothing touches the committed tree or the operator's harness homes, and no real
 // harness binary is ever reachable from a double's PATH.
 
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -146,10 +146,13 @@ export function scratchEnvFor(harness: HarnessKind, home: string, fakeDir: strin
 /** The named prerequisite a Python-executing test reports when no Python 3 interpreter exists. */
 export const PYTHON3_PREREQUISITE = "tool.python3";
 
+/** The own timeout of each `--version` probe `python3Prerequisite` runs (two candidates at most). */
+export const PYTHON_PROBE_MS = 20_000;
+
 /** The Python 3 interpreter on this machine, or the named prerequisite it lacks. */
 export function python3Prerequisite(env: NodeJS.ProcessEnv | Record<string, string> = process.env): { readonly status: "ready"; readonly command: string } | { readonly status: "unsupported"; readonly prerequisite: typeof PYTHON3_PREREQUISITE } {
   for (const candidate of process.platform === "win32" ? ["python", "python3"] : ["python3", "python"]) {
-    const probe = spawnSync(candidate, ["--version"], { encoding: "utf8", timeout: 20_000, env });
+    const probe = spawnSync(candidate, ["--version"], { encoding: "utf8", timeout: PYTHON_PROBE_MS, env });
     if (probe.status === 0 && /Python 3\./.test(`${probe.stdout ?? ""}${probe.stderr ?? ""}`)) return { status: "ready", command: candidate };
   }
   return { status: "unsupported", prerequisite: PYTHON3_PREREQUISITE };
@@ -158,7 +161,8 @@ export function python3Prerequisite(env: NodeJS.ProcessEnv | Record<string, stri
 /**
  * Register a test that executes Python 3. Without an interpreter the test is
  * reported `unsupported (tool.python3)` — a skipped test, never a failure and never
- * a pass (a skipped test counts toward no inventory item).
+ * a pass (a skipped test counts toward no inventory item). `timeout` is the test's
+ * budget; it must exceed the own timeout of every interpreter the body spawns.
  */
 export function pythonTest(name: string, body: (python: string) => void | Promise<void>, timeout?: number): void {
   const python = python3Prerequisite();
@@ -171,14 +175,38 @@ export function pythonTest(name: string, body: (python: string) => void | Promis
   test(name, () => body(python.command), timeout);
 }
 
+/**
+ * Why a synchronously spawned child did not finish cleanly, or undefined when it exited
+ * 0. A child stopped by its OWN timeout is named as such, so a slow child reads as a
+ * timeout and never as its truncated output failing to parse. (A test's budget must
+ * exceed the own timeout of the children it spawns: the runner stops a synchronous
+ * child when the budget runs out first, and its output is then cut short.)
+ */
+export function childFailure(label: string, result: SpawnSyncReturns<string>, timeoutMs: number): string | undefined {
+  if (result.error === undefined && result.status === 0) return undefined;
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+    return `${label} did not finish within its own ${timeoutMs} ms timeout`;
+  }
+  if (result.signal) return `${label} was stopped by ${result.signal} before it finished`;
+  if (result.error) return `${label} could not run: ${result.error.message}`;
+  return `${label} exited ${String(result.status)}: ${result.stderr}`;
+}
+
+/**
+ * The own timeout of one generated hook adapter run. A test that runs N adapters gets a
+ * budget above N times this (`ADAPTER_TEST_MS` in the emitter tests).
+ */
+export const ADAPTER_CHILD_MS = 10_000;
+
 /** Run a generated subprocess hook adapter on one event; returns its stdout. */
 export function runAdapter(adapter: string, event: unknown, env: Record<string, string> = {}): string {
   const result = spawnSync("node", [adapter], {
     input: JSON.stringify(event),
     encoding: "utf8",
     env: { ...process.env, AFW_WORKTREE_ROOT: "", AFW_WORKTREE: "", CLAUDE_PROJECT_DIR: "", ...env },
-    timeout: 20_000,
+    timeout: ADAPTER_CHILD_MS,
   });
-  if (result.status !== 0) throw new Error(`adapter exited ${String(result.status)}: ${result.stderr}`);
+  const failure = childFailure("the hook adapter", result, ADAPTER_CHILD_MS);
+  if (failure) throw new Error(failure);
   return result.stdout;
 }

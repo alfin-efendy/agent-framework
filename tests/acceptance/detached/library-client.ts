@@ -29,6 +29,7 @@ import { readDaemonAddress } from "../../../scripts/daemon-address.ts";
 import { inheritedPrivateControl, type PrivateControl, type PrivateControlInput } from "../../../scripts/private-control.ts";
 import { SERVICE_DRIVER } from "./artifact.ts";
 import { probeNegatives, type Dial } from "./ipc-probe.ts";
+import { exitFlushed } from "./process.ts";
 
 /** The workflow every proof run executes: one agent call the recording driver holds open. */
 export const HELD_SCRIPT = "async function run(){ return await agent('detached-client proof: hold this call'); }";
@@ -116,12 +117,18 @@ async function start(): Promise<void> {
   throw new Error(`unknown library client role ${JSON.stringify(role)}`);
 }
 
-if (import.meta.main) {
+/**
+ * Run one library role as a process. Its observations are read once it ended, so it
+ * exits only once its output is flushed (`exitFlushed`).
+ */
+export function main(): void {
   start().then(
-    () => process.exit(0),
+    () => exitFlushed(0),
     (error: unknown) => {
       process.stderr.write(`library client failed: ${error instanceof Error ? error.message : String(error)}\n`);
-      process.exit(1);
+      exitFlushed(1);
     },
   );
 }
+
+if (import.meta.main) main();

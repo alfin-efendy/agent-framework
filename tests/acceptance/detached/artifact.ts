@@ -459,6 +459,8 @@ export function verifyDetachedArtifact(
   }
 
   if (!Array.isArray(a.negatives)) return "the negative controls are missing";
+  // A malformed record is its own reason, never read as a control that was not denied.
+  if (a.negatives.some((n) => !isRecord(n) || typeof n.denied !== "boolean")) return "a negative control record is malformed";
   const notDenied = a.negatives.find((n) => !isRecord(n) || n.denied !== true);
   if (notDenied) return `a negative control was not denied: ${notDenied.control} on ${notDenied.route} ${notDenied.op}`;
   for (const required of requiredNegatives(a.creator)) {
@@ -470,6 +472,8 @@ export function verifyDetachedArtifact(
   }
 
   if (!Array.isArray(a.testDrivers)) return "the test-driver refusals are missing";
+  // A malformed record is its own reason, never read as a driver that was not refused.
+  if (a.testDrivers.some((t) => !isRecord(t) || typeof t.denied !== "boolean")) return "a test-driver refusal record is malformed";
   for (const required of requiredTestDriverRefusals(a.creator)) {
     const match = a.testDrivers.filter((t) => t.selection === required.selection && t.route === required.route);
     if (match.length !== 1) return `the client-selected driver ${required.selection} was not tried exactly once`;
@@ -509,6 +513,9 @@ export function verifyDetachedArtifact(
       typeof b.filesScanned !== "number" || b.filesScanned < 1) {
     return "the bearer scan did not cover the proof's process streams and run state";
   }
+  // Only a scan that found bearer material is a bearer finding: a missing or malformed
+  // count is its own reason.
+  if (!Number.isSafeInteger(b.findings) || b.findings < 0) return "the bearer scan's finding count is missing or malformed";
   if (b.findings !== 0) return "bearer material appeared in a process stream, a log or run state";
   return undefined;
 }

@@ -196,8 +196,12 @@ export class ProofSession {
   async startService(): Promise<TrackedChild> {
     const service = spawnPlain(this.pool, "service", [this.bun, "--no-env-file", this.entries.daemon], { cwd: this.root, env: this.env });
     const addressFile = path.join(this.root, "control", "daemon.addr");
-    this.address = await poll(() => {
-      if (!service.alive) throw new Error(`the isolated service exited: ${service.stderr.trim().slice(0, 400)}`);
+    this.address = await poll(async () => {
+      if (!service.alive) {
+        // Report its stderr only once drained (its last lines may still be in the pipe at exit).
+        await service.waitExit(STEP_MS).catch(() => undefined);
+        throw new Error(`the isolated service exited: ${service.stderr.trim().slice(0, 400)}`);
+      }
       try { return readFileSync(addressFile, "utf8").trim() || undefined; } catch { return undefined; }
     }, STEP_MS, "the isolated service's published address");
     this.mounted = JSON.parse(readFileSync(path.join(this.root, OPERATOR_DIR, MOUNTED_FAMILY_FILE), "utf8")) as MountedFamilyReport;
@@ -299,7 +303,7 @@ export class ProofSession {
 }
 
 /** The complete JSON lines a library process printed so far (a partial last line is not yet an observation). */
-function observations(child: TrackedChild): Array<Record<string, unknown>> {
+export function observations(child: Pick<TrackedChild, "stdout">): Array<Record<string, unknown>> {
   const lines = child.stdout.split("\n");
   lines.pop();
   const out: Array<Record<string, unknown>> = [];
@@ -418,7 +422,9 @@ export async function libraryCreator(s: ProofSession): Promise<CreatorOutcome> {
       const probe = s.library(`library-refuse-${selection}`, ["refuse", selection], { hostProof: s.hostProof });
       await probe.waitExit(STEP_MS);
       const line = observations(probe).find((o) => o.kind === "refusal" && o.selection === selection);
-      return { denied: line?.denied === true, code: typeof line?.code === "string" ? line.code : "" };
+      // A missing observation is its own failure, never recorded as an accepted test driver.
+      if (!line || typeof line.denied !== "boolean") throw new Error(`the library refusal probe's observation for ${selection} is missing`);
+      return { denied: line.denied, code: typeof line.code === "string" ? line.code : "" };
     });
   }
   const creator = s.library("library-creator", ["creator"], { hostProof: s.hostProof });
@@ -533,13 +539,41 @@ export async function stageSecondClient(s: ProofSession, pair: RunHandoff): Prom
   return { child, acknowledgedRunId: pair.runId };
 }
 
+/** The second client's own bearer scan of the processes it launched (its `streams` observation). */
+export interface SecondClientStreams {
+  readonly processes: number;
+  readonly streams: number;
+  readonly findings: number;
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * The second client's `streams` observation: the bearer scan of the processes it
+ * launched (two captured streams each), printed as its LAST line. A missing, repeated or
+ * malformed observation is its own failure. It never stands in for a scan result, and
+ * is never counted as a bearer finding: only a scan that found bearer material reports one.
+ */
+export function secondClientStreams(lines: ReadonlyArray<Record<string, unknown>>): SecondClientStreams {
+  const reported = lines.filter((o) => o.kind === "streams");
+  if (reported.length === 0) throw new Error("the second client's stream observation is missing");
+  if (reported.length > 1) throw new Error("the second client's stream observation is repeated");
+  const { processes, streams, findings } = reported[0]!;
+  if (!isCount(processes) || !isCount(streams) || !isCount(findings) || streams !== 2 * processes || findings > streams) {
+    throw new Error("the second client's stream observation is malformed");
+  }
+  return { processes, streams, findings };
+}
+
 /**
  * Release the staged second client (only after the creator was observed dead) and record
  * what it observed through the creator's surface, milestone by milestone.
  */
 export async function runSecondClient(
   s: ProofSession, staged: StagedSecondClient, tools: { second?: string[]; launch?: unknown },
-): Promise<{ readonly secondClient: SecondClient; readonly streams: number; readonly findings: number }> {
+): Promise<{ readonly secondClient: SecondClient; readonly scanned: SecondClientStreams }> {
   const second = staged.child;
   const runId = staged.acknowledgedRunId;
   second.process.stdin?.write("go\n");
@@ -552,6 +586,7 @@ export async function runSecondClient(
     await second.waitFor(() => seen(kind), STEP_MS, `the second client's ${kind}`);
     s.mark(milestone);
   }
+  // Its output is complete only once it ended AND its streams were drained (`waitExit`).
   const exit = await second.waitExit(STEP_MS);
   if (exit.code !== 0) throw new Error(`the second client failed: ${second.stderr.trim().slice(0, 300)}`);
   const lines = observations(second);
@@ -560,9 +595,12 @@ export async function runSecondClient(
   if (order.some(([kind], i) => i > 0 && firstIndex(kind) < firstIndex(order[i - 1]![0]))) throw new Error("the second client ran out of order");
   const first = (kind: string) => lines.find((o) => o.kind === kind) ?? {};
   const toolsLine = first("tools");
+  if (s.creator === "mcp" && (!Array.isArray(toolsLine.tools) || toolsLine.launch === undefined)) {
+    throw new Error("the second client's tool-list observation is missing");
+  }
   if (Array.isArray(toolsLine.tools)) tools.second = (toolsLine.tools as unknown[]).map(String);
   if (toolsLine.launch !== undefined) tools.launch = toolsLine.launch;
-  const streams = first("streams");
+  const scanned = secondClientStreams(lines);
   const status = first("status");
   const progress = lines.filter((o) => o.kind === "progress" && o.runId === runId);
   const states = (o: Record<string, unknown>) => (Array.isArray(o.states) ? o.states.map(String) : []);
@@ -570,21 +608,34 @@ export async function runSecondClient(
     secondClient: {
       surface: s.creator,
       acknowledgedRunId: staged.acknowledgedRunId,
-      processes: 1 + (typeof streams.processes === "number" ? streams.processes : 0),
+      processes: 1 + scanned.processes,
       status: { runId: String(status.runId ?? ""), runningTasks: states(status).filter((x) => x === "running").length },
       progress: { notifications: progress.length, runId: progress.length > 0 ? runId : "",
         runningObserved: progress.some((o) => states(o).includes("running")) },
       stop: { stopped: first("stop").stopped === true },
       terminal: { viaWait: String(first("result-wait").status ?? ""), viaRead: String(first("result-read").status ?? "") },
     },
-    streams: typeof streams.streams === "number" ? streams.streams : 0,
-    findings: typeof streams.findings === "number" ? streams.findings : 1,
+    scanned,
   };
 }
 
 // ---- the bearer scan -------------------------------------------------------------------
 
-function scanFiles(dir: string, secrets: readonly string[]): { files: number; findings: number } {
+/**
+ * THE bearer tally of a leg: every stream the proof captured, the second client's own
+ * scan of the processes it launched, and the file scan of the isolated run state. A
+ * finding is counted only where a scan found bearer material.
+ */
+export function bearerTally(
+  streams: readonly string[], secrets: readonly string[], second: SecondClientStreams,
+  files: { readonly files: number; readonly findings: number },
+): DetachedProofArtifact["bearers"] {
+  const streamFindings = streams.filter((text) => secrets.some((secret) => text.includes(secret))).length;
+  return { streamsScanned: streams.length + second.streams, filesScanned: files.files, findings: streamFindings + second.findings + files.findings };
+}
+
+/** Every file of a state tree (up to 16 MiB each), and how many carry any of the secrets. */
+export function scanFiles(dir: string, secrets: readonly string[]): { files: number; findings: number } {
   let files = 0;
   let findings = 0;
   const walk = (p: string) => {
@@ -651,17 +702,15 @@ export async function runDetachedProof(creator: DetachedCreator, ctx: DetachedPr
     s.checkAbort();
 
     // 4b. Release the second client: it drives the creator's surface with only the pair it holds.
-    const { secondClient, streams: secondStreams, findings: secondFindings } = await runSecondClient(s, staged, tools);
+    const { secondClient, scanned } = await runSecondClient(s, staged, tools);
     const held = s.events().find((e) => e.event === "dispatch" && e.runId === proof.runId);
     const cancelledByStop = held !== undefined &&
       s.events().some((e) => e.event === "cancel" && e.opId === held.opId && e.held === true);
 
-    // The service's own streams are complete only once it has stopped.
+    // The service's own streams are complete only once it has stopped (and they drained).
     await service.kill();
-    const streams = s.pool.streams();
     const secrets = [...s.secrets];
-    const streamFindings = streams.filter((text) => secrets.some((secret) => text.includes(secret))).length + secondFindings;
-    const files = scanFiles(s.scratch, secrets);
+    const bearers = bearerTally(s.pool.streams(), secrets, scanned, scanFiles(s.scratch, secrets));
 
     if (creator === "mcp") {
       if (!tools.creator || !tools.second || tools.creator.join(",") !== tools.second.join(",")) {
@@ -696,7 +745,7 @@ export async function runDetachedProof(creator: DetachedCreator, ctx: DetachedPr
       secondClient,
       negatives: [...s.negatives],
       testDrivers: [...s.testDrivers],
-      bearers: { streamsScanned: streams.length + secondStreams, filesScanned: files.files, findings: streamFindings + files.findings },
+      bearers,
     };
     const text = JSON.stringify(artifact, null, 2) + "\n";
     if (secrets.some((secret) => text.includes(secret))) throw new Error("the artifact would carry bearer material");

@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { createOsLocalTransport, type OsLocalTransport } from "@afw/workflow";
 import { resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { main } from "../../../../packages/cli/src/cli.ts";
+import { exitFlushed } from "../process.ts";
 import { isolatedServiceOptions, serviceArgv } from "../service.ts";
 
 async function start(): Promise<void> {
@@ -45,6 +46,6 @@ async function start(): Promise<void> {
 if (import.meta.main) {
   start().catch((error: unknown) => {
     process.stderr.write(`regressed service failed: ${error instanceof Error ? error.message : String(error)}\n`);
-    process.exit(1);
+    exitFlushed(1);
   });
 }

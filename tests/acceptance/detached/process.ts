@@ -39,15 +39,30 @@ export function isolatedEnv(workRoot: string, extra: Readonly<Record<string, str
   return { ...env, HOME: home, USERPROFILE: home, TEMP: tmp, TMP: tmp, TMPDIR: tmp, AFW_WORK_ROOT: workRoot, ...extra };
 }
 
-/** One tracked child process with its captured output and private-pipe deliveries. */
+/**
+ * One tracked child process with its captured output and private-pipe deliveries.
+ *
+ * A child counts as ended only once its streams are drained. The OS reports the process
+ * gone (`exit`) separately from its stdio pipes reaching end of file (`close`), and the
+ * two can arrive in either order: on Windows, when this process's event loop did not run
+ * between a child's last write and its exit (a busy or descheduled reader under machine
+ * load), Bun dispatches `exit` BEFORE the output already waiting in the pipe. Reading
+ * the captured output on `exit` then misses the child's last lines. So `exited`,
+ * `waitExit`, `exitStatus` and the "ended before" check of `waitFor` all wait for
+ * `close`; only `alive` (is the OS process still running?) follows `exit`.
+ */
 export class TrackedChild {
   readonly label: string;
   readonly process: ChildProcess;
   /** Values the child delivered on its private pipe (bearer-bearing; in memory only, never logged). */
   readonly received: unknown[] = [];
+  /** Resolves once the process ended AND every one of its stdio streams was drained and closed. */
   readonly exited: Promise<ChildExit>;
   private out = "";
   private err = "";
+  /** The OS process ended (`exit`); its output may still be in flight. */
+  private ended: ChildExit | undefined;
+  /** The process ended and its streams were drained (`close`): the captured output is complete. */
   private exit: ChildExit | undefined;
   private readonly lineListeners = new Set<(line: string) => void>();
   private readonly changeListeners = new Set<() => void>();
@@ -77,11 +92,18 @@ export class TrackedChild {
       const done = (exit: ChildExit) => {
         if (settled) return;
         settled = true;
+        this.ended ??= exit;
         this.exit = exit;
         this.changed();
         resolve(exit);
       };
-      child.once("exit", (code, signal) => done({ code, signal }));
+      child.once("exit", (code, signal) => {
+        this.ended ??= { code, signal };
+        this.changed();
+      });
+      // `close` follows the end of the process and of every stdio stream; the exit status
+      // is the one the OS reported on `exit` (the same values `close` carries).
+      child.once("close", (code, signal) => done(this.ended ?? { code, signal }));
       child.once("error", () => done({ code: null, signal: "spawn-error" }));
     });
   }
@@ -95,9 +117,11 @@ export class TrackedChild {
   get stderr(): string {
     return this.err;
   }
+  /** Whether the OS process is still running (its output may be in flight after it ended). */
   get alive(): boolean {
-    return this.exit === undefined;
+    return this.ended === undefined;
   }
+  /** The exit status, once the process ended AND its output was drained (undefined until then). */
   get exitStatus(): ChildExit | undefined {
     return this.exit;
   }
@@ -122,7 +146,8 @@ export class TrackedChild {
           cleanup();
           resolve();
         } else if (this.exit !== undefined) {
-          // The process ended without satisfying the predicate; give one last look.
+          // The process ended and its output was drained without satisfying the predicate
+          // (never judged on `exit` alone: the last lines may still be in the pipe then).
           cleanup();
           if (predicate()) resolve();
           else reject(new Error(`${this.label} exited (${this.exit.code ?? this.exit.signal}) before ${what}`));
@@ -140,14 +165,16 @@ export class TrackedChild {
     });
   }
 
-  /** Wait for the process to end, failing after `timeoutMs`. */
+  /** Wait for the process to end with its output drained, failing after `timeoutMs`. */
   async waitExit(timeoutMs: number): Promise<ChildExit> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
         this.exited,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`${this.label}: did not exit within ${timeoutMs}ms`)), timeoutMs);
+          timer = setTimeout(() => reject(new Error(this.ended === undefined
+            ? `${this.label}: did not exit within ${timeoutMs}ms`
+            : `${this.label}: exited, but its output streams did not close within ${timeoutMs}ms`)), timeoutMs);
         }),
       ]);
     } finally {
@@ -157,7 +184,8 @@ export class TrackedChild {
 
   /**
    * Kill the process (SIGKILL; TerminateProcess on Windows) and wait until the OS
-   * reports it dead. Reports whether it was still alive when the kill was sent.
+   * reports it dead and its output is drained (so a scan after the kill sees every byte
+   * it wrote). Reports whether it was still alive when the kill was sent.
    */
   async kill(timeoutMs = 10_000): Promise<{ readonly wasAlive: boolean; readonly exit: ChildExit }> {
     const wasAlive = this.alive;
@@ -243,6 +271,30 @@ export function spawnPrivate(
   });
   if (input !== undefined) control.write(JSON.stringify(input) + "\n");
   return tracked;
+}
+
+/** The bound on `exitFlushed` waiting for a stream that can no longer complete a write. */
+const FLUSH_BOUND_MS = 5_000;
+
+/**
+ * End THIS process with `code` only after everything it already wrote to stdout and
+ * stderr was handed to the OS. A child entry of the proof prints its observations and
+ * then exits; `process.exit` does not wait for a write still pending, so the last
+ * observation could be dropped. A stream completes its writes in order, so an empty
+ * write's callback runs only once every earlier write on that stream completed. A stream
+ * whose reader is gone does not hold the exit: its callback receives the error, and the
+ * bound ends the process if a callback never comes (the bound is not the flush).
+ */
+export function exitFlushed(code: number): void {
+  process.exitCode = code;
+  const bound = setTimeout(() => process.exit(code), FLUSH_BOUND_MS);
+  const flushed = (stream: NodeJS.WriteStream) => new Promise<void>((resolve) => {
+    try { stream.write("", () => resolve()); } catch { resolve(); }
+  });
+  void Promise.all([flushed(process.stdout), flushed(process.stderr)]).then(() => {
+    clearTimeout(bound);
+    process.exit(code);
+  });
 }
 
 /** Sleep without holding the event loop open beyond the delay. */

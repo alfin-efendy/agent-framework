@@ -643,6 +643,15 @@ const CM_DISTINCT = cmRouting(["model-strong-1", "anthropic"], ["model-wide-1", 
 const CM_SAME = cmRouting(["model-strong-1", "anthropic"], ["model-fast-1", "anthropic"]);
 const CM_PRODUCER_UNROUTED = cmRouting(undefined, ["model-wide-1", "openai"]);
 const CM_ARGS = { task: "t" } as const;
+// Budgets of the two supervisor-composed tests below (five real supervisor runs each), at
+// least three times the slowest duration measured under load (several runs alone, several
+// beside a second full `bun test packages`, and a heavier pass beside it plus 16 CPU-bound
+// processes). The pair test: Windows 948 / 689 / 819 ms alone, 717 / 637 / 633 ms under
+// load, 2 008 / 2 383 / 1 727 ms heavy; WSL2 ext4 565 / 548 / 531, 596 / 642 / 736 and
+// 1 198 / 1 115 / 1 356 ms. The concrete-resolver test: Windows 541 / 425 / 432 ms alone,
+// 503 / 410 / 397 ms under load, 980 / 1 163 / 956 ms heavy; WSL2 ext4 372 / 370 / 342,
+// 382 / 421 / 453 and 907 / 819 / 876 ms; the integrated review saw 2 749 ms once in WSL2.
+const CM_SUPERVISOR_TEST_MS = 15_000;
 
 describe("cross-model-validate", () => {
   test("Supervisor resolves the pair and overwrites reply claims with transport observations", async () => {
@@ -672,7 +681,7 @@ describe("cross-model-validate", () => {
       if (reason) expect(result.value).toMatchObject({ reason });
       expect(driver.dispatchCount()).toBe(dispatches);
     }
-  });
+  }, CM_SUPERVISOR_TEST_MS);
 
   // Supervisor-composed: it exercises the `SupervisorOptions.modelFamilyResolver` option (landed with W6-WIRE).
   test("through the real supervisor with the concrete resolver: the runtime's real stamps (incl. __observedModel) drive the decision", async () => {
@@ -702,7 +711,7 @@ describe("cross-model-validate", () => {
       expect(result.value).toMatchObject(expected);
       expect(driver.dispatchCount()).toBe(dispatches);
     }
-  });
+  }, CM_SUPERVISOR_TEST_MS);
 
   test("unstamped replies cannot approve cross-model validation", async () => {
     const { value, calls } = await runPattern("cross-model-validate", CM_ARGS,

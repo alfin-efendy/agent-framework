@@ -11,6 +11,7 @@ import { createOsLocalTransport, readOnlyGrant, RealGitRunner, RunRegistry } fro
 import { bootstrapEnv } from "../../../../scripts/env-bootstrap.ts";
 import { readDaemonAddress } from "../../../../scripts/daemon-address.ts";
 import { inheritedPrivateControl, type PrivateControlInput } from "../../../../scripts/private-control.ts";
+import { exitFlushed } from "../process.ts";
 
 async function start(): Promise<number> {
   const env = bootstrapEnv();
@@ -39,4 +40,5 @@ async function start(): Promise<number> {
   finally { await transport.close(); }
 }
 
-if (import.meta.main) process.exit(await start());
+// The negative controls read its refusal code from stderr once it ended: flush, then exit.
+if (import.meta.main) exitFlushed(await start());

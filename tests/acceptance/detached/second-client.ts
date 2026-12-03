@@ -30,7 +30,7 @@ import { inheritedPrivateControl } from "../../../scripts/private-control.ts";
 import { INSTALLED_MCP, parseMcpLaunch } from "./artifact.ts";
 import { once, refusalCode, taskStates, type Dial } from "./ipc-probe.ts";
 import { McpStdioClient } from "./mcp-client.ts";
-import { ChildPool, isolatedEnv, spawnPrivate, type TrackedChild } from "./process.ts";
+import { ChildPool, exitFlushed, isolatedEnv, spawnPrivate, type TrackedChild } from "./process.ts";
 
 const STEP_MS = 30_000;
 const PROGRESS_TOKEN = "afw-detached-second-client";
@@ -184,12 +184,18 @@ async function start(): Promise<void> {
   throw new Error(`unknown second-client surface ${JSON.stringify(surface)}`);
 }
 
-if (import.meta.main) {
+/**
+ * Run the second client as a process. Its LAST observation (`streams`) is printed right
+ * before it ends, so it exits only once its output is flushed (`exitFlushed`).
+ */
+export function main(): void {
   start().then(
-    () => process.exit(0),
+    () => exitFlushed(0),
     (error: unknown) => {
       process.stderr.write(`second client failed: ${error instanceof Error ? error.message : String(error)}\n`);
-      process.exit(1);
+      exitFlushed(1);
     },
   );
 }
+
+if (import.meta.main) main();

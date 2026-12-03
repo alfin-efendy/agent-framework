@@ -64,6 +64,29 @@ const NO_PINS: Phase1Pins = {
 } as Phase1Pins;
 const pinned = (version: string): Phase1Pins => ({ ...NO_PINS, harnesses: { ...NO_PINS.harnesses, codex: version } }) as Phase1Pins;
 
+// Budgets of the tests that spawn the Codex double. Each is at least three times the
+// slowest duration measured under load (several runs alone, several beside a second full
+// `bun test packages`, and a heavier pass beside it plus 16 CPU-bound processes) AND above
+// the own timeout of every child the test starts: 30 s for the `--version` probe, 120 s
+// for each install step, 60 s for each app-server request (the runner's own limits).
+//
+// Pinned but absent / mismatched / broken (four probes): Windows 428 / 327 / 311 ms alone,
+// 316 / 331 / 336 ms under load, 869 / 725 / 874 ms heavy; WSL2 ext4 65 / 67 / 65,
+// 72 / 71 / 72 and 224 / 288 / 251 ms; the integrated review saw 2 190 ms once under load.
+const PREREQUISITE_TEST_MS = 60_000;
+// The isolated version probe (one probe): Windows 98 / 72 / 72 ms alone, 74 / 71 / 86 ms
+// under load, 243 / 196 / 173 ms heavy; WSL2 ext4 14 / 15 / 14, 15 / 16 / 16 and
+// 44 / 44 / 45 ms; the review saw 2 318 ms once.
+const PROBE_TEST_MS = 45_000;
+// One runner chain: Windows 722 / 630 / 627 ms alone, 603 / 572 / 829 ms under load,
+// 1 668 / 1 207 / 1 276 ms heavy; WSL2 ext4 90 / 93 / 88, 96 / 100 / 105 and
+// 379 / 213 / 264 ms.
+const CHAIN_TEST_MS = 180_000;
+// Six runner chains: Windows 3 373 / 3 579 / 3 470 ms alone, 3 695 / 3 339 / 4 008 ms
+// under load, 9 619 / 8 893 / 11 769 ms heavy; WSL2 ext4 502 / 510 / 487, 547 / 525 / 570
+// and 1 795 / 1 687 / 1 870 ms; the review saw 3 193 ms.
+const SIX_CHAINS_TEST_MS = 180_000;
+
 const expectations: CodexPortableExpectations = { pluginId: "afw", skills: ["afw:proof"], mcpServers: ["afw"], probeTool: "proof_ping" };
 const goodObservations: CodexInstallObservations = {
   marketplaceAdded: true,
@@ -110,7 +133,7 @@ describe("no pinned Codex means no decision; the probe runs isolated", () => {
     const run = await runCodexPortableConformance({ repoRoot: temp.dir, revision: "c".repeat(40), pins: pinned("9.9.9"), workRoot, targetRoot: join(dir, "unused"), sourceEnv: fakeEnv(broken) });
     expect(run).toEqual(expect.objectContaining({ status: "broken", fact: "codex --version exited 2" }));
     expect(existsSync(join(codexPortableDir(workRoot, "c".repeat(40)), "decision.json"))).toBe(false);
-  });
+  }, PREREQUISITE_TEST_MS);
 
   test(`${tag("codex-portable-install")} the version probe already sees an explicit CODEX_HOME and redirected homes inside the scratch directory`, async () => {
     const fake = fresh("probe-bin");
@@ -120,7 +143,7 @@ describe("no pinned Codex means no decision; the probe runs isolated", () => {
     const calls = callsOf(log);
     expect(calls.map((c) => c.argv)).toEqual([["--version"]]);
     expect(isolationFaults(calls[0]!, scratch, fake, ["CODEX_HOME"])).toEqual([]);
-  });
+  }, PROBE_TEST_MS);
 });
 
 describe("the conformance result is derived from the recorded run", () => {
@@ -231,7 +254,7 @@ describe("the install-run witness rests on the runner's independent receipt", ()
     const calls = callsOf(log);
     expect(calls[0]!.argv).toEqual(["--version"]);
     for (const call of calls) expect({ argv: call.argv, faults: isolationFaults(call, runDir, fake, ["CODEX_HOME"]) }).toEqual({ argv: call.argv, faults: [] });
-  }, 60_000);
+  }, CHAIN_TEST_MS);
 
   test(`${tag("codex-portable-install")} freshly hashed synthetic observations with the EXACT committed expectations yield no witness`, () => {
     const workRoot = fresh("synthetic-wr");
@@ -302,5 +325,5 @@ describe("the install-run witness rests on the runner's independent receipt", ()
       writeFileSync(join(workRoot, "keys", "codex-install-runner.key"), "not-a-key\n", "utf8");
       expect(readerFor(workRoot)(digestOf(made))).toBeUndefined();
     }
-  }, 180_000);
+  }, SIX_CHAINS_TEST_MS);
 });

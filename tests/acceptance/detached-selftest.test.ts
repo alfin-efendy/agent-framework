@@ -19,13 +19,18 @@
 //      creator died, each fail the leg.
 //   5. A broken leg FAILS (never `unsupported`), its reason carries no physical path, and
 //      every process and scratch directory is cleaned up.
+//   6. A child's last observation is never lost to a busy reader or to an exit with a
+//      write still pending; a MISSING observation fails with its own reason — never as a
+//      bearer finding or an accepted test driver; and a real bearer leak still fails as one.
 //
 // Run with: bun test '--path-ignore-patterns=**/node_modules/**' ./tests/acceptance/detached-selftest.test.ts
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { evidenceDigest, gate3LegArtifactError, isGate3ArtifactPath } from "@afw/schemas";
 import { repoRoot, resolveWorkRoot } from "../../scripts/env-bootstrap.ts";
 import {
@@ -40,6 +45,7 @@ import {
 } from "./lib/phase1.ts";
 import {
   CHILD_CREATION_TOOL,
+  CLIENT_TEST_DRIVER,
   committedFromGit,
   committedMcpLaunch,
   DETACHED_MILESTONES,
@@ -60,17 +66,22 @@ import {
   mechanismOf,
 } from "./detached/index.ts";
 import {
+  bearerTally,
   cliCreator,
   cliNegatives,
   cliTestDriverRefusals,
   defaultEntries,
   libraryCreator,
+  observations,
   ProofSession,
   removeTree,
+  runSecondClient,
+  scanFiles,
+  secondClientStreams,
   stageSecondClient,
 } from "./detached/proof.ts";
 import { probeNegatives } from "./detached/ipc-probe.ts";
-import { poll } from "./detached/process.ts";
+import { ChildPool, isolatedEnv, poll, spawnPrivate } from "./detached/process.ts";
 
 const REPO = repoRoot();
 const REVISION = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO, encoding: "utf8" }).trim();
@@ -513,6 +524,230 @@ describe("a broken detached-client leg fails, never withholds, and cleans up", (
     const withheld = normalizeLeg({ name: "detached-client-cli", kind: "real", outcome: "unsupported", reason: "no daemon" });
     expect(withheld.outcome).toBe("fail");
   });
+});
+
+// Under machine load the CLI leg once failed as "bearer material appeared" with no bearer
+// anywhere: the second client's LAST line (its stream observation) was read on its `exit`,
+// before the pipe had been drained, and the missing observation was counted as a finding.
+describe("a child's last observation is never lost, and a missing one is never a bearer finding", () => {
+  const BEARER_REASON = "bearer material appeared in a process stream, a log or run state";
+  const KINDS = ["staged", "status", "progress", "stop", "result-wait", "result-read"] as const;
+  /** How long the busy reader stays blocked after the child's marker (it exits right after it). */
+  const EXIT_MARGIN_MS = 500;
+  /** The limit of each step the two short tests below wait for (a child's last line or its exit). */
+  const STEP_MS = 10_000;
+  // Their budgets are at least three times the slowest duration measured under load AND
+  // above the sum of the step limits each can wait, so a stuck child fails on its own step.
+  // The busy-reader test: Windows 1 089 / 1 093 / 1 088 ms alone, 1 086 / 1 102 / 1 094 ms
+  // beside a second `bun test packages`, 1 244 / 1 244 / 1 237 ms beside it plus 16
+  // CPU-bound processes; WSL2 ext4 1 044 / 1 043 / 1 042, 1 040 / 1 045 / 1 040 and
+  // 1 109 / 1 119 / 1 123 ms. Five steps and two exit margins.
+  const BUSY_READER_MS = 60_000;
+  // The flush test: Windows 157 / 165 / 145, 150 / 153 / 149 and 468 / 345 / 296 ms; WSL2
+  // 90 / 88 / 81, 84 / 87 / 83 and 184 / 154 / 227 ms. Two steps.
+  const FLUSH_MS = 30_000;
+  const moduleUrl = (relative: string) => pathToFileURL(path.join(REPO, ...relative.split("/"))).href;
+
+  /**
+   * A child shaped like the second client: its observations, its final `streams` line, a
+   * marker file, then `end` (its exit) at once. `prelude` runs before the observations.
+   */
+  function lastLineChild(dir: string, name: string, end: string, prelude = ""): { script: string; marker: string } {
+    const marker = path.join(dir, `${name}.ending`);
+    const script = path.join(dir, `${name}.ts`);
+    writeFileSync(script, [
+      'import { writeFileSync } from "node:fs";',
+      prelude,
+      'const say = (o: Record<string, unknown>) => process.stdout.write(JSON.stringify(o) + "\\n");',
+      `for (const kind of ${JSON.stringify(KINDS)}) say({ kind });`,
+      'say({ kind: "streams", processes: 4, streams: 8, findings: 0 });',
+      `writeFileSync(${JSON.stringify(marker)}, "");`,
+      end,
+    ].join("\n"));
+    return { script, marker };
+  }
+
+  /**
+   * Keep THIS event loop from running — a reader that is busy or descheduled under machine
+   * load — until the child wrote its last line, and past its exit (it exits right after the
+   * marker). Its output is then waiting in the pipe when the loop runs again, with its
+   * `exit` pending beside it; on Windows, Bun dispatches that `exit` first.
+   */
+  function busyUntilEnded(marker: string): void {
+    const deadline = Date.now() + STEP_MS;
+    while (!existsSync(marker)) {
+      if (Date.now() > deadline) throw new Error("the child never reached its last line");
+      Bun.sleepSync(5);
+    }
+    Bun.sleepSync(EXIT_MARGIN_MS);
+  }
+
+  test("a reader that was busy while a child wrote its last line and exited still reads that line", async () => {
+    const dir = mkdtempSync(path.join(WORK, "tmp", "rl-"));
+    const pool = new ChildPool();
+    try {
+      // Read once it ended, as the proof reads the second client's observations.
+      const a = lastLineChild(dir, "after-exit", "process.exit(0);");
+      const first = spawnPrivate(pool, "last-line-after-exit", [process.execPath, "--no-env-file", a.script], { cwd: dir, env: isolatedEnv(dir) });
+      busyUntilEnded(a.marker);
+      expect(await first.waitExit(STEP_MS)).toEqual({ code: 0, signal: null });
+      expect(observations(first).map((o) => o.kind)).toEqual([...KINDS, "streams"]);
+      // Wait for the last line, as the proof waits for each milestone: never "exited before" it.
+      const b = lastLineChild(dir, "wait-for", "process.exit(0);");
+      const second = spawnPrivate(pool, "last-line-wait-for", [process.execPath, "--no-env-file", b.script], { cwd: dir, env: isolatedEnv(dir) });
+      busyUntilEnded(b.marker);
+      await second.waitFor(() => observations(second).some((o) => o.kind === "streams"), STEP_MS, "the last line");
+      expect(await second.waitExit(STEP_MS)).toEqual({ code: 0, signal: null });
+      expect(observations(second).map((o) => o.kind)).toEqual([...KINDS, "streams"]);
+    } finally {
+      await pool.killAll();
+      expect(removeTree(dir)).toBe(true);
+    }
+  }, BUSY_READER_MS);
+
+  test("a child entry exits only once its last observation was flushed", async () => {
+    // A stdout whose writes complete asynchronously and in order: each chunk is written
+    // (and its callback run) on a later turn, so a write can still be pending at the exit.
+    const asyncStdout = [
+      "const realWrite = process.stdout.write.bind(process.stdout) as (chunk: string, done?: () => void) => boolean;",
+      "const queue: Array<[string, (() => void) | undefined]> = [];",
+      "process.stdout.write = ((chunk: unknown, a?: unknown, b?: unknown) => {",
+      '  const done = (typeof a === "function" ? a : typeof b === "function" ? b : undefined) as (() => void) | undefined;',
+      "  if (queue.push([String(chunk), done]) === 1) setTimeout(() => { for (const [text, cb] of queue.splice(0)) realWrite(text, cb); }, 50);",
+      "  return true;",
+      "}) as typeof process.stdout.write;",
+    ].join("\n");
+    const dir = mkdtempSync(path.join(WORK, "tmp", "fl-"));
+    const pool = new ChildPool();
+    try {
+      const run = async (name: string, end: string, prelude: string): Promise<unknown[]> => {
+        const { script } = lastLineChild(dir, name, end, prelude);
+        const child = spawnPrivate(pool, name, [process.execPath, "--no-env-file", script], { cwd: dir, env: isolatedEnv(dir) });
+        expect(await child.waitExit(STEP_MS)).toEqual({ code: 0, signal: null });
+        return observations(child).map((o) => o.kind);
+      };
+      // The hazard is real with this stdout: `process.exit` straight after the writes drops them.
+      expect(await run("plain-exit", "process.exit(0);", asyncStdout)).toEqual([]);
+      // `exitFlushed` — how every child entry of the proof exits — ends only once they were written.
+      const flushed = `import { exitFlushed } from ${JSON.stringify(moduleUrl("tests/acceptance/detached/process.ts"))};\n${asyncStdout}`;
+      expect(await run("flushed-exit", "exitFlushed(0);", flushed)).toEqual([...KINDS, "streams"]);
+    } finally {
+      await pool.killAll();
+      expect(removeTree(dir)).toBe(true);
+    }
+  }, FLUSH_MS);
+
+  test("only a well-formed stream observation is a scan result; anything else fails with its own reason", () => {
+    const ok = { kind: "streams", processes: 4, streams: 8, findings: 0 };
+    const lines: Array<Record<string, unknown>> = KINDS.map((kind) => ({ kind }));
+    expect(secondClientStreams([...lines, ok])).toEqual({ processes: 4, streams: 8, findings: 0 });
+    expect(secondClientStreams([...lines, { ...ok, findings: 2 }])).toEqual({ processes: 4, streams: 8, findings: 2 });
+    const reason = (observed: Array<Record<string, unknown>>): string => {
+      try { secondClientStreams(observed); return ""; } catch (error) { return error instanceof Error ? error.message : String(error); }
+    };
+    const reasons = [reason(lines), reason([...lines, ok, ok])];
+    expect(reasons).toEqual(["the second client's stream observation is missing", "the second client's stream observation is repeated"]);
+    for (const bad of [{ findings: undefined }, { findings: "0" }, { findings: null }, { findings: 0.5 }, { findings: -1 },
+      { processes: "4" }, { streams: 7 }, { findings: 9 }]) {
+      const why = reason([...lines, { ...ok, ...bad }]);
+      expect(why).toBe("the second client's stream observation is malformed");
+      reasons.push(why);
+    }
+    expect(reasons.some((why) => why.includes("bearer"))).toBe(false);
+  });
+
+  test("THE verifier names a malformed record as such: never a bearer finding, an undenied control or an accepted driver", () => {
+    const base = real.get("cli");
+    if (!base) throw new Error("the real CLI leg did not produce an artifact");
+    const context = { revision: REVISION, leg: "detached-client-cli", routes: [] };
+    const reason = (mutate: (a: Record<string, any>) => void): string | undefined => {
+      const bad = structuredClone(base) as unknown as Record<string, any>;
+      mutate(bad);
+      return verifyDetachedArtifact(bad, context);
+    };
+    const MALFORMED_COUNT = "the bearer scan's finding count is missing or malformed";
+    expect(reason((a) => { delete a.bearers.findings; })).toBe(MALFORMED_COUNT);
+    expect(reason((a) => { a.bearers.findings = "0"; })).toBe(MALFORMED_COUNT);
+    expect(reason((a) => { a.bearers.findings = -1; })).toBe(MALFORMED_COUNT);
+    expect(reason((a) => { a.bearers.findings = 1; })).toBe(BEARER_REASON);
+    expect(reason((a) => { delete a.negatives[0].denied; })).toBe("a negative control record is malformed");
+    expect(reason((a) => { a.negatives[0] = null; })).toBe("a negative control record is malformed");
+    expect(reason((a) => { a.negatives[0].denied = false; })).toContain("a negative control was not denied");
+    expect(reason((a) => { delete a.testDrivers[0].denied; })).toBe("a test-driver refusal record is malformed");
+    expect(reason((a) => { a.testDrivers[0].denied = false; })).toContain("was not refused");
+  });
+
+  test("a missing stream observation fails with its own reason; a real leak still fails as bearer material", async () => {
+    const base = real.get("library");
+    if (!base) throw new Error("the real library leg did not produce an artifact");
+    const context = { revision: REVISION, leg: "detached-client-library", routes: [] };
+    // The regressed second client (`mutants/silent-second-client.ts`) drops ONLY its final
+    // stream observation; it drives the whole surface and exits cleanly.
+    const s = new ProofSession("library", { workRoot: EVIDENCE, repoRoot: REPO, revision: REVISION },
+      { ...defaultEntries(REPO), second: path.join(MUTANTS, "silent-second-client.ts") });
+    try {
+      await s.controlInit();
+      await s.startService();
+      const outcome = await libraryCreator(s);
+      await poll(() => s.heldDispatch(outcome.proof.runId), 30_000, "the held dispatch");
+      const staged = await stageSecondClient(s, outcome.proof);
+      await outcome.terminate();
+      const failure = await runSecondClient(s, staged, {})
+        .then(() => "", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      // The proof fails on it (the leg's reason is "the detached-client proof failed: <this>").
+      expect(failure).toBe("the second client's stream observation is missing");
+      expect(failure).not.toContain("bearer");
+      const kinds = observations(staged.child).map((o) => o.kind);
+      expect(kinds).toContain("result-read");
+      expect(kinds).not.toContain("streams");
+      expect(staged.child.exitStatus).toEqual({ code: 0, signal: null });
+
+      // The same session's real scan, with no leak: clean, and THE verifier accepts it.
+      const secrets = [...s.secrets];
+      const noLaunches = { processes: 0, streams: 0, findings: 0 };
+      const clean = bearerTally(s.pool.streams(), secrets, noLaunches, scanFiles(s.scratch, secrets));
+      expect(clean.findings).toBe(0);
+      expect(verifyDetachedArtifact({ ...structuredClone(base), bearers: clean }, context)).toBeUndefined();
+      // A leak the second client's own scan found in a process it launched is a finding.
+      const reported = bearerTally(s.pool.streams(), secrets, { processes: 4, streams: 8, findings: 1 }, scanFiles(s.scratch, secrets));
+      expect(verifyDetachedArtifact({ ...structuredClone(base), bearers: reported }, context)).toBe(BEARER_REASON);
+      // A REAL leak: a process prints the run capability it received on its private pipe.
+      const leaker = path.join(s.scratch, "leaker.ts");
+      writeFileSync(leaker, [
+        `import { inheritedPrivateControl } from ${JSON.stringify(moduleUrl("scripts/private-control.ts"))};`,
+        `import { exitFlushed } from ${JSON.stringify(moduleUrl("tests/acceptance/detached/process.ts"))};`,
+        "const input = await inheritedPrivateControl()!.input();",
+        "process.stdout.write(`leaked ${input.runCapability}\\n`);",
+        "exitFlushed(0);",
+      ].join("\n"));
+      const leak = spawnPrivate(s.pool, "leaker", [s.bun, "--no-env-file", leaker], { cwd: s.root, env: s.env },
+        { runId: outcome.proof.runId, runCapability: outcome.proof.runCapability });
+      expect(await leak.waitExit(30_000)).toEqual({ code: 0, signal: null });
+      const leaked = bearerTally(s.pool.streams(), secrets, noLaunches, scanFiles(s.scratch, secrets));
+      expect(leaked.findings).toBe(1);
+      expect(verifyDetachedArtifact({ ...structuredClone(base), bearers: leaked }, context)).toBe(BEARER_REASON);
+    } finally {
+      expect(await s.dispose()).toBe(true);
+    }
+  }, LEG_MS);
+
+  test("a missing refusal observation fails with its own reason, never as an accepted test driver", async () => {
+    // The regressed library client (`mutants/silent-library-client.ts`) drops ONLY its
+    // refusal observation; the service still refuses the selection.
+    const s = new ProofSession("library", { workRoot: EVIDENCE, repoRoot: REPO, revision: REVISION },
+      { ...defaultEntries(REPO), library: path.join(MUTANTS, "silent-library-client.ts") });
+    try {
+      await s.controlInit();
+      await s.startService();
+      const failure = await libraryCreator(s)
+        .then(() => "", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      expect(failure).toBe(`the library refusal probe's observation for ${CLIENT_TEST_DRIVER} is missing`);
+      // No "not refused" record stands in for the missing observation.
+      expect(s.testDrivers).toEqual([]);
+    } finally {
+      expect(await s.dispose()).toBe(true);
+    }
+  }, LEG_MS);
 });
 
 // LAST, and the only place this suite touches a GATE-3 evidence context: THE GATE-3
