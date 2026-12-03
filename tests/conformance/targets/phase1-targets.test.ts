@@ -27,7 +27,7 @@ import { FakeDriver } from "../../../packages/workflow/src/drivers/fake.ts";
 import { RecordingGitRunner } from "../../../packages/workflow/test/support/git-runner.ts";
 import { Cli } from "@afw/cli";
 import { workspaceWriteGrant } from "@afw/workflow";
-import { PLUGIN_SOURCE_DIR, TARGETS_DIR, connectStdioServer, suiteDir, type LaunchDeclaration } from "./helpers.ts";
+import { MCP_REQUEST_MS, PLUGIN_SOURCE_DIR, TARGETS_DIR, connectStdioServer, suiteDir, type LaunchDeclaration } from "./helpers.ts";
 import { childFailure, pythonTest } from "../../../packages/build/test/phase1-helpers.ts";
 
 const tag = (...items: InventoryItemName[]) => items.map((i) => inventoryTag(i)).join(" ");
@@ -42,10 +42,12 @@ const PING_SHA = createHash("sha256").update(PING).digest("hex");
 // the own timeout of every child the test starts, so a slow child fails as a timeout of
 // that child and never as output cut short by the runner.
 //
-// The public build check (it runs the Bun bundler as a child, which has no timeout of its
-// own): Windows 489 / 450 / 519, 508 / 480 / 512 and 688 / 779 / 848 ms; WSL2 219 / 188 /
-// 189, 222 / 219 / 219 and 708 / 743 / 576 ms.
-const BUILD_CHECK_TEST_MS = 30_000;
+// The public build check (it runs the Bun bundler as a child), on drift-free roots:
+// Windows 588 / 587 / 511, 534 / 610 / 596 and 1 917 / 1 695 / 2 540 ms; WSL2 187 / 135 /
+// 166, 131 / 154 / 164 and 529 / 609 / 372 ms.
+// Above the bundler's own 30 s bound (packages/build/src/source.ts), so a stuck bundler
+// fails on that bound, naming itself, first.
+const BUILD_CHECK_TEST_MS = 60_000;
 // One committed adapter run (each test runs two): the four adapter tests took Windows
 // 111 / 111 / 118, 114 / 123 / 118, 112 / 114 / 121 and 114 / 116 / 112 ms alone; 122 / 109 /
 // 117, 114 / 110 / 114, 120 / 107 / 113 and 117 / 108 / 107 ms under load; 260 / 272 / 309,
@@ -69,9 +71,11 @@ const PYTHON_TEST_MS = 30_000;
 // 343 / 336 / 339 and 317 / 362 / 347 ms alone; 482 / 476 / 556, 388 / 355 / 490,
 // 357 / 374 / 414, 393 / 378 / 393 and 350 / 408 / 410 ms under load; 2 076 / 1 645 /
 // 1 359, 826 / 987 / 1 247, 897 / 814 / 969, 2 694 / 1 278 / 1 028 and 1 804 / 1 331 /
-// 1 128 ms heavy. Above the MCP client's own 60 s request timeout (the budget was 60 s,
-// equal to it), so a stuck server fails on the client's timeout first.
+// 1 128 ms heavy. Each launch makes three requests (launch-and-handshake, the listing,
+// the call), each given `MCP_REQUEST_MS`: the budget is above all three, so a stuck
+// server fails on the client's own request timeout first.
 const MCP_TEST_MS = 90_000;
+const REQUEST = { timeout: MCP_REQUEST_MS };
 
 /** Run a committed adapter on one event (the trusted-worktree variables cleared). */
 function runAdapter(adapter: string, event: unknown): string {
@@ -95,11 +99,11 @@ function pair(label: string): { worktree: string; inside: string; outside: strin
 
 /** Launch a committed declaration over a real stdio client and call proof_ping. */
 async function pingThrough(launch: LaunchDeclaration, catalogPath: string): Promise<void> {
-  const { client, close } = await connectStdioServer({ catalogPath, launch, clientInfo: { name: "afw-phase1-targets", version: "1.0.0" } });
+  const { client, close } = await connectStdioServer({ catalogPath, launch, clientInfo: { name: "afw-phase1-targets", version: "1.0.0" }, requestOptions: REQUEST });
   try {
-    const tools = (await client.listTools()).tools.map((t) => t.name);
+    const tools = (await client.listTools(undefined, REQUEST)).tools.map((t) => t.name);
     expect(tools).toContain("proof_ping");
-    const result = await client.callTool({ name: "proof_ping", arguments: {} });
+    const result = await client.callTool({ name: "proof_ping", arguments: {} }, undefined, REQUEST);
     const evidence = result.structuredContent as { kind: string; evidenceLevel: string; value: { token: string }; hashes: { value: string }[] };
     expect(result.isError ?? false).toBe(false);
     expect(evidence.kind).toBe("evidence");

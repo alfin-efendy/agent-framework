@@ -26,6 +26,19 @@ import { workspaceWriteGrant } from "@afw/workflow";
 import { PLUGIN_SOURCE_DIR, TARGETS_DIR, suiteDir } from "./helpers.ts";
 
 /**
+ * Both checks run the public build, which runs the Bun bundler as a child: the budget
+ * is above the bundler's own 30 s bound (packages/build/src/source.ts), so a stuck
+ * bundler fails on that bound, naming itself, before this budget runs out; and at least
+ * three times the slowest duration measured (three runs alone, three beside a second full
+ * `bun test packages`, three beside it plus 16 CPU-bound processes). Exit 0 on the
+ * committed roots: Windows 646 / 692 / 632, 569 / 719 / 744 and 2 316 / 2 331 / 2 320 ms;
+ * WSL2 353 / 196 / 211, 198 / 223 / 231 and 617 / 650 / 801 ms. The deliberate edit:
+ * Windows 367 / 369 / 290, 344 / 401 / 375 and 1 168 / 1 095 / 1 432 ms; WSL2 111 / 93 /
+ * 97, 95 / 104 / 118 and 262 / 314 / 234 ms.
+ */
+const DRIFT_TEST_MS = 60_000;
+
+/**
  * A public-surface CLI bound to a scratch work root. `afw build` only reads the
  * source/targets/temp paths; the scratch work root, fake driver and recording git
  * runner satisfy the shared control-channel constructor without touching the
@@ -62,7 +75,7 @@ describe("afw build --check is read-only and detects drift on the committed targ
     // Both committed targets are covered by the check.
     expect(result.out).toContain("opencode");
     expect(result.out).toContain("portable");
-  });
+  }, DRIFT_TEST_MS);
 
   test("exits non-zero after a deliberate source edit (the check truly detects drift)", async () => {
     // Edit a COPY of the source, never the real `plugins/afw`: a file copied
@@ -84,5 +97,5 @@ describe("afw build --check is read-only and detects drift on the committed targ
     // The drift receipt names the changed file under both targets.
     expect(result.err).toContain("changed");
     expect(result.err).toContain("skills/proof/SKILL.md");
-  });
+  }, DRIFT_TEST_MS);
 });

@@ -9,11 +9,20 @@
 // is proven, not just the authored one.
 
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { COMMITTED_TARGETS, childEnv, suiteDir } from "./helpers.ts";
+import { COMMITTED_TARGETS, childEnv, childStopped, suiteDir } from "./helpers.ts";
+
+/** The own timeout of one committed checker run. */
+const CHECKER_CHILD_MS = 10_000;
+// The budget of each test: at least three times the slowest duration measured (three runs
+// alone, three beside a second full `bun test packages`, three beside it plus 16 CPU-bound
+// processes, on Windows and on WSL2 ext4; six tests each) AND above the one checker run it
+// makes. Windows 62–92 ms alone, 61–103 ms under load, 160–293 ms heavy; WSL2 26–36,
+// 26–60 and 78–166 ms.
+const CHECKER_TEST_MS = CHECKER_CHILD_MS + 10_000;
 
 /** The `sha-256:<hex>` digest the checker records over the artifact's raw bytes. */
 function referenceDigest(artifactPath: string): string {
@@ -31,21 +40,20 @@ function countLines(text: string): number {
   return text.endsWith("\n") ? newlines : newlines + 1;
 }
 
-/** Run a committed checker; return { code, stdout }. A non-zero exit does not throw. */
+/**
+ * Run a committed checker; return { code, stdout }. A non-zero exit does not throw; a
+ * checker stopped by its own timeout (or a signal, or one that never started) throws
+ * naming that, before any of its output is read.
+ */
 function runChecker(checker: string, args: string[]): { code: number; stdout: string } {
-  try {
-    const stdout = execFileSync("node", [checker, ...args], {
-      encoding: "utf8",
-      env: childEnv({}),
-    });
-    return { code: 0, stdout };
-  } catch (err) {
-    const e = err as { status?: number; stdout?: Buffer | string };
-    return {
-      code: typeof e.status === "number" ? e.status : 1,
-      stdout: e.stdout ? e.stdout.toString() : "",
-    };
-  }
+  const result = spawnSync("node", [checker, ...args], {
+    encoding: "utf8",
+    env: childEnv({}),
+    timeout: CHECKER_CHILD_MS,
+  });
+  const stopped = childStopped("the committed checker", result, CHECKER_CHILD_MS);
+  if (stopped) throw new Error(stopped);
+  return { code: result.status ?? 1, stdout: result.stdout ?? "" };
 }
 
 for (const target of COMMITTED_TARGETS) {
@@ -67,7 +75,7 @@ for (const target of COMMITTED_TARGETS) {
       // The receipt digest is bound to the reference artifact itself: an
       // independent hash of PLAYBOOK.md must equal it (a constant digest fails).
       expect(receipt.digest).toBe(referenceDigest(artifact));
-    });
+    }, CHECKER_TEST_MS);
 
     test("rejects a wrong recorded count: the recomputed count is the only evidence (fail)", () => {
       const lines = countLines(readFileSync(artifact, "utf8"));
@@ -83,12 +91,12 @@ for (const target of COMMITTED_TARGETS) {
       // Even on a FAILED receipt the digest stays bound to the real artifact bytes,
       // so a wrong recorded count cannot smuggle in a different (constant) digest.
       expect(receipt.digest).toBe(referenceDigest(artifact));
-    });
+    }, CHECKER_TEST_MS);
 
     test("the committed checker's own self-test passes (known-good and known-bad)", () => {
       const { code, stdout } = runChecker(checker, ["--self-test"]);
       expect(code).toBe(0);
       expect(JSON.parse(stdout.trim()).ok).toBe(true);
-    });
+    }, CHECKER_TEST_MS);
   });
 }

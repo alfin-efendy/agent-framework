@@ -12,12 +12,21 @@
 // for real (an out-of-worktree write is denied, a read is allowed).
 
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { validate } from "@afw/schemas";
-import { COMMITTED_TARGETS, TARGETS_DIR, suiteDir } from "./helpers.ts";
+import { COMMITTED_TARGETS, TARGETS_DIR, childStopped, suiteDir } from "./helpers.ts";
+
+/** The own timeout of one committed node adapter run. */
+const ADAPTER_CHILD_MS = 10_000;
+// The hook test's budget: at least three times the slowest duration measured (three runs
+// alone, three beside a second full `bun test packages`, three beside it plus 16 CPU-bound
+// processes, on Windows and on WSL2 ext4) AND above the three adapter runs it makes.
+// Windows 243 / 231 / 191, 176 / 221 / 231 and 582 / 531 / 887 ms; WSL2 391 / 90 / 91,
+// 89 / 93 / 103 and 353 / 412 / 379 ms.
+const ADAPTER_TEST_MS = 3 * ADAPTER_CHILD_MS + 10_000;
 
 const PORTABLE = join(TARGETS_DIR, "portable", "afw");
 const OPENCODE = join(TARGETS_DIR, "opencode", "afw");
@@ -145,13 +154,12 @@ describe("the portable hook: one PreToolUse command over one shared implementati
     const adapter = join(PORTABLE, "hooks", "deny-outside-worktree.mjs");
     const { worktree, insideFile, outsideFile } = worktreeFixture();
     const run = (event: unknown): { code: number; decision: unknown } => {
-      try {
-        const stdout = execFileSync("node", [adapter], { input: JSON.stringify(event), encoding: "utf8" });
-        return { code: 0, decision: JSON.parse(stdout) };
-      } catch (err) {
-        const e = err as { status?: number; stdout?: string };
-        return { code: typeof e.status === "number" ? e.status : 1, decision: e.stdout ? JSON.parse(e.stdout) : null };
-      }
+      const result = spawnSync("node", [adapter], { input: JSON.stringify(event), encoding: "utf8", timeout: ADAPTER_CHILD_MS });
+      // An adapter stopped by its own timeout is named as such, before its output is parsed.
+      const stopped = childStopped("the committed node adapter", result, ADAPTER_CHILD_MS);
+      if (stopped) throw new Error(stopped);
+      if (result.status === 0) return { code: 0, decision: JSON.parse(result.stdout) };
+      return { code: result.status ?? 1, decision: result.stdout ? JSON.parse(result.stdout) : null };
     };
 
     // Out-of-worktree write: denied, exit 0, exactly one PreToolUse decision.
@@ -176,7 +184,7 @@ describe("the portable hook: one PreToolUse command over one shared implementati
       (allowWrite.decision as { hookSpecificOutput: { permissionDecision: string } }).hookSpecificOutput
         .permissionDecision,
     ).toBe("allow");
-  });
+  }, ADAPTER_TEST_MS);
 });
 
 describe("the portable target packages a runnable MCP server entry", () => {

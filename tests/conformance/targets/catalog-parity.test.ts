@@ -19,17 +19,39 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolveCatalog, serializeCatalog } from "@afw/build";
 import { assertOutcome, isErrorEnvelope, sha256 } from "@afw/mcp-kit";
 import { PROOF_PING_SENTINEL } from "@afw/server";
 import {
   COMMITTED_TARGETS,
+  MCP_REQUEST_MS,
   catalogPathOf,
+  childStopped,
   connectStdioServer,
   launchDeclarationOf,
 } from "./helpers.ts";
+
+/** The own timeout of the bundled resolver script run with node. */
+const RESOLVER_CHILD_MS = 10_000;
+const REQUEST = { timeout: MCP_REQUEST_MS };
+// Budgets: at least three times the slowest duration measured (three runs alone, three
+// beside a second full `bun test packages`, three beside it plus 16 CPU-bound processes,
+// on Windows and on WSL2 ext4) AND above every wait the test can incur in turn, so the
+// inner timeout fires first and names itself.
+// The parity test (portable, opencode): Windows 470 / 500 / 468 and 734 / 748 / 758 ms
+// alone, 436 / 603 / 774 and 665 / 845 / 1 207 ms under load, 1 331 / 1 385 / 2 192 and
+// 1 975 / 2 122 / 2 363 ms heavy; WSL2 446 / 323 / 352 and 389 / 354 / 375, 337 / 539 /
+// 417 and 387 / 552 / 499, 1 556 / 1 377 / 1 244 and 1 570 / 1 759 / 1 330 ms. Above the
+// resolver run and two requests (launch-and-handshake, one tool call).
+const PARITY_TEST_MS = RESOLVER_CHILD_MS + 2 * MCP_REQUEST_MS + 20_000;
+// The reachability test: Windows 436 / 450 / 435 and 435 / 449 / 425 ms alone, 346 / 509 /
+// 635 and 394 / 533 / 723 ms under load, 1 317 / 1 216 / 1 499 and 1 283 / 1 218 / 1 842 ms
+// heavy; WSL2 350 / 304 / 324 and 385 / 313 / 349, 338 / 449 / 378 and 337 / 528 / 396,
+// 1 434 / 1 368 / 1 256 and 1 360 / 1 431 / 1 378 ms. Above five requests
+// (launch-and-handshake, the listing, three calls).
+const REACH_TEST_MS = 5 * MCP_REQUEST_MS + 15_000;
 
 const open: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -60,7 +82,11 @@ describe("all four catalog readers return byte-identical data on the committed t
         const directBytes = readFileSync(catalogPath);
 
         // 2. Bundled script: run the emitted resolver with node; capture stdout bytes.
-        const scriptBytes = execFileSync("node", [`${target.root}/resolve-catalog.mjs`]);
+        const resolver = spawnSync("node", [`${target.root}/resolve-catalog.mjs`], { timeout: RESOLVER_CHILD_MS });
+        const stopped = childStopped("the bundled resolver script", resolver, RESOLVER_CHILD_MS);
+        if (stopped) throw new Error(stopped);
+        if (resolver.status !== 0) throw new Error(`the bundled resolver script exited ${String(resolver.status)}: ${String(resolver.stderr)}`);
+        const scriptBytes = resolver.stdout;
 
         // 1. Runtime reader: the production catalog reader the runtime consumes,
         // resolving the committed install root to a Catalog object (a no-op reader
@@ -75,9 +101,10 @@ describe("all four catalog readers return byte-identical data on the committed t
           catalogPath,
           launch: await launchDeclarationOf(target),
           clientInfo: { name: "afw-catalog-host", version: "1.0.0" },
+          requestOptions: REQUEST,
         });
         open.push(close);
-        const result = await client.callTool({ name: "proof_catalog", arguments: {} });
+        const result = await client.callTool({ name: "proof_catalog", arguments: {} }, undefined, REQUEST);
         const outcome = result.structuredContent;
         assertOutcome(outcome);
         const ev = outcome as unknown as CatalogEvidence;
@@ -97,7 +124,7 @@ describe("all four catalog readers return byte-identical data on the committed t
         expect(ev.value.digest).toBe(rawDigest);
         expect(ev.hashes[0]).toEqual({ algo: "sha-256", value: rawDigest });
       },
-      30_000,
+      PARITY_TEST_MS,
     );
   }
 
@@ -118,11 +145,12 @@ describe("the three proof tools are reachable over each committed stdio declarat
           catalogPath,
           launch: await launchDeclarationOf(target),
           clientInfo: { name: "afw-reach-host", version: "3.1.0" },
+          requestOptions: REQUEST,
         });
         open.push(close);
 
         // The declared tool surface is reachable (the three proof tools at least).
-        const { tools } = await client.listTools();
+        const { tools } = await client.listTools(undefined, REQUEST);
         const names = tools.map((t) => t.name);
         expect(names).toContain("proof_ping");
         expect(names).toContain("proof_fail");
@@ -134,7 +162,7 @@ describe("the three proof tools are reachable over each committed stdio declarat
         expect(record.header.client.name).toBe("afw-reach-host");
 
         // proof_ping: the evidence path (the sentinel and its SHA-256).
-        const ping = await client.callTool({ name: "proof_ping", arguments: {} });
+        const ping = await client.callTool({ name: "proof_ping", arguments: {} }, undefined, REQUEST);
         assertOutcome(ping.structuredContent);
         const pingEv = ping.structuredContent as unknown as {
           value: { token: string };
@@ -144,7 +172,7 @@ describe("the three proof tools are reachable over each committed stdio declarat
         expect(pingEv.hashes[0]?.value).toBe(sha256(PROOF_PING_SENTINEL).value);
 
         // proof_fail: the failure path and a non-empty remediation over the wire.
-        const fail = await client.callTool({ name: "proof_fail", arguments: {} });
+        const fail = await client.callTool({ name: "proof_fail", arguments: {} }, undefined, REQUEST);
         expect(fail.isError).toBe(true);
         assertOutcome(fail.structuredContent);
         const failure = fail.structuredContent as unknown as {
@@ -156,13 +184,13 @@ describe("the three proof tools are reachable over each committed stdio declarat
         expect(failure.error.remediation.trim().length).toBeGreaterThan(0);
 
         // proof_catalog: bound to the committed target's catalog bytes.
-        const cat = await client.callTool({ name: "proof_catalog", arguments: {} });
+        const cat = await client.callTool({ name: "proof_catalog", arguments: {} }, undefined, REQUEST);
         assertOutcome(cat.structuredContent);
         const catEv = cat.structuredContent as unknown as CatalogEvidence;
         const rawDigest = createHash("sha256").update(readFileSync(catalogPath)).digest("hex");
         expect(catEv.value.digest).toBe(rawDigest);
       },
-      30_000,
+      REACH_TEST_MS,
     );
   }
 });

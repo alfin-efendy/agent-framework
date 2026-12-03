@@ -11,6 +11,7 @@
 // contract, which fails closed when AFW_WORK_ROOT is unset); no test writes the
 // committed `targets/`, and no machine-specific path is baked in.
 
+import type { SpawnSyncReturns } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -107,15 +108,49 @@ export async function launchDeclarationOf(target: CommittedTarget): Promise<Laun
   return { command: command!, args, cwd: resolveCwd(target.root, server.cwd) };
 }
 
-/** The minimal MCP client surface this suite drives. */
+/** Options for one MCP request: how long the client waits for its answer. */
+export interface McpRequestOptions {
+  /** The wait before the client fails the request naming its timeout (the client's own default is 60 s). */
+  readonly timeout?: number;
+}
+
+/**
+ * The wait this suite gives one MCP request (the server launch and handshake, a tool
+ * listing or a tool call), well under the client's own 60 s default so a test's budget
+ * can sit above every wait it incurs. The slowest whole MCP test measured across the
+ * suite (launch, handshake and every request together) took 2 694 ms (WSL2 ext4 beside a
+ * second full run and 16 CPU-bound processes; Windows at most 2 484 ms, a cold first
+ * launch); one request's wait is over five times that.
+ */
+export const MCP_REQUEST_MS = 15_000;
+
+/** The minimal MCP client surface this suite drives (the request options are optional). */
 export interface McpClientLike {
-  connect(transport: unknown): Promise<void>;
-  listTools(): Promise<{ tools: { name: string }[] }>;
-  callTool(req: {
-    name: string;
-    arguments: Record<string, unknown>;
-  }): Promise<{ structuredContent: unknown; isError?: boolean }>;
+  connect(transport: unknown, options?: McpRequestOptions): Promise<void>;
+  listTools(params?: Record<string, unknown>, options?: McpRequestOptions): Promise<{ tools: { name: string }[] }>;
+  callTool(
+    req: {
+      name: string;
+      arguments: Record<string, unknown>;
+    },
+    resultSchema?: unknown,
+    options?: McpRequestOptions,
+  ): Promise<{ structuredContent: unknown; isError?: boolean }>;
   close(): Promise<void>;
+}
+
+/**
+ * Why a synchronously spawned child was stopped before it ended on its own — by its own
+ * timeout, by a signal, or because it never started — or undefined when it ran to an
+ * exit status (zero or not; the caller judges that). A child stopped by its own timeout
+ * is named as such, never parsed as the cut-short output it left.
+ */
+export function childStopped(label: string, result: SpawnSyncReturns<string | Buffer>, timeoutMs: number): string | undefined {
+  const error = result.error as NodeJS.ErrnoException | undefined;
+  if (error?.code === "ETIMEDOUT") return `${label} did not finish within its own ${timeoutMs} ms timeout`;
+  if (result.signal) return `${label} was stopped by ${result.signal} before it finished`;
+  if (error) return `${label} could not run: ${error.message}`;
+  return undefined;
 }
 
 interface McpClientModule {
@@ -170,6 +205,8 @@ export async function connectStdioServer(opts: {
   launch: LaunchDeclaration;
   /** The client name/version sent in the non-secret initialization header. */
   clientInfo?: { name: string; version: string };
+  /** Options for the launch-and-handshake request (absent: the client's own 60 s default). */
+  requestOptions?: McpRequestOptions;
 }): Promise<{ client: McpClientLike; recordPath: string; close: () => Promise<void> }> {
   const { Client, Stdio } = await loadMcpClient();
   const recordPath = join(suiteDir("mcp"), "header.json");
@@ -184,6 +221,6 @@ export async function connectStdioServer(opts: {
     stderr: "pipe",
   });
   const client = new Client(opts.clientInfo ?? { name: "afw-targets-host", version: "1.0.0" });
-  await client.connect(transport);
+  await client.connect(transport, opts.requestOptions);
   return { client, recordPath, close: () => client.close() };
 }
