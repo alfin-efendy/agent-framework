@@ -14,6 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, GIT_ADMIN_SUPPLEMENTAL_TRIALS, osCrossRunReceiptBodiesDigestOf,
   evidenceDigest, gitAdminPositiveName, gitAdminPositiveValue, launchChallengeOf, osControlChallengeOf, probeConfigurationDigestOf, serializeRegistryEntry } from "@afw/schemas";
 import type { ProbeSubject, WindowsCreationTokenFacts } from "@afw/schemas";
+import { workerTokenPolicyNegatives } from "../../schemas/test/_worker-token-policy.ts";
 import { awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, createTrustedRegistryRoot, readLauncherControlObservation } from "@afw/workflow";
 import { OsBoundaryLauncher, PerWorkerBrokerEndpoint, type EffectiveLaunchDescriptor, type EstablishedConfinement, type ConfinedProcess } from "../src/boundary/index.ts";
 import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, controlDirectoryIdentity, controlObservationOfHarnessTurn, inspectControlFile, installConfinedChildCreator, launcherIssuanceOf, probeRunController, readLauncherIssuance, verifiesWindowsRegistrySecurity,
@@ -157,23 +158,6 @@ async function waitForFixtureFile(file: string): Promise<void> {
   }
 }
 
-function withFixtureActiveLease(file: string): () => void {
-  const kernel = dlopen("kernel32.dll", {
-    CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "u64" },
-    CloseHandle: { args: ["u64"], returns: "i32" },
-  });
-  const handle = kernel.symbols.CreateFileW(Buffer.from(file + "\0", "utf16le"), 0x10000, 0, null, 1, 0x04200000, null);
-  if (handle === 0xffffffffffffffffn) {
-    kernel.close();
-    throw new Error("Could not hold the test issuance lease file");
-  }
-  return () => {
-    const closed = kernel.symbols.CloseHandle(handle);
-    kernel.close();
-    if (!closed) throw new Error("Could not close the test issuance lease file");
-  };
-}
-
 function issuanceRecordFile(worker: EstablishedConfinement): string {
   const { issuanceDigest } = launcherIssuanceOf(worker)!;
   return path.join(resolveWorkRoot().workRoot, "worker-leases", "issuances", issuanceDigest.slice("sha-256:".length) + ".json");
@@ -207,9 +191,8 @@ function checkPeerSealRefusals(worker: EstablishedConfinement, peer: Established
       setPeerGrants(directory, owner, measuring, grants(owner, measuring));
       expect(seal).toThrow(error);
     }
-    // The denial-only layout is safe as a peer, but sealing also verifies this worker's own grant.
     setPeerGrants(directory, owner, measuring, "");
-    expect(seal).toThrow("owner: missing grant");
+    expect(seal).toThrow("live peer without its grant");
   } finally { setPeerGrants(directory, owner, measuring, fixtureRead(owner)); }
   const record = issuanceRecordFile(peer);
   renameSync(record, record + ".held");
@@ -605,7 +588,6 @@ describe("launcher issuance regressions", () => {
     const forged = { ...issuance, account: variant === "group" ? "BUILTIN\\Users" : "unknown-fixture-account-" + randomUUID() };
     const digest = evidenceDigest(forged);
     const file = path.join(path.dirname(issuanceRecordFile(peer)), digest.slice("sha-256:".length) + ".json");
-    const releaseFixtureLease = withFixtureActiveLease(file.slice(0, -".json".length) + ".live");
     const reference = path.join(path.dirname(file), "run-directories",
       createHash("sha256").update(issuance.runDirectory.toLowerCase()).digest("hex"));
     const original = readFileSync(reference, "utf8");
@@ -617,7 +599,6 @@ describe("launcher issuance regressions", () => {
         variant === "group" ? "principal is not the resolved user account" : "account does not resolve"),
       });
     } finally {
-      releaseFixtureLease();
       writeFileSync(reference, original);
       unlinkSync(file);
       expect(issuer.releaseUnopened(peer)).toBe(true);
@@ -1014,6 +995,18 @@ describe("launcher issuance regressions", () => {
     }
     return result!;
   }
+  async function withoutLivePeerGrant(scope: string, pair: readonly EstablishedConfinement[], check: () => Promise<unknown>) {
+    if (process.platform !== "win32") return;
+    const account = nativeFixtureAccounts(4).find(candidate => pair.every(worker => worker.identity.account !== candidate));
+    if (!account) throw new Error("A third distinct fixture account is required");
+    const launcher = launcherOf(1, { fixtureAccounts: [account] });
+    const peer = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    if (!peer.established) throw new Error(peer.reason);
+    try {
+      windowsApi().removeFileAces(path.join(peer.spawn.registryDirectory, peer.spawn.assignment.runId), peer.identity.principal, true);
+      await check();
+    } finally { expect(launcher.releaseUnopened(peer)).toBe(true); }
+  }
   test("the exported registry creator refuses an existing directory", () => {
     const scope = freshDir("existing-registry");
     mkdirSync(registryRoot(scope));
@@ -1075,7 +1068,9 @@ describe("launcher issuance regressions", () => {
       if (!worker.established) throw new Error(worker.reason);
       const record = launcherIssuanceOf(worker)!;
       expect(launcher.readIssuance(record.issuanceDigest)?.principal).toBe(worker.identity.principal);
-      expect(() => renameSync(issuanceRecordFile(worker).replace(/\.json$/, ".live"), path.join(store, "retained"))).toThrow();
+      const marker = path.join(store, "issuances", sha(record.issuance.runDirectoryIdentity!).slice("sha-256:".length) + ".live");
+      expect(existsSync(marker)).toBe(true);
+      expect(() => renameSync(marker, path.join(store, "retained"))).toThrow();
       expect(launcher.releaseUnopened(worker)).toBe(true);
       const observations = path.join(store, "observations");
       setFixtureDacl(observations, fixtureAdmin(windowsApi().currentUserSid(), false), false, true);
@@ -1133,7 +1128,61 @@ describe("launcher issuance regressions", () => {
     } finally { unlinkSync(lock); }
   });
 
-  windowsTest.each(["released with deleted account", "recreated without a grant", "live without a grant", "live with deleted account"] as const)(
+  windowsTest.each(["read-only", "directory", "unrelated live PID", "dead PID"] as const)(
+    "XC21-m1 promptly refuses a stale %s lock", async scenario => {
+      const scope = freshDir("stale-registry");
+      const root = registryRoot(scope);
+      createTrustedRegistryRoot(root);
+      const lock = path.join(root, ".afw-establishment.lock");
+      const other = scenario.endsWith("PID") ? Bun.spawn([process.execPath, "-e", "await Bun.sleep(60000)"],
+        { stdout: "ignore", stderr: "ignore" }) : undefined;
+      const kernel = dlopen("kernel32.dll", {
+        OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" },
+        GetProcessTimes: { args: ["u64", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+        CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "u64" },
+        CloseHandle: { args: ["u64"], returns: "i32" },
+      });
+      let shared: bigint | undefined;
+      try {
+        let record = "4";
+        if (other) {
+          const processHandle = kernel.symbols.OpenProcess(0x1000, 0, other.pid);
+          expect(processHandle).not.toBe(0n);
+          try {
+            const start = new BigUint64Array(1), scratch = new BigUint64Array(1);
+            expect(kernel.symbols.GetProcessTimes(processHandle, start, scratch, scratch, scratch)).not.toBe(0);
+            record = other.pid + " " + start[0];
+          } finally { kernel.symbols.CloseHandle(processHandle); }
+        }
+        if (scenario === "dead PID") { other!.kill(); await other!.exited; }
+        if (scenario === "directory") mkdirSync(lock);
+        else writeFileSync(lock, record);
+        if (scenario === "read-only") chmodSync(lock, 0o444);
+        if (other) {
+          shared = kernel.symbols.CreateFileW(Buffer.from(lock + "\0", "utf16le"), 0x40000000, 1, null, 3, 0, null);
+          expect(shared).not.toBe(0xffffffffffffffffn);
+        }
+        const before = performance.now();
+        const result = await launcherOf(1, { registryWaitMs: 4000 }).establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+        expect(result).toMatchObject({ established: false, state: "failed", reason: expect.stringContaining("verify it offline") });
+        expect(performance.now() - before).toBeLessThan(3000);
+        if (scenario === "directory") expect(statSync(lock).isDirectory()).toBe(true);
+        else {
+          if (shared !== undefined) { kernel.symbols.CloseHandle(shared); shared = undefined; }
+          expect(readFileSync(lock, "utf8")).toBe(record);
+        }
+      } finally {
+        if (shared !== undefined && shared !== 0xffffffffffffffffn) kernel.symbols.CloseHandle(shared);
+        kernel.close();
+        other?.kill();
+        if (other) await other.exited;
+        if (scenario === "read-only") chmodSync(lock, 0o666);
+        rmSync(lock, { recursive: true, force: true });
+      }
+    });
+
+  windowsTest.each(["released with deleted account", "released with absent record", "released with unheld lease file", "recreated without a grant",
+    "live without a grant", "live with deleted account"] as const)(
     "the registry census classifies a peer %s before resolving its old record", async scenario => {
       const scope = freshDir("retired-peer");
       const accountApi = windowsApi();
@@ -1144,6 +1193,7 @@ describe("launcher issuance regressions", () => {
       const old = await earlier.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
       if (!old.established) throw new Error(old.reason);
       const oldIdentity = launcherIssuanceOf(old)!.issuance.runDirectoryIdentity;
+      const oldRecord = issuanceRecordFile(old);
       try {
         if (!scenario.startsWith("live")) expect(earlier.releaseUnopened(old)).toBe(true);
         if (scenario === "recreated without a grant") {
@@ -1154,9 +1204,18 @@ describe("launcher issuance regressions", () => {
         } else if (scenario === "live without a grant") {
           windowsApi().removeFileAces(path.join(old.spawn.registryDirectory, old.spawn.assignment.runId), old.identity.principal, true);
           await expect(dispatchFixture(earlier, old.spawn)).rejects.toThrow("owner: missing grant");
+        } else if (scenario === "released with absent record") {
+          unlinkSync(oldRecord);
+        } else if (scenario === "released with unheld lease file") {
+          const marker = path.join(path.dirname(oldRecord), sha(oldIdentity!).slice("sha-256:".length) + ".live");
+          writeFileSync(marker, "unheld", { flag: "wx" });
         } else { removed = old.identity.account; }
         const newer = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
-        if (scenario === "live with deleted account") {
+        if (scenario === "live without a grant") {
+          try {
+            expect(newer).toMatchObject({ established: false, reason: expect.stringContaining("live peer without its grant") });
+          } finally { if (newer.established) expect(launcher.releaseUnopened(newer)).toBe(true); }
+        } else if (scenario === "live with deleted account") {
           expect(newer).toMatchObject({ established: false, reason: expect.stringContaining("peer issuance account does not resolve") });
         } else {
           if (!newer.established) throw new Error(newer.reason);
@@ -1164,6 +1223,64 @@ describe("launcher issuance regressions", () => {
         }
       } finally { if (scenario.startsWith("live")) expect(earlier.releaseUnopened(old)).toBe(true); }
     });
+
+  windowsTest("RR17-01 a live peer without its grant blocks a sibling dispatch", async () => {
+    const launcher = launcherOf(2);
+    const scope = freshDir("live-grant-dispatch");
+    const owner = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    if (!owner.established) throw new Error(owner.reason);
+    const peer = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+    if (!peer.established) throw new Error(peer.reason);
+    try {
+      windowsApi().removeFileAces(path.join(peer.spawn.registryDirectory, peer.spawn.assignment.runId), peer.identity.principal, true);
+      await expect(dispatchFixture(launcher, owner.spawn)).rejects.toThrow("live peer without its grant");
+    } finally {
+      expect(launcher.releaseUnopened(peer)).toBe(true);
+      launcher.releaseUnopened(owner);
+    }
+  });
+
+  windowsTest.each(workerTokenPolicyNegatives)("XC21-m2 refuses %s at both bootstrap stages and dispatch", async (_name, reason, change) => {
+    for (const rejectedStage of ["probe", "harness", "both", "dispatch"] as const) {
+      let facts: WindowsCreationTokenFacts;
+      const honest = (sid: string): WindowsCreationTokenFacts => ({
+        accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192",
+        groups: [{ sid: "S-1-5-3", attributes: 7 }, { sid: "S-1-5-32-544", attributes: 16 }],
+        privileges: [{ luid: "0000000000000017", attributes: 3 }],
+      });
+      const launcher = launcherOf(1, {
+        windowsApi: { lookupAccount: account => windowsApi().lookupAccount(account), readCreationToken: () => facts },
+        inspectToken(d, stage) {
+          facts = { ...honest(d.principal), ...((stage === rejectedStage || rejectedStage === "both") && change) };
+          return 1n;
+        },
+        runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open) {
+          const report = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open);
+          for (const stage of ["probe", "harness"] as const) {
+            Object.assign(report.trusted.stages[stage].hook, {
+              tokenFacts: { ...honest(d.principal), ...((stage === rejectedStage || rejectedStage === "both") && change) },
+            });
+          }
+          return { ...report, probe: controlsFromTrusted(report.trusted, "probe"), harness: controlsFromTrusted(report.trusted, "harness"),
+            controlObservation: controlObservationOfTrusted(report.trusted, d) };
+        } },
+      });
+      const fixture = fixtureOf();
+      const before = new Set(issuanceFiles());
+      const outcome = await launcher.establish(fixture);
+      if (rejectedStage !== "dispatch") {
+        try { expect(outcome).toMatchObject({ established: false, reason: expect.stringContaining(reason) }); }
+        finally { if (outcome.established) launcher.releaseUnopened(outcome); }
+        expectNoDurableIssuance(fixture, before);
+        continue;
+      }
+      if (!outcome.established) throw new Error(outcome.reason);
+      try {
+        expect(launcherIssuanceOf(outcome)!.issuance.creationToken).toMatchObject({ source: "native", policy: "accepted" });
+        await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow(reason);
+      } finally { expect(launcher.releaseUnopened(outcome)).toBe(true); }
+    }
+  });
 
   windowsTest.each(["honest", "hook only", "missing callback", "missing report", "SID", "groups", "privileges", "integrity", "dispatch"] as const)(
     "creation-time token inspection handles %s facts", async scenario => {
@@ -1208,8 +1325,8 @@ describe("launcher issuance regressions", () => {
         const { issuanceDigest } = launcherIssuanceOf(outcome)!;
         const facts = tokenFacts(outcome.identity.principal);
         expect(launcher.readIssuance(issuanceDigest)?.creationToken).toEqual(scenario === "hook only"
-          ? { source: "hook-reported-only", probe: facts, harness: facts } : { source: "native", facts });
-        if (scenario === "dispatch") await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow("differs from the issued worker token");
+          ? { source: "hook-reported-only", policy: "unverified", probe: facts, harness: facts } : { source: "native", policy: "accepted", facts });
+        if (scenario === "dispatch") await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow("integrity S-1-16-12288 exceeds medium");
       } finally {
         // No child was created when the creator's before-resume inspection threw.
         expect(launcher.releaseUnopened(outcome)).toBe(true);
@@ -1223,7 +1340,7 @@ describe("launcher issuance regressions", () => {
     try {
       expect(security.symbols.OpenProcessToken(kernel.symbols.GetCurrentProcess(), 8 /* TOKEN_QUERY */, token)).not.toBe(0);
       const launcher = launcherOf(1, { inspectToken: () => token[0]! });
-      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: "The native creation-time token differs from the issued worker token" });
+      expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("account differs from the issued worker") });
     } finally {
       if (token[0]) kernel.symbols.CloseHandle(token[0]);
       security.close();
@@ -1715,9 +1832,13 @@ describe("launcher issuance regressions", () => {
     expect(readLauncherIssuance(first.issuanceDigest)?.gitAdmin).toBeUndefined();
     checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherGitAdminObservations(pair, [first, second]),
       "run-store");
-    const [seal, child] = await duringSiblingBootstrap(registryScope, pair, () => Promise.all([
-      awaitLauncherGitAdminSeal(pair, [first, second]), dispatchFixture(launcher, pair[0].spawn),
-    ]));
+    await withoutLivePeerGrant(registryScope, pair, async () => {
+      await expect(awaitLauncherGitAdminSeal(pair, [first, second])).rejects.toThrow("live peer without its grant");
+    });
+    const [seal, child] = await duringSiblingBootstrap(registryScope, pair, () => {
+      if (process.platform === "win32") expect(launcher.releaseUnopened(pair[1])).toBe(false);
+      return Promise.all([awaitLauncherGitAdminSeal(pair, [first, second]), dispatchFixture(launcher, pair[0].spawn)]);
+    });
     expect(seal.workers.map(worker => worker.issuanceDigest)).toEqual([first.issuanceDigest, second.issuanceDigest]);
     for (const [i, worker] of pair.entries()) {
       expect(launcherIssuanceOf(worker)?.issuance.gitAdmin).toEqual(seal);
@@ -1954,6 +2075,9 @@ describe("launcher issuance regressions", () => {
     }
     checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations),
       "run-store");
+    await withoutLivePeerGrant(registryScope, pair, async () => {
+      await expect(awaitLauncherCrossRunSeal(pair, [withTarget, entries[1]!], observations)).rejects.toThrow("live peer without its grant");
+    });
     const binding = await duringSiblingBootstrap(registryScope, pair, () => awaitLauncherCrossRunSeal(pair, [withTarget, entries[1]!], observations));
     expect(binding.readPeerCheckout).toBe(true);
     if (osOnly) {

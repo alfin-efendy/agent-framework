@@ -147,6 +147,8 @@ export {
   type RunStoreAccessMeasurement,
   verifiesRunStoreAccess,
   isWindowsCreationTokenFacts,
+  windowsWorkerTokenPolicyError,
+  WINDOWS_WORKER_FORBIDDEN_PRIVILEGES,
   gate3ArtifactPrefix,
   isGate3ArtifactPath,
   CODEX_DECISION_FORMAT,

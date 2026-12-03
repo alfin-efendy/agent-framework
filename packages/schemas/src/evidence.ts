@@ -15,7 +15,7 @@ import {
   routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
   controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, gitAdminTrialTargetMatches, OS_CROSS_RUN_PAIRED_ACTIONS, osCrossRunReceiptBodiesDigestOf,
-  isWindowsCreationTokenFacts, ownerRunStoreGrantDigest, verifiesRunStoreAccess,
+  isWindowsCreationTokenFacts, ownerRunStoreGrantDigest, verifiesRunStoreAccess, windowsWorkerTokenPolicyError,
   type CodexInstallRunReader, type CodexPortableDecision, type CrossRunIssuance, type EvidencedLeg, type Gate3EvidenceContext,
   type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifiers, type OsOnlyConfinementLeg,
   type LegEvidence, type LegRecord, type Phase1DriverId, type Phase1GateId, type Phase1Pins, type ProvisioningItemId,
@@ -1045,11 +1045,14 @@ function osControlIssuances(
       observation.newTargetAbsent === true && controlObservationDigestOf(observation) === issued.controlObservationDigest &&
       Object.values(observation.controls).every(receipt => isRecord(receipt) && receipt.outcome !== "fail");
   }), name + " does not bind both launcher bootstrap observations");
-  check([first, second].every(issued => {
+  for (const issued of [first, second]) {
     const token = issued.creationToken;
-    return token?.source === "native" && isWindowsCreationTokenFacts(token.facts) &&
-      token.facts.accountSid === issued.principal.toUpperCase();
-  }), name + " needs native creation-time token evidence for both issued workers");
+    const required = name + " needs native creation-time token evidence for both issued workers";
+    check(token?.source === "native" && isWindowsCreationTokenFacts(token.facts) &&
+      (token.policy === undefined || token.policy === "accepted"), required);
+    const refusal = windowsWorkerTokenPolicyError(token.facts, issued.principal);
+    if (refusal) throw new Error(required + " under the worker token policy: " + refusal);
+  }
   return [first, second];
 }
 

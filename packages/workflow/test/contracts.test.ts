@@ -4,7 +4,7 @@
 // operation at the channel, and the Phase-1 acceptance library's anti-laundering rules.
 // Protocol agreement tests exercise the concrete adapters.
 import { describe, expect, expectTypeOf, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
   loadFixture, phase1GateExit, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf, validateGateReportCandidate,
@@ -75,6 +75,40 @@ import { budgetObservationsOf, replayBudget } from "../src/journal/replay.ts";
 import { Journal } from "../src/journal/journal.ts";
 import { BudgetLedger } from "../src/budget/ledger.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
+import { controlDirectoryIdentity, createTrustedRegistryRoot } from "../src/boundary/os-launcher.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
+import { registryRoot, RunRegistry } from "../src/contracts/run-registry.ts";
+
+const registryTest = process.platform === "win32" || process.platform === "linux" ? test : test.skip;
+registryTest.each(["missing root", "creator-made root", "missing scope"] as const)("XC21-M1 put handles a %s", async scenario => {
+  const scope = mkdtempSync(path.join(resolveWorkRoot().workRoot, "registry-put-"));
+  try {
+    const root = registryRoot(scope);
+    if (scenario === "creator-made root") createTrustedRegistryRoot(root);
+    const existingIdentity = scenario === "creator-made root" ? controlDirectoryIdentity(root) : undefined;
+    const storage = new RunRegistry(scenario === "missing scope" ? path.join(scope, "absent") : scope);
+    const entry = { runId: "registry-fixture", entrypoint: "fixture", lifecycle: "running" as const,
+      createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", controlAddress: "fixture" };
+    if (scenario === "missing scope") {
+      await expect(storage.put(entry)).rejects.toThrow("trusted registry root");
+      expect(existsSync(path.join(scope, "absent"))).toBe(false);
+      return;
+    }
+    await storage.put(entry);
+    expect(await storage.get(entry.runId)).toEqual(entry);
+    expect(readdirSync(root)).toEqual([entry.runId]);
+    if (existingIdentity) expect(controlDirectoryIdentity(root)).toBe(existingIdentity);
+    if (process.platform === "win32") {
+      const api = windowsApi();
+      const descriptor = api.fileSecurity(root);
+      expect(descriptor.protected).toBe(true);
+      expect(descriptor.aces.every(ace => ace.allow && !ace.inherited)).toBe(true);
+      expect(new Set(descriptor.aces.map(ace => ace.sid))).toEqual(new Set([api.currentUserSid(), "S-1-5-18", "S-1-5-32-544"]));
+    } else {
+      expect(statSync(root).mode & 0o777).toBe(0o700);
+    }
+  } finally { rmSync(scope, { recursive: true, force: true }); }
+});
 import type { JournalRecord } from "@afw/schemas";
 
 describe("Round-B contract addendum", () => {

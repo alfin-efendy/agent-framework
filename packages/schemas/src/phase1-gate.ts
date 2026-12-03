@@ -1468,21 +1468,90 @@ export interface WindowsCreationTokenFacts {
   /** The raw privilege LUID and its attributes, including privileges which are disabled. */
   readonly privileges: readonly { readonly luid: string; readonly attributes: number }[];
   readonly integritySid: string;
+  /** SECURITY_LOGON_TYPE when the native token source supplies it. */
+  readonly logonType?: number;
 }
 
 export type IssuedCreationToken =
-  | { readonly source: "native"; readonly facts: WindowsCreationTokenFacts }
-  | { readonly source: "hook-reported-only"; readonly probe?: WindowsCreationTokenFacts; readonly harness?: WindowsCreationTokenFacts };
+  | { readonly source: "native"; readonly facts: WindowsCreationTokenFacts; readonly policy?: "accepted" }
+  | { readonly source: "hook-reported-only"; readonly probe?: WindowsCreationTokenFacts; readonly harness?: WindowsCreationTokenFacts;
+      readonly policy?: "unverified" };
 
 export function isWindowsCreationTokenFacts(value: unknown): value is WindowsCreationTokenFacts {
   if (!value || typeof value !== "object") return false;
   const facts = value as Partial<WindowsCreationTokenFacts>;
-  const sid = (text: unknown) => typeof text === "string" && /^S-1-\d+(?:-\d+)+$/.test(text);
+  const sid = (text: unknown) => typeof text === "string" && /^S-1-(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*))+$/u.test(text);
   const flags = (bits: number) => Number.isInteger(bits) && bits >= 0 && bits <= 0xffffffff;
-  return typeof facts.accountSid === "string" && /^S-1-5-21-(?:\d+-){3}\d+$/.test(facts.accountSid) &&
-    typeof facts.integritySid === "string" && /^S-1-16-\d+$/.test(facts.integritySid) &&
+  return sid(facts.accountSid) && /^S-1-5-21-(?:\d+-){3}\d+$/.test(facts.accountSid!) &&
+    sid(facts.integritySid) && /^S-1-16-\d+$/.test(facts.integritySid!) &&
+    (facts.logonType === undefined || flags(facts.logonType)) &&
     Array.isArray(facts.groups) && facts.groups.every(g => g && sid(g.sid) && flags(g.attributes)) &&
     Array.isArray(facts.privileges) && facts.privileges.every(p => p && typeof p.luid === "string" && /^[0-9a-f]{16}$/.test(p.luid) && flags(p.attributes));
+}
+
+/** Windows system privilege LUID low parts. Presence, including disabled entries, is disallowed. */
+export const WINDOWS_WORKER_FORBIDDEN_PRIVILEGES = Object.freeze({
+  2: ["SeCreateTokenPrivilege", "can create an access token"],
+  3: ["SeAssignPrimaryTokenPrivilege", "can replace a process's primary token"],
+  7: ["SeTcbPrivilege", "can act as part of the operating system"],
+  8: ["SeSecurityPrivilege", "can manage security auditing and read security descriptors' audit controls"],
+  9: ["SeTakeOwnershipPrivilege", "can take ownership despite the access rules"],
+  10: ["SeLoadDriverPrivilege", "can load kernel drivers"],
+  17: ["SeBackupPrivilege", "can bypass read permissions"],
+  18: ["SeRestorePrivilege", "can bypass write permissions"],
+  20: ["SeDebugPrivilege", "can access other processes despite their permissions"],
+  22: ["SeSystemEnvironmentPrivilege", "can modify firmware environment values"],
+  27: ["SeEnableDelegationPrivilege", "can mark accounts for delegation"],
+  28: ["SeManageVolumePrivilege", "can perform privileged volume operations"],
+  29: ["SeImpersonatePrivilege", "can impersonate another principal"],
+  31: ["SeTrustedCredManAccessPrivilege", "can access the credential store as a trusted caller"],
+  32: ["SeRelabelPrivilege", "can alter mandatory integrity labels"],
+  35: ["SeCreateSymbolicLinkPrivilege", "can create filesystem redirects"],
+  36: ["SeDelegateSessionUserImpersonatePrivilege", "can impersonate another user in the same session"],
+} as const);
+
+const forbiddenWorkerGroups = new Map<string, string>([
+  ["S-1-5-18", "System"], ["S-1-5-19", "Local Service"], ["S-1-5-20", "Network Service"],
+  ["S-1-5-32-544", "Administrators"], ["S-1-5-32-547", "Power Users"],
+  ["S-1-5-32-548", "Account Operators"], ["S-1-5-32-549", "Server Operators"],
+  ["S-1-5-32-550", "Print Operators"], ["S-1-5-32-551", "Backup Operators"],
+  ["S-1-5-32-552", "Replicator"], ["S-1-5-32-556", "Network Configuration Operators"],
+  ["S-1-5-32-569", "Cryptographic Operators"], ["S-1-5-32-578", "Hyper-V Administrators"],
+  ["S-1-5-32-582", "Storage Replica Administrators"], ["S-1-5-32-583", "Device Owners"],
+]);
+const forbiddenDomainGroupRids = new Map([
+  ["512", "Domain Admins"], ["518", "Schema Admins"], ["519", "Enterprise Admins"],
+  ["520", "Group Policy Creator Owners"], ["526", "Key Admins"], ["527", "Enterprise Key Admins"],
+]);
+// TokenGroups also exposes the logon category on ordinary batch worker tokens.
+const nonBatchLogonGroups = new Map([
+  ["S-1-5-2", "Network"], ["S-1-5-4", "Interactive"], ["S-1-5-6", "Service"],
+  ["S-1-5-7", "Anonymous"], ["S-1-5-14", "Remote Interactive"],
+]);
+
+/** Re-evaluate the token facts at each trust boundary. An issuance's verdict is not proof by itself. */
+export function windowsWorkerTokenPolicyError(facts: WindowsCreationTokenFacts, principal: string): string | undefined {
+  if (facts.accountSid !== principal.toUpperCase()) return "account differs from the issued worker";
+  for (const group of facts.groups) {
+    if ((group.attributes & 4 /* SE_GROUP_ENABLED */) === 0) continue;
+    const domainRid = /^S-1-5-21-(?:\d+-){3}(\d+)$/.exec(group.sid)?.[1];
+    const forbidden = forbiddenWorkerGroups.get(group.sid) ?? (domainRid && forbiddenDomainGroupRids.get(domainRid));
+    if (forbidden) return "enabled " + forbidden + " group (" + group.sid + ")";
+    const logon = nonBatchLogonGroups.get(group.sid);
+    if (logon) return "enabled " + logon + " logon group (" + group.sid + ") on a batch worker token";
+  }
+  for (const privilege of facts.privileges) {
+    const luid = BigInt("0x" + privilege.luid);
+    if (luid > 0xffffffffn) continue;
+    const forbidden = WINDOWS_WORKER_FORBIDDEN_PRIVILEGES[Number(luid) as keyof typeof WINDOWS_WORKER_FORBIDDEN_PRIVILEGES];
+    if (forbidden) return forbidden[0] + " is present and " + forbidden[1];
+  }
+  if (Number(facts.integritySid.slice("S-1-16-".length)) > 8192 /* SECURITY_MANDATORY_MEDIUM_RID */) {
+    return "integrity " + facts.integritySid + " exceeds medium";
+  }
+  if (facts.logonType !== undefined && facts.logonType !== 4 /* Batch */) {
+    return "logon type " + facts.logonType + " is not Batch";
+  }
 }
 
 export interface LaunchIssuanceRecord {

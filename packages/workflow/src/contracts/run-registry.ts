@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { isRunId, parseRegistryEntry, serializeRegistryEntry } from "@afw/schemas";
 import type { RunRegistryEntry, RunRegistryStatus } from "@afw/schemas";
+import { ensureRegistryRootExists } from "../boundary/os-launcher.ts";
 import { ownsRunLock, tryAcquireRunLock } from "../supervisor/run-lock.ts";
 
 export type { RunRegistryEntry };
@@ -89,7 +90,15 @@ export class RunRegistry implements RunRegistryReader, RunRegistryWriter {
     const body = serializeRegistryEntry(entry);
     const dir = runDir(this.workRoot, entry.runId);
     if (owner && !ownsRunLock(owner, dir)) throw new Error("invalid registry lock owner");
-    mkdirSync(dir, { recursive: true });
+    const root = path.dirname(dir);
+    try { ensureRegistryRootExists(root); }
+    catch (error) { throw new Error("The trusted registry root could not be created", { cause: error }); }
+    try { mkdirSync(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !lstatSync(runDir(this.workRoot, entry.runId)).isDirectory()) {
+        throw error;
+      }
+    }
     const release = owner ? undefined : tryAcquireRunLock(dir);
     if (!owner && !release) throw new Error("run registry is busy");
     try {

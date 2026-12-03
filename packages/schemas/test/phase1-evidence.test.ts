@@ -10,6 +10,7 @@
 //   a correctly reported failed probe: a failure candidate (exit 1), never structural
 //   ACP peer pin keys (own properties) and phase-specific review types
 import { describe, expect, test } from "bun:test";
+import { workerTokenPolicyNegatives } from "./_worker-token-policy.ts";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -971,6 +972,28 @@ describe("finalize verifies every GATE-3 reference against its genuine probe rep
     expect(() => verifyLegEvidence(report as never, bundle, evidence.gate3Artifacts.verifiers, read, expected, runner,
       evidence.provisioning)).toThrow("needs native creation-time token evidence");
     expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain("needs native creation-time token evidence");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
+  });
+
+  test.each(workerTokenPolicyNegatives)("XC21-m2 OS-only legs and finalize refuse %s", (_name, reason, change) => {
+    const { report, bundle, expected, runner, issuanceOf, candidateEvidence } = fullBundle({ allRoutes: true });
+    const read: typeof issuanceOf = digest => {
+      const issued = issuanceOf(digest);
+      const token = issued?.creationToken;
+      if (!issued?.osControlWorker || token?.source !== "native") return issued;
+      return { ...issued, creationToken: { ...token, facts: { ...token.facts, ...change } } };
+    };
+    const evidence = { ...candidateEvidence, launcherIssuance: read };
+    const { independentVerification: _review, ...candidate } = report;
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 0 });
+    const verified = new Map(bundle.probeReports.map(probe => [probe.probeId, probe]));
+    for (const name of ["git-admin-denied", "cross-run-denials"]) {
+      expect(gate3LegArtifactError(leg(report, "GATE-3", name) as EvidencedLeg, report.revision, verified,
+        evidence.gate3Artifacts, read)).toContain(reason);
+    }
+    expect(() => verifyLegEvidence(report as never, bundle, evidence.gate3Artifacts.verifiers, read, expected, runner,
+      evidence.provisioning)).toThrow(reason);
+    expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toContain(reason);
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
   });
 
