@@ -4,9 +4,10 @@
 //
 // `rehearsalLauncher()` builds a REAL `OsBoundaryLauncher` — its descriptor, issuance
 // (live and durable), handle checks and fence binding run unchanged — over test backends:
-// an offline identity pool (each account its own principal), a no-op applier, a bootstrap
-// runner double that returns an observation `verifyBootstrapObservation` accepts together
-// with the report-ready control observation the launcher hashes into its issuance, a
+// an offline identity pool (each account its own principal), an applier that writes and
+// revokes REAL native entries on the rehearsal registry, a bootstrap runner double that
+// returns an observation `verifyBootstrapObservation` accepts together with the
+// report-ready control observation the launcher hashes into its issuance, a
 // child creator double installed through the sanctioned `installConfinedChildCreator`
 // seam, and a fence observer double that reports an opened child's job terminated.
 //
@@ -348,8 +349,23 @@ const POSIX = { USER_OBJ: 1, USER: 2, GROUP_OBJ: 4, GROUP: 8, MASK: 16, OTHER: 3
 
 /** Write a POSIX ACL (version 2 xattr form) naming exactly `users` with read and execute, every other class empty. */
 function writePosixAcl(directory: string, kind: "access" | "default", users: readonly number[], other = 0): void {
-  const entries: PosixEntry[] = [[POSIX.USER_OBJ, 7, 0xffffffff], ...users.map((uid): PosixEntry => [POSIX.USER, 5, uid]),
-    [POSIX.GROUP_OBJ, 0, 0xffffffff], [POSIX.MASK, users.length > 0 ? 5 : 0, 0xffffffff], [POSIX.OTHER, other, 0xffffffff]];
+  writePosixEntries(directory, kind, [[POSIX.USER_OBJ, 7, 0xffffffff], ...users.map((uid): PosixEntry => [POSIX.USER, 5, uid]),
+    [POSIX.GROUP_OBJ, 0, 0xffffffff], [POSIX.MASK, users.length > 0 ? 5 : 0, 0xffffffff], [POSIX.OTHER, other, 0xffffffff]]);
+}
+
+/**
+ * Remove the named-user entry of `uid` from a path's POSIX ACL of that kind, keeping every
+ * other entry as it is (a path that carries no such entry is left untouched): the POSIX
+ * counterpart of removing the principal's explicit Windows entries.
+ */
+function removePosixUser(target: string, kind: "access" | "default", uid: number): void {
+  const entries = readPosixAcl(target, kind);
+  if (!entries?.some(([tag, , id]) => tag === POSIX.USER && id === uid)) return;
+  writePosixEntries(target, kind, entries.filter(([tag, , id]) => !(tag === POSIX.USER && id === uid)));
+}
+
+/** Write a POSIX ACL (version 2 xattr form) of exactly these entries, in the kernel's entry order. */
+function writePosixEntries(directory: string, kind: "access" | "default", entries: readonly PosixEntry[]): void {
   const acl = Buffer.alloc(4 + entries.length * 8);
   acl.writeUInt32LE(2, 0);
   entries.forEach(([tag, permissions, id], i) => {
@@ -465,14 +481,27 @@ function applyRunStoreAcl(d: EffectiveLaunchDescriptor, defect?: AclDefect): voi
   writePosixAcl(owner, "access", [Number(d.principal)]);
 }
 
-/** Remove the explicit entries this envelope added (best effort: the rehearsal scope is discarded anyway). */
+/**
+ * Remove the explicit entries this envelope granted the issued principal, on every host. The
+ * launcher re-reads the owner run directory itself and returns the principal to the pool only
+ * once no grant for it remains there, so a revocation that leaves the grant in place keeps the
+ * release pending (never settled). On Windows the registry root's deny and the owner
+ * directory's allow name the principal; on a POSIX host the registry root's deny is its
+ * principal-free deny-all default ACL, and the owner directory's grant is the worker uid's
+ * named-user entry (in its access ACL, and in its default ACL should one name it).
+ */
 function revokeRunStoreAcl(d: EffectiveLaunchDescriptor): void {
-  if (process.platform !== "win32") return;
+  const owner = path.resolve(resolveWorkRoot().workRoot, d.runDirectory);
   try {
+    if (process.platform !== "win32") {
+      const uid = Number(d.principal);
+      for (const kind of ["access", "default"] as const) removePosixUser(owner, kind, uid);
+      return;
+    }
     const api = windowsApi();
     api.removeFileAces(d.registryDirectory, d.principal, false);
-    api.removeFileAces(path.resolve(resolveWorkRoot().workRoot, d.runDirectory), d.principal, true);
-  } catch { /* the rehearsal directory is already gone */ }
+    api.removeFileAces(owner, d.principal, true);
+  } catch { /* the directory is already gone: the launcher's own re-read keeps the release pending */ }
 }
 
 const BROAD_WINDOWS_PRINCIPALS = new Set(["S-1-1-0", "S-1-5-11", "S-1-5-32-545"]);
