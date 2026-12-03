@@ -705,6 +705,8 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     for (const route of selected) expect({ probe: route!.probeId, strong: context.exercised.get(route!.probeId)?.harnessWorkerDenials }).toEqual({ probe: route!.probeId, strong: true });
   });
 
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms): Windows under load 835 and 817; WSL2 on the
+  // Windows-mounted drive 2147; WSL2 ext4 236.
   test("round 10: a strong route unlocks the harness-dependent legs, subject to live-spend consent", async () => {
     const strong = evaluatorFixture();
     const counting = countingFactory();
@@ -726,7 +728,7 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
         .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: ["operator.live-spend-consent"] });
     }
     expect(withoutConsent.scopes).toEqual([]);
-  });
+  }, 10_000);
 
   test("the summary is verified BEFORE providers run: a mismatched trusted snapshot starts zero paid dispatch", async () => {
     const pass = evaluatorFixture();
@@ -752,6 +754,8 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     expect(control.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
   });
 
+  // Budget: 25 s, over 3x the slowest measurement. Measured (ms): Windows under load 2946 and 3035; WSL2 on
+  // the Windows-mounted drive 7927; WSL2 ext4 505. It spawns five production race-child processes.
   test("the race child is a typed production seam: a rehearsal child is refused before any dispatch, only the race leg fails without one", async () => {
     const pass = evaluatorFixture();
     const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT });
@@ -781,7 +785,7 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     const without = await collectGate3Legs({ ...ctx, daemonFactory: none.factory }, providersNamed(writers), pass.summary, pass.trusted);
     expect(without.find((l) => l.name === "interrupt-race-resumers")).toMatchObject({ outcome: "fail", reason: expect.stringContaining("no production race child") });
     expect(none.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
-  });
+  }, 25_000);
 
   test("the live OS-denial control fails closed BEFORE dispatch until the composition wires the launcher's observation reader (needs-W67-INT)", async () => {
     const pass = evaluatorFixture();
@@ -866,6 +870,8 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(sequence!.merge.introduced).toEqual([...sequence!.merge.selected]);
   });
 
+  // Budget: 20 s, over 3x the slowest measurement. Measured (ms): Windows under load 3770 and 4178; WSL2 ext4 571;
+  // the integration unit saw it exceed the 5000 default under load on Windows.
   test.if(LIVE)("a rehearsal scene works under the longest work-root prefix the platform allows; one character deeper is refused by name", async () => {
     // How many characters a scene root may still grow: the binding bound of the platform (Windows: git's
     // GIT_DIR limit for a writer checkout's `.git`; POSIX: SQLite's pathname limit for the run lock).
@@ -906,7 +912,7 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     } finally {
       await composed.close();
     }
-  });
+  }, 20_000);
 
   test.if(LIVE)("a race that could not run fails only its cut (the race leg), never the pair, the negatives or the merge", () => {
     const failed = { ...sequence!, race: sequence!.race.map((r, i) => (i === 0 ? { ...r, failure: "the production race child could not compose" } : r)) };
@@ -914,6 +920,8 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect([...writerPairViolations(failed), ...negativeWriterViolations(failed), ...mergeViolations(failed)]).toEqual([]);
   });
 
+  // Budget: 20 s, over 3x the slowest measurement. Measured (ms): Windows under load 1636 and 1742; WSL2 ext4 291;
+  // the integration unit saw 5007-5047 on WSL2's Windows-mounted drive (where this run's rig cannot set POSIX ACLs).
   test.if(LIVE)("the OS-denial control offline through the REAL supervisor and the REAL launcher (offline backends): only the witnessed harness turn is missing", async () => {
     // The real OsBoundaryLauncher over the committed offline backends of the confined-dispatch
     // proof (real native access entries on the registry, the observer double measuring them):
@@ -994,8 +1002,10 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
       if (previousRoot === undefined) delete process.env.AFW_WORK_ROOT;
       else process.env.AFW_WORK_ROOT = previousRoot;
     }
-  });
+  }, 20_000);
 
+  // Budget: 20 s (the same offline OS-denial composition as the test above). Measured (ms): Windows under load
+  // 1374 and 1489; WSL2 ext4 232; covers the integration unit's 5007-5047 OS-denial rehearsal measurement as well.
   test.if(LIVE)("the OS-denial control offline through the REAL supervisor: no matching observed establishment, no admission; the tool-policy twin refused", async () => {
     // The admitted half needs the provisioned launcher (its verified bootstrap and the native
     // run-store permissions); offline the launcher seam REFUSES the establishment, so the
@@ -1029,7 +1039,7 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
       `the OS-required step was not admitted to completion (${record.step.status}: ${record.step.error})`,
       "the OS-required step has 0 launcher issuances, not exactly one live establishment",
     ]);
-  });
+  }, 20_000);
 
   test.if(LIVE)("the cross-model rehearsal: different families accepted, same family refused at zero dispatch, a substitution refused", () => {
     const leg = rehearsalLegs.find((l) => l.name === "cross-model-rehearsal");
