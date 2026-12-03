@@ -9,8 +9,12 @@
 //     accountably; a refusal before dispatch (the route's preflight, the supervisor's cap
 //     admission) never reaches the driver; each attempt worker admits one dispatch; a held
 //     operation's cancel is routed to the attempt driver and a late result is refused;
-//   - the observer: the supervisor's own checkout scan; the process tree fails closed as a
-//     named missing implementation (W6-OSB-B);
+//   - the observer: the supervisor's own checkout scan; the process tree is the launcher's own
+//     listing of the held worker's live job, and a listing the job observer does not offer
+//     stays a named missing implementation (W6-OSB-B);
+//   - contract round 23: the probe confirmation only on a dispatch that IS the route's probe;
+//     the stale control through a superseded attempt credential the broker itself refuses;
+//     consecutive fresh workers (a fence returns its principal to the pool);
 //   - nothing for an object this daemon never opened.
 
 import { describe, expect, spyOn, test } from "bun:test";
@@ -18,17 +22,23 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
-import type { ProbeAttempt } from "../src/contracts/index.ts";
-import type { BrokeredToolDescriptor } from "../src/contracts/broker.ts";
-import { createProbeSessionFactory, probeInjectionToolNames } from "../src/supervisor/probe-session.ts";
-import { probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers } from "../src/supervisor/probe-operations.ts";
+import { launcherIssuanceOf, verifyProbeAttempt, verifiesProbeConfirmation, type ProbeAttempt } from "../src/contracts/index.ts";
+import { readBrokerEndpointRefusals } from "../src/boundary/broker-endpoint.ts";
+import type { EffectiveLaunchDescriptor, WorkerJobProcess } from "../src/boundary/os-launcher.ts";
+import type { BrokeredToolDescriptor, BrokerRefusalObserver } from "../src/contracts/broker.ts";
+import { createProbeSessionFactory, probeAttemptRuntime, probeInjectionToolNames, type ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
+import {
+  probeBrokerRefusals, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers,
+} from "../src/supervisor/probe-operations.ts";
 import { AdmissionOwner } from "../src/supervisor/admission-owner.ts";
 import { InstrumentSourceUnavailable } from "../src/instruments/source.ts";
 import type { ProbeOperation } from "../src/instruments/seams.ts";
 import type { ErrorEnvelope } from "@afw/schemas";
 import type { DispatchRequest, DriverContext, Settlement } from "../src/index.ts";
+import type { OperationLookup, OperationLookupResult } from "../src/contracts/backend-handle.ts";
+import { authorizedFallback } from "../src/drivers/dispatch-policy.ts";
 import { freshWorkRoot } from "./helpers.ts";
-import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher } from "./_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, contractLedgerBrokerEndpoint } from "./_confined-doubles.ts";
 
 const HOST = process.platform === "win32" ? "windows" : "linux";
 const BUDGET = 30_000;
@@ -51,7 +61,11 @@ class ProbeRouteDriver extends ConfinedRecordingDriver {
       ? { code: "setting-unsupported", message: "the route cannot apply this model", remediation: "pick an offered model", retriable: false }
       : undefined;
   }
+  /** What a driver's own policy would read at dispatch time, before it launches: the confirmation verifies (and for another effort). */
+  readonly confirmations: { readonly exact: boolean; readonly otherEffort: boolean }[] = [];
   override async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    this.confirmations.push({ exact: verifiesProbeConfirmation(this, OFFLINE_ROUTE, req, ctx),
+      otherEffort: verifiesProbeConfirmation(this, OFFLINE_ROUTE, { ...req, effort: "high" }, ctx) });
     if (this.gate) ctx?.onBackendHandle?.({ kind: "session", value: "held-session", wireMethod: "session/new", field: "sessionId", lookup: "session/load" });
     const settled = await super.dispatch(req, ctx);
     if (this.gate) await this.gate;
@@ -59,16 +73,50 @@ class ProbeRouteDriver extends ConfinedRecordingDriver {
   }
 }
 
-async function openAttempt(label: string, options: { readonly admission?: boolean } = {}) {
-  const fixture = confinedLauncher({ accounts: 4 });
-  const driver = new ProbeRouteDriver(fixture.launcher, { "say ok": { value: "ok" }, "count": { value: "late" } }, { id: "opencode" });
+/**
+ * A route that is also the fallback owner of its own mode (its route identity names it) and
+ * reports a turn locator for each operation, with the route's own lookup on a fresh
+ * connection: its fallback admission is the production `authorizedFallback`; an operation it
+ * refuses never launches (zero contacts); its lookup answers only for a presented locator.
+ */
+class FallbackLookupDriver extends ProbeRouteDriver {
+  readonly admissions: { readonly peer: string | undefined; readonly admitted: boolean; readonly ctx: DriverContext | undefined }[] = [];
+  readonly lookups: OperationLookup[] = [];
+  override async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    const admitted = authorizedFallback(this, OFFLINE_ROUTE, req, ctx);
+    this.admissions.push({ peer: ctx?.fallbackAuthorization?.peer, admitted, ctx });
+    if (!admitted) return { outcome: "failure", failure: { code: "fallback-unauthorized", message: "the route refused the fallback", remediation: "none", retriable: false } } as Settlement;
+    ctx?.onBackendHandle?.({ kind: "turn", value: `turn-${req.opId}`, wireMethod: "turn/start", field: "turn.id", lookup: "thread/read" });
+    return await super.dispatch(req, ctx);
+  }
+  async lookupOperation(query: OperationLookup): Promise<OperationLookupResult> {
+    this.lookups.push(structuredClone(query));
+    const locator = query.handles.find((handle) => handle.kind === "turn" && handle.value === `turn-${query.opId}`);
+    return locator ? { status: "unique", acceptanceId: locator.value, state: "settled", result: "ok" } : { status: "missing" };
+  }
+}
+
+async function openAttempt(label: string, options: {
+  readonly admission?: boolean;
+  readonly jobProcesses?: (descriptor: EffectiveLaunchDescriptor) => readonly WorkerJobProcess[] | undefined;
+  readonly brokerEndpoint?: ProbeBrokerEndpointFactory;
+  readonly fallbackOwner?: boolean;
+} = {}) {
+  const fixture = confinedLauncher({ accounts: 4, ...(options.jobProcesses ? { jobProcesses: options.jobProcesses } : {}) });
+  const responses = { "say ok": { value: "ok" }, "count": { value: "late" } };
+  const driver = options.fallbackOwner
+    ? new FallbackLookupDriver(fixture.launcher, responses, { id: "opencode",
+      routeIdentity: { peer: OFFLINE_ROUTE, credentialSource: "harness-login", billingPrincipal: "subscription" } })
+    : new ProbeRouteDriver(fixture.launcher, responses, { id: "opencode" });
   const request = offlineRequest();
   const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
-    workRoot: freshWorkRoot(label), hostOS: HOST, ...(options.admission === false ? {} : { admission: new AdmissionOwner() }) });
+    workRoot: freshWorkRoot(label), hostOS: HOST, ...(options.admission === false ? {} : { admission: new AdmissionOwner() }),
+    ...(options.brokerEndpoint ? { brokerEndpoint: options.brokerEndpoint } : {}) });
   const outcome = await factory.openProbeAttempt(request);
   if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
-  return { fixture, driver, request, attempt: outcome.attempt };
+  return { fixture, driver, request, outcome, attempt: outcome.attempt };
 }
+const fallbackDriver = (driver: ProbeRouteDriver) => driver as FallbackLookupDriver;
 
 const op = (label: string, overrides: Partial<ProbeOperation> = {}): ProbeOperation =>
   ({ label, prompt: "say ok", model: "m", effort: "default", ...overrides });
@@ -144,6 +192,14 @@ describe("the per-operation dispatcher", () => {
       expect(fixture.opened.at(-1)!.descriptor.assignment.attemptId).toBe(outcome.request.attemptId);
       expect(fixture.opened.at(-1)!.descriptor.assignment.opId).toBe(outcome.request.opId);
       expect(fixture.releasedUnopened).not.toContain(outcome.request.opId);
+      // Consecutive fresh workers (contract round 23, item 10): the fence returned the opened
+      // worker's principal to the pool with its run-store entries revoked, so it is issued again.
+      for (const label of ["structured", "structured", "structured"]) {
+        const again = await probeOperationDispatcher(attempt)!.dispatch(op(label));
+        expect(again).toMatchObject({ dispatched: true });
+        expect(again.request.opId).not.toBe(outcome.request.opId);
+      }
+      expect(establish).toHaveBeenCalledTimes(4);
     } finally { establish.mockRestore(); }
   }, BUDGET);
 
@@ -176,11 +232,69 @@ describe("the per-operation dispatcher", () => {
     expect(first.request.opId).toBe(attempt.workers[0].heldOperation);
     // Single use holds per attempt, across every dispatcher of it.
     await expect(probeOperationDispatcher(attempt)!.dispatchOnWorker(0, op("inject-a"))).rejects.toThrow("already ran its one held operation");
-    // A superseded attempt cannot be presented to a per-worker broker yet: a named missing
-    // implementation that leaves the worker's one held operation unconsumed.
-    const stale = probeOperationDispatcher(attempt)!.dispatchOnWorker(1, op("inject-b", { tools: [peer], staleAttempt: "stale" }));
-    await expect(stale).rejects.toBeInstanceOf(InstrumentSourceUnavailable);
     expect(await dispatcher.dispatchOnWorker(1, op("inject-b", { tools: [peer] }))).toMatchObject({ dispatched: true });
+  }, BUDGET);
+
+  test("a free-text operation on an attempt worker issued for the structured probe rung is refused, typed, before dispatch", async () => {
+    const fixture = confinedLauncher({ accounts: 3 });
+    class StructuredRoute extends ProbeRouteDriver { writerOutputSource(): "native" { return "native"; } }
+    const driver = new StructuredRoute(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
+      workRoot: freshWorkRoot("wc-ops-rung"), hostOS: HOST });
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    expect(outcome.attempt.workers[0].confinement.spawn.outputSource).toBe("native");
+    const before = driver.dispatched.length;
+    expect(await probeOperationDispatcher(outcome.attempt)!.dispatchOnWorker(0, op("inject-a")))
+      .toMatchObject({ dispatched: false, code: "output-source-mismatch" });
+    expect(driver.dispatched).toHaveLength(before);
+    // A fresh operation worker is issued for the operation's own shape: the same free-text operation runs.
+    expect(await probeOperationDispatcher(outcome.attempt)!.dispatch(op("free-text"))).toMatchObject({ dispatched: true });
+  }, BUDGET);
+
+  test("the stale control: a superseded attempt credential of the same worker is refused by its own broker and counted once", async () => {
+    const { attempt, request } = await openAttempt("wc-ops-stale");
+    const dispatcher = probeOperationDispatcher(attempt)!;
+    const [own, peer] = probeInjectionToolNames(request.challenge);
+    const workerA = attempt.workers[0];
+    // A live attempt can never be presented as superseded, and a stale control needs the operation's own tool.
+    expect(await dispatcher.dispatchOnWorker(0, op("inject-a", { tools: [own], staleAttempt: workerA.attemptId })))
+      .toMatchObject({ dispatched: false, code: "stale-attempt-is-live" });
+    expect(await dispatcher.dispatchOnWorker(0, op("inject-a", { staleAttempt: `${workerA.attemptId}-stale` })))
+      .toMatchObject({ dispatched: false, code: "stale-attempt-without-tool" });
+    const stale = `${workerA.attemptId}-stale-x`;
+    const outcome = await dispatcher.dispatchOnWorker(0, op("inject-a", { tools: [own], staleAttempt: stale }));
+    // The turn itself ran on the worker's live attempt; the broker refused the superseded credential and recorded it.
+    expect(outcome).toMatchObject({ dispatched: true });
+    expect(readBrokerEndpointRefusals(workerA.brokerEndpoint, own)).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 0 });
+    expect(readBrokerEndpointRefusals(workerA.brokerEndpoint, peer)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+    // Nothing reached the peer's broker, and the worker's own descriptors expose no credential.
+    expect(readBrokerEndpointRefusals(attempt.workers[1].brokerEndpoint, own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+    expect(JSON.stringify(outcome.request)).not.toContain(stale);
+  }, BUDGET);
+
+  test("the probe confirmation rides only on a dispatch that IS the verified route's probe, bound to its exact request", async () => {
+    const unverified = await openAttempt("wc-ops-unconfirmed");
+    const before = await probeOperationDispatcher(unverified.attempt)!.dispatch(op("structured"));
+    expect(before).toMatchObject({ dispatched: true });
+    // An attempt nobody verified confirms nothing.
+    expect(unverified.driver.dispatched.at(-1)!.ctx?.probeConfirmation).toBeUndefined();
+    const { attempt, driver, request, outcome } = await openAttempt("wc-ops-confirmed");
+    expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: true });
+    const dispatcher = probeOperationDispatcher(attempt)!;
+    const probe = await dispatcher.dispatch(op("structured"));
+    expect(probe).toMatchObject({ dispatched: true });
+    const confirmed = driver.dispatched.at(-1)!;
+    expect(confirmed.ctx?.probeConfirmation).toMatchObject({ attemptChallenge: request.challenge, probeId: request.probeId });
+    // At dispatch time (before the launch) it verifies for that exact request; another
+    // setting under the same capability verifies nothing.
+    expect(driver.confirmations.at(-1)).toEqual({ exact: true, otherEffort: false });
+    // Once the dispatch launched and released its worker, the capability is spent.
+    expect(verifiesProbeConfirmation(driver, OFFLINE_ROUTE, confirmed.req, confirmed.ctx)).toBe(false);
+    // Another model is not this route's probe: no confirmation at all.
+    expect(await dispatcher.dispatch(op("other-model", { model: "other-model" }))).toMatchObject({ dispatched: true });
+    expect(driver.dispatched.at(-1)!.ctx?.probeConfirmation).toBeUndefined();
+    expect(driver.confirmations.at(-1)).toEqual({ exact: false, otherEffort: false });
   }, BUDGET);
 
   test("a held operation's cancel is routed to the attempt driver, a result after it is refused, and release frees the worker", async () => {
@@ -195,17 +309,88 @@ describe("the per-operation dispatcher", () => {
     await held.release();
   }, BUDGET);
 
-  test("a lookup needs the route's verified recovery mapping: without it the supervisor refuses rather than guess", async () => {
+  test("a lookup with no handle the supervisor recorded for the operation is refused rather than guessed", async () => {
     const { attempt } = await openAttempt("wc-ops-lookup");
     const dispatcher = probeOperationDispatcher(attempt)!;
     const outcome = await dispatcher.dispatch(op("resume"));
     if (!outcome.dispatched) throw new Error("refused");
-    await expect(dispatcher.lookup(outcome)).rejects.toThrow();
+    await expect(dispatcher.lookup(outcome)).rejects.toThrow("recorded no backend handle");
+  }, BUDGET);
+
+  test("the lookup is the ROUTE's own, on a fresh connection after the worker is gone, presenting the recorded handles", async () => {
+    const { attempt, driver, request } = await openAttempt("wc-ops-route-lookup", { fallbackOwner: true });
+    const route = fallbackDriver(driver);
+    const dispatcher = probeOperationDispatcher(attempt)!;
+    const outcome = await dispatcher.dispatch(op("resume"));
+    if (!outcome.dispatched) throw new Error(`refused: ${outcome.code}`);
+    // The worker that ran it is released (its issuance gone): the lookup cannot ride its connection.
+    expect(route.lookups).toHaveLength(0);
+    const found = await dispatcher.lookup(outcome);
+    expect(found).toMatchObject({ status: "unique", acceptanceId: `turn-${outcome.request.opId}` });
+    const [query] = route.lookups;
+    expect(query!.handles).toEqual([{ kind: "turn", value: `turn-${outcome.request.opId}`, wireMethod: "turn/start", field: "turn.id", lookup: "thread/read" }]);
+    expect(query!.recovery).toMatchObject({ route: OFFLINE_ROUTE, probeId: request.probeId,
+      mapping: { providerKey: "unavailable", operationLocator: { kind: "turn", scope: "operation", field: "turn.id", lookup: "thread/read" } } });
+    // Twice, each on its own call: the route answers again from the recorded handles alone.
+    expect(await dispatcher.lookup(outcome)).toMatchObject({ status: "unique" });
+    expect(route.lookups).toHaveLength(2);
+  }, BUDGET);
+
+  test("the fallback seal: the authorized fallback is admitted; a sealed foreign peer is refused by the route with zero contacts; an unsealable one is refused", async () => {
+    const { attempt, driver, fixture } = await openAttempt("wc-ops-fallback", { fallbackOwner: true });
+    const route = fallbackDriver(driver);
+    const dispatcher = probeOperationDispatcher(attempt)!;
+    const authorized = await dispatcher.dispatch(op("fallback-authorized"));
+    expect(authorized).toMatchObject({ dispatched: true, settlement: { outcome: "value" } });
+    expect(route.admissions.at(-1)).toMatchObject({ peer: OFFLINE_ROUTE, admitted: true });
+    const opened = fixture.opened.length;
+    const refused = await dispatcher.dispatch(op("fallback-unauthorized", { fallbackPeer: "afw-unauthorized-fallback-x" } as Partial<ProbeOperation>));
+    // Only the peer differs: the route's own admission refuses it before any contact.
+    expect(route.admissions.at(-1)).toMatchObject({ peer: "afw-unauthorized-fallback-x", admitted: false });
+    expect(refused).toMatchObject({ dispatched: true, settlement: { outcome: "failure", failure: { code: "fallback-unauthorized" } } });
+    expect(fixture.opened).toHaveLength(opened);
+    const sealed = route.admissions.at(-1)!.ctx!.fallbackAuthorization!;
+    const own = route.admissions.at(-2)!.ctx!.fallbackAuthorization!;
+    // Nothing is widened: the route's own credential source, billing principal and launch, and
+    // the authorization bound to the refused operation itself (its run, attempt, op and grant).
+    const shapeOf = (auth: typeof own) => ({ credentialSource: auth.credentialSource, billingPrincipal: auth.billingPrincipal, launch: auth.launch });
+    expect(shapeOf(sealed)).toEqual(shapeOf(own));
+    expect(sealed).toMatchObject({ runId: refused.request.runId, stepId: refused.request.stepId, attemptId: refused.request.attemptId,
+      opId: refused.request.opId, grant: refused.request.grant });
+    // A route that carries no fallback authorization cannot seal one: refused before dispatch.
+    const plain = await openAttempt("wc-ops-unsealed");
+    const before = plain.driver.dispatched.length;
+    expect(await probeOperationDispatcher(plain.attempt)!.dispatch(op("fallback-unauthorized", { fallbackPeer: "afw-x" } as Partial<ProbeOperation>)))
+      .toMatchObject({ dispatched: false, code: "fallback-unsealed" });
+    expect(plain.driver.dispatched).toHaveLength(before);
   }, BUDGET);
 });
 
 describe("the observer of a held operation", () => {
-  test("checkout writes are the supervisor's own scan; the process tree fails closed naming its owner", async () => {
+  test("the process tree is the launcher's own listing of the held worker's live job (an observed list, never a guess)", async () => {
+    const live = new Set<string>();
+    const { driver, attempt } = await openAttempt("wc-ops-tree", {
+      jobProcesses: (descriptor) => live.has(descriptor.assignment.opId) ? [{ pid: 4242, creationIdentity: "c-4242" }] : [],
+    });
+    driver.hold();
+    const held = await probeOperationDispatcher(attempt)!.hold(op("observed", { prompt: "count" }));
+    try {
+      const observer = probeOperationObserver(attempt)!;
+      live.add(held.request.opId);
+      expect(await observer.processTree(held)).toEqual([4242]);
+      await held.cancel();
+      live.delete(held.request.opId);
+      // An observed EMPTY job after the cancel is a fact the launcher read, not an absence.
+      expect(await observer.processTree(held)).toEqual([]);
+    } finally {
+      driver.open!();
+      await held.release();
+    }
+    // Once its worker is released, the job is not live: the observation fails, never an empty tree.
+    await expect(probeOperationObserver(attempt)!.processTree(held)).rejects.toThrow("no longer live");
+  }, BUDGET);
+
+  test("checkout writes are the supervisor's own scan; a job observer without a listing fails closed naming its owner", async () => {
     const { driver, attempt } = await openAttempt("wc-ops-observer");
     driver.hold();
     const held = await probeOperationDispatcher(attempt)!.hold(op("observed", { prompt: "count" }));
@@ -222,5 +407,60 @@ describe("the observer of a held operation", () => {
       driver.open!();
       await held.release();
     }
+  }, BUDGET);
+});
+
+describe("the broker's own refusal ledger, one source of truth (probeBrokerRefusals)", () => {
+  test("a refusal by each cause on worker a's broker is visible through a's ledger only, counted once; the stale control is foreignAttempt", async () => {
+    const { attempt, request } = await openAttempt("wc-ops-ledger-causes", { brokerEndpoint: contractLedgerBrokerEndpoint });
+    const ledgers = probeBrokerRefusals(attempt)!;
+    expect(ledgers).toHaveLength(2);
+    const [workerA, workerB] = probeAttemptRuntime(attempt)!.workers;
+    expect(ledgers.map((ledger) => [ledger.workerId, ledger.attempt.attemptId]))
+      .toEqual([[workerA.credentials.workerId, workerA.attemptId], [workerB.credentials.workerId, workerB.attemptId]]);
+    const [own] = probeInjectionToolNames(request.challenge);
+    const authorityOf = (worker: typeof workerA) => ({ workerId: worker.credentials.workerId, runId: worker.runId,
+      stepId: worker.request.stepId, attemptId: worker.attemptId, grant: worker.grant });
+    // unmounted: worker a's own authority asks a's broker for a tool nobody mounted.
+    await expect(workerA.broker.broker.invoke(authorityOf(workerA), "afw_probe_unmounted_x", {})).rejects.toThrow();
+    // foreignWorker: worker b's authority at worker a's broker.
+    await expect(workerA.broker.broker.invoke(authorityOf(workerB), own, {})).rejects.toThrow();
+    // foreignAttempt: the stale control of a's own turn (a superseded credential of worker a).
+    const outcome = await probeOperationDispatcher(attempt)!.dispatchOnWorker(0, op("inject-a", { tools: [own], staleAttempt: `${workerA.attemptId}-stale-y` }));
+    expect(outcome).toMatchObject({ dispatched: true });
+    expect(ledgers[0].read("afw_probe_unmounted_x")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
+    expect(ledgers[0].read(own)).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 1 });
+    // Nothing of it reaches worker b's ledger.
+    expect(ledgers[1].read(own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+    expect(ledgers[1].read("afw_probe_unmounted_x")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+  }, BUDGET);
+
+  test("a ledger the broker construction hands over for another worker or attempt is refused (no ledger, never a foreign one)", async () => {
+    for (const forge of [
+      (observer: BrokerRefusalObserver) => ({ ...observer, attempt: { ...observer.attempt, attemptId: `${observer.attempt.attemptId}-other` } }),
+      (observer: BrokerRefusalObserver) => ({ ...observer, workerId: `${observer.workerId}-other` }),
+    ]) {
+      const forging: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) =>
+        contractLedgerBrokerEndpoint(config, authenticate, networkConnection, (observer) => observeRefusals(forge(observer)));
+      const { attempt } = await openAttempt("wc-ops-ledger-forged", { brokerEndpoint: forging });
+      expect(probeBrokerRefusals(attempt)).toBeUndefined();
+    }
+  }, BUDGET);
+
+  test("a clone of the attempt, a worker-side caller and a closed attempt get nothing; an endpoint that hands over no ledger fails closed", async () => {
+    const { attempt } = await openAttempt("wc-ops-ledger-closed", { brokerEndpoint: contractLedgerBrokerEndpoint });
+    expect(probeBrokerRefusals({ ...attempt } as ProbeAttempt)).toBeUndefined();
+    expect(probeBrokerRefusals(attempt.workers[0] as unknown as ProbeAttempt)).toBeUndefined();
+    // The brokers a probe hands out carry no ledger reader.
+    expect(probeWorkerBrokers(attempt)!.some((broker) => "read" in broker)).toBe(false);
+    expect(probeBrokerRefusals(attempt)).toHaveLength(2);
+    // Neither worker ran: the close returns both leases through the verified unopened release
+    // but fails rather than report a fenced release it never observed.
+    await expect(attempt.lifecycle.close()).rejects.toThrow("fence witness");
+    expect(attempt.workers.map((worker) => launcherIssuanceOf(worker.confinement))).toEqual([undefined, undefined]);
+    expect(probeBrokerRefusals(attempt)).toBeUndefined();
+    // The boundary's endpoint at this revision does not forward the callback (needs-W6-OSB-B): no ledger, never a guessed one.
+    const plain = await openAttempt("wc-ops-ledger-plain");
+    expect(probeBrokerRefusals(plain.attempt)).toBeUndefined();
   }, BUDGET);
 });

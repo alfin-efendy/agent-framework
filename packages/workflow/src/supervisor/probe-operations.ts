@@ -10,13 +10,13 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
-import { verifyCapabilityEvidence } from "@afw/schemas";
+import { evidenceDigest, verifyCapabilityEvidence } from "@afw/schemas";
 import type { BackendHandle, DispatchRecovery } from "../contracts/backend-handle.ts";
 import { lookupRecordedOperation } from "../drivers/operation-recovery.ts";
-import type { McpBrokerTransport } from "../contracts/broker.ts";
-import type { ProbeAttempt } from "../contracts/probe-handoff.ts";
+import type { BrokerRefusalObserver, McpBrokerTransport } from "../contracts/broker.ts";
+import { confirmProbeDispatch, type ProbeAttempt, type ProbeConfirmation } from "../contracts/probe-handoff.ts";
 import type { AdmissionRequest } from "../contracts/admission.ts";
-import type { DispatchRequest, Settlement } from "../drivers/types.ts";
+import type { DispatchRequest, DriverContext } from "../drivers/types.ts";
 import type {
   OperationProcessObserver, ProbeHeldOperation, ProbeOperation, ProbeOperationDispatcher, ProbeOperationOutcome, ProbeWorkerBrokers,
   UsageLedgerProbe,
@@ -27,11 +27,21 @@ import { GrantCheckedBroker } from "./confined-dispatch.ts";
 import { probeAttemptRuntime, type ProbeAttemptRuntime, type ProbeLeasedWorker } from "./probe-session.ts";
 
 const LABEL = /^[a-z0-9][a-z0-9-]*$/;
+
+/**
+ * A probe operation with the route-binding trial's fallback peer (`ProbeOperation.fallbackPeer`,
+ * W67-INSTR's fix round): the dispatcher seals the operation's fallback authorization for
+ * exactly that peer — only the peer differs from the route's own authorization.
+ */
+type SealableOperation = ProbeOperation & { readonly fallbackPeer?: string };
+const fallbackPeerOf = (operation: ProbeOperation): string | undefined => (operation as SealableOperation).fallbackPeer;
 /** How long a held operation's dispatch may take to report its first backend handle before `hold` returns. */
 const HOLD_START_MS = 5_000;
 /** How long `lateResult` waits for a settlement after the cancel. */
 const LATE_RESULT_MS = 10_000;
 
+/** The worker of each held operation a dispatcher handed out (its runtime and its fresh worker). */
+const heldWorkers = new WeakMap<ProbeHeldOperation, { readonly runtime: ProbeAttemptRuntime; readonly worker: ProbeLeasedWorker }>();
 /** The usage ledger probe of each attempt (its turn is opened once, on the daemon's admission owner). */
 const usageProbes = new WeakMap<ProbeAttemptRuntime, UsageLedgerProbe>();
 /** The attempt workers whose one held operation was already dispatched, per attempt (across every dispatcher of it). */
@@ -60,6 +70,8 @@ function requireOperation(operation: ProbeOperation): void {
       typeof operation.prompt !== "string" || typeof operation.model !== "string" || typeof operation.effort !== "string") {
     throw new TypeError("a probe operation needs a portable label, a prompt, a model and an effort");
   }
+  const peer = fallbackPeerOf(operation);
+  if (peer !== undefined && (typeof peer !== "string" || !peer.trim())) throw new TypeError("a fallback peer names one peer");
 }
 
 /**
@@ -94,6 +106,20 @@ function capRefusal(runtime: ProbeAttemptRuntime, request: DispatchRequest, oper
  * worker, and releases the worker accountably; each attempt worker admits exactly one
  * `dispatchOnWorker`. A refusal before dispatch — the route's own preflight or the
  * supervisor's admission — never reaches the driver.
+ *
+ * The probe confirmation (contract round 23): an operation that IS this route's probe — the
+ * verified attempt's route and model on a worker the launcher issued for it — carries the
+ * contract's `confirmProbeDispatch` capability in its context, bound to that exact live
+ * dispatch, setting and output source (the same context reaches the preflight and the
+ * dispatch). Any other dispatch (another model, an unverified or closed attempt) carries
+ * none, so a never-probed setting stays refused by the route's own policy.
+ *
+ * The fallback seal: every operation's context carries the route's own fallback
+ * authorization bound to that operation (the production context construction). An operation
+ * naming a `fallbackPeer` gets that authorization sealed for exactly that peer — nothing else
+ * differs, nothing is widened — so the route's own fallback admission decides; an operation
+ * whose peer cannot be sealed (the route carries no fallback authorization) is refused
+ * before dispatch (`fallback-unsealed`), never dispatched unsealed.
  */
 export function probeOperationDispatcher(attempt: ProbeAttempt): ProbeOperationDispatcher | undefined {
   const runtime = liveRuntime(attempt);
@@ -106,17 +132,29 @@ export function probeOperationDispatcher(attempt: ProbeAttempt): ProbeOperationD
     list.push(structuredClone(handle));
     handles.set(opId, list);
   };
-  const refusedBefore = (request: DispatchRequest, operation: ProbeOperation): string | undefined => {
-    const signal = new AbortController().signal;
+  // The contract's probe confirmation, minted only for a dispatch that IS this route's probe.
+  const confirmationFor = (target: ProbeLeasedWorker, request: DispatchRequest): ProbeConfirmation | undefined => {
+    try { return confirmProbeDispatch(attempt, target.confinement, request); } catch { return undefined; }
+  };
+  /**
+   * ONE context per operation (the preflight and the dispatch see the same one), with the
+   * operation's fallback authorization sealed for its fallback peer; undefined when that peer
+   * cannot be sealed.
+   */
+  const contextOf = (target: ProbeLeasedWorker, request: DispatchRequest, operation: ProbeOperation, signal: AbortSignal,
+    onBackendHandle: (handle: BackendHandle) => void = record(request.opId)): DriverContext | undefined => {
+    const context = runtime.contextFor(target, signal, onBackendHandle, confirmationFor(target, request));
+    const peer = fallbackPeerOf(operation);
+    if (peer === undefined) return context;
+    const authorization = context.fallbackAuthorization;
+    if (!authorization || authorization.opId !== request.opId || authorization.attemptId !== request.attemptId) return undefined;
+    return { ...context, fallbackAuthorization: Object.freeze({ ...authorization, peer }) };
+  };
+  const refusedBefore = (request: DispatchRequest, operation: ProbeOperation, context: DriverContext): string | undefined => {
     let envelope;
-    try { envelope = runtime.driver.preflight?.(request, runtime.contextFor(worker(request), signal)); } catch { envelope = undefined; }
+    try { envelope = runtime.driver.preflight?.(request, context); } catch { envelope = undefined; }
     return envelope?.code ?? capRefusal(runtime, request, operation);
   };
-  // The worker a request was built for (a request carries its worker's issued confinement).
-  const workers = new Map<string, ProbeLeasedWorker>();
-  const worker = (request: DispatchRequest) => workers.get(request.attemptId)!;
-  const settle = async (target: ProbeLeasedWorker, request: DispatchRequest, signal: AbortSignal): Promise<Settlement> =>
-    await runtime.driver.dispatch(request, runtime.contextFor(target, signal, record(request.opId)));
 
   const dispatcher: ProbeOperationDispatcher = {
     async dispatch(operation) {
@@ -125,13 +163,14 @@ export function probeOperationDispatcher(attempt: ProbeAttempt): ProbeOperationD
       if (operation.tools?.length || operation.staleAttempt !== undefined) {
         throw new Error("attempt-only tools and a superseded attempt run only on the attempt's own workers (dispatchOnWorker)");
       }
-      const fresh = await runtime.establishFresh(operation.label);
-      workers.set(fresh.attemptId, fresh);
+      const fresh = await runtime.establishFresh(operation.label, operation.schema);
       try {
         const request = operationRequest(fresh, operation, fresh.opId);
-        const code = refusedBefore(request, operation);
+        const context = contextOf(fresh, request, operation, new AbortController().signal);
+        if (!context) return { dispatched: false, request, code: "fallback-unsealed" };
+        const code = refusedBefore(request, operation, context);
         if (code !== undefined) return { dispatched: false, request, code };
-        const settlement = await settle(fresh, request, new AbortController().signal);
+        const settlement = await runtime.driver.dispatch(request, context);
         return { dispatched: true, request, settlement };
       } finally {
         await runtime.releaseWorker(fresh);
@@ -143,47 +182,58 @@ export function probeOperationDispatcher(attempt: ProbeAttempt): ProbeOperationD
       if (index !== 0 && index !== 1) throw new TypeError("an attempt has exactly two workers");
       if (runtime.closed()) throw new Error("the probe attempt is closed");
       if (used.has(index)) throw new Error(`the attempt's worker ${index === 0 ? "a" : "b"} already ran its one held operation`);
-      // Presenting a superseded attempt to the worker's broker needs a credential of that
-      // attempt on the per-worker broker and the broker's own refusal record, which neither
-      // the broker contract nor the endpoint offers yet: a named missing implementation (the
-      // worker's one held operation is NOT consumed), never a turn run without its stale control.
-      if (operation.staleAttempt !== undefined) {
-        throw new InstrumentSourceUnavailable("mcpInjectionScope", implementationAbsence("contract",
-          "a superseded-attempt credential on a per-worker broker and its refusal record (contracts/broker.ts WorkerBroker, boundary/broker-endpoint.ts)",
-          "the per-worker broker authenticates only its one issued attempt, so the supervisor cannot present a superseded attempt to it"));
-      }
       const target = runtime.workers[index];
-      workers.set(target.attemptId, target);
       const request: DispatchRequest = { ...operationRequest(target, operation, target.opId), callIdentity: target.request.callIdentity };
       // The operation's attempt-only tools must already be in the worker's OWN grant (never widened here).
-      const missing = (operation.tools ?? []).filter((tool) => !target.grant.tools.allow.includes(tool) || target.grant.tools.deny.includes(tool));
+      const tools = operation.tools ?? [];
+      const missing = tools.filter((tool) => !target.grant.tools.allow.includes(tool) || target.grant.tools.deny.includes(tool));
       if (missing.length > 0) return { dispatched: false, request, code: "tool-not-granted" };
-      const code = refusedBefore(request, operation);
+      // A superseded attempt is another attempt of this worker, presented for the operation's own tools.
+      if (operation.staleAttempt !== undefined && operation.staleAttempt === target.attemptId) {
+        return { dispatched: false, request, code: "stale-attempt-is-live" };
+      }
+      if (operation.staleAttempt !== undefined && tools.length === 0) {
+        return { dispatched: false, request, code: "stale-attempt-without-tool" };
+      }
+      // The attempt worker was issued for the structured probe call's rung: a free-text
+      // operation cannot open its child under that issuance (refused here, typed, never the
+      // operation silently given a schema it did not ask for).
+      if (operation.schema === undefined && target.confinement.spawn.outputSource !== "text") {
+        return { dispatched: false, request, code: "output-source-mismatch" };
+      }
+      const context = contextOf(target, request, operation, new AbortController().signal);
+      if (!context) return { dispatched: false, request, code: "fallback-unsealed" };
+      const code = refusedBefore(request, operation, context);
       if (code !== undefined) return { dispatched: false, request, code };
+      // The stale control (contract round 23): the supervisor presents the credential of a
+      // SUPERSEDED attempt of this worker to the worker's own broker, through the private
+      // broker path, for each of the operation's tools — the broker refuses it and records the
+      // refusal itself (`foreignAttempt`); the turn below runs on the worker's live attempt.
+      if (operation.staleAttempt !== undefined) await runtime.presentSuperseded(target, operation.staleAttempt, tools);
       used.add(index);
-      const settlement = await settle(target, request, new AbortController().signal);
+      const settlement = await runtime.driver.dispatch(request, context);
       return { dispatched: true, request, settlement };
     },
 
     async hold(operation) {
       requireOperation(operation);
       if (runtime.closed()) throw new Error("the probe attempt is closed");
-      const fresh = await runtime.establishFresh(operation.label);
-      workers.set(fresh.attemptId, fresh);
+      const fresh = await runtime.establishFresh(operation.label, operation.schema);
       const request = operationRequest(fresh, operation, fresh.opId);
-      const code = refusedBefore(request, operation);
-      if (code !== undefined) {
-        await runtime.releaseWorker(fresh);
-        throw new Error(`the held operation was refused before dispatch (${code})`);
-      }
       const abort = new AbortController();
       let started!: () => void;
       const startedOnce = new Promise<void>((resolve) => { started = resolve; });
       const onHandle = record(request.opId);
+      const context = contextOf(fresh, request, operation, abort.signal, (handle) => { onHandle(handle); started(); });
+      const code = context ? refusedBefore(request, operation, context) : "fallback-unsealed";
+      if (code !== undefined) {
+        await runtime.releaseWorker(fresh);
+        throw new Error(`the held operation was refused before dispatch (${code})`);
+      }
       let cancelled = false;
       let released = false;
       let settledAfterCancel = false;
-      const running = runtime.driver.dispatch(request, runtime.contextFor(fresh, abort.signal, (handle) => { onHandle(handle); started(); }))
+      const running = runtime.driver.dispatch(request, context!)
         .then((settlement) => { settledAfterCancel = cancelled; return { settlement }; }, (error: unknown) => ({ error }));
       // The operation is held once the driver reports its first backend handle (or it settles early).
       await Promise.race([startedOnce, running, new Promise((resolve) => setTimeout(resolve, HOLD_START_MS))]);
@@ -210,28 +260,42 @@ export function probeOperationDispatcher(attempt: ProbeAttempt): ProbeOperationD
           await runtime.releaseWorker(fresh);
         },
       };
+      heldWorkers.set(held, { runtime, worker: fresh });
       return held;
     },
 
     async lookup(outcome) {
-      // The supervisor's own recovery: the handles it recorded for the operation and the
-      // route's VERIFIED recovery mapping (the operator's provider-recovery evidence), looked
-      // up through the same read-only path as crash recovery. A route without verified
-      // recovery evidence has no mapping to look the operation up by: refused, never guessed.
+      // The ROUTE's own lookup (its `lookupOperation`, on a fresh connection — the operation's
+      // worker and connection are gone), presenting the handles the supervisor RECORDED for
+      // the operation while it ran; never an answer from the supervisor's memory.
       const recorded = handles.get(outcome.request.opId);
       if (!recorded || recorded.length === 0) throw new Error("the supervisor recorded no backend handle for the operation");
+      const binding = { runId: outcome.request.runId, opId: outcome.request.opId, attemptId: outcome.request.attemptId,
+        driver: runtime.driver.id, driverVersion: runtime.driver.version, handles: recorded.map((h) => structuredClone(h)) };
       const evidence = runtime.recoveryEvidence;
-      if (!evidence) throw new Error("the route has no verified provider-recovery evidence, so no recovery mapping to look the operation up by");
-      const report = verifyCapabilityEvidence(evidence.record, evidence.report, evidence.expected);
-      if (report.outcome !== "exercised" || report.subject.driver !== runtime.driver.id || report.subject.mode !== runtime.route) {
-        throw new Error("the route's recovery evidence does not verify for this attempt's driver and mode");
+      if (evidence) {
+        // A probed route: its VERIFIED recovery mapping, through the crash-recovery path.
+        const report = verifyCapabilityEvidence(evidence.record, evidence.report, evidence.expected);
+        if (report.outcome !== "exercised" || report.subject.driver !== runtime.driver.id || report.subject.mode !== runtime.route) {
+          throw new Error("the route's recovery evidence does not verify for this attempt's driver and mode");
+        }
+        const recovery: DispatchRecovery = { probeId: report.probeId, reportDigest: report.evidenceDigest, route: report.subject.mode,
+          mapping: structuredClone(report.recoveryMapping) };
+        return await lookupRecordedOperation(runtime.driver, runtime.route, { ...binding, recovery });
       }
-      const recovery: DispatchRecovery = { probeId: report.probeId, reportDigest: report.evidenceDigest, route: report.subject.mode,
-        mapping: structuredClone(report.recoveryMapping) };
-      return await lookupRecordedOperation(runtime.driver, runtime.route, {
-        runId: outcome.request.runId, opId: outcome.request.opId, attemptId: outcome.request.attemptId,
-        driver: runtime.driver.id, driverVersion: runtime.driver.version, recovery, handles: recorded.map((h) => structuredClone(h)),
-      });
+      // The route being probed (no recovery evidence yet — this measurement produces it): the
+      // locator is the operation-level handle the route itself reported for this operation.
+      // Without one, or without a route lookup, nothing identifies the operation uniquely.
+      const locator = [...recorded].reverse().find((handle) => handle.kind === "turn" || handle.kind === "operation");
+      const lookupOperation = runtime.driver.lookupOperation?.bind(runtime.driver);
+      if (!locator || !lookupOperation) return { status: "ambiguous" };
+      const recovery: DispatchRecovery = {
+        probeId: attempt.request.probeId, route: runtime.route,
+        reportDigest: evidenceDigest({ measured: "probe-operation-locator", challenge: attempt.request.challenge, opId: outcome.request.opId }),
+        mapping: { providerKey: "unavailable", operationLocator: { kind: locator.kind as "turn" | "operation", scope: "operation", field: locator.field,
+          wireMethod: locator.wireMethod, lookup: locator.lookup, uniqueAcceptance: true, evidenceRef: `probe-measurement:${outcome.request.opId}` } },
+      };
+      return await lookupOperation({ ...binding, recovery });
     },
   };
   return Object.freeze(dispatcher);
@@ -255,19 +319,30 @@ function scanCheckout(root: string): Map<string, string> {
 /**
  * needs-W6-WIRE-C — the observer of a held probe operation (undefined for any other object or
  * a closed attempt). The checkout writes are the supervisor's own scan of the held worker's
- * checkout. The live process tree needs the launcher's job observer to list a job's process
- * ids, which the boundary does not expose yet: it fails closed as a missing implementation of
- * W6-OSB-B (never an empty tree, which would read as "nothing survived the cancel").
+ * checkout. The live process tree is the launcher's own listing of the held worker's live job
+ * (the contract's `WorkerJobObserver`, `OsBoundaryLauncher.listLiveJobProcesses`, supervisor
+ * only): an observed listing is returned as is (an observed EMPTY job is a fact); a listing
+ * the job observer does not offer stays the typed source-unavailable error naming W6-OSB-B,
+ * and a worker job that is no longer live fails the observation — never an empty tree, which
+ * would read as "nothing survived the cancel".
  */
 export function probeOperationObserver(attempt: ProbeAttempt): OperationProcessObserver | undefined {
-  if (!liveRuntime(attempt)) return undefined;
+  const runtime = liveRuntime(attempt);
+  if (!runtime) return undefined;
   const marks = new Map<string, { readonly checkout: string; readonly files: Map<string, string> }>();
   let next = 0;
   const observer: OperationProcessObserver = {
-    async processTree() {
-      throw new InstrumentSourceUnavailable("cancellation", implementationAbsence("W6-OSB-B",
-        "a process-id listing of a worker's job over the launcher's job observer (boundary/**)",
-        "the launcher's job observer reports a job's fence state only, not the live process ids of the held operation's tree"));
+    async processTree(held) {
+      const entry = heldWorkers.get(held);
+      if (!entry || entry.runtime !== runtime) throw new Error("the held operation is not one this attempt's dispatcher holds");
+      const listing = await runtime.listJobProcesses(entry.worker);
+      if (listing.state === "observed") return Object.freeze(listing.processes.map((process) => process.pid));
+      if (listing.reason === "job-process-list-unavailable") {
+        throw new InstrumentSourceUnavailable("cancellation", implementationAbsence("W6-OSB-B",
+          "the native live-process listing of a worker's job (WorkerJobObserver.listLiveProcesses over the launcher's job observer, boundary/windows)",
+          "the launcher's job observer offers no live-process listing of the held worker's job"));
+      }
+      throw new Error("the held operation's worker job is no longer live: its process tree cannot be observed");
     },
     async checkoutMark(held) {
       const mark = `mark-${++next}`;
@@ -300,6 +375,25 @@ export const probeWorkerBrokers: ProbeWorkerBrokers = (attempt) => {
   return Object.freeze([new GrantCheckedBroker(a.broker, a.grant), new GrantCheckedBroker(b.broker, b.grant)]) as
     readonly [McpBrokerTransport, McpBrokerTransport];
 };
+
+/**
+ * The supervisor observer's refusal ledgers of both attempt workers' brokers, in worker order
+ * (orchestrator decision, contract round 23: ONE source of truth — the contract's own ledger
+ * inside each `WorkerBroker`, handed through `observeRefusals` to the probe session that
+ * constructs the broker and retained per worker). Each counts the refused calls per tool by
+ * cause (`unmounted`, `foreignAttempt`, `foreignWorker`) for the RECEIVING worker and its live
+ * attempt, as the broker itself recorded them. Keyed and failing closed exactly like
+ * `probeWorkerBrokers`: undefined for any other object, a closed attempt, or a worker whose
+ * broker handed over no ledger (the boundary's endpoint does not forward one yet:
+ * needs-W6-OSB-B). A worker never holds one.
+ */
+export function probeBrokerRefusals(attempt: ProbeAttempt): readonly [BrokerRefusalObserver, BrokerRefusalObserver] | undefined {
+  const runtime = liveRuntime(attempt);
+  if (!runtime) return undefined;
+  const [a, b] = runtime.workers;
+  if (!a.refusals || !b.refusals) return undefined;
+  return Object.freeze([a.refusals, b.refusals]) as readonly [BrokerRefusalObserver, BrokerRefusalObserver];
+}
 
 /**
  * needs-W6-WIRE-C — the supervisor ledger's own reconciliation for one probe attempt, on the

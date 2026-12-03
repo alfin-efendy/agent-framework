@@ -44,7 +44,7 @@ import { registryRoot, runDir } from "../contracts/run-registry.ts";
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import {
   NON_WINDOWS_BACKEND_PREREQUISITE, observeIssuedFence,
-  type EstablishedConfinement, type LaunchOutcome, type LaunchRequest,
+  type EstablishedConfinement, type LaunchOutcome, type LaunchRequest, type UnopenedRelease,
 } from "../boundary/os-launcher.ts";
 import { PerWorkerBrokerEndpoint, type BrokerPeer } from "../boundary/broker-endpoint.ts";
 import { IDENTITY_POOL_PREREQUISITE } from "../boundary/identity.ts";
@@ -151,12 +151,16 @@ export interface ConfinedWorkerLauncher {
   readonly launcher: {
     establish(request: LaunchRequest): Promise<LaunchOutcome>;
     /**
-     * The launcher's release of an established worker whose child was never created
-     * (`OsBoundaryLauncher.releaseUnopened`): native cleanup must verify before the
-     * identity and broker leases are reusable. It is never a fence witness; it refuses
-     * (false) an opened or still-live worker, which is then released only on its fence.
+     * The launcher's release of an established worker (`OsBoundaryLauncher.releaseUnopened`,
+     * contract round 23): it records the cancellation at once — no child of that issuance
+     * starts afterwards — and resolves to `released` (native cleanup verified; the leases
+     * are reusable), `started` (a child had already started: it is released only on the
+     * launcher's own fence witness), `pending` (a named condition — a busy or unavailable
+     * registry, native cleanup still running — the release stays requested and is retried)
+     * or `unknown` (no live issuance answers). Never a fence witness itself; only `released`
+     * returns the leases.
      */
-    releaseUnopened?(confinement: EstablishedConfinement): boolean;
+    releaseUnopened?(confinement: EstablishedConfinement): UnopenedRelease | Promise<UnopenedRelease>;
   };
   /**
    * Resolve the selected route of an `os-process` driver: for one dispatch, or for a
@@ -179,6 +183,11 @@ export interface ConfinedWorkerLauncher {
    * provider-acceptance recovery plan of each dispatch (F41); it never enters a context.
    */
   evidence?(driver: AgentDriver, route: string): ConfinedRouteEvidence | undefined;
+  /**
+   * The operator's release budget for this seam's workers (contract round 23; default: the
+   * stated `CONFINED_RELEASE_BUDGET_MS`, retried every `CONFINED_RELEASE_RETRY_MS`).
+   */
+  readonly release?: ConfinedReleaseOptions;
 }
 
 /**
@@ -393,19 +402,58 @@ export function productionDriverContext(input: {
 export type ConfinedRelease = "unopened-released" | "fenced" | "held";
 
 /**
- * Return one established worker's leases, accountably (spec 7.2; review M4, CONTRACT-M2):
- * a worker whose child was never created is released through the launcher's unopened
- * release (native cleanup verified; never a fence witness); an opened worker only on the
- * launcher's own fence witness. Anything else stays `held` and is reported, never
- * assumed released.
+ * The stated budget of one accountable release (contract round 23): how long a release
+ * that is `pending` (a busy or unavailable registry, native cleanup still running), or a
+ * started worker whose fence witness is not observed yet, is retried before the leases are
+ * reported `held`. The launcher's own wait on a busy registry is bounded separately.
+ */
+export const CONFINED_RELEASE_BUDGET_MS = 120_000;
+/** The pause between two attempts of a release that is not settled yet. */
+export const CONFINED_RELEASE_RETRY_MS = 100;
+
+/** The release budget of one call (both default to the stated constants above). */
+export interface ConfinedReleaseOptions {
+  readonly budgetMs?: number;
+  readonly retryMs?: number;
+}
+
+/**
+ * Return one established worker's leases, accountably (spec 7.2; review M4, CONTRACT-M2;
+ * contract round 23). The release is REQUESTED first through the launcher (which records
+ * the cancellation, so no child of the issuance starts afterwards), and awaited:
+ *   - `released`: native cleanup verified — `unopened-released`;
+ *   - `started`: a child had already started — the worker is released only on the
+ *     launcher's own fence witness (`fenced`), never left running and never assumed;
+ *   - `pending`, or a started worker whose witness is not observed yet: never treated as
+ *     released — retried until it settles, within the stated budget, the leases accounted
+ *     as held meanwhile; still unsettled at the budget, the result is `held` (reported,
+ *     never assumed released);
+ *   - `unknown` (no live issuance answers — no retry can settle it): never released either;
+ *     the fence witness is consulted once (an issuance already fenced and cleaned still
+ *     reports its witness), else `held`.
+ * A launcher seam without an unopened release (none to request) consults the fence once, else `held`.
  */
 export async function releaseConfinedWorker(launcher: ConfinedWorkerLauncher["launcher"], confinement: EstablishedConfinement,
-  assignment: OperationAssignment, checkout: string, grant: Grant): Promise<ConfinedRelease> {
-  let unopened = false;
-  try { unopened = launcher.releaseUnopened?.(confinement) === true; } catch { unopened = false; }
-  if (unopened) return "unopened-released";
-  const witness = await observeIssuedFence(confinement.fenceSource, assignment, checkout, grantCanonicalString(grant)).catch(() => undefined);
-  return witness ? "fenced" : "held";
+  assignment: OperationAssignment, checkout: string, grant: Grant, options: ConfinedReleaseOptions = {}): Promise<ConfinedRelease> {
+  const deadline = Date.now() + (options.budgetMs ?? CONFINED_RELEASE_BUDGET_MS);
+  const retryMs = options.retryMs ?? CONFINED_RELEASE_RETRY_MS;
+  const fence = async () => await observeIssuedFence(confinement.fenceSource, assignment, checkout, grantCanonicalString(grant))
+    .catch(() => undefined);
+  for (;;) {
+    let result: UnopenedRelease | undefined;
+    if (launcher.releaseUnopened) {
+      try { result = await launcher.releaseUnopened(confinement); } catch { result = undefined; }
+    }
+    if (result?.state === "released") return "unopened-released";
+    // A started child (or no unopened release to request, or no live issuance answering):
+    // only the launcher's own fence witness returns its leases.
+    if (!launcher.releaseUnopened || result?.state === "started" || result?.state === "unknown") {
+      if (await fence()) return "fenced";
+    }
+    // Only a pending release or a started worker awaiting its witness can still settle.
+    if (!launcher.releaseUnopened || result?.state === "unknown" || Date.now() + retryMs > deadline) return "held";
+    await new Promise((resolve) => setTimeout(resolve, retryMs));
+  }
 }
 
 /** Everything the establishment needs from the dispatch path. */
@@ -527,7 +575,7 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
     try { broker.close(); } catch { /* the launcher claimed it */ }
     // The mismatched worker was never opened: return its leases through the launcher's
     // unopened release (accountable; never a fence witness).
-    const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant);
+    const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant, launch.release);
     recordRelease(input.runDir, request, release, "mismatched-establishment");
     return { established: false, error: refusal("execution-boundary-failed",
       "the launcher returned an establishment that does not bind this route, binary and grant",
@@ -549,15 +597,17 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
     attempt: {
       confinement, fenceSource: confinement.fenceSource, context, abort,
       finish() {
-        // Once: a worker that was never opened (a late refusal, a driver that refused before
+        // A worker that was never opened (a late refusal, a driver that refused before
         // launching) is released through the launcher's unopened release; an opened one on
         // the launcher's own fence witness (idempotent; a writer's capture may already have
-        // observed it). The outcome is recorded durably, so a lease that stays held is
-        // accountable rather than silently leaked.
+        // observed it). Each outcome is recorded durably, so a lease that stays held is
+        // accountable rather than silently leaked; a release still `held` at its budget is
+        // NOT final — the next `finish()` requests and awaits it again (contract round 23).
         finished ??= (async () => {
           abort.abort();
-          const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant);
+          const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant, launch.release);
           try { recordRelease(input.runDir, request, release, "settled"); } catch { /* the release itself already happened */ }
+          if (release === "held") finished = undefined;
           return release;
         })();
         return finished;

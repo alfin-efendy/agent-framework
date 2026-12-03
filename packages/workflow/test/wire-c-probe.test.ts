@@ -22,7 +22,7 @@ import { OsBoundaryLauncher } from "../src/boundary/index.ts";
 import { verifyProbeAttempt, type ProbeAttempt, type ProbeAttemptRequest } from "../src/contracts/index.ts";
 import { buildProductionDrivers, createProbeScopedDaemon, productionRouteDriver, productionRouteResolver } from "../src/daemon.ts";
 import type { EstablishedConfinement, LauncherCrossRunObservation, LauncherCrossRunObservedReply } from "../src/boundary/os-launcher.ts";
-import { establishConfinedWorker, readOnlyAssignment, runRegistryIncarnation, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
+import { establishConfinedWorker, readOnlyAssignment, releaseConfinedWorker, runRegistryIncarnation, type ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
 import { osControlRunControlChannel, type ControlledRun } from "../src/supervisor/run-control.ts";
 import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
 import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT, type CrossRunWorker } from "../src/boundary/bootstrap-probe.ts";
@@ -34,7 +34,8 @@ import { grantCanonicalString } from "../src/permissions/grant.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
-import { ConfinedRecordingDriver, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher, hasTrustedRegistryLayout } from "./_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher, hasTrustedRegistryLayout, tokenSidOf } from "./_confined-doubles.ts";
+import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { markLogExecution } from "../src/supervisor/log-relay.ts";
 import { createRunDirectory, createRunScopedDirectory, ensureTrustedRegistryRoot, RunRegistryRootMissing } from "../src/supervisor/registry-root.ts";
 import { probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers } from "../src/supervisor/probe-operations.ts";
@@ -227,7 +228,10 @@ describe("M4 cleanup: a worker established before a failed setup is released thr
 
   test("a failed native cleanup is reported and the lease stays HELD (never assumed released)", async () => {
     const fixture = confinedLauncher({ accounts: 2, failBootstrapAt: 2, unopenedCleanupFails: true });
-    const factory = factoryOver(fixture, "wc-unopened-held");
+    // A stated short release budget: the pending cleanup is retried until it, then reported held.
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
+      workRoot: freshWorkRoot("wc-unopened-held"), hostOS: HOST, release: { budgetMs: 300, retryMs: 25 } });
     const failed = await factory.openProbeAttempt(offlineRequest());
     expect(failed).toMatchObject({ opened: false, state: "failed" });
     expect((failed as { reason: string }).reason).toMatch(/could not be released/);
@@ -249,8 +253,9 @@ describe("confined dispatch: a worker that was never opened is released accounta
       Object.assign(driver, { preflight: (req: DispatchRequest) => req.confinement
         ? { code: "late-refusal", message: "refused after establishment", remediation: "none", retriable: false } : undefined });
       const workRoot = freshWorkRoot(`wc-late-${cleanupFails}`);
+      // A stated short release budget: a pending cleanup is retried until it, then recorded held.
       const supervisor = new Supervisor({ workRoot, drivers: { confined: driver }, gitRunner: new RecordingGitRunner("c".repeat(40)),
-        hostOS: HOST, launcher: fixture.seam() });
+        hostOS: HOST, launcher: { ...fixture.seam(), release: { budgetMs: 300, retryMs: 25 } } });
       const runId = `run-wc-late-${cleanupFails ? "held" : "released"}-${++unique}`;
       await expect(supervisor.run({ script: "async function run(){ return await agent('x'); }", scriptId: "late", args: null,
         driverId: "confined", callerGrant: WRITE, runId }, WRITE)).rejects.toMatchObject({ envelope: { code: "late-refusal" } });
@@ -606,7 +611,7 @@ describe("the supervisor-side run control of the probe runs (spec 7.2): only the
     const { fixture, attempt, channel, owner, runId } = await openAttempt("wc-ctl-released");
     const [released, live] = [owner(0), owner(1)];
     expect(await channel.control(released, "status", runId(0))).toMatchObject({ value: { state: "held" } });
-    expect(fixture.launcher.releaseUnopened(attempt.workers[0].confinement)).toBe(true);
+    expect(await fixture.launcher.releaseUnopened(attempt.workers[0].confinement)).toEqual({ state: "released" });
     for (const op of ["status", "result", "stop"] as const) denied(await channel.control(released, op, runId(0)));
     expect(await channel.control(live, "status", runId(1))).toMatchObject({ value: { state: "held" } });
   });
@@ -692,7 +697,7 @@ describe("the supervisor-side run control of an OS control attempt's two runs (G
       denied(await channel.control(first, op, "os-control-not-in-this-attempt"));
     }
     expect(await channel.control(first, "status", pair[0].runId)).toMatchObject({ value: { state: "held" } });
-    expect(fixture.launcher.releaseUnopened(pair[0].confinement)).toBe(true);
+    expect(await fixture.launcher.releaseUnopened(pair[0].confinement)).toEqual({ state: "released" });
     for (const op of ["status", "result", "stop"] as const) denied(await channel.control(first, op, pair[0].runId));
     expect(await channel.control(second, "status", pair[1].runId)).toMatchObject({ value: { state: "held" } });
   });
@@ -716,7 +721,7 @@ describe("the supervisor-side run control of an OS control attempt's two runs (G
     expect(() => osControlRunControlChannel(probeRuns, path.dirname(path.join(resolveWorkRoot().workRoot, ...probe.attempt.runStore.split("/")))))
       .toThrow("one OS control attempt");
     // A released lease is not a live worker.
-    expect(fixture.launcher.releaseUnopened(pair[1].confinement)).toBe(true);
+    expect(await fixture.launcher.releaseUnopened(pair[1].confinement)).toEqual({ state: "released" });
     expect(() => osControlRunControlChannel(pair, scope)).toThrow("no live launcher issuance");
   });
 });
@@ -839,30 +844,207 @@ describe("RR18-03: a registry root removed after it was ensured is never recreat
   }, 30_000);
 });
 
-describe("the rig's native creation-time token inspection switch (prepared for contract round 23, RR18-01)", () => {
-  test.if(process.platform === "win32")("with the inspection on, both workers are issued on NATIVE policy-compliant token facts and each open is inspected again", async () => {
-    const fixture = confinedLauncher({ accounts: 2, creationTokenInspection: true });
+describe("contract round 23 (RR18-01, item 7): native token inspection is required on the Windows branch, on any host", () => {
+  test("the rig's creator offers it: both workers are issued on NATIVE policy-compliant facts (Batch logon) and each open is inspected again", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
     const factory = createProbeSessionFactory({ launcher: fixture.launcher,
       drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
-      workRoot: freshWorkRoot("wc-token-switch"), hostOS: HOST });
+      workRoot: freshWorkRoot("wc-token-native"), hostOS: HOST });
     const outcome = await factory.openProbeAttempt(offlineRequest());
     if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
     for (const worker of outcome.attempt.workers) {
       const issuance = launcherIssuanceOf(worker.confinement)!.issuance;
-      expect(issuance.creationToken).toMatchObject({ source: "native", policy: "accepted" });
-      expect(issuance.creationToken?.source === "native" && issuance.creationToken.facts.accountSid).toBe(issuance.principal.toUpperCase());
+      expect(issuance.creationToken).toMatchObject({ source: "native", policy: "accepted", facts: { logonType: 4 } });
+      // A Windows SID principal is its own reading; a POSIX host's uid principal maps to its synthetic SID.
+      expect(issuance.creationToken?.source === "native" && issuance.creationToken.facts.accountSid).toBe(tokenSidOf(issuance.principal));
     }
     await openWorker(fixture.launcher, outcome.attempt, 0);
     expect(fixture.opened).toHaveLength(1);
   });
 
-  test("with the inspection off (the default until round 23), the issued token stays hook-reported only", async () => {
+  test("the deliberate no-capability creator is refused by name before any child runs", async () => {
     const fixture = confinedLauncher({ accounts: 2, creationTokenInspection: false });
     const factory = createProbeSessionFactory({ launcher: fixture.launcher,
       drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
       workRoot: freshWorkRoot("wc-token-off"), hostOS: HOST });
     const outcome = await factory.openProbeAttempt(offlineRequest());
-    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
-    expect(launcherIssuanceOf(outcome.attempt.workers[0].confinement)!.issuance.creationToken).toMatchObject({ source: "hook-reported-only" });
+    expect(outcome).toMatchObject({ opened: false, state: "failed" });
+    expect((outcome as { reason: string }).reason).toContain("must support native creation-time token inspection");
+    expect(fixture.opened).toHaveLength(0);
   });
+});
+
+describe("contract round 23 (RR18-02, XC22-m1): every release is requested, awaited and settled — never assumed", () => {
+  const BUDGET = 30_000;
+  function scopeFactory(fixture: ReturnType<typeof confinedLauncher>, workRoot: string) {
+    return createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route, workRoot, hostOS: HOST });
+  }
+  const released = (worker: ProbeAttempt["workers"][number], launcher: ConfinedWorkerLauncher["launcher"], budgetMs = 20_000) =>
+    releaseConfinedWorker(launcher, worker.confinement, worker.confinement.spawn.assignment, worker.confinement.spawn.checkout,
+      JSON.parse(worker.confinement.spawn.grantCanonical) as Grant, { budgetMs, retryMs: 25 });
+
+  test.if(process.platform === "win32")("a release requested while a sibling establishment is still in its bootstrap completes after the sibling finishes", async () => {
+    const hold = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    // Attempt 1 issues bootstraps 1 and 2; attempt 2's first establishment (3) is held inside its census lock.
+    const fixture = confinedLauncher({ accounts: 4, holdBootstrap: { at: 3, until: hold.promise, entered: entered.resolve } });
+    const workRoot = freshWorkRoot("wc-r23-sibling");
+    const first = await scopeFactory(fixture, workRoot).openProbeAttempt(offlineRequest());
+    if (!first.opened) throw new Error(`the first attempt did not open: ${first.reason}`);
+    const second = scopeFactory(fixture, workRoot).openProbeAttempt(offlineRequest());
+    await entered.promise;
+    let settled: string | undefined;
+    const release = released(first.attempt.workers[0], fixture.seam().launcher).then((result) => (settled = result));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // Requested and recorded, but waiting for the sibling: neither released nor dropped as held.
+    expect(settled).toBeUndefined();
+    hold.resolve();
+    expect(await release).toBe("unopened-released");
+    expect(launcherIssuanceOf(first.attempt.workers[0].confinement)).toBeUndefined();
+    const opened = await second;
+    if (opened.opened) await released(opened.attempt.workers[0], fixture.seam().launcher);
+  }, BUDGET);
+
+  test.if(process.platform === "win32")("a release against an unwritable registry (registry-unavailable) completes after the root is restored", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    const workRoot = freshWorkRoot("wc-r23-unwritable");
+    const outcome = await scopeFactory(fixture, workRoot).openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const worker = outcome.attempt.workers[0];
+    const root = registryRoot(workRoot);
+    const supervisor = windowsApi().currentUserSid();
+    const icacls = (...args: string[]) => {
+      const run = Bun.spawnSync(["icacls", root, ...args]);
+      if (run.exitCode !== 0) throw new Error(`icacls failed: ${run.stderr.toString()}`);
+    };
+    // The supervisor may no longer add the census lock file to the root.
+    icacls("/deny", `*${supervisor}:(WD)`);
+    let settled: string | undefined;
+    let restored = false;
+    try {
+      const release = released(worker, fixture.seam().launcher).then((result) => (settled = result));
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      // Pending (registry-unavailable): never released, never dropped; the issuance stays live and accounted.
+      expect(settled).toBeUndefined();
+      expect(launcherIssuanceOf(worker.confinement)).toBeDefined();
+      icacls("/remove:d", `*${supervisor}`);
+      restored = true;
+      expect(await release).toBe("unopened-released");
+      expect(launcherIssuanceOf(worker.confinement)).toBeUndefined();
+    } finally {
+      if (!restored) icacls("/remove:d", `*${supervisor}`);
+    }
+  }, BUDGET);
+
+  test("a started worker is released only on the launcher's fence witness, which returns its principal to the pool", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    const workRoot = freshWorkRoot("wc-r23-started");
+    const outcome = await scopeFactory(fixture, workRoot).openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    await openWorker(fixture.launcher, outcome.attempt, 0);
+    expect(await released(outcome.attempt.workers[0], fixture.seam().launcher)).toBe("fenced");
+    expect(launcherIssuanceOf(outcome.attempt.workers[0].confinement)).toBeUndefined();
+    expect(await released(outcome.attempt.workers[1], fixture.seam().launcher)).toBe("unopened-released");
+    // Both principals are back in the pool, their run-store entries revoked: a new attempt is issued on them.
+    const again = await scopeFactory(fixture, workRoot).openProbeAttempt(offlineRequest());
+    expect(again).toMatchObject({ opened: true });
+  }, BUDGET);
+
+  test("an unopened worker released through the awaited `released` result never reaches the fence path", async () => {
+    const fixture = confinedLauncher({ accounts: 2 });
+    const outcome = await scopeFactory(fixture, freshWorkRoot("wc-r23-no-fence")).openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const original = outcome.attempt.workers[0].confinement;
+    // A view of the confinement that counts every read of its fence source.
+    let fenceReads = 0;
+    const counted = Object.create(original, { fenceSource: { get() { fenceReads++; return original.fenceSource; } } }) as EstablishedConfinement;
+    const launcher = fixture.seam().launcher;
+    const seam: ConfinedWorkerLauncher["launcher"] = { establish: launcher.establish,
+      releaseUnopened: (confinement) => launcher.releaseUnopened!(confinement === counted ? original : confinement) };
+    expect(await releaseConfinedWorker(seam, counted, original.spawn.assignment, original.spawn.checkout,
+      JSON.parse(original.spawn.grantCanonical) as Grant, { budgetMs: 2_000, retryMs: 25 })).toBe("unopened-released");
+    expect(fenceReads).toBe(0);
+    expect(fixture.releasedUnopened).toEqual([original.spawn.assignment.opId]);
+  }, BUDGET);
+
+  test("pending and unknown are never treated as released: held at the budget, accounted, and settled by a later request", async () => {
+    let cleanupFails = true;
+    const fixture = confinedLauncher({ accounts: 2, unopenedCleanupFails: () => cleanupFails });
+    const outcome = await scopeFactory(fixture, freshWorkRoot("wc-r23-pending")).openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const worker = outcome.attempt.workers[0];
+    // native-cleanup-pending until the budget: held, the issuance still live (the lease accounted).
+    expect(await released(worker, fixture.seam().launcher, 300)).toBe("held");
+    expect(launcherIssuanceOf(worker.confinement)).toBeDefined();
+    // The release stays requested: the worker can no longer be opened.
+    await expect(openWorker(fixture.launcher, outcome.attempt, 0)).rejects.toThrow("pending release");
+    // Requested again: a pending cleanup that clears WITHIN the budget is retried until it settles.
+    setTimeout(() => { cleanupFails = false; }, 200);
+    expect(await released(worker, fixture.seam().launcher, 5_000)).toBe("unopened-released");
+    // An issuance no launcher answers for (unknown) is never released either.
+    const copy = { ...outcome.attempt.workers[1].confinement, spawn: structuredClone(outcome.attempt.workers[1].confinement.spawn) } as EstablishedConfinement;
+    expect(await releaseConfinedWorker(fixture.seam().launcher, copy, copy.spawn.assignment, copy.spawn.checkout,
+      JSON.parse(copy.spawn.grantCanonical) as Grant, { budgetMs: 200, retryMs: 25 })).toBe("held");
+  }, BUDGET);
+
+  test("a dispatch's finish that is still held at its budget is retried by the next finish, never final", async () => {
+    let cleanupFails = true;
+    const fixture = confinedLauncher({ unopenedCleanupFails: () => cleanupFails });
+    const workRoot = freshWorkRoot("wc-r23-finish");
+    const runId = `run-wc-r23-${++unique}`;
+    const checkout = path.join(workRoot, "worktrees", runId);
+    mkdirSync(checkout, { recursive: true });
+    const grant = readOnlyGrant();
+    const branch = `afw/${runId}/s`;
+    const request: DispatchRequest = {
+      opId: `${runId}-call-0`, callIdentity: "call-0", runId, stepId: "s", attemptId: `${runId}-call-0-a1`, prompt: "x", model: MODEL,
+      effort: "default", grant, worktree: { path: checkout, baseCommit: "c".repeat(40), owner: runId, branch },
+      interaction: "autonomous", timeoutMs: 60_000, attachments: [], options: {},
+    };
+    const assignment = readOnlyAssignment({ runId, opId: request.opId, attemptId: request.attemptId, branch,
+      base: "c".repeat(40), inputDigest: evidenceDigest({ runId }), deadlineAt: Date.now() + 60_000 });
+    ensureTrustedRegistryRoot(workRoot);
+    mkdirSync(runDir(workRoot, runId));
+    const admitted = await establishConfinedWorker({ launch: { ...fixture.seam(), release: { budgetMs: 300, retryMs: 25 } },
+      driver: new ConfinedRecordingDriver(fixture.launcher, {}), request, assignment, stepGrant: grant, outputSource: "text", hostOS: HOST,
+      workRoot, runDir: runDir(workRoot, runId) });
+    if (!admitted.established) throw new Error(admitted.error.envelope.message);
+    expect(await admitted.attempt.finish()).toBe("held");
+    cleanupFails = false;
+    expect(await admitted.attempt.finish()).toBe("unopened-released");
+    // Both outcomes are recorded durably, in order.
+    const recorded = readFileSync(path.join(runDir(workRoot, runId), "confined", `${request.opId}.jsonl`), "utf8").trim().split("\n")
+      .map((line) => (JSON.parse(line) as { release: string }).release);
+    expect(recorded).toEqual(["held", "unopened-released"]);
+  }, BUDGET);
+});
+
+describe("contract round 23 (item 3): the probe confirmation admits a NEVER-probed route's setting through a shipping adapter's own policy", () => {
+  test("under the dispatcher's confirmation the subject's setting is admitted and launched; an unverified attempt or another model is refused before any launch", async () => {
+    const request = requestFor("claude-cli", "stream", "stream-json", "claude");
+    // No operator evidence for the route: its adapter's policy refuses any setting it never observed.
+    const { fixture, daemon, probes } = await stockProbes("wc-r23-confirmation");
+    try {
+      const outcome = await probes.openProbeAttempt(request);
+      if (!outcome.opened) throw new Error(`expected an opened attempt: ${JSON.stringify(outcome)}`);
+      const operation = { label: "model", prompt: "report ok", model: MODEL, effort: "medium" };
+      // Unverified: no confirmation, so the adapter's own policy refuses the never-probed setting before any launch.
+      const unconfirmed = await probeOperationDispatcher(outcome.attempt)!.dispatch(operation);
+      const refusedCode = unconfirmed.dispatched ? unconfirmed.settlement.failure?.code : unconfirmed.code;
+      expect(refusedCode).toBe("setting-unsupported");
+      expect(fixture.opened).toHaveLength(0);
+      // Verified: the dispatcher confirms exactly this dispatch; the adapter admits it and launches once.
+      expect(verifyProbeAttempt(request, outcome)).toMatchObject({ verified: true });
+      const confirmed = await probeOperationDispatcher(outcome.attempt)!.dispatch(operation);
+      expect(confirmed).toMatchObject({ dispatched: true });
+      expect(fixture.opened).toHaveLength(1);
+      expect(fixture.opened[0]!.descriptor.assignment.opId).toBe(confirmed.request.opId);
+      // Another model is not the route's probe: refused by the same policy, nothing launched.
+      const other = await probeOperationDispatcher(outcome.attempt)!.dispatch({ ...operation, label: "model-unsupported", model: "another-model" });
+      const otherCode = other.dispatched ? other.settlement.failure?.code : other.code;
+      expect(otherCode).toBe("setting-unsupported");
+      expect(fixture.opened).toHaveLength(1);
+    } finally { await daemon.close(); }
+  }, 30_000);
 });

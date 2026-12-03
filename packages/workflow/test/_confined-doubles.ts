@@ -17,9 +17,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dlopen } from "bun:ffi";
 import * as path from "node:path";
-import { evidenceDigest, ownerRunStoreGrantDigest, type WindowsCreationTokenFacts } from "@afw/schemas";
+import { evidenceDigest, ownerRunStoreGrantDigest, type WindowsCreationTokenFacts, type WindowsInspectedCreationTokenFacts } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
-import { controlFileIdentityFromHandle, installConfinedChildCreator, type ControlFileIdentity } from "../src/boundary/os-launcher.ts";
+import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
+import { WorkerBroker } from "../src/contracts/broker.ts";
+import type { ProbeBrokerConnection, ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
+import { controlFileIdentityFromHandle, installConfinedChildCreator, type ControlFileIdentity, type WorkerJobProcess } from "../src/boundary/os-launcher.ts";
 import { registryRoot, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess, type WinHandle } from "../src/boundary/windows/win-api.ts";
@@ -110,20 +113,57 @@ function bootstrapRunnerReporting(tokenFactsOf?: (principal: string) => WindowsC
 }
 
 /**
- * THE switch for native before-resume token inspection (review RR18-01, contract round 23):
- * when on, every fixture's creator offers the launcher's creation-time token inspection at
- * both bootstrap stages and at every open, over policy-compliant worker token facts for the
- * issued principal (its own account SID, no enabled group, no privilege, medium integrity,
- * Batch logon), and the hook reports the same facts. Off until the contract requires the
- * inspection; flip it here when the round-23 launcher lands (a fixture may still opt in or
- * out with `creationTokenInspection`). Windows principals only (a SID); never on Linux.
+ * THE switch for native before-resume token inspection (review RR18-01, contract round 23 —
+ * now REQUIRED for every Windows-branch establishment and dispatch, on ANY host): on, every
+ * fixture's creator offers the launcher's creation-time token inspection at both bootstrap
+ * stages and at every open, over the policy-compliant facts of a standard batch worker token
+ * (`compliantWorkerTokenFacts`), and the installed hook reports the same facts. A fixture may
+ * still opt out with `creationTokenInspection: false` — the deliberate no-capability fixture,
+ * which the launcher refuses by name before any child runs.
  */
-const NATIVE_TOKEN_INSPECTION = false;
+const NATIVE_TOKEN_INSPECTION = true;
 
-/** Policy-compliant creation-time token facts of an issued Windows worker principal. */
-export function compliantWorkerTokenFacts(principal: string): WindowsCreationTokenFacts {
-  return { accountSid: principal.toUpperCase(), groups: [], privileges: [], integritySid: "S-1-16-8192", logonType: 4 };
+/**
+ * The account SID a worker's token reading carries for an issued principal: a Windows SID
+ * principal is its own (upper case); a POSIX-host rig's uid principal maps to a synthetic
+ * domain-shaped SID (the launcher matches it through the composed `resolvePrincipalSid`).
+ */
+export function tokenSidOf(principal: string): string {
+  return /^\d+$/.test(principal) ? `S-1-5-21-7-7-7-${principal}` : principal.toUpperCase();
 }
+
+/**
+ * The creation-time token facts of a standard batch worker for the account SID `sid`, inside
+ * the round-23 policy: its own account SID; the well-known groups a plain batch logon of a
+ * standard local account carries (Everyone, Local, Batch, Authenticated Users, This
+ * Organization, NTLM authentication, Local account, Users), its logon-session SID and the
+ * medium mandatory label; only the change-notify privilege; medium integrity; the Batch logon
+ * type (4), which native facts must now carry.
+ */
+export function compliantWorkerTokenFacts(sid: string): WindowsInspectedCreationTokenFacts {
+  return {
+    accountSid: sid, integritySid: "S-1-16-8192", logonType: 4,
+    groups: [
+      ...["S-1-1-0", "S-1-2-0", "S-1-5-3", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545"].map((group) => ({ sid: group, attributes: 7 })),
+      { sid: "S-1-5-5-1-2", attributes: 0xc0000007 }, { sid: "S-1-16-8192", attributes: 0x60 },
+    ],
+    privileges: [{ luid: "0000000000000017", attributes: 3 }],
+  };
+}
+
+/**
+ * A probe broker endpoint whose worker broker is the CONTRACT's own `WorkerBroker`, built with
+ * the supervisor's `observeRefusals` (contracts/broker.ts), standing in until the boundary's
+ * endpoint forwards that callback itself (needs-W6-OSB-B). The endpoint stays the real
+ * listener the launcher claims; only its broker is the contract's, so its refusal ledger is
+ * the broker's own.
+ */
+export const contractLedgerBrokerEndpoint: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) => {
+  const endpoint = new PerWorkerBrokerEndpoint<ProbeBrokerConnection>(config, authenticate, networkConnection);
+  const broker = new WorkerBroker<ProbeBrokerConnection>(endpoint.endpoint, structuredClone(config.authority), config.callbacks, authenticate, observeRefusals);
+  Object.defineProperty(endpoint, "broker", { value: broker, writable: false, configurable: true, enumerable: true });
+  return endpoint;
+};
 
 const idle = (text = ""): ConfinedProcess => ({
   stdout: (async function* () { if (text) yield new TextEncoder().encode(text); })(),
@@ -172,17 +212,21 @@ export function confinedLauncher(options: {
   /** The bytes a confined child writes to stdout (a scripted harness wire; default none). */
   readonly childStdout?: (descriptor: EffectiveLaunchDescriptor, args: readonly string[]) => string;
   /** Native cleanup of an unopened worker fails (its lease must then stay held, accountably). */
-  readonly unopenedCleanupFails?: boolean;
+  readonly unopenedCleanupFails?: boolean | (() => boolean);
   /** Refuse the Nth establishment (1-based) at its bootstrap, after earlier ones succeeded. */
   readonly failBootstrapAt?: number;
   /**
    * The creator offers native creation-time token inspection over policy-compliant facts
-   * (default: the module's `NATIVE_TOKEN_INSPECTION` switch on a Windows host). Windows only.
+   * (default: the module's `NATIVE_TOKEN_INSPECTION` switch, on any host). `false` is the
+   * deliberate no-capability creator the launcher refuses.
    */
   readonly creationTokenInspection?: boolean;
+  /** Hold the Nth bootstrap (1-based) — inside its establishment's census lock — until `until` settles. */
+  readonly holdBootstrap?: { readonly at: number; readonly until: Promise<void>; readonly entered?: () => void };
+  /** The job observer's live-process listing of a worker's job (absent: the observer offers none). */
+  readonly jobProcesses?: (descriptor: EffectiveLaunchDescriptor) => readonly WorkerJobProcess[] | undefined;
 } = {}): ConfinedLauncherFixture {
-  const inspectTokens = options.creationTokenInspection ?? (NATIVE_TOKEN_INSPECTION && process.platform === "win32");
-  if (inspectTokens && process.platform !== "win32") throw new Error("creation-time token inspection needs Windows principals (SIDs)");
+  const inspectTokens = options.creationTokenInspection ?? NATIVE_TOKEN_INSPECTION;
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
   // The lease roots live under the work root's suites directory (created on an empty work root).
   const suites = path.join(resolveWorkRoot().workRoot, "suites");
@@ -252,21 +296,29 @@ export function confinedLauncher(options: {
     tokens.set(token, descriptor.principal);
     return token;
   };
-  const runner = inspectTokens ? bootstrapRunnerReporting(compliantWorkerTokenFacts) : trustedBootstrapRunner;
+  const runner = inspectTokens ? bootstrapRunnerReporting((principal) => compliantWorkerTokenFacts(tokenSidOf(principal))) : trustedBootstrapRunner;
+  const jobProcesses = options.jobProcesses;
   const launcher = new OsBoundaryLauncher({
     platform: options.platform ?? "win32",
     identitySource: new FixturePool(accounts),
     applier,
     bootstrapRunner: { ...runner, async runConfinedBootstrap(...args: Parameters<typeof runner.runConfinedBootstrap>) {
       if (++bootstraps === options.failBootstrapAt) throw new Error("the scripted bootstrap failure of this establishment");
+      if (bootstraps === options.holdBootstrap?.at) {
+        options.holdBootstrap.entered?.();
+        await options.holdBootstrap.until;
+      }
       return runner.runConfinedBootstrap(...args);
     } },
+    // The composed token API: the launcher reads each presented handle's facts through it; a
+    // uid principal (a POSIX-host rig) resolves to the synthetic SID its reading carries.
     ...(inspectTokens ? { windowsApi: {
-      lookupAccount: (name: string) => windowsApi().lookupAccount(name),
-      readCreationToken(token: WinHandle): WindowsCreationTokenFacts {
+      lookupAccount: (name: string) => process.platform === "win32" ? windowsApi().lookupAccount(name) : undefined,
+      resolvePrincipalSid: (principal: string) => /^\d+$/.test(principal) ? tokenSidOf(principal) : undefined,
+      readCreationToken(token: WinHandle): WindowsInspectedCreationTokenFacts {
         const principal = tokens.get(token);
         if (principal === undefined) throw new Error("not a creation token this creator presented");
-        return compliantWorkerTokenFacts(principal);
+        return compliantWorkerTokenFacts(tokenSidOf(principal));
       },
     } } : {}),
     fenceObserver: {
@@ -277,6 +329,7 @@ export function confinedLauncher(options: {
         return d ? { jobObject: d.jobObject, challenge: d.challenge, assignment: structuredClone(assignment),
           observation: "terminated" as const, evidence: sha("exited:" + d.challenge) } : undefined;
       },
+      ...(jobProcesses ? { listLiveProcesses: (descriptor: EffectiveLaunchDescriptor) => jobProcesses(descriptor) } : {}),
     },
   });
   // The rig stands in for the operator, who protects a daemon scope's registry root before any
@@ -335,7 +388,7 @@ export function confinedLauncher(options: {
       } catch { return undefined; /* an OS query failed */ }
     },
     releaseUnopened(descriptor) {
-      if (options.unopenedCleanupFails) return false;
+      if (typeof options.unopenedCleanupFails === "function" ? options.unopenedCleanupFails() : options.unopenedCleanupFails) return false;
       applier.revokeAfterRelease(descriptor);
       releasedUnopened.push(descriptor.assignment.opId);
       return true;
