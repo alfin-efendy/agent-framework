@@ -5,8 +5,8 @@
 // every `os.*` item is present, 3 when items are missing (each with remediation text and
 // no secret or path), 1 when a DECLARED item is missing, 2 when it cannot run.
 
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { RUNNER_PROVISIONING_ITEMS, type ProvisioningReport } from "@afw/schemas";
@@ -23,7 +23,37 @@ import { FILE_ACCESS, WindowsApiError } from "../src/boundary/windows/win-api.ts
 import { FakeWindowsApi, firewallPolicyOf, suiteRoot } from "./_boundary-doubles.ts";
 
 // A real work root: the run registry and issuance store detectors inspect the directories themselves.
-const WORK_ROOT = suiteRoot("provisioned-work-root-");
+// Every root this suite creates is tracked: no link it plants may outlive the suite.
+const SUITE_ROOTS: string[] = [];
+function trackedRoot(label: string): string {
+  const root = suiteRoot(label);
+  SUITE_ROOTS.push(root);
+  return root;
+}
+/** Every link (a symbolic link or a junction) under a directory, found WITHOUT following any link. */
+function linksUnder(directory: string): string[] {
+  const found: string[] = [];
+  const visit = (current: string) => {
+    let entries;
+    try { entries = readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) found.push(full);
+      else if (entry.isDirectory()) visit(full);
+    }
+  };
+  visit(directory);
+  return found;
+}
+/** Remove a planted link itself (never its target). */
+const removeLink = (link: string) => { if (lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(link); };
+afterAll(() => {
+  // Teardown: any link still under a root of this suite is removed as a link, and none remains.
+  for (const link of SUITE_ROOTS.flatMap(linksUnder)) removeLink(link);
+  expect(SUITE_ROOTS.flatMap(linksUnder)).toEqual([]);
+});
+
+const WORK_ROOT = trackedRoot("provisioned-work-root-");
 const RUNTIME = "pinned-runtime";
 
 /** A fully provisioned runner, as the shim reports it; each test breaks exactly one fact. */
@@ -183,7 +213,7 @@ describe("the run registry root's descriptor (os.run-registry-protected)", () =>
   const nativeRunner = () => windowsApi().currentUserSid();
   const provisioned = () => {
     const api = new FakeWindowsApi();
-    const root = path.join(suiteRoot("registry-layout-"), "runs");
+    const root = path.join(trackedRoot("registry-layout-"), "runs");
     api.provisionRegistryRoot(root);
     return { api, root };
   };
@@ -244,7 +274,7 @@ describe("the run registry root's descriptor (os.run-registry-protected)", () =>
     // The native reader reports the descriptor's owner: the scratch root's creator, the running account.
     expect(windowsApi().fileSecurity(root).ownerSid).toBe(nativeRunner().toUpperCase());
     expect(runRegistryLayoutError(windowsApi(), root, "S-1-5-21-100-200-300-7001")).toContain("owned by an account other than");
-    const inheriting = path.join(suiteRoot("registry-inheriting-"), "runs");
+    const inheriting = path.join(trackedRoot("registry-inheriting-"), "runs");
     mkdirSync(inheriting);
     expect(runRegistryLayoutError(windowsApi(), inheriting, nativeRunner())).toContain("not protected");
   });
@@ -257,7 +287,7 @@ describe("the issuance store's descriptors (os.issuance-store-protected)", () =>
   const nativeRunner = () => windowsApi().currentUserSid();
   const provisioned = () => {
     const api = new FakeWindowsApi();
-    const workRoot = suiteRoot("store-layout-");
+    const workRoot = trackedRoot("store-layout-");
     const store = path.join(workRoot, "worker-leases");
     for (const directory of [store, path.join(store, "issuances"), path.join(store, "issuances", "cross-run")]) api.provisionRegistryRoot(directory);
     writeFileSync(path.join(store, "issuances", "record.json"), "{}");
@@ -321,8 +351,14 @@ describe("the issuance store's descriptors (os.issuance-store-protected)", () =>
     mkdirSync(path.join(later.store, "observations"));
     expect(issuanceStoreLayoutError(later.api, later.workRoot, runner)).toContain("not protected");
     const linked = provisioned();
-    symlinkSync(linked.workRoot, path.join(linked.store, "redirect"), process.platform === "win32" ? "junction" : "dir");
-    expect(issuanceStoreLayoutError(linked.api, linked.workRoot, runner)).toContain("holds a link");
+    const redirect = path.join(linked.store, "redirect");
+    symlinkSync(linked.workRoot, redirect, process.platform === "win32" ? "junction" : "dir");
+    try { expect(issuanceStoreLayoutError(linked.api, linked.workRoot, runner)).toContain("holds a link"); }
+    finally { removeLink(redirect); }
+    // The link itself is gone; its target (the work root) was never followed or touched.
+    expect(lstatSync(redirect, { throwIfNoEntry: false })).toBeUndefined();
+    expect(existsSync(linked.store)).toBe(true);
+    expect(linksUnder(linked.workRoot)).toEqual([]);
   });
 
   // A real callback (conditional) allow, written through its SDDL form, is reported by the native
@@ -352,7 +388,7 @@ describe("the issuance store's descriptors (os.issuance-store-protected)", () =>
 describe("the Windows worker identity pool names only provisioning item ids", () => {
   test("its prerequisite is exactly the missing ids; it is provisioned only when every item is present", () => {
     const { api, accounts, probe } = provisioned();
-    const root = suiteRoot("win-identity-");
+    const root = trackedRoot("win-identity-");
     let report = detectWindowsProvisioning(probe({ env: {} }));
     const source = new (class extends WindowsWorkerIdentitySource { protected override leaseRoot() { return root; } })(accounts,
       { detect: () => report, api: () => api, ttlMs: 0 });
@@ -395,7 +431,7 @@ describe("scripts/provision-check.ts", () => {
   });
 
   test("on this runner the script exits 3 and lists the missing os.* items without printing the work root", () => {
-    const root = suiteRoot("provision-check-");
+    const root = trackedRoot("provision-check-");
     mkdirSync(path.join(root, "runner"));
     writeFileSync(path.join(root, "runner", "provisioning.json"), JSON.stringify({ items: [] }));
     const env = { ...process.env, AFW_WORK_ROOT: root };

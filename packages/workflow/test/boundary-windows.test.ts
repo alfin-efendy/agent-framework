@@ -1944,20 +1944,30 @@ describe("a planted link at the issued control name causes zero connections and 
     expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
     // The watcher works: an ordinary non-blocking open through a link to the FIFO is seen.
     const witness = path.join(directory, "witness.txt");
-    symlinkSync(fifo, witness);
-    let writer = watch(fifo);
-    await Bun.sleep(150);
-    closeSync(openSync(witness, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
-    expect(await outcome(writer)).toBe("connected");
     const checkout = path.join(directory, "checkout");
-    mkdirSync(checkout);
     const controlFile = path.join(checkout, "control.txt");
-    symlinkSync(fifo, controlFile);
-    writer = watch(fifo);
-    await Bun.sleep(150);
-    expect(() => inspectControlFile(controlFile)).toThrow();
-    expect(() => measureOpenControlFile(controlFile)).toThrow();
-    expect(await outcome(writer)).toBe("");
+    const planted: string[] = [];
+    try {
+      symlinkSync(fifo, witness);
+      planted.push(witness);
+      let writer = watch(fifo);
+      await Bun.sleep(150);
+      closeSync(openSync(witness, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
+      expect(await outcome(writer)).toBe("connected");
+      mkdirSync(checkout);
+      symlinkSync(fifo, controlFile);
+      planted.push(controlFile);
+      writer = watch(fifo);
+      await Bun.sleep(150);
+      expect(() => inspectControlFile(controlFile)).toThrow();
+      expect(() => measureOpenControlFile(controlFile)).toThrow();
+      expect(await outcome(writer)).toBe("");
+    } finally {
+      for (const link of planted) rmSync(link, { force: true }); // planted links never outlive the test (removed as links)
+    }
+    // Neither link remains, and the FIFO they named was never followed or removed.
+    expect(readdirSync(directory, { recursive: true, withFileTypes: true }).filter((entry) => entry.isSymbolicLink())).toEqual([]);
+    expect(statSync(fifo).isFIFO()).toBe(true);
   }, 60_000);
 });
 
