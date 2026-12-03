@@ -268,9 +268,11 @@ export interface WindowsApi {
   selfInJob(): boolean;
   terminateJob(job: WinHandle, exitCode: number): void;
   /**
-   * The job's own live processes as the OS lists them, each confirmed still a member of the
-   * job and identified by its creation time (a process id the job no longer holds is left out).
-   * Throws when the OS cannot answer: an empty list always means an observed empty job.
+   * The job's own live processes as the OS lists them, each read through its own handle,
+   * confirmed still a live member of the job and identified by its creation time. Throws when
+   * the OS cannot answer, INCLUDING when any listed process cannot be opened (its object may deny
+   * the supervisor), is no longer a member, has exited or cannot be timed: a listing is never
+   * shortened, and an empty list always means an observed empty job.
    */
   jobProcesses(job: WinHandle): readonly JobProcess[];
 

@@ -25,8 +25,13 @@
 // reached its job is confirmed EXITED, every grant is revoked and verified, the broker
 // lease is released and the token is closed. Until then the session stays recorded
 // (quarantined: no new child can be created) with the handles it still needs, every
-// `releaseWorker` retries exactly what is left and throws, and the identity lease is
-// kept (the principal can never be leased again while state survives).
+// `releaseWorker` (awaited by the launcher; no step of it blocks the event loop) retries
+// exactly what is left and rejects with a typed `WorkerReleaseFailed`, and the identity lease
+// is kept (the principal can never be leased again while state survives: the cleanup-gated
+// identity source refuses to return it). Every wait of a release is BOUNDED: one pass waits at
+// most `quiesceTimeoutMs` (default 5 s) for all of the worker's jobs and stray children
+// together — a job that never quiesces ends the pass with a named `WorkerQuiesceTimeout`
+// carrying that budget — plus the access-list lock's own bounded wait.
 
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -53,6 +58,27 @@ const accessLevel = (mask: number): "none" | "read" | "write" =>
 export const WINDOWS_CREATOR_REVISION = "afw-windows-creator/1";
 export const DEFAULT_ACTIVE_PROCESS_LIMIT = 32;
 
+/**
+ * A release pass ran out of its stated quiesce budget: a worker job was not reported EMPTY (or a
+ * stray child was not confirmed exited) within `budgetMs`. The state stays recorded for a retry.
+ */
+export class WorkerQuiesceTimeout extends Error {
+  override readonly name = "WorkerQuiesceTimeout";
+  constructor(readonly subject: "job" | "child", readonly budgetMs: number) {
+    super(subject === "job"
+      ? "A worker job was not observed empty within the " + budgetMs + " ms release budget"
+      : "A created worker child was not confirmed exited within the " + budgetMs + " ms release budget");
+  }
+}
+
+/** A release that left native state behind: every cause of the pass is named; the lease stays held. */
+export class WorkerReleaseFailed extends Error {
+  override readonly name = "WorkerReleaseFailed";
+  constructor(readonly causes: readonly unknown[]) {
+    super("Releasing the worker failed: " + (causes[0] instanceof Error ? causes[0].message : "a cleanup step failed"));
+  }
+}
+
 /** The system variables a worker inherits by name (never the supervisor's credentials or tokens). */
 const SYSTEM_VARIABLES = ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PATH"];
 
@@ -75,7 +101,10 @@ export interface WindowsCreatorOptions {
   readonly credentialRef?: (account: string) => string;
   /** The probe program and the installed hook adapter to stage into each worker home. */
   readonly sources?: { readonly probe: string; readonly hookAdapter: string; readonly hookCore: string };
-  /** Milliseconds a cleanup waits for a terminated job or child to be observed gone. */
+  /**
+   * The quiesce budget in milliseconds (default 5 000): the longest one release pass waits for
+   * all of a worker's terminated jobs and stray children together to be observed gone.
+   */
   readonly quiesceTimeoutMs?: number;
 }
 
@@ -116,6 +145,8 @@ interface Session {
   readonly controlReceivers: Map<number, { readonly pid: number; readonly principal: string; readonly inJob: true }>;
   /** Settles once the session's grants, logon and effective-rights check are done (it rejects when setup failed). */
   ready?: Promise<void>;
+  /** The cleanup pass in progress: a concurrent release joins it rather than racing it. */
+  cleaning?: Promise<unknown[]>;
 }
 
 /** What remains of a worker's OS state (the fence observer's quiescence input). */
@@ -206,7 +237,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     for (const stage of ["probe", "harness"] as const) {
       const job = session.jobs.get(stageLabel(stage));
       if (!job || job.closed) continue;
-      if (!await this.#endJob(job)) clean = false;
+      if (await this.#endJob(job, Date.now() + this.#quiesceMs) !== undefined) clean = false;
     }
     return clean;
   }
@@ -443,15 +474,18 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * Revoke everything held for a worker lease: every job terminated and observed EMPTY
    * then closed, every orphan confirmed exited, the grants revoked and verified, the
    * broker lease released and the token closed. It retries whatever a previous attempt
-   * left and throws while anything remains, so the lease is never released early.
+   * left and rejects with `WorkerReleaseFailed` while anything remains, so the lease is never
+   * released early. Every wait (a job quiescing, an orphan exiting, the access-list lock) is
+   * awaited and bounded: a job that never quiesces rejects within the quiesce budget with a
+   * `WorkerQuiesceTimeout` among the causes.
    */
-  releaseWorker(workerId: string): void {
+  async releaseWorker(workerId: string): Promise<void> {
     const failures: unknown[] = [];
     for (const session of [...this.#sessions.values()]) {
       if (session.descriptor.workerId !== workerId) continue;
-      failures.push(...this.#cleanup(session));
+      failures.push(...await this.#cleanupAsync(session));
     }
-    if (failures.length) throw new Error("Releasing the worker failed: " + (failures[0] as Error).message);
+    if (failures.length) throw new WorkerReleaseFailed(failures);
   }
 
   /**
@@ -480,17 +514,31 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return (await this.#cleanupAsync(session)).length === 0;
   }
 
-  /** `#cleanup` without blocking: jobs and orphans are awaited and the grants revoked under the awaited lock. */
-  async #cleanupAsync(session: Session): Promise<unknown[]> {
+  /**
+   * One idempotent cleanup pass over a session, without blocking: every step runs (each is
+   * strictly more restrictive on its own), jobs and orphans are awaited and the grants revoked
+   * under the awaited lock; a step that fails leaves its state recorded for the next pass, and
+   * the session is deleted only when nothing is left.
+   */
+  #cleanupAsync(session: Session): Promise<unknown[]> {
+    session.cleaning ??= this.#cleanupPass(session).finally(() => { delete session.cleaning; });
+    return session.cleaning;
+  }
+
+  async #cleanupPass(session: Session): Promise<unknown[]> {
     const api = this.#api;
     const failures: unknown[] = [];
     session.released = true;
+    // ONE budget for the whole pass: every job and stray child of the worker together.
+    const deadline = Date.now() + this.#quiesceMs;
     for (const job of session.jobs.values()) {
       if (job.closed) continue;
-      if (!await this.#endJob(job)) failures.push(new Error("A worker job was not observed empty and closed"));
+      const failure = await this.#endJob(job, deadline);
+      if (failure !== undefined) failures.push(failure);
     }
     for (const orphan of [...session.orphans]) {
-      if (!await this.#terminateConfirmedAsync(orphan.process)) { failures.push(new Error("A created worker child could not be confirmed exited")); continue; }
+      const failure = await this.#terminateConfirmedAsync(orphan.process, deadline);
+      if (failure !== undefined) { failures.push(failure); continue; }
       const remaining: WinHandle[] = [];
       for (const handle of orphan.handles) { try { api.closeHandle(handle); } catch (error) { remaining.push(handle); failures.push(error); } }
       if (remaining.length === 0) session.orphans.splice(session.orphans.indexOf(orphan), 1);
@@ -512,60 +560,27 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return failures;
   }
 
-  async #terminateConfirmedAsync(process: WinHandle): Promise<boolean> {
+  /** Terminate a stray child and confirm its exit by `deadline`: undefined when confirmed, else the named failure. */
+  async #terminateConfirmedAsync(process: WinHandle, deadline: number): Promise<unknown> {
     const api = this.#api;
     try {
-      if (api.exitCode(process) !== undefined) return true;
+      if (api.exitCode(process) !== undefined) return undefined;
       api.terminateProcess(process, 1);
-      const deadline = Date.now() + this.#quiesceMs;
       while (api.exitCode(process) === undefined) {
-        if (Date.now() > deadline) return false;
+        if (Date.now() > deadline) return new WorkerQuiesceTimeout("child", this.#quiesceMs);
         await Bun.sleep(10);
       }
-      return true;
-    } catch {
-      return false;
+      return undefined;
+    } catch (error) {
+      return error;
     }
   }
 
   /**
-   * One idempotent cleanup pass over a session. Every step runs (each is strictly more
-   * restrictive on its own); a step that fails leaves its state recorded for the next
-   * pass, and the session is deleted only when nothing is left.
+   * Terminate a job when it has live processes and wait until the OS reports it EMPTY (throws
+   * otherwise). Used only inside creation, between the job assignment and the resume the contract
+   * requires in the same synchronous turn; every release path awaits `#endJob` instead.
    */
-  #cleanup(session: Session): unknown[] {
-    const api = this.#api;
-    const failures: unknown[] = [];
-    session.released = true;
-    for (const job of session.jobs.values()) {
-      if (job.closed) continue;
-      try { this.#quiesceJob(job.handle); } catch (error) { failures.push(error); continue; }
-      try { api.closeHandle(job.handle); job.closed = true; } catch (error) { failures.push(error); }
-    }
-    for (const orphan of [...session.orphans]) {
-      if (!this.#terminateConfirmed(orphan.process)) { failures.push(new Error("A created worker child could not be confirmed exited")); continue; }
-      const remaining: WinHandle[] = [];
-      for (const handle of orphan.handles) { try { api.closeHandle(handle); } catch (error) { remaining.push(handle); failures.push(error); } }
-      if (remaining.length === 0) session.orphans.splice(session.orphans.indexOf(orphan), 1);
-      else orphan.handles.splice(0, orphan.handles.length, ...remaining);
-    }
-    if (session.releaseBroker) {
-      try { session.releaseBroker(); delete session.releaseBroker; } catch (error) { failures.push(error); }
-    }
-    if (session.applied) {
-      try { this.#applier.release(session.descriptor); session.applied = false; } catch (error) { failures.push(error); }
-    }
-    if (session.token !== undefined) {
-      try { api.closeHandle(session.token); delete session.token; } catch (error) { failures.push(error); }
-    }
-    if (failures.length === 0) {
-      this.#sessions.delete(session.descriptor);
-      this.#retired.add(session.descriptor);
-    }
-    return failures;
-  }
-
-  /** Terminate a job when it has live processes and wait until the OS reports it EMPTY (throws otherwise). */
   #quiesceJob(job: WinHandle): void {
     const api = this.#api;
     if (api.jobAccounting(job).activeProcesses > 0) api.terminateJob(job, 1);
@@ -774,20 +789,24 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     }
   }
 
-  async #endJob(job: LiveJob): Promise<boolean> {
+  /**
+   * Terminate a job and await the OS reporting it EMPTY by `deadline`, then close it: undefined
+   * when done, else the named failure (a `WorkerQuiesceTimeout` when the budget ran out, or the
+   * API error). Never a blocking wait; the job stays recorded on any failure.
+   */
+  async #endJob(job: LiveJob, deadline: number): Promise<unknown> {
     const api = this.#api;
     try {
       if (api.jobAccounting(job.handle).activeProcesses > 0) api.terminateJob(job.handle, 1);
-      const deadline = Date.now() + 5_000;
       while (api.jobAccounting(job.handle).activeProcesses > 0) {
-        if (Date.now() > deadline) return false;
+        if (Date.now() > deadline) return new WorkerQuiesceTimeout("job", this.#quiesceMs);
         await Bun.sleep(20);
       }
       api.closeHandle(job.handle);
       job.closed = true;
-      return true;
-    } catch {
-      return false;
+      return undefined;
+    } catch (error) {
+      return error;
     }
   }
 }

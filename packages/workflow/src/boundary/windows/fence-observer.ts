@@ -27,6 +27,30 @@ import type { JobAccounting, WindowsApi, WinHandle } from "./win-api.ts";
 
 export const WINDOWS_FENCE_PROVISIONING = "windows-job-object-accounting/2";
 
+/** How many times an inconsistent job listing is re-read before it is answered as unavailable. */
+const LISTING_ATTEMPTS = 5;
+/** Milliseconds between two reads of an inconsistent job listing. */
+const LISTING_RETRY_MS = 10;
+
+/**
+ * One read of a job's live processes reconciled with the job's own accounting: the accounting
+ * before and after must be identical (no member joined, left or ended meanwhile) and its active
+ * count must equal the listing's length, each id listed once. Undefined on any failed or
+ * inconsistent read — the caller never treats it as an empty job.
+ */
+function reconciledJobProcesses(api: WindowsApi, job: WinHandle): readonly { readonly pid: number; readonly creationTime: string }[] | undefined {
+  try {
+    const before = api.jobAccounting(job);
+    const listed = api.jobProcesses(job);
+    const after = api.jobAccounting(job);
+    if (before.activeProcesses !== after.activeProcesses || before.totalProcesses !== after.totalProcesses ||
+        before.terminatedProcesses !== after.terminatedProcesses) return undefined;
+    if (listed.length !== after.activeProcesses) return undefined;
+    if (new Set(listed.map((entry) => entry.pid)).size !== listed.length) return undefined;
+    return listed;
+  } catch { return undefined; }
+}
+
 export interface JobObjectFenceOptions {
   /** Milliseconds to wait for terminated jobs to be observed empty. */
   readonly quiesceTimeoutMs?: number;
@@ -77,15 +101,27 @@ export class JobObjectFenceObserver implements WorkerJobObserver {
    * launcher's `listLiveJobProcesses` is the one caller), each confirmed a member of that job
    * and identified by its OS creation time, so a reused process id is told apart. Undefined —
    * never an empty list — when the worker's job is not live for this exact issuance or the OS
-   * cannot answer; an empty list is an observed empty job.
+   * cannot answer. The listing is RECONCILED with the job's own accounting: it is answered only
+   * when the accounting read before and after it is unchanged and its active-process count equals
+   * the listing's length, so a member that cannot be read (its object denies the supervisor) or a
+   * member that left mid-read never shortens the answer. An inconsistent read is retried
+   * (`LISTING_ATTEMPTS`, `LISTING_RETRY_MS` apart) and then answered as unavailable; only a job
+   * the system reports as having zero active processes is ever answered as empty.
    */
-  listLiveProcesses(descriptor: EffectiveLaunchDescriptor): readonly WorkerJobProcess[] | undefined {
-    const live = this.creator.createdJob(descriptor.assignment);
-    if (!live || live.descriptor !== descriptor) return undefined;
-    try {
-      return Object.freeze(this.api.jobProcesses(live.job).map(({ pid, creationTime }) =>
-        Object.freeze({ pid, creationIdentity: "windows-process-creation-time:" + creationTime })));
-    } catch { return undefined; }
+  async listLiveProcesses(descriptor: EffectiveLaunchDescriptor): Promise<readonly WorkerJobProcess[] | undefined> {
+    for (let attempt = 0; attempt < LISTING_ATTEMPTS; attempt++) {
+      if (attempt > 0) await Bun.sleep(LISTING_RETRY_MS);
+      // Resolved again before every (synchronous) read: a job the creator released or closed
+      // while this listing waited is never read through a stale handle.
+      const live = this.creator.createdJob(descriptor.assignment);
+      if (!live || live.descriptor !== descriptor) return undefined;
+      const listed = reconciledJobProcesses(this.api, live.job);
+      if (listed) {
+        return Object.freeze(listed.map(({ pid, creationTime }) =>
+          Object.freeze({ pid, creationIdentity: "windows-process-creation-time:" + creationTime })));
+      }
+    }
+    return undefined;
   }
 
   /** Every job's accounting as the OS reports it (undefined when any read fails). */

@@ -49,7 +49,8 @@ import { TestDoubleBoundary, TestDoubleFenceSource, fixtureFenceBinding, offline
 import { LauncherFenceSource } from "../src/boundary/fence-witness.ts";
 // W3-B Phase-1 confinement layer (imported directly: the main barrel re-exports
 // these through the wave-3 integration task, which runs after W3-B).
-import { BrokerAttemptCredentials, type BrokerAttemptCredential, type BrokerRefusalObserver } from "../src/contracts/broker.ts";
+import { BrokerAttemptCredentials, type BrokerAttemptCredential, type BrokerToolObserver } from "../src/contracts/broker.ts";
+import { BROKER_LISTEN_ATTEMPTS, BROKER_LISTEN_RETRY_MS, BrokerListenerUnavailable, withLoopbackListen } from "../src/boundary/broker-endpoint.ts";
 import {
   OsBoundaryLauncher,
   defaultOsBoundaryLauncher,
@@ -839,6 +840,61 @@ describe("per-worker effective identity (distinct per concurrent worker, spec 7.
 });
 
 describe("per-worker broker endpoint (not shared; peer connection denied, spec 7.2/7.5)", () => {
+  // A transient loopback listen failure (the runtime reports ANY failed listen as "port 0 in use")
+  // is retried a bounded number of times; then a typed, named error carries the underlying code.
+  describe("the loopback listener is retried a bounded number of times, then refused by name", () => {
+    const listenFailure = () => Object.assign(new Error("Failed to start server. Is port 0 in use?"), { code: "EADDRINUSE", syscall: "listen", errno: 0 });
+    const config = () => ({ authority: authorityOf("worker-L", "run-L", workspaceWriteGrant()), callbacks: ["result-tool"] as const });
+    type Asked = { hostname: unknown; port: unknown };
+
+    test("a listen that fails twice then succeeds yields a working loopback endpoint", async () => {
+      const asked: Asked[] = [];
+      let failures = 2;
+      const endpoint = withLoopbackListen((options) => {
+        asked.push({ hostname: options.hostname, port: options.port });
+        if (failures-- > 0) throw listenFailure();
+        return Bun.serve(options);
+      }, () => new PerWorkerBrokerEndpoint<string>(config(), () => undefined));
+      try {
+        expect(asked).toEqual([{ hostname: "127.0.0.1", port: 0 }, { hostname: "127.0.0.1", port: 0 }, { hostname: "127.0.0.1", port: 0 }]);
+        expect(endpoint.endpoint).toMatch(/^127\.0\.0\.1:[1-9][0-9]*$/);
+        // It is a real listener: an unauthenticated request is answered (refused), not unreachable.
+        const response = await fetch("http://" + endpoint.endpoint + "/", { method: "POST", body: "{}" });
+        expect(response.status).toBe(403);
+      } finally { endpoint.close(); }
+    });
+
+    test("a listen that always fails is refused with the named error after exactly the stated attempts, carrying the code", () => {
+      let attempts = 0;
+      const started = Date.now();
+      let failure: unknown;
+      try {
+        withLoopbackListen(() => { attempts++; throw listenFailure(); }, () => new PerWorkerBrokerEndpoint<string>(config(), () => undefined));
+      } catch (error) { failure = error; }
+      expect(attempts).toBe(BROKER_LISTEN_ATTEMPTS);
+      expect(BROKER_LISTEN_ATTEMPTS).toBe(5);
+      expect(failure).toBeInstanceOf(BrokerListenerUnavailable);
+      expect(failure).toMatchObject({ name: "BrokerListenerUnavailable", attempts: BROKER_LISTEN_ATTEMPTS, code: "EADDRINUSE" });
+      expect((failure as Error).message).toBe("The loopback broker listener (127.0.0.1, an OS-chosen port) could not be started after 5 attempts; the last listen failed with EADDRINUSE");
+      expect((failure as Error).message).not.toContain("port 0");
+      expect(Date.now() - started).toBeGreaterThanOrEqual((BROKER_LISTEN_ATTEMPTS - 1) * BROKER_LISTEN_RETRY_MS - 5); // it yielded between attempts
+    });
+
+    test("the honest path listens once; a listener that is not on 127.0.0.1 with a real port is never kept", () => {
+      let listens = 0;
+      const endpoint = withLoopbackListen((options) => { listens++; return Bun.serve(options); },
+        () => new PerWorkerBrokerEndpoint<string>(config(), () => undefined));
+      endpoint.close();
+      expect(listens).toBe(1);
+      let stopped = 0;
+      for (const url of ["http://10.0.0.1:4000/", "http://127.0.0.1/", "http://localhost:4000/"]) {
+        expect(() => withLoopbackListen(() => ({ url: new URL(url), stop: () => { stopped++; } }),
+          () => new PerWorkerBrokerEndpoint<string>(config(), () => undefined))).toThrow("not on 127.0.0.1 with an OS-chosen port");
+      }
+      expect(stopped).toBe(3);
+    });
+  });
+
   // Round 23: the endpoint's refusals are counted, once each, in the contract's ledger
   // (`BrokerRefusalObserver`, handed only to the trusted `observeRefusals` callback).
   test("the endpoint counts each refused tool call once by cause in the contract's ledger, over the network and direct", async () => {
@@ -849,7 +905,7 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
       ["regranted", { ...owner, grant: readOnlyGrant() }],
     ]);
     let current: string | undefined = "own";
-    let observer: BrokerRefusalObserver | undefined;
+    let observer: BrokerToolObserver | undefined;
     const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: owner, callbacks: ["agent", "result-tool"], observeRefusals: (granted) => { observer = granted; } },
       (connection) => authorities.get(connection), () => current);
     try {
@@ -868,6 +924,11 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
       expect((await call("result", { fail: true })).body?.error).toBeDefined();
       expect(counts("absent")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
       expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+      // Admitted calls (contract `BrokerToolObserver`): the answered call and the call the mounted tool itself
+      // failed were both authenticated and admitted (the broker counts before the tool runs); an unmounted
+      // name is no mounted tool.
+      const admitted = () => Object.fromEntries(observer!.readMountedTools().map((tool) => [tool.toolName, tool.admittedCalls]));
+      expect(admitted()).toEqual({ result: 2 });
       // Another attempt of this worker and another worker: each 403 is counted exactly once, by its cause.
       current = "stale";
       expect((await call("result")).status).toBe(403);
@@ -881,17 +942,30 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
       current = "regranted";
       expect((await call("result")).status).toBe(403);
       expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 2 });
+      // The owner itself, refused at the HTTP layer (a browser Origin): 403, neither admitted nor a recorded cause.
+      current = "own";
+      expect((await fetch("http://" + endpoint.endpoint + "/", { method: "POST", headers: { "content-type": "application/json", origin: "http://example.invalid" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "result", arguments: {} } }) })).status).toBe(403);
+      expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 2 });
+      // No refused, unauthenticated, foreign or grant-mismatched request was admitted.
+      expect(admitted()).toEqual({ result: 2 });
+      // The direct path counts an admitted call exactly once too.
+      expect(await endpoint.invoke("own", "result", {})).toBe("ok");
+      expect(admitted()).toEqual({ result: 3 });
       // The direct path counts the same causes, once each.
       await expect(endpoint.invoke("peer", "result", {})).rejects.toThrow("Broker invocation denied");
       await expect(endpoint.invoke("stale", "result", {})).rejects.toThrow("Broker invocation denied");
       await expect(endpoint.invoke("own", "gone", {})).rejects.toThrow("Broker invocation denied");
       expect(counts("result")).toEqual({ unmounted: 0, foreignAttempt: 2, foreignWorker: 3 });
       expect(counts("gone")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
+      expect(admitted()).toEqual({ result: 3 });
       // Once unmounted, the owner's call of that tool is an unmounted refusal.
       await mounted.unmount();
       current = "own";
       expect((await call("result")).body?.error).toBeDefined();
       expect(counts("result")).toEqual({ unmounted: 1, foreignAttempt: 2, foreignWorker: 3 });
+      // The mount history keeps the unmounted tool with its admitted count; the refused call added none.
+      expect(admitted()).toEqual({ result: 3 });
       // The read capability lives only with the observer: the endpoint and its broker expose no ledger.
       expect("read" in endpoint || "refusals" in endpoint || "read" in endpoint.broker).toBe(false);
     } finally { endpoint.close(); }
@@ -905,7 +979,7 @@ describe("per-worker broker endpoint (not shared; peer connection denied, spec 7
     const credentials = new BrokerAttemptCredentials("worker-A");
     const old = credentials.issue(first);
     let presented: BrokerAttemptCredential | undefined = old;
-    let observer: BrokerRefusalObserver | undefined;
+    let observer: BrokerToolObserver | undefined;
     const original = new PerWorkerBrokerEndpoint<BrokerAttemptCredential>({ authority: first, callbacks: ["agent", "result-tool"], observeRefusals: (granted) => { observer = granted; } },
       (credential) => credentials.resolve(credential), () => presented);
     try {

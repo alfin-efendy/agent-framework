@@ -441,14 +441,20 @@ function load(): WindowsApi {
         const view = new DataView(info.buffer);
         const assigned = view.getUint32(0, true), listed = view.getUint32(4, true);
         if (listed < assigned) { if (capacity < 65536) { capacity *= 4; continue; } fail("QueryInformationJobObject", 234); }
+        // Fail closed: EVERY listed id must be read through its own handle, confirmed a live
+        // member of this job and timed. One that cannot be opened (its object may deny this
+        // supervisor), is no longer a member (it exited and its id was reused) or has exited
+        // makes the whole listing unavailable — never a shorter list read as fewer survivors.
         const processes: JobProcess[] = [];
         for (let i = 0; i < listed; i++) {
           const pid = Number(view.getBigUint64(8 + i * 8, true));
           const handle = k.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
-          if (!handle) continue; // exited between the listing and the open: no longer a live member
+          if (!handle) fail("OpenProcess");
           try {
-            // A process id the job no longer holds (reused by another process) is not this job's process.
-            if (!api.inJob(handle, job)) continue;
+            if (!api.inJob(handle, job)) throw new WindowsApiError("IsProcessInJob", 0); // a listed id the job no longer holds
+            const code = new Uint32Array(1);
+            if (!k.GetExitCodeProcess(handle, code)) fail("GetExitCodeProcess");
+            if (code[0] !== 259 /* STILL_ACTIVE */) throw new WindowsApiError("GetExitCodeProcess", 0); // a listed member that has exited
             const creation = new BigUint64Array(1), scratch = new BigUint64Array(3);
             if (!k.GetProcessTimes(handle, creation, scratch.subarray(0, 1), scratch.subarray(1, 2), scratch.subarray(2, 3))) fail("GetProcessTimes");
             processes.push({ pid, creationTime: creation[0]!.toString() });

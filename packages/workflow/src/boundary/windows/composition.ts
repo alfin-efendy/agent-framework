@@ -19,7 +19,7 @@ import { WindowsBootstrapRunner, type CrossRunReceiverSpec, type GitAdminMeasure
 import { WindowsBrokerPrincipalResolver } from "./broker-principal.ts";
 import { WindowsConfinedChildCreator } from "./creator.ts";
 import { JobObjectFenceObserver } from "./fence-observer.ts";
-import { nativelyValidatedIdentitySource, revokingIdentitySource, WindowsWorkerIdentitySource } from "./identity.ts";
+import { cleanupGatedIdentitySource, nativelyValidatedIdentitySource, WindowsWorkerIdentitySource } from "./identity.ts";
 import { detectWindowsProvisioning, missingRunnerItems, workerAccountsOf, type WindowsProvisioningProbe } from "./provisioning.ts";
 import type { TokenFacts, WindowsApi, WinHandle } from "./win-api.ts";
 
@@ -116,7 +116,10 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
   const fenceObserver = new JobObjectFenceObserver(api, creator, applier);
   const pool = internals.pool ?? new WindowsWorkerIdentitySource(roster(), { detect, api: internals.api, leaseRoot: workRoot });
   const validated = nativelyValidatedIdentitySource(pool, { api: internals.api, roster, missing, leaseRoot: () => workRoot });
-  const identitySource = revokingIdentitySource(validated, (workerId) => creator.releaseWorker(workerId));
+  // The launcher awaits the creator's asynchronous `releaseWorker` (the cleanup, bounded by the
+  // creator's quiesce budget) before it releases an identity; the identity release itself only
+  // refuses while the creator still holds the worker's state — it never starts or drops a cleanup.
+  const identitySource = cleanupGatedIdentitySource(validated, (workerId) => creator.holds(workerId));
   const launcher = new OsBoundaryLauncher({ identitySource, applier, bootstrapRunner, fenceObserver, platform: options.platform ?? process.platform,
     windowsApi: launcherWindowsApi(api) });
   installConfinedChildCreator(launcher, creator);

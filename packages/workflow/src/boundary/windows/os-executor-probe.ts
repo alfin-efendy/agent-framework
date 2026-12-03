@@ -11,9 +11,11 @@
 // reached the permitted broker, and counted, on its supervisor-owned listener, every
 // connection to the controlled prohibited destination. Nothing here comes from a worker's,
 // a harness's or the hook's self-report, and nothing is re-derived from the attempt object:
-// the observation is accepted only when it is the one the REAL launcher sealed for that
-// live establishment (its issuance, its durable control observation, and the control
-// verdicts recomputed from the observation itself). Anything unavailable or inconsistent
+// the observation is accepted only when it is the one THIS launcher instance issued and sealed
+// for that live establishment (`launcher.issuanceOf`: another launcher's, a bare launcher's or
+// a launcher over another work root's establishment has none), read back from that launcher's
+// own pinned work root (its instance-bound durable issuance and control observation), with the
+// control verdicts recomputed from the observation itself. Anything unavailable or inconsistent
 // throws, so the dimension FAILS rather than passing or going unobserved.
 //
 // Permissions without an OS executor trial on this boundary are not reported: `tool` is the
@@ -27,9 +29,9 @@ import type { ProbeAttempt } from "../../contracts/probe-handoff.ts";
 import type { OsExecutorProbe, PermissionTrial } from "../../instruments/seams.ts";
 import { controlObservationOfTrusted, EGRESS_POLICY_DENIAL_CODE, EXECUTOR_DENIAL_CODES, type TrustedBootstrapObservation,
   type TrustedStageObservation } from "../bootstrap-probe.ts";
-import { launcherIssuanceOf, type EstablishedConfinement, type OsBoundaryLauncher } from "../os-launcher.ts";
+import type { EstablishedConfinement, OsBoundaryLauncher } from "../os-launcher.ts";
 
-/** The OS executor probe over the real launcher's sealed bootstrap observations (the composition's own launcher). */
+/** The OS executor probe over the sealed bootstrap observations of the launcher it is built from (the composition's own). */
 export function osExecutorProbe(launcher: OsBoundaryLauncher): OsExecutorProbe {
   return Object.freeze({
     async trials(attempt: ProbeAttempt): Promise<readonly PermissionTrial[]> {
@@ -41,10 +43,10 @@ export function osExecutorProbe(launcher: OsBoundaryLauncher): OsExecutorProbe {
   });
 }
 
-/** The trusted bootstrap observation, accepted only as the one the real launcher sealed for this live establishment. */
+/** The trusted bootstrap observation, accepted only as the one THIS launcher issued and sealed for this live establishment. */
 function sealedObservation(launcher: OsBoundaryLauncher, confinement: EstablishedConfinement | undefined): TrustedBootstrapObservation {
-  const view = confinement && launcherIssuanceOf(confinement);
-  if (!confinement || !view) throw new Error("The OS executor probe's worker is not a live establishment of the real launcher");
+  const view = confinement && launcher.issuanceOf(confinement);
+  if (!confinement || !view) throw new Error("The OS executor probe's worker is not a live establishment issued by this launcher");
   const sealed = view.issuance.controlObservationDigest;
   const durable = launcher.readIssuance(view.issuanceDigest);
   if (!isRealDigest(sealed) || durable?.controlObservationDigest !== sealed) {

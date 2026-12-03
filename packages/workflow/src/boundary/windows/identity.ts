@@ -146,16 +146,22 @@ export function nativelyValidatedIdentitySource(inner: WorkerIdentitySource, che
 }
 
 /**
- * Wrap an identity source so every released lease first revokes the worker's OS state
- * (jobs, grants, token). When revocation fails the lease is NOT released: the principal
- * stays occupied until the operator verifies it (fail closed).
+ * Wrap an identity source so a lease returns to the pool ONLY after the worker's native cleanup
+ * completed. The cleanup itself is the creator's asynchronous `releaseWorker`, which the launcher
+ * AWAITS (contract `ConfinedChildCreator.releaseWorker`) before it releases the identity; a
+ * rejection surfaces there. This synchronous release never starts, races or drops a cleanup: it
+ * refuses while `holds(workerId)` reports any recorded state of the worker (a cleanup pending,
+ * running or failed), so the principal stays occupied until a later awaited release completes.
  */
-export function revokingIdentitySource(inner: WorkerIdentitySource, revoke: (workerId: string) => void): WorkerIdentitySource {
+export function cleanupGatedIdentitySource(inner: WorkerIdentitySource, holds: (workerId: string) => boolean): WorkerIdentitySource {
   return {
     get provisioned() { return inner.provisioned; },
     prerequisite: () => inner.prerequisite(),
     allocate: (workerId: string): WorkerIdentity => inner.allocate(workerId),
-    release: (workerId: string) => { revoke(workerId); inner.release(workerId); },
+    release: (workerId: string) => {
+      if (holds(workerId)) throw new Error("Releasing the worker failed: its native cleanup has not completed, so its lease stays occupied");
+      inner.release(workerId);
+    },
     activeCount: () => inner.activeCount(),
   };
 }

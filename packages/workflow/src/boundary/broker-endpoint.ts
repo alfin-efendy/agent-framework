@@ -1,21 +1,79 @@
-import { WorkerBroker, type BrokerAuthority, type BrokeredCallbackKind, type BrokeredToolDescriptor, type BrokerRefusalObserver } from "../contracts/broker.ts";
+import { WorkerBroker, type BrokerAuthority, type BrokeredCallbackKind, type BrokeredToolDescriptor, type BrokerToolObserver } from "../contracts/broker.ts";
 import { grantCanonicalString } from "../permissions/grant.ts";
 
 export interface PerWorkerBrokerConfig {
   readonly authority: BrokerAuthority;
   readonly callbacks: readonly BrokeredCallbackKind[];
   /**
-   * The supervisor observer's capability to read this broker's refusal ledger (contract
-   * `BrokerRefusalObserver`: per tool, the refused calls by cause). Handed only to this trusted
-   * callback, never to the worker transport. Every refusal the endpoint answers — a 403 for a
-   * foreign or superseded authority, a refused `tools/call` — is counted exactly once.
+   * The supervisor observer's capability over this broker's own records (contract
+   * `BrokerToolObserver`: per tool the refused calls by cause, and the mount history with the
+   * calls the broker authenticated and ADMITTED). Handed only to this trusted callback, never to
+   * the worker transport. Every refusal the endpoint answers — a 403 for a foreign or superseded
+   * authority, a refused `tools/call` — is counted exactly once as a refusal and never as an
+   * admitted call; an admitted `tools/call` is counted exactly once, over the network or direct.
    */
-  readonly observeRefusals?: (observer: BrokerRefusalObserver) => void;
+  readonly observeRefusals?: (observer: BrokerToolObserver) => void;
 }
 /** The connection's actual remote address is supplied by the listener. Resolving
  * its OS principal to the assigned worker is the runner backend's responsibility. */
 export interface BrokerPeer { readonly address: string; readonly port: number }
 const leases = new WeakMap<object, { owner: BrokerAuthority; endpoint: string; claimed: boolean; closed: boolean; stop(): void }>();
+
+/** How many times the ephemeral loopback listen is attempted before the endpoint is refused. */
+export const BROKER_LISTEN_ATTEMPTS = 5;
+/** Milliseconds the constructing thread yields between two listen attempts (at most 100 ms in all). */
+export const BROKER_LISTEN_RETRY_MS = 25;
+
+/**
+ * The worker's loopback broker listener could not be started: every one of `attempts` listens on
+ * 127.0.0.1 with an OS-chosen port failed. `code` is the underlying error's code (the runtime
+ * reports ANY failed listen as EADDRINUSE, even with no port requested, so it is carried, never
+ * restated as "port in use"). Nothing falls back to another interface or a fixed port.
+ */
+export class BrokerListenerUnavailable extends Error {
+  override readonly name = "BrokerListenerUnavailable";
+  constructor(readonly attempts: number, readonly code: string | undefined, cause: unknown) {
+    super("The loopback broker listener (127.0.0.1, an OS-chosen port) could not be started after " + attempts +
+      " attempts" + (code ? "; the last listen failed with " + code : ""), { cause });
+  }
+}
+
+type LoopbackServeOptions = Parameters<typeof Bun.serve>[0] & { readonly hostname: "127.0.0.1"; readonly port: 0 };
+type LoopbackListen = (options: LoopbackServeOptions) => { readonly url: URL; stop(closeActiveConnections?: boolean): unknown };
+const nativeListen: LoopbackListen = (options) => Bun.serve(options);
+let listen: LoopbackListen = nativeListen;
+
+/**
+ * TEST SEAM (never on a barrel): run `body` — synchronously — with `seam` standing in for the
+ * runtime's listen, so the bounded retry is observable. The endpoint still asks for 127.0.0.1 on
+ * an OS-chosen port and refuses any listener that is not on 127.0.0.1 with a real port.
+ */
+export function withLoopbackListen<T>(seam: LoopbackListen, body: () => T): T {
+  const previous = listen;
+  listen = seam;
+  try { return body(); } finally { listen = previous; }
+}
+
+/**
+ * Listen on loopback with an OS-chosen port: a failed listen (transient under load: the host may
+ * refuse an ephemeral listen) is retried up to `BROKER_LISTEN_ATTEMPTS` times in all, the thread
+ * yielding `BROKER_LISTEN_RETRY_MS` between attempts; then `BrokerListenerUnavailable`.
+ */
+function listenOnLoopback(options: LoopbackServeOptions): ReturnType<LoopbackListen> {
+  let last: unknown;
+  for (let attempt = 1; attempt <= BROKER_LISTEN_ATTEMPTS; attempt++) {
+    if (attempt > 1) Bun.sleepSync(BROKER_LISTEN_RETRY_MS);
+    let server: ReturnType<LoopbackListen>;
+    try { server = listen(options); } catch (error) { last = error; continue; }
+    if (server.url.hostname !== "127.0.0.1" || !/^[1-9][0-9]*$/.test(server.url.port)) {
+      try { void server.stop(true); } catch { /* not a listener we keep */ }
+      throw new Error("The broker listener is not on 127.0.0.1 with an OS-chosen port");
+    }
+    return server;
+  }
+  const code = (last as { code?: unknown } | undefined)?.code;
+  throw new BrokerListenerUnavailable(BROKER_LISTEN_ATTEMPTS, typeof code === "string" ? code : undefined, last);
+}
 
 export class PerWorkerBrokerEndpoint<Connection> {
   readonly endpoint: string;
@@ -26,7 +84,7 @@ export class PerWorkerBrokerEndpoint<Connection> {
     networkConnection?: (peer: BrokerPeer) => Connection | undefined) {
     const owner = structuredClone(config.authority);
     this.workerId = owner.workerId;
-    const server = Bun.serve({
+    const server = listenOnLoopback({
       hostname: "127.0.0.1", port: 0, maxRequestBodySize: 1024 * 1024,
       fetch: async (request, listener) => {
         const remote = listener.requestIP(request);

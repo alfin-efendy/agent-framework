@@ -31,7 +31,7 @@ import {
   installConfinedChildCreator, launcherIssuanceOf,
   NON_WINDOWS_BACKEND_PREREQUISITE, OsBoundaryLauncher, probeRunController,
   type ConfinedChildCreator, type GitAdminTrialObservation, type GitAdminTrustedObservation, type OsBoundaryLauncherBackends, type VerifiedHarnessTurnBootstrap,
-  type EffectiveLaunchDescriptor, type EstablishedConfinement,
+  type EffectiveLaunchDescriptor, type EstablishedConfinement, type WorkerJobProcess,
 } from "../src/boundary/os-launcher.ts";
 import {
   controlObservationOfTrusted, controlsFromTrusted, crossRunControlDigest, crossRunEntriesError, expectedLoadedComponents, runStoreEntryDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest,
@@ -49,15 +49,15 @@ import { measureOpenControlFile } from "../src/boundary/windows/handle-identity.
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { registryRoot, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
-import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
+import { WindowsConfinedChildCreator, WorkerQuiesceTimeout, WorkerReleaseFailed } from "../src/boundary/windows/creator.ts";
 import type { ObservedProcess } from "../src/boundary/windows/process.ts";
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
-import { revokingIdentitySource } from "../src/boundary/windows/identity.ts";
+import { cleanupGatedIdentitySource } from "../src/boundary/windows/identity.ts";
 import { createWindowsBoundary, osExecutorProbe, runSamePrincipalMechanismSelfTest } from "../src/boundary/windows/index.ts";
 import type { ProbeAttempt } from "../src/contracts/probe-handoff.ts";
 import { composeWindowsBoundary, launcherWindowsApi } from "../src/boundary/windows/composition.ts";
 import { workerCredentialRef } from "../src/boundary/windows/provisioning.ts";
-import { FILE_ACCESS, logonTypeOfGroups, secretBuffer, WindowsApiError, type TokenFacts, type WindowsApi } from "../src/boundary/windows/win-api.ts";
+import { FILE_ACCESS, logonTypeOfGroups, secretBuffer, WindowsApiError, type TokenFacts, type WindowsApi, type WinHandle } from "../src/boundary/windows/win-api.ts";
 import { failWithCleanup, NativeFrame } from "../src/boundary/windows/ffi-guards.ts";
 import type { WorkerIdentitySource } from "../src/boundary/identity.ts";
 import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } from "../src/permissions/grant.ts";
@@ -103,6 +103,186 @@ const TOP_LEVEL_WRITE_MS = 10_000;
 const LAUNCHER_ROOT = process.platform === "win32" ? isolateLauncherWorkRoot("win-launcher-root-") : undefined;
 afterAll(() => LAUNCHER_ROOT?.restore());
 
+// ---- Native token fixtures (RR20-03): built from rights the test itself establishes and checks,
+// each behind a NAMED prerequisite probed once at collection. Where it holds the native check runs
+// with full strength; where it does not, the check is reported skipped with the prerequisite in its
+// name — never a failure and never a silent pass.
+
+/** A native fixture prerequisite, probed once: `title` names it in the report when it is absent. */
+function nativePrerequisite(prerequisite: string, probe: () => void, host: string = process.platform): { readonly ready: boolean; title(name: string): string } {
+  let ready = host === "win32";
+  if (ready) { try { probe(); } catch { ready = false; } }
+  return Object.freeze({ ready, title: (name: string) => ready ? name : name + " — skipped: fixture prerequisite absent: " + prerequisite });
+}
+
+const nativeTokenApi = () => ({
+  kernel: dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" },
+    LocalFree: { args: ["u64"], returns: "u64" }, GetLastError: { args: [], returns: "u32" } }),
+  advapi: dlopen("advapi32.dll", {
+    OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
+    DuplicateTokenEx: { args: ["u64", "u32", "ptr", "u32", "u32", "ptr"], returns: "i32" },
+    AdjustTokenPrivileges: { args: ["u64", "i32", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    CreateRestrictedToken: { args: ["u64", "u32", "u32", "ptr", "u32", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
+    GetLengthSid: { args: ["u64"], returns: "u32" },
+    SetTokenInformation: { args: ["u64", "u32", "ptr", "u32"], returns: "i32" },
+  }),
+});
+
+/** This account's own token, opened with exactly the rights the fixtures need (TOKEN_ASSIGN_PRIMARY | DUPLICATE | QUERY | ADJUST_DEFAULT). */
+function openOwnToken(native: ReturnType<typeof nativeTokenApi>): bigint {
+  const own = new BigUint64Array(1);
+  if (!native.advapi.symbols.OpenProcessToken(native.kernel.symbols.GetCurrentProcess(), 0x1 | 0x2 | 0x8 | 0x80, own)) throw new Error("OpenProcessToken failed");
+  return own[0]!;
+}
+
+/** A restricted copy of `own`: every privilege but SeChangeNotify removed, the named groups deny-only, medium integrity. */
+function restrictedCopy(native: ReturnType<typeof nativeTokenApi>, own: bigint, denyOnly: readonly string[]): bigint {
+  const { kernel, advapi } = native;
+  const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
+  const sidOf = (text: string) => {
+    const out = new BigUint64Array(1);
+    if (!advapi.symbols.ConvertStringSidToSidW(wide(text), out)) throw new Error("ConvertStringSidToSidW failed");
+    return out[0]!;
+  };
+  const sids = denyOnly.map(sidOf);
+  const table = new BigUint64Array(Math.max(1, sids.length) * 2);
+  sids.forEach((sid, i) => { table[i * 2] = sid; });
+  const token = new BigUint64Array(1);
+  try {
+    if (!advapi.symbols.CreateRestrictedToken(own, 0x1 /* DISABLE_MAX_PRIVILEGE */, sids.length, sids.length ? ptr(table) : null, 0, null, 0, null, token)) {
+      throw new Error("CreateRestrictedToken failed");
+    }
+    const medium = sidOf("S-1-16-8192");
+    try {
+      const label = new BigUint64Array(2);
+      label[0] = medium;
+      label[1] = 0x20n; // SE_GROUP_INTEGRITY
+      if (!advapi.symbols.SetTokenInformation(token[0]!, 25 /* TokenIntegrityLevel */, ptr(label), 16 + advapi.symbols.GetLengthSid(medium))) {
+        kernel.symbols.CloseHandle(token[0]!);
+        throw new Error("SetTokenInformation failed");
+      }
+    } finally { kernel.symbols.LocalFree(medium); }
+    return token[0]!;
+  } finally { for (const sid of sids) kernel.symbols.LocalFree(sid); }
+}
+
+/** A duplicate of `own` on which the fixture DISABLES SeChangeNotifyPrivilege (LUID 23) itself, verified complete. */
+function tokenWithDisabledPrivilege(native: ReturnType<typeof nativeTokenApi>, own: bigint): bigint {
+  const { kernel, advapi } = native;
+  const copy = new BigUint64Array(1);
+  // TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES on an impersonation-level duplicate the fixture owns.
+  if (!advapi.symbols.DuplicateTokenEx(own, 0x8 | 0x20, null, 2 /* SecurityImpersonation */, 2 /* TokenImpersonation */, copy)) throw new Error("DuplicateTokenEx failed");
+  const privileges = new Uint8Array(16);
+  const view = new DataView(privileges.buffer);
+  view.setUint32(0, 1, true);            // PrivilegeCount
+  view.setUint32(4, 23, true);           // LUID.LowPart: SeChangeNotifyPrivilege
+  view.setInt32(8, 0, true);             // LUID.HighPart
+  view.setUint32(12, 0, true);           // Attributes: disabled
+  const ok = advapi.symbols.AdjustTokenPrivileges(copy[0]!, 0, privileges, 0, null, null);
+  const error = kernel.symbols.GetLastError();
+  if (!ok || error === 1300 /* ERROR_NOT_ALL_ASSIGNED: the privilege is not held */) {
+    kernel.symbols.CloseHandle(copy[0]!);
+    throw new Error("AdjustTokenPrivileges could not disable a held privilege");
+  }
+  return copy[0]!;
+}
+
+const RESTRICTED_COPY_FIXTURE = nativePrerequisite(
+  "a restricted, medium-integrity copy of this account's own token (OpenProcessToken for assign-primary, duplicate, query and adjust-default; CreateRestrictedToken; SetTokenInformation)",
+  () => {
+    const native = nativeTokenApi();
+    try {
+      const own = openOwnToken(native);
+      try { native.kernel.symbols.CloseHandle(restrictedCopy(native, own, [])); } finally { native.kernel.symbols.CloseHandle(own); }
+    } finally { native.kernel.close(); native.advapi.close(); }
+  });
+
+const DISABLED_PRIVILEGE_FIXTURE = nativePrerequisite(
+  "a duplicate of this account's own token holding SeChangeNotifyPrivilege, which the fixture disables itself (DuplicateTokenEx; AdjustTokenPrivileges)",
+  () => {
+    const native = nativeTokenApi();
+    try {
+      const own = openOwnToken(native);
+      try { native.kernel.symbols.CloseHandle(tokenWithDisabledPrivilege(native, own)); } finally { native.kernel.symbols.CloseHandle(own); }
+    } finally { native.kernel.close(); native.advapi.close(); }
+  });
+
+/** A real suspended child of this process (`bun --version`, never resumed), assigned to `job`. */
+function suspendedChild(api: WindowsApi, job: bigint): { process: bigint; thread: bigint; pid: number } {
+  const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)];
+  try {
+    const created = api.createProcess({ application: process.execPath, argv: [process.execPath, "--version"],
+      environment: { SystemRoot: process.env.SystemRoot ?? "" }, cwd: process.cwd(),
+      stdio: [pipes[0]!.child, pipes[1]!.child, pipes[2]!.child], breakawayFromParentJob: api.selfInJob() });
+    try { api.assignToJob(job, created.process); } catch (error) {
+      api.terminateProcess(created.process, 1); api.closeHandle(created.thread); api.closeHandle(created.process);
+      throw error;
+    }
+    return created;
+  } finally { for (const pipe of pipes) { api.closeHandle(pipe.child); api.closeHandle(pipe.parent); } }
+}
+
+/** Give a process object a protected EMPTY DACL (what its owner may always do): every query of it is denied. */
+function denyQuery(processHandle: bigint): void {
+  const advapi = dlopen("advapi32.dll", {
+    InitializeAcl: { args: ["ptr", "u32", "u32"], returns: "i32" },
+    SetSecurityInfo: { args: ["u64", "u32", "u32", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+  });
+  try {
+    const acl = new Uint8Array(64);
+    if (!advapi.symbols.InitializeAcl(acl, acl.length, 2 /* ACL_REVISION */)) throw new Error("InitializeAcl failed");
+    // SE_KERNEL_OBJECT; DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    const status = advapi.symbols.SetSecurityInfo(processHandle, 6, 0x4 | 0x80000000, null, null, acl, null);
+    if (status !== 0) throw new Error("SetSecurityInfo failed with " + status);
+  } finally { advapi.close(); }
+}
+
+/** The Win32 error of opening `pid` for a limited query (0 when the open succeeds). */
+function openError(pid: number): number {
+  const kernel = dlopen("kernel32.dll", { OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" },
+    GetLastError: { args: [], returns: "u32" }, CloseHandle: { args: ["u64"], returns: "i32" } });
+  try {
+    const handle = kernel.symbols.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+    if (handle) { kernel.symbols.CloseHandle(handle); return 0; }
+    return kernel.symbols.GetLastError();
+  } finally { kernel.close(); }
+}
+
+/** The native API as a plain object of bound methods (so a test may replace one of them). */
+function boundNative(api: WindowsApi): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (let proto: object | null = api; proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const key of Object.getOwnPropertyNames(proto)) {
+      const value = (api as unknown as Record<string, unknown>)[key];
+      if (!(key in out) && typeof value === "function" && key !== "constructor") out[key] = (value as (...args: unknown[]) => unknown).bind(api);
+    }
+  }
+  return out;
+}
+
+/** The production job observer over one real job (a creator stand-in names it as the issued worker's). */
+function observerOver(api: WindowsApi, job: bigint): { listing(): Promise<readonly WorkerJobProcess[] | undefined> } {
+  const descriptor = Object.freeze({ assignment: Object.freeze({ runId: "native-listing", opId: "op", attemptId: "a1" }) }) as unknown as EffectiveLaunchDescriptor;
+  const creator = { createdJob: () => ({ descriptor, job }) } as unknown as WindowsConfinedChildCreator;
+  const observer = new JobObjectFenceObserver(api, creator, {} as unknown as WindowsConfinementApplier);
+  return { listing: () => observer.listLiveProcesses(descriptor) };
+}
+
+const DENIED_MEMBER_FIXTURE = nativePrerequisite(
+  "a same-principal suspended child whose process object, given a protected empty DACL by the test, refuses this account's query (OpenProcess fails with ERROR_ACCESS_DENIED: the account does not bypass object security)",
+  () => {
+    const api = windowsApi();
+    const job = api.createJob();
+    try {
+      const child = suspendedChild(api, job);
+      try {
+        denyQuery(child.process);
+        if (openError(child.pid) !== 5) throw new Error("this account can still open a process object that denies it");
+      } finally { api.terminateJob(job, 1); api.closeHandle(child.thread); api.closeHandle(child.process); }
+    } finally { api.closeHandle(job); }
+  });
+
 const RUN = randomUUID().slice(0, 8);
 const PINNED = "sha-256:" + "e".repeat(64);
 const DESTINATION = "198.51.100.7:443";
@@ -125,7 +305,7 @@ interface Rig {
 }
 
 function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: readonly string[];
-  verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]; tokenInspection?: false } = {}): Rig {
+  verifyHarnessTurnBootstrap?: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]; tokenInspection?: false; quiesceTimeoutMs?: number } = {}): Rig {
   const root = suiteRoot("win-backend-");
   for (const dir of ["worktrees", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
   const api = new FakeWindowsApi();
@@ -152,14 +332,14 @@ function rig(options: { scenario?: ProbeScenario; live?: boolean; accounts?: rea
   const brokers = new WindowsBrokerPrincipalResolver(api);
   const creator = new WindowsConfinedChildCreator({ api, applier, brokerPrincipals: brokers,
     environment: { PATH: "system-path", SystemRoot: "system-root", AFW_TEST_PROVIDER_KEY: "never-inherited" },
-    digestFile: () => PINNED, resolveExecutable: () => process.execPath, quiesceTimeoutMs: 100 });
+    digestFile: () => PINNED, resolveExecutable: () => process.execPath, quiesceTimeoutMs: options.quiesceTimeoutMs ?? 100 });
   const holder: { listener?: FakeListener } = {};
   const runner = new WindowsBootstrapRunner({ api, creator, workRoot: root, environment: { AFW_EGRESS_PROBE_DESTINATION: DESTINATION },
     // No observer option: the runner's default (the one supervisor-owned observer authority).
     listener: async () => (holder.listener = new FakeListener(options.live ?? true)), listenerSettleMs: 0, stageTimeoutMs: 5_000, exerciseTimeoutMs: 600 });
   const fence = new JobObjectFenceObserver(api, creator, applier, { quiesceTimeoutMs: 100 });
   const pool = offlinePool(accounts, root, (account) => api.accounts.get(account)!);
-  const identity = revokingIdentitySource(pool, (id) => creator.releaseWorker(id));
+  const identity = cleanupGatedIdentitySource(pool, (id) => creator.holds(id));
   // Round 21: the launcher resolves accounts through the SAME Windows API the backends use (here the shim).
   const launcher = new OsBoundaryLauncher({ platform: "win32", windowsApi: api, identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence,
     ...(options.verifyHarnessTurnBootstrap ? { verifyHarnessTurnBootstrap: options.verifyHarnessTurnBootstrap } : {}) });
@@ -332,12 +512,20 @@ describe("the creation-time token inspection (round 21)", () => {
     ["a present SeCreateGlobalPrivilege", (facts: TokenFacts) => ({ ...facts, privileges: [...facts.privileges, { luid: "000000000000001e", attributes: 0 }] })],
     ["a present SeCreatePermanentPrivilege", (facts: TokenFacts) => ({ ...facts, privileges: [...facts.privileges, { luid: "0000000000000010", attributes: 0 }] })],
     ["no logon type", ({ logonType: _absent, ...facts }: TokenFacts) => facts as TokenFacts],
+    // Round 24: exactly one usable logon-session SID.
+    ["no logon-session SID", (facts: TokenFacts) => ({ ...facts, groups: facts.groups.filter((group) => !group.sid.startsWith("S-1-5-5-")) })],
+    ["a second logon-session SID", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-5-0-99999", attributes: 0xc0000007 }] })],
+    ["a second, deny-only logon-session SID", (facts: TokenFacts) => ({ ...facts, groups: [...facts.groups, { sid: "S-1-5-5-0-99999", attributes: 0xc0000010 }] })],
+    ["a logon-session SID without the logon-ID attribute", (facts: TokenFacts) => ({ ...facts,
+      groups: facts.groups.map((group) => group.sid.startsWith("S-1-5-5-") ? { ...group, attributes: 7 } : group) })],
   ] as const)("a worker token with %s is refused through the real creator path with the policy's reason", async (_name, change) => {
     const r = rig();
     const worker = r.api.tokenFactsOf;
     r.api.tokenFactsOf = (sid) => change(worker(sid));
     const reason = windowsWorkerTokenPolicyError(change(worker(r.sids[0]!)), r.sids[0]!);
     expect(reason).toBeDefined();
+    // A logon-session defect names the entries it found.
+    if (/logon-session/.test(reason!)) expect(reason).toMatch(/S-1-5-5-|none/);
     const outcome = await r.launcher.establish(request(r, "token-policy-" + unique));
     expect(outcome).toMatchObject({ established: false, state: "failed",
       reason: expect.stringContaining("The native creation-time token violates the worker token policy: " + reason) });
@@ -356,75 +544,72 @@ describe("the creation-time token inspection (round 21)", () => {
   // made deny-only, medium integrity) read through the creator's native reader satisfies every
   // rule of the policy except the logon type, which the reader takes from the token's own
   // logon-category group: the runner's logon is not a batch logon, and no restriction changes it.
-  test.skipIf(process.platform !== "win32")("natively: a restricted, medium-integrity copy of the runner's token satisfies every policy rule but the logon type, which the native reader reports from the token itself", () => {
+  test.skipIf(!RESTRICTED_COPY_FIXTURE.ready)(RESTRICTED_COPY_FIXTURE.title("natively: a restricted, medium-integrity copy of the runner's token satisfies every policy rule but the logon type, which the native reader reports from the token itself"), () => {
     const api = windowsApi();
     const runner = api.currentUserSid();
-    const kernel = dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" },
-      LocalFree: { args: ["u64"], returns: "u64" } });
-    const advapi = dlopen("advapi32.dll", {
-      OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
-      CreateRestrictedToken: { args: ["u64", "u32", "u32", "ptr", "u32", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
-      ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
-      GetLengthSid: { args: ["u64"], returns: "u32" },
-      SetTokenInformation: { args: ["u64", "u32", "ptr", "u32"], returns: "i32" },
-    });
-    const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
-    const sidOf = (text: string) => {
-      const out = new BigUint64Array(1);
-      if (!advapi.symbols.ConvertStringSidToSidW(wide(text), out)) throw new Error("ConvertStringSidToSidW failed");
-      return out[0]!;
-    };
-    const own = new BigUint64Array(1);
-    // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT
-    if (!advapi.symbols.OpenProcessToken(kernel.symbols.GetCurrentProcess(), 0x1 | 0x2 | 0x8 | 0x80, own)) throw new Error("OpenProcessToken failed");
-    const restricted = (denyOnly: readonly string[]) => {
-      const sids = denyOnly.map(sidOf);
-      const table = new BigUint64Array(Math.max(1, sids.length) * 2);
-      sids.forEach((sid, i) => { table[i * 2] = sid; });
-      const token = new BigUint64Array(1);
-      try {
-        if (!advapi.symbols.CreateRestrictedToken(own[0]!, 0x1 /* DISABLE_MAX_PRIVILEGE */, sids.length, sids.length ? ptr(table) : null, 0, null, 0, null, token)) {
-          throw new Error("CreateRestrictedToken failed");
-        }
-        const medium = sidOf("S-1-16-8192");
-        try {
-          const label = new BigUint64Array(2);
-          label[0] = medium;
-          label[1] = 0x20n; // SE_GROUP_INTEGRITY
-          if (!advapi.symbols.SetTokenInformation(token[0]!, 25 /* TokenIntegrityLevel */, ptr(label), 16 + advapi.symbols.GetLengthSid(medium))) {
-            throw new Error("SetTokenInformation failed");
-          }
-        } finally { kernel.symbols.LocalFree(medium); }
-        return token[0]!;
-      } finally { for (const sid of sids) kernel.symbols.LocalFree(sid); }
-    };
+    const native = nativeTokenApi();
+    const own = openOwnToken(native);
     try {
+      // What the fixture can establish from this account's own token (asserted, never assumed).
+      const original = api.tokenFacts(own);
+      const holdsChangeNotify = original.privileges.some((privilege) => privilege.luid === "0000000000000017");
       const denyOnly: string[] = [];
       let facts: TokenFacts | undefined, verdict: string | undefined;
       for (let round = 0; round < 16; round++) {
-        const token = restricted(denyOnly);
-        try { facts = api.tokenFacts(token); } finally { kernel.symbols.CloseHandle(token); }
+        const token = restrictedCopy(native, own, denyOnly);
+        try { facts = api.tokenFacts(token); } finally { native.kernel.symbols.CloseHandle(token); }
         verdict = windowsWorkerTokenPolicyError(facts, runner);
         const named = verdict && /^group (S-1-[0-9-]+) is present/.exec(verdict)?.[1];
         if (!named) break;
         denyOnly.push(named);
       }
       expect(isWindowsCreationTokenFacts(facts)).toBe(true);
-      // The native logon type is the token's logon-category group, and it is not Batch here.
+      // The native logon type is the token's logon-category group; only a Batch logon passes.
       expect(facts!.logonType).toBe(logonTypeOfGroups(facts!.groups)!);
-      expect(facts!.logonType).not.toBe(4);
-      expect(verdict).toBe("logon type " + facts!.logonType + " is not Batch");
+      expect(facts!.logonType).toBe(original.logonType);
+      if (facts!.logonType === 4) expect(verdict).toBeUndefined();
+      else expect(verdict).toBe("logon type " + facts!.logonType + " is not Batch");
       // Everything else holds: with a Batch logon type the same facts satisfy the policy.
       expect(windowsWorkerTokenPolicyError({ ...facts!, logonType: 4 }, runner)).toBeUndefined();
       expect(facts!.accountSid).toBe(runner);
       expect(facts!.integritySid).toBe("S-1-16-8192");
-      expect(facts!.privileges.map((privilege) => privilege.luid)).toEqual(["0000000000000017"]);
+      expect(facts!.privileges.map((privilege) => privilege.luid)).toEqual(holdsChangeNotify ? ["0000000000000017"] : []);
       // Every group the policy named is present but deny-only (USE_FOR_DENY_ONLY, never enabled).
       for (const sid of denyOnly) {
         const group = facts!.groups.find((entry) => entry.sid === sid);
         expect(group && (group.attributes & 0x10) !== 0 && (group.attributes & 0x4) === 0).toBe(true);
       }
-    } finally { kernel.symbols.CloseHandle(own[0]!); kernel.close(); advapi.close(); }
+    } finally { native.kernel.symbols.CloseHandle(own); native.kernel.close(); native.advapi.close(); }
+  });
+
+  // A disabled privilege the fixture establishes ITSELF (never assumed of the running account):
+  // the reader reports it, because the policy forbids a privilege by its presence alone.
+  test.skipIf(!DISABLED_PRIVILEGE_FIXTURE.ready)(DISABLED_PRIVILEGE_FIXTURE.title("natively: the reader reports a privilege the fixture itself disabled, with its attributes"), () => {
+    const api = windowsApi();
+    const native = nativeTokenApi();
+    const own = openOwnToken(native);
+    try {
+      expect(api.tokenFacts(own).privileges.find((privilege) => privilege.luid === "0000000000000017")).toBeDefined();
+      const token = tokenWithDisabledPrivilege(native, own);
+      try {
+        const disabled = api.tokenFacts(token).privileges.find((privilege) => privilege.luid === "0000000000000017");
+        expect(disabled).toBeDefined();
+        expect(disabled!.attributes & 0x2 /* SE_PRIVILEGE_ENABLED */).toBe(0);
+      } finally { native.kernel.symbols.CloseHandle(token); }
+    } finally { native.kernel.symbols.CloseHandle(own); native.kernel.close(); native.advapi.close(); }
+  });
+
+  // The gate itself: a missing prerequisite is a NAMED skip; a present one runs the check unchanged.
+  test("a native fixture's absent prerequisite is reported as a skip naming it, never a failure or a silent pass", () => {
+    const absent = nativePrerequisite("a simulated fixture right", () => { throw new Error("the account does not hold it"); }, "win32");
+    expect(absent.ready).toBe(false);
+    expect(absent.title("natively: a check")).toBe("natively: a check — skipped: fixture prerequisite absent: a simulated fixture right");
+    const present = nativePrerequisite("a held right", () => undefined, "win32");
+    expect(present.ready).toBe(true);
+    expect(present.title("natively: a check")).toBe("natively: a check");
+    expect(nativePrerequisite("a held right", () => undefined, "linux").ready).toBe(false);
+    // On this runner both real fixtures hold, so their native checks run (and must pass).
+    if (process.platform === "win32") expect([RESTRICTED_COPY_FIXTURE.ready, DISABLED_PRIVILEGE_FIXTURE.ready]).toEqual([true, true]);
   });
 
   // The real API, on the same principal (no worker account is needed): a SUSPENDED child of this
@@ -445,16 +630,12 @@ describe("the creation-time token inspection (round 21)", () => {
         expect(isWindowsCreationTokenFacts(facts)).toBe(true);
         expect(facts.accountSid).toBe(api.currentUserSid());
         expect(facts.groups.length).toBeGreaterThan(0);
-        // SeChangeNotifyPrivilege (LUID 23) is held by every interactive token.
-        expect(facts.privileges.map((privilege) => privilege.luid)).toContain("0000000000000017");
         // The logon type comes from the token's own logon-category group (this runner logged on interactively).
         expect(facts.logonType).toBe(logonTypeOfGroups(facts.groups)!);
         // Exactly one logon-session SID (SE_GROUP_LOGON_ID), the token's own, as the OS lists it.
         expect(facts.groups.filter((group) => (group.attributes >>> 30) === 3)).toHaveLength(1);
         expect(facts.groups.find((group) => (group.attributes >>> 30) === 3)!.sid).toMatch(/^S-1-5-5-\d+-\d+$/);
         if (facts.groups.some((group) => group.sid === "S-1-5-4") && !facts.groups.some((group) => group.sid === "S-1-5-14")) expect(facts.logonType).toBe(2);
-        // Disabled privileges are reported too (the policy forbids a privilege by its presence).
-        expect(facts.privileges.some((privilege) => (privilege.attributes & 0x2 /* SE_PRIVILEGE_ENABLED */) === 0)).toBe(true);
         expect(api.processTokenFacts(created.pid, [job])).toEqual(facts);
         expect(api.processTokenFacts(created.pid, [])).toBeUndefined();
         // Changing the token's default DACL needs TOKEN_ADJUST_DEFAULT, which a query-only handle lacks.
@@ -565,30 +746,86 @@ describe("the job observer lists the worker job's own live processes", () => {
     const child = await r.creator.open(outcome.spawn, ["--print"]) as ObservedProcess;
     const job = r.creator.createdJob(outcome.spawn.assignment)!.job;
     const process = r.api.processes.find((p) => p.pid === child.pid)!;
-    const listed = r.fence.listLiveProcesses(outcome.spawn)!;
+    const listed = (await r.fence.listLiveProcesses(outcome.spawn))!;
     expect(listed).toEqual([{ pid: child.pid, creationIdentity: "windows-process-creation-time:" + process.creationTime }]);
     // The process leaves (it exits): it is no longer listed, and the observed empty job is an EMPTY list.
     r.api.exitProcess(process, 0);
-    expect(r.fence.listLiveProcesses(outcome.spawn)).toEqual([]);
+    expect(await r.fence.listLiveProcesses(outcome.spawn)).toEqual([]);
     // The OS reuses that id for an unrelated process outside the job: not listed.
     r.api.nextPid = child.pid;
     r.api.createProcess({ application: "unrelated", argv: ["unrelated"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
-    expect(r.fence.listLiveProcesses(outcome.spawn)).toEqual([]);
+    expect(await r.fence.listLiveProcesses(outcome.spawn)).toEqual([]);
     // A new member with the same id carries a different creation identity.
     r.api.nextPid = child.pid;
     const reused = r.api.createProcess({ application: "member", argv: ["member"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
     r.api.assignToJob(job, reused.process);
-    const again = r.fence.listLiveProcesses(outcome.spawn)!;
+    const again = (await r.fence.listLiveProcesses(outcome.spawn))!;
     expect(again).toHaveLength(1);
     expect(again[0]!.pid).toBe(child.pid);
     expect(again[0]!.creationIdentity).not.toBe(listed[0]!.creationIdentity);
     // The OS cannot answer: undefined, never an empty list; another issuance's descriptor: undefined.
     r.api.failOn.set("jobProcesses", 5);
-    expect(r.fence.listLiveProcesses(outcome.spawn)).toBeUndefined();
+    expect(await r.fence.listLiveProcesses(outcome.spawn)).toBeUndefined();
     r.api.failOn.delete("jobProcesses");
-    expect(r.fence.listLiveProcesses(frozenDescriptor(r, "not-this-issuance"))).toBeUndefined();
+    expect(await r.fence.listLiveProcesses(frozenDescriptor(r, "not-this-issuance"))).toBeUndefined();
     // A copy of the issued descriptor (same assignment, not the issuance itself) lists nothing either.
-    expect(r.fence.listLiveProcesses({ ...outcome.spawn } as EffectiveLaunchDescriptor)).toBeUndefined();
+    expect(await r.fence.listLiveProcesses({ ...outcome.spawn } as EffectiveLaunchDescriptor)).toBeUndefined();
+    await child.cancel();
+  });
+
+  // XC24-F1: the listing is reconciled with the job's own accounting and never shortened.
+  test.skipIf(!NATIVE_RUN_STORE)("a listing shorter than the job's active count is no answer (never a shorter list, never empty); a transient failed read is retried; a persistent one is unavailable", async () => {
+    const r = rig();
+    const outcome = await establish(r, "job-listing-reconciled");
+    const child = await r.creator.open(outcome.spawn, ["--print"]) as ObservedProcess;
+    const job = r.creator.createdJob(outcome.spawn.assignment)!.job;
+    const second = r.api.createProcess({ application: "member", argv: ["member"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
+    r.api.assignToJob(job, second.process);
+    const real = r.api.jobProcesses.bind(r.api);
+    try {
+      expect((await r.fence.listLiveProcesses(outcome.spawn))!.map((entry) => entry.pid).sort()).toEqual([child.pid, second.pid].sort());
+      // A member silently left out (as when its object denies the supervisor): the job still counts two.
+      r.api.jobProcesses = (handle: WinHandle) => real(handle).filter((entry) => entry.pid !== second.pid);
+      expect(r.api.jobAccounting(job).activeProcesses).toBe(2);
+      expect(await r.fence.listLiveProcesses(outcome.spawn)).toBeUndefined();
+      // Only the hidden member left: still no answer — never the "observed empty job" [].
+      r.api.exitProcess(r.api.processes.find((p) => p.pid === child.pid)!, 0);
+      expect(r.api.jobAccounting(job).activeProcesses).toBe(1);
+      expect(await r.fence.listLiveProcesses(outcome.spawn)).toBeUndefined();
+      // A read that fails once (a member exited between the enumeration and its open) is retried.
+      let failures = 1;
+      r.api.jobProcesses = (handle: WinHandle) => {
+        if (failures-- > 0) throw new WindowsApiError("OpenProcess", 87);
+        return real(handle);
+      };
+      expect(await r.fence.listLiveProcesses(outcome.spawn)).toEqual([{ pid: second.pid, creationIdentity: expect.stringMatching(/^windows-process-creation-time:/) }]);
+      // Mid-read, one member ends and another joins: the count matches the stale listing, but the
+      // job's accounting changed during the read, so it is retried — never answered stale.
+      let third: { pid: number } | undefined;
+      r.api.jobProcesses = (handle: WinHandle) => {
+        const listing = real(handle);
+        if (!third) {
+          r.api.exitProcess(r.api.processes.find((p) => p.pid === second.pid)!, 0);
+          const joined = r.api.createProcess({ application: "member", argv: ["member"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
+          r.api.assignToJob(job, joined.process);
+          third = joined;
+        }
+        return listing;
+      };
+      expect((await r.fence.listLiveProcesses(outcome.spawn))!.map((entry) => entry.pid)).toEqual([third!.pid]);
+      // A member that ends between the accounting read and the listing: the inconsistent read is retried.
+      let raced = false;
+      r.api.jobProcesses = (handle: WinHandle) => {
+        const listing = real(handle);
+        if (!raced) { raced = true; r.api.exitProcess(r.api.processes.find((p) => p.pid === third!.pid)!, 0); }
+        return listing;
+      };
+      expect(await r.fence.listLiveProcesses(outcome.spawn)).toEqual([]);
+      expect(raced).toBe(true);
+      // A read that never succeeds is no answer after the bounded retries.
+      r.api.jobProcesses = () => { throw new WindowsApiError("OpenProcess", 5); };
+      expect(await r.fence.listLiveProcesses(outcome.spawn)).toBeUndefined();
+    } finally { r.api.jobProcesses = real; }
     await child.cancel();
   });
 
@@ -627,6 +864,76 @@ describe("the job observer lists the worker job's own live processes", () => {
     }
     expect(() => api.jobProcesses(job)).toThrow(); // a closed handle is no answer
   });
+
+  // XC24-F1, natively (no provisioning: a real job and real suspended children of this process).
+  // A process owner — the worker included — may give its own process object a protected empty
+  // DACL, which denies the supervisor's query: such a LIVE member must make the listing NO
+  // ANSWER, never a list without it and never the "observed empty job" [].
+  test.skipIf(!DENIED_MEMBER_FIXTURE.ready)(DENIED_MEMBER_FIXTURE.title("natively: a live member whose process object denies the supervisor's query makes the listing no answer, never a shorter list or an empty one"), async () => {
+    const api = windowsApi();
+    const job = api.createJob();
+    const children: { process: bigint; thread: bigint; pid: number }[] = [];
+    try {
+      const hidden = suspendedChild(api, job), visible = suspendedChild(api, job);
+      children.push(hidden, visible);
+      denyQuery(hidden.process);
+      // The precondition, asserted: the hidden member is live and this account cannot open it.
+      expect(openError(hidden.pid)).toBe(5 /* ERROR_ACCESS_DENIED */);
+      expect(api.exitCode(hidden.process)).toBeUndefined();
+      expect(api.jobAccounting(job).activeProcesses).toBe(2);
+      // The native reader refuses to answer rather than leaving the member out.
+      expect(() => api.jobProcesses(job)).toThrow("OpenProcess");
+      const observer = observerOver(api, job);
+      expect(await observer.listing()).toBeUndefined();
+      // With the visible member gone the job still counts the hidden one: still no answer, never [].
+      api.terminateProcess(visible.process, 1);
+      const deadline = Date.now() + 5_000;
+      while (api.jobAccounting(job).activeProcesses > 1 && Date.now() < deadline) await Bun.sleep(10);
+      expect(api.jobAccounting(job).activeProcesses).toBe(1);
+      expect(api.exitCode(hidden.process)).toBeUndefined();
+      expect(await observer.listing()).toBeUndefined();
+      // Only once the system itself reports zero active processes is the job answered as empty.
+      api.terminateJob(job, 1);
+      while (api.jobAccounting(job).activeProcesses > 0 && Date.now() < deadline + 5_000) await Bun.sleep(10);
+      expect(api.jobAccounting(job).activeProcesses).toBe(0);
+      expect(await observer.listing()).toEqual([]);
+    } finally {
+      try { api.terminateJob(job, 1); } catch { /* already empty */ }
+      for (const child of children) { api.closeHandle(child.thread); api.closeHandle(child.process); }
+      api.closeHandle(job);
+    }
+  }, 30_000);
+
+  // A member that ends between the job's accounting read and its process listing, natively: the
+  // inconsistent read is retried, and the answer is the job's state afterwards — never a stale list.
+  test.skipIf(process.platform !== "win32")("natively: a member that ends mid-read is retried, never answered from the stale listing", async () => {
+    const api = windowsApi();
+    const job = api.createJob();
+    const children: { process: bigint; thread: bigint; pid: number }[] = [];
+    try {
+      const leaving = suspendedChild(api, job), staying = suspendedChild(api, job);
+      children.push(leaving, staying);
+      let stale: readonly { pid: number }[] | undefined;
+      const racing = Object.freeze({ ...boundNative(api), jobProcesses: (handle: bigint) => {
+        const listing = api.jobProcesses(handle);
+        if (!stale) {
+          stale = listing;
+          api.terminateProcess(leaving.process, 1);
+          const deadline = Date.now() + 5_000;
+          while (api.jobAccounting(handle).activeProcesses > 1 && Date.now() < deadline) Bun.sleepSync(5);
+        }
+        return listing;
+      } }) as WindowsApi;
+      const answer = await observerOver(racing, job).listing();
+      expect(stale!.map((entry) => entry.pid).sort()).toEqual([leaving.pid, staying.pid].sort());
+      expect(answer!.map((entry) => entry.pid)).toEqual([staying.pid]);
+      expect(api.jobAccounting(job).activeProcesses).toBe(1);
+    } finally {
+      try { api.terminateJob(job, 1); } catch { /* already empty */ }
+      for (const child of children) { api.closeHandle(child.thread); api.closeHandle(child.process); }
+      api.closeHandle(job);
+    }
+  }, 30_000);
 });
 
 // Round 23: the access-list lock never blocks the event loop: a synchronous step makes one
@@ -861,7 +1168,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(r.api.calls).toContain("terminateJob");
     expect(r.api.open.has(job)).toBe(false);
     await expect(r.creator.bootstrap(descriptor, "probe")).rejects.toThrow("already created");
-    r.creator.releaseWorker(descriptor.workerId);
+    await r.creator.releaseWorker(descriptor.workerId);
     await settle();
     expect(r.api.leaked()).toEqual([]);
   });
@@ -1061,7 +1368,7 @@ describe.skipIf(!NATIVE_RUN_STORE)("the broker principal resolver", () => {
     expect(r.brokers.resolve({ address: "127.0.0.1", port: 50004 })).toBeUndefined();
     // A released lease resolves to nothing.
     await receiver.cancel();
-    r.creator.releaseWorker(outcome.spawn.workerId);
+    await r.creator.releaseWorker(outcome.spawn.workerId);
     expect(r.brokers.resolve({ address: "127.0.0.1", port: 50001 })).toBeUndefined();
   });
 });
@@ -2399,11 +2706,31 @@ describe.skipIf(!NATIVE_RUN_STORE)("the OS executor probe answers each permissio
     expect(trials[0]!.allowed).toEqual({ target: stage.ownRead!.target, succeeded: true });
   });
 
+  // Round 24: bound to the launcher INSTANCE it is built from (`launcher.issuanceOf`).
+  test("it refuses an establishment issued by another launcher instance, by a bare launcher, or by a launcher over another work root", async () => {
+    const r = rig();
+    const outcome = await establish(r, "executor-issuer");
+    expect((await osExecutorProbe(r.launcher).trials(attemptOf(outcome))).length).toBe(3);
+    // Another launcher instance over the same work root.
+    const other = rig();
+    await expect(osExecutorProbe(other.launcher).trials(attemptOf(outcome))).rejects.toThrow("not a live establishment issued by this launcher");
+    // A bare launcher (no backends, never issued anything).
+    await expect(osExecutorProbe(new OsBoundaryLauncher({ platform: "win32" })).trials(attemptOf(outcome))).rejects.toThrow("not a live establishment issued by this launcher");
+    // A launcher pinned to ANOTHER work root (its first establishment ran there): it answers for its own issuance only.
+    const moved = isolateLauncherWorkRoot("win-other-root-");
+    let elsewhere: Rig, theirs: EstablishedConfinement;
+    try { elsewhere = rig(); theirs = await establish(elsewhere, "executor-elsewhere"); } finally { moved.restore(); }
+    expect(elsewhere.launcher.issuanceOf(theirs)?.workRoot).toBe(path.resolve(moved.workRoot));
+    expect((await osExecutorProbe(elsewhere.launcher).trials(attemptOf(theirs))).length).toBe(3);
+    await expect(osExecutorProbe(elsewhere.launcher).trials(attemptOf(outcome))).rejects.toThrow("not a live establishment issued by this launcher");
+    await expect(osExecutorProbe(r.launcher).trials(attemptOf(theirs))).rejects.toThrow("not a live establishment issued by this launcher");
+  });
+
   test("it fails closed: a copied establishment, a closed attempt, and a sealed observation that no longer reads back", async () => {
     const r = rig();
     const outcome = await establish(r, "executor-closed");
     const probe = osExecutorProbe(r.launcher);
-    await expect(probe.trials(attemptOf({ ...outcome } as EstablishedConfinement))).rejects.toThrow("not a live establishment of the real launcher");
+    await expect(probe.trials(attemptOf({ ...outcome } as EstablishedConfinement))).rejects.toThrow("not a live establishment issued by this launcher");
     await expect(probe.trials(attemptOf(outcome, "closed"))).rejects.toThrow("live probe attempt");
     await expect(probe.trials({ lifecycle: { state: () => "established" }, workers: [] } as unknown as ProbeAttempt)).rejects.toThrow("not a live establishment");
     // The launcher's durable control observation is part of the seal: moved away, nothing is answered.
@@ -2805,6 +3132,86 @@ describe("the production construction always supplies every backend", () => {
   });
 });
 
+// Round 24: the creator's release is awaited by the launcher and never blocks the event loop;
+// the principal returns to the pool only once the cleanup completed.
+describe("the creator's release is asynchronous and never returns a principal early", () => {
+  test.skipIf(!NATIVE_RUN_STORE)("a release whose job takes time to quiesce keeps timers running, and the lease stays occupied until it completes", async () => {
+    const r = rig({ quiesceTimeoutMs: 3_000 });
+    const outcome = await establish(r, "slow-quiesce");
+    const workerId = outcome.spawn.workerId;
+    await r.creator.open(outcome.spawn, ["--print"]);
+    r.api.terminationDelayMs = 400;
+    let ticks = 0, settled = false;
+    const timer = setInterval(() => { ticks++; }, 10);
+    try {
+      const release = r.creator.releaseWorker(workerId).finally(() => { settled = true; });
+      await Bun.sleep(150);
+      expect(settled).toBe(false);
+      // While the job quiesces the principal is still leased: no early return to the pool.
+      expect(() => r.identity.release(workerId)).toThrow("native cleanup has not completed");
+      expect(r.pool.activeCount()).toBe(1);
+      await release;
+      expect(ticks).toBeGreaterThanOrEqual(20); // the event loop ran throughout the wait
+    } finally { clearInterval(timer); r.api.terminationDelayMs = undefined; }
+    expect(r.creator.holds(workerId)).toBe(false);
+    r.identity.release(workerId);
+    expect(r.pool.activeCount()).toBe(0);
+  }, 30_000);
+
+  test.skipIf(!NATIVE_RUN_STORE)("a rejected cleanup keeps the principal leased until a retry completes", async () => {
+    const r = rig();
+    const outcome = await establish(r, "rejected-cleanup");
+    const workerId = outcome.spawn.workerId;
+    r.api.failOn.set("removeFileAces", 5);
+    await expect(r.creator.releaseWorker(workerId)).rejects.toThrow("Releasing the worker failed");
+    expect(() => r.identity.release(workerId)).toThrow("Releasing the worker failed");
+    expect(r.pool.activeCount()).toBe(1);
+    // The principal cannot be leased to another worker meanwhile.
+    expect(await r.launcher.establish({ ...request(r, "rejected-reuse"), workerId: "w-rejected-reuse-" + RUN })).toMatchObject({ established: false });
+    r.api.failOn.delete("removeFileAces");
+    await r.creator.releaseWorker(workerId);
+    r.identity.release(workerId);
+    expect(r.pool.activeCount()).toBe(0);
+  });
+
+  test.skipIf(!NATIVE_RUN_STORE)("a job that never quiesces ends the release within the stated budget with a typed, named timeout, and the lease stays held", async () => {
+    const budget = 300;
+    const r = rig({ quiesceTimeoutMs: budget });
+    const outcome = await establish(r, "never-quiesces");
+    const workerId = outcome.spawn.workerId;
+    await r.creator.open(outcome.spawn, ["--print"]);
+    r.api.terminationDelayMs = Number.POSITIVE_INFINITY;
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 10);
+    const started = Date.now();
+    let failure: unknown;
+    try {
+      try { await r.creator.releaseWorker(workerId); } catch (error) { failure = error; }
+    } finally { clearInterval(timer); }
+    const elapsed = Date.now() - started;
+    expect(failure).toBeInstanceOf(WorkerReleaseFailed);
+    expect((failure as Error).name).toBe("WorkerReleaseFailed");
+    expect((failure as Error).message).toBe("Releasing the worker failed: A worker job was not observed empty within the " + budget + " ms release budget");
+    const timeout = (failure as WorkerReleaseFailed).causes.find((cause) => cause instanceof WorkerQuiesceTimeout) as WorkerQuiesceTimeout;
+    expect(timeout).toMatchObject({ name: "WorkerQuiesceTimeout", subject: "job", budgetMs: budget });
+    expect(elapsed).toBeGreaterThanOrEqual(budget);
+    expect(elapsed).toBeLessThan(budget + 2_000); // bounded: the budget plus scheduling slack, never unbounded
+    expect(ticks).toBeGreaterThanOrEqual(10);    // and never a blocking wait
+    // The lease stays held, and the identity release neither returns it nor starts a cleanup.
+    const terminations = r.api.calls.filter((call) => call === "terminateJob").length;
+    expect(() => r.identity.release(workerId)).toThrow("native cleanup has not completed");
+    await Bun.sleep(50);
+    expect(r.api.calls.filter((call) => call === "terminateJob").length).toBe(terminations);
+    expect(r.creator.holds(workerId)).toBe(true);
+    expect(r.pool.activeCount()).toBe(1);
+    // Once the job can quiesce, the awaited release completes and only then the principal returns.
+    r.api.terminationDelayMs = undefined;
+    await r.creator.releaseWorker(workerId);
+    r.identity.release(workerId);
+    expect(r.pool.activeCount()).toBe(0);
+  }, 30_000);
+});
+
 // OSB-M1: failed native cleanup never loses worker state, and a lease is reusable only
 // after every cleanup step is verified.
 describe("failed native cleanup keeps the worker quarantined and its lease occupied", () => {
@@ -2815,8 +3222,10 @@ describe("failed native cleanup keeps the worker quarantined and its lease occup
     const outcome = await establish(r, "m1-revoke");
     const workerId = outcome.spawn.workerId;
     r.api.failOn.set("removeFileAces", 5);
+    await expect(r.creator.releaseWorker(workerId)).rejects.toThrow("Releasing the worker failed");
     expect(() => r.identity.release(workerId)).toThrow("Releasing the worker failed");
     // The retry still fails: the quarantined session (and its grant) was kept, not dropped.
+    await expect(r.creator.releaseWorker(workerId)).rejects.toThrow("Releasing the worker failed");
     expect(() => r.identity.release(workerId)).toThrow("Releasing the worker failed");
     expect(r.creator.holds(workerId)).toBe(true);
     expect(r.pool.activeCount()).toBe(1);
@@ -2825,6 +3234,7 @@ describe("failed native cleanup keeps the worker quarantined and its lease occup
     // The principal cannot be leased to another worker meanwhile.
     expect(await r.launcher.establish({ ...request(r, "m1-reuse"), workerId: "w-m1-reuse-" + RUN })).toMatchObject({ established: false });
     r.api.failOn.delete("removeFileAces");
+    await r.creator.releaseWorker(workerId);
     r.identity.release(workerId);
     expect(r.creator.holds(workerId)).toBe(false);
     expect(r.pool.activeCount()).toBe(0);
@@ -2847,11 +3257,14 @@ describe("failed native cleanup keeps the worker quarantined and its lease occup
     expect(r.api.open.has(orphan.process)).toBe(true);
     expect(r.creator.holds(fixture.workerId)).toBe(true);
     expect(r.pool.activeCount()).toBe(1);
+    await expect(r.creator.releaseWorker(fixture.workerId)).rejects.toThrow("Releasing the worker failed");
     expect(() => r.identity.release(fixture.workerId)).toThrow("Releasing the worker failed");
+    await expect(r.creator.releaseWorker(fixture.workerId)).rejects.toThrow("Releasing the worker failed");
     expect(() => r.identity.release(fixture.workerId)).toThrow("Releasing the worker failed");
     expect(r.pool.activeCount()).toBe(1);
     r.api.failOn.delete("terminateProcess");
     r.api.failOn.delete("assignToJob");
+    await r.creator.releaseWorker(fixture.workerId);
     r.identity.release(fixture.workerId);
     expect(orphan.exited).toBeDefined();
     expect(r.creator.holds(fixture.workerId)).toBe(false);
@@ -2870,12 +3283,14 @@ describe("failed native cleanup keeps the worker quarantined and its lease occup
       expect(child.pid).toBeGreaterThan(0);
       r.api.failOn.set(name, 5);
       let message = "";
-      try { r.identity.release(outcome.spawn.workerId); } catch (error) { message = (error as Error).message; }
+      try { await r.creator.releaseWorker(outcome.spawn.workerId); } catch (error) { message = (error as Error).message; }
+      expect(() => r.identity.release(outcome.spawn.workerId)).toThrow("Releasing the worker failed");
       expect(message).toContain("Releasing the worker failed");
       expect(message).not.toContain(FakeWindowsApi.secretMarker);
       expect(message).not.toContain(r.root);
       expect(r.pool.activeCount()).toBe(1);
       r.api.failOn.delete(name);
+      await r.creator.releaseWorker(outcome.spawn.workerId);
       r.identity.release(outcome.spawn.workerId);
       expect(r.pool.activeCount()).toBe(0);
       // Every durable surface under the work root (issuance, incarnation and lease files,

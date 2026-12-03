@@ -234,6 +234,8 @@ export class FakeWindowsApi implements WindowsApi {
   inJobResult: boolean | undefined;
   /** Force the next created process's id (to emulate the OS reusing a process id). */
   nextPid: number | undefined;
+  /** When set, a terminated job's processes exit only after this many milliseconds (a slow quiesce). */
+  terminationDelayMs: number | undefined;
   #created = 0;
   selfJob = false;
   program: (spec: ProcessSpec) => FakeProgram = () => async () => "exit" as const;
@@ -363,7 +365,12 @@ export class FakeWindowsApi implements WindowsApi {
   selfInJob() { this.#call("selfInJob"); return this.selfJob; }
   terminateJob(job: WinHandle, code: number) {
     this.#call("terminateJob");
-    for (const p of this.jobs.get(job)?.members ?? []) this.#exit(p, code);
+    const members = [...(this.jobs.get(job)?.members ?? [])];
+    if (this.terminationDelayMs === undefined) { for (const p of members) this.#exit(p, code); return; }
+    // A job that never quiesces (an infinite delay): its processes never exit.
+    if (!Number.isFinite(this.terminationDelayMs)) return;
+    // A job that takes time to quiesce: its processes exit only after the delay (a timer).
+    setTimeout(() => { for (const p of members) this.#exit(p, code); }, this.terminationDelayMs);
   }
   /** The job's live members, each still a member, identified by its creation time; throws for a handle that is not an open job. */
   jobProcesses(job: WinHandle) {
