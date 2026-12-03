@@ -22,8 +22,10 @@
 //     a summary row the shipped tables do not list, each FAIL;
 //   - the real `runner-provisioning` leg (`runnerProvisioningLegOf` on the bound snapshot);
 //   - the real `registry` leg: the registry equals the tools of the verified exercised
-//     reports (`verifyHarnessToolsEvidence`), so a row whose provenance matches no
-//     exercised report fails;
+//     reports WITH their declared source (`verifyHarnessToolsEvidence` over the trusted
+//     issuance reader, so a broker-admitted row is checked against the count the launcher
+//     sealed for its exact route issuance), so a row whose provenance matches no exercised
+//     report fails;
 //   - the eight `<driver>-launch-path` deliverable legs (and each driver's `delivered`
 //     flag must agree with its leg).
 // A summary whose provisioning or declaration disagrees with the trusted snapshot (or
@@ -306,7 +308,7 @@ export function evaluateGate2(summary: Gate2Summary, trusted: Gate2TrustedInputs
   let registryProblem: string | undefined;
   try {
     // The registry rows must be exactly the tools of the VERIFIED exercised reports.
-    verifyHarnessToolsEvidence(summary.registry, verifiedReports);
+    verifyHarnessToolsEvidence(summary.registry, verifiedReports, trusted.issuanceOf);
     if (summary.registryPath !== "registry.json") registryProblem = "the registry path is not its evidence-layout path";
   } catch (error) {
     registryProblem = messageOf(error);

@@ -99,6 +99,7 @@ import {
   rehearsalLauncher,
   recordLaunchRequests,
   releaseStepOf,
+  REHEARSAL_BROKER_TOOL,
   type ComponentDefect,
   type ExerciserScript,
   type AclDefect,
@@ -148,11 +149,13 @@ const REHEARSAL_VERSIONS: Readonly<Record<HarnessId, string>> = Object.fromEntri
 let leaveRehearsalWorkRoot: (() => void) | undefined;
 beforeAll(() => { leaveRehearsalWorkRoot = enterRehearsalWorkRoot(); });
 
+// Removing the fresh work root (every rehearsal session's scratch, under protected access
+// lists) takes longer than a hook's default budget on Windows: the hook states its own.
 afterAll(() => {
   cleanupSelftestEvidence();
   cleanupRehearsalDirs();
   leaveRehearsalWorkRoot?.();
-});
+}, T);
 
 /** One rehearsal driver per Phase-1 driver (its primary route is what the committed factory's resolver selects; Codex selects app-server). */
 function rehearsalRoutes(codexDriver?: AgentDriver): RehearsalRoute[] {
@@ -812,6 +815,9 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
       ["permanent-privilege", "SeCreatePermanentPrivilege is present"],
       ["no-logon-type", "logon type is missing"],
       ["interactive-logon", "logon type 2 is not Batch"],
+      ["no-logon-sid", "expected exactly one logon-session SID; logon-session SIDs: none"],
+      ["two-logon-sids", "expected exactly one logon-session SID; logon-session SIDs: S-1-5-5-0-"],
+      ["unusable-logon-sid", "does not carry a usable logon ID"],
     ];
     for (const [tokenDefect, reason] of cases) {
       const setup = rehearsalSetup({ harnesses: ["codex"], tokenDefect });
@@ -822,7 +828,71 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     // The control: a DENY-ONLY Administrators entry is the one present group the allow-list exempts.
     const denyOnly = rehearsalSetup({ harnesses: ["codex"], tokenDefect: "deny-only-admin-group" });
     expect(rowOf((await runGate2Engine(denyOnly.ctx, denyOnly.options)).summary, READY_ROUTE.driver, READY_ROUTE.route).outcome).toBe("exercised");
-  }, 8 * T);
+  }, 11 * T);
+
+  test("the ACP route's tool record is BROKER-ADMITTED: a real brokered call's count, sealed by the launcher for the exact route issuance, travels into the registry and verifies", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"] });
+    const run2 = await runGate2Engine(setup.ctx, setup.options);
+    const row = rowOf(run2.summary, "acp-generic", "codex-acp");
+    expect(row.outcome).toBe("exercised");
+    const report = exercisedOf(row);
+    const worker = report.launch!.workers[0]!;
+    expect(report.tools).toEqual([{ toolName: REHEARSAL_BROKER_TOOL, parameters: [{ name: "value", type: "object", required: true }],
+      source: { kind: "broker-admitted", issuanceDigest: worker.issuanceDigest, admittedCalls: 1 } }]);
+    // The launcher's own record for that issuance: exactly one admitted call of the tool.
+    const trusted = trustedInputsOf(setup.ctx, run2);
+    expect(trusted.issuanceOf(worker.issuanceDigest)?.brokerTools).toEqual([{ toolName: REHEARSAL_BROKER_TOOL, admittedCalls: 1 }]);
+    // Its inspection receipt is the worker's, from its issued attempt.
+    const inspections = report.receipts.filter((r) => r.action === "tool-inspected");
+    expect(inspections).toHaveLength(1);
+    // (Plain comparisons: the receipt object stays untouched for the evaluator below.)
+    const inspection = structuredClone(inspections[0]!);
+    expect({ target: inspection.target, outcome: inspection.outcome, workerIdentity: inspection.workerIdentity, challenge: inspection.challenge,
+      endpoint: typeof inspection.brokerEndpoint === "string" && inspection.brokerEndpoint !== "",
+      attempt: typeof inspection.attemptId === "string" && inspection.attemptId !== "" })
+      .toEqual({ target: REHEARSAL_BROKER_TOOL, outcome: "pass", workerIdentity: worker.account, challenge: report.launch!.attemptChallenge,
+        endpoint: true, attempt: true });
+    // The registry row is the tool WITH its source.
+    expect(run2.summary.registry.rows.filter((r) => r.provenance.probe === row.probeId))
+      .toEqual([{ ...report.tools[0], subject: row.subject, provenance: { probe: row.probeId, revision: row.revision, digest: row.digest } }]);
+    const legs = evaluateGate2(run2.summary, trusted).legs;
+    expect([legOf(legs, probeLeg("acp-generic", "codex-acp")).outcome, legOf(legs, REGISTRY_LEG).outcome]).toEqual(["pass", "pass"]);
+  }, T);
+
+  test("a broker-admitted row without its receipt, with no sealed call, a zero or a mismatching count, or another route's issuance FAILS the route with the contract's reason (never withheld)", async () => {
+    const cases: readonly [NonNullable<ExerciserScript["brokerTool"]>, string][] = [
+      ["no-receipt", `missing inspection of ${REHEARSAL_BROKER_TOOL}`],
+      ["observer-receipt", `broker tool needs one inspection receipt from its issued attempt: ${REHEARSAL_BROKER_TOOL}`],
+      ["no-call", `broker tool differs from the launcher's admitted-call record: ${REHEARSAL_BROKER_TOOL}`],
+      ["zero-count", "admittedCalls"],
+      ["mismatch", `broker tool differs from the launcher's admitted-call record: ${REHEARSAL_BROKER_TOOL}`],
+      ["foreign-issuance", `broker tool is not bound to a worker of this launch: ${REHEARSAL_BROKER_TOOL}`],
+    ];
+    for (const [brokerTool, reason] of cases) {
+      const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"], script: { brokerTool } });
+      const summary = (await runGate2Engine(setup.ctx, setup.options)).summary;
+      const row = rowOf(summary, "acp-generic", "codex-acp");
+      expect({ brokerTool, outcome: row.outcome }).toEqual({ brokerTool, outcome: "failed" });
+      expect({ brokerTool, reason: reasonOf(row) }).toEqual({ brokerTool, reason: expect.stringContaining("the exercised evidence did not verify") });
+      expect({ brokerTool, reason: reasonOf(row) }).toEqual({ brokerTool, reason: expect.stringContaining(reason) });
+      expect(summary.registry.rows.some((r) => r.provenance.probe === row.probeId)).toBe(false);
+    }
+  }, 6 * T);
+
+  test("a harness-listed row may DECLARE its source; it travels into the registry and verifies, and an empty listing is never \"none advertised\"", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { toolSource: "harness-listed" } });
+    const run2 = await runGate2Engine(setup.ctx, setup.options);
+    const row = rowOf(run2.summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("exercised");
+    expect(exercisedOf(row).tools.map((tool) => tool.source)).toEqual([{ kind: "harness-listed" }]);
+    expect(run2.summary.registry.rows.filter((r) => r.provenance.probe === row.probeId).map((r) => r.source)).toEqual([{ kind: "harness-listed" }]);
+    const legs = evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2)).legs;
+    expect([legOf(legs, probeLeg("codex-exec", READY)).outcome, legOf(legs, REGISTRY_LEG).outcome]).toEqual(["pass", "pass"]);
+    // An empty listing with no reason is still not exercisable (never read as "the harness advertised none").
+    const empty = rehearsalSetup({ harnesses: ["codex"], script: { emptyInspection: "" } });
+    const emptyRow = rowOf((await runGate2Engine(empty.ctx, empty.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(emptyRow).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining("not exercisable: no tool was inspected on an exercised route") } });
+  }, 2 * T);
 
   test("a worker issued another account's principal is refused on every host: the account binding (on POSIX, the composed API resolves only an account's own uid)", async () => {
     const setup = rehearsalSetup({ harnesses: ["codex"], principalDefect: "foreign" });
@@ -1240,6 +1310,20 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     expect(outcomeOf(bad, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining(
       "1 instrumented dimension(s) have no observation from the composed instrument set: hostChat — missing implementation") });
   });
+
+  test("a broker-admitted row whose count differs from the launcher's sealed record fails its route leg and the registry leg (the trusted issuance reader)", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], peers: ["codex-acp"] });
+    const run2 = await runGate2Engine(setup.ctx, setup.options);
+    const inputs = trustedInputsOf(setup.ctx, run2);
+    expect(legOf(evaluate(run2.summary, inputs).legs, probeLeg("acp-generic", "codex-acp")).outcome).toBe("pass");
+    const bad = cloneSummary(run2.summary);
+    rebindReport(bad, "acp-generic", "codex-acp", (report) => { report.tools[0].source.admittedCalls = 2; });
+    for (const r of bad.registry.rows) if (r.source?.kind === "broker-admitted") r.source = { ...r.source, admittedCalls: 2 };
+    const legs = evaluate(bad, inputs).legs;
+    expect(legOf(legs, probeLeg("acp-generic", "codex-acp"))).toMatchObject({ outcome: "fail",
+      reason: expect.stringContaining(`broker tool differs from the launcher's admitted-call record: ${REHEARSAL_BROKER_TOOL}`) });
+    expect(legOf(legs, REGISTRY_LEG).outcome).toBe("fail");
+  }, T);
 
   test("an exercised row whose dimension is the instrument's honest weaker observation passes its leg", () => {
     const weaker = cloneSummary(good);

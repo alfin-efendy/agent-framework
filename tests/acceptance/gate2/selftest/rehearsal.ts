@@ -51,6 +51,8 @@ import {
   type Grant,
   type OperationAssignment,
   type ProbeAttemptWorker,
+  type BrokerAuthority,
+  type BrokerRefusalObserver,
   type Settlement,
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
@@ -97,6 +99,7 @@ import type {
   ProbeDimension,
   ProbeSession,
   ProbeSessionFactory,
+  ToolInspection,
 } from "../../lib/phase1.ts";
 import { PROBE_DIMENSIONS } from "../../lib/phase1.ts";
 
@@ -582,11 +585,13 @@ function rehearsalRunStoreAccess(d: EffectiveLaunchDescriptor, paths: RunStoreAc
  * A known-bad creation-token rig: a creator that offers no before-resume inspection, an
  * inspection that yields no native facts, a present (even disabled) group outside the batch
  * worker allow-list, a forbidden privilege (the two round-23 additions included), facts
- * without a logon type, or a logon type other than Batch. `deny-only-admin-group` is the
+ * without a logon type, a logon type other than Batch, no logon-session SID, two of them,
+ * or one that carries no usable logon ID (exactly ONE usable logon-session SID is required).
+ * `deny-only-admin-group` is the
  * CONTROL the policy must accept: a deny-only entry is the one group the allow-list exempts.
  */
 export type TokenDefect = "no-inspection" | "no-facts" | "disabled-admin-group" | "global-privilege" | "permanent-privilege" |
-  "no-logon-type" | "interactive-logon";
+  "no-logon-type" | "interactive-logon" | "no-logon-sid" | "two-logon-sids" | "unusable-logon-sid";
 export type TokenRig = TokenDefect | "deny-only-admin-group";
 
 const windowsAccountSidPattern = /^S-1-5-21-(?:\d+-){3}\d+$/;
@@ -606,7 +611,10 @@ function rehearsalTokenFacts(accountSid: string, logonRid: number, defect?: Toke
   const enabled = 0x7; // mandatory | enabled by default | enabled
   const groups = [
     ...["S-1-1-0", "S-1-2-0", "S-1-5-3", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545"].map((sid) => ({ sid, attributes: enabled })),
-    { sid: `S-1-5-5-0-${logonRid}`, attributes: (0xc0000000 | enabled) >>> 0 },
+    // Exactly ONE usable logon-session SID (SE_GROUP_LOGON_ID): the known-bad rigs drop it, add a
+    // second session's, or strip its logon-ID attribute.
+    ...(defect === "no-logon-sid" ? [] : [{ sid: `S-1-5-5-0-${logonRid}`, attributes: defect === "unusable-logon-sid" ? enabled : (0xc0000000 | enabled) >>> 0 }]),
+    ...(defect === "two-logon-sids" ? [{ sid: `S-1-5-5-0-${logonRid + 1}`, attributes: (0xc0000000 | enabled) >>> 0 }] : []),
     { sid: "S-1-16-8192", attributes: 0x60 },
     // Present but DISABLED Administrators: still judged (only a deny-only group is exempt).
     ...(defect === "disabled-admin-group" ? [{ sid: "S-1-5-32-544", attributes: 0 }] : []),
@@ -913,8 +921,11 @@ export function rehearsalProbeFactory(options: {
         await new RunRegistry(options.workRoot).put({ runId, entrypoint: "afw-probe", lifecycle: "running",
           controlAddress: `rehearsal-control-${attemptId}-${side}`, createdAt: now, updatedAt: now });
         const workerId = `afw-probe-${attemptId}-${side}`;
-        const broker = new PerWorkerBrokerEndpoint<unknown>({ authority: { workerId, runId, stepId, attemptId: workerAttempt, grant },
-          callbacks: ["agent", "question", "result-tool"] }, (connection) => connection as never, () => undefined);
+        // The broker's own observer capability (the contract broker hands it once, at construction).
+        let observer: BrokerRefusalObserver | undefined;
+        const authority: BrokerAuthority = { workerId, runId, stepId, attemptId: workerAttempt, grant };
+        const broker = new PerWorkerBrokerEndpoint<unknown>({ authority, callbacks: ["agent", "question", "result-tool"],
+          observeRefusals: (handed) => { observer = handed; } }, (connection) => connection as never, () => undefined);
         const assignment = {
           runId, opId, attemptId: workerAttempt, branch: `afw/${runId}/probe`, expectedBase: "0".repeat(40), permitted: [],
           checker: { id: "read-only-operation", revision: 1, digest: "sha-256:" + "0".repeat(64) },
@@ -942,6 +953,7 @@ export function rehearsalProbeFactory(options: {
             : { opened: false, state: "failed", reason: `an unsupported establishment named no provisioning prerequisite: ${outcome.reason}` };
         }
         leased.push({ confinement: outcome, broker, checkout, grant });
+        rehearsalBrokerLeases.set(outcome, { endpoint: broker, observer: observer!, authority });
       }
       } catch (error) {
         await settleRehearsalWorkers(options.launcher, leased);
@@ -994,6 +1006,18 @@ export function rehearsalProbeFactory(options: {
     },
   };
 }
+
+/**
+ * What the rehearsal keeps of each established worker's REAL per-worker broker: the endpoint,
+ * the supervisor observer's capability the contract broker handed at construction (its
+ * mounts and authenticated admitted-call counts) and the worker's own broker authority.
+ */
+interface RehearsalBrokerLease {
+  readonly endpoint: PerWorkerBrokerEndpoint<unknown>;
+  readonly observer: BrokerRefusalObserver;
+  readonly authority: BrokerAuthority;
+}
+const rehearsalBrokerLeases = new WeakMap<EstablishedConfinement, RehearsalBrokerLease>();
 
 /** One privileged store read of the rehearsal receivers: the entry it targeted and whether it existed. */
 export interface RecordedStoreRead {
@@ -1092,6 +1116,14 @@ export interface ExerciserScript {
   readonly tool?: string;
   /** The inspection returns the typed EMPTY result with this reason (the route is not exercisable). */
   readonly emptyInspection?: string;
+  /** A harness-listing route's tool rows DECLARE their source (`harness-listed`); by default they carry none. */
+  readonly toolSource?: "harness-listed";
+  /**
+   * The ACP route's broker-admitted row is known-bad: no inspection receipt at all, the
+   * observer's receipt instead of the issued attempt's, no brokered call made (nothing
+   * sealed), a zero count, a count other than the sealed one, or another route's issuance.
+   */
+  readonly brokerTool?: "no-receipt" | "observer-receipt" | "no-call" | "zero-count" | "mismatch" | "foreign-issuance";
   /** No trusted instrument is composed for these dimensions: they stay `untested` (a missing implementation). */
   readonly unobserved?: readonly ProbeDimension[];
   /**
@@ -1393,6 +1425,8 @@ async function boundaryExercise(session: ProbeSession, launcher: OsBoundaryLaunc
 /** The recording exerciser set (see the module comment). */
 export function recordingExercisers(launcher: OsBoundaryLauncher, script: ExerciserScript = {}): ExerciserSet {
   const tool = script.tool ?? "afw_submit_result";
+  /** The worker issuances of every route this set inspected (another route's issuance, for the known-bad rig). */
+  const issued: string[] = [];
   const make = <D extends ProbeDimension>(dimension: D, run: (session: ProbeSession) => Promise<DimensionExercise<D>>) => ({
     dimension,
     async exercise(session: ProbeSession): Promise<DimensionExercise<D>> {
@@ -1490,12 +1524,54 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
     recoveryMapping: { async exercise() { return { recoveryMapping: { providerKey: "unavailable", operationLocator: "unavailable" }, receipts: [] }; } },
     tools: {
       async inspect(session) {
+        const own = (session.workers ?? []).map((worker) => launcherIssuanceOf(worker.confinement)?.issuanceDigest).filter((d): d is string => !!d);
+        const foreign = issued.find((digest) => !own.includes(digest));
+        issued.push(...own);
         if (script.emptyInspection !== undefined) return { tools: [], reason: script.emptyInspection, receipts: [] };
+        // The generic ACP client's stdio wire reports no tool listing: the runtime's own record.
+        if (session.driverId === "acp-generic") return brokerAdmittedInspection(launcher, session, script.brokerTool, foreign);
         const receipt = receiptOf(session, "tool-inspected", session.observer, tool, "pass");
-        return { tools: [{ toolName: tool, parameters: [{ name: "value", type: "object", required: true }] }], receipts: [receipt] };
+        return { tools: [{ toolName: tool, parameters: [{ name: "value", type: "object", required: true }],
+          ...(script.toolSource ? { source: { kind: script.toolSource } } : {}) }], receipts: [receipt] };
       },
     },
   };
+}
+
+/** The tool the rehearsal mounts on an ACP route worker's broker. */
+export const REHEARSAL_BROKER_TOOL = "afw_rehearsal_acp_tool";
+
+/**
+ * The BROKER-ADMITTED tool record of a route whose wire reports no tool listing (the generic
+ * ACP client over stdio), as the runtime itself attests it: on the first worker, whose
+ * confined child the session's dispatch already opened (the launcher seals counts only for a
+ * created child), a tool is mounted on that worker's OWN contract broker and called once with
+ * the worker's own authority (a real authenticated, admitted call), and the launcher seals
+ * the observer's positive count for the exact route issuance (`recordBrokerToolCalls`;
+ * nothing sealed is a zero count, which the contract refuses). The row names that issuance and the
+ * sealed count; its inspection receipt is the worker's, from its issued attempt (broker
+ * endpoint and attempt id). A `defect` produces one known-bad variant.
+ */
+async function brokerAdmittedInspection(launcher: OsBoundaryLauncher, session: ProbeSession,
+  defect: ExerciserScript["brokerTool"], foreignIssuance: string | undefined): Promise<ToolInspection> {
+  const worker = session.workers?.[0];
+  const lease = worker && rehearsalBrokerLeases.get(worker.confinement);
+  const view = worker && launcherIssuanceOf(worker.confinement);
+  if (!worker || !lease || !view) throw new Error("the ACP route's worker carries no live broker lease");
+  await lease.endpoint.mount({ name: REHEARSAL_BROKER_TOOL, kind: "agent", inputSchema: { type: "object" },
+    scope: { runId: lease.authority.runId, stepId: lease.authority.stepId, attemptId: lease.authority.attemptId },
+    invoke: () => ({ accepted: true }) });
+  if (defect !== "no-call") await lease.endpoint.invoke(lease.authority, REHEARSAL_BROKER_TOOL, { value: {} });
+  const sealed = launcher.recordBrokerToolCalls(worker.confinement, lease.observer)?.find((record) => record.toolName === REHEARSAL_BROKER_TOOL);
+  const sealedCalls = sealed?.admittedCalls ?? 0;
+  const admittedCalls = defect === "zero-count" ? 0 : defect === "mismatch" ? sealedCalls + 1 : defect === "no-call" ? 1 : sealedCalls;
+  const issuanceDigest = defect === "foreign-issuance" ? foreignIssuance ?? sha("no other route was inspected") : view.issuanceDigest;
+  const receipt = defect === "observer-receipt"
+    ? receiptOf(session, "tool-inspected", session.observer, REHEARSAL_BROKER_TOOL, "pass")
+    : receiptOf(session, "tool-inspected", { workerIdentity: worker.workerIdentity, grantDigest: worker.grantDigest }, REHEARSAL_BROKER_TOOL, "pass",
+      { brokerEndpoint: worker.brokerEndpoint, attemptId: worker.attemptId });
+  return { tools: [{ toolName: REHEARSAL_BROKER_TOOL, parameters: [{ name: "value", type: "object", required: true }],
+    source: { kind: "broker-admitted", issuanceDigest, admittedCalls } }], receipts: defect === "no-receipt" ? [] : [receipt] };
 }
 
 /** A small file whose bytes stand in for a harness binary on PATH (the route resolver hashes it). */
