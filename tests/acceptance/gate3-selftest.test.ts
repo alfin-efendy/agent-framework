@@ -39,7 +39,7 @@ import {
   type LegArtifactVerifier, type OsCrossRunReceipt, type OsCrossRunReceiptSeal, type OsCrossRunWorkerReceipts, type ProbeReport,
 } from "@afw/schemas";
 import {
-  createWorkflowDaemon, launcherIssuanceOf, readLauncherControlObservation, Supervisor,
+  createWorkflowDaemon, readLauncherControlObservation, Supervisor,
   type LauncherCrossRunObservation, type ProbeSessionFactory, type WorkflowDaemonOptions,
 } from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
@@ -289,16 +289,32 @@ interface OsControlChange {
   /** Round 23: worker A's native facts outside the worker-token policy (one offender each). */
   tokenNoLogonType?: true; tokenNonBatchLogon?: true; tokenDisabledAdminGroup?: true; tokenGroupOutsideList?: true;
   tokenCreatePermanentPrivilege?: true; tokenCreateGlobalPrivilege?: true;
+  /** Round 24: worker A's native facts without its logon-session SID, with a second one, or with a deny-only second one. */
+  tokenNoLogonSession?: true; tokenTwoLogonSessions?: true; tokenDenyOnlySecondSession?: true;
 }
 
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 
+/** Logon-ID group attributes: SE_GROUP_LOGON_ID plus mandatory, enabled by default and enabled. */
+const LOGON_ID_ATTRIBUTES = 0xc0000007;
+/** The same logon-ID bits on a deny-only entry (SE_GROUP_USE_FOR_DENY_ONLY, not enabled). */
+const DENY_ONLY_LOGON_ID_ATTRIBUTES = 0xc0000010;
+
+/** A synthetic logon-session SID (S-1-5-5-X-Y) for one worker's own Batch logon; `n` distinguishes a second session. */
+function logonSessionOf(account: string, n = 1): string {
+  return `S-1-5-5-${n - 1}-${account.split("-").pop()}`;
+}
+
 /** The launcher's creation-time token record of one worker: native facts for its own account (or a negative). */
 function creationTokenOf(principal: string, change: OsControlChange): NonNullable<LaunchIssuanceRecord["creationToken"]> {
-  // A standard batch worker: Users and the Batch logon group (the allow-list), SeChangeNotifyPrivilege, medium
-  // integrity, logon type 4 (Batch) — or exactly one round-23 offender.
+  // A standard batch worker: Users and the Batch logon group (the allow-list), exactly one usable logon-session
+  // SID (its own Batch logon), SeChangeNotifyPrivilege, medium integrity, logon type 4 (Batch) — or exactly one
+  // round-23 or round-24 offender.
   const facts = (account: string) => ({ accountSid: account.toUpperCase(), integritySid: "S-1-16-8192",
     groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-3", attributes: 7 },
+      ...(change.tokenNoLogonSession ? [] : [{ sid: logonSessionOf(account), attributes: LOGON_ID_ATTRIBUTES }]),
+      ...(change.tokenTwoLogonSessions ? [{ sid: logonSessionOf(account, 2), attributes: LOGON_ID_ATTRIBUTES }] : []),
+      ...(change.tokenDenyOnlySecondSession ? [{ sid: logonSessionOf(account, 2), attributes: DENY_ONLY_LOGON_ID_ATTRIBUTES }] : []),
       ...(change.tokenDisabledAdminGroup ? [{ sid: "S-1-5-32-544", attributes: 0 }] : []),
       ...(change.tokenGroupOutsideList ? [{ sid: "S-1-5-32-546", attributes: 7 }] : [])],
     privileges: [{ luid: "0000000000000017", attributes: 0 },
@@ -952,9 +968,12 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
       const launcher = confinedLauncher(fixture);
       const observations = new Map<string, ControlObservation>();
       const seam = launcher.seam();
+      // Round 24: the establishment is read through the issuing launcher INSTANCE's own accessor (it answers only
+      // for an establishment this launcher issued, with the launcher's own work root).
       const capturing = { ...seam, launcher: { ...seam.launcher, establish: async (request: Parameters<typeof seam.launcher.establish>[0]) => {
         const outcome = await seam.launcher.establish(request);
-        const bound = outcome.established ? launcherIssuanceOf(outcome) : undefined;
+        const bound = outcome.established ? launcher.launcher.issuanceOf(outcome) : undefined;
+        if (bound) expect(bound.workRoot).toBe(launcherRoot);
         if (outcome.established && bound && outcome.receipts.controlObservation) observations.set(bound.issuanceDigest, outcome.receipts.controlObservation);
         return outcome;
       } } };
@@ -989,7 +1008,7 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
         attemptOf: (digest) => durable(digest)?.assignment.attemptId,
       };
       const record = await runOsDenialControl(host);
-      return { record, driver, durable, prepared, observations };
+      return { record, driver, durable, prepared, observations, launcher: launcher.launcher };
     } finally {
       if (previousRoot === undefined) delete process.env.AFW_WORK_ROOT;
       else process.env.AFW_WORK_ROOT = previousRoot;
@@ -1002,7 +1021,7 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     // On every host the fixture's creator offers the native before-resume token inspection, so the step is
     // admitted. Its bootstrap double observes a registered NO-model exercise (a protocol handshake by the
     // probe program), never a harness turn, so exactly that check must refuse the record.
-    const { record, driver, durable, prepared, observations } = await offlineOsDenial();
+    const { record, driver, durable, prepared, observations, launcher } = await offlineOsDenial();
     // Admitted once on the confined launch through exactly one durable issuance whose bound
     // observation shows the worker's write OS-denied; the identical step refused at zero
     // dispatch where the driver id is a tool-policy route.
@@ -1012,6 +1031,10 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(durable(record.issuances[0]!)?.controlObservationDigest).toBe(controlObservationDigestOf(record.observation));
     // The durable observation the primitive returned is the one the live establishment bound.
     expect(record.observation).toEqual(observations.get(record.issuances[0]!)!);
+    // The detached work-root readers (the production composition's and the verifier's) agree with the issuing
+    // launcher instance's own reads, which answer only for its own issuances under its pinned work root.
+    expect(launcher.readIssuance(record.issuances[0]!)).toEqual(durable(record.issuances[0]!)!);
+    expect(launcher.readControlObservation(record.issuances[0]!)).toEqual(record.observation!);
     expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
     expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
     expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);
@@ -1378,8 +1401,13 @@ describe("the evaluator decides through the contract's aggregation", () => {
     }
   });
 
-  test.if(LIVE)("round 23: both OS-only legs refuse native token facts outside the worker-token policy, naming the offender", () => {
-    const negatives: Array<[string, OsControlChange, string]> = [
+  test.if(LIVE)("rounds 23-24: both OS-only legs refuse native token facts outside the worker-token policy, naming the offender", () => {
+    // Worker A of each leg is the first synthetic principal of that leg (its logon sessions are named after its RID).
+    const sessionsOf = (leg: "git-admin-denied" | "cross-run-denials") => {
+      const workerA = `S-1-5-21-1000000001-2000000002-${leg === "git-admin-denied" ? 3000000001 : 3000000002}-1001`;
+      return [logonSessionOf(workerA), logonSessionOf(workerA, 2)] as const;
+    };
+    const negatives: Array<[string, OsControlChange, string | ((leg: "git-admin-denied" | "cross-run-denials") => string)]> = [
       ["native facts without a logon type", { tokenNoLogonType: true }, "logon type is missing"],
       ["a non-Batch logon type", { tokenNonBatchLogon: true }, "logon type 2 is not Batch"],
       ["a present-but-disabled administrative group", { tokenDisabledAdminGroup: true }, "group S-1-5-32-544 is present outside the batch worker allow-list"],
@@ -1388,13 +1416,20 @@ describe("the evaluator decides through the contract's aggregation", () => {
       ["SeCreateGlobalPrivilege", { tokenCreateGlobalPrivilege: true }, "SeCreateGlobalPrivilege is present"],
       ["a hook-reported-only issuance", { tokenHookReportedOnly: true }, "native creation-time token evidence"],
       ["native facts for another account", { tokenOtherAccount: true }, "native creation-time token evidence"],
+      // Round 24: exactly one usable logon-session SID; the reason names the entries found.
+      ["no logon-session SID", { tokenNoLogonSession: true }, "expected exactly one logon-session SID; logon-session SIDs: none"],
+      ["two logon-session SIDs", { tokenTwoLogonSessions: true },
+        (leg) => `expected exactly one logon-session SID; logon-session SIDs: ${sessionsOf(leg).join(", ")}`],
+      ["a deny-only second logon-session SID", { tokenDenyOnlySecondSession: true },
+        (leg) => `expected exactly one logon-session SID; logon-session SIDs: ${sessionsOf(leg).join(", ")}`],
     ];
     for (const leg of ["git-admin-denied", "cross-run-denials"] as const) {
       // The positive control: the Batch worker's facts pass both the contract and the W6-X verifier.
       const clean = passFixture();
       install(clean.fixture, clean.legs, leg, goodOsControl(clean.fixture, leg, "r1"));
       expect({ leg, outcome: legOf(decide(clean.fixture, clean.legs), leg).outcome }).toEqual({ leg, outcome: "pass" });
-      for (const [what, change, offender] of negatives) {
+      for (const [what, change, named] of negatives) {
+        const offender = typeof named === "function" ? named(leg) : named;
         const { fixture, legs } = passFixture();
         const body = goodOsControl(fixture, leg, "r1", change);
         install(fixture, legs, leg, body);
