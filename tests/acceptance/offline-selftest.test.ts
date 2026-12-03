@@ -530,7 +530,7 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     const { randomUUID } = await import("node:crypto");
     const scratch = path.join(composition.workRoot, "suites");
     mkdirSync(scratch, { recursive: true });
-    const fixture = confinedLauncher({ accounts: 4 });
+    const fixture = confinedLauncher({ accounts: 2, syntheticAccounts: 2 });
     const driver = new ConfinedRecordingDriver(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
     const subject: ProbeSubject = { driver: "opencode", harness: "opencode", mode: OFFLINE_ROUTE, adapterVersion: "1.0.0", model: "m",
       harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
