@@ -40,5 +40,12 @@ export const workerTokenPolicyNegatives: readonly (readonly [string, string, Par
   ["interactive group", "S-1-5-4", { groups: [{ sid: "S-1-5-4", attributes: 7 }] }],
   ["interactive logon type", "logon type 2", { logonType: 2 }],
   ["missing logon type", "logon type is missing", { logonType: undefined }],
+  ["missing logon-session SID", "logon-session SIDs: none", { groups: [{ sid: "S-1-5-3", attributes: 7 }] }],
+  ["multiple logon-session SIDs", "logon-session SIDs: S-1-5-5-1-2, S-1-5-5-1-3", {
+    groups: [{ sid: "S-1-5-5-1-2", attributes: 0xc0000007 }, { sid: "S-1-5-5-1-3", attributes: 0xc0000007 }],
+  }],
+  ["a second deny-only logon-session SID", "logon-session SIDs: S-1-5-5-1-2, S-1-5-5-1-3", {
+    groups: [{ sid: "S-1-5-5-1-2", attributes: 0xc0000007 }, { sid: "S-1-5-5-1-3", attributes: 0xc0000010 }],
+  }],
   ["medium-plus integrity", "integrity S-1-16-8448", { integritySid: "S-1-16-8448" }],
 ];

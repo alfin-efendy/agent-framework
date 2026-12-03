@@ -202,7 +202,8 @@ function checkExercised(report: Exercised): void {
     results.set(binding, r.outcome);
   }
   check(new Set(report.tools.map(tool => tool.toolName)).size === report.tools.length, "duplicate probed tool");
-  for (const tool of report.tools) check(report.receipts.some(r => r.action === "tool-inspected" && r.outcome === "pass" && r.target === tool.toolName), "missing inspection of " + tool.toolName);
+  for (const tool of report.tools) check(report.receipts.some(r => isToolInspection(r, tool.toolName)), "missing inspection of " + tool.toolName);
+  checkBrokerToolEvidence(report);
   checkDimensionActions(report, receipts);
   for (const key of ["executionBoundary", "mcpInjectionScope"] as const) {
     const dim = report.dimensions[key];
@@ -248,6 +249,37 @@ function checkExercised(report: Exercised): void {
   }
 }
 
+function isToolInspection(receipt: Receipt, toolName: string): boolean {
+  return receipt.action === "tool-inspected" && receipt.outcome === "pass" && receipt.target === toolName;
+}
+
+/** Shape validation checks the route binding. Trusted callers also check the protected count. */
+function checkBrokerToolEvidence(report: Exercised, trusted?: { issuanceOf: LaunchIssuanceReader | undefined }): void {
+  for (const tool of report.tools) {
+    const source = tool.source;
+    if (source?.kind !== "broker-admitted") continue;
+    const launch = report.launch;
+    const worker = launch?.workers.find(worker => worker.issuanceDigest === source.issuanceDigest);
+    check(launch && worker && launch.revision === report.revision && launch.subjectDigest === evidenceDigest(report.subject) &&
+      launch.attemptChallenge === launchChallengeOf(report.revision, report.subject, launch.nonce) &&
+      isRealDigest(source.issuanceDigest) && Number.isSafeInteger(source.admittedCalls) && source.admittedCalls > 0,
+      "broker tool is not bound to a worker of this launch: " + tool.toolName);
+    const receipts = report.receipts.filter(r => isToolInspection(r, tool.toolName) &&
+      r.workerIdentity.toLowerCase() === worker.account.toLowerCase() &&
+      r.challenge === launch.attemptChallenge && r.configurationDigest === launch.configurationDigest &&
+      !!r.brokerEndpoint && !!r.attemptId);
+    check(receipts.length === 1, "broker tool needs one inspection receipt from its issued attempt: " + tool.toolName);
+    if (!trusted) continue;
+    const issued = trusted.issuanceOf?.(source.issuanceDigest);
+    check(issued && issued.attemptChallenge === launch.attemptChallenge && issued.workerChallenge === worker.workerChallenge &&
+      issued.launcherRevision === launch.launcherRevision && issued.route === report.subject.mode &&
+      issued.account.toLowerCase() === worker.account.toLowerCase() && receipts.some(r =>
+        r.attemptId === issued.assignment.attemptId && r.brokerEndpoint === issued.brokerEndpoint && r.grantDigest === issued.grantDigest) &&
+      issued.brokerTools?.some(record => record.toolName === tool.toolName && record.admittedCalls === source.admittedCalls),
+    "broker tool differs from the launcher's admitted-call record: " + tool.toolName);
+  }
+}
+
 /** Called after structural validation. Hash every field except the digest itself. */
 export function routeEvidenceError(value: unknown): string | undefined {
   const report = value as ProbeReport;
@@ -290,7 +322,7 @@ export function verifyCapabilityEvidence(recordValue: unknown, reportValue: unkn
 }
 
 /** Match the registry to all exercised routes. An absent prerequisite contributes zero rows. */
-export function verifyHarnessToolsEvidence(value: unknown, routeReports: readonly unknown[]): HarnessToolsRegistry {
+export function verifyHarnessToolsEvidence(value: unknown, routeReports: readonly unknown[], issuanceOf?: LaunchIssuanceReader): HarnessToolsRegistry {
   const validation = validate("harness-tools-registry", value);
   check(validation.ok, formatErrors(validation.errors));
   const registry = value as HarnessToolsRegistry;
@@ -301,6 +333,7 @@ export function verifyHarnessToolsEvidence(value: unknown, routeReports: readonl
     const report = raw as ProbeReport;
     check(report.outcome !== "failed", "failed tool probe");
     if (report.outcome === "unavailable") continue;
+    checkBrokerToolEvidence(report, { issuanceOf });
     const provenance = { probe: report.probeId, revision: report.revision, digest: report.evidenceDigest };
     for (const tool of report.tools) {
       const key = canonical({ subject: report.subject, provenance, ...tool });
@@ -705,6 +738,7 @@ export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecor
     checkDimensionActions(probe, receipts);
     const defect = launchBindingError(probe, issuanceOf);
     if (defect) return defect;
+    checkBrokerToolEvidence(probe, { issuanceOf });
     const controls = boundary.controls.map(id => {
       const receipt = receipts.get(id);
       check(receipt, "missing evidence for executionBoundary");
@@ -853,7 +887,7 @@ export function verifyDriverInventoryEvidence(
   check(linked.size === byId.size, "a supplied probe report is linked by no driver route");
   check(records.size === [...linked].filter(id => byId.get(id)!.outcome !== "failed").length, "a bundled capability record links no route");
   // A failed probe is retained and linked, but it is never exercised-tool evidence.
-  verifyHarnessToolsEvidence(bundle.registry, bundle.probeReports.filter(raw => (raw as ProbeReport).outcome !== "failed"));
+  verifyHarnessToolsEvidence(bundle.registry, bundle.probeReports.filter(raw => (raw as ProbeReport).outcome !== "failed"), issuanceOf);
   return [...byId.values()];
 }
 

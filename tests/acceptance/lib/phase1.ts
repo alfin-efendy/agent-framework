@@ -862,7 +862,8 @@ export interface RecoveryMappingExerciser {
   exercise(session: ProbeSession): Promise<RecoveryMappingExercise>;
 }
 
-/** The `tool-inspected` evidence that feeds the registry: the tools plus one passing inspection receipt each. */
+/** Each tool carries its inspection source. A broker-admitted row uses the issued worker's
+ * receipt (including broker endpoint and attempt id) and its protected admitted-call count. */
 export type ToolInspection = {
   readonly receipts: readonly ProbeReceipt[];
 } & ({ readonly tools: ExercisedReport["tools"]; readonly reason?: never }
@@ -871,7 +872,7 @@ export type ToolInspection = {
 /** GATE-2 may serialize an exercised route only after a nonempty inspection. */
 export function inspectedTools(inspection: ToolInspection): ExercisedReport["tools"] {
   const [first, ...rest] = inspection.tools;
-  if (first === undefined) throw new Error(inspection.reason?.trim() || "no harness tool was inspected on an exercised route");
+  if (first === undefined) throw new Error(inspection.reason?.trim() || "no tool was inspected on an exercised route");
   return [first, ...rest];
 }
 export interface ToolInspector {

@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, isRealDigest, isWindowsCreationTokenFacts, windowsWorkerTokenPolicyError,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, gitAdminTrialTargetMatches, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf,
   ownerRunStoreGrantDigest, verifiesRunStoreAccess, type GitAdminIssuanceBaseline, type RunStoreAccessMeasurement, type RunStoreRights,
-  type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type GitAdminTrialKind,
+  type BrokerToolCallRecord, type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type GitAdminTrialKind,
   type GitAdminTrialPositiveControl, type GitAdminWorkerIssuance, type HarnessStageEvidence,
   type IssuedCreationToken, type LaunchIssuanceRecord, type OsCrossRunReceipt, type OsCrossRunWorkerReceipts, type WindowsCreationTokenFacts,
   type WindowsInspectedCreationTokenFacts } from "@afw/schemas";
@@ -15,6 +15,7 @@ import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type Conf
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
 import { grantAllowsWrite, grantCanonicalString, readOnlyGrant } from "../permissions/grant.ts";
 import type { DispatchRequest } from "../drivers/types.ts";
+import { brokerObserverBelongsTo, type BrokerRefusalObserver } from "../contracts/broker.ts";
 import type { FenceBinding, IssuedFenceWitness, OperationAssignment, WriterFenceSource } from "../contracts/commit-service.ts";
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import { registryRoot, runRegistryEntryPath, RUN_REGISTRY_ENTRY_FILENAME } from "../contracts/run-registry.ts";
@@ -23,7 +24,7 @@ import { bootstrapConfigDigest, controlObservationOfTrusted, crossRunEntriesErro
   type ConfinedBootstrapRunner, type CrossRunControlEntry as ProbeCrossRunEntry, type CrossRunObservedReply, type CrossRunTrustedObservation,
   type OsBootstrapObservation, type TrustedBootstrapObservation, type TrustedHarnessExercise } from "./bootstrap-probe.ts";
 import { fenceBindingDigest, LauncherFenceSource, type ProcessFenceObserver } from "./fence-witness.ts";
-import { claimWorkerBroker, type BrokerLease } from "./broker-endpoint.ts";
+import { claimWorkerBroker, PerWorkerBrokerEndpoint, type BrokerLease } from "./broker-endpoint.ts";
 import { BOOTSTRAP_COMPONENTS, createWorkerProfile, type InheritedConfiguration, type LaunchProfile } from "./worker-profile.ts";
 import { refuseTransport, TransportBoundaryError } from "./refusal.ts";
 import { routeArgvDigest, routeExerciseOf } from "./route-exercise.ts";
@@ -118,7 +119,7 @@ export interface ConfinedChildCreator {
   /** Verify that no worker or receiver job is live and revoke the unopened session. */
   releaseUnopened?(descriptor: EffectiveLaunchDescriptor): boolean | Promise<boolean>;
   /** Complete native cleanup after a verified fence. Throws while any part of the lease is held. */
-  releaseWorker?(workerId: string): void;
+  releaseWorker?(workerId: string): void | Promise<void>;
   /**
    * Use the native process token or uid assigned to this live lease. Independently
    * evaluate effective list/read/write and metadata or permission changes on the
@@ -393,7 +394,14 @@ export interface LauncherIssuance extends LaunchIssuanceRecord {
   readonly checkoutIdentity: string;
   readonly crossRunControlFile: string;
 }
+export interface LauncherIssuanceView {
+  readonly issuance: LauncherIssuance;
+  readonly issuanceDigest: string;
+}
+export type InstanceIssuanceView = LauncherIssuanceView & { readonly workRoot: string };
+
 const issuances = new WeakMap<EstablishedConfinement, {
+  readonly launcher: OsBoundaryLauncher;
   readonly issuance: LauncherIssuance; readonly issuanceDigest: string;
   readonly workRoot: string;
   readonly registry: RegistryLockTarget | undefined;
@@ -407,6 +415,8 @@ const issuanceFile = (workRoot: string, digest: string) => path.join(issuanceDir
 const controlObservationDirectory = (workRoot: string) => path.resolve(workRoot, "worker-leases", "observations");
 const controlObservationFile = (workRoot: string, digest: string) =>
   path.join(controlObservationDirectory(workRoot), digest.slice("sha-256:".length) + ".json");
+const brokerToolsFile = (workRoot: string, digest: string) =>
+  path.join(controlObservationDirectory(workRoot), "broker-tools-" + digest.slice("sha-256:".length) + ".json");
 const runIssuanceDirectory = (workRoot: string) => path.join(issuanceDirectory(workRoot), "run-directories");
 const runIssuanceFile = (workRoot: string, directory: string) =>
   path.join(runIssuanceDirectory(workRoot), contentDigest(pathKey(directory)));
@@ -1265,16 +1275,25 @@ function measuredGitAdminTrials(directory: string, commonDirectory: string, chec
 }
 
 /**
- * The issuance of a LIVE establishment this process's real launcher returned: only the
+ * Process-wide provenance lookup for a verifier that receives a handoff without its
+ * launcher. Instance owners use `launcher.issuanceOf`. This recognizes only the
  * exact `EstablishedConfinement` object `establish()` issued, until its lease is
  * released. Anything else — a copy, a fabricated confinement, a released worker — has none.
  */
-export function launcherIssuanceOf(confinement: EstablishedConfinement): { readonly issuance: LauncherIssuance; readonly issuanceDigest: string } | undefined {
+export function launcherIssuanceOf(confinement: EstablishedConfinement): LauncherIssuanceView | undefined {
   const entry = issuances.get(confinement);
   if (!entry?.state.live) return undefined;
   const { crossRun, gitAdmin } = entry.state;
   return { issuance: crossRun || gitAdmin ? Object.freeze({ ...entry.issuance, ...(crossRun && { crossRun }), ...(gitAdmin && { gitAdmin }) }) : entry.issuance,
     issuanceDigest: entry.issuanceDigest };
+}
+
+/** Contract-side ownership check using the launcher's registry, independent of caller methods. */
+export function instanceLauncherIssuanceOf(launcher: OsBoundaryLauncher, confinement: EstablishedConfinement): InstanceIssuanceView | undefined {
+  const entry = issuances.get(confinement);
+  if (entry?.launcher !== launcher) return undefined;
+  const view = launcherIssuanceOf(confinement);
+  return view && { ...view, workRoot: entry.workRoot };
 }
 
 function readPairIssuance<T extends CrossRunIssuance | GitAdminIssuance>(file: string, challenge: string, issuanceDigest: string): T | undefined {
@@ -1300,7 +1319,7 @@ function readBaseLauncherIssuance(issuanceDigest: string, workRoot: string, noFo
     const file = issuanceFile(workRoot, issuanceDigest);
     record = JSON.parse(readStoredIssuanceBytes(file, noFollow).toString("utf8"));
   } catch { return undefined; }
-  if (!record || typeof record !== "object" || Array.isArray(record) || "crossRun" in record || "gitAdmin" in record ||
+  if (!record || typeof record !== "object" || Array.isArray(record) || "crossRun" in record || "gitAdmin" in record || "brokerTools" in record ||
       evidenceDigest(record) !== issuanceDigest) return undefined;
   return record as LauncherIssuance;
 }
@@ -1322,7 +1341,22 @@ function readIssuance(issuanceDigest: string, workRoot: string, lookup: LookupWi
   const challenge = issued.attemptChallenge;
   const crossRun = readPairIssuance<CrossRunIssuance>(crossRunFile(workRoot, challenge), challenge, issuanceDigest);
   const gitAdmin = issued.osControlWorker && readPairIssuance<GitAdminIssuance>(gitAdminFile(workRoot, challenge), challenge, issuanceDigest);
-  return { ...issued, ...(crossRun && { crossRun }), ...(gitAdmin && { gitAdmin }) };
+  const brokerTools = readBrokerToolCalls(workRoot, issuanceDigest);
+  return { ...issued, ...(crossRun && { crossRun }), ...(gitAdmin && { gitAdmin }), ...(brokerTools && { brokerTools }) };
+}
+
+function readBrokerToolCalls(workRoot: string, issuanceDigest: string): readonly BrokerToolCallRecord[] | undefined {
+  try {
+    const { binding, digest } = JSON.parse(readStoredIssuanceBytes(brokerToolsFile(workRoot, issuanceDigest), true).toString("utf8")) as {
+      binding: { issuanceDigest: string; tools: BrokerToolCallRecord[] }; digest: string;
+    };
+    if (binding.issuanceDigest === issuanceDigest && digest === evidenceDigest(binding) &&
+        Array.isArray(binding.tools) && binding.tools.length &&
+        binding.tools.every(tool => typeof tool.toolName === "string" && tool.toolName.length &&
+          Number.isSafeInteger(tool.admittedCalls) && tool.admittedCalls > 0) &&
+        new Set(binding.tools.map(tool => tool.toolName)).size === binding.tools.length) return immutable(binding.tools);
+  } catch { /* An absent or invalid attachment carries no broker evidence. */ }
+  return undefined;
 }
 
 function readControlObservationFile(file: string, digest: string): ControlObservation | undefined {
@@ -1985,12 +2019,15 @@ async function prepareWindowsIssuanceStore(workRoot: string, supervisor: string,
 
 type Handle = { descriptor: EffectiveLaunchDescriptor; workRoot: string; runDirectoryIdentity: string | undefined;
   registry: RegistryLockTarget | undefined; creationToken: Extract<IssuedCreationToken, { source: "native" }>;
+  broker: object | undefined;
   started: boolean; opening?: Promise<void>; childCreated: boolean; releaseRequested: boolean;
   revocation?: Promise<UnopenedRelease>; release(): void };
 export class OsBoundaryLauncher {
   private readonly identities: WorkerIdentitySource;
   private readonly platform: string;
   readonly #handles = new WeakMap<ConfinementSpawn, Handle>();
+  readonly #issuedDigests = new Set<string>();
+  #workRoot?: string;
   readonly #lookupAccount: LookupWindowsAccount;
   readonly #readCreationToken: (token: WinHandle) => WindowsCreationTokenFacts | undefined;
   readonly #resolvePrincipalSid: NonNullable<OsBoundaryLauncherBackends["windowsApi"]>["resolvePrincipalSid"];
@@ -2053,13 +2090,34 @@ export class OsBoundaryLauncher {
     } };
   }
 
-  /** Verify a durable issuance through this launcher's original account API. */
-  readIssuance(digest: string, workRoot = resolveWorkRoot().workRoot): LauncherIssuance | undefined {
-    return readIssuance(digest, workRoot, this.#lookupAccount);
+  /** Read an exact live establishment issued by this instance. */
+  issuanceOf(confinement: EstablishedConfinement): InstanceIssuanceView | undefined {
+    return instanceLauncherIssuanceOf(this, confinement);
   }
 
-  readControlObservation(digest: string, workRoot = resolveWorkRoot().workRoot): ControlObservation | undefined {
-    return readIssuedControlObservation(digest, workRoot, this.#lookupAccount);
+  /** Verify one of this instance's issuances, including after its worker has been released. */
+  readIssuance(digest: string): LauncherIssuance | undefined {
+    if (this.#workRoot && this.#issuedDigests.has(digest)) return readIssuance(digest, this.#workRoot, this.#lookupAccount);
+  }
+
+  readControlObservation(digest: string): ControlObservation | undefined {
+    if (this.#workRoot && this.#issuedDigests.has(digest)) return readIssuedControlObservation(digest, this.#workRoot, this.#lookupAccount);
+  }
+
+  /** Seal positive tool counts once, after observing the probe's calls and before releasing the worker. */
+  recordBrokerToolCalls(confinement: EstablishedConfinement, observer: BrokerRefusalObserver): readonly BrokerToolCallRecord[] | undefined {
+    const view = instanceLauncherIssuanceOf(this, confinement);
+    const handle = this.#handles.get(confinement.spawn);
+    if (!view?.issuance.attemptChallenge || !handle?.childCreated || !handle.broker || !brokerObserverBelongsTo(observer, handle.broker)) return;
+    const { workRoot, issuanceDigest } = view;
+    const file = brokerToolsFile(workRoot, issuanceDigest);
+    if (process.platform === "win32") verifyWindowsIssuanceStore(workRoot, windowsApi().currentUserSid());
+    const tools = observer.readMountedTools().filter(tool => tool.admittedCalls > 0);
+    if (!tools.length) return [];
+    const binding = { issuanceDigest, tools };
+    try { writeIssuanceFile(file, JSON.stringify({ binding, digest: evidenceDigest(binding) })); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    return readBrokerToolCalls(workRoot, issuanceDigest);
   }
   private missing(): string | undefined {
     // POSIX establishment is currently unsupported. The launcher dispatches no POSIX
@@ -2149,7 +2207,7 @@ export class OsBoundaryLauncher {
     let workRoot: string;
     let supervisor: string | undefined;
     try {
-      workRoot = resolveWorkRoot().workRoot;
+      workRoot = this.#workRoot ??= resolveWorkRoot().workRoot;
       if (process.platform === "win32" && this.#creator) {
         supervisor = windowsApi().currentUserSid();
         await prepareWindowsIssuanceStore(workRoot, supervisor, until);
@@ -2304,22 +2362,34 @@ export class OsBoundaryLauncher {
         admissions.delete(descriptor);
       };
       const handle: Handle = { descriptor, workRoot, runDirectoryIdentity, registry, creationToken,
+        broker: request.broker instanceof PerWorkerBrokerEndpoint ? request.broker.broker : undefined,
         started: false, childCreated: false, releaseRequested: false, release: close };
-      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, () => {
-        this.#creator?.releaseWorker?.(descriptor.workerId);
-        const applier = this.backends.applier;
-        if (applier?.appliedTo?.(descriptor)) applier.revokeAfterRelease?.(descriptor);
-        if (applier?.appliedTo?.(descriptor)) throw new Error("Fenced worker cleanup still holds the issued run-store grant");
-        close();
-      });
+      const fenceObserver = this.backends.fenceObserver;
+      let fence: Promise<IssuedFenceWitness | undefined> | undefined;
+      const observeAndRelease = (a: OperationAssignment) => fence ??= (async () => {
+        try {
+          const observed = new LauncherFenceSource(fenceObserver, binding, () => {});
+          const witness = await observed.observe(a);
+          if (!witness) { fence = undefined; return; }
+          await this.#creator?.releaseWorker?.(descriptor.workerId);
+          const applier = this.backends.applier;
+          if (applier?.appliedTo?.(descriptor)) applier.revokeAfterRelease?.(descriptor);
+          if (applier?.appliedTo?.(descriptor)) throw new Error("Fenced worker cleanup still holds the issued run-store grant");
+          close();
+          return witness;
+        } catch (error) {
+          fence = undefined;
+          throw error;
+        }
+      })();
       const observe = async (a: OperationAssignment) => {
         await handle.opening;
         if (!handle.childCreated || !isDeepStrictEqual(a, binding.assignment)) return;
-        if (!registry || !issuanceState.live) return observed.observe(a);
+        if (!registry || !issuanceState.live) return observeAndRelease(a);
         let unlock: () => void;
         try { unlock = await awaitRegistryLock(registry, Date.now() + this.#registryWaitMs, true); }
         catch (error) { if (error instanceof RegistryBusyError) return; throw error; }
-        try { return await observed.observe(a); }
+        try { return await observeAndRelease(a); }
         finally { unlock(); }
       };
       const fenceSource: WriterFenceSource = Object.freeze({ observe });
@@ -2365,7 +2435,7 @@ export class OsBoundaryLauncher {
       writeIssuanceFile(issuanceFile(workRoot, issuanceDigest), JSON.stringify(issuance));
       const outcome: EstablishedConfinement = { established: true, boundary, identity, profile, receipts, fenceSource, spawn: descriptor };
       const creator = this.#creator;
-      issuances.set(outcome, { issuance, issuanceDigest, workRoot, registry, registryWaitMs: this.#registryWaitMs, state: issuanceState,
+      issuances.set(outcome, { launcher: this, issuance, issuanceDigest, workRoot, registry, registryWaitMs: this.#registryWaitMs, state: issuanceState,
         runStoreRightsError: peerDirectory => {
           try {
             this.#measureRunStoreAccess(descriptor, workRoot, runDirectoryIdentity, peerDirectory);
@@ -2376,6 +2446,7 @@ export class OsBoundaryLauncher {
           } catch (error) { return (error as Error).message; }
         },
         ...(creator.verifyControlReceiver && { verifyControlReceiver: creator.verifyControlReceiver.bind(creator) }) });
+      this.#issuedDigests.add(issuanceDigest);
       this.#handles.set(descriptor, handle);
       issuedWorkers.set(fenceSource, { binding, generationFile, observe });
       admissions.set(descriptor, (req, mode) => {
@@ -2401,13 +2472,13 @@ export class OsBoundaryLauncher {
   /** Supervisor only. Observe the exact live issuance's job through its trusted backend. */
   async listLiveJobProcesses(confinement: EstablishedConfinement): Promise<WorkerJobProcesses> {
     const handle = this.#handles.get(confinement.spawn);
-    if (!handle || !launcherIssuanceOf(confinement)) return { state: "unavailable", reason: "worker-job-not-live" };
+    if (!handle || !instanceLauncherIssuanceOf(this, confinement)) return { state: "unavailable", reason: "worker-job-not-live" };
     const observer = this.backends.fenceObserver;
     if (!observer?.listLiveProcesses) return { state: "unavailable", reason: "job-process-list-unavailable" };
     if (!handle.childCreated) return { state: "unavailable", reason: "worker-job-not-live" };
     try {
       const processes = await observer.listLiveProcesses(handle.descriptor);
-      if (!launcherIssuanceOf(confinement)) return { state: "unavailable", reason: "worker-job-not-live" };
+      if (!instanceLauncherIssuanceOf(this, confinement)) return { state: "unavailable", reason: "worker-job-not-live" };
       if (processes && new Set(processes.map(process => process.pid)).size === processes.length &&
           processes.every(({ pid, creationIdentity }) => Number.isSafeInteger(pid) && pid > 0 &&
             (creationIdentity === undefined || (typeof creationIdentity === "string" && creationIdentity.trim())))) {
@@ -2422,7 +2493,7 @@ export class OsBoundaryLauncher {
    * refusal retains cancellation and the lease. Retry after the named condition clears. */
   async releaseUnopened(confinement: EstablishedConfinement): Promise<UnopenedRelease> {
     const handle = this.#handles.get(confinement.spawn);
-    if (!handle || !launcherIssuanceOf(confinement)) return { state: "unknown" };
+    if (!handle || !instanceLauncherIssuanceOf(this, confinement)) return { state: "unknown" };
     handle.releaseRequested = true;
     return handle.revocation ??= this.#revokeUnopened(handle).finally(() => { delete handle.revocation; });
   }

@@ -389,7 +389,7 @@ export { RealGitRunner, RealClaudeTransport, TransportBoundaryError } from "./tr
 
 export { WorkerBroker, JournalAdmissionStore, SharedAdmissionAuthority, replayBudgetObservations } from "./contracts/index.ts";
 export { BrokerAttemptCredentials, confirmProbeDispatch, verifiesProbeConfirmation } from "./contracts/index.ts";
-export type { BrokerAttemptCredential, BrokerRefusalLedger, BrokerRefusalObserver, ProbeConfirmation,
+export type { BrokerAttemptCredential, BrokerRefusalLedger, BrokerRefusalObserver, BrokerToolObserver, InstanceIssuanceView, ProbeConfirmation,
   UnopenedRelease, WorkerJobObserver, WorkerJobProcess, WorkerJobProcesses } from "./contracts/index.ts";
 export { prepareOperationRecovery, lookupRecordedOperation, readOperationLookup } from "./drivers/operation-recovery.ts";
 

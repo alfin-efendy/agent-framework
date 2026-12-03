@@ -26,7 +26,7 @@ export type {
   BrokeredToolDescriptor,
   BrokeredMount,
   BrokerAuthority,
-  BrokerAttemptCredential, BrokerRefusalLedger, BrokerRefusalObserver,
+  BrokerAttemptCredential, BrokerRefusalLedger, BrokerRefusalObserver, BrokerToolObserver,
 } from "./broker.ts";
 
 // The journal-writer/reader seam.
@@ -82,7 +82,7 @@ export { confirmProbeDispatch, verifiesProbeConfirmation } from "./probe-handoff
 export { awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations,
   controlObservationOfHarnessTurn, createTrustedRegistryRoot, launcherIssuanceOf, probeRunController, readLauncherControlObservation, readLauncherIssuance } from "../boundary/os-launcher.ts";
 export type { LauncherCrossRunControlEntry as CrossRunControlEntry } from "../boundary/os-launcher.ts";
-export type { CreationTokenHookReport, InspectCreationToken, LauncherIssuance, GitAdminTrustedObservation, GitAdminTrialObservation, TrustedHarnessTurnExercise, VerifiedHarnessTurnBootstrap } from "../boundary/os-launcher.ts";
+export type { CreationTokenHookReport, InspectCreationToken, LauncherIssuance, InstanceIssuanceView, GitAdminTrustedObservation, GitAdminTrialObservation, TrustedHarnessTurnExercise, VerifiedHarnessTurnBootstrap } from "../boundary/os-launcher.ts";
 export type { UnopenedRelease, WorkerJobObserver, WorkerJobProcess, WorkerJobProcesses } from "../boundary/os-launcher.ts";
 export type { CrossRunTrustedObservation } from "../boundary/bootstrap-probe.ts";
 export type {

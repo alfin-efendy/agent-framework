@@ -244,7 +244,8 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
               ...record, launcherRevision: report.revision, attemptChallenge, principal,
               creationToken: { source: "native" as const, policy: "accepted" as const, facts: {
                 accountSid: principal, integritySid: "S-1-16-8192", logonType: 4,
-                groups: [{ sid: "S-1-5-3", attributes: 7 }, { sid: "S-1-5-32-545", attributes: 7 }],
+                groups: [{ sid: "S-1-5-3", attributes: 7 }, { sid: "S-1-5-32-545", attributes: 7 },
+                  { sid: "S-1-5-5-1-2", attributes: 0xc0000007 }],
                 privileges: [{ luid: "0000000000000017", attributes: 3 }] } },
               checkoutIdentity: "windows:01234567:00000000:0000000" + (i + 1),
               crossRunControlFile: record.worktree + "/control.txt", runDirectory: directory,

@@ -3,6 +3,17 @@
 // Run `bun run generate` to regenerate; `bun run check:types` fails on drift.
 
 /**
+ * The inspection source. Historical rows without this field use the harness listing. A broker-admitted tool is a runtime mount observed on the indicated worker's own launch, with authenticated admitted calls.
+ */
+export type ToolSource = ({
+kind: "harness-listed"
+} | {
+kind: "broker-admitted"
+issuanceDigest: string
+admittedCalls: number
+})
+
+/**
  * Validates the probed harness-tools registry (section 12.3): tool names, parameters and behavioural differences per harness, version, OS and mode (edit semantics, offsets, ask-user limits, conflicting host defaults). Rows are filled by the same probes, never from a fixed table or documentation; each row carries a non-empty provenance field, and an entry with empty provenance is a failure.
  */
 export interface HarnessToolsRegistry {
@@ -15,6 +26,7 @@ export interface Row {
 subject: Subject
 provenance: Provenance
 toolName: string
+source?: ToolSource
 /**
  * The observed tool parameters.
  */

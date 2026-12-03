@@ -588,6 +588,16 @@ evidenceRef: string
 export interface Tool {
 toolName: string
 /**
+ * The inspection source. Historical rows without this field use the harness listing. A broker-admitted tool is a runtime mount observed on the indicated worker's own launch, with authenticated admitted calls.
+ */
+source?: ({
+kind: "harness-listed"
+} | {
+kind: "broker-admitted"
+issuanceDigest: string
+admittedCalls: number
+})
+/**
  * The observed tool parameters.
  */
 parameters?: Parameter[]

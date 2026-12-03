@@ -240,8 +240,8 @@ export interface DriverContext extends DispatchContext {
   readonly observed?: import("../structured/native.ts").RungSelection;
   readonly redactor?: import("@afw/compaction").Redactor;
   readonly fallbackAuthorization?: FallbackAuthorization;
-  /** Set only by the supervisor's probe dispatcher for the dispatch that measures
-   * this route and setting. Drivers must use verifiesProbeConfirmation before
+  /** Set only by the supervisor's probe dispatcher for this issuing launcher, work
+   * root, route and setting. Drivers must use verifiesProbeConfirmation before
    * treating it as evidence to admit an otherwise never-probed setting. */
   readonly probeConfirmation?: import("../contracts/probe-handoff.ts").ProbeConfirmation;
   /** The host operating system label (e.g. `windows`, `linux`). */

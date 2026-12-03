@@ -1536,10 +1536,14 @@ export function windowsWorkerTokenPolicyError(facts: WindowsCreationTokenFacts, 
   if (integrity > 8192 /* SECURITY_MANDATORY_MEDIUM_RID */) {
     return "integrity " + facts.integritySid + " exceeds medium";
   }
+  const logonSessions = [];
   for (const group of facts.groups) {
+    if (/^S-1-5-5-\d+-\d+$/.test(group.sid)) {
+      logonSessions.push(group);
+      continue;
+    }
     if ((group.attributes & 0x10 /* SE_GROUP_USE_FOR_DENY_ONLY */) !== 0 ||
-        group.sid === facts.accountSid || group.sid === facts.integritySid || batchWorkerGroups.has(group.sid) ||
-        ((group.attributes >>> 30) === 3 /* SE_GROUP_LOGON_ID */ && /^S-1-5-5-\d+-\d+$/.test(group.sid))) continue;
+        group.sid === facts.accountSid || group.sid === facts.integritySid || batchWorkerGroups.has(group.sid)) continue;
     return "group " + group.sid + " is present outside the batch worker allow-list";
   }
   for (const privilege of facts.privileges) {
@@ -1552,9 +1556,25 @@ export function windowsWorkerTokenPolicyError(facts: WindowsCreationTokenFacts, 
   if (facts.logonType !== 4 /* Batch */) {
     return "logon type " + facts.logonType + " is not Batch";
   }
+  if (logonSessions.length !== 1) {
+    return "expected exactly one logon-session SID; logon-session SIDs: " + (logonSessions.map(group => group.sid).join(", ") || "none");
+  }
+  const [session] = logonSessions;
+  if ((session!.attributes >>> 30) !== 3 /* SE_GROUP_LOGON_ID */ ||
+      (session!.attributes & 0x10 /* SE_GROUP_USE_FOR_DENY_ONLY */) !== 0) {
+    return "logon-session SID " + session!.sid + " does not carry a usable logon ID";
+  }
+}
+
+/** Broker-owned measurement for one name mounted during the issued worker's attempt. */
+export interface BrokerToolCallRecord {
+  readonly toolName: string;
+  readonly admittedCalls: number;
 }
 
 export interface LaunchIssuanceRecord {
+  /** A protected launcher attachment captured from the issued broker's observer. */
+  readonly brokerTools?: readonly BrokerToolCallRecord[];
   /** Absent on historical records. Only an independently inspected token is native evidence. */
   readonly creationToken?: IssuedCreationToken;
   /** Launcher version for route launches, or the report revision for an OS-only gate attempt. */
@@ -1775,7 +1795,7 @@ export function controlObservationDigestOf(observation: unknown): string {
 export function probeConfigurationDigestOf(records: readonly LaunchIssuanceRecord[]): string {
   return evidenceDigest({
     format: "afw-probe-configuration/1",
-    workers: records.map(({ crossRun: _postLaunch, ...record }) => evidenceDigest(record)).sort(),
+    workers: records.map(({ crossRun: _postLaunch, brokerTools: _brokerObservation, ...record }) => evidenceDigest(record)).sort(),
   });
 }
 

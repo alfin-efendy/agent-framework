@@ -46,7 +46,7 @@ import {
   bindProbeAttemptDispatch,
   isVerifiedProbeAttempt,
   probeHandoffDigest,
-  BrokerAttemptCredentials, WorkerBroker, type BrokerRefusalObserver,
+  BrokerAttemptCredentials, WorkerBroker, type BrokerRefusalObserver, type BrokerToolObserver,
   type ProbeAttempt,
   type ProbeAttemptRequest,
   type IssuanceOf,
@@ -71,7 +71,7 @@ import {
 import unsupportedExemplar from "../../schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../schemas/test-fixtures/gate-report/phase1.json";
 import { FIXTURE_RUNNER, fullBundle, substituteCrossRunBody, substituteSentinel, unavailablePair } from "../../schemas/test/_phase1-evidence.ts";
-import { grantCanonicalString, workspaceWriteGrant } from "../src/permissions/grant.ts";
+import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { budgetObservationsOf, replayBudget } from "../src/journal/replay.ts";
 import { Journal } from "../src/journal/journal.ts";
 import { BudgetLedger } from "../src/budget/ledger.ts";
@@ -150,6 +150,34 @@ describe("Round-B contract addendum", () => {
 
     const oldEndpoint = new WorkerBroker("old-fixture", owner, [], credential => credentials.resolve(credential as typeof old));
     expect(() => oldEndpoint.list(old)).toThrow("Broker invocation denied");
+  });
+
+  test("only the broker observer sees mounted tools and counts of authenticated admitted calls", async () => {
+    const owner = { workerId: "worker", runId: "run", stepId: "step", attemptId: "attempt", grant: workspaceWriteGrant() };
+    let observer!: BrokerToolObserver;
+    let called = 0;
+    const broker = new WorkerBroker("fixture", owner, ["agent"], (connection: string) => {
+      if (connection === "owner") return owner;
+      if (connection === "foreign") return { ...owner, workerId: "foreign" };
+      if (connection === "stale") return { ...owner, superseded: true };
+      if (connection === "different-grant") return { ...owner, grant: readOnlyGrant() };
+      return undefined;
+    }, reader => { observer = reader; });
+    expect("readMountedTools" in broker).toBe(false);
+    const descriptor = { name: "control", scope: owner, kind: "agent" as const, inputSchema: {}, invoke: () => ++called };
+    const mount = await broker.mount(descriptor);
+    await broker.mount({ ...descriptor, name: "unused" });
+    expect(broker.list("owner").map(tool => tool.name)).toEqual(["control", "unused"]);
+    for (const connection of ["foreign", "stale", "unknown", "different-grant"]) {
+      await expect(broker.invoke(connection, "control", null)).rejects.toThrow("Broker invocation denied");
+    }
+    await expect(broker.invoke("owner", "unmounted", null)).rejects.toThrow("Broker invocation denied");
+    expect(observer.readMountedTools()).toEqual([{ toolName: "control", admittedCalls: 0 }, { toolName: "unused", admittedCalls: 0 }]);
+    await expect(broker.invoke("owner", "control", null)).resolves.toBe(1);
+    await mount.unmount();
+    await expect(broker.invoke("owner", "control", null)).rejects.toThrow("Broker invocation denied");
+    broker.close();
+    expect(observer.readMountedTools()).toEqual([{ toolName: "control", admittedCalls: 1 }, { toolName: "unused", admittedCalls: 0 }]);
   });
 
   test("FIX8-1 the live run-open preserves enforcement minima without widening Phase-0 grants", () => {

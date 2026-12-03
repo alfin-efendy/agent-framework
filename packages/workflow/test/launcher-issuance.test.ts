@@ -28,6 +28,7 @@ import { harnessName, routeArgvDigest, routeExerciseOf } from "../src/boundary/r
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { FILE_ACCESS } from "../src/boundary/windows/win-api.ts";
 import { RunRegistry, registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
+import { WorkerBroker, type BrokerRefusalObserver } from "../src/contracts/broker.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
 import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
@@ -362,6 +363,7 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
   nativeTokenQuery?: boolean;
   beforeResume?: () => Promise<void>;
   afterResume?: () => Promise<void>;
+  releaseWorker?: () => Promise<void>;
   listLiveProcesses?: NonNullable<import("../src/boundary/os-launcher.ts").WorkerJobObserver["listLiveProcesses"]>;
 } = {}): OsBoundaryLauncher {
   const tag = ++unique;
@@ -427,6 +429,7 @@ function launcherOf(accounts = 4, options: { idle?: boolean; idleAfterBootstrap?
       if (options.idleAfterBootstrap) applier.revokeAfterRelease(d);
       return true;
     },
+    ...(options.releaseWorker && { releaseWorker: options.releaseWorker }),
     ...(options.measure === false ? {} : {
       measureRunStoreAccess(d: EffectiveLaunchDescriptor, targets: RunStoreAccessTargets) {
         const peers = readdirSync(d.registryDirectory, { withFileTypes: true })
@@ -1128,6 +1131,72 @@ describe("launcher issuance regressions", () => {
     finally { expect(await launcher.releaseUnopened(next)).toEqual({ state: "released" }); }
   });
 
+  test("fencing awaits creator cleanup while timers continue to run", async () => {
+    let ticks = 0;
+    let finished = false;
+    const launcher = launcherOf(1, { cancellable: true, async releaseWorker() {
+      const timer = setInterval(() => { ticks++; }, 1);
+      try {
+        while (ticks < 2) await Bun.sleep(5);
+        finished = true;
+      } finally { clearInterval(timer); }
+    } });
+    const worker = await launcher.establish(fixtureOf());
+    if (!worker.established) throw new Error(worker.reason);
+    const child = await dispatchFixture(launcher, worker.spawn);
+    await child.cancel();
+    expect(await worker.fenceSource.observe(worker.spawn.assignment)).toMatchObject({ observation: "terminated" });
+    expect(finished).toBe(true);
+    expect(ticks).toBeGreaterThanOrEqual(2);
+    expect(launcherIssuanceOf(worker)).toBeUndefined();
+  });
+
+  test("only the leased broker observer can seal positive counts for the launched worker", async () => {
+    const launcher = launcherOf(1, { cancellable: true });
+    const fixture = fixtureOf();
+    fixture.broker.close();
+    const owner = { workerId: fixture.workerId, stepId: fixture.stepId, attemptId: fixture.assignment.attemptId,
+      runId: fixture.assignment.runId, grant: fixture.config.grant };
+    let observer!: BrokerRefusalObserver;
+    let substitute!: BrokerRefusalObserver;
+    const authenticate = (connection: string) => connection === "private" ? owner : undefined;
+    // Model the endpoint forwarding its construction-time observer to the supervisor.
+    class ObservedEndpoint extends PerWorkerBrokerEndpoint<string> {
+      override readonly broker;
+      constructor() {
+        super({ authority: owner, callbacks: ["result-tool"] }, authenticate);
+        this.broker = new WorkerBroker(this.endpoint, owner, ["result-tool"], authenticate, reader => { observer = reader; });
+      }
+    }
+    const broker = new ObservedEndpoint();
+    new WorkerBroker(broker.endpoint, owner, ["result-tool"], authenticate, reader => { substitute = reader; });
+    const worker = await launcher.establish({ ...fixture, broker, config: { ...fixture.config, brokerEndpoint: broker.endpoint } });
+    if (!worker.established) throw new Error(worker.reason);
+    const issuanceDigest = launcher.issuanceOf(worker)!.issuanceDigest;
+    const descriptor = { scope: owner, kind: "result-tool" as const, inputSchema: {}, invoke: () => "accepted" };
+    expect(launcher.recordBrokerToolCalls(worker, observer)).toBeUndefined();
+    const child = await dispatchFixture(launcher, worker.spawn);
+    try {
+      const tool = await broker.mount({ ...descriptor, name: "control" });
+      await broker.mount({ ...descriptor, name: "uncalled" });
+      expect(launcher.recordBrokerToolCalls(worker, observer)).toEqual([]);
+      await expect(broker.invoke("private", "control", null)).resolves.toBe("accepted");
+      await tool.unmount();
+      expect(launcher.recordBrokerToolCalls(worker, substitute)).toBeUndefined();
+      expect(launcher.recordBrokerToolCalls(worker, { ...observer })).toBeUndefined();
+      expect(new OsBoundaryLauncher().recordBrokerToolCalls(worker, observer)).toBeUndefined();
+      expect(launcher.recordBrokerToolCalls(worker, observer)).toEqual([{ toolName: "control", admittedCalls: 1 }]);
+      expect(launcher.recordBrokerToolCalls(worker, observer)).toEqual([{ toolName: "control", admittedCalls: 1 }]);
+    } finally {
+      await child.cancel();
+      expect(await worker.fenceSource.observe(worker.spawn.assignment)).toMatchObject({ observation: "terminated" });
+    }
+    const recorded = [{ toolName: "control", admittedCalls: 1 }];
+    expect(launcher.readIssuance(issuanceDigest)?.brokerTools).toEqual(recorded);
+    expect(readLauncherIssuance(issuanceDigest)?.brokerTools).toEqual(recorded);
+    expect(launcher.recordBrokerToolCalls(worker, observer)).toBeUndefined();
+  });
+
   test("the supervisor's job listing distinguishes unavailable, an empty job, and a live process", async () => {
     for (const processes of [undefined, [], [{ pid: 73, creationIdentity: "fixture-creation-1" }]]) {
       const launcher = launcherOf(1, { cancellable: true, ...(processes && { listLiveProcesses: () => processes }) });
@@ -1391,7 +1460,8 @@ describe("launcher issuance regressions", () => {
       let facts: WindowsCreationTokenFacts;
       const honest = (sid: string): WindowsCreationTokenFacts => ({
         accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192", logonType: 4,
-        groups: [{ sid: "S-1-5-3", attributes: 7 }, { sid: "S-1-5-32-544", attributes: 16 }],
+        groups: [{ sid: "S-1-5-3", attributes: 7 }, { sid: "S-1-5-32-544", attributes: 16 },
+          { sid: "S-1-5-5-1-2", attributes: 0xc0000007 }],
         privileges: [{ luid: "0000000000000017", attributes: 3 }],
       });
       const launcher = launcherOf(1, {
@@ -1431,7 +1501,8 @@ describe("launcher issuance regressions", () => {
   windowsTest.each(["honest", "hook only", "missing callback", "missing native facts", "missing report", "SID", "groups", "privileges", "integrity", "dispatch"] as const)(
     "creation-time token inspection handles %s facts", async scenario => {
       const tokenFacts = (sid: string): WindowsInspectedCreationTokenFacts => ({ accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192", logonType: 4,
-        groups: [{ sid: "S-1-5-32-545", attributes: 7 }], privileges: [{ luid: "0000000000000017", attributes: 3 }] });
+        groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-5-1-2", attributes: 0xc0000007 }],
+        privileges: [{ luid: "0000000000000017", attributes: 3 }] });
       const tokens = new Map<bigint, WindowsInspectedCreationTokenFacts>();
       let token = 0n;
       const launcher = launcherOf(1, {
@@ -2354,6 +2425,37 @@ function attemptOf(request: ProbeAttemptRequest, workers: readonly [ProbeAttempt
 }
 
 describe("the launcher-owned issuance check through the DEFAULT verifier", () => {
+  test("launcher issuance and durable reads stay with the issuing instance and root", async () => {
+    const launcher = launcherOf();
+    const stranger = new OsBoundaryLauncher();
+    const sameRootPeer = launcherOf();
+    const request = requestOf();
+    const a = await establishWorker(launcher, request, "read-owner");
+    const b = await establishWorker(sameRootPeer, request, "read-peer");
+    const root = resolveWorkRoot().workRoot;
+    const otherRoot = freshDir("other-issuance-root");
+    const digest = launcherIssuanceOf(a)!.issuanceDigest;
+    try {
+      expect(stranger.issuanceOf(a)).toBeUndefined();
+      expect(sameRootPeer.issuanceOf(a)).toBeUndefined();
+      expect(sameRootPeer.readIssuance(digest)).toBeUndefined();
+      expect(stranger.readControlObservation(digest)).toBeUndefined();
+      expect(launcher.issuanceOf({ ...a })).toBeUndefined();
+      process.env.AFW_WORK_ROOT = otherRoot;
+      expect(launcher.issuanceOf(a)).toMatchObject({ issuanceDigest: digest, workRoot: root });
+      expect(launcher.readIssuance(digest)).toEqual(launcherIssuanceOf(a)!.issuance);
+      expect(launcher.readControlObservation(digest)).toEqual(a.receipts.controlObservation);
+      expect(launcher.issuanceOf(b)).toBeUndefined();
+      expect(await launcher.releaseUnopened(a)).toEqual({ state: "released" });
+      expect(launcher.issuanceOf(a)).toBeUndefined();
+      expect(launcher.readIssuance(digest)).toBeDefined();
+    } finally {
+      process.env.AFW_WORK_ROOT = root;
+      await launcher.releaseUnopened(a);
+      await sameRootPeer.releaseUnopened(b);
+    }
+  });
+
   test("probe confirmation is limited to the exact live dispatch, route and setting", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -2363,10 +2465,14 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       const attempt = attemptOf(request, [workerOf(a, "a"), workerOf(b, "b")], {}, true);
       expect(verifyProbeAttempt(request, { opened: true, attempt }).verified).toBe(true);
       const dispatch = { ...dispatchRequest(a.spawn), model: request.subject.model };
-      const probeConfirmation = confirmProbeDispatch(attempt, a, dispatch);
+      const probeConfirmation = confirmProbeDispatch(launcher, attempt, a, dispatch);
       const context = { ...attempt.driverContext, harness: subject.harness, harnessVersion: subject.harnessVersion, probeConfirmation };
-      expect(probeConfirmation).toEqual({ probeId: request.probeId, attemptChallenge: request.challenge,
+      // @ts-expect-error A caller cannot author a ProbeConfirmation, even with the exact issuance digest.
+      const unbranded: typeof probeConfirmation = { probeId: request.probeId, attemptChallenge: request.challenge,
+        issuanceDigest: probeConfirmation.issuanceDigest, outputSource: probeConfirmation.outputSource };
+      expect(probeConfirmation).toMatchObject({ probeId: request.probeId, attemptChallenge: request.challenge,
         issuanceDigest: launcherIssuanceOf(a)!.issuanceDigest, outputSource: "text" });
+      expect(verifiesProbeConfirmation(driver, request.subject.mode, dispatch, { ...context, probeConfirmation: unbranded })).toBe(false);
       expect(verifiesProbeConfirmation(driver, request.subject.mode, dispatch, context)).toBe(true);
       expect(verifiesProbeConfirmation(driver, request.subject.mode, dispatch, { ...context, probeConfirmation: { ...probeConfirmation } })).toBe(false);
       expect(verifiesProbeConfirmation(driver, "another-route", dispatch, context)).toBe(false);
@@ -2377,6 +2483,45 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     } finally {
       await launcher.releaseUnopened(a);
       expect(await launcher.releaseUnopened(b)).toEqual({ state: "released" });
+    }
+  });
+
+  test("probe confirmation refuses a foreign launcher worker, launcher or work root", async () => {
+    const issuer = launcherOf();
+    const sameRootPeer = launcherOf();
+    const request = requestOf();
+    const a = await establishWorker(issuer, request, "issuer-a");
+    const b = await establishWorker(issuer, request, "issuer-b");
+    const peer = await establishWorker(sameRootPeer, request, "same-root-peer");
+    const root = resolveWorkRoot().workRoot;
+    const otherRoot = freshDir("foreign-probe-root");
+    const other = launcherOf();
+    let otherWorker: EstablishedConfinement | undefined;
+    try {
+      const attempt = attemptOf(request, [workerOf(a, "a"), workerOf(b, "b")], {}, true);
+      expect(verifyProbeAttempt(request, { opened: true, attempt }).verified).toBe(true);
+      const dispatchFor = (worker: EstablishedConfinement) => ({ ...dispatchRequest(worker.spawn), model: request.subject.model });
+      const dispatch = dispatchFor(a);
+      const substituted = new OsBoundaryLauncher();
+      substituted.issuanceOf = issuer.issuanceOf.bind(issuer);
+      expect(() => confirmProbeDispatch(substituted, attempt, a, dispatch)).toThrow("not bound");
+      expect(() => confirmProbeDispatch(sameRootPeer, attempt, a, dispatch)).toThrow("not bound");
+      expect(() => confirmProbeDispatch(sameRootPeer, attempt, peer, dispatchFor(peer))).toThrow("not bound");
+      expect(() => confirmProbeDispatch(issuer, attempt, peer, dispatchFor(peer))).toThrow("not bound");
+      process.env.AFW_WORK_ROOT = otherRoot;
+      otherWorker = await establishWorker(other, request, "foreign-root-peer");
+      const foreign = otherWorker;
+      expect(() => confirmProbeDispatch(other, attempt, foreign, dispatchFor(foreign))).toThrow("not bound");
+      const probeConfirmation = confirmProbeDispatch(issuer, attempt, a, dispatch);
+      const context = { ...attempt.driverContext, harness: subject.harness, harnessVersion: subject.harnessVersion, probeConfirmation };
+      expect(verifiesProbeConfirmation(driver, request.subject.mode, dispatch, context)).toBe(true);
+      expect(verifiesProbeConfirmation(driver, request.subject.mode, dispatch, { ...context, workRoot: otherRoot })).toBe(false);
+    } finally {
+      if (otherWorker) await other.releaseUnopened(otherWorker);
+      process.env.AFW_WORK_ROOT = root;
+      await issuer.releaseUnopened(a);
+      await issuer.releaseUnopened(b);
+      await sameRootPeer.releaseUnopened(peer);
     }
   });
 

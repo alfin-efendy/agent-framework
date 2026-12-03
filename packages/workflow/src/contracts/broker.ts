@@ -1,5 +1,6 @@
 import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import type { AttemptBinding } from "../drivers/types.ts";
+import type { BrokerToolCallRecord } from "@afw/schemas";
 
 export type BrokeredCallbackKind = "agent" | "question" | "result-tool";
 
@@ -23,6 +24,19 @@ export interface BrokerRefusalObserver {
   readonly workerId: string;
   readonly attempt: AttemptBinding;
   read(tool: string): BrokerRefusalLedger;
+}
+
+/** The construction-time observer adds a history of mounts and admitted calls. */
+export interface BrokerToolObserver extends BrokerRefusalObserver {
+  /** Snapshot of names mounted at any time during this broker's attempt, including zero calls. */
+  readMountedTools(): readonly BrokerToolCallRecord[];
+}
+
+const observerBrokers = new WeakMap<BrokerRefusalObserver, object>();
+
+/** The launcher checks observer identity against the actual broker leased to the worker. */
+export function brokerObserverBelongsTo(observer: BrokerRefusalObserver, broker: object): observer is BrokerToolObserver {
+  return observerBrokers.get(observer) === broker;
 }
 
 declare const brokerCredential: unique symbol;
@@ -104,21 +118,26 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   private readonly discovery = new Map<string, { listed:boolean; notify(value:boolean):void }>();
   private readonly allowed: ReadonlySet<BrokeredCallbackKind>;
   readonly #refusals?: Map<string, Record<keyof BrokerRefusalLedger, number>>;
+  readonly #admittedCalls?: Map<string, number>;
   private closed = false;
 
   constructor(readonly endpoint: string, owner: BrokerAuthority, callbacks: readonly BrokeredCallbackKind[],
     private readonly authenticate: (connection: Connection) => BrokerAuthority | undefined,
-    observeRefusals?: (observer: BrokerRefusalObserver) => void) {
+    observeRefusals?: (observer: BrokerToolObserver) => void) {
     this.workerId = owner.workerId;
     this.scope = { runId: owner.runId, stepId: owner.stepId, attemptId: owner.attemptId };
     this.grant = grantCanonicalString(owner.grant);
     this.allowed = new Set(callbacks);
     if (observeRefusals) {
       const refusals = this.#refusals = new Map();
-      observeRefusals(Object.freeze({
+      const admittedCalls = this.#admittedCalls = new Map<string, number>();
+      const observer = Object.freeze({
         workerId: this.workerId, attempt: Object.freeze({ ...this.scope }),
         read: (tool: string) => Object.freeze({ ...(refusals.get(tool) ?? { unmounted: 0, foreignAttempt: 0, foreignWorker: 0 }) }),
-      }));
+        readMountedTools: () => Object.freeze([...admittedCalls].map(([toolName, count]) => Object.freeze({ toolName, admittedCalls: count }))),
+      });
+      observerBrokers.set(observer, this);
+      observeRefusals(observer);
     }
   }
 
@@ -130,6 +149,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
     const name = descriptor.name;
     const mounted = { ...descriptor, invoke: descriptor.invoke.bind(descriptor) };
     this.tools.set(name, mounted);
+    if (this.#admittedCalls && !this.#admittedCalls.has(name)) this.#admittedCalls.set(name, 0);
     const waiters = new Set<(listed:boolean)=>void>();
     const discovery = { listed:false, notify(value:boolean) {
       this.listed = value;
@@ -190,6 +210,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
     const authority = this.authority(connection, name);
     const tool = this.tools.get(name);
     if (!tool) return this.deny("unmounted", name);
+    if (this.#admittedCalls) this.#admittedCalls.set(name, this.#admittedCalls.get(name)! + 1);
     return tool.invoke(input, authority);
   }
 

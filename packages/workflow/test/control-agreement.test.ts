@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, parseRegistryEntry, serializeRegistryEntry } from "@afw/schemas";
 import type { Grant, RunRegistryEntry, IpcRequestEnvelope, ProgressCard } from "@afw/schemas";
@@ -112,8 +112,18 @@ test("a redirected run directory cannot be opened or collected", async () => {
   const registry = new RunRegistry(root);
   const external = freshWorkRoot("different-run");
   mkdirSync(join(root, "runs"));
-  symlinkSync(external, join(root, "runs", "redirect"), process.platform === "win32" ? "junction" : "dir");
-  await expect(registry.get("redirect")).rejects.toThrow("redirected");
-  await expect(registry.removeIfTerminal("redirect")).rejects.toThrow("redirected");
-  expect(existsSync(join(external, "run.lock.sqlite"))).toBe(false);
+  const link = join(root, "runs", "redirect");
+  const sentinel = join(external, "sentinel");
+  writeFileSync(sentinel, "outside the registry");
+  symlinkSync(external, link, process.platform === "win32" ? "junction" : "dir");
+  try {
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    await expect(registry.get("redirect")).rejects.toThrow("redirected");
+    await expect(registry.removeIfTerminal("redirect")).rejects.toThrow("redirected");
+  } finally {
+    unlinkSync(link);
+  }
+  expect(lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+  expect(readdirSync(external)).toEqual(["sentinel"]);
+  expect(readFileSync(sentinel, "utf8")).toBe("outside the registry");
 });

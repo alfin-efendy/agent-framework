@@ -126,6 +126,57 @@ test("RR7 unilateral peer-read opt-in is refused by raw and linked evidence vali
   expect(() => verifyHarnessToolsEvidence({ rows: [] }, [pair.probe])).toThrow("peer checkout read opt-in");
 });
 
+test("broker tool rows require a positive recorded call from the exact route issuance at every evidence stage", () => {
+  const attach = (probe: Report) => {
+    const worker = probe.launch.workers[0];
+    const boot = probe.bootstrap.workers[0];
+    const tool = probe.tools[0];
+    tool.source = { kind: "broker-admitted", issuanceDigest: worker.issuanceDigest, admittedCalls: 1 };
+    Object.assign(probe.receipts.find((receipt: Report) => receipt.action === "tool-inspected" && receipt.target === tool.toolName)!, {
+      workerIdentity: worker.account, grantDigest: boot.grantDigest, brokerEndpoint: boot.brokerEndpoint, attemptId: "attempt-0",
+    });
+  };
+  const { report, bundle, candidateEvidence, expected, issuanceOf, runner } = fullBundle({ allRoutes: true, mutate: { "codex-exec": attach } });
+  const reads = new Map(bundle.probeReports.flatMap(probe => probe.outcome === "exercised" ?
+    probe.tools.flatMap(tool => tool.source?.kind === "broker-admitted"
+      ? [[tool.source.issuanceDigest, { toolName: tool.toolName, admittedCalls: 1 }] as const] : []) : []));
+  expect(reads.size).toBeGreaterThan(0);
+  const reader = (digest: string) => {
+    const issuance = issuanceOf(digest);
+    const tool = reads.get(digest);
+    return issuance && tool ? { ...issuance, brokerTools: [tool] } : issuance;
+  };
+  const { independentVerification: _review, ...candidate } = report;
+  const evidence = { ...candidateEvidence, launcherIssuance: reader };
+  expect(verifyHarnessToolsEvidence(bundle.registry, bundle.probeReports, reader).rows).toHaveLength(bundle.registry.rows.length);
+  expect(formatErrors(validateGateReportCandidate(candidate, evidence).errors)).toBe("no errors");
+  expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 0 });
+
+  expect(() => verifyHarnessToolsEvidence(bundle.registry, bundle.probeReports)).toThrow("admitted-call record");
+  for (const count of [undefined, 0, 2]) {
+    const altered = (digest: string) => {
+      const issuance = issuanceOf(digest);
+      const tool = reads.get(digest);
+      return issuance && tool && count !== undefined ? { ...issuance, brokerTools: [{ ...tool, admittedCalls: count }] } : issuance;
+    };
+    const alteredEvidence = { ...candidateEvidence, launcherIssuance: altered };
+    expect(() => verifyHarnessToolsEvidence(bundle.registry, bundle.probeReports, altered)).toThrow("admitted-call record");
+    expect(() => verifyDriverInventoryEvidence(report as never, bundle, expected, altered, runner)).toThrow("admitted-call record");
+    expect(formatErrors(validateGateReportCandidate(candidate, alteredEvidence).errors)).toContain("admitted-call record");
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, alteredEvidence)).toEqual({ exit: 2 });
+  }
+  const foreign = genuinePair("codex-exec", "app-server", "codex", probe => {
+    attach(probe);
+    probe.tools[0].source.issuanceDigest = evidenceDigest("other issuance");
+  });
+  expect(formatErrors(validate("probe-report", foreign.probe).errors)).toContain("not bound to a worker of this launch");
+  const zero = genuinePair("codex-exec", "app-server", "codex", probe => {
+    attach(probe);
+    probe.tools[0].source.admittedCalls = 0;
+  });
+  expect(validate("probe-report", zero.probe).ok).toBe(false);
+});
+
 test("RR7 peer-read slots require both workers to opt in", () => {
   const pair = genuinePair("claude-cli", "stream", "claude", probe => {
     const dimension = probe.dimensions.executionBoundary;

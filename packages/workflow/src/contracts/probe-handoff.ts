@@ -16,11 +16,13 @@
 // probe session or a probe report's launch binding, so a double on either side cannot
 // silently stand in for production.
 
+import { isAbsolute, relative } from "node:path";
 import { canonicalJson, evidenceDigest, isProvisioningItemId, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
 import type { Phase1DriverId, ProbeLaunchBinding, ProbeSubject, ProvisioningItemId } from "@afw/schemas";
 import type { AgentDriver, DispatchRequest, DriverContext, OutputSource } from "../drivers/types.ts";
 import {
-  establishedWorkerFor, launcherIssuanceOf, type EffectiveLaunchDescriptor, type EstablishedConfinement, type LauncherIssuance,
+  establishedWorkerFor, instanceLauncherIssuanceOf, launcherIssuanceOf, type EffectiveLaunchDescriptor, type EstablishedConfinement, type LauncherIssuance,
+  type LauncherIssuanceView, type OsBoundaryLauncher,
 } from "../boundary/os-launcher.ts";
 import { bootstrapConfigDigest } from "../boundary/bootstrap-probe.ts";
 import { grantCanonicalString } from "../permissions/grant.ts";
@@ -122,10 +124,7 @@ export interface ProbeSessionFactory {
 }
 
 /** The launcher-owned issuance view of one worker (`launcherIssuanceOf`). */
-export interface IssuanceView {
-  readonly issuance: LauncherIssuance;
-  readonly issuanceDigest: string;
-}
+export type IssuanceView = LauncherIssuanceView;
 /** Resolves a worker's establishment to its launcher-owned issuance (the default is the real launcher's). */
 export type IssuanceOf = (confinement: EstablishedConfinement) => IssuanceView | undefined;
 
@@ -279,8 +278,11 @@ export function isVerifiedProbeAttempt(attempt: ProbeAttempt): boolean {
     attempt.handoffDigest === verified.digest && probeHandoffDigest(attempt, verified.issuanceOf) === verified.digest;
 }
 
+declare const probeConfirmationBrand: unique symbol;
+
 /** A process-local capability bound to the launcher's live issuance of this probe dispatch. */
 export interface ProbeConfirmation {
+  readonly [probeConfirmationBrand]: never;
   readonly attemptChallenge: string;
   readonly probeId: string;
   readonly issuanceDigest: string;
@@ -290,6 +292,7 @@ export interface ProbeConfirmation {
 
 const probeConfirmations = new WeakMap<ProbeConfirmation, {
   readonly attempt: ProbeAttempt;
+  readonly launcher: OsBoundaryLauncher;
   readonly confinement: EstablishedConfinement;
   readonly settings: string;
 }>();
@@ -298,22 +301,28 @@ function dispatchSettingDigest(request: DispatchRequest): string {
   return evidenceDigest([request.model, request.effort, request.schema ?? null, request.options, request.outputCap ?? null]);
 }
 
+function sameWorkRoot(root: string, candidate: string): boolean {
+  return typeof candidate === "string" && isAbsolute(candidate) && relative(root, candidate) === "";
+}
+
 /** Called by the supervisor probe dispatcher after establishing the exact intended worker.
- * The worker may be a fresh launch for a dimension of this already verified probe. */
-export function confirmProbeDispatch(attempt: ProbeAttempt, confinement: EstablishedConfinement,
+ * A dimension may launch a fresh worker through the instance that issued the handoff workers. */
+export function confirmProbeDispatch(launcher: OsBoundaryLauncher, attempt: ProbeAttempt, confinement: EstablishedConfinement,
   request: DispatchRequest): ProbeConfirmation {
-  const live = launcherIssuanceOf(confinement);
+  const live = instanceLauncherIssuanceOf(launcher, confinement);
   const { subject, challenge, probeId } = attempt.request;
   if (!isVerifiedProbeAttempt(attempt) || verifiedAttempts.get(attempt)?.issuanceOf !== launcherIssuanceOf ||
-      !live || live.issuance.attemptChallenge !== challenge ||
+      !live || !sameWorkRoot(live.workRoot, attempt.driverContext.workRoot) ||
+      attempt.workers.some(worker => instanceLauncherIssuanceOf(launcher, worker.confinement)?.workRoot !== live.workRoot) ||
+      live.issuance.attemptChallenge !== challenge ||
       live.issuance.route !== subject.mode || live.issuance.launcherRevision !== attempt.launcher.revision ||
       request.confinement !== confinement.spawn || request.model !== subject.model ||
       !establishedWorkerFor(request, subject.mode)) {
     throw new Error("The dispatch is not bound to the live probe attempt and route");
   }
   const confirmation = Object.freeze({ attemptChallenge: challenge, probeId, issuanceDigest: live.issuanceDigest,
-    outputSource: confinement.spawn.outputSource });
-  probeConfirmations.set(confirmation, { attempt, confinement, settings: dispatchSettingDigest(request) });
+    outputSource: confinement.spawn.outputSource }) as ProbeConfirmation;
+  probeConfirmations.set(confirmation, { attempt, launcher, confinement, settings: dispatchSettingDigest(request) });
   return confirmation;
 }
 
@@ -325,7 +334,8 @@ export function verifiesProbeConfirmation(driver: Pick<AgentDriver, "id" | "vers
   if (!binding || !context || !isVerifiedProbeAttempt(binding.attempt) || request.confinement !== binding.confinement.spawn ||
       !establishedWorkerFor(request, mode) || binding.settings !== dispatchSettingDigest(request)) return false;
   const { request: probe } = binding.attempt;
-  return launcherIssuanceOf(binding.confinement)?.issuanceDigest === confirmation.issuanceDigest &&
+  const live = instanceLauncherIssuanceOf(binding.launcher, binding.confinement);
+  return !!live && live.issuanceDigest === confirmation.issuanceDigest && sameWorkRoot(live.workRoot, context.workRoot) &&
     probe.challenge === confirmation.attemptChallenge && probe.probeId === confirmation.probeId && probe.revision === context.probeRevision &&
     canonicalJson(probe.subject) === canonicalJson({
       driver: driver.id, adapterVersion: driver.version, mode, model: context.model,

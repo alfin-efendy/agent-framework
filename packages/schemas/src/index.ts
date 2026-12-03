@@ -238,7 +238,7 @@ export type {
   EvidencedLeg,
   LaunchWorkerBinding,
   ProbeLaunchBinding,
-  LaunchIssuanceRecord,
+  LaunchIssuanceRecord, BrokerToolCallRecord,
   IssuedCreationToken,
   WindowsCreationTokenFacts,
   WindowsInspectedCreationTokenFacts,
