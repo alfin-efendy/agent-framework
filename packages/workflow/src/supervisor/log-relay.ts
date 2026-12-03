@@ -17,7 +17,11 @@ const MARKER = "log-execution.json";
 /** Durably mark the execution whose log lines are the run's current relay. Best-effort. */
 export function markLogExecution(runDirectory: string, execution: string): void {
   try {
-    mkdirSync(runDirectory, { recursive: true });
+    // Only ever the run's own directory inside an EXISTING registry root, never the root.
+    if (!existsSync(runDirectory)) {
+      if (!existsSync(path.dirname(runDirectory))) return;
+      mkdirSync(runDirectory);
+    }
     const fd = openSync(path.join(runDirectory, MARKER), "w");
     try {
       writeFileSync(fd, JSON.stringify({ execution }));

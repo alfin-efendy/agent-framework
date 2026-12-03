@@ -37,6 +37,7 @@ import { createRedactor, type Redactor, type RedactionSink, type RedactionOutcom
 import { isRunId, validate } from "@afw/schemas";
 import { MAX_NESTING_DEPTH } from "../contracts/limits.ts";
 import { registryRoot, runDir, type RunLifecycle, type RunRegistryReader, type RunRegistryWriter } from "../contracts/run-registry.ts";
+import { ensureTrustedRegistryRoot } from "./registry-root.ts";
 import {
   closeSync,
   existsSync,
@@ -805,8 +806,9 @@ export class Supervisor {
   constructor(opts: SupervisorOptions) {
     this.opts = opts;
     this.worktrees = new WorktreeManager(opts.gitRunner);
-    mkdirSync(registryRoot(opts.workRoot), { recursive: true });
     mkdirSync(path.join(opts.workRoot, "worktrees"), { recursive: true });
+    // The run registry is created only through the launcher-owned trusted creator (round 21).
+    ensureTrustedRegistryRoot(opts.workRoot);
     this.registryWriter = new RegistryWriter(opts.workRoot, () => this.controlAddress(), opts.registry);
   }
 
@@ -946,8 +948,7 @@ export class Supervisor {
 
   /** Allocate a collision-safe run id by scanning durable state and claiming a dir. */
   private allocateRunDir(): { runId: string; dir: string } {
-    const runsRoot = registryRoot(this.opts.workRoot);
-    mkdirSync(runsRoot, { recursive: true });
+    const runsRoot = ensureTrustedRegistryRoot(this.opts.workRoot);
     let maxIndex = 0;
     try {
       for (const name of readdirSync(runsRoot)) {
@@ -1077,6 +1078,8 @@ export class Supervisor {
       if (!isRunId(runId)) {
         throw controlError("invalid-run-id", "the run id must be a single path component", "provide a local run id");
       }
+      // The run's directory only ever inside the trusted registry root (never creating the root).
+      ensureTrustedRegistryRoot(this.opts.workRoot);
       dir = runDir(this.opts.workRoot, runId);
       mkdirSync(dir, { recursive: true });
     } else {

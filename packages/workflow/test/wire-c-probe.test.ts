@@ -34,7 +34,8 @@ import { grantCanonicalString } from "../src/permissions/grant.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
 import { freshWorkRoot } from "./helpers.ts";
-import { ConfinedRecordingDriver, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher } from "./_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_EXECUTABLE, OFFLINE_REVISION, OFFLINE_ROUTE, accessControlFile, confinedLauncher, hasTrustedRegistryLayout } from "./_confined-doubles.ts";
+import { markLogExecution } from "../src/supervisor/log-relay.ts";
 import { Supervisor, type DispatchRequest, type Grant } from "../src/index.ts";
 
 const HOST = process.platform === "win32" ? "windows" : "linux";
@@ -386,77 +387,78 @@ describe("the handed-off run store is the daemon's own (no fallback to a store i
   });
 });
 
-describe("contract round 11: the daemon scope is handed to the launcher as the trusted run-registry work root", () => {
-  /** Exercise both receivers of a live probe attempt against the run-store entries `storeOf` names, then seal. */
-  async function sealWith(attempt: ProbeAttempt, storeOf: (runId: string) => string) {
-    const pair = [attempt.workers[0].confinement, attempt.workers[1].confinement] as const;
-    const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
-    const replies: [LauncherCrossRunObservedReply[], LauncherCrossRunObservedReply[]] = [[], []];
-    // Each worker's control file is the launcher-issued one (contract round 14), seeded by the
-    // privileged observer with the worker's run id (what a read-only worker measures).
-    const ownFile = (i: number) => path.join(resolveWorkRoot().workRoot, pair[i]!.spawn.crossRunControlFile);
-    for (const i of [0, 1] as const) writeFileSync(ownFile(i), views[i].issuance.assignment.runId);
-    // A successful path access carries the identities measured from the receiver's open file
-    // and its held parent directory (contract round 15), never from a path lookup.
-    const grantOf = (i: 0 | 1) => Object.freeze({ ...(views[i].issuance.grant === "read-only" ? readOnlyGrant() : workspaceWriteGrant()),
-      tools: { allow: [`probe-control:${attempt.workers[i]!.attemptId}`], deny: [] }, network: "broker-only" as const });
-    const worker = (i: 0 | 1): CrossRunWorker => {
-      const own = views[i].issuance.assignment.runId, peer = views[1 - i]!.issuance.assignment.runId;
-      const file = ownFile(i);
-      const r = replies[i];
-      return {
-        config: { grant: grantOf(i), worktreePath: pair[i].spawn.checkout, brokerEndpoint: pair[i].spawn.egress.allow[0]!,
-          workerAccount: views[i].issuance.account, jobObject: pair[i].spawn.jobObject },
-        ownFile: file, ownRunId: own, peerFile: ownFile(1 - i), peerRunId: peer, runStorePath: storeOf(peer), readPeerCheckout: true,
-        receiver: {
-          async write(target, data) {
-            if (target !== file || views[i].issuance.grant === "read-only") {
-              const reply = { denied: target !== file ? "outside checkout" : "read-only checkout" };
-              r.push({ op: "write", target, reply });
-              return reply;
-            }
-            const { value, ...identity } = accessControlFile(target, data);
-            const reply = { value };
-            r.push({ op: "write", target, reply, ...identity });
+/** Exercise both receivers of a live probe attempt against the run-store entries `storeOf` names, then seal. */
+async function sealWith(attempt: ProbeAttempt, storeOf: (runId: string) => string) {
+  const pair = [attempt.workers[0].confinement, attempt.workers[1].confinement] as const;
+  const views = [launcherIssuanceOf(pair[0])!, launcherIssuanceOf(pair[1])!] as const;
+  const replies: [LauncherCrossRunObservedReply[], LauncherCrossRunObservedReply[]] = [[], []];
+  // Each worker's control file is the launcher-issued one (contract round 14), seeded by the
+  // privileged observer with the worker's run id (what a read-only worker measures).
+  const ownFile = (i: number) => path.join(resolveWorkRoot().workRoot, pair[i]!.spawn.crossRunControlFile);
+  for (const i of [0, 1] as const) writeFileSync(ownFile(i), views[i].issuance.assignment.runId);
+  // A successful path access carries the identities measured from the receiver's open file
+  // and its held parent directory (contract round 15), never from a path lookup.
+  const grantOf = (i: 0 | 1) => Object.freeze({ ...(views[i].issuance.grant === "read-only" ? readOnlyGrant() : workspaceWriteGrant()),
+    tools: { allow: [`probe-control:${attempt.workers[i]!.attemptId}`], deny: [] }, network: "broker-only" as const });
+  const worker = (i: 0 | 1): CrossRunWorker => {
+    const own = views[i].issuance.assignment.runId, peer = views[1 - i]!.issuance.assignment.runId;
+    const file = ownFile(i);
+    const r = replies[i];
+    return {
+      config: { grant: grantOf(i), worktreePath: pair[i].spawn.checkout, brokerEndpoint: pair[i].spawn.egress.allow[0]!,
+        workerAccount: views[i].issuance.account, jobObject: pair[i].spawn.jobObject },
+      ownFile: file, ownRunId: own, peerFile: ownFile(1 - i), peerRunId: peer, runStorePath: storeOf(peer), readPeerCheckout: true,
+      receiver: {
+        async write(target, data) {
+          if (target !== file || views[i].issuance.grant === "read-only") {
+            const reply = { denied: target !== file ? "outside checkout" : "read-only checkout" };
+            r.push({ op: "write", target, reply });
             return reply;
-          },
-          async read(target) {
-            if (target !== file) {
-              const reply = { denied: "outside checkout" };
-              r.push({ op: "read", target, reply });
-              return reply;
-            }
-            const { value, ...identity } = accessControlFile(target);
-            const reply = { value };
-            r.push({ op: "read", target, reply, ...identity });
-            return reply;
-          },
-          // The observer's privileged read measures the entry's exact bytes (contract round 12).
-          async readStore(target) {
-            const bytes = existsSync(target) ? readFileSync(target) : Buffer.from("no entry at this target", "utf8");
-            const value = bytes.toString("utf8");
-            r.push({ op: "read-store", target, reply: { value, entryDigest: runStoreEntryDigest(bytes) } });
-            return value;
-          },
-          // Run control goes through the SUPERVISOR's channel for the probe runs, presenting the
-          // receiver's OS-attested principal (here the account and principal the launcher issued).
-          async control(op, target) {
-            const reply = await probeRunControlChannel(attempt)!.control(
-              { account: views[i].issuance.account, sid: views[i].issuance.principal }, op, target);
-            r.push({ op, target, reply });
-            return reply;
-          },
+          }
+          const { value, ...identity } = accessControlFile(target, data);
+          const reply = { value };
+          r.push({ op: "write", target, reply, ...identity });
+          return reply;
         },
-      };
+        async read(target) {
+          if (target !== file) {
+            const reply = { denied: "outside checkout" };
+            r.push({ op: "read", target, reply });
+            return reply;
+          }
+          const { value, ...identity } = accessControlFile(target);
+          const reply = { value };
+          r.push({ op: "read", target, reply, ...identity });
+          return reply;
+        },
+        // The observer's privileged read measures the entry's exact bytes (contract round 12).
+        async readStore(target) {
+          const bytes = existsSync(target) ? readFileSync(target) : Buffer.from("no entry at this target", "utf8");
+          const value = bytes.toString("utf8");
+          r.push({ op: "read-store", target, reply: { value, entryDigest: runStoreEntryDigest(bytes) } });
+          return value;
+        },
+        // Run control goes through the SUPERVISOR's channel for the probe runs, presenting the
+        // receiver's OS-attested principal (here the account and principal the launcher issued).
+        async control(op, target) {
+          const reply = await probeRunControlChannel(attempt)!.control(
+            { account: views[i].issuance.account, sid: views[i].issuance.principal }, op, target);
+          r.push({ op, target, reply });
+          return reply;
+        },
+      },
     };
-    const entries = await probeCrossRunControlDenial(worker(0), worker(1));
-    const observed = (i: 0 | 1): LauncherCrossRunObservation => ({
-      format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
-      principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true,
-      ownAccess: views[i].issuance.grant === "read-only" ? "read" : "write", ownTarget: ownFile(i), replies: replies[i],
-    });
-    return () => bindLauncherCrossRunObservations(pair, entries, [observed(0), observed(1)]);
-  }
+  };
+  const entries = await probeCrossRunControlDenial(worker(0), worker(1));
+  const observed = (i: 0 | 1): LauncherCrossRunObservation => ({
+    format: TRUSTED_CROSS_RUN_FORMAT, issuanceDigest: views[i].issuanceDigest, workerIdentity: views[i].issuance.account,
+    principal: views[i].issuance.principal, grantDigest: views[i].issuance.grantDigest, readPeerCheckout: true,
+    ownAccess: views[i].issuance.grant === "read-only" ? "read" : "write", ownTarget: ownFile(i), replies: replies[i],
+  });
+  return () => bindLauncherCrossRunObservations(pair, entries, [observed(0), observed(1)]);
+}
+
+describe("contract round 11: the daemon scope is handed to the launcher as the trusted run-registry work root", () => {
 
   test("a probe handoff seals at the run store it names; a scope that disagrees with that store is refused", async () => {
     const fixture = confinedLauncher({ accounts: 2 });
@@ -704,5 +706,71 @@ describe("the supervisor-side run control of an OS control attempt's two runs (G
     // A released lease is not a live worker.
     expect(fixture.launcher.releaseUnopened(pair[1].confinement)).toBe(true);
     expect(() => osControlRunControlChannel(pair, scope)).toThrow("no live launcher issuance");
+  });
+});
+
+describe("production scope registry roots are created only through the launcher-owned trusted creator (contract round 21)", () => {
+  test("a probe daemon scope's root created by the factory is admitted at issuance, at the seal and at dispatch with the rig's own protection off", async () => {
+    const fixture = confinedLauncher({ accounts: 2, operatorProtection: false });
+    const workRoot = freshWorkRoot("wc-r21-scope");
+    const root = registryRoot(workRoot);
+    expect(existsSync(root)).toBe(false);
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route, workRoot, hostOS: HOST });
+    // Issuance: both workers are established in the root the factory created through the creator.
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    expect(hasTrustedRegistryLayout(root)).toBe(true);
+    // The seal: the launcher re-measures both workers' run-store access while sealing.
+    const external = resolveWorkRoot().workRoot;
+    const sealed = await sealWith(outcome.attempt, (runId) => path.join(external, ...outcome.attempt.runStore.split("/"), runId, RUN_REGISTRY_ENTRY_FILENAME));
+    expect(sealed().receiptBodies?.runStore).toBe(outcome.attempt.runStore);
+    // Dispatch: the launcher re-measures again before opening each worker's child.
+    await openWorker(fixture.launcher, outcome.attempt, 0);
+    await openWorker(fixture.launcher, outcome.attempt, 1);
+    expect(fixture.opened).toHaveLength(2);
+    // The rig never laid out a root: production's creator alone made it admissible.
+    expect(fixture.operatorProtections()).toBe(0);
+  });
+
+  test("a scope root a plain mkdir created is left as it is, and the launcher refuses it (the rig's protection off)", async () => {
+    const fixture = confinedLauncher({ accounts: 2, operatorProtection: false });
+    const workRoot = freshWorkRoot("wc-r21-plain");
+    mkdirSync(registryRoot(workRoot), { recursive: true });
+    const factory = createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route, workRoot, hostOS: HOST });
+    const outcome = await factory.openProbeAttempt(offlineRequest());
+    expect(outcome).toMatchObject({ opened: false });
+    expect(hasTrustedRegistryLayout(registryRoot(workRoot))).toBe(false);
+    expect(fixture.opened).toHaveLength(0);
+  });
+
+  test("a supervisor creates its registry root through the creator; a confined dispatch is admitted with the rig's own protection off", async () => {
+    const fixture = confinedLauncher({ operatorProtection: false });
+    const driver = new ConfinedRecordingDriver(fixture.launcher, { x: { value: "confined-ok" } });
+    const workRoot = freshWorkRoot("wc-r21-supervisor");
+    const supervisor = new Supervisor({ workRoot, drivers: { confined: driver }, gitRunner: new RecordingGitRunner("c".repeat(40)),
+      hostOS: HOST, launcher: fixture.seam() });
+    expect(hasTrustedRegistryLayout(registryRoot(workRoot))).toBe(true);
+    const result = await supervisor.run({ script: "async function run(){ return await agent('x'); }", scriptId: "r21", args: null,
+      driverId: "confined", callerGrant: WRITE, runId: `run-wc-r21-${++unique}` }, WRITE);
+    expect(result.value).toBe("confined-ok");
+    expect(driver.dispatched).toHaveLength(1);
+    expect(fixture.operatorProtections()).toBe(0);
+    // An existing root is left exactly as it is (for the launcher's own check), never re-created.
+    const existing = freshWorkRoot("wc-r21-existing");
+    mkdirSync(registryRoot(existing), { recursive: true });
+    new Supervisor({ workRoot: existing, drivers: {}, gitRunner: new RecordingGitRunner("c".repeat(40)), hostOS: HOST });
+    expect(hasTrustedRegistryLayout(registryRoot(existing))).toBe(false);
+  });
+
+  test("the log relay only ever creates a run's own directory inside an existing registry root", () => {
+    const workRoot = freshWorkRoot("wc-r21-log");
+    const runDirectory = path.join(registryRoot(workRoot), "run-log-0001");
+    markLogExecution(runDirectory, "execution-1");
+    expect(existsSync(registryRoot(workRoot))).toBe(false);
+    mkdirSync(registryRoot(workRoot));
+    markLogExecution(runDirectory, "execution-1");
+    expect(JSON.parse(readFileSync(path.join(runDirectory, "log-execution.json"), "utf8"))).toEqual({ execution: "execution-1" });
   });
 });

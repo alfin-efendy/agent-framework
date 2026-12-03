@@ -121,6 +121,8 @@ export interface ConfinedLauncherFixture {
   applied(descriptor: EffectiveLaunchDescriptor): boolean;
   /** The supervisor seam over this launcher with the offline route resolver. */
   seam(routeIdentityRoute?: string): ConfinedWorkerLauncher;
+  /** How many times the rig itself laid out a scope registry root (zero when `operatorProtection: false`). */
+  operatorProtections(): number;
 }
 
 let unique = 0;
@@ -138,6 +140,11 @@ export function confinedLauncher(options: {
   readonly principal?: (account: string) => string;
   /** Every account resolves to the native principal of the fixture's first account (one shared principal). */
   readonly sharedPrincipal?: boolean;
+  /**
+   * Whether the rig stands in for the operator and lays out each scope registry root itself
+   * (default true). `false` leaves the roots exactly as production created them.
+   */
+  readonly operatorProtection?: boolean;
   /** The bytes a confined child writes to stdout (a scripted harness wire; default none). */
   readonly childStdout?: (descriptor: EffectiveLaunchDescriptor, args: readonly string[]) => string;
   /** Native cleanup of an unopened worker fails (its lease must then stay held, accountably). */
@@ -174,6 +181,13 @@ export function confinedLauncher(options: {
     protected override resolvePrincipal(account: string) { return resolvePrincipal(account); }
   }
   const created = new Map<string, EffectiveLaunchDescriptor>();
+  // The rig's own layout of a scope registry root (the operator's step), unless disabled.
+  let operatorProtections = 0;
+  const protectScopeRoot = (registry: string) => {
+    if (options.operatorProtection === false) return;
+    operatorProtections++;
+    protectRegistryLayout(registry);
+  };
   const opened: ConfinedLauncherFixture["opened"] = [];
   const releasedUnopened: string[] = [];
   // The creator-owned applier lifecycle the launcher observes (`appliedTo`): applied when
@@ -181,7 +195,7 @@ export function confinedLauncher(options: {
   const appliedSet = new WeakSet<EffectiveLaunchDescriptor>();
   const applier = {
     provisioning: "confined-dispatch-test-applier",
-    applyBeforeLaunch(d: EffectiveLaunchDescriptor) { applyRunStoreEntries(d); appliedSet.add(d); },
+    applyBeforeLaunch(d: EffectiveLaunchDescriptor) { applyRunStoreEntries(d, protectScopeRoot); appliedSet.add(d); },
     revokeAfterRelease(d: EffectiveLaunchDescriptor) {
       appliedSet.delete(d);
       revokeRunStoreEntries(d);
@@ -223,7 +237,7 @@ export function confinedLauncher(options: {
   launcher.establish = async (request) => {
     const shared = registryRoot(resolveWorkRoot().workRoot);
     const scoped = request.runRegistryWorkRoot === undefined ? undefined : registryRoot(request.runRegistryWorkRoot);
-    if (process.platform === "win32" && scoped !== undefined && scoped !== shared && existsSync(scoped)) protectRegistryRoot(scoped);
+    if (process.platform === "win32" && scoped !== undefined && scoped !== shared && existsSync(scoped)) protectScopeRoot(scoped);
     return establishThroughLauncher(request);
   };
   installConfinedChildCreator(launcher, {
@@ -273,7 +287,7 @@ export function confinedLauncher(options: {
   });
   const established: string[] = [];
   return {
-    launcher, opened, established, releasedUnopened,
+    launcher, opened, established, releasedUnopened, operatorProtections: () => operatorProtections,
     applied: (descriptor) => appliedSet.has(descriptor),
     seam(route = OFFLINE_ROUTE): ConfinedWorkerLauncher {
       return {
@@ -562,7 +576,7 @@ function aclDenies(entries: readonly AclEntry[], uid: number): boolean {
 }
 const BROAD_WINDOWS_PRINCIPALS = new Set(["S-1-1-0", "S-1-5-11", "S-1-5-32-545"]);
 
-function applyRunStoreEntries(d: EffectiveLaunchDescriptor): void {
+function applyRunStoreEntries(d: EffectiveLaunchDescriptor, protectScopeRoot: (registry: string) => void): void {
   const registry = d.registryDirectory;
   const owner = path.resolve(resolveWorkRoot().workRoot, d.runDirectory);
   // The rig only ever alters a fixture's OWN scoped registry, never the external work root's
@@ -579,16 +593,15 @@ function applyRunStoreEntries(d: EffectiveLaunchDescriptor): void {
     // inheritable deny of every right (propagated to every existing peer and inherited by every
     // later one), and its own run directory — unprotected, inheriting those denies — carries
     // exactly one explicit read-only grant.
-    protectRegistryRoot(registry);
+    protectScopeRoot(registry);
     api.setFileAce(registry, sid, false, FILE_ACCESS.ALL);
     api.setFileAce(owner, sid, true, FILE_ACCESS.READ_EXECUTE);
     return;
   }
   const uid = Number(d.principal);
-  // The registry root: no group or other access, and a default ACL that every later run
-  // directory inherits (no access for any principal but the supervisor that owns it).
-  chmodSync(registry, 0o700);
-  writeAcl(registry, "default", [unnamed(ACL_USER_OBJ, 7), unnamed(ACL_GROUP_OBJ, 0), unnamed(ACL_OTHER, 0)]);
+  // The registry root: no group or other access, and a default ACL every later run directory
+  // inherits (the operator's layout; production creates it through the trusted creator).
+  protectScopeRoot(registry);
   // Every existing peer without its own owner grant loses group and other access.
   for (const entry of readdirSync(registry, { withFileTypes: true })) {
     const peer = path.join(registry, entry.name);
@@ -672,4 +685,33 @@ function disabledWindowsUsers(count: number): string[] {
   const users = DISABLED_WINDOWS_USERS;
   const offset = disabledUserOffset++ % users.length;
   return [...users.slice(offset), ...users.slice(0, offset)].slice(0, Math.min(count, users.length));
+}
+
+/** The operator's layout of a scope registry root: Windows protected administrative descriptor; POSIX 0700 + deny-all default ACL. */
+function protectRegistryLayout(registry: string): void {
+  if (process.platform === "win32") {
+    protectRegistryRoot(registry);
+    return;
+  }
+  chmodSync(registry, 0o700);
+  writeAcl(registry, "default", [unnamed(ACL_USER_OBJ, 7), unnamed(ACL_GROUP_OBJ, 0), unnamed(ACL_OTHER, 0)]);
+}
+
+/**
+ * Whether a registry root carries the trusted operator layout (read natively): on Windows a
+ * protected descriptor with nothing inherited whose only allows are SYSTEM, Administrators and
+ * the supervisor's own account (worker denies may follow); on POSIX mode 0700 and a default
+ * ACL that grants no group or other access.
+ */
+export function hasTrustedRegistryLayout(root: string): boolean {
+  if (process.platform === "win32") {
+    const api = windowsApi();
+    const administrative = new Set([api.currentUserSid().toUpperCase(), "S-1-5-18", "S-1-5-32-544"]);
+    const security = api.fileSecurity(root);
+    return security.protected && security.aces.every((ace) => !ace.inherited && (!ace.allow || administrative.has(ace.sid.toUpperCase())));
+  }
+  const inheritable = readAcl(root, "default");
+  return (statSync(root).mode & 0o777) === 0o700 && !!inheritable &&
+    inheritable.find((entry) => entry.tag === ACL_OTHER)?.permissions === 0 &&
+    inheritable.filter((entry) => entry.tag === ACL_GROUP_OBJ || entry.tag === ACL_GROUP).every((entry) => entry.permissions === 0);
 }

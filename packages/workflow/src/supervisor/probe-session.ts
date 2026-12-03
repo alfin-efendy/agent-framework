@@ -50,6 +50,7 @@ import { grantCanonicalString, type Grant } from "../permissions/grant.ts";
 import type { AgentDriver, DispatchRequest, OutputSource, RouteLookupRequest } from "../drivers/types.ts";
 import type { CrossRunControlChannel } from "../boundary/windows/bootstrap-runner.ts";
 import { runControlChannel } from "./run-control.ts";
+import { ensureTrustedRegistryRoot } from "./registry-root.ts";
 import {
   prerequisiteIdsOf, productionDriverContext, readOnlyAssignment, releaseConfinedWorker, runRegistryIncarnation, structuredRungOf,
   type ConfinedRelease, type ConfinedWorkerLauncher,
@@ -234,6 +235,13 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
       const runStore = workRootRelative(registryRoot(runRegistryWorkRoot));
       if (!runStore) {
         return { opened: false, state: "failed", reason: "the probe run store must resolve inside the external work root" };
+      }
+      // The daemon scope's registry root, created only through the launcher-owned trusted
+      // creator (contract round 21) before any run is registered or any run directory exists.
+      try {
+        ensureTrustedRegistryRoot(runRegistryWorkRoot);
+      } catch (err) {
+        return { opened: false, state: "failed", reason: `the daemon scope's registry root could not be created trusted: ${(err as Error).message}` };
       }
       const { subject } = request;
       const evidence = options.evidence?.(driver, resolved.route);
