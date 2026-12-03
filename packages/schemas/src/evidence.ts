@@ -156,6 +156,25 @@ export function requiredActions(key: Dimension, value: unknown): string[] {
 function checkDimensionActions(report: Exercised, receipts: ReadonlyMap<string, Receipt>): void {
   for (const key of Object.keys(report.dimensions) as Dimension[]) {
     const dimension = report.dimensions[key];
+    if (dimension.state === "untested" && dimension.observedBy) {
+      const { instrument, controls } = dimension.observedBy;
+      check(typeof instrument === "string" && instrument.trim() && Array.isArray(controls) && controls.length > 0 &&
+        new Set(controls).size === controls.length, "weaker observation for " + key + " has no instrument or valid controls");
+      const launch = report.launch, boot = report.bootstrap;
+      check(launch && boot && launch.subjectDigest === evidenceDigest(report.subject) && launch.revision === report.revision &&
+        launch.attemptChallenge === launchChallengeOf(report.revision, report.subject, launch.nonce) &&
+        boot.challenge === launch.attemptChallenge && boot.configurationDigest === launch.configurationDigest &&
+        boot.launcherRevision === launch.launcherRevision, "weaker observation for " + key + " has no bound route launch");
+      const actors = [...boot.workers, { workerIdentity: boot.supervisorIdentity, grantDigest: boot.supervisorGrantDigest },
+        ...boot.workers.map(worker => ({ workerIdentity: worker.controlIdentity, grantDigest: worker.controlGrantDigest }))];
+      for (const id of controls) {
+        const receipt = receipts.get(id);
+        check(receipt && receipt.outcome !== "fail" && receipt.challenge === launch.attemptChallenge &&
+          receipt.configurationDigest === launch.configurationDigest &&
+          actors.some(actor => actor.workerIdentity === receipt.workerIdentity && actor.grantDigest === receipt.grantDigest),
+        "weaker observation for " + key + " has a control receipt outside this launch: " + id);
+      }
+    }
     if (dimension.state !== "observed" || key === "executionBoundary" || key === "mcpInjectionScope") continue;
     const expected = requiredActions(key, dimension.value);
     const seen = new Set<string>();

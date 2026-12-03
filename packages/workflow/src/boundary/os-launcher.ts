@@ -8,7 +8,8 @@ import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunRece
   ownerRunStoreGrantDigest, verifiesRunStoreAccess, type GitAdminIssuanceBaseline, type RunStoreAccessMeasurement, type RunStoreRights,
   type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type GitAdminTrialKind,
   type GitAdminTrialPositiveControl, type GitAdminWorkerIssuance, type HarnessStageEvidence,
-  type IssuedCreationToken, type LaunchIssuanceRecord, type OsCrossRunReceipt, type OsCrossRunWorkerReceipts, type WindowsCreationTokenFacts } from "@afw/schemas";
+  type IssuedCreationToken, type LaunchIssuanceRecord, type OsCrossRunReceipt, type OsCrossRunWorkerReceipts, type WindowsCreationTokenFacts,
+  type WindowsInspectedCreationTokenFacts } from "@afw/schemas";
 import { repoRoot, resolveWorkRoot } from "../../../../scripts/env-bootstrap.ts";
 import { BoundaryPolicy, type BoundaryConfig, type ConfinementApplier, type ConfinementSpawn,
   type WorkerExecutionBoundary } from "../execution-boundary.ts";
@@ -39,6 +40,7 @@ export const OS_BOUNDARY_UNPROVISIONED_REASON = "The Windows confined child crea
 export const NON_WINDOWS_BACKEND_PREREQUISITE = "os.windows-host";
 const NON_WINDOWS_BACKEND_REASON =
   "a provisioned non-Windows worker-confinement backend; Linux dispatch is OUT of the Phase-1 exit gate";
+const CREATION_TOKEN_INSPECTION_REQUIRED = "The Windows confined creator must support native creation-time token inspection";
 
 export interface LaunchRequest {
   readonly workerId: string;
@@ -84,7 +86,7 @@ export interface EffectiveLaunchDescriptor extends ConfinementSpawn {
   /** Outer attempt binding used to derive the receiver's positive-control bytes. */
   readonly attemptChallenge: string | null;
   readonly challenge: string;
-  readonly outputSource: string;
+  readonly outputSource: NonNullable<LaunchRequest["outputSource"]>;
   readonly piBrokerDigest?: string;
 }
 export interface ConfinedProcess {
@@ -93,8 +95,9 @@ export interface ConfinedProcess {
   readonly exited: Promise<number>;
   cancel(): Promise<void>;
 }
-/** Called synchronously once with a borrowed TOKEN_QUERY-only handle for the suspended child.
- * A throwing inspection aborts creation before the creator resumes the child. The creator owns the handle. */
+/** The Windows creator calls this once with a borrowed TOKEN_QUERY-only handle for the
+ * suspended, job-assigned child. It must abort on a throw and resume in the same
+ * synchronous turn after acceptance. The creator owns the handle. */
 export type InspectCreationToken = (token: WinHandle) => void;
 type BootstrapStage = "probe" | "harness";
 export interface CreationTokenHookReport {
@@ -106,13 +109,16 @@ type BootstrapTokenReports = { readonly stages: Record<BootstrapStage, { readonl
  * It owns applying confinement before any child runs and revoking it after native cleanup.
  * It must keep the executable revision pinned and observe the whole job independently. */
 export interface ConfinedChildCreator {
+  /** Required for the Windows branch, including when composed with an off-host test API. */
   readonly supportsCreationTokenInspection?: true;
   open(descriptor: EffectiveLaunchDescriptor, args: readonly string[], inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess>;
   bootstrap(descriptor: EffectiveLaunchDescriptor, stage: BootstrapStage, inspectBeforeResume?: InspectCreationToken): Promise<ConfinedProcess>;
   /** Observe exit or revoke all rights on any probe descendants before lease reuse. */
   finishBootstrap(descriptor: EffectiveLaunchDescriptor): Promise<boolean>;
   /** Verify that no worker or receiver job is live and revoke the unopened session. */
-  releaseUnopened?(descriptor: EffectiveLaunchDescriptor): boolean;
+  releaseUnopened?(descriptor: EffectiveLaunchDescriptor): boolean | Promise<boolean>;
+  /** Complete native cleanup after a verified fence. Throws while any part of the lease is held. */
+  releaseWorker?(workerId: string): void;
   /**
    * Use the native process token or uid assigned to this live lease. Independently
    * evaluate effective list/read/write and metadata or permission changes on the
@@ -125,6 +131,28 @@ export interface ConfinedChildCreator {
   verifyControlReceiver?(descriptor: EffectiveLaunchDescriptor, pid: number):
     { readonly pid: number; readonly principal: string; readonly inJob: true } | undefined;
 }
+export interface WorkerJobProcess {
+  readonly pid: number;
+  /** OS process creation identity, when the observer can verify one independently. */
+  readonly creationIdentity?: string;
+}
+
+/** The process list comes from the bound job, with creation identities when independently available. */
+export type WorkerJobProcesses =
+  | { readonly state: "observed"; readonly processes: readonly WorkerJobProcess[] }
+  | { readonly state: "unavailable"; readonly reason: "job-process-list-unavailable" | "worker-job-not-live" };
+
+export interface WorkerJobObserver extends ProcessFenceObserver {
+  /** Query the job belonging to this exact issuance. Undefined means no trusted observation. */
+  listLiveProcesses?(descriptor: EffectiveLaunchDescriptor): readonly WorkerJobProcess[] | undefined |
+    Promise<readonly WorkerJobProcess[] | undefined>;
+}
+
+export type UnopenedRelease =
+  | { readonly state: "released" }
+  | { readonly state: "started" }
+  | { readonly state: "unknown" }
+  | { readonly state: "pending"; readonly reason: "registry-busy" | "registry-unavailable" | "native-cleanup-pending" };
 export interface RunStoreAccessTargets {
   readonly registryRoot: string;
   readonly ownerDirectory: string;
@@ -275,14 +303,20 @@ export interface OsBoundaryLauncherBackends {
    * The privileged runner starts that turn only when its route's live-spend policy permits.
    */
   readonly verifyHarnessTurnBootstrap?: (raw: unknown, descriptor: EffectiveLaunchDescriptor) => VerifiedHarnessTurnBootstrap;
-  readonly fenceObserver?: ProcessFenceObserver;
+  readonly fenceObserver?: WorkerJobObserver;
   readonly platform?: string;
   /** Maximum time to wait for a busy registry or issuance-store lock. */
   readonly registryWaitMs?: number;
   /** The same account API used by the composed Windows creator and identity source. */
   readonly windowsApi?: Pick<WindowsApi, "lookupAccount"> & {
-    /** Optional native query implementation on the composed API. Defaults to the launcher query. */
-    readCreationToken?(token: WinHandle): WindowsCreationTokenFacts;
+    /** Query the suspended child's account SID, every group SID and raw attributes, every
+     * privilege LUID and raw attributes, mandatory integrity SID and numeric logon type
+     * (Batch is 4). A double supplies those same facts for its borrowed test handle. */
+    readCreationToken?(token: WinHandle): WindowsInspectedCreationTokenFacts | undefined;
+    /** For off-host fixtures using a UID principal reference. Map that exact reference and
+     * issued account to the synthetic account SID read by readCreationToken. A SID principal
+     * is always matched directly and cannot be remapped. */
+    resolvePrincipalSid?(principal: string, account: string): string | undefined;
   };
 }
 
@@ -686,13 +720,16 @@ function readWindowsCreationToken(token: WinHandle): WindowsCreationTokenFacts {
     if (offset + count * stride > data.length) throw new Error("The suspended worker token list is incomplete");
     return Array.from({ length: count }, (_, i) => row(data, offset + i * stride));
   };
+  const groups = rows(query(2 /* TokenGroups */), 8, 16, (data, at) => ({ sid: sid(data, at), attributes: data.readUInt32LE(at + 8) }));
+  const batch = groups.some(group => group.sid === "S-1-5-3" && (group.attributes & 4) !== 0 && (group.attributes & 16) === 0);
   return {
     accountSid: sid(query(1 /* TokenUser */), 0),
-    groups: rows(query(2 /* TokenGroups */), 8, 16, (data, at) => ({ sid: sid(data, at), attributes: data.readUInt32LE(at + 8) })),
+    groups,
     privileges: rows(query(3 /* TokenPrivileges */), 4, 12, (data, at) => ({
       luid: data.readBigUInt64LE(at).toString(16).padStart(16, "0"), attributes: data.readUInt32LE(at + 8),
     })),
     integritySid: sid(query(25 /* TokenIntegrityLevel */), 0),
+    ...(batch && { logonType: 4 }),
   };
 }
 
@@ -706,11 +743,10 @@ function canonicalTokenFacts(value: unknown): WindowsCreationTokenFacts | undefi
   };
 }
 
-function issueCreationToken(receipts: LauncherBootstrapObservation, inspected: ReadonlyMap<BootstrapStage, WindowsCreationTokenFacts>,
-  supported: boolean): IssuedCreationToken {
+function issueCreationToken(receipts: LauncherBootstrapObservation, inspected: ReadonlyMap<BootstrapStage, WindowsCreationTokenFacts>):
+  Extract<IssuedCreationToken, { source: "native" }> {
   const probe = canonicalTokenFacts(receipts.trusted?.stages.probe.hook.tokenFacts);
   const harness = canonicalTokenFacts(receipts.trusted?.stages.harness.hook.tokenFacts);
-  if (!supported) return { source: "hook-reported-only", policy: "unverified", ...(probe && { probe }), ...(harness && { harness }) };
   if (!probe || !harness || !isDeepStrictEqual(probe, inspected.get("probe")) ||
       !isDeepStrictEqual(harness, inspected.get("harness")) || !isDeepStrictEqual(probe, harness)) {
     throw new Error("The native creation-time token differs from the hook report or issued worker token");
@@ -1834,14 +1870,15 @@ function tryRegistryLock(file: string, description: string): (() => void) | Regi
   return windowsLockContention(file, description) ?? tryWindowsExclusiveFile(file, true) ?? windowsLockContention(file, description);
 }
 
-async function awaitWindowsExclusiveFile(file: string, description: string, until: number): Promise<() => void> {
+async function awaitWindowsExclusiveFile(file: string, description: string, until: number, waitForLocalHolder = false): Promise<() => void> {
   for (;;) {
     const result = tryRegistryLock(file, description);
     if (typeof result === "function") return result;
-    if (Date.now() >= until) {
+    const localHolder = waitForLocalHolder && result?.holderPid === process.pid;
+    if (!localHolder && Date.now() >= until) {
       throw result ?? new RegistryBusyError(description + " reports registry busy (holder changed during acquisition)");
     }
-    await Bun.sleep(Math.min(20, Math.max(1, until - Date.now())));
+    await Bun.sleep(localHolder ? 20 : Math.min(20, Math.max(1, until - Date.now())));
   }
 }
 
@@ -1860,23 +1897,10 @@ function checkedRegistryLock(target: RegistryLockTarget, unlock: () => void, cle
 
 const registryLockDescription = "The run registry establishment lock";
 
-async function awaitRegistryLock(target: RegistryLockTarget, until: number, cleanup = false): Promise<() => void> {
+async function awaitRegistryLock(target: RegistryLockTarget, until: number, cleanup = false, waitForLocalHolder = false): Promise<() => void> {
   verifyRegistryLockTarget(target, cleanup);
-  return checkedRegistryLock(target, await awaitWindowsExclusiveFile(registryEstablishmentLock(target.directory), registryLockDescription, until), cleanup);
-}
-
-function acquireRegistryLockForRelease(target: RegistryLockTarget, until: number): (() => void) | undefined {
-  // A damaged DACL can refuse dispatch while the same directory still needs revocation.
-  verifyRegistryLockTarget(target, true);
-  const file = registryEstablishmentLock(target.directory);
-  for (;;) {
-    const result = tryRegistryLock(file, registryLockDescription);
-    if (typeof result === "function") return checkedRegistryLock(target, result, true);
-    // A synchronous release cannot wait on work on its own event loop.
-    const remaining = until - Date.now();
-    if (result?.holderPid === process.pid || remaining <= 0) return;
-    Bun.sleepSync(Math.min(20, remaining));
-  }
+  const unlock = await awaitWindowsExclusiveFile(registryEstablishmentLock(target.directory), registryLockDescription, until, waitForLocalHolder);
+  return checkedRegistryLock(target, unlock, cleanup);
 }
 
 function sealRegistryTargets(confinements: readonly [EstablishedConfinement, EstablishedConfinement]): RegistryLockTarget[] {
@@ -1960,14 +1984,16 @@ async function prepareWindowsIssuanceStore(workRoot: string, supervisor: string,
 }
 
 type Handle = { descriptor: EffectiveLaunchDescriptor; workRoot: string; runDirectoryIdentity: string | undefined;
-  registry: RegistryLockTarget | undefined; creationToken: IssuedCreationToken;
-  started: boolean; opening: boolean; childCreated: boolean; release(): void };
+  registry: RegistryLockTarget | undefined; creationToken: Extract<IssuedCreationToken, { source: "native" }>;
+  started: boolean; opening?: Promise<void>; childCreated: boolean; releaseRequested: boolean;
+  revocation?: Promise<UnopenedRelease>; release(): void };
 export class OsBoundaryLauncher {
   private readonly identities: WorkerIdentitySource;
   private readonly platform: string;
   readonly #handles = new WeakMap<ConfinementSpawn, Handle>();
   readonly #lookupAccount: LookupWindowsAccount;
-  readonly #readCreationToken: (token: WinHandle) => WindowsCreationTokenFacts;
+  readonly #readCreationToken: (token: WinHandle) => WindowsCreationTokenFacts | undefined;
+  readonly #resolvePrincipalSid: NonNullable<OsBoundaryLauncherBackends["windowsApi"]>["resolvePrincipalSid"];
   readonly #registryWaitMs: number;
   #canInspectToken = false;
   // Only the runner integration may install the child creator. A caller-supplied
@@ -1987,11 +2013,12 @@ export class OsBoundaryLauncher {
     const api = backends.windowsApi;
     this.#lookupAccount = api ? api.lookupAccount.bind(api) : nativeAccountLookup;
     this.#readCreationToken = api?.readCreationToken?.bind(api) ?? readWindowsCreationToken;
+    this.#resolvePrincipalSid = api?.resolvePrincipalSid?.bind(api);
     this.#registryWaitMs = backends.registryWaitMs ?? defaultRegistryWaitMs;
     if (!Number.isSafeInteger(this.#registryWaitMs) || this.#registryWaitMs < 0) throw new Error("Invalid registry wait budget");
   }
 
-  #tokenInspection(principal: string, expected?: WindowsCreationTokenFacts) {
+  #tokenInspection(descriptor: EffectiveLaunchDescriptor, expected?: WindowsCreationTokenFacts, authorizeResume?: () => void) {
     let active = true, called = false, accepted: WindowsCreationTokenFacts | undefined;
     let policyRefusal: Error | undefined;
     const inspect: InspectCreationToken = token => {
@@ -2000,9 +2027,15 @@ export class OsBoundaryLauncher {
         throw new Error("The confined creator repeated or delayed creation-time token inspection");
       }
       called = true;
-      const facts = canonicalTokenFacts(this.#readCreationToken(token));
+      let facts: WindowsCreationTokenFacts | undefined;
+      try { facts = canonicalTokenFacts(this.#readCreationToken(token)); }
+      catch (error) { throw new Error("Native creation-time token inspection could not read the suspended child", { cause: error }); }
       if (!facts) throw new Error("The native creation-time token facts are malformed");
-      const refusal = windowsWorkerTokenPolicyError(facts, principal);
+      const { principal, account } = descriptor;
+      const issuedPrincipal = principal.toUpperCase();
+      const sid = windowsAccountSid.test(issuedPrincipal) ? issuedPrincipal : this.#resolvePrincipalSid?.(principal, account)?.toUpperCase();
+      if (!sid || !windowsAccountSid.test(sid)) throw new Error("Native creation-time token inspection cannot resolve the issued worker principal to a SID");
+      const refusal = windowsWorkerTokenPolicyError(facts, sid);
       if (refusal) {
         policyRefusal = new Error("The native creation-time token violates the worker token policy: " + refusal);
         throw policyRefusal;
@@ -2010,6 +2043,7 @@ export class OsBoundaryLauncher {
       if (expected && !isDeepStrictEqual(facts, expected)) {
         throw new Error("The native creation-time token differs from the issued worker token");
       }
+      authorizeResume?.();
       accepted = facts;
     };
     return { inspect, close() { active = false; }, require() {
@@ -2028,11 +2062,14 @@ export class OsBoundaryLauncher {
     return readIssuedControlObservation(digest, workRoot, this.#lookupAccount);
   }
   private missing(): string | undefined {
+    // POSIX establishment is currently unsupported. The launcher dispatches no POSIX
+    // worker and makes no claim to have verified uid, gid or supplementary groups there.
     if (!["win32", "windows"].includes(this.platform)) return NON_WINDOWS_BACKEND_PREREQUISITE;
     if (!this.identities.provisioned) return this.identities.prerequisite();
     if (!this.backends.applier) return "the Wave 6 OS confinement applier for the assigned Windows job";
     if (!this.backends.bootstrapRunner) return "the Wave 6 launcher-owned confined bootstrap runner";
     if (!this.#creator) return CONFINED_CREATION_PREREQUISITE;
+    if (!this.#canInspectToken) return CREATION_TOKEN_INSPECTION_REQUIRED;
     if (!this.backends.fenceObserver) return "the Wave 6 independent worker Job Object observer";
     if (!this.#creator.measureRunStoreAccess) return "the Wave 6 independent effective run-store access observer";
     return undefined;
@@ -2080,6 +2117,7 @@ export class OsBoundaryLauncher {
     if (missing === NON_WINDOWS_BACKEND_PREREQUISITE) {
       return { established: false, state: "unsupported", prerequisite: missing, reason: NON_WINDOWS_BACKEND_REASON };
     }
+    if (missing === CREATION_TOKEN_INSPECTION_REQUIRED) return refused("failed", missing);
     if (missing && missing !== CONFINED_CREATION_PREREQUISITE) return refused("unsupported", missing);
     const { workerId, assignment, stepId, executable, executableRevision, route, config } = request;
     const deadline = assignment?.deadlineAt;
@@ -2133,7 +2171,7 @@ export class OsBoundaryLauncher {
     let leaveRegistry: (() => void) | undefined;
     let registry: RegistryLockTarget | undefined;
     let leaveLiveIssuance: (() => void) | undefined;
-    const release = () => { this.identities.release(workerId); releaseBroker(); };
+    const release = () => { releaseBroker(); this.identities.release(workerId); };
     try {
       const registryScope = request.runRegistryWorkRoot ?? workRoot;
       if (!path.isAbsolute(registryScope)) throw new Error("The assigned daemon work root must be absolute");
@@ -2212,11 +2250,12 @@ export class OsBoundaryLauncher {
         observedStages.add(stage);
         probeMayBeLive = true;
         createdDescriptor = descriptor;
-        const inspection = this.#canInspectToken ? this.#tokenInspection(descriptor.principal) : undefined;
+        const inspection = this.#tokenInspection(descriptor);
         let child: ConfinedProcess;
-        try { child = await this.#creator.bootstrap(descriptor, stage, inspection?.inspect); }
-        finally { inspection?.close(); }
-        if (inspection) inspectedTokens.set(stage, inspection.require());
+        try { child = await this.#creator.bootstrap(descriptor, stage, inspection.inspect); }
+        finally { inspection.close(); }
+        try { inspectedTokens.set(stage, inspection.require()); }
+        catch (error) { await child.cancel(); throw error; }
         const applied = this.backends.applier?.appliedTo?.(descriptor);
         if (!applied) throw new Error("The confined creator did not apply the worker envelope");
         if (!appliedRunStoreRights(applied, descriptor)) throw new Error("The worker envelope does not establish the issued run-store rights");
@@ -2235,7 +2274,7 @@ export class OsBoundaryLauncher {
       const receipts = immutable(verifyLauncherBootstrap(raw, descriptor, this.backends.verifyHarnessTurnBootstrap));
       if (!this.#creator || !this.backends.fenceObserver) return refused("unsupported", missing ?? CONFINED_CREATION_PREREQUISITE);
       if (!observedStages.has("probe") || !observedStages.has("harness")) return refused("failed", "Both controls must use the confined child creator");
-      const creationToken = immutable(issueCreationToken(receipts, inspectedTokens, this.#canInspectToken));
+      const creationToken = immutable(issueCreationToken(receipts, inspectedTokens));
       const applied = this.backends.applier?.appliedTo?.(descriptor);
       if (!applied) throw new Error("The worker envelope is idle after bootstrap cleanup");
       if (!appliedRunStoreRights(applied, descriptor)) throw new Error("The worker envelope does not establish the issued run-store rights");
@@ -2257,17 +2296,24 @@ export class OsBoundaryLauncher {
       writeIssuanceFile(generationFile, fenceBindingDigest(binding));
       const issuanceState = { live: true };
       const close = () => {
-        release();
         leaveLiveIssuance?.();
         leaveLiveIssuance = undefined;
+        release();
         issuanceState.live = false;
         this.#handles.delete(descriptor);
         admissions.delete(descriptor);
       };
       const handle: Handle = { descriptor, workRoot, runDirectoryIdentity, registry, creationToken,
-        started: false, opening: false, childCreated: false, release: close };
-      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, close);
+        started: false, childCreated: false, releaseRequested: false, release: close };
+      const observed = new LauncherFenceSource(this.backends.fenceObserver, binding, () => {
+        this.#creator?.releaseWorker?.(descriptor.workerId);
+        const applier = this.backends.applier;
+        if (applier?.appliedTo?.(descriptor)) applier.revokeAfterRelease?.(descriptor);
+        if (applier?.appliedTo?.(descriptor)) throw new Error("Fenced worker cleanup still holds the issued run-store grant");
+        close();
+      });
       const observe = async (a: OperationAssignment) => {
+        await handle.opening;
         if (!handle.childCreated || !isDeepStrictEqual(a, binding.assignment)) return;
         if (!registry || !issuanceState.live) return observed.observe(a);
         let unlock: () => void;
@@ -2346,30 +2392,72 @@ export class OsBoundaryLauncher {
       try {
         if (!established) {
           leaveLiveIssuance?.();
-          if (!probeMayBeLive && (!createdDescriptor || this.#cleanUnopened(createdDescriptor))) release();
+          if (!probeMayBeLive && (!createdDescriptor || await this.#cleanUnopened(createdDescriptor))) release();
         }
       } finally { leaveRegistry?.(); }
     }
   }
 
-  /** Release a lease before a work child is started. Native cleanup must succeed before the lease is reusable. */
-  releaseUnopened(confinement: EstablishedConfinement): boolean {
+  /** Supervisor only. Observe the exact live issuance's job through its trusted backend. */
+  async listLiveJobProcesses(confinement: EstablishedConfinement): Promise<WorkerJobProcesses> {
     const handle = this.#handles.get(confinement.spawn);
-    if (!handle || !launcherIssuanceOf(confinement) || handle.opening || handle.childCreated) return false;
+    if (!handle || !launcherIssuanceOf(confinement)) return { state: "unavailable", reason: "worker-job-not-live" };
+    const observer = this.backends.fenceObserver;
+    if (!observer?.listLiveProcesses) return { state: "unavailable", reason: "job-process-list-unavailable" };
+    if (!handle.childCreated) return { state: "unavailable", reason: "worker-job-not-live" };
+    try {
+      const processes = await observer.listLiveProcesses(handle.descriptor);
+      if (!launcherIssuanceOf(confinement)) return { state: "unavailable", reason: "worker-job-not-live" };
+      if (processes && new Set(processes.map(process => process.pid)).size === processes.length &&
+          processes.every(({ pid, creationIdentity }) => Number.isSafeInteger(pid) && pid > 0 &&
+            (creationIdentity === undefined || (typeof creationIdentity === "string" && creationIdentity.trim())))) {
+        return { state: "observed", processes: immutable(structuredClone(processes)) };
+      }
+    } catch { /* An unavailable OS query cannot attest an empty job. */ }
+    return { state: "unavailable", reason: "job-process-list-unavailable" };
+  }
+
+  /** Supervisor only. Record cancellation immediately. Await native revocation or, on
+   * started, observe the issued fence before treating the lease as returned. A pending
+   * refusal retains cancellation and the lease. Retry after the named condition clears. */
+  async releaseUnopened(confinement: EstablishedConfinement): Promise<UnopenedRelease> {
+    const handle = this.#handles.get(confinement.spawn);
+    if (!handle || !launcherIssuanceOf(confinement)) return { state: "unknown" };
+    handle.releaseRequested = true;
+    return handle.revocation ??= this.#revokeUnopened(handle).finally(() => { delete handle.revocation; });
+  }
+
+  async #revokeUnopened(handle: Handle): Promise<UnopenedRelease> {
+    await handle.opening;
+    if (handle.childCreated) return { state: "started" };
     let unlock: (() => void) | undefined;
     try {
       if (handle.registry) {
-        unlock = acquireRegistryLockForRelease(handle.registry, Date.now() + this.#registryWaitMs);
-        if (!unlock) return false;
+        // A damaged DACL may block dispatch but must still allow revocation on the same directory.
+        unlock = await awaitRegistryLock(handle.registry, Date.now() + this.#registryWaitMs, true, true);
       }
-      if (!this.#cleanUnopened(handle.descriptor)) return false;
+    } catch (error) {
+      return { state: "pending", reason: error instanceof RegistryBusyError ? "registry-busy" : "registry-unavailable" };
+    }
+    try {
+      if (!await this.#cleanUnopened(handle.descriptor)) return { state: "pending", reason: "native-cleanup-pending" };
       handle.release();
-      return true;
-    } finally { unlock?.(); }
+      return { state: "released" };
+    } catch {
+      return { state: "pending", reason: "native-cleanup-pending" };
+    } finally {
+      unlock?.();
+    }
   }
 
-  #cleanUnopened(descriptor: EffectiveLaunchDescriptor): boolean {
-    return this.#creator?.releaseUnopened?.(descriptor) !== false && !this.backends.applier?.appliedTo?.(descriptor);
+  async #cleanUnopened(descriptor: EffectiveLaunchDescriptor): Promise<boolean> {
+    try {
+      return await this.#creator?.releaseUnopened?.(descriptor) !== false && !this.backends.applier?.appliedTo?.(descriptor);
+    } catch { return false; }
+  }
+
+  #requireNotReleased(handle: Handle): void {
+    if (handle.releaseRequested) refuseTransport("launcher-unconfined-refused", "The issued worker has a pending release");
   }
 
   private handle(req: DispatchRequest): Handle {
@@ -2380,6 +2468,7 @@ export class OsBoundaryLauncher {
       if (missing) refuseTransport("launcher-boundary-unprovisioned", missing);
       refuseTransport("launcher-unconfined-refused", "No established worker owns the supplied descriptor");
     }
+    this.#requireNotReleased(handle);
     const d = handle.descriptor;
     if (req.runId !== d.assignment.runId || req.opId !== d.assignment.opId || req.attemptId !== d.assignment.attemptId ||
         req.stepId !== d.stepId || req.worktree.owner !== d.assignment.runId || req.worktree.baseCommit !== d.assignment.expectedBase ||
@@ -2415,31 +2504,40 @@ export class OsBoundaryLauncher {
       if (handle.registry) {
         const until = Date.now() + Math.min(this.#registryWaitMs, req.timeoutMs ?? this.#registryWaitMs);
         unlock = await awaitRegistryLock(handle.registry, until);
+        this.#requireNotReleased(handle);
         this.handle(req);
       }
       this.#measureRunStoreAccess(d, handle.workRoot, handle.runDirectoryIdentity);
       if (d.piBrokerDigest) this.requirePiBroker(req, d.egress.allow[0]!);
       handle.started = true;
     }
-    catch (error) { refuseTransport("launcher-unconfined-refused",
-      "The issued worker's effective run-store access could not be verified: " + (error as Error).message); }
-    finally { unlock?.(); }
-    const inspection = handle.creationToken.source === "native" ? this.#tokenInspection(d.principal, handle.creationToken.facts) : undefined;
-    let child: ConfinedProcess;
-    handle.opening = true;
-    try {
-      child = await this.#creator.open(d, args, inspection?.inspect);
-      handle.childCreated = true;
-    } finally {
-      handle.opening = false;
-      inspection?.close();
-    }
-    try { inspection?.require(); }
     catch (error) {
-      await child.cancel();
-      refuseTransport("launcher-unconfined-refused", (error as Error).message);
+      this.#requireNotReleased(handle);
+      refuseTransport("launcher-unconfined-refused",
+        "The issued worker's effective run-store access could not be verified: " + (error as Error).message);
     }
-    return child;
+    finally { unlock?.(); }
+    this.#requireNotReleased(handle);
+    const inspection = this.#tokenInspection(d, handle.creationToken.facts, () => {
+      this.#requireNotReleased(handle);
+      handle.childCreated = true; // The accepted creator resumes before yielding.
+    });
+    const opening = Promise.withResolvers<void>();
+    handle.opening = opening.promise;
+    try {
+      const child = await this.#creator.open(d, args, inspection.inspect);
+      handle.childCreated = true;
+      try { inspection.require(); }
+      catch (error) {
+        await child.cancel();
+        refuseTransport("launcher-unconfined-refused", (error as Error).message);
+      }
+      return child;
+    } finally {
+      delete handle.opening;
+      inspection.close();
+      opening.resolve();
+    }
   }
 }
 export function defaultOsBoundaryLauncher(): OsBoundaryLauncher { return new OsBoundaryLauncher(); }

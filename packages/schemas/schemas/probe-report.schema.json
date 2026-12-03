@@ -475,7 +475,26 @@
         {
           "type": "object",
           "required": ["state", "failureOutcome"],
-          "properties": { "state": { "const": "untested" }, "failureOutcome": { "type": "string", "minLength": 1 } },
+          "properties": {
+            "state": { "const": "untested" },
+            "failureOutcome": { "type": "string", "minLength": 1 },
+            "observedBy": {
+              "type": "object",
+              "description": "An instrument recorded a weaker observation. Omit this field when the instrument did not observe the dimension.",
+              "required": ["instrument", "controls"],
+              "properties": {
+                "instrument": { "type": "string", "pattern": "\\S" },
+                "controls": {
+                  "type": "array",
+                  "description": "IDs of executed control receipts bound to this route's launch.",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          },
           "unevaluatedProperties": false
         },
         {

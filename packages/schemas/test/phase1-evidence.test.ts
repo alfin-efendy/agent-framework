@@ -29,7 +29,7 @@ import receiptFixture from "../test-fixtures/gate-report/phase1-review-receipt.j
 import codexDecisionFixture from "../test-fixtures/gate-report/phase1-codex-decision.json";
 import codexConformanceFixture from "../test-fixtures/gate-report/phase1-codex-conformance.json";
 
-import { fullBundle, fixtureInstallRun, genuinePair, FIXTURE_RUNNER, probeGood, substituteCrossRunBody, substituteSentinel } from "./_phase1-evidence.ts";
+import { fullBundle, fixtureInstallRun, genuinePair, FIXTURE_RUNNER, probeGood, substituteCrossRunBody, substituteSentinel, weakerModelObservation } from "./_phase1-evidence.ts";
 
 type Report = Record<string, any>;
 const clone = <T>(value: T): T => structuredClone(value);
@@ -527,6 +527,34 @@ describe("copied controls: a launch binding ties every control to the concrete s
 });
 
 describe("an exercised GATE-2 route needs an observed boundary, the production bootstrap and its launch binding", () => {
+  test("a weaker observation is untested and requires its instrument's controls to bind the launch", () => {
+    const honest = genuinePair("claude-cli", "stream", "claude", probe => { weakerModelObservation(probe); });
+    expect(validate("probe-report", honest.probe).ok).toBe(true);
+    expect(gate2ExercisedError(honest.probe, honest.record as never, digest => honest.issuances.get(digest))).toBeUndefined();
+    const absent = genuinePair("claude-cli", "stream", "claude");
+    if (honest.probe.outcome !== "exercised" || absent.probe.outcome !== "exercised") throw new Error("Expected exercised fixtures");
+    expect(absent.probe.dimensions.model).not.toHaveProperty("observedBy");
+    expect(honest.probe.dimensions.model).toMatchObject({ state: "untested", observedBy: { instrument: "model-wire" } });
+    const edits: Array<(probe: Report, receipt: Report) => void> = [
+      (_probe, receipt) => { receipt.challenge = "different-attempt"; },
+      (_probe, receipt) => { receipt.configurationDigest = evidenceDigest("different-configuration"); },
+      (_probe, receipt) => { receipt.workerIdentity = "unrelated-worker"; },
+      (probe) => { probe.dimensions.model.observedBy.controls = ["missing-receipt"]; },
+      (probe) => { delete probe.launch; },
+    ];
+    for (const edit of edits) {
+      const changed = genuinePair("claude-cli", "stream", "claude", probe => edit(probe, weakerModelObservation(probe)));
+      expect(formatErrors(validate("probe-report", changed.probe).errors)).toContain("weaker observation for model");
+      expect(gate2ExercisedError(changed.probe, changed.record as never, digest => changed.issuances.get(digest))).toContain("weaker observation for model");
+    }
+    for (const observedBy of [{ instrument: "model-wire", controls: [] }, { instrument: " ", controls: ["weaker-model-observation"] }]) {
+      const malformed = genuinePair("claude-cli", "stream", "claude", probe => {
+        weakerModelObservation(probe);
+        probe.dimensions.model.observedBy = observedBy;
+      });
+      expect(validate("probe-report", malformed.probe).ok).toBe(false);
+    }
+  });
   test.each(["surplus", "repeated"])("RB-M01 refuses a %s passing model action under a distinct receipt id", (kind) => {
     const issue = (probe: Report, record: Report, extra: boolean) => {
       const value = probe.subject.model;

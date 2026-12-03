@@ -241,6 +241,7 @@ export type {
   LaunchIssuanceRecord,
   IssuedCreationToken,
   WindowsCreationTokenFacts,
+  WindowsInspectedCreationTokenFacts,
   OsControlWorkerBinding,
   CrossRunIssuance,
   ControlObservation,

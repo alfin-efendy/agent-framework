@@ -137,6 +137,20 @@ export function genuinePair(
   return { probe: probe as ProbeReport, record, issuances };
 }
 
+/** A control ran and returned a weaker observation, with no advertised capability value. */
+export function weakerModelObservation(probe: Report): Report {
+  const actor = probe.bootstrap.workers[0];
+  const receipt = {
+    id: "weaker-model-observation", action: "model-request-recorded", workerIdentity: actor.workerIdentity,
+    grantDigest: actor.grantDigest, target: probe.subject.model, outcome: "pass",
+    configurationDigest: probe.launch.configurationDigest, challenge: probe.launch.attemptChallenge,
+  };
+  probe.receipts.push(receipt);
+  probe.dimensions.model = { state: "untested", failureOutcome: "The provider reported no model identity.",
+    observedBy: { instrument: "model-wire", controls: [receipt.id] } };
+  return receipt;
+}
+
 export function unavailablePair(row: Report, revision = "r1") {
   const ids = row.prerequisites;
   const payload = { probeId: row.probeId, revision, subject: row.subject, outcome: "unavailable" as const,

@@ -26,6 +26,7 @@ export type {
   BrokeredToolDescriptor,
   BrokeredMount,
   BrokerAuthority,
+  BrokerAttemptCredential, BrokerRefusalLedger, BrokerRefusalObserver,
 } from "./broker.ts";
 
 // The journal-writer/reader seam.
@@ -76,15 +77,17 @@ export {
 } from "./model-family.ts";
 // The attempt-bound probe handoff (production side → exercising side).
 export { bindProbeAttemptDispatch, probeHandoffDigest, launcherIssuedSpawn, isVerifiedProbeAttempt, verifyProbeAttempt, probeLaunchBindingOf, probeWorkerPair } from "./probe-handoff.ts";
+export { confirmProbeDispatch, verifiesProbeConfirmation } from "./probe-handoff.ts";
 // The launcher-owned issuance check (the real launcher's records; finalize reads the durable ones).
 export { awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations,
   controlObservationOfHarnessTurn, createTrustedRegistryRoot, launcherIssuanceOf, probeRunController, readLauncherControlObservation, readLauncherIssuance } from "../boundary/os-launcher.ts";
 export type { LauncherCrossRunControlEntry as CrossRunControlEntry } from "../boundary/os-launcher.ts";
 export type { CreationTokenHookReport, InspectCreationToken, LauncherIssuance, GitAdminTrustedObservation, GitAdminTrialObservation, TrustedHarnessTurnExercise, VerifiedHarnessTurnBootstrap } from "../boundary/os-launcher.ts";
+export type { UnopenedRelease, WorkerJobObserver, WorkerJobProcess, WorkerJobProcesses } from "../boundary/os-launcher.ts";
 export type { CrossRunTrustedObservation } from "../boundary/bootstrap-probe.ts";
 export type {
   ProbeAttemptRequest, ProbeAttemptWorker, ProbeAttemptLifecycle, ProbeAttempt, ProbeAttemptOutcome, ProbeSessionFactory,
-  ProbeHandoffVerdict, IssuanceView, IssuanceOf,
+  ProbeHandoffVerdict, IssuanceView, IssuanceOf, ProbeConfirmation,
 } from "./probe-handoff.ts";
 
 // GATE-2 route enumeration: the builder from the shipped `AcpRoute` table shape.
@@ -140,5 +143,5 @@ export type {
   RunRegistryWriter,
 } from "./run-registry.ts";
 
-export { WorkerBroker } from "./broker.ts";
+export { BrokerAttemptCredentials, WorkerBroker } from "./broker.ts";
 export { JournalAdmissionStore, SharedAdmissionAuthority, replayBudgetObservations } from "./budget-authority.ts";

@@ -94,6 +94,18 @@ reason: string
 export type Unobserved = ({
 state: "untested"
 failureOutcome: string
+/**
+ * An instrument recorded a weaker observation. Omit this field when the instrument did not observe the dimension.
+ */
+observedBy?: {
+instrument: string
+/**
+ * IDs of executed control receipts bound to this route's launch.
+ *
+ * @minItems 1
+ */
+controls: [string, ...(string)[]]
+}
 } | {
 state: ("auth-required" | "unsupported")
 failureOutcome: string

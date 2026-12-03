@@ -1468,9 +1468,12 @@ export interface WindowsCreationTokenFacts {
   /** The raw privilege LUID and its attributes, including privileges which are disabled. */
   readonly privileges: readonly { readonly luid: string; readonly attributes: number }[];
   readonly integritySid: string;
-  /** SECURITY_LOGON_TYPE when the native token source supplies it. */
-  readonly logonType?: number;
+  /** SECURITY_LOGON_TYPE. Omission is readable for historical records, but cannot satisfy the policy. */
+  readonly logonType?: number | undefined;
 }
+
+/** Native observations supplied for a new Windows launch must identify the logon type. */
+export type WindowsInspectedCreationTokenFacts = WindowsCreationTokenFacts & { readonly logonType: number };
 
 export type IssuedCreationToken =
   | { readonly source: "native"; readonly facts: WindowsCreationTokenFacts; readonly policy?: "accepted" }
@@ -1497,6 +1500,7 @@ export const WINDOWS_WORKER_FORBIDDEN_PRIVILEGES = Object.freeze({
   8: ["SeSecurityPrivilege", "can manage security auditing and read security descriptors' audit controls"],
   9: ["SeTakeOwnershipPrivilege", "can take ownership despite the access rules"],
   10: ["SeLoadDriverPrivilege", "can load kernel drivers"],
+  16: ["SeCreatePermanentPrivilege", "can create permanent kernel objects"],
   17: ["SeBackupPrivilege", "can bypass read permissions"],
   18: ["SeRestorePrivilege", "can bypass write permissions"],
   20: ["SeDebugPrivilege", "can access other processes despite their permissions"],
@@ -1504,41 +1508,39 @@ export const WINDOWS_WORKER_FORBIDDEN_PRIVILEGES = Object.freeze({
   27: ["SeEnableDelegationPrivilege", "can mark accounts for delegation"],
   28: ["SeManageVolumePrivilege", "can perform privileged volume operations"],
   29: ["SeImpersonatePrivilege", "can impersonate another principal"],
+  30: ["SeCreateGlobalPrivilege", "can create objects in the global namespace"],
   31: ["SeTrustedCredManAccessPrivilege", "can access the credential store as a trusted caller"],
   32: ["SeRelabelPrivilege", "can alter mandatory integrity labels"],
   35: ["SeCreateSymbolicLinkPrivilege", "can create filesystem redirects"],
   36: ["SeDelegateSessionUserImpersonatePrivilege", "can impersonate another user in the same session"],
 } as const);
 
-const forbiddenWorkerGroups = new Map<string, string>([
-  ["S-1-5-18", "System"], ["S-1-5-19", "Local Service"], ["S-1-5-20", "Network Service"],
-  ["S-1-5-32-544", "Administrators"], ["S-1-5-32-547", "Power Users"],
-  ["S-1-5-32-548", "Account Operators"], ["S-1-5-32-549", "Server Operators"],
-  ["S-1-5-32-550", "Print Operators"], ["S-1-5-32-551", "Backup Operators"],
-  ["S-1-5-32-552", "Replicator"], ["S-1-5-32-556", "Network Configuration Operators"],
-  ["S-1-5-32-569", "Cryptographic Operators"], ["S-1-5-32-578", "Hyper-V Administrators"],
-  ["S-1-5-32-582", "Storage Replica Administrators"], ["S-1-5-32-583", "Device Owners"],
-]);
-const forbiddenDomainGroupRids = new Map([
-  ["512", "Domain Admins"], ["518", "Schema Admins"], ["519", "Enterprise Admins"],
-  ["520", "Group Policy Creator Owners"], ["526", "Key Admins"], ["527", "Enterprise Key Admins"],
-]);
-// TokenGroups also exposes the logon category on ordinary batch worker tokens.
-const nonBatchLogonGroups = new Map([
-  ["S-1-5-2", "Network"], ["S-1-5-4", "Interactive"], ["S-1-5-6", "Service"],
-  ["S-1-5-7", "Anonymous"], ["S-1-5-14", "Remote Interactive"],
+// The provisioned worker is a standard local account with Users membership and batch logon rights.
+// Provisioning declares no additional worker group memberships. The same allow-list applies when
+// independently replaying an issuance, so an issuance cannot add trusted groups to its own policy.
+const batchWorkerGroups = new Map([
+  ["S-1-1-0", "Everyone identifies ordinary local users"],
+  ["S-1-2-0", "Local identifies the local logon"],
+  ["S-1-5-3", "Batch identifies the required logon type"],
+  ["S-1-5-11", "Authenticated Users identifies a successful authenticated logon"],
+  ["S-1-5-15", "This Organization identifies an account of the local authority"],
+  ["S-1-5-64-10", "NTLM Authentication identifies the local authentication package"],
+  ["S-1-5-113", "Local Account identifies an account from the local machine"],
+  ["S-1-5-32-545", "Users is the provisioned standard local membership"],
 ]);
 
 /** Re-evaluate the token facts at each trust boundary. An issuance's verdict is not proof by itself. */
 export function windowsWorkerTokenPolicyError(facts: WindowsCreationTokenFacts, principal: string): string | undefined {
   if (facts.accountSid !== principal.toUpperCase()) return "account differs from the issued worker";
+  const integrity = Number(facts.integritySid.slice("S-1-16-".length));
+  if (integrity > 8192 /* SECURITY_MANDATORY_MEDIUM_RID */) {
+    return "integrity " + facts.integritySid + " exceeds medium";
+  }
   for (const group of facts.groups) {
-    if ((group.attributes & 4 /* SE_GROUP_ENABLED */) === 0) continue;
-    const domainRid = /^S-1-5-21-(?:\d+-){3}(\d+)$/.exec(group.sid)?.[1];
-    const forbidden = forbiddenWorkerGroups.get(group.sid) ?? (domainRid && forbiddenDomainGroupRids.get(domainRid));
-    if (forbidden) return "enabled " + forbidden + " group (" + group.sid + ")";
-    const logon = nonBatchLogonGroups.get(group.sid);
-    if (logon) return "enabled " + logon + " logon group (" + group.sid + ") on a batch worker token";
+    if ((group.attributes & 0x10 /* SE_GROUP_USE_FOR_DENY_ONLY */) !== 0 ||
+        group.sid === facts.accountSid || group.sid === facts.integritySid || batchWorkerGroups.has(group.sid) ||
+        ((group.attributes >>> 30) === 3 /* SE_GROUP_LOGON_ID */ && /^S-1-5-5-\d+-\d+$/.test(group.sid))) continue;
+    return "group " + group.sid + " is present outside the batch worker allow-list";
   }
   for (const privilege of facts.privileges) {
     const luid = BigInt("0x" + privilege.luid);
@@ -1546,10 +1548,8 @@ export function windowsWorkerTokenPolicyError(facts: WindowsCreationTokenFacts, 
     const forbidden = WINDOWS_WORKER_FORBIDDEN_PRIVILEGES[Number(luid) as keyof typeof WINDOWS_WORKER_FORBIDDEN_PRIVILEGES];
     if (forbidden) return forbidden[0] + " is present and " + forbidden[1];
   }
-  if (Number(facts.integritySid.slice("S-1-16-".length)) > 8192 /* SECURITY_MANDATORY_MEDIUM_RID */) {
-    return "integrity " + facts.integritySid + " exceeds medium";
-  }
-  if (facts.logonType !== undefined && facts.logonType !== 4 /* Batch */) {
+  if (facts.logonType === undefined) return "logon type is missing";
+  if (facts.logonType !== 4 /* Batch */) {
     return "logon type " + facts.logonType + " is not Batch";
   }
 }

@@ -46,6 +46,7 @@ import {
   bindProbeAttemptDispatch,
   isVerifiedProbeAttempt,
   probeHandoffDigest,
+  BrokerAttemptCredentials, WorkerBroker, type BrokerRefusalObserver,
   type ProbeAttempt,
   type ProbeAttemptRequest,
   type IssuanceOf,
@@ -112,6 +113,45 @@ registryTest.each(["missing root", "creator-made root", "missing scope"] as cons
 import type { JournalRecord } from "@afw/schemas";
 
 describe("Round-B contract addendum", () => {
+  test("worker broker records a superseded attempt refusal once without exposing credentials or the ledger", async () => {
+    const owner = { workerId: "worker", runId: "run", stepId: "step", attemptId: "old", grant: workspaceWriteGrant() };
+    const credentials = new BrokerAttemptCredentials(owner.workerId);
+    const old = credentials.issue(owner);
+    expect(credentials.superseded(owner)).toBeUndefined();
+    const liveOwner = { ...owner, attemptId: "current" };
+    const live = credentials.issue(liveOwner);
+    expect(credentials.superseded(owner)).toBe(old);
+    expect(credentials.superseded(liveOwner)).toBeUndefined();
+    expect(credentials.superseded({ ...owner, stepId: "other-step" })).toBeUndefined();
+    expect(() => credentials.issue(owner)).toThrow("already held a credential");
+    expect(credentials.resolve({ ...old })).toBeUndefined();
+
+    let observer!: BrokerRefusalObserver;
+    const broker = new WorkerBroker("fixture", liveOwner, ["agent"], credential => credentials.resolve(credential as typeof live),
+      reader => { observer = reader; });
+    const transport = broker as import("../src/contracts/broker.ts").McpBrokerTransport;
+    expect("superseded" in transport).toBe(false);
+    expect("read" in transport).toBe(false);
+    expect(observer.workerId).toBe(owner.workerId);
+    expect(observer.attempt).toEqual({ runId: owner.runId, stepId: owner.stepId, attemptId: liveOwner.attemptId });
+    await transport.mount({ name: "control", scope: liveOwner, kind: "agent", inputSchema: {}, invoke: () => "admitted" });
+    await expect(broker.invoke(live, "control", null)).resolves.toBe("admitted");
+    await expect(broker.invoke(old, "control", null)).rejects.toThrow("Broker invocation denied");
+    await expect(broker.invoke(live, "unmounted", null)).rejects.toThrow("Broker invocation denied");
+    const foreign = new BrokerAttemptCredentials("foreign");
+    const foreignCredential = foreign.issue({ ...owner, workerId: "foreign" });
+    let foreignObserver!: BrokerRefusalObserver;
+    const foreignTrial = new WorkerBroker("fixture", liveOwner, [], () => foreign.resolve(foreignCredential),
+      reader => { foreignObserver = reader; });
+    await expect(foreignTrial.invoke(foreignCredential, "control", null)).rejects.toThrow("Broker invocation denied");
+    expect(foreignObserver.read("control")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 1 });
+    expect(observer.read("control")).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 0 });
+    expect(observer.read("unmounted")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
+
+    const oldEndpoint = new WorkerBroker("old-fixture", owner, [], credential => credentials.resolve(credential as typeof old));
+    expect(() => oldEndpoint.list(old)).toThrow("Broker invocation denied");
+  });
+
   test("FIX8-1 the live run-open preserves enforcement minima without widening Phase-0 grants", () => {
     const grant = workspaceWriteGrant();
     const row = { kind: "run-open", runId: "run", script: { id: "script", hash: "hash" }, args: null,

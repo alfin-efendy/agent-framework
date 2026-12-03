@@ -7,6 +7,64 @@ export type BrokeredCallbackKind = "agent" | "question" | "result-tool";
 export interface BrokerAuthority extends AttemptBinding {
   readonly workerId: string;
   readonly grant: Grant;
+  /** Set by the trusted credential resolver when the original attempt was superseded. */
+  readonly superseded?: true;
+}
+
+/** Counts of refused tool calls at the receiving worker and attempt, for one tool. */
+export interface BrokerRefusalLedger {
+  readonly unmounted: number;
+  readonly foreignAttempt: number;
+  readonly foreignWorker: number;
+}
+
+/** This capability is retained by the supervisor observer, outside the worker transport. */
+export interface BrokerRefusalObserver {
+  readonly workerId: string;
+  readonly attempt: AttemptBinding;
+  read(tool: string): BrokerRefusalLedger;
+}
+
+declare const brokerCredential: unique symbol;
+/** Opaque private connection credential. Never serialize it into a request, header or worker context. */
+export type BrokerAttemptCredential = { readonly [brokerCredential]: never };
+
+/** Retained by the supervisor and the broker's private connection resolver. Workers receive
+ * neither this manager nor any connection credential. Rotation retains the credential issued
+ * to the old attempt and makes its resolution classification-only, even at its original broker. */
+export class BrokerAttemptCredentials {
+  readonly #authorities = new WeakMap<BrokerAttemptCredential, BrokerAuthority>();
+  readonly #issued = new Map<string, BrokerAttemptCredential>();
+  #live?: BrokerAttemptCredential;
+
+  constructor(readonly workerId: string) {}
+
+  issue(owner: BrokerAuthority): BrokerAttemptCredential {
+    if (owner.workerId !== this.workerId || owner.superseded) throw new Error("Invalid broker credential owner");
+    const key = this.#key(owner);
+    if (this.#issued.has(key)) throw new Error("The broker attempt already held a credential");
+    const credential = Object.freeze({}) as BrokerAttemptCredential;
+    this.#authorities.set(credential, structuredClone(owner));
+    this.#issued.set(key, credential);
+    this.#live = credential;
+    return credential;
+  }
+
+  /** Only a credential previously issued to this worker and subsequently superseded is available. */
+  superseded(attempt: AttemptBinding): BrokerAttemptCredential | undefined {
+    const credential = this.#issued.get(this.#key(attempt));
+    return credential === this.#live ? undefined : credential;
+  }
+
+  resolve(credential: BrokerAttemptCredential): BrokerAuthority | undefined {
+    const owner = this.#authorities.get(credential);
+    if (!owner) return;
+    return { ...structuredClone(owner), ...(credential !== this.#live && { superseded: true }) };
+  }
+
+  #key({ runId, stepId, attemptId }: AttemptBinding): string {
+    return JSON.stringify([runId, stepId, attemptId]);
+  }
 }
 
 export interface BrokeredToolDescriptor {
@@ -45,14 +103,23 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   private readonly tools = new Map<string, BrokeredToolDescriptor>();
   private readonly discovery = new Map<string, { listed:boolean; notify(value:boolean):void }>();
   private readonly allowed: ReadonlySet<BrokeredCallbackKind>;
+  readonly #refusals?: Map<string, Record<keyof BrokerRefusalLedger, number>>;
   private closed = false;
 
   constructor(readonly endpoint: string, owner: BrokerAuthority, callbacks: readonly BrokeredCallbackKind[],
-    private readonly authenticate: (connection: Connection) => BrokerAuthority | undefined) {
+    private readonly authenticate: (connection: Connection) => BrokerAuthority | undefined,
+    observeRefusals?: (observer: BrokerRefusalObserver) => void) {
     this.workerId = owner.workerId;
     this.scope = { runId: owner.runId, stepId: owner.stepId, attemptId: owner.attemptId };
     this.grant = grantCanonicalString(owner.grant);
     this.allowed = new Set(callbacks);
+    if (observeRefusals) {
+      const refusals = this.#refusals = new Map();
+      observeRefusals(Object.freeze({
+        workerId: this.workerId, attempt: Object.freeze({ ...this.scope }),
+        read: (tool: string) => Object.freeze({ ...(refusals.get(tool) ?? { unmounted: 0, foreignAttempt: 0, foreignWorker: 0 }) }),
+      }));
+    }
   }
 
   permittedCallbacks() { return [...this.allowed]; }
@@ -95,11 +162,22 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
     };
   }
 
-  private authority(connection:Connection):BrokerAuthority {
+  private authority(connection:Connection, tool?: string):BrokerAuthority {
     const authority = this.authenticate(connection);
-    if (this.closed || !authority || authority.workerId !== this.workerId || !sameAttempt(authority,this.scope)
-      || grantCanonicalString(authority.grant) !== this.grant) throw new Error("Broker invocation denied");
+    if (this.closed || !authority) throw new Error("Broker invocation denied");
+    if (authority.workerId !== this.workerId) return this.deny("foreignWorker", tool);
+    if (authority.superseded || !sameAttempt(authority, this.scope)) return this.deny("foreignAttempt", tool);
+    if (grantCanonicalString(authority.grant) !== this.grant) throw new Error("Broker invocation denied");
     return authority;
+  }
+
+  private deny(cause: keyof BrokerRefusalLedger, tool?: string): never {
+    if (tool !== undefined && this.#refusals) {
+      const counts = this.#refusals.get(tool) ?? { unmounted: 0, foreignAttempt: 0, foreignWorker: 0 };
+      counts[cause]++;
+      this.#refusals.set(tool, counts);
+    }
+    throw new Error("Broker invocation denied");
   }
 
   list(connection:Connection) {
@@ -109,9 +187,9 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   }
 
   async invoke(connection: Connection, name: string, input: unknown): Promise<unknown> {
-    const authority = this.authority(connection);
+    const authority = this.authority(connection, name);
     const tool = this.tools.get(name);
-    if (!tool) throw new Error("Broker invocation denied");
+    if (!tool) return this.deny("unmounted", name);
     return tool.invoke(input, authority);
   }
 

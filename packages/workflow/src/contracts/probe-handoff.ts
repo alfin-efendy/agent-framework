@@ -18,7 +18,7 @@
 
 import { canonicalJson, evidenceDigest, isProvisioningItemId, launchChallengeOf, probeConfigurationDigestOf } from "@afw/schemas";
 import type { Phase1DriverId, ProbeLaunchBinding, ProbeSubject, ProvisioningItemId } from "@afw/schemas";
-import type { AgentDriver, DispatchRequest, DriverContext } from "../drivers/types.ts";
+import type { AgentDriver, DispatchRequest, DriverContext, OutputSource } from "../drivers/types.ts";
 import {
   establishedWorkerFor, launcherIssuanceOf, type EffectiveLaunchDescriptor, type EstablishedConfinement, type LauncherIssuance,
 } from "../boundary/os-launcher.ts";
@@ -277,6 +277,60 @@ export function isVerifiedProbeAttempt(attempt: ProbeAttempt): boolean {
   return !!verified && attempt.lifecycle.state() === "established" &&
     !dispatchBindingError(attempt, verified.views) &&
     attempt.handoffDigest === verified.digest && probeHandoffDigest(attempt, verified.issuanceOf) === verified.digest;
+}
+
+/** A process-local capability bound to the launcher's live issuance of this probe dispatch. */
+export interface ProbeConfirmation {
+  readonly attemptChallenge: string;
+  readonly probeId: string;
+  readonly issuanceDigest: string;
+  /** The structural rung chosen for this probe launch. Use only after verification. */
+  readonly outputSource: OutputSource;
+}
+
+const probeConfirmations = new WeakMap<ProbeConfirmation, {
+  readonly attempt: ProbeAttempt;
+  readonly confinement: EstablishedConfinement;
+  readonly settings: string;
+}>();
+
+function dispatchSettingDigest(request: DispatchRequest): string {
+  return evidenceDigest([request.model, request.effort, request.schema ?? null, request.options, request.outputCap ?? null]);
+}
+
+/** Called by the supervisor probe dispatcher after establishing the exact intended worker.
+ * The worker may be a fresh launch for a dimension of this already verified probe. */
+export function confirmProbeDispatch(attempt: ProbeAttempt, confinement: EstablishedConfinement,
+  request: DispatchRequest): ProbeConfirmation {
+  const live = launcherIssuanceOf(confinement);
+  const { subject, challenge, probeId } = attempt.request;
+  if (!isVerifiedProbeAttempt(attempt) || verifiedAttempts.get(attempt)?.issuanceOf !== launcherIssuanceOf ||
+      !live || live.issuance.attemptChallenge !== challenge ||
+      live.issuance.route !== subject.mode || live.issuance.launcherRevision !== attempt.launcher.revision ||
+      request.confinement !== confinement.spawn || request.model !== subject.model ||
+      !establishedWorkerFor(request, subject.mode)) {
+    throw new Error("The dispatch is not bound to the live probe attempt and route");
+  }
+  const confirmation = Object.freeze({ attemptChallenge: challenge, probeId, issuanceDigest: live.issuanceDigest,
+    outputSource: confinement.spawn.outputSource });
+  probeConfirmations.set(confirmation, { attempt, confinement, settings: dispatchSettingDigest(request) });
+  return confirmation;
+}
+
+/** A serialized or self-asserted confirmation carries no authority, even with a copied digest. */
+export function verifiesProbeConfirmation(driver: Pick<AgentDriver, "id" | "version">, mode: string,
+  request: DispatchRequest, context?: DriverContext): boolean {
+  const confirmation = context?.probeConfirmation;
+  const binding = confirmation && probeConfirmations.get(confirmation);
+  if (!binding || !context || !isVerifiedProbeAttempt(binding.attempt) || request.confinement !== binding.confinement.spawn ||
+      !establishedWorkerFor(request, mode) || binding.settings !== dispatchSettingDigest(request)) return false;
+  const { request: probe } = binding.attempt;
+  return launcherIssuanceOf(binding.confinement)?.issuanceDigest === confirmation.issuanceDigest &&
+    probe.challenge === confirmation.attemptChallenge && probe.probeId === confirmation.probeId && probe.revision === context.probeRevision &&
+    canonicalJson(probe.subject) === canonicalJson({
+      driver: driver.id, adapterVersion: driver.version, mode, model: context.model,
+      hostOS: context.hostOS, policy: context.policy, harness: context.harness, harnessVersion: context.harnessVersion,
+    });
 }
 
 /** The verdict on a handoff. */
