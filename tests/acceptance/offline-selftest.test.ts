@@ -28,17 +28,17 @@ import {
   type GateModule,
 } from "./lib/types.ts";
 import {
-  OS_CONTROL_RELEASE_RETRY_MS, PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, releaseOsControlWorker, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
+  NOT_YET_LIVE, OS_CONTROL_RELEASE_RETRY_MS, PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, releaseOsControlWorker, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
   isTrustedComposition, opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstrumentSources, type Phase1Composition,
 } from "./lib/phase1-wiring.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
 import {
-  AdmissionOwner, HostIntegrationRegistry, SEAM_OWNERS, createProbeSessionFactory, isInstrumentSourceUnavailable,
+  AdmissionOwner, HostIntegrationRegistry, SEAM_OWNERS, brokerObserverBelongsTo, createProbeSessionFactory, isInstrumentSourceUnavailable,
   listDriverRoutes, probeBrokerRefusals, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers, type ProbeAttempt,
 } from "@afw/workflow";
 import { OsBoundaryLauncher } from "../../packages/workflow/src/boundary/os-launcher.ts";
 import { osExecutorProbe } from "../../packages/workflow/src/boundary/windows/index.ts";
-import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, contractLedgerBrokerEndpoint } from "../../packages/workflow/test/_confined-doubles.ts";
+import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, silentBrokerEndpoint } from "../../packages/workflow/test/_confined-doubles.ts";
 import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
@@ -324,12 +324,70 @@ describe("the production instrument set and detectors (no work root needed)", ()
     expect(held).toMatchObject({ outcome: "held" });
     expect((held as { reason: string }).reason).toContain("native-cleanup-pending");
     expect(stuck.calls()).toBeGreaterThan(1);
-    // Unknown is never released; a started child without its issued fence witness stays held.
+    // Unknown is never released.
     expect(await releaseOsControlWorker(scripted({ state: "unknown" }).launcher, party)).toMatchObject({ outcome: "held" });
-    expect(await releaseOsControlWorker(scripted({ state: "started" }).launcher, party)).toMatchObject({ outcome: "held" });
     // A launcher that throws is a held lease, never a release.
     const throwing = { releaseUnopened: async () => { throw new Error("Windows error 5"); } } as never;
     expect(await releaseOsControlWorker(throwing, party)).toMatchObject({ outcome: "held" });
+  });
+
+  // XC24-F7: one overall deadline covers the release, its retries and the fence wait; a null or
+  // malformed result is held with a named reason instead of throwing; a started worker returns
+  // its lease only on the contract's typed fence result reading `fenced`.
+  test("a release or fence that never settles, a null or malformed result, and a pending fence all leave the lease held", async () => {
+    const party = { runId: "os-control-selftest", confinement: { spawn: { assignment: {}, checkout: "x", grantCanonical: "{}" } } } as never;
+    const budget = 4 * OS_CONTROL_RELEASE_RETRY_MS;
+    const releasing = (result: unknown) => ({ releaseUnopened: async () => result }) as never;
+    const reasonOf = (release: unknown) => (release as { reason?: string }).reason ?? "";
+    // A null or malformed release result: held, named, never thrown.
+    const nullResult = await releaseOsControlWorker(releasing(null), party, budget);
+    expect(nullResult).toMatchObject({ outcome: "held" });
+    expect(reasonOf(nullResult)).toContain("no recognisable release result (null)");
+    expect(reasonOf(await releaseOsControlWorker(releasing({ status: "released" }), party, budget))).toContain("no recognisable release result");
+    // A release that never settles: held at the deadline (never a hang).
+    const started = Date.now();
+    const hanging = await releaseOsControlWorker({ releaseUnopened: () => new Promise(() => undefined) } as never, party, budget);
+    expect(hanging).toMatchObject({ outcome: "held" });
+    expect(reasonOf(hanging)).toContain("did not settle within");
+    expect(Date.now() - started).toBeLessThan(budget + 2_000);
+    // A started worker: fenced only on the typed fence result reading `fenced`.
+    const fenced = async () => ({ state: "fenced", witness: { bindingDigest: "sha-256:" + "0".repeat(64) } });
+    expect(await releaseOsControlWorker(releasing({ state: "started" }), party, budget, fenced as never)).toEqual({ outcome: "fenced" });
+    // A pending fence (the creator's release timed out) is retried, never fenced, and held at the deadline.
+    let observations = 0;
+    const pendingFence = async () => { observations++; return { state: "pending", reason: "creator-release-timeout" }; };
+    const timedOut = await releaseOsControlWorker(releasing({ state: "started" }), party, budget, pendingFence as never);
+    expect(timedOut).toMatchObject({ outcome: "held" });
+    expect(reasonOf(timedOut)).toContain("creator-release-timeout");
+    expect(observations).toBeGreaterThan(1);
+    // A pending fence that later reads fenced returns the lease.
+    let reads = 0;
+    const laterFenced = async () => (++reads < 2 ? { state: "pending", reason: "creator-release-timeout" }
+      : { state: "fenced", witness: { bindingDigest: "sha-256:" + "0".repeat(64) } });
+    expect(await releaseOsControlWorker(releasing({ state: "started" }), party, budget, laterFenced as never)).toEqual({ outcome: "fenced" });
+    // A fence that never settles, a null fence result and a fenced result without its witness: held.
+    expect(reasonOf(await releaseOsControlWorker(releasing({ state: "started" }), party, budget, (() => new Promise(() => undefined)) as never)))
+      .toContain("did not settle within");
+    expect(reasonOf(await releaseOsControlWorker(releasing({ state: "started" }), party, budget, (async () => null) as never)))
+      .toContain("no recognisable result");
+    expect(reasonOf(await releaseOsControlWorker(releasing({ state: "started" }), party, budget, (async () => ({ state: "fenced" })) as never)))
+      .toContain("no recognisable result");
+    // The stock fence reader on a worker it never issued is pending (fence-unavailable): held.
+    expect(reasonOf(await releaseOsControlWorker(releasing({ state: "started" }), party, budget))).toContain("fence-unavailable");
+  });
+
+  // XC24-F6: the runbook's "not yet live" block is exactly the exported list, entry for entry.
+  test("the runbook's not-yet-live list is exactly NOT_YET_LIVE", async () => {
+    const { readFileSync } = await import("node:fs");
+    const text = readFileSync(path.join(resolvedRepoRoot(), "docs", "phase-1-gate-runbook.md"), "utf8");
+    const block = /<!-- not-yet-live:begin -->\n([\s\S]*?)\n\s*<!-- not-yet-live:end -->/.exec(text);
+    expect(block).not.toBeNull();
+    const entries = block![1]!.split(/\n\s*- /).map((entry) => entry.replace(/^\s*- /, "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    expect(entries).toEqual(NOT_YET_LIVE.map((entry) => `**${entry.capability}** (${entry.owner}): live when ${entry.liveWhen}.`));
+    expect(NOT_YET_LIVE.length).toBeGreaterThan(0);
+    for (const entry of NOT_YET_LIVE) expect(Object.isFrozen(entry)).toBe(true);
+    // What became live is no longer listed.
+    expect(NOT_YET_LIVE.some((entry) => /refusal ledger|process (tree|listing)/i.test(entry.capability))).toBe(false);
   });
 
   test("free-model reachability is a live catalog check that is false without the harness (nothing spawned)", () => {
@@ -427,8 +485,10 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   // probe session factory opened (here over W6-WIRE-C's confined launcher fixture with the real
   // factory and an admission owner, since this runner cannot establish through the real
   // backends), by object identity: a clone or spread of that attempt and the closed attempt get
-  // nothing. On Windows the OS executor probe over the composition's OWN launcher refuses an attempt
-  // another launcher instance established (round 24 binds durable reads to the issuing launcher).
+  // nothing. The refusal ledger is LIVE with the stock probe broker endpoint (it forwards the
+  // contract's observer); W6-WIRE-C's silent endpoint keeps the fail-closed path. The OS
+  // executor probe consults the composition's OWN launcher and refuses an attempt another
+  // launcher instance issued.
   test.if(ready)("its wired seams answer for the attempt a probe session factory opened, never for a clone or a closed attempt", async () => {
     const composition = compose();
     const sources = composition.instrumentSources;
@@ -442,15 +502,16 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     const driver = new ConfinedRecordingDriver(fixture.launcher, { "say ok": { value: "ok" } }, { id: "opencode" });
     const subject: ProbeSubject = { driver: "opencode", harness: "opencode", mode: OFFLINE_ROUTE, adapterVersion: "1.0.0", model: "m",
       harnessVersion: "v", hostOS: "windows", policy: "probe-default" };
-    const open = async (brokerEndpoint?: typeof contractLedgerBrokerEndpoint): Promise<ProbeAttempt> => {
+    const open = async (brokerEndpoint?: typeof silentBrokerEndpoint): Promise<{ readonly attempt: ProbeAttempt; readonly challenge: string }> => {
       const nonce = `nonce-w67int-seams-${randomUUID()}`;
+      const challenge = launchChallengeOf("rev", subject, nonce);
       const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
         workRoot: mkdtempSync(path.join(scratch, "w67int-seams-")), hostOS: process.platform === "win32" ? "windows" : "linux",
         admission: new AdmissionOwner(), ...(brokerEndpoint ? { brokerEndpoint } : {}) });
       const outcome = await factory.openProbeAttempt({ probeId: `gate-2/opencode/${OFFLINE_ROUTE}`, driverId: "opencode", route: OFFLINE_ROUTE,
-        subject, revision: "rev", nonce, challenge: launchChallengeOf("rev", subject, nonce), controls: ["executorWrite"] });
+        subject, revision: "rev", nonce, challenge, controls: ["executorWrite"] });
       if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
-      return outcome.attempt;
+      return { attempt: outcome.attempt, challenge };
     };
     // Close an attempt (each worker opened once, so the launcher witnesses its job's end).
     const close = async (attempt: ProbeAttempt) => {
@@ -464,43 +525,62 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
       }
       expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
     };
+    // The probe session the GATE-2 engine hands the exercisers: the attempt's own challenge.
+    const actor = (name: string) => ({ workerIdentity: name, grantDigest: "sha-256:" + "0".repeat(64) });
+    const sessionOf = (attempt: ProbeAttempt, challenge: string) => ({
+      attempt, workers: attempt.workers, observer: actor("observer"), liveSpend: true, driverId: "opencode", route: OFFLINE_ROUTE,
+      receiptId: (action: string) => "selftest/" + action, challenge, configurationDigest: "sha-256:" + "1".repeat(64),
+      subject: { driver: "opencode", mode: OFFLINE_ROUTE, model: "m", harness: "opencode" },
+    }) as never;
 
     // ---- The stock composition: the probe session's default broker endpoint ----
-    const attempt = await open();
+    const { attempt, challenge } = await open();
     const clone = { ...attempt } as ProbeAttempt;
     // The original attempt: every attempt-keyed seam returns the production object.
     expect(sources.dispatcher!(attempt)).toBeDefined();
     expect(sources.processObserver!(attempt)).toBeDefined();
     expect(sources.workerBrokers!(attempt)).toHaveLength(2);
     expect(sources.usageLedger!(attempt)).toBeDefined();
-    // The refusal ledger is NOT live yet with the stock endpoint (it forwards no refusal
-    // observer), so the seam answers nothing, and the injection-scope instrument FAILS its
-    // control as the missing implementation naming W6-WIRE-C — never a fabricated observation.
-    expect(sources.brokerRefusals!(attempt)).toBeUndefined();
-    const actor = (name: string) => ({ workerIdentity: name, grantDigest: "sha-256:" + "0".repeat(64) });
-    const session = {
-      attempt, workers: attempt.workers, observer: actor("observer"), liveSpend: true, driverId: "opencode", route: OFFLINE_ROUTE,
-      receiptId: (action: string) => "selftest/" + action, challenge: "selftest-challenge", configurationDigest: "sha-256:" + "1".repeat(64),
-      subject: { driver: "opencode", mode: OFFLINE_ROUTE, model: "m", harness: "opencode" },
-    } as never;
-    const injection = await composition.context.exercisers!.dimensions.mcpInjectionScope.exercise(session);
-    expect(injection.receipts.map((receipt) => [receipt.outcome, receipt.target])).toEqual([["fail", "mcpInjectionScope/missing-implementation"]]);
-    expect(JSON.stringify(injection)).toContain("W6-WIRE-C");
-    expect(JSON.stringify(injection)).toContain("probeBrokerRefusals");
+    // The refusal ledger is LIVE: both workers' observers, each bound to its own worker's run and
+    // attempt; an observer's provenance cannot be claimed for a foreign broker object.
+    const observers = sources.brokerRefusals!(attempt);
+    expect(observers).toHaveLength(2);
+    for (const index of [0, 1] as const) {
+      expect(observers![index].attempt.runId).toBe(attempt.workers[index].runId);
+      expect(observers![index].attempt.attemptId).toBe(attempt.workers[index].attemptId);
+      expect(observers![index].read("no-such-tool")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+      expect(brokerObserverBelongsTo(observers![index], {})).toBe(false);
+    }
+    // The composed injection-scope exerciser no longer reports a missing implementation: with
+    // every seam defined it runs, and over this fixture its first probe operation is refused by
+    // the fixture launcher's open (the recording driver's launch does not match the fresh
+    // worker the dispatcher issued), so it records exactly ONE failed control as an
+    // instrument failure — never a fabricated observation.
+    const injection = await composition.context.exercisers!.dimensions.mcpInjectionScope.exercise(sessionOf(attempt, challenge));
+    expect(injection.receipts.map((receipt) => [receipt.outcome, receipt.target])).toEqual([["fail", "mcpInjectionScope/instrument-failed"]]);
+    expect(injection.entry.state).toBe("untested");
+    expect(JSON.stringify(injection)).not.toContain("missing implementation");
     // A clone of it: nothing (the seams look the attempt up by object identity).
     expect(sources.dispatcher!(clone)).toBeUndefined();
     expect(sources.processObserver!(clone)).toBeUndefined();
     expect(sources.workerBrokers!(clone)).toBeUndefined();
     expect(sources.usageLedger!(clone)).toBeUndefined();
     expect(sources.brokerRefusals!(clone)).toBeUndefined();
-    if (process.platform === "win32") {
-      // Round 24: the launcher's durable reads are bound to the ISSUING launcher instance and its
-      // own work root. The composed probe (over the composition's own launcher) refuses this
-      // attempt, which another launcher instance (the fixture's) established ...
-      await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/sealed control observation|live establishment/);
-      // ... while the boundary's own probe over the issuing launcher reads its trials.
-      expect((await osExecutorProbe(fixture.launcher).trials(attempt)).length).toBeGreaterThan(0);
+    // The OS executor probe is bound to the COMPOSED launcher: it consults that launcher's own
+    // issuance accessor for the attempt's dispatch worker and refuses an attempt another launcher
+    // instance (the fixture's) issued, while the probe over the issuing launcher reads trials.
+    const composed = composition.boundary.launcher as unknown as { issuanceOf: (confinement: unknown) => unknown };
+    const consulted: unknown[] = [];
+    const original = composed.issuanceOf;
+    composed.issuanceOf = (confinement: unknown) => { consulted.push(confinement); return original.call(composed, confinement); };
+    try {
+      await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/issued by this launcher|live establishment/);
+    } finally {
+      delete (composed as { issuanceOf?: unknown }).issuanceOf;
     }
+    expect(consulted).toEqual([attempt.workers[0].confinement]);
+    expect(composed.issuanceOf).toBe(original);
+    if (process.platform === "win32") expect((await osExecutorProbe(fixture.launcher).trials(attempt)).length).toBeGreaterThan(0);
     await close(attempt);
     // The closed attempt: nothing, and the OS executor probe refuses it.
     expect(sources.dispatcher!(attempt)).toBeUndefined();
@@ -510,19 +590,14 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     expect(sources.brokerRefusals!(attempt)).toBeUndefined();
     await expect(sources.osExecutor!.trials(attempt)).rejects.toThrow(/live probe attempt/);
 
-    // ---- A broker endpoint that forwards the contract's ledger (W6-WIRE-C's fixture) ----
-    const ledgered = await open(contractLedgerBrokerEndpoint);
-    const observers = sources.brokerRefusals!(ledgered);
-    expect(observers).toHaveLength(2);
-    // Each observer belongs to exactly its worker and its live attempt.
-    for (const index of [0, 1] as const) {
-      expect(observers![index].attempt.runId).toBe(ledgered.workers[index].runId);
-      expect(observers![index].attempt.attemptId).toBe(ledgered.workers[index].attemptId);
-      expect(observers![index].read("no-such-tool")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
-    }
-    expect(sources.brokerRefusals!({ ...ledgered } as ProbeAttempt)).toBeUndefined();
-    await close(ledgered);
-    expect(sources.brokerRefusals!(ledgered)).toBeUndefined();
+    // ---- A broker endpoint that drops the observer (W6-WIRE-C's silent fixture): fail closed ----
+    const silent = await open(silentBrokerEndpoint);
+    expect(sources.brokerRefusals!(silent.attempt)).toBeUndefined();
+    const stopped = await composition.context.exercisers!.dimensions.mcpInjectionScope.exercise(sessionOf(silent.attempt, silent.challenge));
+    expect(stopped.receipts.map((receipt) => [receipt.outcome, receipt.target])).toEqual([["fail", "mcpInjectionScope/missing-implementation"]]);
+    expect(JSON.stringify(stopped)).toContain(SEAM_OWNERS.brokerRefusals.owner);
+    expect(JSON.stringify(stopped)).toContain("probeBrokerRefusals");
+    await close(silent.attempt);
   }, SEAM_TEST_MS);
 
   test.if(ready)("its instruments read the composed FROZEN host registry: no channel is a fact, never a missing implementation", async () => {

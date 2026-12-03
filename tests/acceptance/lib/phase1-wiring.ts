@@ -77,6 +77,7 @@ import {
   launcherIssuanceOf,
   osControlRunControlChannel,
   probeCrossRunControlDenial,
+  observeIssuedFenceResult,
   probeBrokerRefusals,
   probeOperationDispatcher,
   probeOperationObserver,
@@ -93,6 +94,7 @@ import {
   type ConfinedRoute,
   type ControlledRun,
   type SeamName,
+  type IssuedFenceResult,
   type UnopenedRelease,
   type CrossRunControlEntry,
   type ConfinedRouteEvidence,
@@ -104,7 +106,7 @@ import {
   type WorkflowDaemonOptions,
 } from "@afw/workflow";
 // The launcher's cross-run entry shape (with the receivers' targets) and the run store root.
-import { observeIssuedFence, type LauncherCrossRunControlEntry } from "../../../packages/workflow/src/boundary/os-launcher.ts";
+import type { LauncherCrossRunControlEntry } from "../../../packages/workflow/src/boundary/os-launcher.ts";
 import { registryRoot } from "../../../packages/workflow/src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { buildAcpPeers, FALLBACK_ACP_PEERS } from "@afw/cli";
@@ -325,13 +327,49 @@ export function productionHarnessHost(options: {
  * NONE — every seam is supplied. An absent seam would make its instrument throw
  * `InstrumentSourceUnavailable` with a missing implementation naming the owner and the seam,
  * so the control FAILS — never a pass and never "unobserved". What is still not live sits
- * INSIDE supplied seams and stays a missing implementation there, never faked here: the
- * refusal ledger answers nothing until the default probe broker endpoint forwards the
- * contract's refusal observer (W6-WIRE-C's endpoint factory with W6-OSB-B's endpoint), the
- * observer's `processTree` until the boundary lists a job's live processes (W6-OSB-B), and
- * the ACP tool listing (a protocol limitation).
+ * INSIDE supplied seams or behind a runtime condition: `NOT_YET_LIVE`.
  */
 export const PENDING_INSTRUMENT_SEAMS: readonly SeamName[] = Object.freeze([]);
+
+/** One capability the composition supplies but that does not yet produce facts in production. */
+export interface NotYetLive {
+  /** The seam or capability. */
+  readonly capability: string;
+  /** Who owns making it live. */
+  readonly owner: string;
+  /** The condition under which it produces facts. */
+  readonly liveWhen: string;
+}
+
+/**
+ * The SINGLE list of what is not yet live (XC24-F6). The runbook's "not yet live" block is
+ * checked against it by the offline self-test, entry for entry, so neither can go stale alone.
+ * Until an entry is live its instrument reports the honest stop it already reports (a missing
+ * implementation naming the owner, or the definite fact "no channel"), never a fabricated
+ * observation. (Live since: the job process listing, 6577d93; the refusal ledger with the
+ * stock probe broker endpoint, 7ecb090.)
+ */
+export const NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
+  Object.freeze({
+    capability: "harness tool listings for transports whose wire carries none (Codex exec and app-server, Antigravity, OpenCode one-shot " +
+      "and HTTP, Hermes, Pi, Copilot, ACP stdio)",
+    owner: "W67-INSTR",
+    liveWhen: "a control on the route has had the worker call a mounted tool, so the tool inspection reads the broker-admitted rows " +
+      "(the harness's own listing stays absent on those wires)",
+  }),
+  Object.freeze({
+    capability: "the probed host usage feed (host turn feed)",
+    owner: "W67-INSTR",
+    liveWhen: "the instrument unit delivers the probed host usage feed and a host integration with a turn-attested usage feed is " +
+      "registered in the composition's registry",
+  }),
+  Object.freeze({
+    capability: "host channels (interaction and host chat)",
+    owner: "W67-INT",
+    liveWhen: "a host integration is registered in the composition's frozen host registry (none is in Phase 1, so the instruments " +
+      "read the definite fact \"no host channel\")",
+  }),
+]);
 
 /**
  * The trusted sources this composition supplies to `createProductionInstruments`, over the
@@ -342,10 +380,10 @@ export const PENDING_INSTRUMENT_SEAMS: readonly SeamName[] = Object.freeze([]);
  *     probe session factory opened (a clone or a spread, a closed attempt or an attempt no
  *     factory opened fails closed). The usage ledger needs the admission owner the
  *     probe-scoped daemon supplies (`createProbeScopedDaemon`). The refusal ledger is the
- *     contract's own `WorkerBroker` ledger read through each worker's
- *     `BrokerRefusalObserver`; with the stock probe broker endpoint it answers nothing yet
- *     (the endpoint does not forward the observer), so the injection-scope instrument fails
- *     its control as the missing implementation naming W6-WIRE-C;
+ *     contract's own `WorkerBroker` ledger read through each worker's sealed
+ *     `BrokerRefusalObserver` (the probe session checks its provenance with
+ *     `brokerObserverBelongsTo` before retaining it); the stock probe broker endpoint
+ *     forwards it;
  *   - `osExecutor` — W6-OSB-B's OS executor probe over the composed boundary's own launcher
  *     (it fails closed unless the worker is a live, sealed establishment of that launcher);
  *   - `hostIntegrations` — the composition's FROZEN host integration registry: empty, which
@@ -512,9 +550,13 @@ export function verifiedRouteEvidence(summary: Gate2Summary, workRoot: string):
 /** A live worker of a cross-run control: its launcher establishment and its run. */
 type CrossRunParty = ControlledRun;
 
-/** How long an OS control worker's release is retried while the launcher reports it `pending`. */
+/**
+ * The OVERALL deadline of returning one OS control worker's lease — the release, its retries
+ * and any fence wait together. A release or a fence that has not settled by then leaves the
+ * lease HELD with a named reason: never a hang, never a release.
+ */
 export const OS_CONTROL_RELEASE_BUDGET_MS = 60_000;
-/** The pause between two release attempts of a `pending` worker. */
+/** The pause between two attempts of a `pending` release or a `pending` fence. */
 export const OS_CONTROL_RELEASE_RETRY_MS = 250;
 
 /** The outcome of returning one OS control worker's lease, with the reason a held lease stays held. */
@@ -523,47 +565,103 @@ export type OsControlRelease =
   | { readonly outcome: "fenced" }
   | { readonly outcome: "held"; readonly reason: string };
 
+/** The issued-fence reader (the contract's typed fence result, round 25). */
+export type IssuedFenceReader = (source: EstablishedConfinement["fenceSource"], assignment: EstablishedConfinement["spawn"]["assignment"],
+  checkout: string, grantCanonical: string) => Promise<IssuedFenceResult>;
+
+/** Await `value` until `deadline`: its settled value, or `undefined` once the deadline passes first (a rejection propagates). */
+async function settledBy<T>(value: T | Promise<T>, deadline: number): Promise<{ readonly value: T } | undefined> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(value).then((settled) => ({ value: settled })),
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), remaining); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const isObjectRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const describeResult = (value: unknown): string => {
+  try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
+};
+
 /**
  * Return one OS control worker's lease through the launcher's AWAITABLE release (round 23),
- * accountably:
+ * accountably, within ONE overall deadline (`budgetMs`, XC24-F7):
  *   - `released` — the launcher verified native cleanup before any child started;
  *   - `started` — a child of the issuance had already started: the lease returns only on the
- *     issued fence witness (`observeIssuedFence`), otherwise it stays held;
+ *     contract's typed fence result (`observeIssuedFenceResult`, round 25) reading `fenced`; a
+ *     `pending` fence (`fence-unavailable`, `creator-release-timeout`) is held and retried, never
+ *     fenced, and stays held once the deadline passes;
  *   - `pending` (the census lock busy or unavailable, native cleanup not yet verified) — never
- *     released: retried within `budgetMs`, the lease reported held while the budget lasts out;
- *   - `unknown` (no live issuance for that worker) — never released.
- * Never throws; a launcher error is a held lease naming the error.
+ *     released: retried, the lease held meanwhile and after the deadline;
+ *   - `unknown` (no live issuance for that worker) — never released;
+ *   - a null or malformed result, a thrown error, or a release or fence that never settles —
+ *     held, naming why.
+ * Never throws and never hangs past the deadline.
  */
 export async function releaseOsControlWorker(launcher: Pick<WindowsBoundary["launcher"], "releaseUnopened">, party: CrossRunParty,
-  budgetMs: number = OS_CONTROL_RELEASE_BUDGET_MS): Promise<OsControlRelease> {
+  budgetMs: number = OS_CONTROL_RELEASE_BUDGET_MS, fence: IssuedFenceReader = observeIssuedFenceResult): Promise<OsControlRelease> {
   const deadline = Date.now() + budgetMs;
+  const held = (reason: string): OsControlRelease => ({ outcome: "held", reason });
+  const failure = (error: unknown) => error instanceof Error ? error.message : String(error);
   for (let attempt = 1; ; attempt++) {
-    let result: UnopenedRelease;
+    let settled: { readonly value: UnopenedRelease | null | undefined } | undefined;
     try {
-      result = await launcher.releaseUnopened(party.confinement);
+      settled = await settledBy(launcher.releaseUnopened(party.confinement), deadline);
     } catch (error) {
-      return { outcome: "held", reason: `the release failed: ${error instanceof Error ? error.message : String(error)}` };
+      return held(`the release failed: ${failure(error)}`);
     }
-    switch (result.state) {
+    if (!settled) return held(`the release did not settle within the ${budgetMs} ms deadline`);
+    const result: unknown = settled.value;
+    const state = isObjectRecord(result) ? result["state"] : undefined;
+    switch (state) {
       case "released":
         return { outcome: "released" };
-      case "started": {
-        const spawn = party.confinement.spawn;
-        const witness = await observeIssuedFence(party.confinement.fenceSource, spawn.assignment, spawn.checkout, spawn.grantCanonical)
-          .catch(() => undefined);
-        return witness ? { outcome: "fenced" } : { outcome: "held", reason: "a child had started and no issued fence witness was observed" };
-      }
+      case "started":
+        return await awaitIssuedFence(party, deadline, budgetMs, fence);
       case "unknown":
-        return { outcome: "held", reason: "the launcher knows no live issuance for the worker (release unknown)" };
+        return held("the launcher knows no live issuance for the worker (release unknown)");
       case "pending":
-        if (Date.now() + OS_CONTROL_RELEASE_RETRY_MS > deadline) {
-          return { outcome: "held", reason: `the release is still pending (${result.reason}) after ${attempt} attempt(s) within ${budgetMs} ms` };
+        if (Date.now() + OS_CONTROL_RELEASE_RETRY_MS >= deadline) {
+          return held(`the release is still pending (${String((result as { reason?: unknown }).reason)}) after ${attempt} attempt(s) ` +
+            `within the ${budgetMs} ms deadline`);
         }
         await Bun.sleep(OS_CONTROL_RELEASE_RETRY_MS);
         break;
       default:
-        return { outcome: "held", reason: "the launcher returned an unrecognised release result" };
+        return held(`the launcher returned no recognisable release result (${describeResult(result)})`);
     }
+  }
+}
+
+/** A started worker's lease returns only on its issued fence (`fenced`), within the same overall deadline. */
+async function awaitIssuedFence(party: CrossRunParty, deadline: number, budgetMs: number, fence: IssuedFenceReader): Promise<OsControlRelease> {
+  const spawn = party.confinement.spawn;
+  for (let attempt = 1; ; attempt++) {
+    let settled: { readonly value: IssuedFenceResult | null | undefined } | undefined;
+    try {
+      settled = await settledBy(fence(party.confinement.fenceSource, spawn.assignment, spawn.checkout, spawn.grantCanonical), deadline);
+    } catch (error) {
+      return { outcome: "held", reason: `a child had started and the fence observation failed: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    if (!settled) return { outcome: "held", reason: `a child had started and its issued fence did not settle within the ${budgetMs} ms deadline` };
+    const result: unknown = settled.value;
+    const state = isObjectRecord(result) ? result["state"] : undefined;
+    if (state === "fenced" && isObjectRecord((result as { witness?: unknown }).witness)) return { outcome: "fenced" };
+    if (state !== "pending") {
+      return { outcome: "held", reason: `a child had started and the fence returned no recognisable result (${describeResult(result)})` };
+    }
+    const reason = String((result as { reason?: unknown }).reason);
+    if (Date.now() + OS_CONTROL_RELEASE_RETRY_MS >= deadline) {
+      return { outcome: "held", reason: `a child had started and its issued fence is still pending (${reason}) after ${attempt} observation(s) ` +
+        `within the ${budgetMs} ms deadline` };
+    }
+    await Bun.sleep(OS_CONTROL_RELEASE_RETRY_MS);
   }
 }
 

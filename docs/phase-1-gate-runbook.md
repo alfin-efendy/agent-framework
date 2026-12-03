@@ -96,11 +96,15 @@ explicit GATE-1 boundary.
   registry; the supervisor's run control of exactly those two runs (built only over two live
   issuances of that attempt in that registry), the boundary's receivers with the registry
   controls and the launcher's cross-run seal produce its record. Both OS-only legs return
-  each worker through the launcher's awaitable release: a `released` result returns the
-  lease; a `started` worker returns it only on its issued fence witness; a `pending` release
-  (the census lock busy or native cleanup unverified) is retried for up to 60 s and the
-  lease is reported held meanwhile and after; an `unknown` release is never counted as
-  returned — any held lease fails the leg, naming the reason. The
+  each worker through the launcher's awaitable release within ONE overall deadline of 60 s
+  (the release, its retries and any fence wait together): a `released` result returns the
+  lease; a `started` worker returns it only on the contract's typed fence result reading
+  `fenced` (a `pending` fence, such as `creator-release-timeout`, is retried and never
+  counted as fenced); a `pending` release (the census lock busy or native cleanup
+  unverified) is retried and the lease is reported held meanwhile; an `unknown`, null or
+  malformed result, a thrown error, and a release or fence that has not settled by the
+  deadline all leave the lease held — never a hang, never a release — and any held lease
+  fails the leg, naming the reason. The
   `interrupt-race-resumers` race runs as separate processes
   of `tests/acceptance/lib/phase1-race-child.ts`, each composing its own production daemon
   over the same revision. Every one of these refuses before measuring, sealing or recording
@@ -119,17 +123,27 @@ explicit GATE-1 boundary.
   workers' brokers, usage ledger and refusal ledger (each answering only for the very attempt
   the probe session factory opened — a clone or a closed attempt gets nothing — with the
   usage ledger on the probe-scoped daemon's admission owner and the refusal ledger being the
-  contract's own worker-broker ledger read through each worker's refusal observer), and the
-  OS executor probe over the composed launcher (the boundary's own permission trials for a
-  live, sealed worker). What is not live yet stays a missing implementation naming its owner
-  — never a pass, never "unobserved":
-  - the refusal ledger: the stock probe broker endpoint does not forward the contract's
-    refusal observer yet, so the seam answers nothing in production and the injection-scope
-    instrument fails its control naming W6-WIRE-C, until W6-WIRE-C's default endpoint
-    factory passes the observer to W6-OSB-B's endpoint (both follow-ups are scheduled);
-  - W6-OSB-B: a listing of a worker job's live processes (the observer's process tree, for
-    cancellation);
-  - the ACP tool listing, which the protocol does not report (W67-INSTR reclassifies it).
+  contract's own worker-broker ledger read through each worker's sealed refusal observer,
+  which the stock probe broker endpoint forwards), the job process listing, and the OS
+  executor probe over the composed launcher (the boundary's own permission trials for a
+  live, sealed worker that THIS launcher issued). What is not live yet is the single list
+  `NOT_YET_LIVE` in `tests/acceptance/lib/phase1-wiring.ts`, reproduced here and checked
+  entry for entry by the offline self-test; until an entry is live its instrument reports
+  its honest stop (a missing implementation naming the owner, or the definite fact "no
+  channel") — never a pass, never "unobserved":
+  <!-- not-yet-live:begin -->
+  - **harness tool listings for transports whose wire carries none (Codex exec and
+    app-server, Antigravity, OpenCode one-shot and HTTP, Hermes, Pi, Copilot, ACP stdio)**
+    (W67-INSTR): live when a control on the route has had the worker call a mounted tool,
+    so the tool inspection reads the broker-admitted rows (the harness's own listing stays
+    absent on those wires).
+  - **the probed host usage feed (host turn feed)** (W67-INSTR): live when the instrument
+    unit delivers the probed host usage feed and a host integration with a turn-attested
+    usage feed is registered in the composition's registry.
+  - **host channels (interaction and host chat)** (W67-INT): live when a host integration
+    is registered in the composition's frozen host registry (none is in Phase 1, so the
+    instruments read the definite fact "no host channel").
+  <!-- not-yet-live:end -->
   A paid control without the operator's live-spend consent reports the
   `operator.live-spend-consent` prerequisite instead. The execution boundary needs no
   instrument.
