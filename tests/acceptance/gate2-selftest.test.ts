@@ -9,7 +9,7 @@
 // known-good baseline, so the failure is caused by the mutation alone.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import {
   ACP_PEER_HARNESS,
@@ -1178,4 +1178,15 @@ describe("the launch-path deliverables are pass or fail only, from the shipped c
     expect(legs.filter((l) => l.name.startsWith("probe:"))).toHaveLength(SHIPPED_ROWS);
     expect(legs.filter((l) => l.kind === "deliverable")).toHaveLength(8);
   }, T);
+});
+
+// Declared LAST: it runs after every rehearsal session of the suite.
+describe("teardown: every rehearsal session settled its workers", () => {
+  test("after the whole suite the rehearsal work root's issuance store is removable at once (no issuance is left live)", () => {
+    const store = path.join(resolveWorkRoot().workRoot, "worker-leases");
+    expect(existsSync(store)).toBe(true);
+    // No retry: a worker left established keeps its live issuance marker open (EBUSY).
+    expect(() => rmSync(store, { recursive: true, force: true })).not.toThrow();
+    expect(existsSync(store)).toBe(false);
+  });
 });

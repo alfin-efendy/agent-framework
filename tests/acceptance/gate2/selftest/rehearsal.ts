@@ -54,7 +54,7 @@ import {
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
 import {
-  bindLauncherCrossRunObservations, controlDirectoryIdentity, controlFileIdentityFromHandle, installConfinedChildCreator, observeIssuedFence,
+  awaitLauncherCrossRunSeal, controlDirectoryIdentity, controlFileIdentityFromHandle, installConfinedChildCreator, observeIssuedFence,
   type ControlFileIdentity, type LauncherCrossRunControlEntry, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
   type LaunchRequest, type RunStoreAccessTargets,
 } from "../../../../packages/workflow/src/boundary/os-launcher.ts";
@@ -322,7 +322,7 @@ export function enterRehearsalWorkRoot(): () => void {
   return () => {
     if (previous === undefined) delete process.env.AFW_WORK_ROOT;
     else process.env.AFW_WORK_ROOT = previous;
-    try { rmSync(fresh, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch (error) {
+    try { rmSync(fresh, { recursive: true, force: true }); } catch (error) {
       // Best effort (nothing in it is evidence), but never silent: the operator can remove it.
       console.warn(`the rehearsal work root ${path.basename(fresh)} could not be removed: ${(error as Error).message}`);
     }
@@ -728,6 +728,33 @@ export const REHEARSAL_GRANTS: readonly [Grant, Grant] = [
 ];
 
 /** The rehearsal production side of the probe handoff (see the module comment). */
+/**
+ * Settle one established rehearsal worker so the launcher releases its issuance (and the
+ * live issuance marker it holds): a worker whose child never started is released unopened;
+ * a worker whose child started is fenced, and the observer's termination witness closes the
+ * issuance. True once the issuance is no longer live.
+ */
+async function settleRehearsalWorker(launcher: OsBoundaryLauncher, worker: { readonly confinement: EstablishedConfinement;
+  readonly checkout: string }): Promise<boolean> {
+  if (!launcherIssuanceOf(worker.confinement)) return true;
+  if (launcher.releaseUnopened(worker.confinement)) return true;
+  const spawn = worker.confinement.spawn;
+  await observeIssuedFence(worker.confinement.fenceSource, spawn.assignment, worker.checkout, spawn.grantCanonical);
+  return !launcherIssuanceOf(worker.confinement);
+}
+
+/** Settle every worker (each one is attempted); the run ids of any that stay live. */
+async function settleRehearsalWorkers(launcher: OsBoundaryLauncher, workers: readonly { readonly confinement: EstablishedConfinement;
+  readonly checkout: string }[]): Promise<string[]> {
+  const live: string[] = [];
+  for (const worker of workers) {
+    let settled = false;
+    try { settled = await settleRehearsalWorker(launcher, worker); } catch { settled = false; }
+    if (!settled) live.push(worker.confinement.spawn.assignment.runId);
+  }
+  return live;
+}
+
 export function rehearsalProbeFactory(options: {
   readonly launcher: OsBoundaryLauncher;
   readonly drivers: Readonly<Record<string, AgentDriver>>;
@@ -749,6 +776,8 @@ export function rehearsalProbeFactory(options: {
       if (!driver) return { opened: false, state: "failed", reason: `no rehearsal driver ${request.driverId}` };
       const attemptId = "probe-" + randomUUID();
       const leased: Array<{ confinement: EstablishedConfinement; broker: PerWorkerBrokerEndpoint<unknown>; checkout: string; grant: Grant }> = [];
+      // Every early return and every throw below settles the workers established so far.
+      try {
       for (const [index, side] of (["a", "b"] as const).entries()) {
         const grant = options.sharedGrant ? REHEARSAL_GRANTS[0] : REHEARSAL_GRANTS[index]!;
         const runId = `${attemptId}-${side}`;
@@ -779,7 +808,10 @@ export function rehearsalProbeFactory(options: {
         });
         if (!outcome.established) {
           try { broker.close(); } catch { /* claimed by the launcher */ }
-          for (const worker of leased) options.launcher.releaseUnopened(worker.confinement);
+          const live = await settleRehearsalWorkers(options.launcher, leased);
+          if (live.length > 0) {
+            return { opened: false, state: "failed", reason: `${outcome.reason}; the leases of ${live.join(", ")} could not be settled` };
+          }
           if (outcome.state !== "unsupported") return { opened: false, state: outcome.state, reason: outcome.reason };
           // Like the committed daemon: only the provisioning items the refusal names withhold
           // the attempt; an unsupported refusal that names none is a failed open.
@@ -789,6 +821,10 @@ export function rehearsalProbeFactory(options: {
             : { opened: false, state: "failed", reason: `an unsupported establishment named no provisioning prerequisite: ${outcome.reason}` };
         }
         leased.push({ confinement: outcome, broker, checkout, grant });
+      }
+      } catch (error) {
+        await settleRehearsalWorkers(options.launcher, leased);
+        throw error;
       }
       const views = leased.map((worker) => launcherIssuanceOf(worker.confinement)!);
       const workers = leased.map((worker, index): ProbeAttemptWorker => {
@@ -813,23 +849,27 @@ export function rehearsalProbeFactory(options: {
           if (state === "closed") throw new Error("the rehearsal attempt is already closed");
           state = "closed";
           abort.abort();
-          for (const worker of leased) {
-            const spawn = worker.confinement.spawn;
-            const witness = await observeIssuedFence(worker.confinement.fenceSource, spawn.assignment, worker.checkout, spawn.grantCanonical);
-            if (!witness) throw new Error("a rehearsal worker's lease has no fence witness");
-          }
+          // EVERY worker is settled — released unopened when its child never started (a session
+          // that failed before the exercisers ran), fenced when it did — before any failure is reported.
+          const live = await settleRehearsalWorkers(options.launcher, leased);
+          if (live.length > 0) throw new Error(`the rehearsal workers ${live.join(", ")} could not be settled`);
           return { released: true, evidenceDigest: evidenceDigest({ attemptId }) };
         },
       };
       // The run store the cross-run controls target: this daemon scope's run registry, printed
       // relative to the external work root (the registry each launch request assigned).
       const runStore = options.handoffRunStore ?? path.relative(resolveWorkRoot().workRoot, registryRoot(options.workRoot)).split(path.sep).join("/");
-      const attempt: ProbeAttempt = bindProbeAttemptDispatch({
-        attemptId, request, configurationDigest: probeConfigurationDigestOf(views.map((view) => view.issuance)),
-        driver, driverContext, lifecycle, observer: REHEARSAL_OBSERVER, runStore, workers,
-        authorizedControls: [...request.controls], launcher: { kind: "production", revision: LAUNCHER_REVISION },
-      });
-      return { opened: true, attempt };
+      try {
+        const attempt: ProbeAttempt = bindProbeAttemptDispatch({
+          attemptId, request, configurationDigest: probeConfigurationDigestOf(views.map((view) => view.issuance)),
+          driver, driverContext, lifecycle, observer: REHEARSAL_OBSERVER, runStore, workers,
+          authorizedControls: [...request.controls], launcher: { kind: "production", revision: LAUNCHER_REVISION },
+        });
+        return { opened: true, attempt };
+      } catch (error) {
+        await settleRehearsalWorkers(options.launcher, leased);
+        throw error;
+      }
     },
   };
 }
@@ -988,7 +1028,7 @@ function receiptOf(session: ProbeSession, action: string, actor: { workerIdentit
  * own run) — drive the COMMITTED `probeCrossRunControlDenial`, and every reply is recorded
  * as the receivers' trusted observation (each opted into the peer-checkout read). The
  * observations are then sealed into both live issuances through the launcher's cross-run
- * binding (`bindLauncherCrossRunObservations`).
+ * binding (`awaitLauncherCrossRunSeal`, which waits for an establishment in progress).
  */
 export function rehearsalCrossRun(options: {
   /**
@@ -1118,7 +1158,7 @@ export function rehearsalCrossRun(options: {
     }) as LauncherCrossRunObservation);
     // Seal both receivers' observations into the two live issuances (the launcher's
     // cross-run binding) BEFORE the exercised evidence is checked.
-    bindLauncherCrossRunObservations([a.confinement, b.confinement], entries, [observations[0]!, observations[1]!]);
+    await awaitLauncherCrossRunSeal([a.confinement, b.confinement], entries, [observations[0]!, observations[1]!]);
     return entries;
   };
 }
