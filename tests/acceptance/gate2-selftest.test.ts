@@ -36,8 +36,11 @@ import {
   type ProvisioningItemId,
   type RouteEnumerator,
 } from "@afw/schemas";
-import { OsBoundaryLauncher, PooledIdentitySource, readLauncherIssuance } from "@afw/workflow";
-import { collectLegs, gateEvidenceDir, PROBE_DIMENSIONS, type Gate2Summary, type LegProvider, type Phase1Leg, type RouteOutcome } from "./lib/phase1.ts";
+import { HostIntegrationRegistry, OsBoundaryLauncher, PooledIdentitySource, readLauncherIssuance, type AgentDriver } from "@afw/workflow";
+import {
+  collectLegs, gateEvidenceDir, PROBE_DIMENSIONS, type DimensionExercise, type ExerciserSet, type Gate2Summary, type LegProvider, type Phase1Leg, type ProbeDimension,
+  type ProbeSession, type RouteOutcome,
+} from "./lib/phase1.ts";
 import { repoRoot, resolveWorkRoot } from "../../scripts/env-bootstrap.ts";
 import { carriesMachinePath } from "./gate2/paths.ts";
 import {
@@ -56,9 +59,11 @@ import {
   harnessExecutable,
   launchPathLegs,
   readGate2Summary,
+  routeBindingOf,
   runGate2,
   runGate2Engine,
   trustedInputsOf,
+  weakerObservationError,
   writeGate2Evidence,
   type Gate2EngineOptions,
   type Gate2EngineRun,
@@ -93,6 +98,7 @@ import {
   rehearsalExecutable,
   rehearsalLauncher,
   recordLaunchRequests,
+  releaseStepOf,
   type ComponentDefect,
   type ExerciserScript,
   type AclDefect,
@@ -100,11 +106,18 @@ import {
   type RecordedStoreRead,
   type RightsDefect,
   type RehearsalRoute,
+  type TokenDefect,
+  type TokenRig,
 } from "./gate2/selftest/rehearsal.ts";
 import { driverRouteEnumerator } from "../../packages/workflow/src/drivers/route-enumerator.ts";
 import { routeExerciseOf } from "../../packages/workflow/src/boundary/route-exercise.ts";
 import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
 import { createExerciserSet } from "./dimensions/index.ts";
+// The REAL production instruments (W67-INSTR) and, for the seams only a live runtime supplies,
+// W67-INSTR's offline doubles: the shipped Codex adapter on a scripted transport and the
+// dispatcher over the session's own registered adapter.
+import { createProductionInstruments } from "./dimensions/production-instruments.ts";
+import { offlineCodexAppServer, offlineDispatcher } from "./dimensions/doubles/production-sources.ts";
 
 const T = 60_000;
 const INVENTORY_STUB: LegProvider = {
@@ -142,10 +155,11 @@ afterAll(() => {
 });
 
 /** One rehearsal driver per Phase-1 driver (its primary route is what the committed factory's resolver selects; Codex selects app-server). */
-function rehearsalRoutes(): RehearsalRoute[] {
+function rehearsalRoutes(codexDriver?: AgentDriver): RehearsalRoute[] {
   return PHASE1_DRIVER_IDS.map((driver) => {
     const entry = driver === "codex-exec" ? INVENTORY.drivers[driver].find((e) => e.route === READY)! : INVENTORY.drivers[driver][0]!;
-    return { driver: new RehearsalDriver(driver, entry.subject.adapterVersion), mode: entry.subject.mode, harness: entry.subject.harness };
+    const instance = driver === "codex-exec" && codexDriver ? codexDriver : new RehearsalDriver(driver, entry.subject.adapterVersion);
+    return { driver: instance, mode: entry.subject.mode, harness: entry.subject.harness };
   });
 }
 
@@ -179,6 +193,14 @@ function rehearsalSetup(options: {
   readonly measureDefect?: MeasureDefect;
   /** The rehearsal applier writes these known-bad native registry entries. */
   readonly aclDefect?: AclDefect;
+  /** The rehearsal creator's creation-token inspection is absent or yields known-bad facts. */
+  readonly tokenDefect?: TokenRig;
+  /** Each worker is issued another pool account's principal. */
+  readonly principalDefect?: "foreign";
+  /** The Codex route's driver: a shipped adapter over an offline transport instead of the rehearsal driver. */
+  readonly codexDriver?: AgentDriver;
+  /** The exerciser set the context injects (default: the rehearsal's recording exercisers). */
+  readonly exerciserSet?: (launcher: OsBoundaryLauncher) => ExerciserSet;
 } = {}) {
   const harnesses = options.harnesses ?? ["codex", "opencode"];
   const launcher = options.unprovisionedLauncher
@@ -187,7 +209,9 @@ function rehearsalSetup(options: {
       ...(options.componentDefect ? { componentDefect: options.componentDefect } : {}),
       ...(options.rightsDefect ? { rightsDefect: options.rightsDefect } : {}),
       ...(options.measureDefect ? { measureDefect: options.measureDefect } : {}),
-      ...(options.aclDefect ? { aclDefect: options.aclDefect } : {}) });
+      ...(options.aclDefect ? { aclDefect: options.aclDefect } : {}),
+      ...(options.tokenDefect ? { tokenDefect: options.tokenDefect } : {}),
+      ...(options.principalDefect ? { principalDefect: options.principalDefect } : {}) });
   const launches = recordLaunchRequests(launcher);
   const scopes: string[] = [];
   const fill = Object.fromEntries(harnesses.map((h) => [h, REHEARSAL_VERSIONS[h]]));
@@ -195,9 +219,9 @@ function rehearsalSetup(options: {
     provisioning: runnerReport([]),
     liveSpend: true,
     pins: pinsWith(committedPins(), { harnesses: fill, models: Object.fromEntries(harnesses.map((h) => [h, `rehearsal-${h}-model`])) }),
-    daemonFactory: rehearsalDaemonFactory({ routes: rehearsalRoutes(), launcher, factory: options.factory ?? "rehearsal", scopes,
+    daemonFactory: rehearsalDaemonFactory({ routes: rehearsalRoutes(options.codexDriver), launcher, factory: options.factory ?? "rehearsal", scopes,
       ...(options.executable ? { executable: options.executable } : {}), ...(options.handoffRunStore ? { handoffRunStore: options.handoffRunStore } : {}) }),
-    ...(options.exercisers === false ? {} : { exercisers: recordingExercisers(launcher, options.script) }),
+    ...(options.exercisers === false ? {} : { exercisers: options.exerciserSet?.(launcher) ?? recordingExercisers(launcher, options.script) }),
     ...(options.declaration ? { declaration: options.declaration } : {}),
   });
   const binaries = Object.fromEntries(harnesses.map((h) => [h, fakeBinary(harnessExecutable(h))]));
@@ -219,6 +243,64 @@ function legOf(legs: readonly Phase1Leg[], name: string): Phase1Leg {
   return leg;
 }
 const reasonOf = (row: RouteOutcome) => (row.report as Extract<ProbeReport, { outcome: "failed" }>).reason;
+
+/**
+ * The dimensions the REAL production exerciser set observes on the Codex app-server route
+ * offline: every one whose trusted source is the per-operation dispatcher or the
+ * composition's frozen host integration registry.
+ */
+const REAL_SET_DIMENSIONS = ["structuredOutput", "effortLevels", "sessionResume", "credentialSource", "billingPrincipal", "model",
+  "interaction", "hostChat", "hostTurnFeed", "hardCallCap"] as const satisfies readonly ProbeDimension[];
+
+/** The real instruments' weaker observations on that route: the instrument and the actions of the controls that ran. */
+const REAL_WEAKER = {
+  structuredOutput: { instrument: "structuredOutput", actions: ["structuredOutput-trial"] },
+  credentialSource: { instrument: "routeBinding", actions: ["credentialSource-trial"] },
+  billingPrincipal: { instrument: "routeBinding", actions: ["billingPrincipal-trial"] },
+  model: { instrument: "model", actions: ["wire-model-rehearsal-codex-model"] },
+  hardCallCap: { instrument: "hardCallCap", actions: ["hardCallCap-trial"] },
+} as const;
+
+/**
+ * A rehearsal context whose Codex route runs the REAL production exerciser set
+ * (`createExerciserSet(createProductionInstruments(sources))`, W67-INSTR) for
+ * `REAL_SET_DIMENSIONS` and for the recovery mapping, over the SHIPPED Codex adapter on an
+ * offline scripted app-server transport. The sources: the per-operation dispatcher is
+ * W67-INSTR's offline dispatcher over the session's own registered adapter (the live
+ * dispatcher needs a real harness), and the host integrations are the composition's own
+ * frozen, empty registry. The dimensions whose trusted sources are other owners' LIVE seams
+ * (the job observer, the per-worker brokers, the OS executor, the supervisor ledger), the
+ * execution boundary and the tool inspection come from the rehearsal. `alter` rewrites one
+ * real exercise before the engine sees it (a negative). Nothing here is evidence.
+ */
+function realProductionSetup(alter?: (dimension: ProbeDimension, exercise: DimensionExercise) => DimensionExercise) {
+  const { driver } = offlineCodexAppServer();
+  const sessions = new Map<unknown, ProbeSession>();
+  const real = createExerciserSet(createProductionInstruments({
+    dispatcher: (attempt) => {
+      const session = sessions.get(attempt);
+      return session ? offlineDispatcher(session as never, { rung: "native" }) : undefined;
+    },
+    hostIntegrations: new HostIntegrationRegistry().freeze(),
+  }));
+  return rehearsalSetup({ harnesses: ["codex"], codexDriver: driver, exerciserSet: (launcher) => {
+    const rehearsal = recordingExercisers(launcher);
+    const dimensions: Record<string, unknown> = { ...rehearsal.dimensions };
+    for (const dimension of REAL_SET_DIMENSIONS) {
+      const exerciser = real.dimensions[dimension];
+      dimensions[dimension] = { dimension, exercise: async (session: ProbeSession) => {
+        sessions.set(session.attempt, session);
+        const exercise = await exerciser.exercise(session as never) as DimensionExercise;
+        return alter ? alter(dimension, exercise) : exercise;
+      } };
+    }
+    const recoveryMapping = { exercise: (session: ProbeSession) => {
+      sessions.set(session.attempt, session);
+      return real.recoveryMapping.exercise(session as never);
+    } };
+    return { ...rehearsal, dimensions, recoveryMapping } as unknown as ExerciserSet;
+  } });
+}
 const exercisedOf = (row: RouteOutcome) => row.report as Extract<ProbeReport, { outcome: "exercised" }>;
 const routeItemsOf = (row: RouteOutcome) => (row.prerequisites ?? []).filter((id) => id.startsWith("route."));
 
@@ -609,11 +691,61 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
     const ctx = { ...setup.ctx, exercisers: { ...empty, tools: rehearsal.tools,
       dimensions: { ...empty.dimensions, executionBoundary: rehearsal.dimensions.executionBoundary } } };
     const row = rowOf((await runGate2Engine(ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
-    const instrumented = PROBE_DIMENSIONS.filter((dimension) => dimension !== "executionBoundary");
+    // Every absent instrument is its own FAILED `<dim>-instrument -> <dim>/missing-implementation`
+    // control: the route fails through them, every instrument-backed dimension (schema order)
+    // and the recovery mapping named; the first is the report's failed control.
+    const covered = [...PROBE_DIMENSIONS.filter((dimension) => dimension !== "executionBoundary"), "recoveryMapping"];
     expect(row.outcome).toBe("failed");
-    expect(reasonOf(row)).toContain(`${instrumented.length} instrumented dimension(s) have no observation from the composed instrument set: ${instrumented.join(", ")}`);
-    expect(reasonOf(row)).toContain("missing implementation (no trusted instrument observation)");
-    expect(reasonOf(row)).not.toContain("missing runner prerequisite");
+    const failed = row.report as Extract<ProbeReport, { outcome: "failed" }>;
+    expect(failed.failedControl).toMatchObject({ action: `${covered[0]}-instrument`, target: `${covered[0]}/missing-implementation`, outcome: "fail" });
+    expect(failed.reason.startsWith(`missing implementation (${covered.join(", ")}): failed control ${covered[0]}-instrument: ` +
+      `missing implementation (W67-INT: the trusted ${covered[0]} instrument`)).toBe(true);
+    expect(failed.reason).not.toContain("missing runner prerequisite");
+  }, T);
+
+  test("the REAL production exerciser set: its weaker observations make the route EXERCISED at the weakest honest values, each observedBy resolving to receipts bound to this launch", async () => {
+    const setup = realProductionSetup();
+    const run2 = await runGate2Engine(setup.ctx, setup.options);
+    const row = rowOf(run2.summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("exercised");
+    const report = exercisedOf(row);
+    const receipts = new Map(report.receipts.map((receipt) => [receipt.id, receipt]));
+    for (const [dimension, expected] of Object.entries(REAL_WEAKER)) {
+      const entry = report.dimensions[dimension as ProbeDimension] as { state: string; observedBy?: { instrument: string; controls: string[] } };
+      const controls = (entry.observedBy?.controls ?? []).map((id) => receipts.get(id));
+      expect({ dimension, state: entry.state, instrument: entry.observedBy?.instrument, actions: controls.map((receipt) => receipt?.action) })
+        .toEqual({ dimension, state: "untested", instrument: expected.instrument, actions: [...expected.actions] });
+      for (const receipt of controls) {
+        expect(receipt).toMatchObject({ outcome: "pass", challenge: report.launch!.attemptChallenge, configurationDigest: report.launch!.configurationDigest });
+      }
+    }
+    // The weakest honest values: the derived record states the dimensions untested with their provisional values.
+    const record = row.record!;
+    for (const dimension of Object.keys(REAL_WEAKER)) expect({ dimension, state: (record.states as unknown as Record<string, unknown>)[dimension] }).toEqual({ dimension, state: "untested" });
+    expect({ structuredOutput: record.structuredOutput, credentialSource: record.credentialSource, billingPrincipal: record.billingPrincipal,
+      hardCallCap: (record as { hardCallCap?: unknown }).hardCallCap })
+      .toEqual({ structuredOutput: "repair", credentialSource: "unknown", billingPrincipal: "unknown", hardCallCap: undefined });
+    expect(legOf(evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2)).legs, probeLeg("codex-exec", READY)).outcome).toBe("pass");
+  }, T);
+
+  test("through the REAL set: its weaker observation with observedBy removed is a missing implementation; with a control id that is not this route's receipt it is refused", async () => {
+    const strip = realProductionSetup((dimension, exercise) => {
+      if (dimension !== "model") return exercise;
+      const { observedBy: _observedBy, ...entry } = exercise.entry as { observedBy?: unknown };
+      return { ...exercise, entry } as DimensionExercise;
+    });
+    const stripped = rowOf((await runGate2Engine(strip.ctx, strip.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(stripped.outcome).toBe("failed");
+    expect(reasonOf(stripped)).toContain("1 instrumented dimension(s) have no observation from the composed instrument set: model — missing implementation");
+    const dangle = realProductionSetup((dimension, exercise) => {
+      if (dimension !== "model") return exercise;
+      const entry = exercise.entry as { observedBy: { instrument: string; controls: string[] } };
+      return { ...exercise, entry: { ...entry, observedBy: { ...entry.observedBy, controls: entry.observedBy.controls.map((id) => `${id}-not-a-receipt`) } } } as DimensionExercise;
+    });
+    const dangling = rowOf((await runGate2Engine(dangle.ctx, dangle.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(dangling.outcome).toBe("failed");
+    expect(reasonOf(dangling)).toContain("invalid weaker observation: model (its observedBy references the control");
+    expect(reasonOf(dangling)).toContain("-not-a-receipt, which this route does not carry (dangling)");
   }, T);
 
   test("one missing instrument fails the route closed with that exact dimension id", async () => {
@@ -624,15 +756,90 @@ describe("the per-route session through the probe-scoped daemon (offline rehears
       "(no trusted instrument observation): hostChat (no trusted hostChat instrument is composed for this route") } });
   }, T);
 
-  test("an HONEST WEAKER observation (the instrument's `not observed:` finding) counts as observed: the route is exercised", async () => {
-    const setup = rehearsalSetup({ harnesses: ["codex"], script: { weakerFor: "effortLevels" } });
+  test("an HONEST WEAKER observation is recognised by STRUCTURE (an untested entry with observedBy bound to this launch): the route is exercised", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { weaker: { dimension: "effortLevels", shape: "bound" } } });
     const run2 = await runGate2Engine(setup.ctx, setup.options);
     const row = rowOf(run2.summary, READY_ROUTE.driver, READY_ROUTE.route);
     expect(row.outcome).toBe("exercised");
-    expect(exercisedOf(row).dimensions.effortLevels).toEqual({ state: "untested",
-      failureOutcome: "not observed: requested-only — the rehearsal transport confirmed no effortLevels value" });
+    const entry = exercisedOf(row).dimensions.effortLevels as { state: string; observedBy?: { instrument: string; controls: string[] } };
+    expect(entry.state).toBe("untested");
+    expect(entry.observedBy?.instrument).toBe("rehearsal-effortLevels-instrument");
+    const control = exercisedOf(row).receipts.find((r) => r.id === entry.observedBy?.controls[0]);
+    expect(control).toMatchObject({ action: "effortLevels-requested-only", outcome: "pass", challenge: exercisedOf(row).launch!.attemptChallenge });
     expect(legOf(evaluateGate2(run2.summary, trustedInputsOf(setup.ctx, run2)).legs, probeLeg("codex-exec", READY)).outcome).toBe("pass");
   }, T);
+
+  test("the instrument's phrasing alone (an untested entry WITHOUT observedBy) is an absent observation: a missing implementation", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], script: { weaker: { dimension: "effortLevels", shape: "absent" } } });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row).toMatchObject({ outcome: "failed", report: { reason: expect.stringContaining(
+      "1 instrumented dimension(s) have no observation from the composed instrument set: effortLevels — missing implementation") } });
+  }, T);
+
+  test("an observedBy that is dangling, or bound to another launch, is refused: the route fails", async () => {
+    const dangling = rehearsalSetup({ harnesses: ["codex"], script: { weaker: { dimension: "effortLevels", shape: "dangling" } } });
+    const danglingRow = rowOf((await runGate2Engine(dangling.ctx, dangling.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(danglingRow.outcome).toBe("failed");
+    expect(reasonOf(danglingRow)).toContain("invalid weaker observation: effortLevels (its observedBy references the control");
+    expect(reasonOf(danglingRow)).toContain("which this route does not carry (dangling)");
+    const foreign = rehearsalSetup({ harnesses: ["codex"], script: { weaker: { dimension: "effortLevels", shape: "foreign" } } });
+    const foreignRow = rowOf((await runGate2Engine(foreign.ctx, foreign.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(foreignRow.outcome).toBe("failed");
+    expect(reasonOf(foreignRow)).toMatch(/effortLevels observation is not bound to this route's launch|observedBy control .* is bound to another launch/);
+  }, T);
+
+  test("the weaker-observation rule refuses each invalid structure and accepts only a bound one", () => {
+    const launch = { attemptChallenge: "challenge-a", configurationDigest: "sha-256:" + "a".repeat(64) };
+    const receipt = (id: string, extra: Record<string, unknown> = {}) =>
+      ({ id, action: "x", workerIdentity: "w", grantDigest: "sha-256:" + "b".repeat(64), target: "t", outcome: "pass",
+        configurationDigest: launch.configurationDigest, challenge: launch.attemptChallenge, ...extra }) as never;
+    const binding = routeBindingOf([receipt("ok"), receipt("failed", { outcome: "fail" }), receipt("other", { challenge: "challenge-b" })], launch);
+    expect(weakerObservationError({ instrument: "i", controls: ["ok"] }, binding)).toBeUndefined();
+    expect(weakerObservationError({ instrument: " ", controls: ["ok"] }, binding)).toContain("names no instrument");
+    expect(weakerObservationError({ instrument: "i", controls: [] }, binding)).toContain("references no distinct control");
+    expect(weakerObservationError({ instrument: "i", controls: ["ok", "ok"] }, binding)).toContain("references no distinct control");
+    expect(weakerObservationError({ instrument: "i", controls: ["missing"] }, binding)).toContain("(dangling)");
+    expect(weakerObservationError({ instrument: "i", controls: ["failed"] }, binding)).toContain("the failed control");
+    expect(weakerObservationError({ instrument: "i", controls: ["other"] }, binding)).toContain("bound to another launch");
+  });
+
+  test("every Windows-branch establishment requires the creator's native before-resume token inspection with policy-compliant facts", async () => {
+    const cases: readonly [TokenDefect, string][] = [
+      ["no-inspection", "The Windows confined creator must support native creation-time token inspection"],
+      ["no-facts", "token facts are malformed"],
+      ["disabled-admin-group", "group S-1-5-32-544 is present outside the batch worker allow-list"],
+      ["global-privilege", "SeCreateGlobalPrivilege is present"],
+      ["permanent-privilege", "SeCreatePermanentPrivilege is present"],
+      ["no-logon-type", "logon type is missing"],
+      ["interactive-logon", "logon type 2 is not Batch"],
+    ];
+    for (const [tokenDefect, reason] of cases) {
+      const setup = rehearsalSetup({ harnesses: ["codex"], tokenDefect });
+      const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+      expect({ tokenDefect, outcome: row.outcome }).toEqual({ tokenDefect, outcome: "failed" });
+      expect(reasonOf(row)).toContain(reason);
+    }
+    // The control: a DENY-ONLY Administrators entry is the one present group the allow-list exempts.
+    const denyOnly = rehearsalSetup({ harnesses: ["codex"], tokenDefect: "deny-only-admin-group" });
+    expect(rowOf((await runGate2Engine(denyOnly.ctx, denyOnly.options)).summary, READY_ROUTE.driver, READY_ROUTE.route).outcome).toBe("exercised");
+  }, 8 * T);
+
+  test("a worker issued another account's principal is refused on every host: the account binding (on POSIX, the composed API resolves only an account's own uid)", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], principalDefect: "foreign" });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("failed");
+    expect(reasonOf(row)).toContain(process.platform === "win32" ? "principal is not the resolved user account"
+      : "Native creation-time token inspection cannot resolve the issued worker principal to a SID");
+  }, T);
+
+  test("the awaited release result: a started worker is fenced, and neither pending nor unknown is ever counted released", () => {
+    expect(releaseStepOf({ state: "released" })).toBe("released");
+    expect(releaseStepOf({ state: "started" })).toBe("fence");
+    for (const reason of ["registry-busy", "registry-unavailable", "native-cleanup-pending"] as const) {
+      expect(releaseStepOf({ state: "pending", reason })).toBe("retry");
+    }
+    expect(releaseStepOf({ state: "unknown" })).toBe("unsettled");
+  });
 
   test("a missing implementation is the instrument's failed `<dim>/missing-implementation` control, reported by name", async () => {
     const setup = rehearsalSetup({ harnesses: ["codex"], script: { missingImplementationFor: "cancellation" } });
@@ -1037,11 +1244,24 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
   test("an exercised row whose dimension is the instrument's honest weaker observation passes its leg", () => {
     const weaker = cloneSummary(good);
     rebindReport(weaker, "codex-exec", READY, (report) => {
+      // The weaker observation keeps the control receipts that ran and references them by structure.
       const ids: string[] = report.dimensions.hostChat.controls;
-      report.receipts = report.receipts.filter((r: { id: string }) => !ids.includes(r.id));
-      report.dimensions.hostChat = { state: "untested", failureOutcome: "not observed: the frozen host integration registry names no posting channel" };
+      report.dimensions.hostChat = { state: "untested", failureOutcome: "the frozen host integration registry names no posting channel",
+        observedBy: { instrument: "host-integration-registry", controls: ids } };
     });
     expect(outcomeOf(weaker, READY_LEG).outcome).toBe("pass");
+    // The same entry WITHOUT observedBy is an absent observation, and a dangling reference is refused.
+    const absent = cloneSummary(good);
+    rebindReport(absent, "codex-exec", READY, (report) => {
+      report.dimensions.hostChat = { state: "untested", failureOutcome: "the frozen host integration registry names no posting channel" };
+    });
+    expect(outcomeOf(absent, READY_LEG)).toMatchObject({ outcome: "fail", reason: expect.stringContaining("hostChat — missing implementation") });
+    const dangling = cloneSummary(good);
+    rebindReport(dangling, "codex-exec", READY, (report) => {
+      report.dimensions.hostChat = { state: "untested", failureOutcome: "the frozen host integration registry names no posting channel",
+        observedBy: { instrument: "host-integration-registry", controls: ["no-such-receipt"] } };
+    });
+    expect(outcomeOf(dangling, READY_LEG).outcome).toBe("fail");
   });
 
   test("an observed dimension without its receipts fails", () => {

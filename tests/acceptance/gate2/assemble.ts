@@ -197,19 +197,50 @@ export const GATE2_INSTRUMENTED_DIMENSIONS: readonly ProbeDimension[] = PROBE_DI
 /** The probe-report states of a dimension that carries no observation (schema `$defs.unobserved`). */
 const UNOBSERVED_STATES: ReadonlySet<string> = new Set(["untested", "auth-required", "unsupported"]);
 
-/**
- * The HONEST WEAKER OBSERVATION as the trusted dimension instruments record it (plan
- * section 5: requested-only effort or model, free text, an unknown category, an absent
- * channel): the plain `untested` entry whose reason is the instrument's own finding,
- * phrased `not observed: <finding>` by the exercisers (tests/acceptance/dimensions). The
- * schema allows no witness or controls on an `untested` entry, so this phrasing is the
- * only mark that an instrument ran; an absent instrument ("no trusted <dim> instrument is
- * wired"), absent workers, or any other reason is NOT an observation (fail closed).
- */
-const WEAKER_OBSERVATION = /^not observed: \S/;
+/** What a dimension entry is checked against: the route's own receipts and its launch binding. */
+export interface RouteBinding {
+  readonly receipts: ReadonlyMap<string, ProbeReceipt>;
+  readonly launch: { readonly attemptChallenge: string; readonly configurationDigest: string };
+}
 
-/** The instrument's failed control that marks a missing implementation (`<dim>-instrument` → `<dim>/missing-implementation`). */
-export function missingImplementationControlOf(dimension: ProbeDimension, receipts: readonly ProbeReceipt[]): ProbeReceipt | undefined {
+/** The route binding of a report (or of the receipts and launch an assembly holds). */
+export function routeBindingOf(receipts: readonly ProbeReceipt[], launch: RouteBinding["launch"]): RouteBinding {
+  return { receipts: new Map(receipts.map((receipt) => [receipt.id, receipt])), launch };
+}
+
+/**
+ * Why an `untested` entry's `observedBy` is NOT this route's honest weaker observation
+ * (undefined when it is). The HONEST WEAKER OBSERVATION (plan section 5: requested-only
+ * effort or model, free text, an unknown category, an absent channel) is recognised by its
+ * STRUCTURE only: `observedBy` names the instrument and references at least one control,
+ * each a receipt THIS route carries, not failed, and bound to this route's launch (its
+ * attempt challenge and configuration digest). A dangling reference or a receipt of another
+ * launch is refused. The instrument's phrasing is never consulted.
+ */
+export function weakerObservationError(observedBy: unknown, binding: RouteBinding): string | undefined {
+  const value = observedBy as { readonly instrument?: unknown; readonly controls?: unknown } | null;
+  if (!value || typeof value !== "object" || typeof value.instrument !== "string" || value.instrument.trim() === "") {
+    return "its observedBy names no instrument";
+  }
+  const controls = value.controls;
+  if (!Array.isArray(controls) || controls.length === 0 || controls.some((id) => typeof id !== "string" || id === "") ||
+      new Set(controls).size !== controls.length) return "its observedBy references no distinct control";
+  for (const id of controls as string[]) {
+    const receipt = binding.receipts.get(id);
+    if (!receipt) return `its observedBy references the control ${id}, which this route does not carry (dangling)`;
+    if (receipt.outcome === "fail") return `its observedBy references the failed control ${id}`;
+    if (receipt.challenge !== binding.launch.attemptChallenge || receipt.configurationDigest !== binding.launch.configurationDigest) {
+      return `its observedBy control ${id} is bound to another launch`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The instrument's failed control that marks a missing implementation (`<dim>-instrument` →
+ * `<dim>/missing-implementation`), for a dimension or the recovery mapping.
+ */
+export function missingImplementationControlOf(dimension: ProbeDimension | "recoveryMapping", receipts: readonly ProbeReceipt[]): ProbeReceipt | undefined {
   return receipts.find((r) => r.outcome === "fail" && r.action === `${dimension}-instrument` && r.target === `${dimension}/missing-implementation`);
 }
 
@@ -218,45 +249,53 @@ export function missingImplementationControlOf(dimension: ProbeDimension, receip
  * dimension carries an observation from the composed instrument set). An exercised route
  * needs an observation for every instrumented dimension: the claimed value (an observed
  * entry with its witness and controls) or the honest weaker observation (an `untested`
- * entry carrying the instrument's finding, which counts as the weakest honest value).
+ * entry with a valid `observedBy`, see `weakerObservationError`; the weakest honest value).
  * Anything else fails closed and names the exact dimension ids:
- * - a MISSING IMPLEMENTATION: no instrument observation exists at all (a bare `untested`
- *   without the instrument's finding, a forged witness without controls, no entry), or the
- *   instrument's failed `<dim>/missing-implementation` control (which already fails the
- *   route as a failed control; see `assembleExercised`);
+ * - a MISSING IMPLEMENTATION: no instrument observation exists at all (an `untested` entry
+ *   WITHOUT `observedBy`, a forged witness without controls, no entry), or the instrument's
+ *   failed `<dim>/missing-implementation` control (which already fails the route as a failed
+ *   control; see `assembleExercised`);
+ * - an INVALID WEAKER OBSERVATION: an `observedBy` that is dangling or bound to another launch;
  * - a MISSING PREREQUISITE: `auth-required` / `unsupported` with the prerequisite named,
  *   reported apart.
  */
-export function unobservedDimensionsError(dimensions: Partial<Exercised["dimensions"]> | undefined): string | undefined {
-  const { missingImplementation, invalidPrerequisite, missingPrerequisite } = dimensionStopsOf(dimensions);
-  const ids = [...missingImplementation, ...invalidPrerequisite, ...missingPrerequisite].map((detail) => detail.slice(0, detail.indexOf(" (")));
+export function unobservedDimensionsError(dimensions: Partial<Exercised["dimensions"]> | undefined, binding: RouteBinding): string | undefined {
+  const { missingImplementation, invalidWeaker, invalidPrerequisite, missingPrerequisite } = dimensionStopsOf(dimensions, binding);
+  const ids = [...missingImplementation, ...invalidWeaker, ...invalidPrerequisite, ...missingPrerequisite]
+    .map((detail) => detail.slice(0, detail.indexOf(" (")));
   if (ids.length === 0) return undefined;
   return [
     `the route is not exercised: ${ids.length} instrumented dimension(s) have no observation from the composed instrument set: ${ids.join(", ")}`,
     ...(missingImplementation.length > 0 ? [`missing implementation (no trusted instrument observation): ${missingImplementation.join("; ")}`] : []),
+    ...(invalidWeaker.length > 0 ? [`invalid weaker observation: ${invalidWeaker.join("; ")}`] : []),
     ...(invalidPrerequisite.length > 0 ? [`invalid prerequisite stop: ${invalidPrerequisite.join("; ")}`] : []),
     ...(missingPrerequisite.length > 0 ? [`missing runner prerequisite: ${missingPrerequisite.join("; ")}`] : []),
   ].join(" — ");
 }
 
 /** The dimensions that stop a route, by kind: missing implementations, invalid prerequisite stops and valid prerequisite stops. */
-function dimensionStopsOf(dimensions: Partial<Exercised["dimensions"]> | undefined): {
-  readonly missingImplementation: string[]; readonly invalidPrerequisite: string[]; readonly missingPrerequisite: string[];
+function dimensionStopsOf(dimensions: Partial<Exercised["dimensions"]> | undefined, binding: RouteBinding): {
+  readonly missingImplementation: string[]; readonly invalidWeaker: string[]; readonly invalidPrerequisite: string[]; readonly missingPrerequisite: string[];
 } {
   const missingImplementation: string[] = [];
+  const invalidWeaker: string[] = [];
   const missingPrerequisite: string[] = [];
   const invalidPrerequisite: string[] = [];
   const stops = new Map(prerequisiteStopsOf(dimensions).map((stop) => [stop.dimension, stop]));
   for (const dimension of GATE2_INSTRUMENTED_DIMENSIONS) {
     const entry = dimensions?.[dimension] as { readonly state?: string; readonly failureOutcome?: string; readonly prerequisite?: string;
-      readonly witness?: unknown; readonly controls?: unknown } | undefined;
+      readonly witness?: unknown; readonly controls?: unknown; readonly observedBy?: unknown } | undefined;
     // The claimed value is recognised by its shape (no unobserved state, a witness and its
     // controls); rule 2.4 keeps the observed state's name inside the record derivation.
     if (entry?.state !== undefined && !UNOBSERVED_STATES.has(entry.state) && typeof entry.witness === "string" && entry.witness.trim() !== "" &&
         Array.isArray(entry.controls) && entry.controls.length > 0) continue;
-    // The honest weaker observation: the plain `untested` entry with the instrument's finding.
-    if (entry?.state === "untested" && Object.keys(entry).length === 2 && typeof entry.failureOutcome === "string" &&
-        WEAKER_OBSERVATION.test(entry.failureOutcome)) continue;
+    // The honest weaker observation: an `untested` entry WITH a valid `observedBy` (by structure only).
+    if (entry?.state === "untested" && entry.observedBy !== undefined) {
+      const invalid = weakerObservationError(entry.observedBy, binding);
+      if (invalid === undefined) continue;
+      invalidWeaker.push(`${dimension} (${invalid})`);
+      continue;
+    }
     if (entry?.state === "auth-required" || entry?.state === "unsupported") {
       const stop = stops.get(dimension)!;
       if (stop.invalid) invalidPrerequisite.push(`${dimension} (${stop.invalid})`);
@@ -265,7 +304,7 @@ function dimensionStopsOf(dimensions: Partial<Exercised["dimensions"]> | undefin
       missingImplementation.push(`${dimension} (${entry?.failureOutcome ?? "no dimension entry"})`);
     }
   }
-  return { missingImplementation, invalidPrerequisite, missingPrerequisite };
+  return { missingImplementation, invalidWeaker, invalidPrerequisite, missingPrerequisite };
 }
 
 export function assembleExercised(input: {
@@ -300,15 +339,20 @@ export function assembleExercised(input: {
     if (ids.has(receipt.id)) return { ok: false, reason: `the receipt id ${receipt.id} was issued twice` };
     ids.add(receipt.id);
   }
-  // A missing implementation (the instrument's failed `<dim>/missing-implementation`
-  // control) is named as such, before any other failed control.
+  // EVERY missing implementation (the instrument's failed `<dim>/missing-implementation`
+  // control, of each dimension in schema order and then of the recovery mapping) is named, before
+  // any other failed control; the first one is the report's failed control and gives the detail.
+  const unimplemented: { readonly subject: string; readonly control: ProbeReceipt; readonly detail: string }[] = [];
   for (const dimension of PROBE_DIMENSIONS) {
     const item = byDimension.get(dimension)!;
-    const missing = missingImplementationControlOf(dimension, item.receipts);
-    if (missing) {
-      const detail = (item.entry as { readonly failureOutcome?: string }).failureOutcome ?? "no reason recorded";
-      return { ok: false, failedControl: missing, reason: `missing implementation (${dimension}): ${detail}${note}` };
-    }
+    const control = missingImplementationControlOf(dimension, item.receipts);
+    if (control) unimplemented.push({ subject: dimension, control, detail: (item.entry as { readonly failureOutcome?: string }).failureOutcome ?? "no reason recorded" });
+  }
+  const recoveryMissing = missingImplementationControlOf("recoveryMapping", exercise.recovery.receipts);
+  if (recoveryMissing) unimplemented.push({ subject: "recoveryMapping", control: recoveryMissing, detail: "the recovery mapping's control recoveryMapping-instrument failed" });
+  if (unimplemented.length > 0) {
+    return { ok: false, failedControl: unimplemented[0]!.control,
+      reason: `missing implementation (${unimplemented.map((m) => m.subject).join(", ")}): ${unimplemented[0]!.detail}${note}` };
   }
   const failedControl = receipts.find((r) => r.outcome === "fail");
   if (failedControl) return { ok: false, failedControl, reason: `the control ${failedControl.action} failed${note}` };
@@ -334,9 +378,12 @@ export function assembleExercised(input: {
       return { ok: false, reason: `the ${item.dimension} observation is not bound to this route's launch (an observation for another route)${note}` };
     }
   }
-  const stops = dimensionStopsOf(dimensions);
-  const unobserved = unobservedDimensionsError(dimensions);
-  if (unobserved && (stops.missingImplementation.length > 0 || stops.invalidPrerequisite.length > 0)) return { ok: false, reason: unobserved };
+  const binding = routeBindingOf(receipts, input.launch);
+  const stops = dimensionStopsOf(dimensions, binding);
+  const unobserved = unobservedDimensionsError(dimensions, binding);
+  if (unobserved && (stops.missingImplementation.length > 0 || stops.invalidWeaker.length > 0 || stops.invalidPrerequisite.length > 0)) {
+    return { ok: false, reason: unobserved };
+  }
   if (unobserved) {
     // PREREQUISITE-ONLY: the route is withheld on exactly the canonical ids its dimensions name.
     const prerequisites = canonicalPrerequisites(prerequisiteStopsOf(dimensions).flatMap((stop) => stop.ids));

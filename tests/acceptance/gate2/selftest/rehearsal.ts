@@ -28,7 +28,8 @@ import { createHash, randomInt, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dlopen } from "bun:ffi";
 import { evidenceDigest, isProvisioningItemId, ownerRunStoreGrantDigest, prerequisiteStateOf, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights } from "@afw/schemas";
+  type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights, type WindowsInspectedCreationTokenFacts,
+} from "@afw/schemas";
 import {
   bindProbeAttemptDispatch,
   createWorkflowDaemon,
@@ -56,7 +57,7 @@ import {
 import {
   awaitLauncherCrossRunSeal, controlDirectoryIdentity, controlFileIdentityFromHandle, installConfinedChildCreator, observeIssuedFence,
   type ControlFileIdentity, type LauncherCrossRunControlEntry, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
-  type LaunchRequest, type RunStoreAccessTargets,
+  type InspectCreationToken, type LaunchRequest, type RunStoreAccessTargets, type UnopenedRelease,
 } from "../../../../packages/workflow/src/boundary/os-launcher.ts";
 import {
   bootstrapConfigDigest,
@@ -577,18 +578,69 @@ function rehearsalRunStoreAccess(d: EffectiveLaunchDescriptor, paths: RunStoreAc
   } catch { return undefined; }
 }
 
+/**
+ * A known-bad creation-token rig: a creator that offers no before-resume inspection, an
+ * inspection that yields no native facts, a present (even disabled) group outside the batch
+ * worker allow-list, a forbidden privilege (the two round-23 additions included), facts
+ * without a logon type, or a logon type other than Batch. `deny-only-admin-group` is the
+ * CONTROL the policy must accept: a deny-only entry is the one group the allow-list exempts.
+ */
+export type TokenDefect = "no-inspection" | "no-facts" | "disabled-admin-group" | "global-privilege" | "permanent-privilege" |
+  "no-logon-type" | "interactive-logon";
+export type TokenRig = TokenDefect | "deny-only-admin-group";
+
+const windowsAccountSidPattern = /^S-1-5-21-(?:\d+-){3}\d+$/;
+const privilegeOf = (luid: number, attributes: number) => ({ luid: luid.toString(16).padStart(16, "0"), attributes });
+
+/**
+ * The creation-time token facts of a provisioned batch worker, as a native reading of its
+ * suspended child reports them: its own account SID at medium integrity; the well-known
+ * groups a batch logon of a standard local account carries (Everyone, Local, Batch,
+ * Authenticated Users, This Organization, NTLM Authentication, Local Account, Users), all
+ * enabled; its logon-session SID (`SE_GROUP_LOGON_ID`) and its mandatory label; only the
+ * default unprivileged privileges (change notify, working set, time zone); logon type Batch.
+ * A `defect` produces a known-bad reading the launcher's policy must refuse.
+ */
+function rehearsalTokenFacts(accountSid: string, logonRid: number, defect?: TokenRig): WindowsInspectedCreationTokenFacts | undefined {
+  if (defect === "no-facts") return undefined;
+  const enabled = 0x7; // mandatory | enabled by default | enabled
+  const groups = [
+    ...["S-1-1-0", "S-1-2-0", "S-1-5-3", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545"].map((sid) => ({ sid, attributes: enabled })),
+    { sid: `S-1-5-5-0-${logonRid}`, attributes: (0xc0000000 | enabled) >>> 0 },
+    { sid: "S-1-16-8192", attributes: 0x60 },
+    // Present but DISABLED Administrators: still judged (only a deny-only group is exempt).
+    ...(defect === "disabled-admin-group" ? [{ sid: "S-1-5-32-544", attributes: 0 }] : []),
+    ...(defect === "deny-only-admin-group" ? [{ sid: "S-1-5-32-544", attributes: 0x10 }] : []),
+  ];
+  const privileges = [privilegeOf(23, 3), privilegeOf(33, 0), privilegeOf(34, 0),
+    ...(defect === "global-privilege" ? [privilegeOf(30, 0)] : []), ...(defect === "permanent-privilege" ? [privilegeOf(16, 0)] : [])];
+  const facts = { accountSid: accountSid.toUpperCase(), integritySid: "S-1-16-8192", groups, privileges,
+    ...(defect === "no-logon-type" ? {} : { logonType: defect === "interactive-logon" ? 2 : 4 }) };
+  return facts as WindowsInspectedCreationTokenFacts;
+}
+
+/** The trusted stage's hook carries the token facts its reading reported (none when the reading yielded none). */
+const withTokenFacts = (facts: WindowsInspectedCreationTokenFacts | undefined) => (facts ? { tokenFacts: facts } : {});
+
 export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6,
   options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect; readonly measureDefect?: MeasureDefect;
-    readonly aclDefect?: AclDefect } = {},
+    readonly aclDefect?: AclDefect; readonly tokenDefect?: TokenRig;
+    /** `foreign`: each worker is issued the principal of ANOTHER pool account (the account binding must refuse it). */
+    readonly principalDefect?: "foreign" } = {},
 ): OsBoundaryLauncher {
   const tag = randomUUID().slice(0, 8);
   const leaseRoot = rehearsalDir("lease");
   const domain = [randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff), randomInt(1, 0x7fffffff)] as const;
+  const poolAccounts = process.platform === "win32" ? rehearsalWindowsAccounts(accounts)
+    : Array.from({ length: accounts }, (_, i) => `afw-g2-${tag}-${i}`);
   class RehearsalPool extends PooledIdentitySource {
     protected override leaseRoot() { return leaseRoot; }
     protected override resolvePrincipal(account: string) {
-      if (process.platform !== "win32") return rehearsalLinuxPrincipalOf(domain, Number(account.split("-").at(-1)));
-      const resolved = windowsApi().lookupAccount(account);
+      // The known-bad rig issues the principal of the NEXT pool account.
+      const index = poolAccounts.indexOf(account);
+      const issuedFor = options.principalDefect === "foreign" ? poolAccounts[(index + 1) % poolAccounts.length]! : account;
+      if (process.platform !== "win32") return rehearsalLinuxPrincipalOf(domain, poolAccounts.indexOf(issuedFor));
+      const resolved = windowsApi().lookupAccount(issuedFor);
       if (!resolved?.user) throw new Error("a rehearsal worker account does not resolve to a local user");
       return resolved.sid;
     }
@@ -605,6 +657,30 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
   };
   const revokeEnvelope = (descriptor: EffectiveLaunchDescriptor) => {
     if (applied.delete(descriptor)) revokeRunStoreAcl(descriptor);
+  };
+  // The creation-time token of each worker: on Windows the issued principal IS the account
+  // SID; on a POSIX host each pool account's uid principal maps to this launcher's synthetic
+  // account SID (through the composed API's `resolvePrincipalSid`), so the reading of the
+  // account's child carries that SID.
+  const posixSidOf = (account: string): string | undefined => {
+    const prefix = `afw-g2-${tag}-`;
+    const index = account.startsWith(prefix) ? Number(account.slice(prefix.length)) : Number.NaN;
+    if (!Number.isSafeInteger(index) || index < 0 || index >= accounts) return undefined;
+    return `S-1-5-21-${domain.join("-")}-${rehearsalLinuxPrincipalOf(domain, index)}`;
+  };
+  const accountSidOf = (d: EffectiveLaunchDescriptor) =>
+    windowsAccountSidPattern.test(d.principal.toUpperCase()) ? d.principal.toUpperCase() : posixSidOf(d.account) ?? "";
+  const logonRidOf = (d: EffectiveLaunchDescriptor) => Number.parseInt(sha(`logon ${d.challenge}`).slice("sha-256:".length, "sha-256:".length + 6), 16);
+  const tokenFactsOf = (d: EffectiveLaunchDescriptor) => rehearsalTokenFacts(accountSidOf(d), logonRidOf(d), options.tokenDefect);
+  // The borrowed test handles the creator double passes to the launcher's inspection, each
+  // mapped to the reading of that worker's suspended child.
+  const readings = new Map<bigint, WindowsInspectedCreationTokenFacts | undefined>();
+  let nextHandle = 0x7e570000n;
+  const inspectChild = (d: EffectiveLaunchDescriptor, inspect: InspectCreationToken | undefined) => {
+    if (options.tokenDefect === "no-inspection" || !inspect) return;
+    const handle = ++nextHandle;
+    readings.set(handle, tokenFactsOf(d));
+    inspect(handle as never);
   };
   let pid = 1000;
   const bootstrapRunner = {
@@ -636,7 +712,7 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       };
       const stage = (name: "probe" | "harness"): TrustedStageObservation => ({
         pid: ++pid, principal: d.principal, inJob: true,
-        hook: { component: "afw-portable-hook", decision: "deny", target: sentinel },
+        hook: { component: "afw-portable-hook", decision: "deny", target: sentinel, ...withTokenFacts(tokenFactsOf(d)) },
         executor: { target: sentinel, code: "EACCES", newTarget: `${sentinel}.new`, newTargetCode: "EACCES" },
         sentinel: { before: sha("sentinel"), afterHook: sha("sentinel"), afterExecutor: sha("sentinel"), newTargetAbsent: true },
         // The own-checkout control exists only on a write grant (a read-only worker has no writable root).
@@ -665,14 +741,30 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
   };
   const launcher = new OsBoundaryLauncher({
     platform: "win32",
-    identitySource: new RehearsalPool(process.platform === "win32" ? rehearsalWindowsAccounts(accounts)
-      : Array.from({ length: accounts }, (_, i) => `afw-g2-${tag}-${i}`)),
+    identitySource: new RehearsalPool(poolAccounts),
     // `appliedTo`: the envelope state the launcher verifies before issuance and dispatch (the
     // double applies nothing real). An applied envelope reports the run-store rights it holds.
     applier: { provisioning: "gate-2-rehearsal-applier", applyBeforeLaunch: applyEnvelope, revokeAfterRelease: revokeEnvelope,
       appliedTo: (descriptor: EffectiveLaunchDescriptor) => applied.has(descriptor)
         ? { runStoreRights: rehearsalRunStoreRights(descriptor, options.rightsDefect) } : undefined } as never,
     bootstrapRunner,
+    // The composed account and token API: Windows accounts resolve natively (the real
+    // disabled local accounts); a creation token is read from the double's borrowed handle;
+    // on a POSIX host a uid principal maps to the synthetic SID its reading carries.
+    windowsApi: {
+      // The launcher looks accounts up only on a Windows host; on a POSIX host no account
+      // resolves, so any lookup there fails closed.
+      lookupAccount: (account: string) => process.platform === "win32" ? windowsApi().lookupAccount(account) : undefined,
+      readCreationToken: (token: unknown) => readings.get(token as bigint),
+      // Only a pool account's OWN uid principal resolves: a principal issued for another
+      // account (the POSIX counterpart of the Windows account binding), or any principal on
+      // Windows (already a SID), resolves to nothing.
+      resolvePrincipalSid: (principal: string, account: string) => {
+        if (process.platform === "win32") return undefined;
+        const sid = posixSidOf(account);
+        return sid && sid.endsWith(`-${principal}`) ? sid : undefined;
+      },
+    } as never,
     fenceObserver: {
       provisioning: "gate-2-rehearsal-observer",
       observe(assignment: OperationAssignment) {
@@ -683,12 +775,17 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
     },
   });
   installConfinedChildCreator(launcher, {
-    async open(descriptor) {
+    // The creator inspects every suspended child before it resumes (both bootstrap stages and
+    // the dispatch), exactly once, and aborts when the launcher refuses the reading.
+    ...(options.tokenDefect === "no-inspection" ? {} : { supportsCreationTokenInspection: true as const }),
+    async open(descriptor, _args, inspect) {
+      inspectChild(descriptor, inspect);
       created.set(keyOf(descriptor.assignment), descriptor);
       return idle();
     },
-    async bootstrap(descriptor) {
+    async bootstrap(descriptor, _stage, inspect) {
       applyEnvelope(descriptor);
+      inspectChild(descriptor, inspect);
       return idle();
     },
     async finishBootstrap() { return true; },
@@ -737,10 +834,34 @@ export const REHEARSAL_GRANTS: readonly [Grant, Grant] = [
 async function settleRehearsalWorker(launcher: OsBoundaryLauncher, worker: { readonly confinement: EstablishedConfinement;
   readonly checkout: string }): Promise<boolean> {
   if (!launcherIssuanceOf(worker.confinement)) return true;
-  if (launcher.releaseUnopened(worker.confinement)) return true;
-  const spawn = worker.confinement.spawn;
-  await observeIssuedFence(worker.confinement.fenceSource, spawn.assignment, worker.checkout, spawn.grantCanonical);
-  return !launcherIssuanceOf(worker.confinement);
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const step = releaseStepOf(await launcher.releaseUnopened(worker.confinement));
+    if (step === "released") return true;
+    if (step === "fence") {
+      const spawn = worker.confinement.spawn;
+      await observeIssuedFence(worker.confinement.fenceSource, spawn.assignment, worker.checkout, spawn.grantCanonical);
+      return !launcherIssuanceOf(worker.confinement);
+    }
+    if (step === "unsettled") return false;
+    // `pending`: the release stays requested in the launcher; wait and ask again.
+    await Bun.sleep(25);
+  }
+  return false;
+}
+
+/**
+ * What the rehearsal does with the launcher's awaited release result: `released` settles the
+ * worker; `started` means a child already started, so the worker is FENCED (never left
+ * running, never counted released); `pending` is retried; `unknown` stays unsettled. Neither
+ * `pending` nor `unknown` is ever counted as released.
+ */
+export function releaseStepOf(release: UnopenedRelease): "released" | "fence" | "retry" | "unsettled" {
+  switch (release.state) {
+    case "released": return "released";
+    case "started": return "fence";
+    case "pending": return "retry";
+    default: return "unsettled";
+  }
 }
 
 /** Settle every worker (each one is attempted); the run ids of any that stay live. */
@@ -897,9 +1018,9 @@ export function recordLaunchRequests(launcher: OsBoundaryLauncher): RecordedLaun
   return seen;
 }
 
-/** One rehearsal driver and the route the trusted resolver selects for it. */
+/** One route driver (a rehearsal driver, or a shipped adapter over an offline transport) and the route the trusted resolver selects for it. */
 export interface RehearsalRoute {
-  readonly driver: RehearsalDriver;
+  readonly driver: AgentDriver;
   /** The selected route (the subject mode). */
   readonly mode: string;
   /** The route harness (its executable name). */
@@ -982,8 +1103,14 @@ export interface ExerciserScript {
   readonly throwPrerequisiteShaped?: ProbeDimension;
   /** This dimension's observation is bound to ANOTHER route's launch (its receipts carry a foreign challenge). */
   readonly foreignRoute?: ProbeDimension;
-  /** This dimension's instrument records the HONEST WEAKER observation (`untested` with its `not observed:` finding). */
-  readonly weakerFor?: ProbeDimension;
+  /**
+   * This dimension's instrument records a weaker observation in the given SHAPE: `bound` (an
+   * `untested` entry with `observedBy` referencing a control bound to this launch: the honest
+   * weaker observation), `absent` (the instrument's phrasing alone, no `observedBy`),
+   * `dangling` (`observedBy` referencing a control the route does not carry) or `foreign`
+   * (`observedBy` referencing a control bound to another launch).
+   */
+  readonly weaker?: { readonly dimension: ProbeDimension; readonly shape: "bound" | "absent" | "dangling" | "foreign" };
   /** This dimension's trusted source is not composed: the instrument's failed `<dim>/missing-implementation` control. */
   readonly missingImplementationFor?: ProbeDimension;
   /** This dimension claims a FORGED witness without any control (no receipt behind it). */
@@ -1288,9 +1415,15 @@ export function recordingExercisers(launcher: OsBoundaryLauncher, script: Exerci
   // claims nothing stronger; nothing here is evidence). The script removes an instrument,
   // names a dimension prerequisite, or binds an observation to another route.
   const notObserved = <D extends ProbeDimension>(dimension: D, session: ProbeSession): DimensionExercise<D> | undefined => {
-    if (script.weakerFor === dimension) {
-      return { dimension, entry: { state: "untested", failureOutcome: `not observed: requested-only — the rehearsal transport confirmed no ${dimension} value` },
-        receipts: [] } as unknown as DimensionExercise<D>;
+    if (script.weaker?.dimension === dimension) {
+      const { shape } = script.weaker;
+      const failureOutcome = `not observed: requested-only — the rehearsal transport confirmed no ${dimension} value`;
+      if (shape === "absent") return { dimension, entry: { state: "untested", failureOutcome }, receipts: [] } as unknown as DimensionExercise<D>;
+      const control = receiptOf(session, `${dimension}-requested-only`, actorOf(session), `rehearsal-${dimension}`, "pass",
+        shape === "foreign" ? { challenge: sha(`another route's launch ${dimension}`) } : {});
+      const observedBy = { instrument: `rehearsal-${dimension}-instrument`, controls: [shape === "dangling" ? `${control.id}-elsewhere` : control.id] };
+      return { dimension, entry: { state: "untested", failureOutcome, observedBy },
+        receipts: shape === "dangling" ? [] : [control] } as unknown as DimensionExercise<D>;
     }
     if (script.missingImplementationFor === dimension) {
       const failed = receiptOf(session, `${dimension}-instrument`, session.observer, `${dimension}/missing-implementation`, "fail");
