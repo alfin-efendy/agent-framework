@@ -380,6 +380,51 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     expect(() => composition.trusted.provisioningSnapshot("f".repeat(40))).toThrow(/bound to/);
   });
 
+  // The composition's daemon scope registry roots come from the launcher-owned trusted creator,
+  // never a plain mkdir: read NATIVELY (an independent descriptor read through the platform's
+  // own access-control API, by SID), each is protected (no inherited entry), owned by the runner
+  // account, and its only entries allow SYSTEM, Administrators and the runner account — before
+  // any establishment.
+  test.if(ready && process.platform === "win32")("its daemon scope registry roots carry the trusted native layout before any establishment", async () => {
+    const composition = compose();
+    const { readdirSync, statSync } = await import("node:fs");
+    const scope = `layout-${process.pid}-${Date.now()}`;
+    const { daemon } = await composition.context.daemonFactory({ gate: "GATE-2", scope });
+    try {
+      const daemons = path.join(composition.workRoot, "suites", "gate-2", composition.revision, "daemons");
+      const created = readdirSync(daemons).filter((name) => name.startsWith(`${scope}-`));
+      expect(created).toHaveLength(1);
+      const root = path.join(daemons, created[0]!, "runs");
+      expect(statSync(root).isDirectory()).toBe(true);
+      const script = [
+        "$acl = [System.IO.FileSystemAclExtensions]::GetAccessControl([System.IO.DirectoryInfo]::new($env:AFW_LAYOUT_TARGET))",
+        "$sid = [System.Security.Principal.SecurityIdentifier]",
+        "'owner=' + $acl.GetOwner($sid).Value",
+        "'protected=' + $acl.AreAccessRulesProtected",
+        "'runner=' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        "foreach ($r in $acl.GetAccessRules($true, $true, $sid)) { 'rule=' + $r.IdentityReference.Value + '|' + $r.AccessControlType + '|' + $r.IsInherited }",
+      ].join("; ");
+      const read = Bun.spawnSync(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        { env: { ...process.env, AFW_LAYOUT_TARGET: root }, stdout: "pipe", stderr: "pipe" });
+      expect(read.exitCode).toBe(0);
+      const lines = new TextDecoder().decode(read.stdout).split(/\r?\n/).filter(Boolean);
+      const value = (key: string) => lines.find((line) => line.startsWith(`${key}=`))?.slice(key.length + 1);
+      const runner = value("runner")!;
+      expect(runner).toMatch(/^S-1-5-21-/);
+      expect(value("protected")).toBe("True");
+      expect(value("owner")).toBe(runner);
+      const rules = lines.filter((line) => line.startsWith("rule=")).map((line) => line.slice(5).split("|"));
+      expect(rules.length).toBeGreaterThan(0);
+      for (const [identity, type, inherited] of rules) {
+        expect({ identity, type, inherited }).toMatchObject({ type: "Allow", inherited: "False" });
+        expect(["S-1-5-18", "S-1-5-32-544", runner]).toContain(identity!);
+      }
+      expect(new Set(rules.map(([identity]) => identity))).toEqual(new Set(["S-1-5-18", "S-1-5-32-544", runner]));
+    } finally {
+      await daemon.close();
+    }
+  }, CAPTURE_TEST_MS);
+
   test.if(ready)("never composes a GATE-3 daemon outside a scratch scene repository", async () => {
     const composition = compose();
     await expect(composition.context.daemonFactory({ gate: "GATE-3", scope: "no-scene" })).rejects.toThrow(/scratch scene repository/);
@@ -394,7 +439,10 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     const scenes = path.join(gate3, "scenes");
     mkdirSync(sibling, { recursive: true });
     mkdirSync(scenes, { recursive: true });
-    const outside = mkdtempSync(path.join(composition.workRoot, "tmp", "afw-escape-"));
+    // Never assume a pre-existing `tmp` (a fresh runner starts from an empty work root).
+    const scratch = path.join(composition.workRoot, "tmp");
+    mkdirSync(scratch, { recursive: true });
+    const outside = mkdtempSync(path.join(scratch, "afw-escape-"));
     const link = path.join(scenes, `escape-${process.pid}`);
     try {
       await expect(composition.context.daemonFactory({

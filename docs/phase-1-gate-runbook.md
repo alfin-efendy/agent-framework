@@ -148,8 +148,7 @@ digest, and the `receiptDigest` of the runtime-minted receipt).
 A withheld leg names only items of the closed provisioning vocabulary: the runner items
 `os.windows-host`, `os.worker-accounts`, `os.worker-sids`, `os.worker-credential-refs`,
 `os.process-creation-right`, `os.egress-rule-group`, `os.run-registry-protected`,
-`os.issuance-store-protected` (its id joins the vocabulary in the contract round after
-round 20; until then `provision-check` does not name it); per harness
+`os.issuance-store-protected`; per harness
 `harness.<h>.installed`, `.version-pinned`, `.model-pinned`, `.auth`; the route items
 `route.pi-acp.peer`, `route.opencode-free-model.reachable` and one
 `route.acp-generic.<peer>.peer` per named ACP peer; the operator items
@@ -204,16 +203,19 @@ reason is a failure.
   owner directory under it stays unprotected and carries exactly one read-execute allow,
   for its owner. `provision-check` lists the item (present once the `runs` directory is
   protected, as on a runner where an operator already applied it). The launcher also
-  cross-checks the run store's permissions against this
-  allow-list at issuance, at both seals and at dispatch.
+  cross-checks the run store's permissions against this allow-list at issuance, at both
+  seals and at dispatch. Every daemon scope's own run registry root (the gate daemons' and
+  the OS control scenes') is created through the launcher-owned trusted creator with this
+  layout before any run is registered — never by a plain directory creation, whose
+  inherited descriptor the launcher refuses.
 - **Issuance store permissions** (`os.issuance-store-protected`). The launcher verifies its
   issuance store natively: `worker-leases` under the work root and every directory beneath
   it must be protected with the run registry's layout — only SYSTEM, Administrators and the
   runner account allowed, each worker's explicit inheritable deny-all, no inherited or
   non-plain entry and no link. On an EXISTING work root an unprotected `worker-leases`
   makes every issuance refuse until the operator protects it; on a fresh work root the
-  launcher creates it protected. The item's id joins the provisioning vocabulary in the
-  contract round after round 20; until then `provision-check` does not name it.
+  launcher creates it protected. `provision-check` lists the item beside the registry item;
+  it stays missing until `worker-leases` is protected.
 - **Loopback firewall.** A harness route whose launcher-owned exercise uses the `http`
   channel makes the observer issue ONE inbound loopback GET to the worker's own server;
   the runner's firewall must allow inbound loopback connections to the worker process

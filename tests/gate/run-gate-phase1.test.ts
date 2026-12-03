@@ -108,6 +108,24 @@ const clone = <T>(value: T): T => structuredClone(value);
 
 const REV = "5e1f0c2a9b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
 const OTHER_REV = "0f".repeat(20);
+
+/**
+ * A worker's synthetic Windows principal: a specific local-account SID (the shape the contract's
+ * native creation-time token facts bind to), unique per worker identity.
+ */
+function principalOf(workerIdentity: string): string {
+  return `S-1-5-21-1000000001-2000000002-3000000003-${Number.parseInt(evidenceDigest(workerIdentity).slice("sha-256:".length, "sha-256:".length + 7), 16) + 1000}`;
+}
+
+/** The native creation-time token facts the launcher inspected for a worker before it resumed (round 21). */
+function nativeTokenFactsOf(principal: string) {
+  return {
+    accountSid: principal.toUpperCase(),
+    groups: [{ sid: "S-1-5-32-545", attributes: 7 }, { sid: "S-1-5-11", attributes: 7 }],
+    privileges: [{ luid: "0000000000000017", attributes: 0 }],
+    integritySid: "S-1-16-4096",
+  };
+}
 const VIRTUAL_ROOT = path.join(os.tmpdir(), "afw-gate-phase1-virtual-root");
 const REPO_ROOT = path.resolve(import.meta.dir, "..", "..");
 const POLICY = "probe-default";
@@ -191,7 +209,8 @@ interface WorldOptions {
   readonly osControl?: "stale" | "control-less" | "reversed" | "unsealed-denial" | "no-peer-read"
     | "one-worker-receipts" | "trial-gap" | "trial-order" | "split-common-dir"
     | "no-owner-grant" | "broad-grant" | "foreign-checkout" | "trial-pid" | "trial-principal"
-    | "no-access-measurement" | "access-root" | "access-peer" | "access-owner-write" | "foreign-parent" | "linked-file";
+    | "no-access-measurement" | "access-root" | "access-peer" | "access-owner-write" | "foreign-parent" | "linked-file"
+    | "hook-reported-only" | "token-of-another-account";
   /** Extra items an unavailable route CLAIMS beyond its derived missing items (an inconsistent provisioning decision). */
   readonly extraPrerequisites?: Partial<Record<Phase1DriverId, readonly ProvisioningItemId[]>>;
   readonly windows?: () => unknown;
@@ -274,7 +293,7 @@ function buildWorld(options: WorldOptions = {}): World {
     const issued: LaunchIssuanceRecord[] = [];
     const workers = probe.bootstrap.workers.map((w: Json, i: number) => {
       const record: LaunchIssuanceRecord = {
-        launcherRevision: probe.bootstrap.launcherRevision, route, account: w.workerIdentity, principal: `principal-${w.workerIdentity}`,
+        launcherRevision: probe.bootstrap.launcherRevision, route, account: w.workerIdentity, principal: principalOf(w.workerIdentity),
         attemptChallenge: challenge, workerChallenge: `worker-challenge-${driver}-${route}-${i}`,
         assignment: { runId: w.runId, opId: w.heldOperation, attemptId: `attempt-${i}` },
         configurationDigest: evidenceDigest(["config", driver, route, i]), bootstrapDigest: evidenceDigest(["bootstrap", driver, route, i]),
@@ -453,6 +472,13 @@ function buildWorld(options: WorldOptions = {}): World {
       // Round 14: the issued run directory, checkout identity and control file, and the applier's verified
       // run-store rights (subtree deny, no root or peer access, read-only on exactly the owner directory).
       ...runStoreFacts(record, i),
+      // Round 21: the launcher's native inspection of each worker's creation-time token before it
+      // resumed; a token only the hook reported is never native evidence.
+      creationToken: i === 1 && options.osControl === "hook-reported-only"
+        ? { source: "hook-reported-only" as const, probe: nativeTokenFactsOf(record.principal) }
+        : i === 1 && options.osControl === "token-of-another-account"
+          ? { source: "native" as const, facts: nativeTokenFactsOf(records[1 - i]!.principal) }
+          : { source: "native" as const, facts: nativeTokenFactsOf(record.principal) },
       ...(name === "git-admin-denied" ? { gitAdminBaseline: baselineOf(record) } : {}),
     }));
     const digests = issued.map((record) => evidenceDigest(record)) as [string, string];
@@ -1250,6 +1276,10 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     ["access-owner-write", ["git-admin-denied", "cross-run-denials"], /(launcher-verified run-store rights for both workers|for both issued workers in launcher order)/],
     ["foreign-parent", ["cross-run-denials"], /for both issued workers in launcher order/],
     ["linked-file", ["cross-run-denials"], /for both issued workers in launcher order/],
+    // Round 21: only the launcher's native inspection of each worker's creation-time token counts; a
+    // token only the hook reported, or native facts of another account, never make the OS-only legs eligible.
+    ["hook-reported-only", ["git-admin-denied", "cross-run-denials"], /needs native creation-time token evidence for both issued workers/],
+    ["token-of-another-account", ["git-admin-denied", "cross-run-denials"], /needs native creation-time token evidence for both issued workers/],
   ] as const;
 
   test("every bent OS-only artifact (stale, control-less, reversed, unsealed, no peer read, one worker's receipts, a short or reordered trial set, split common directories) is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {

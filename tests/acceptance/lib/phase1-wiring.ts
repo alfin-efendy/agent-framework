@@ -64,11 +64,12 @@ import {
   PRODUCTION_DRIVER_IDS,
   PerWorkerBrokerEndpoint,
   RunRegistry,
-  bindLauncherCrossRunObservations,
+  awaitLauncherCrossRunSeal,
   buildProductionDrivers,
   committedPinnedModels,
   createModelFamilyResolver,
   createProbeScopedDaemon,
+  createTrustedRegistryRoot,
   driverRouteEnumerator,
   launcherIssuanceOf,
   osControlRunControlChannel,
@@ -511,6 +512,28 @@ export function verifiedRouteEvidence(summary: Gate2Summary, workRoot: string):
 /** A live worker of a cross-run control: its launcher establishment and its run. */
 type CrossRunParty = ControlledRun;
 
+/**
+ * Give a daemon scope its run registry root through the launcher-owned trusted creator
+ * (`createTrustedRegistryRoot`: create-once, the protected native layout verified) BEFORE any
+ * run is registered or any daemon writes it — never a plain mkdir, whose inherited descriptor
+ * the launcher refuses at establishment. The scope directory itself is the creator's parent.
+ * A root that already exists (a second daemon over the same scene) is left to the launcher's
+ * native verification at establishment. Returns the registry root.
+ */
+export function trustedScopeRegistry(scope: string): string {
+  mkdirSync(scope, { recursive: true });
+  const root = registryRoot(scope);
+  if (!existsSync(root)) {
+    try {
+      createTrustedRegistryRoot(root);
+    } catch (error) {
+      // Created concurrently by a sibling between the check and the create: the launcher verifies it.
+      if (!existsSync(root)) throw error;
+    }
+  }
+  return root;
+}
+
 /** The daemon scope of a run store named relative to the external work root (`<scope>/runs`). */
 function daemonScopeOfRunStore(runStore: string): string {
   const root = path.join(resolveWorkRoot().workRoot, ...runStore.split("/"));
@@ -556,7 +579,9 @@ async function sealCrossRun(boundary: WindowsBoundary, parties: readonly [CrossR
       } };
     });
     const observations = [first.observation(), second.observation()] as const;
-    const issuance = bindLauncherCrossRunObservations([parties[0].confinement, parties[1].confinement], entries, observations);
+    // The awaitable seal: it waits through a sibling establishment's bootstrap under the census
+    // lock (the synchronous seal reports busy under contention).
+    const issuance = await awaitLauncherCrossRunSeal([parties[0].confinement, parties[1].confinement], entries, observations);
     return { entries, observations, issuance };
   } finally {
     await Promise.all(receivers.map((receiver) => receiver.close().catch(() => undefined)));
@@ -611,7 +636,9 @@ async function establishOsControlWorker(boundary: WindowsBoundary, input: {
   const opId = `${runId}-held`, attemptId = `${opId}-a1`, stepId = "os-control";
   const now = new Date().toISOString();
   // Each run is registered in the daemon scope's run store: its entry is the exact peer entry
-  // the other worker's receiver attempts and the owner reads.
+  // the other worker's receiver attempts and the owner reads. The store's root is created
+  // through the trusted creator before this first registry write.
+  trustedScopeRegistry(input.daemonScope);
   await new RunRegistry(input.daemonScope).put({ runId, entrypoint: "os-control", lifecycle: "running", createdAt: now, updatedAt: now,
     controlAddress: "afw-ipc-inproc:os-control", supervisorPid: process.pid });
   mkdirSync(input.checkout, { recursive: true });
@@ -689,6 +716,7 @@ function productionConfinement(boundary: WindowsBoundary, scenesRoot: string): N
     const route = osControlRoute(boundary);
     const scene = path.join(scenesRoot, `os-control-${leg}-${randomUUID().slice(0, 8)}`);
     const daemonScope = path.join(scene, "daemon");
+    trustedScopeRegistry(daemonScope);
     // git-admin-denied: both checkouts share ONE git common directory.
     let common: string | undefined;
     if (leg === "git-admin-denied") {
@@ -861,7 +889,9 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
     const scoped = path.join(workRoot, ...gateEvidenceDir(request.gate === "GATE-2" ? "gate-2" : "gate-3", revision).split("/"),
       "daemons", `${scopeName(request.scope)}-${randomUUID().slice(0, 8)}`);
     const daemonWorkRoot = requested.workRoot ?? scoped;
-    mkdirSync(daemonWorkRoot, { recursive: true });
+    // The daemon scope's run registry root comes from the trusted creator before the daemon
+    // (or any run) writes it.
+    trustedScopeRegistry(daemonWorkRoot);
     const acpPeers = buildAcpPeers({
       launcher, receiptRoot: path.join(daemonWorkRoot, "acp-receipts"), ...(genericPeer ? { generic: genericPeer } : {}),
     });
