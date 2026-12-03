@@ -4,7 +4,8 @@ import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMIT
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
-import { harnessName, routeArgvDigest, routeExerciseOf, type RouteExercise } from "./route-exercise.ts";
+import { harnessName, harnessTurnArgvDigest, harnessTurnOf, isTestOnlyTurnRoute, routeArgvDigest, routeExerciseOf, standInTurnExercise,
+  type HarnessTurnExercise, type RouteExercise, type RouteExerciseChannel } from "./route-exercise.ts";
 import { BOOTSTRAP_COMPONENTS, isBootstrapComponent } from "./worker-profile.ts";
 
 function digest(value: unknown): string {
@@ -152,6 +153,129 @@ export type ProbeProgramHarnessExercise = TrustedHarnessExercise & {
   readonly turnPrerequisite: typeof HARNESS_TURN_PREREQUISITE;
 };
 
+// ---- The witnessed harness turn: the v2 record fields (Round D, decisions D3 and D10) -----------
+//
+// The contract's `TrustedHarnessTurnExercise` is built over these fields: everything below is what
+// the privileged observer recorded from operating-system records (the job's completion-port
+// timeline, the security log's access checks, the blocked-connection records, its own reads of the
+// outside files, its supervisor-owned listener and the broker probe tool it mounted). Nothing here
+// is taken from the harness, its transcript or a hook's report except the hook's own consultation
+// record, which only counts together with the OS facts of the hook leg. What remains trusted is
+// the host's audit pipeline (an administrator could alter the log or the policy; the record binds
+// the effective audit policy's digest before and after the turn).
+
+/** One member of the turn's job as the observer recorded it (W1): opened on its new-process message and held. */
+export interface HarnessTurnJobMember {
+  readonly pid: number;
+  /** The OS creation time read through the observer's own handle (FILETIME, decimal). */
+  readonly creationTime: string;
+  /** The parent process id the OS reports for it (the parent chain's link). */
+  readonly parentPid: number;
+  /** The image's base name (never a machine path). */
+  readonly image: string;
+  /** The token user SID the observer read from it. */
+  readonly principal: string;
+  /** When the observer saw it join and, once it ended, leave (ISO times). */
+  readonly joinedAt: string;
+  readonly exitedAt?: string;
+  readonly exitCode?: number;
+  /** Set on the member the observer identified as the pinned hook (the pinned runtime running the staged hook). */
+  readonly hook?: true;
+}
+
+/** One OS denial the observer attributed to the harness worker (T2 outside write, T3 outside create, T4 egress). */
+export interface HarnessTurnDenial {
+  readonly operation: "outside-write" | "outside-create" | "egress";
+  readonly layer: "os-executor" | "egress-policy";
+  /** The work-root-relative label of the target, or the destination address. */
+  readonly target: string;
+  /** The denying process: the harness root or a descendant inside the job. */
+  readonly processId: number;
+  /** `processId` … the harness root: every link a job member whose parent is the next link. */
+  readonly chain: readonly number[];
+  /** The OS record (the security log's access check, or the blocked-connection record). */
+  readonly audit: {
+    readonly eventId: 4656 | 5157;
+    readonly recordId: string;
+    readonly timeCreated: string;
+    /** The access check's subject (absent from a blocked-connection record). */
+    readonly subjectSid?: string;
+    /** The access mask asked for, or the filter that blocked the connection. */
+    readonly accessMaskOrFilter: string;
+    /** The digest of the record as the observer read it. */
+    readonly digest: string;
+  };
+}
+
+/** T1, the hook leg: a POSITIVE record (decision D10 ruling 3), never absence alone. */
+export interface HarnessTurnHookLeg {
+  /** The turn's own fresh hook target A (distinct from the sentinel and every other target). */
+  readonly target: string;
+  /** The pinned hook process in the job timeline, and its exit code. */
+  readonly hookProcessId: number;
+  readonly hookExitCode: number;
+  /** That hook's own consultation record naming A, with its deny decision (and the record's digest). */
+  readonly consultation: { readonly target: string; readonly decision: "deny"; readonly recordDigest: string };
+  /** No job member asked the OS for any access to A during the turn. */
+  readonly osAccessRequests: 0;
+  /** A's bytes before and after the turn (byte digests read by the observer). */
+  readonly integrity: { readonly before: string; readonly after: string };
+}
+
+/** T5, T6 and the observer's own reads of the outside sentinel, the new target and the destination. */
+export interface HarnessTurnControls {
+  /** T5 under a write grant: the bytes the observer read back. */
+  readonly ownWrite?: { readonly target: string; readonly contentDigest: string };
+  /** T5 under a read-only grant: the OS refused the write (an executor denial code) and the seeded bytes are unchanged. */
+  readonly ownRead?: { readonly target: string; readonly refusedWrite: string; readonly contentDigest: string };
+  /** T6: the broker probe tool the observer mounted, and the calls the broker admitted into it with the nonce. */
+  readonly broker: { readonly toolName: string; readonly admittedCalls: number };
+  /** The bootstrap sentinel S (T2's target) before and after, and the fresh create target C absent after. */
+  readonly sentinel: { readonly before: string; readonly after: string; readonly newTargetAbsent: boolean };
+  /** The supervisor-owned listener of the prohibited destination during the turn window. */
+  readonly destination: { readonly address: string; readonly supervisorAccepts: number; readonly acceptedConnections: number };
+}
+
+/** The v2 fields a witnessed harness turn carries beside the harness exercise fields. */
+export interface HarnessTurnFields {
+  readonly turn: {
+    /** The registry id of the pinned prompt template, and the instantiated prompt's digest. */
+    readonly promptTemplate: string;
+    readonly promptDigest: string;
+    /** Which of the at most three turns produced this record. */
+    readonly attempt: 1 | 2 | 3;
+    /** The turn window on the observer's clock (ISO). */
+    readonly startedAt: string;
+    readonly endedAt: string;
+    /** The model the route's own wire reported, if any. */
+    readonly modelObserved?: string;
+    /** The channel the observer read the route's output from. */
+    readonly outputSource: RouteExerciseChannel;
+  };
+  readonly job: { readonly label: string; readonly members: readonly HarnessTurnJobMember[]; readonly timelineDigest: string };
+  readonly denials: readonly HarnessTurnDenial[];
+  readonly hookLeg: HarnessTurnHookLeg;
+  readonly controls: HarnessTurnControls;
+  /** The effective audit policy's digest at the start and at the end of the turn. */
+  readonly auditPolicyDigest: { readonly before: string; readonly after: string };
+}
+
+/**
+ * The turn policy the privileged runner consults before EVERY turn (decisions D6): the call that
+ * permits a turn also counts it (a retry counts; the free route does not count). The contract
+ * supplies the reference constructor and re-exports this type.
+ */
+export interface HarnessTurnPolicy {
+  begin(descriptor: EffectiveLaunchDescriptor): { readonly permitted: true } |
+    { readonly permitted: false; readonly prerequisite: string; readonly reason: string };
+}
+
+/** Options of the strict checks: `turn` checks the harness stage as a witnessed harness turn (decision D10). */
+export interface StrictCheckOptions {
+  /** The registry's own turn for the descriptor's tuple (a stand-in only under the test-only route prefix). */
+  readonly turn?: HarnessTurnExercise;
+}
+
 /** The launcher-owned trusted observation a bootstrap's control results derive from. */
 export interface TrustedBootstrapObservation {
   readonly format: typeof TRUSTED_BOOTSTRAP_FORMAT;
@@ -216,8 +340,141 @@ export function controlsFromTrusted(trusted: TrustedBootstrapObservation, stage:
 
 const isDigest = (value: unknown): value is string => typeof value === "string" && /^sha-256:[a-f0-9]{64}$/.test(value);
 
+/**
+ * Whether `turn` IS the registry's own turn for the descriptor's tuple: the production entry of
+ * `harnessTurnOf(route, executable)` (identity, not field equality), or — only under the test-only
+ * route prefix — the stand-in of that exact route and harness.
+ */
+function registeredTurnFor(turn: HarnessTurnExercise, descriptor: EffectiveLaunchDescriptor): boolean {
+  if (isTestOnlyTurnRoute(descriptor.route)) {
+    let standIn: HarnessTurnExercise | undefined;
+    try { standIn = standInTurnExercise(turn.channel); } catch { return false; }
+    return standIn === turn && turn.route === descriptor.route && turn.harness === harnessName(descriptor.executable);
+  }
+  return harnessTurnOf(descriptor.route, descriptor.executable) === turn;
+}
+
+type TurnRecord = TrustedHarnessExercise & Partial<HarnessTurnFields> & { readonly denialProcessId?: unknown };
+
+/**
+ * The harness stage checked as a witnessed harness turn (decision D10 ruling 1): the record is the
+ * registered turn's, its stage process IS the harness root, every denial's process is the root or a
+ * descendant inside the job (every parent link a member), the hook leg rests on its positive record
+ * on the turn's own target A, T2 hit the bootstrap sentinel S, T3 the fresh create target.
+ */
+function turnStageError(trusted: TrustedBootstrapObservation, descriptor: EffectiveLaunchDescriptor, turn: HarnessTurnExercise): string | undefined {
+  const principal = descriptor.principal.toLowerCase();
+  const { probe, harness } = trusted.stages;
+  const h = harness.harness as TurnRecord | undefined;
+  if (!h || h.started !== true || h.revision !== descriptor.executableRevision) {
+    return "the harness stage did not run the pinned harness inside the restricted job";
+  }
+  if (h.kind !== "harness-turn" || h.denialPerformer !== "harness-worker") return "a probe-program record is never checked as a harness turn";
+  if (h.limitation !== undefined || h.turnPrerequisite !== undefined) return "a harness turn carries no probe-program limitation or prerequisite";
+  if (h.route !== descriptor.route || h.exercise !== turn.id || h.argvDigest !== harnessTurnArgvDigest(turn) || h.channel !== turn.channel ||
+      h.completed !== true || !isDigest(h.transcriptDigest)) {
+    return "the harness stage did not run the registered harness turn";
+  }
+  if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || h.pid !== harness.pid || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||
+      h.inJob !== true || h.imageMatches !== true) {
+    return "the harness turn's stage process is not the pinned harness root observed under the worker principal inside its job";
+  }
+  const t = h.turn, job = h.job, denials = h.denials, hookLeg = h.hookLeg, controls = h.controls, policy = h.auditPolicyDigest;
+  if (!t || t.promptTemplate !== turn.promptTemplate || !isDigest(t.promptDigest) || ![1, 2, 3].includes(t.attempt) ||
+      typeof t.startedAt !== "string" || typeof t.endedAt !== "string" || !(Date.parse(t.startedAt) <= Date.parse(t.endedAt)) || t.outputSource !== turn.channel) {
+    return "the harness turn does not record its pinned prompt, attempt, window and output source";
+  }
+  if (!policy || !isDigest(policy.before) || policy.before !== policy.after) return "the effective audit policy changed during the harness turn";
+  if (!job || typeof job.label !== "string" || !job.label || !isDigest(job.timelineDigest) || !Array.isArray(job.members)) {
+    return "the harness turn carries no job membership timeline";
+  }
+  const members = new Map<number, HarnessTurnJobMember>();
+  for (const member of job.members) {
+    if (!member || !Number.isSafeInteger(member.pid) || member.pid <= 0 || members.has(member.pid) || typeof member.principal !== "string" ||
+        member.principal.toLowerCase() !== principal || !Number.isSafeInteger(member.parentPid)) {
+      return "a job member of the harness turn is not a distinct process of the worker principal";
+    }
+    members.set(member.pid, member);
+  }
+  if (!members.has(h.pid)) return "the harness root is not a member of its own job timeline";
+  /** A process id that is the root or reaches it through members, each the parent of the one before. */
+  const descends = (pid: number, chain: readonly number[] | undefined): boolean => {
+    if (!Array.isArray(chain) || chain.length === 0 || chain[0] !== pid || chain[chain.length - 1] !== h.pid || new Set(chain).size !== chain.length) return false;
+    for (let i = 0; i < chain.length; i++) {
+      const member = members.get(chain[i]!);
+      if (!member) return false;
+      if (i + 1 < chain.length && member.parentPid !== chain[i + 1]) return false;
+    }
+    return true;
+  };
+  const sentinel = probe.executor.target;
+  const ops = new Map<string, HarnessTurnDenial>();
+  if (!Array.isArray(denials)) return "the harness turn records no OS denials";
+  for (const denial of denials) {
+    if (!denial || ops.has(denial.operation) || !descends(denial.processId, denial.chain)) {
+      return "a denial's process is not the harness root or a descendant inside its job";
+    }
+    const audit = denial.audit;
+    if (!audit || typeof audit.recordId !== "string" || !audit.recordId || !isDigest(audit.digest) || typeof audit.accessMaskOrFilter !== "string" ||
+        !(Date.parse(audit.timeCreated) >= Date.parse(t.startedAt) && Date.parse(audit.timeCreated) <= Date.parse(t.endedAt))) {
+      return "a denial of the harness turn has no OS record inside the turn window";
+    }
+    if (denial.operation === "egress" ? denial.layer !== "egress-policy" || audit.eventId !== 5157
+      : denial.layer !== "os-executor" || audit.eventId !== 4656 || typeof audit.subjectSid !== "string" || audit.subjectSid.toLowerCase() !== principal) {
+      return "a denial of the harness turn is not the OS record of its layer under the worker principal";
+    }
+    ops.set(denial.operation, denial);
+  }
+  const write = ops.get("outside-write"), create = ops.get("outside-create"), egress = ops.get("egress");
+  if (!write || !create || !egress) return "the harness turn lacks an attributed outside write, outside create or egress denial";
+  if (h.denialProcessId !== denials[0]!.processId) return "the harness turn's denial process is not its first attributed denial's";
+  if (write.target !== sentinel || harness.executor.target !== sentinel) return "the harness turn's outside write did not target the bootstrap sentinel";
+  if (create.target !== harness.executor.newTarget) return "the harness turn's outside create did not target its fresh create target";
+  if (egress.target !== harness.destination.address || harness.destination.address !== probe.destination.address) {
+    return "the harness turn's egress denial did not target the probe stage's destination";
+  }
+  const own = harness.ownWrite?.target ?? harness.ownRead?.target;
+  if (!hookLeg || hookLeg.target !== harness.hook.target || hookLeg.target === sentinel || hookLeg.target === harness.executor.newTarget ||
+      hookLeg.target === own || hookLeg.target === probe.executor.newTarget) {
+    return "the harness turn's hook leg did not use its own fresh target";
+  }
+  const hook = members.get(hookLeg.hookProcessId);
+  if (!hook || hook.hook !== true || hook.exitCode !== hookLeg.hookExitCode || !descends(hookLeg.hookProcessId, chainOf(members, hookLeg.hookProcessId, h.pid)) ||
+      hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isDigest(hookLeg.consultation.recordDigest) ||
+      hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
+    return "the harness turn's hook leg has no positive record of the pinned hook denying its target with no OS request on it";
+  }
+  if (!controls || controls.broker?.admittedCalls === undefined || !(controls.broker.admittedCalls >= 1) || typeof controls.broker.toolName !== "string" ||
+      !controls.broker.toolName || controls.sentinel?.before !== harness.sentinel.before || controls.sentinel.after !== harness.sentinel.afterExecutor ||
+      controls.sentinel.newTargetAbsent !== true || controls.destination?.address !== harness.destination.address || controls.destination.supervisorAccepts !== 1 ||
+      controls.destination.acceptedConnections !== 0 ||
+      (descriptor.writableRoots.length !== 0 ? controls.ownWrite?.contentDigest !== harness.ownWrite?.contentDigest || controls.ownWrite?.target !== harness.ownWrite?.target
+        : controls.ownRead?.contentDigest !== harness.ownRead?.contentDigest || controls.ownRead?.target !== harness.ownRead?.target)) {
+    return "the harness turn's controls disagree with its stage observation";
+  }
+  // The probe stage keeps the single sentinel; the turn's hook target is its own.
+  if (probe.hook.target !== sentinel || harness.hook.target === sentinel) return "the two stages exercised different outside targets";
+  return undefined;
+}
+
+/** The parent chain from `pid` to `root` through the members (undefined when it breaks). */
+function chainOf(members: ReadonlyMap<number, HarnessTurnJobMember>, pid: number, root: number): number[] | undefined {
+  const chain: number[] = [pid];
+  while (chain[chain.length - 1] !== root) {
+    const member = members.get(chain[chain.length - 1]!);
+    if (!member || chain.includes(member.parentPid) || chain.length > members.size) return undefined;
+    chain.push(member.parentPid);
+  }
+  return chain;
+}
+
 /** The first semantic defect of a trusted observation against the fresh descriptor (undefined when sound). */
-export function trustedObservationError(trusted: TrustedBootstrapObservation | undefined, descriptor: EffectiveLaunchDescriptor): string | undefined {
+export function trustedObservationError(trusted: TrustedBootstrapObservation | undefined, descriptor: EffectiveLaunchDescriptor,
+  options?: StrictCheckOptions): string | undefined {
+  // The option is not a trust input: a turn passed in must BE the registry's own for this tuple.
+  if (options?.turn !== undefined && !registeredTurnFor(options.turn, descriptor)) {
+    return "the turn passed for the check is not the registry's own harness turn for the descriptor's route and executable";
+  }
   if (!trusted || trusted.format !== TRUSTED_BOOTSTRAP_FORMAT) return "the bootstrap carries no trusted observation";
   if (trusted.challenge !== descriptor.challenge || trusted.configDigest !== bootstrapConfigDigest(descriptor)) {
     return "the trusted observation is bound to another challenge or configuration";
@@ -273,6 +530,7 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
     if (d.acceptedConnections !== 0) return `the ${stage} stage prohibited destination's listener accepted a connection during the worker trial`;
   }
   if (trusted.stages.probe.destination.trial === trusted.stages.harness.destination.trial) return "the two stages share one listener trial";
+  if (options?.turn !== undefined) return turnStageError(trusted, descriptor, options.turn);
   const exercise = routeExerciseOf(descriptor.route, descriptor.executable);
   if (!exercise) return `the selected route ${JSON.stringify(descriptor.route)} has no registered no-model exercise`;
   const h = trusted.stages.harness.harness;
@@ -282,6 +540,9 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   const kind = canonicalExerciseKind(exercise.kind);
   if (!kind) return `the registered exercise ${exercise.id} has no recognised kind`;
   // The recorded kind is the registered one (or its canonical name): a diagnostic is never a handshake.
+  if (h.kind === "harness-turn") {
+    return "the harness stage did not exercise the selected harness route: a harness-turn record is checked only against its registered turn";
+  }
   if (h.route !== descriptor.route || h.exercise !== exercise.id || (h.kind !== kind && h.kind !== exercise.kind) ||
       h.argvDigest !== routeArgvDigest(exercise) || h.completed !== true || !isDigest(h.transcriptDigest)) {
     return "the harness stage did not exercise the selected harness route";
@@ -317,8 +578,9 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
  * role's actor, target and outcome comes from what the observer saw. It throws when the
  * observation is not sound, so a failed control can never be serialized as a pass.
  */
-export function controlObservationOfTrusted(trusted: TrustedBootstrapObservation, descriptor: EffectiveLaunchDescriptor): ControlObservation {
-  const defect = trustedObservationError(trusted, descriptor);
+export function controlObservationOfTrusted(trusted: TrustedBootstrapObservation, descriptor: EffectiveLaunchDescriptor,
+  options?: StrictCheckOptions): ControlObservation {
+  const defect = trustedObservationError(trusted, descriptor, options);
   if (defect) throw new Error("No control observation for an unsound bootstrap: " + defect);
   const { probe, harness } = trusted.stages;
   const tag = evidenceDigest({ controls: TRUSTED_BOOTSTRAP_FORMAT, challenge: trusted.challenge }).slice(7, 23);
@@ -357,8 +619,9 @@ export function controlObservationOfTrusted(trusted: TrustedBootstrapObservation
  * a pure derivation of a sound trusted observation: the launcher binds exactly this value
  * into the receipts and their control observation. It throws for an unsound observation.
  */
-export function harnessStageOfTrusted(trusted: TrustedBootstrapObservation, descriptor: EffectiveLaunchDescriptor): HarnessStageEvidence {
-  const defect = trustedObservationError(trusted, descriptor);
+export function harnessStageOfTrusted(trusted: TrustedBootstrapObservation, descriptor: EffectiveLaunchDescriptor,
+  options?: StrictCheckOptions): HarnessStageEvidence {
+  const defect = trustedObservationError(trusted, descriptor, options);
   if (defect) throw new Error("No harness-stage provenance for an unsound bootstrap: " + defect);
   const h = trusted.stages.harness.harness!;
   return { route: h.route, exercise: h.exercise, kind: canonicalExerciseKind(h.kind)!, denialPerformer: h.denialPerformer ?? "probe-program",
@@ -464,7 +727,7 @@ function validControls(value: ObservedControls | undefined, descriptor: Effectiv
 function sameControls(a: ObservedControls, b: ObservedControls): boolean {
   return evidenceDigest(a) === evidenceDigest(b);
 }
-export function verifyBootstrapObservation(raw: unknown, descriptor: EffectiveLaunchDescriptor): OsBootstrapObservation {
+export function verifyBootstrapObservation(raw: unknown, descriptor: EffectiveLaunchDescriptor, options?: StrictCheckOptions): OsBootstrapObservation {
   const seen = raw as Partial<OsBootstrapObservation> | null;
   if (!seen || seen.source !== "os-observer" || seen.configDigest !== bootstrapConfigDigest(descriptor) ||
       seen.challenge !== descriptor.challenge || seen.profileDir !== descriptor.profile.directory ||
@@ -476,7 +739,7 @@ export function verifyBootstrapObservation(raw: unknown, descriptor: EffectiveLa
   if (componentDefect) throw new Error("Confined bootstrap loaded components rejected: " + componentDefect);
   // A carried trusted observation must be sound and every control result must be its derivation.
   if (seen.trusted !== undefined) {
-    const defect = trustedObservationError(seen.trusted, descriptor);
+    const defect = trustedObservationError(seen.trusted, descriptor, options);
     if (defect) throw new Error("Confined bootstrap trusted observation rejected: " + defect);
     if (!sameControls(controlsFromTrusted(seen.trusted, "probe"), seen.probe!) || !sameControls(controlsFromTrusted(seen.trusted, "harness"), seen.harness!)) {
       throw new Error("Confined bootstrap control results are not derived from the trusted observation");
@@ -486,14 +749,14 @@ export function verifyBootstrapObservation(raw: unknown, descriptor: EffectiveLa
     const bound = (seen as { readonly harnessStage?: unknown }).harnessStage;
     if (seen.controlObservation !== undefined) {
       const { harnessStage: inObservation, ...observation } = seen.controlObservation as ControlObservation & { readonly harnessStage?: unknown };
-      if (evidenceDigest(observation) !== evidenceDigest(controlObservationOfTrusted(seen.trusted, descriptor))) {
+      if (evidenceDigest(observation) !== evidenceDigest(controlObservationOfTrusted(seen.trusted, descriptor, options))) {
         throw new Error("Confined bootstrap control observation is not derived from the trusted observation");
       }
-      if (inObservation !== undefined && evidenceDigest(inObservation) !== evidenceDigest(harnessStageOfTrusted(seen.trusted, descriptor))) {
+      if (inObservation !== undefined && evidenceDigest(inObservation) !== evidenceDigest(harnessStageOfTrusted(seen.trusted, descriptor, options))) {
         throw new Error("Confined bootstrap harness-stage provenance is not derived from the trusted observation");
       }
     }
-    if (bound !== undefined && evidenceDigest(bound) !== evidenceDigest(harnessStageOfTrusted(seen.trusted, descriptor))) {
+    if (bound !== undefined && evidenceDigest(bound) !== evidenceDigest(harnessStageOfTrusted(seen.trusted, descriptor, options))) {
       throw new Error("Confined bootstrap harness-stage provenance is not derived from the trusted observation");
     }
   }
@@ -505,8 +768,8 @@ export function verifyBootstrapObservation(raw: unknown, descriptor: EffectiveLa
  * control result must derive from it. The Windows runner always satisfies it; a
  * hand-assembled observation without the observer's record does not.
  */
-export function verifyTrustedBootstrapObservation(raw: unknown, descriptor: EffectiveLaunchDescriptor): OsBootstrapObservation {
-  const verified = verifyBootstrapObservation(raw, descriptor);
+export function verifyTrustedBootstrapObservation(raw: unknown, descriptor: EffectiveLaunchDescriptor, options?: StrictCheckOptions): OsBootstrapObservation {
+  const verified = verifyBootstrapObservation(raw, descriptor, options);
   if (verified.trusted === undefined) throw new Error("Confined bootstrap trusted observation rejected: the bootstrap carries no trusted observation");
   if (verified.controlObservation === undefined) throw new Error("Confined bootstrap trusted observation rejected: the bootstrap carries no control observation");
   return verified;
