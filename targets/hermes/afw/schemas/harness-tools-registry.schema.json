@@ -30,6 +30,7 @@
         "subject": { "$ref": "probe-report.schema.json#/$defs/subject" },
         "provenance": { "$ref": "#/$defs/provenance" },
         "toolName": { "type": "string", "minLength": 1 },
+        "source": { "$ref": "#/$defs/toolSource" },
         "parameters": {
           "type": "array",
           "items": { "$ref": "#/$defs/parameter" },
@@ -77,6 +78,7 @@
       "required": ["toolName"],
       "properties": {
         "toolName": { "type": "string", "minLength": 1 },
+        "source": { "$ref": "#/$defs/toolSource" },
         "parameters": {
           "type": "array",
           "items": { "$ref": "#/$defs/parameter" },
@@ -107,6 +109,27 @@
         }
       },
       "unevaluatedProperties": false
+    },
+    "toolSource": {
+      "description": "The inspection source. Historical rows without this field use the harness listing. A broker-admitted tool is a runtime mount observed on the indicated worker's own launch, with authenticated admitted calls.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": { "kind": { "const": "harness-listed" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "issuanceDigest", "admittedCalls"],
+          "properties": {
+            "kind": { "const": "broker-admitted" },
+            "issuanceDigest": { "type": "string", "pattern": "^sha-256:[a-f0-9]{64}$" },
+            "admittedCalls": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+          },
+          "additionalProperties": false
+        }
+      ]
     }
   }
 }

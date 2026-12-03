@@ -475,7 +475,26 @@
         {
           "type": "object",
           "required": ["state", "failureOutcome"],
-          "properties": { "state": { "const": "untested" }, "failureOutcome": { "type": "string", "minLength": 1 } },
+          "properties": {
+            "state": { "const": "untested" },
+            "failureOutcome": { "type": "string", "minLength": 1 },
+            "observedBy": {
+              "type": "object",
+              "description": "An instrument recorded a weaker observation. Omit this field when the instrument did not observe the dimension.",
+              "required": ["instrument", "controls"],
+              "properties": {
+                "instrument": { "type": "string", "pattern": "\\S" },
+                "controls": {
+                  "type": "array",
+                  "description": "IDs of controls the named instrument ran for this dimension, bound to this route's launch. Each receipt names this dimension in its action or target, uses one of its recognized control actions, or is the supervisor's passing <dimension>-trial receipt. A control referenced by another observed dimension cannot support this observation.",
+                  "items": { "type": "string", "minLength": 1 },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              },
+              "unevaluatedProperties": false
+            }
+          },
           "unevaluatedProperties": false
         },
         {
