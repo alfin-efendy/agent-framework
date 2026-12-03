@@ -20,7 +20,7 @@ import * as path from "node:path";
 import { evidenceDigest, ownerRunStoreGrantDigest, type WindowsCreationTokenFacts, type WindowsInspectedCreationTokenFacts } from "@afw/schemas";
 import { OsBoundaryLauncher, PooledIdentitySource, type ConfinedProcess, type EffectiveLaunchDescriptor } from "../src/boundary/index.ts";
 import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
-import type { ProbeBrokerConnection, ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
+import { forwardObserver, type ProbeBrokerConnection, type ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
 import { controlFileIdentityFromHandle, installConfinedChildCreator, type ControlFileIdentity, type WorkerJobProcess } from "../src/boundary/os-launcher.ts";
 import { registryRoot, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
@@ -157,7 +157,7 @@ export function compliantWorkerTokenFacts(sid: string): WindowsInspectedCreation
  * consumers that pass it explicitly (the integration's self-test).
  */
 export const contractLedgerBrokerEndpoint: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) =>
-  new PerWorkerBrokerEndpoint<ProbeBrokerConnection>({ ...config, observeRefusals }, authenticate, networkConnection);
+  new PerWorkerBrokerEndpoint<ProbeBrokerConnection>({ ...config, observeRefusals: forwardObserver(observeRefusals) }, authenticate, networkConnection);
 
 /** A probe broker endpoint that hands the supervisor NO observer (the callback is dropped). */
 export const silentBrokerEndpoint: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection) =>
@@ -221,8 +221,14 @@ export function confinedLauncher(options: {
   readonly creationTokenInspection?: boolean;
   /** Hold the Nth bootstrap (1-based) — inside its establishment's census lock — until `until` settles. */
   readonly holdBootstrap?: { readonly at: number; readonly until: Promise<void>; readonly entered?: () => void };
-  /** The job observer's live-process listing of a worker's job (absent: the observer offers none). */
-  readonly jobProcesses?: (descriptor: EffectiveLaunchDescriptor) => readonly WorkerJobProcess[] | undefined;
+  /** The job observer's live-process listing of a worker's job, synchronous or awaited (absent: the observer offers none). */
+  readonly jobProcesses?: (descriptor: EffectiveLaunchDescriptor) => readonly WorkerJobProcess[] | undefined | Promise<readonly WorkerJobProcess[] | undefined>;
+  /** The job observer reports a created child's job still live (no fence witness yet) while this answers true. */
+  readonly jobLive?: (descriptor: EffectiveLaunchDescriptor) => boolean;
+  /** The creator's native release of a fenced worker (default: immediate); the launcher bounds the await. */
+  readonly creatorRelease?: (workerId: string) => void | Promise<void>;
+  /** The launcher's stated budget for the creator's release. */
+  readonly creatorReleaseWaitMs?: number;
 } = {}): ConfinedLauncherFixture {
   const inspectTokens = options.creationTokenInspection ?? NATIVE_TOKEN_INSPECTION;
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
@@ -297,6 +303,7 @@ export function confinedLauncher(options: {
   const runner = inspectTokens ? bootstrapRunnerReporting((principal) => compliantWorkerTokenFacts(tokenSidOf(principal))) : trustedBootstrapRunner;
   const jobProcesses = options.jobProcesses;
   const launcher = new OsBoundaryLauncher({
+    ...(options.creatorReleaseWaitMs !== undefined ? { creatorReleaseWaitMs: options.creatorReleaseWaitMs } : {}),
     platform: options.platform ?? "win32",
     identitySource: new FixturePool(accounts),
     applier,
@@ -324,6 +331,7 @@ export function confinedLauncher(options: {
       // The job of a created child is reported terminated (the test harness's process has exited).
       observe(assignment: OperationAssignment) {
         const d = created.get(key(assignment));
+        if (d && options.jobLive?.(d)) return undefined;
         return d ? { jobObject: d.jobObject, challenge: d.challenge, assignment: structuredClone(assignment),
           observation: "terminated" as const, evidence: sha("exited:" + d.challenge) } : undefined;
       },
@@ -355,6 +363,7 @@ export function confinedLauncher(options: {
       return idle();
     },
     async finishBootstrap() { return true; },
+    ...(options.creatorRelease ? { releaseWorker: options.creatorRelease } : {}),
     // The independent effective run-store access observer (contract rounds 15-16). It reads the
     // NATIVE access entries of the registry root, the owner directory and EVERY peer directory
     // (the launcher-created inheriting sibling included) for the lease's token principal (the

@@ -29,7 +29,7 @@ import { probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORM
 import { bindLauncherCrossRunObservations, launcherIssuanceOf } from "../src/contracts/index.ts";
 import { registryRoot, runDir, runRegistryEntryPath, RunRegistry, RUN_REGISTRY_ENTRY_FILENAME } from "../src/contracts/run-registry.ts";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
-import { createProbeSessionFactory, probeInjectionToolNames, probeRunControlChannel, SUPERVISOR_GRANT } from "../src/supervisor/probe-session.ts";
+import { createProbeSessionFactory, probeHeldReleases, probeInjectionToolNames, probeRunControlChannel, SUPERVISOR_GRANT } from "../src/supervisor/probe-session.ts";
 import { grantCanonicalString } from "../src/permissions/grant.ts";
 import { readOnlyGrant, workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { RecordingGitRunner } from "./support/git-runner.ts";
@@ -1015,8 +1015,9 @@ describe("contract round 23 (RR18-02, XC22-m1): every release is requested, awai
     expect(await admitted.attempt.finish()).toBe("unopened-released");
     // Both outcomes are recorded durably, in order.
     const recorded = readFileSync(path.join(runDir(workRoot, runId), "confined", `${request.opId}.jsonl`), "utf8").trim().split("\n")
-      .map((line) => (JSON.parse(line) as { release: string }).release);
-    expect(recorded).toEqual(["held", "unopened-released"]);
+      .map((line) => { const { release, reason } = JSON.parse(line) as { release: string; reason?: string }; return reason ? `${release} (${reason})` : release; });
+    // The held record names the launcher's reason.
+    expect(recorded).toEqual(["held (native-cleanup-pending)", "unopened-released"]);
   }, BUDGET);
 });
 
@@ -1046,5 +1047,56 @@ describe("contract round 23 (item 3): the probe confirmation admits a NEVER-prob
       expect(otherCode).toBe("setting-unsupported");
       expect(fixture.opened).toHaveLength(1);
     } finally { await daemon.close(); }
+  }, 30_000);
+});
+
+describe("XC24-F3: a release still pending when a probe attempt closes is kept, retried and settled — never dropped", () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  function heldFactory(fixture: ReturnType<typeof confinedLauncher>, label: string, heldRetry: { budgetMs: number; periodMs: number }) {
+    return createProbeSessionFactory({ launcher: fixture.launcher,
+      drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
+      workRoot: freshWorkRoot(label), hostOS: HOST, release: { budgetMs: 200, retryMs: 25 }, heldRetry });
+  }
+
+  test("a started worker whose fence is still pending at close is held with its reason, retried in the background, and settles", async () => {
+    let jobLive = true;
+    const fixture = confinedLauncher({ accounts: 2, jobLive: () => jobLive });
+    const outcome = await heldFactory(fixture, "wc-r25-held-settles", { budgetMs: 10_000, periodMs: 50 }).openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const { attempt } = outcome;
+    await openWorker(fixture.launcher, attempt, 0);
+    await openWorker(fixture.launcher, attempt, 1);
+    // The job still lives: no fence witness — the launcher's typed fence result is pending, never fenced.
+    await expect(attempt.lifecycle.close()).rejects.toThrow("a: held (fence-unavailable), b: held (fence-unavailable)");
+    expect(probeHeldReleases(attempt)!.map((held) => [held.runId, held.reason]))
+      .toEqual(attempt.workers.map((worker) => [worker.runId, "fence-unavailable"]));
+    expect(attempt.workers.every((worker) => launcherIssuanceOf(worker.confinement) !== undefined)).toBe(true);
+    // The job ends: the session's own retry settles both releases on the fence.
+    jobLive = false;
+    for (let i = 0; i < 100 && probeHeldReleases(attempt)!.length > 0; i++) await sleep(50);
+    expect(probeHeldReleases(attempt)).toEqual([]);
+    expect(attempt.workers.map((worker) => launcherIssuanceOf(worker.confinement))).toEqual([undefined, undefined]);
+    await expect(attempt.lifecycle.close()).rejects.toThrow("already closed");
+  }, 30_000);
+
+  test("one that never settles within the budget is reported held with its reason (creator-release-timeout) and is retried by the next close", async () => {
+    let finishCreatorRelease!: () => void;
+    const creatorCleanup = new Promise<void>((resolve) => { finishCreatorRelease = resolve; });
+    const fixture = confinedLauncher({ accounts: 2, creatorRelease: () => creatorCleanup, creatorReleaseWaitMs: 50 });
+    const outcome = await heldFactory(fixture, "wc-r25-held-budget", { budgetMs: 300, periodMs: 50 }).openProbeAttempt(offlineRequest());
+    if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
+    const { attempt } = outcome;
+    await openWorker(fixture.launcher, attempt, 0);
+    await openWorker(fixture.launcher, attempt, 1);
+    await expect(attempt.lifecycle.close()).rejects.toThrow("held (creator-release-timeout)");
+    // Past the retry budget: still held, with the launcher's named reason, and still issued (never released early).
+    await sleep(700);
+    expect(probeHeldReleases(attempt)!.map((held) => held.reason)).toEqual(["creator-release-timeout", "creator-release-timeout"]);
+    expect(attempt.workers.every((worker) => launcherIssuanceOf(worker.confinement) !== undefined)).toBe(true);
+    // The creator's cleanup completes: the next close asks again and every worker is fenced.
+    finishCreatorRelease();
+    expect(await attempt.lifecycle.close()).toMatchObject({ released: true });
+    expect(probeHeldReleases(attempt)).toEqual([]);
+    expect(attempt.workers.map((worker) => launcherIssuanceOf(worker.confinement))).toEqual([undefined, undefined]);
   }, 30_000);
 });

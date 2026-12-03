@@ -43,7 +43,7 @@ import { readOnlyLaunchAssignment, type OperationAssignment, type WriterFenceSou
 import { registryRoot, runDir } from "../contracts/run-registry.ts";
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import {
-  NON_WINDOWS_BACKEND_PREREQUISITE, observeIssuedFence,
+  NON_WINDOWS_BACKEND_PREREQUISITE, observeIssuedFenceResult,
   type EstablishedConfinement, type LaunchOutcome, type LaunchRequest, type UnopenedRelease,
 } from "../boundary/os-launcher.ts";
 import { PerWorkerBrokerEndpoint, type BrokerPeer } from "../boundary/broker-endpoint.ts";
@@ -435,23 +435,59 @@ export interface ConfinedReleaseOptions {
  */
 export async function releaseConfinedWorker(launcher: ConfinedWorkerLauncher["launcher"], confinement: EstablishedConfinement,
   assignment: OperationAssignment, checkout: string, grant: Grant, options: ConfinedReleaseOptions = {}): Promise<ConfinedRelease> {
+  return (await releaseConfinedWorkerResult(launcher, confinement, assignment, checkout, grant, options)).release;
+}
+
+/**
+ * Why a release is still held — the launcher's own named condition, never a guess:
+ * `registry-busy` / `registry-unavailable` / `native-cleanup-pending` (its pending unopened
+ * release), `fence-unavailable` / `creator-release-timeout` (its typed fence result for a
+ * started worker: no witness yet, or the creator's bounded release still running — both
+ * retriable), `unknown` (no live issuance answers) or `release-failed` (the release threw).
+ */
+export type ConfinedHeldReason = "registry-busy" | "registry-unavailable" | "native-cleanup-pending" | "fence-unavailable"
+  | "creator-release-timeout" | "unknown" | "release-failed";
+
+/** A release's outcome with the reason of a release still held at its budget. */
+export type ConfinedReleaseResult =
+  | { readonly release: "unopened-released" | "fenced" }
+  | { readonly release: "held"; readonly reason: ConfinedHeldReason };
+
+/**
+ * `releaseConfinedWorker` with the reason of a held result (the same semantics). A started
+ * worker is returned only on the launcher's typed fence result (round 25:
+ * `observeIssuedFenceResult`): `fenced` returns it; a `pending` result — the fence not
+ * observable yet, or `creator-release-timeout` — is held and retried within the budget,
+ * never treated as fenced.
+ */
+export async function releaseConfinedWorkerResult(launcher: ConfinedWorkerLauncher["launcher"], confinement: EstablishedConfinement,
+  assignment: OperationAssignment, checkout: string, grant: Grant, options: ConfinedReleaseOptions = {}): Promise<ConfinedReleaseResult> {
   const deadline = Date.now() + (options.budgetMs ?? CONFINED_RELEASE_BUDGET_MS);
   const retryMs = options.retryMs ?? CONFINED_RELEASE_RETRY_MS;
-  const fence = async () => await observeIssuedFence(confinement.fenceSource, assignment, checkout, grantCanonicalString(grant))
-    .catch(() => undefined);
+  const fence = async (): Promise<ConfinedHeldReason | "fenced"> => {
+    try {
+      const result = await observeIssuedFenceResult(confinement.fenceSource, assignment, checkout, grantCanonicalString(grant));
+      return result.state === "fenced" ? "fenced" : result.reason;
+    } catch { return "fence-unavailable"; }
+  };
   for (;;) {
     let result: UnopenedRelease | undefined;
+    let reason: ConfinedHeldReason = "release-failed";
     if (launcher.releaseUnopened) {
       try { result = await launcher.releaseUnopened(confinement); } catch { result = undefined; }
     }
-    if (result?.state === "released") return "unopened-released";
+    if (result?.state === "released") return { release: "unopened-released" };
+    if (result?.state === "pending") reason = result.reason;
+    if (result?.state === "unknown") reason = "unknown";
     // A started child (or no unopened release to request, or no live issuance answering):
-    // only the launcher's own fence witness returns its leases.
+    // only the launcher's own typed fence result returns its leases.
     if (!launcher.releaseUnopened || result?.state === "started" || result?.state === "unknown") {
-      if (await fence()) return "fenced";
+      const fenced = await fence();
+      if (fenced === "fenced") return { release: "fenced" };
+      if (result?.state !== "unknown") reason = fenced;
     }
     // Only a pending release or a started worker awaiting its witness can still settle.
-    if (!launcher.releaseUnopened || result?.state === "unknown" || Date.now() + retryMs > deadline) return "held";
+    if (!launcher.releaseUnopened || result?.state === "unknown" || Date.now() + retryMs > deadline) return { release: "held", reason };
     await new Promise((resolve) => setTimeout(resolve, retryMs));
   }
 }
@@ -575,8 +611,8 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
     try { broker.close(); } catch { /* the launcher claimed it */ }
     // The mismatched worker was never opened: return its leases through the launcher's
     // unopened release (accountable; never a fence witness).
-    const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant, launch.release);
-    recordRelease(input.runDir, request, release, "mismatched-establishment");
+    const outcome = await releaseConfinedWorkerResult(launch.launcher, confinement, assignment, request.worktree.path, stepGrant, launch.release);
+    recordRelease(input.runDir, request, outcome, "mismatched-establishment");
     return { established: false, error: refusal("execution-boundary-failed",
       "the launcher returned an establishment that does not bind this route, binary and grant",
       "inspect the launcher; a mismatched establishment is never dispatched", { state: "failed", route: resolved.route }) };
@@ -605,10 +641,10 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
         // NOT final — the next `finish()` requests and awaits it again (contract round 23).
         finished ??= (async () => {
           abort.abort();
-          const release = await releaseConfinedWorker(launch.launcher, confinement, assignment, request.worktree.path, stepGrant, launch.release);
-          try { recordRelease(input.runDir, request, release, "settled"); } catch { /* the release itself already happened */ }
-          if (release === "held") finished = undefined;
-          return release;
+          const outcome = await releaseConfinedWorkerResult(launch.launcher, confinement, assignment, request.worktree.path, stepGrant, launch.release);
+          try { recordRelease(input.runDir, request, outcome, "settled"); } catch { /* the release itself already happened */ }
+          if (outcome.release === "held") finished = undefined;
+          return outcome.release;
         })();
         return finished;
       },
@@ -617,7 +653,7 @@ export async function establishConfinedWorker(input: ConfinedDispatchInput): Pro
 }
 
 /** Durably record how one confined attempt's leases were returned. */
-function recordRelease(runDir: string, request: DispatchRequest, release: ConfinedRelease, after: string): void {
+function recordRelease(runDir: string, request: DispatchRequest, outcome: ConfinedReleaseResult, after: string): void {
   appendDurable(path.join(runDir, "confined", `${request.opId}.jsonl`),
-    { opId: request.opId, attemptId: request.attemptId, release, after });
+    { opId: request.opId, attemptId: request.attemptId, release: outcome.release, ...("reason" in outcome ? { reason: outcome.reason } : {}), after });
 }

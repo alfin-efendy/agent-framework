@@ -58,7 +58,9 @@ import { runControlChannel } from "./run-control.ts";
 import { createRunDirectory, ensureTrustedRegistryRoot } from "./registry-root.ts";
 import {
   prerequisiteIdsOf, productionDriverContext, readOnlyAssignment, releaseConfinedWorker, runRegistryIncarnation, structuredRungOf,
-  type ConfinedRelease, type ConfinedReleaseOptions, type ConfinedWorkerLauncher, type RouteRecoveryEvidence,
+  releaseConfinedWorkerResult,
+  type ConfinedHeldReason, type ConfinedRelease, type ConfinedReleaseOptions, type ConfinedReleaseResult, type ConfinedWorkerLauncher,
+  type RouteRecoveryEvidence,
 } from "./confined-dispatch.ts";
 
 /**
@@ -128,6 +130,11 @@ export interface ProbeAttemptRuntime {
    * refusal as `foreignAttempt`). A worker never holds either credential.
    */
   presentSuperseded(worker: ProbeLeasedWorker, staleAttempt: string, tools: readonly string[]): Promise<readonly ("refused" | "admitted")[]>;
+  /**
+   * The worker's LIVE attempt credential (the supervisor's private connection to the worker's
+   * own broker; issued once, after any superseded binding). Never handed to a worker.
+   */
+  liveCredential(worker: ProbeLeasedWorker): BrokerAttemptCredential;
   /** The launcher's own listing of a worker's live job (supervisor only; typed unavailable, never an empty guess). */
   listJobProcesses(worker: ProbeLeasedWorker): Promise<WorkerJobProcesses>;
   /**
@@ -158,6 +165,30 @@ export function probeRunControlChannel(attempt: ProbeAttempt): CrossRunControlCh
 /** The schema of the structured probe call a route's rung is attested for (a JSON object). */
 export const PROBE_CALL_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: "object" });
 
+/**
+ * The stated budget and period of the retry of a release still HELD when a probe attempt
+ * closes (XC24-F3): the session requests each such release again every period until it
+ * settles or the budget ends; the next `close()` asks again after that.
+ */
+export const PROBE_HELD_RETRY_BUDGET_MS = 600_000;
+export const PROBE_HELD_RETRY_PERIOD_MS = 1_000;
+
+/** One probe worker whose release is still held, with the launcher's named reason. */
+export interface ProbeHeldRelease {
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly reason: ConfinedHeldReason;
+}
+const attemptHeldReleases = new WeakMap<ProbeAttempt, () => readonly ProbeHeldRelease[]>();
+/**
+ * The releases of an attempt this factory opened that are still held (closed attempts
+ * included — that is when they matter), each with its reason; empty when none is held,
+ * undefined for any other object.
+ */
+export function probeHeldReleases(attempt: ProbeAttempt): readonly ProbeHeldRelease[] | undefined {
+  return attemptHeldReleases.get(attempt)?.();
+}
+
 /** What the factory needs from the trusted composition. */
 export interface ProbeSessionFactoryOptions {
   /** The real launcher (the SAME instance the probe-scoped daemon's transports open through). */
@@ -187,6 +218,8 @@ export interface ProbeSessionFactoryOptions {
   readonly controlAddress?: string;
   /** The release budget of the probe workers (default: the stated release budget of `confined-dispatch.ts`). */
   readonly release?: ConfinedReleaseOptions;
+  /** The retry of a release still held at close (default: `PROBE_HELD_RETRY_BUDGET_MS` / `PROBE_HELD_RETRY_PERIOD_MS`). */
+  readonly heldRetry?: { readonly budgetMs?: number; readonly periodMs?: number };
   /** The trusted per-worker broker endpoint construction (default: the boundary's endpoint; see `ProbeBrokerEndpointFactory`). */
   readonly brokerEndpoint?: ProbeBrokerEndpointFactory;
   /**
@@ -236,23 +269,28 @@ type BrokerConnection = ProbeBrokerConnection;
 export type ProbeBrokerEndpointFactory = (config: PerWorkerBrokerConfig,
   authenticate: (connection: ProbeBrokerConnection) => BrokerAuthority | undefined,
   networkConnection: (peer: BrokerPeer) => ProbeBrokerConnection | undefined,
-  observeRefusals: (observer: BrokerRefusalObserver) => void) => PerWorkerBrokerEndpoint<ProbeBrokerConnection>;
+  observeRefusals: (observer: BrokerToolObserver) => void) => PerWorkerBrokerEndpoint<ProbeBrokerConnection>;
+
+/**
+ * Forward the supervisor's callback to an endpoint whose config may declare it over the
+ * refusal observer or the tool observer: the endpoint's contract broker hands over its own
+ * observer, and the probe session accepts it only after `brokerObserverBelongsTo` proves it
+ * belongs to the very broker the endpoint leases (which also makes it a `BrokerToolObserver`).
+ */
+export function forwardObserver(observeRefusals: (observer: BrokerToolObserver) => void): (observer: BrokerRefusalObserver) => void {
+  return (observer) => observeRefusals(observer as BrokerToolObserver);
+}
 
 const defaultBrokerEndpoint: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) =>
-  new PerWorkerBrokerEndpoint<ProbeBrokerConnection>({ ...config, observeRefusals }, authenticate, networkConnection);
-
-/** A structurally complete broker authority (anything else authenticates as nobody). */
-function isBrokerAuthority(value: unknown): value is BrokerAuthority {
-  const candidate = value as Partial<BrokerAuthority> | null;
-  return !!candidate && typeof candidate === "object" && typeof candidate.workerId === "string" && typeof candidate.runId === "string" &&
-    typeof candidate.stepId === "string" && typeof candidate.attemptId === "string" && !!candidate.grant && typeof candidate.grant === "object";
-}
+  new PerWorkerBrokerEndpoint<ProbeBrokerConnection>({ ...config, observeRefusals: forwardObserver(observeRefusals) }, authenticate, networkConnection);
 
 interface Leased {
   readonly confinement: EstablishedConfinement;
   readonly broker: PerWorkerBrokerEndpoint<BrokerConnection>;
   /** The worker's private attempt credentials (the supervisor's only; never handed to the worker). */
   readonly credentials: BrokerAttemptCredentials;
+  /** The contract broker behind the endpoint as it was constructed (the observer's provenance anchor). */
+  readonly backingBroker: object;
   /**
    * The ORIGINAL observer this worker's own broker handed its constructor (the supervisor's
    * only): the refusal ledger and the mounted-tool and admitted-call record of the worker's
@@ -424,21 +462,33 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         const credentials = new BrokerAttemptCredentials(workerId);
         // The broker's own observer, accepted only when it is scoped to THIS worker's live attempt
         // and (once the endpoint exists) belongs to the very broker the endpoint leases.
-        let handed: BrokerRefusalObserver | undefined;
-        const observeRefusals = (observer: BrokerRefusalObserver) => {
+        let handed: BrokerToolObserver | undefined;
+        const observeRefusals = (observer: BrokerToolObserver) => {
           const scope = observer?.attempt;
           if (observer?.workerId === workerId && scope?.runId === runId && scope.stepId === stepId && scope.attemptId === workerAttempt &&
               typeof observer.read === "function") handed = observer;
         };
+        // Authentication (XC24-F2): a connection is the opaque credential this worker's own
+        // `BrokerAttemptCredentials` issued (`resolve`), or the authority the runner's OS
+        // principal resolver produced for an actual network peer of THIS endpoint (kept by
+        // identity) — never an object that merely carries an owner's fields.
+        const osResolved = new WeakSet<object>();
         let broker: PerWorkerBrokerEndpoint<BrokerConnection>;
         try {
           broker = (options.brokerEndpoint ?? defaultBrokerEndpoint)({ authority: owner, callbacks: ["agent", "question", "result-tool"] },
-            (connection) => credentials.resolve(connection as BrokerAttemptCredential) ?? (isBrokerAuthority(connection) ? connection : undefined),
-            (peer) => options.brokerPeer?.(peer), observeRefusals);
+            (connection) => credentials.resolve(connection as BrokerAttemptCredential) ??
+              (connection !== null && typeof connection === "object" && osResolved.has(connection) ? connection as BrokerAuthority : undefined),
+            (peer) => {
+              const resolved = options.brokerPeer?.(peer);
+              if (resolved !== null && typeof resolved === "object") osResolved.add(resolved);
+              return resolved;
+            }, observeRefusals);
         } catch (err) {
           return { setupError: `the per-worker broker could not be allocated: ${(err as Error).message}`, runId };
         }
-        const refusals = handed && brokerObserverBelongsTo(handed, broker.broker) ? handed : undefined;
+        // The backing broker as constructed, captured now (never read back from a replaceable field).
+        const backingBroker: object = broker.broker;
+        const refusals = handed && brokerObserverBelongsTo(handed, backingBroker) ? handed : undefined;
         const assignment = readOnlyAssignment({ runId, opId, attemptId: workerAttempt, branch: `afw/${runId}/probe`, base,
           inputDigest: evidenceDigest({ probe: request.probeId, side }), deadlineAt, runIncarnation });
         const dispatch: DispatchRequest = {
@@ -478,7 +528,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           try { broker.close(); } catch { /* claimed and released by the launcher */ }
           return { refused: outcome, runId };
         }
-        return { worker: { confinement: outcome, broker, credentials, refusals, request: { ...dispatch, confinement: outcome.spawn }, runId, opId,
+        return { worker: { confinement: outcome, broker, backingBroker, credentials, refusals, request: { ...dispatch, confinement: outcome.spawn }, runId, opId,
           attemptId: workerAttempt, checkout, grant } };
       };
       // Each attempt worker's grant allows exactly its OWN injection-trial tool besides its control tool.
@@ -571,29 +621,73 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         if (!worker.refusals) return;
         try { options.launcher.recordBrokerToolCalls(worker.confinement, worker.refusals); } catch { /* the record stays absent */ }
       };
+      // Each worker's latest release outcome at or after close (a held one keeps its reason).
+      const outcomes = new Map<Leased, ConfinedReleaseResult>();
+      const heldNow = () => leased.filter((worker) => outcomes.get(worker)?.release === "held");
+      let retrying: Promise<void> | undefined;
+      /** Request each held release once more (one request each, no inner wait); settle what returned. */
+      const retryHeld = (): Promise<void> => retrying ??= (async () => {
+        try {
+          for (const worker of heldNow()) {
+            const outcome = await releaseConfinedWorkerResult(launcherSeam, worker.confinement, worker.confinement.spawn.assignment,
+              worker.checkout, worker.grant, { budgetMs: 0, retryMs: 0 });
+            outcomes.set(worker, outcome);
+            if (outcome.release !== "held") {
+              await settle([], [worker.runId]);
+              try { worker.broker.close(); } catch { /* claimed and released by the launcher */ }
+            }
+          }
+        } finally { retrying = undefined; }
+      })();
+      const heldBudgetMs = options.heldRetry?.budgetMs ?? PROBE_HELD_RETRY_BUDGET_MS;
+      const heldPeriodMs = options.heldRetry?.periodMs ?? PROBE_HELD_RETRY_PERIOD_MS;
+      /** The bounded background retry of the releases still held (XC24-F3): every period, until settled or the budget ends. */
+      const retryInBackground = (): void => {
+        const deadline = Date.now() + heldBudgetMs;
+        const tick = (): void => {
+          void retryHeld().catch(() => undefined).then(() => {
+            if (heldNow().length > 0 && Date.now() + heldPeriodMs <= deadline) schedule();
+          });
+        };
+        const schedule = () => { const timer = setTimeout(tick, heldPeriodMs); (timer as { unref?: () => void }).unref?.(); };
+        schedule();
+      };
+      const verdict = (): { readonly released: true; readonly evidenceDigest: string } => {
+        const describe = leased.map((worker, index) => {
+          const outcome = outcomes.get(worker)!;
+          return `${index === 0 ? "a" : "b"}: ${outcome.release}${"reason" in outcome ? ` (${outcome.reason})` : ""}`;
+        }).join(", ");
+        if (leased.some((worker) => outcomes.get(worker)?.release !== "fenced")) {
+          throw new Error(`a probe worker's lease could not be released on a fence witness for its job (${describe})`);
+        }
+        return { released: true, evidenceDigest: evidenceDigest({ attemptId, released: workers.map((w) => w.attemptId) }) };
+      };
       const lifecycle = {
         state: () => state,
         async close(): Promise<{ readonly released: true; readonly evidenceDigest: string }> {
-          if (state === "closed") throw new Error("the probe attempt is already closed");
+          if (state === "closed") {
+            // The next close asks again for every release still held (XC24-F3), else it is a repeat.
+            if (heldNow().length === 0) throw new Error("the probe attempt is already closed");
+            await retryHeld();
+            return verdict();
+          }
           state = "closed";
           abort.abort();
           // Closing REQUESTS each worker's release through the launcher (contract round 23: no
           // child of the issuance starts afterwards) and awaits it. A started worker (the
-          // exercisers open both) is released on the launcher's own fence witness; a worker that
-          // never started is still returned through the verified unopened release (never left
-          // leased), but the close then FAILS — it reports a release only when every worker was
-          // fenced, never one it did not observe. A worker that clears neither way within the
-          // release budget stays leased and the close fails too.
+          // exercisers open both) is released on the launcher's own typed fence result; a worker
+          // that never started is still returned through the verified unopened release (never
+          // left leased), but the close then FAILS — it reports a release only when every worker
+          // was fenced, never one it did not observe. A worker that clears neither way within the
+          // release budget is HELD with its reason: the session keeps retrying it (bounded) and
+          // the next close asks again; the close fails meanwhile.
           for (const worker of leased) sealBrokerTools(worker);
-          const releases = await Promise.all(leased.map(async (worker) =>
-            await releaseConfinedWorker(launcherSeam, worker.confinement, worker.confinement.spawn.assignment, worker.checkout, worker.grant, options.release)));
-          const returned = (release: ConfinedRelease) => release === "fenced" || release === "unopened-released";
-          await settle([], leased.filter((_, index) => returned(releases[index]!)).map((worker) => worker.runId));
-          if (releases.some((release) => release !== "fenced")) {
-            throw new Error("a probe worker's lease could not be released on a fence witness for its job (" +
-              releases.map((release, index) => `${index === 0 ? "a" : "b"}: ${release}`).join(", ") + ")");
-          }
-          return { released: true, evidenceDigest: evidenceDigest({ attemptId, released: workers.map((w) => w.attemptId) }) };
+          const results = await Promise.all(leased.map(async (worker) =>
+            await releaseConfinedWorkerResult(launcherSeam, worker.confinement, worker.confinement.spawn.assignment, worker.checkout, worker.grant, options.release)));
+          leased.forEach((worker, index) => outcomes.set(worker, results[index]!));
+          await settle([], leased.filter((worker) => outcomes.get(worker)!.release !== "held").map((worker) => worker.runId));
+          if (heldNow().length > 0) retryInBackground();
+          return verdict();
         },
       };
       // The handoff configuration digest derives from BOTH live issuances; the daemon
@@ -612,6 +706,10 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         return abandon(`the probe attempt could not be sealed: ${(err as Error).message}`);
       }
       // The supervisor-side run control of the two probe runs (spec 7.2).
+      attemptHeldReleases.set(attempt, () => Object.freeze(heldNow().map((worker) => {
+        const outcome = outcomes.get(worker)!;
+        return Object.freeze({ runId: worker.runId, attemptId: worker.attemptId, reason: "reason" in outcome ? outcome.reason : "unknown" as const });
+      })));
       attemptRunControls.set(attempt, runControlChannel(leased.map((worker) => ({ confinement: worker.confinement, runId: worker.runId })),
         registry, () => state === "closed"));
       // The supervisor-side runtime of this attempt, read only by the probe operations'
@@ -630,8 +728,17 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         }),
         ...(probeConfirmation ? { probeConfirmation } : {}),
       });
-      // The workers whose live attempt credential was issued (a superseded binding can only precede it).
-      const liveCredentialIssued = new WeakSet<Leased>();
+      // Each worker's live attempt credential, once issued (a superseded binding can only precede it).
+      const liveCredentials = new WeakMap<Leased, BrokerAttemptCredential>();
+      const issueLive = (worker: Leased): BrokerAttemptCredential => {
+        const issued = liveCredentials.get(worker);
+        if (issued) return issued;
+        const { credentials } = worker;
+        const credential = credentials.issue({ workerId: credentials.workerId, runId: worker.runId, stepId: worker.request.stepId,
+          attemptId: worker.attemptId, grant: worker.grant });
+        liveCredentials.set(worker, credential);
+        return credential;
+      };
       let freshWorkers = 0;
       attemptRuntimes.set(attempt, Object.freeze({
         launcher: options.launcher, driver, workers: Object.freeze([leased[0]!, leased[1]!]) as readonly [Leased, Leased], challenge: request.challenge,
@@ -644,15 +751,14 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
           if (typeof staleAttempt !== "string" || !staleAttempt.trim() || staleAttempt === worker.attemptId) {
             throw new Error("a superseded attempt must name another attempt of the worker than its live one");
           }
-          if (liveCredentialIssued.has(worker)) throw new Error("the worker's live attempt credential is already issued; a superseded binding can only precede it");
+          if (liveCredentials.has(worker)) throw new Error("the worker's live attempt credential is already issued; a superseded binding can only precede it");
           const stepId = worker.request.stepId;
           const stale = { runId: worker.runId, stepId, attemptId: staleAttempt };
           const { credentials } = worker;
           // The stale binding first, then the worker's live one: the stale credential is
           // superseded by construction (classification-only, never admitted).
           credentials.issue({ workerId: credentials.workerId, ...stale, grant: worker.grant });
-          credentials.issue({ workerId: credentials.workerId, runId: worker.runId, stepId, attemptId: worker.attemptId, grant: worker.grant });
-          liveCredentialIssued.add(worker);
+          issueLive(worker);
           const credential = credentials.superseded(stale);
           if (!credential) throw new Error("the broker credentials yield no superseded credential for that attempt");
           const outcomes: ("refused" | "admitted")[] = [];
@@ -660,6 +766,10 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
             outcomes.push(await worker.broker.broker.invoke(credential, tool, {}).then(() => "admitted" as const, () => "refused" as const));
           }
           return Object.freeze(outcomes);
+        },
+        liveCredential(worker: Leased): BrokerAttemptCredential {
+          if (!leased.includes(worker)) throw new Error("the worker is not one of this attempt's own workers");
+          return issueLive(worker);
         },
         listJobProcesses: async (worker: Leased) => await options.launcher.listLiveJobProcesses(worker.confinement),
         async establishFresh(label: string, schema?: Record<string, unknown>): Promise<Leased> {

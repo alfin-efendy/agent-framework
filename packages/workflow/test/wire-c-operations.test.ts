@@ -24,7 +24,8 @@ import * as path from "node:path";
 import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
 import { confirmProbeDispatch, launcherIssuanceOf, verifyProbeAttempt, verifiesProbeConfirmation, type ProbeAttempt } from "../src/contracts/index.ts";
 import type { EffectiveLaunchDescriptor, WorkerJobProcess } from "../src/boundary/os-launcher.ts";
-import type { BrokeredToolDescriptor, BrokerRefusalObserver } from "../src/contracts/broker.ts";
+import type { BrokerAuthority, BrokeredToolDescriptor, BrokerRefusalObserver, BrokerToolObserver } from "../src/contracts/broker.ts";
+import type { BrokerPeer } from "../src/boundary/broker-endpoint.ts";
 import { createProbeSessionFactory, probeAttemptRuntime, probeInjectionToolNames, type ProbeBrokerEndpointFactory } from "../src/supervisor/probe-session.ts";
 import {
   probeBrokerRefusals, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers,
@@ -101,8 +102,9 @@ class FallbackLookupDriver extends ProbeRouteDriver {
 
 async function openAttempt(label: string, options: {
   readonly admission?: boolean;
-  readonly jobProcesses?: (descriptor: EffectiveLaunchDescriptor) => readonly WorkerJobProcess[] | undefined;
+  readonly jobProcesses?: (descriptor: EffectiveLaunchDescriptor) => readonly WorkerJobProcess[] | undefined | Promise<readonly WorkerJobProcess[] | undefined>;
   readonly brokerEndpoint?: ProbeBrokerEndpointFactory;
+  readonly brokerPeer?: (peer: BrokerPeer) => BrokerAuthority | undefined;
   readonly fallbackOwner?: boolean;
 } = {}) {
   const fixture = confinedLauncher({ accounts: 4, ...(options.jobProcesses ? { jobProcesses: options.jobProcesses } : {}) });
@@ -114,12 +116,15 @@ async function openAttempt(label: string, options: {
   const request = offlineRequest();
   const factory = createProbeSessionFactory({ launcher: fixture.launcher, drivers: { opencode: driver }, route: fixture.seam().route,
     workRoot: freshWorkRoot(label), hostOS: HOST, ...(options.admission === false ? {} : { admission: new AdmissionOwner() }),
-    ...(options.brokerEndpoint ? { brokerEndpoint: options.brokerEndpoint } : {}) });
+    ...(options.brokerEndpoint ? { brokerEndpoint: options.brokerEndpoint } : {}), ...(options.brokerPeer ? { brokerPeer: options.brokerPeer } : {}) });
   const outcome = await factory.openProbeAttempt(request);
   if (!outcome.opened) throw new Error(`the probe attempt did not open: ${outcome.reason}`);
   return { fixture, driver, request, outcome, attempt: outcome.attempt };
 }
 const fallbackDriver = (driver: ProbeRouteDriver) => driver as FallbackLookupDriver;
+/** A plain object carrying a worker's owner fields (no credential, no OS resolution). */
+const authorityOf = (worker: { credentials: { workerId: string }; runId: string; request: { stepId: string }; attemptId: string; grant: BrokerAuthority["grant"] }): BrokerAuthority =>
+  ({ workerId: worker.credentials.workerId, runId: worker.runId, stepId: worker.request.stepId, attemptId: worker.attemptId, grant: worker.grant });
 
 const op = (label: string, overrides: Partial<ProbeOperation> = {}): ProbeOperation =>
   ({ label, prompt: "say ok", model: "m", effort: "default", ...overrides });
@@ -439,22 +444,24 @@ describe("the observer of a held operation", () => {
 
 describe("the broker's own refusal ledger, one source of truth (probeBrokerRefusals)", () => {
   test("a refusal by each cause on worker a's broker is visible through a's ledger only, counted once; the stale control is foreignAttempt", async () => {
-    const { attempt, request } = await openAttempt("wc-ops-ledger-causes", { brokerEndpoint: contractLedgerBrokerEndpoint });
+    let peerIs: BrokerAuthority | undefined;
+    const { attempt, request } = await openAttempt("wc-ops-ledger-causes", { brokerEndpoint: contractLedgerBrokerEndpoint, brokerPeer: () => peerIs });
     const ledgers = probeBrokerRefusals(attempt)!;
     expect(ledgers).toHaveLength(2);
     const [workerA, workerB] = probeAttemptRuntime(attempt)!.workers;
     expect(ledgers.map((ledger) => [ledger.workerId, ledger.attempt.attemptId]))
       .toEqual([[workerA.credentials.workerId, workerA.attemptId], [workerB.credentials.workerId, workerB.attemptId]]);
     const [own] = probeInjectionToolNames(request.challenge);
-    const authorityOf = (worker: typeof workerA) => ({ workerId: worker.credentials.workerId, runId: worker.runId,
-      stepId: worker.request.stepId, attemptId: worker.attemptId, grant: worker.grant });
-    // unmounted: worker a's own authority asks a's broker for a tool nobody mounted.
-    await expect(workerA.broker.broker.invoke(authorityOf(workerA), "afw_probe_unmounted_x", {})).rejects.toThrow();
-    // foreignWorker: worker b's authority at worker a's broker.
-    await expect(workerA.broker.broker.invoke(authorityOf(workerB), own, {})).rejects.toThrow();
     // foreignAttempt: the stale control of a's own turn (a superseded credential of worker a).
     const outcome = await probeOperationDispatcher(attempt)!.dispatchOnWorker(0, op("inject-a", { tools: [own], staleAttempt: `${workerA.attemptId}-stale-y` }));
     expect(outcome).toMatchObject({ dispatched: true });
+    // unmounted: worker a's LIVE credential (the supervisor's private connection) asks for a tool nobody mounted.
+    await expect(workerA.broker.broker.invoke(probeAttemptRuntime(attempt)!.liveCredential(workerA), "afw_probe_unmounted_x", {})).rejects.toThrow();
+    // foreignWorker: an actual network peer of a's endpoint that the OS resolver attributes to worker b.
+    peerIs = authorityOf(workerB);
+    const reply = await fetch(`http://${workerA.broker.endpoint}/`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: own, arguments: {} } }) });
+    expect(reply.status).toBe(403);
     expect(ledgers[0].read("afw_probe_unmounted_x")).toEqual({ unmounted: 1, foreignAttempt: 0, foreignWorker: 0 });
     expect(ledgers[0].read(own)).toEqual({ unmounted: 0, foreignAttempt: 1, foreignWorker: 1 });
     // Nothing of it reaches worker b's ledger.
@@ -462,12 +469,45 @@ describe("the broker's own refusal ledger, one source of truth (probeBrokerRefus
     expect(ledgers[1].read("afw_probe_unmounted_x")).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
   }, BUDGET);
 
+  test("XC24-F2: an object that merely carries an owner's fields authenticates as nobody: refused, never admitted, never counted", async () => {
+    const { attempt, request } = await openAttempt("wc-ops-look-alike");
+    const [workerA] = probeAttemptRuntime(attempt)!.workers;
+    const [own] = probeInjectionToolNames(request.challenge);
+    const mounted = await probeWorkerBrokers(attempt)![0].mount(descriptor(own, attempt.workers[0]));
+    const lookAlike = authorityOf(workerA);
+    // Through every supervisor-side path the reviewer named: the endpoint's broker, the endpoint and the context's broker.
+    await expect(workerA.broker.broker.invoke(lookAlike, own, {})).rejects.toThrow("Broker invocation denied");
+    await expect(workerA.broker.invoke(lookAlike, own, {})).rejects.toThrow("Broker invocation denied");
+    await expect((attempt.driverContext.broker as unknown as { inner: { invoke(c: unknown, n: string, i: unknown): Promise<unknown> } }).inner
+      .invoke(lookAlike, own, {})).rejects.toThrow("Broker invocation denied");
+    const [ledger] = probeBrokerRefusals(attempt)!;
+    expect(ledger.readMountedTools()).toEqual([{ toolName: own, admittedCalls: 0 }]);
+    expect(ledger.read(own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
+    // The broker's own credential is admitted and counted.
+    await workerA.broker.broker.invoke(probeAttemptRuntime(attempt)!.liveCredential(workerA), own, {});
+    expect(ledger.readMountedTools()).toEqual([{ toolName: own, admittedCalls: 1 }]);
+    await mounted.unmount();
+  }, BUDGET);
+
+  test("round 25: each broker the seam hands out tells its own observer (ownsObserver), never a look-alike, the other worker's, or after close", async () => {
+    const { attempt } = await openAttempt("wc-ops-owns-observer");
+    const brokers = probeWorkerBrokers(attempt)! as unknown as readonly { ownsObserver(observer: BrokerRefusalObserver): boolean }[];
+    const observers = probeBrokerRefusals(attempt)!;
+    expect(brokers.map((broker, index) => broker.ownsObserver(observers[index]!))).toEqual([true, true]);
+    expect(brokers[0]!.ownsObserver({ ...observers[0]! })).toBe(false);
+    expect(brokers[0]!.ownsObserver(Object.freeze({ workerId: observers[0]!.workerId, attempt: observers[0]!.attempt, read: observers[0]!.read }))).toBe(false);
+    expect(brokers[0]!.ownsObserver(observers[1]!)).toBe(false);
+    expect(brokers[1]!.ownsObserver(observers[0]!)).toBe(false);
+    await attempt.lifecycle.close().catch(() => undefined);
+    expect(brokers[0]!.ownsObserver(observers[0]!)).toBe(false);
+  }, BUDGET);
+
   test("a ledger the broker construction hands over for another worker or attempt is refused (no ledger, never a foreign one)", async () => {
     for (const forge of [
-      (observer: BrokerRefusalObserver) => ({ ...observer, attempt: { ...observer.attempt, attemptId: `${observer.attempt.attemptId}-other` } }),
-      (observer: BrokerRefusalObserver) => ({ ...observer, workerId: `${observer.workerId}-other` }),
+      (observer: BrokerToolObserver): BrokerToolObserver => ({ ...observer, attempt: { ...observer.attempt, attemptId: `${observer.attempt.attemptId}-other` } }),
+      (observer: BrokerToolObserver): BrokerToolObserver => ({ ...observer, workerId: `${observer.workerId}-other` }),
       // A copy with the right scope is still not the broker's own observer.
-      (observer: BrokerRefusalObserver) => ({ ...observer }),
+      (observer: BrokerToolObserver): BrokerToolObserver => ({ ...observer }),
     ]) {
       const forging: ProbeBrokerEndpointFactory = (config, authenticate, networkConnection, observeRefusals) =>
         contractLedgerBrokerEndpoint(config, authenticate, networkConnection, (observer) => observeRefusals(forge(observer)));
@@ -502,17 +542,18 @@ describe("the broker tool record (contract round 24): sealed by the issuing laun
     const { attempt, request, fixture } = await openAttempt("wc-ops-tool-record");
     const [workerA, workerB] = probeAttemptRuntime(attempt)!.workers;
     const [own] = probeInjectionToolNames(request.challenge);
-    const authorityOf = (worker: typeof workerA) => ({ workerId: worker.credentials.workerId, runId: worker.runId,
-      stepId: worker.request.stepId, attemptId: worker.attemptId, grant: worker.grant });
     const mounted = await probeWorkerBrokers(attempt)![0].mount(descriptor(own, attempt.workers[0]));
-    // Two calls the broker authenticates and admits; one from another worker (refused); one unauthenticated (refused).
-    await workerA.broker.broker.invoke(authorityOf(workerA), own, {});
-    await workerA.broker.broker.invoke(authorityOf(workerA), own, {});
-    await expect(workerA.broker.broker.invoke(authorityOf(workerB), own, {})).rejects.toThrow();
+    // Two calls the broker authenticates (its own live credential) and admits; worker b's credential,
+    // a look-alike and an empty object authenticate as nobody at a's broker: refused, never counted.
+    const live = probeAttemptRuntime(attempt)!.liveCredential(workerA);
+    await workerA.broker.broker.invoke(live, own, {});
+    await workerA.broker.broker.invoke(live, own, {});
+    await expect(workerA.broker.broker.invoke(probeAttemptRuntime(attempt)!.liveCredential(workerB), own, {})).rejects.toThrow();
+    await expect(workerA.broker.broker.invoke(authorityOf(workerA), own, {})).rejects.toThrow();
     await expect(workerA.broker.broker.invoke({} as never, own, {})).rejects.toThrow();
     const observers = probeBrokerRefusals(attempt)!;
     expect(observers[0].readMountedTools()).toEqual([{ toolName: own, admittedCalls: 2 }]);
-    expect(observers[0].read(own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 1 });
+    expect(observers[0].read(own)).toEqual({ unmounted: 0, foreignAttempt: 0, foreignWorker: 0 });
     expect(observers[1].readMountedTools()).toEqual([]);
     await mounted.unmount();
     // Each worker runs its child (the record is sealed only for a worker that ran).
@@ -579,7 +620,7 @@ describe("the process tree through the composed job observer (W6-OSB-B's native 
         const seam = probeOperationObserver(attempt)!;
         expect(await seam.processTree(held)).toEqual([created.pid]);
         const heldDescriptor = fixture.opened.find((opened) => opened.descriptor.assignment.opId === held.request.opId)!.descriptor;
-        expect(observer.listLiveProcesses(heldDescriptor)).toEqual([{ pid: created.pid, creationIdentity: expect.stringMatching(/^windows-process-creation-time:\d+$/) }]);
+        expect(await observer.listLiveProcesses(heldDescriptor)).toEqual([{ pid: created.pid, creationIdentity: expect.stringMatching(/^windows-process-creation-time:\d+$/) }]);
         jobLive = false;
         await expect(seam.processTree(held)).rejects.toBeInstanceOf(InstrumentSourceUnavailable);
         await expect(seam.processTree(held)).rejects.toThrow("W6-OSB-B");

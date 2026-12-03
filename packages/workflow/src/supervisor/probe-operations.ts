@@ -13,7 +13,8 @@ import * as path from "node:path";
 import { evidenceDigest, verifyCapabilityEvidence } from "@afw/schemas";
 import type { BackendHandle, DispatchRecovery } from "../contracts/backend-handle.ts";
 import { lookupRecordedOperation } from "../drivers/operation-recovery.ts";
-import type { BrokerToolObserver, McpBrokerTransport } from "../contracts/broker.ts";
+import { brokerObserverBelongsTo, type BrokerRefusalObserver, type BrokerToolObserver, type McpBrokerTransport } from "../contracts/broker.ts";
+import type { Grant } from "../permissions/grant.ts";
 import { confirmProbeDispatch, type ProbeAttempt, type ProbeConfirmation } from "../contracts/probe-handoff.ts";
 import type { AdmissionRequest } from "../contracts/admission.ts";
 import type { DispatchRequest, DriverContext } from "../drivers/types.ts";
@@ -372,9 +373,31 @@ export const probeWorkerBrokers: ProbeWorkerBrokers = (attempt) => {
   const runtime = liveRuntime(attempt);
   if (!runtime) return undefined;
   const [a, b] = runtime.workers;
-  return Object.freeze([new GrantCheckedBroker(a.broker, a.grant), new GrantCheckedBroker(b.broker, b.grant)]) as
-    readonly [McpBrokerTransport, McpBrokerTransport];
+  const live = () => !runtime.closed();
+  return Object.freeze([new ProbeWorkerBroker(a.broker, a.grant, a.backingBroker, live), new ProbeWorkerBroker(b.broker, b.grant, b.backingBroker, live)]) as
+    readonly [ProbeWorkerBroker, ProbeWorkerBroker];
 };
+
+/**
+ * One attempt worker's broker as the probe seams hand it out: the production grant check of
+ * the worker's own grant, plus `ownsObserver(observer)` — the contract's provenance predicate
+ * (`brokerObserverBelongsTo`) applied to the BACKING contract broker beneath this wrapper (the
+ * one captured when the worker's endpoint was constructed), so a consumer that holds only
+ * this wrapper can check an observer's provenance (round 25). False for a look-alike with
+ * matching fields, for another worker's observer, and once the attempt is closed.
+ */
+export class ProbeWorkerBroker extends GrantCheckedBroker {
+  readonly #backing: object;
+  readonly #live: () => boolean;
+  constructor(inner: McpBrokerTransport, grant: Grant, backing: object, live: () => boolean) {
+    super(inner, grant);
+    this.#backing = backing;
+    this.#live = live;
+  }
+  ownsObserver(observer: BrokerRefusalObserver): boolean {
+    return this.#live() && brokerObserverBelongsTo(observer, this.#backing);
+  }
+}
 
 /**
  * The supervisor observer's refusal ledgers of both attempt workers' brokers, in worker order
