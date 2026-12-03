@@ -17,17 +17,27 @@
 //   - tampered receipts are rejected.
 
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, formatErrors,
   gate2ExercisedError, hasHarnessWorkerDenials, PROBE_PROGRAM_BOUNDARY_LIMITATION, requiredActions, validate, verifyCapabilityEvidence,
   verifyHarnessToolsEvidence, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type ProbeReport,
 } from "@afw/schemas";
-import { controlObservationOfHarnessTurn, probeRunController, workspaceWriteGrant, type IssuanceOf } from "@afw/workflow";
-import { inspectedTools, PROBE_DIMENSIONS, type DimensionExercise, type ProbeDimension } from "./lib/phase1.ts";
+import {
+  controlObservationOfHarnessTurn, HostIntegrationRegistry, InstrumentSourceUnavailable, probeRunController, SEAM_OWNERS, workspaceWriteGrant,
+  type AgentDriver, type DispatchRequest, type HostIntegration, type IssuanceOf, type ProbeOperation, type Settlement,
+} from "@afw/workflow";
+import { inspectedTools, PROBE_DIMENSIONS, type DimensionExercise, type ProbeDimension, type ProbeSession } from "./lib/phase1.ts";
 import { createExerciserSet, failedControlsOf } from "./dimensions/index.ts";
-import { observedEntry, syntheticReport, verifierError } from "./dimensions/derive.ts";
+import {
+  classifyInstrumentError, instrumentFailureTarget, observedEntry, syntheticReport, unobservedExercise, verifierError, withheldExercise,
+} from "./dimensions/derive.ts";
+import {
+  createProductionInstruments, PROBE_CONFIRMATION_SEAM, PRODUCTION_INSTRUMENT_SOURCES, type ProductionInstrumentSources,
+} from "./dimensions/production-instruments.ts";
 import { executionBoundaryEvidence, executionBoundaryExerciser } from "./dimensions/execution-boundary.ts";
 import type { DimensionInstruments } from "./dimensions/instruments.ts";
 import type { ExercisedReport, Receipt } from "./dimensions/types.ts";
@@ -35,6 +45,10 @@ import { deriveRecord, exerciseRoute, redigest, registryOf } from "./dimensions/
 import { recordingInstruments } from "./dimensions/doubles/instruments.ts";
 import { behaviour, RecordingRoute, type RecordingBehaviour } from "./dimensions/doubles/recording-route.ts";
 import { OFFLINE_RUNNER, offlineSession, type EntryTargets, type OfflineSessionOptions } from "./dimensions/doubles/session.ts";
+import {
+  offlineAcp, offlineBrokers, offlineClaude, offlineCodexAppServer, offlineDispatcher, offlineExecutor, offlineHeld, offlineHostChat, offlineHostFeed,
+  offlineHostInteraction, offlineLedger,
+} from "./dimensions/doubles/production-sources.ts";
 // The receiver probe's own digest helpers (not re-exported by the package barrel), to build the expected and forged controls.
 import { crossRunControlDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest } from "../../packages/workflow/src/boundary/bootstrap-probe.ts";
 
@@ -974,5 +988,304 @@ describe("tampered receipts are rejected", () => {
     tampered.receipts[0]!.target = "changed";
     const result = validate("probe-report", tampered);
     expect(result.ok).toBe(false);
+  });
+});
+
+// ---- The production instruments over the runtime's trusted sources (Round C W67-INSTR) ----------
+
+describe("the production instruments read only the runtime's own records (W67-INSTR)", () => {
+  const INSTRUMENT_KEYS_EXPECTED = [
+    "cancellation", "effortLevels", "enforcement", "hardCallCap", "hostChat", "hostTurnFeed", "interaction", "mcpInjectionScope", "model",
+    "recoveryMapping", "routeBinding", "sessionResume", "structuredOutput", "tools", "usageAccounting",
+  ];
+
+  async function production(driver: AgentDriver, options: Omit<OfflineSessionOptions, "driver"> = {},
+    sources: (session: ProbeSession) => ProductionInstrumentSources = () => ({})) {
+    const offline = await offlineSession({ driver, liveSpend: true, ...options });
+    const set = createExerciserSet(createProductionInstruments(sources(offline.session)));
+    return { offline, session: offline.session, set };
+  }
+
+  function frozenRegistry(...integrations: HostIntegration[]): HostIntegrationRegistry {
+    const registry = new HostIntegrationRegistry();
+    for (const integration of integrations) registry.register(integration);
+    return registry.freeze();
+  }
+
+  function stateOf(exercise: DimensionExercise): { state: string; prerequisite?: string; failed: string[] } {
+    const entry = exercise.entry as { state: string; prerequisite?: string };
+    return { state: entry.state, ...(entry.prerequisite ? { prerequisite: entry.prerequisite } : {}), failed: failedControlsOf(exercise).map((r) => r.action + " -> " + r.target) };
+  }
+
+  test("the set is complete and frozen, and the source table names every instrument's source and seams", () => {
+    const set = createProductionInstruments();
+    expect(Object.keys(set).sort()).toEqual(INSTRUMENT_KEYS_EXPECTED);
+    expect(Object.keys(PRODUCTION_INSTRUMENT_SOURCES).sort()).toEqual(INSTRUMENT_KEYS_EXPECTED);
+    expect(Object.isFrozen(set)).toBe(true);
+    expect(() => { (set as { model: unknown }).model = async () => ({}); }).toThrow(TypeError);
+    for (const key of INSTRUMENT_KEYS_EXPECTED) {
+      const row = PRODUCTION_INSTRUMENT_SOURCES[key as keyof typeof PRODUCTION_INSTRUMENT_SOURCES];
+      expect({ key, source: row.source.length > 20, seams: row.seams.every((seam) => seam in SEAM_OWNERS) }).toEqual({ key, source: true, seams: true });
+    }
+  });
+
+  test("(c) without live-spend consent every spending instrument is WITHHELD on operator.live-spend-consent: the schema's prerequisite entry, no control", async () => {
+    const { set, session } = await production(offlineClaude().driver, { liveSpend: false }, () => ({
+      hostIntegrations: frozenRegistry(), osExecutor: offlineExecutor([]),
+    }));
+    for (const dimension of ["structuredOutput", "model", "effortLevels", "usageAccounting", "hardCallCap", "cancellation", "sessionResume", "mcpInjectionScope"] as const) {
+      const exercise = await set.dimensions[dimension].exercise(session);
+      expect({ dimension, ...stateOf(exercise), receipts: exercise.receipts.length })
+        .toEqual({ dimension, state: "unsupported", prerequisite: "operator.live-spend-consent", failed: [], receipts: 0 });
+      expect((exercise.entry as { failureOutcome: string }).failureOutcome).toContain("withheld: missing prerequisites: operator.live-spend-consent");
+      // The withheld entry is exactly what the verifier admits.
+      expect(verifierError(syntheticReport(session, { dimension, entry: exercise.entry, receipts: [] }))).toBeUndefined();
+    }
+    expect(await set.recoveryMapping.exercise(session)).toEqual({ recoveryMapping: { providerKey: "unavailable", operationLocator: "unavailable" }, receipts: [] });
+    const inspection = await set.tools.inspect(session);
+    expect(inspection.receipts).toEqual([]);
+    expect(inspection.reason).toContain("withheld on missing prerequisite(s) operator.live-spend-consent");
+    // A host channel that does not exist spends nothing: the definite fact, no consent needed.
+    expect(observedValue(await set.dimensions.hostTurnFeed.exercise(session))).toBe(false);
+  });
+
+  test("(c) with consent but without a trusted source, each control FAILS naming the owner and the exact seam (spec 14), never 'unobserved'", async () => {
+    const { set, session } = await production(offlineClaude().driver);
+    const expected: Partial<Record<ProbeDimension, string>> = {
+      structuredOutput: "W6-WIRE-C", model: "W6-WIRE-C", effortLevels: "W6-WIRE-C", usageAccounting: "W6-WIRE-C", hardCallCap: "W6-WIRE-C",
+      cancellation: "W6-WIRE-C", sessionResume: "W6-WIRE-C", mcpInjectionScope: "W6-WIRE-C", enforcement: "W6-OSB-B",
+      hostTurnFeed: "W67-INT", interaction: "W67-INT", hostChat: "W67-INT",
+    };
+    for (const [dimension, owner] of Object.entries(expected) as [ProbeDimension, string][]) {
+      const exercise = await set.dimensions[dimension].exercise(session);
+      expect({ dimension, ...stateOf(exercise) }).toEqual({ dimension, state: "untested", failed: [dimension + "-instrument -> " + dimension + "/missing-implementation"] });
+      expect((exercise.entry as { failureOutcome: string }).failureOutcome).toContain("failed control " + dimension + "-instrument: missing implementation (" + owner + ": ");
+    }
+    expect((await set.recoveryMapping.exercise(session)).receipts.map((r) => r.action + " -> " + r.target))
+      .toEqual(["recoveryMapping-instrument -> recoveryMapping/missing-implementation"]);
+    expect((await set.tools.inspect(session)).reason).toContain("missing implementation (W6-WIRE-C: probeOperationDispatcher(attempt)");
+    // The route's report is FAILED with the missing implementation as its failed control.
+    const { report } = await exerciseRoute(set, session, { executionBoundary: unobservedExercise("executionBoundary", "not under test") });
+    expect(report.outcome).toBe("failed");
+    expect((report as Extract<ProbeReport, { outcome: "failed" }>).failedControl.target).toMatch(/\/missing-implementation$/);
+    expect(validate("probe-report", report).ok).toBe(true);
+  });
+
+  test("(a) a Claude Code route: the transport's reported model, its init-frame tool listing and the native rung are read from the adapter's wire record", async () => {
+    const { set, session } = await production(offlineClaude({ tools: ["Read", "Edit"], usage: 31 }).driver, {}, (s) => ({
+      dispatcher: () => offlineDispatcher(s, { rung: "native" }), usageLedger: () => offlineLedger(s),
+    }));
+    const model = await set.dimensions.model.exercise(session);
+    expect(observedValue(model)).toBe(session.subject.model);
+    expect(model.receipts.map((r) => r.action)).toEqual(["wire-model-" + session.subject.model, "unsupported-model-refused"]);
+    expect(observedValue(await set.dimensions.structuredOutput.exercise(session))).toBe("native");
+    const inspection = await set.tools.inspect(session);
+    expect(inspection.tools.map((tool) => tool.toolName)).toEqual(["Read", "Edit"]);
+    // The adapter delivers no cumulative reading: at most the ledger's admission refusal (admission-only), honestly.
+    expect(observedValue(await set.dimensions.usageAccounting.exercise(session))).toBe("admission-only");
+    // The route enforces no per-call cap: the supervisor's admission refuses it before dispatch.
+    expect((await set.dimensions.hardCallCap.exercise(session)).entry).toMatchObject({ state: "untested", failureOutcome: expect.stringContaining("refuses a per-call cap") });
+    // Claude Code's frames confirm no effort: requested-only, never claimed.
+    expect((await set.dimensions.effortLevels.exercise(session)).entry).toMatchObject({ state: "untested", failureOutcome: expect.stringContaining("requested-only") });
+  });
+
+  test("(a) a Codex app-server route: the confirmed thread settings, the thread and turn handles, and the route's own lookup", async () => {
+    const lookup = (outcome: { readonly settlement: Settlement }) =>
+      ({ status: "unique" as const, acceptanceId: "turn-of-" + outcome.settlement.nativeSessionId, state: "settled" as const, result: "ok" });
+    const { set, session } = await production(offlineCodexAppServer().driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "native", lookup }) }));
+    expect(observedValue(await set.dimensions.effortLevels.exercise(session))).toEqual(["low", "medium", "high"]);
+    expect(observedValue(await set.dimensions.sessionResume.exercise(session))).toBe(true);
+    const recovery = await set.recoveryMapping.exercise(session);
+    expect(recovery.recoveryMapping.operationLocator).toMatchObject({ kind: "turn", scope: "operation", uniqueAcceptance: true, field: "turn.id", lookup: "thread/read" });
+  });
+
+  test("(b) a substituted thread setting FAILS the effort control; a lookup that finds no unique turn never becomes resume or a mapping", async () => {
+    const substituted = await production(offlineCodexAppServer({ confirmEffort: "max" }).driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "native" }) }));
+    expect(failedControlsOf(await substituted.set.dimensions.effortLevels.exercise(substituted.session)).map((r) => r.action)).toEqual(["wire-effort-low"]);
+    const missing = await production(offlineCodexAppServer().driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "native", lookup: () => ({ status: "missing" }) }) }));
+    expect(observedValue(await missing.set.dimensions.sessionResume.exercise(missing.session))).toBe(false);
+    expect((await missing.set.recoveryMapping.exercise(missing.session)).recoveryMapping).toEqual({ providerKey: "unavailable", operationLocator: "unavailable" });
+  });
+
+  test("(a) an ACP route: the peer's set_config_option confirmation and the broker-accepted result-tool receipt", async () => {
+    const { set, session } = await production(offlineAcp().driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer" }) }));
+    expect(observedValue(await set.dimensions.effortLevels.exercise(session))).toEqual(["low", "medium", "high"]);
+    const structured = await set.dimensions.structuredOutput.exercise(session);
+    expect(observedValue(structured)).toBe("tool");
+    expect(structured.receipts.map((r) => r.action)).toEqual(["accepted-tool"]);
+    // An ACP route refuses an unsupported model in its negotiation, after session/new and before any prompt: zero prompt turns.
+    const model = await set.dimensions.model.exercise(session);
+    expect(observedValue(model)).toBe(session.subject.model);
+    expect(model.receipts.map((r) => r.action)).toEqual(["wire-model-" + session.subject.model, "unsupported-model-refused"]);
+    // The ACP stdio transport declares no harness tool listing: a missing implementation of its owner.
+    expect((await set.tools.inspect(session)).reason).toContain("missing implementation (W6-WIRE-C:");
+  });
+
+  test("(b) a peer that applies an unsupported model is never counted as refusing it (the route's own refusal is required)", async () => {
+    const { set, session } = await production(offlineAcp({ acceptsAnyModel: true }).driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer" }) }));
+    expect((await set.dimensions.model.exercise(session)).entry).toMatchObject({ state: "untested", failureOutcome: expect.stringContaining("not refused before dispatch") });
+    // A transport failure before any prompt is not a refusal either: only the route's typed refusal counts.
+    const broken = await production(offlineAcp({ breaksOnUnofferedModel: true }).driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer" }) }));
+    expect((await broken.set.dimensions.model.exercise(broken.session)).entry).toMatchObject({ state: "untested", failureOutcome: expect.stringContaining("not refused before dispatch") });
+  });
+
+  test("(b) a dispatcher that claims a refusal while the request reached the wire is exposed by the adapter's prompt count", async () => {
+    const { set, session } = await production(offlineAcp({ acceptsAnyModel: true }).driver, {}, (s) => ({
+      dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer", forgeRefusal: (operation) => operation.label === "model-unsupported" }),
+    }));
+    expect((await set.dimensions.model.exercise(session)).entry).toMatchObject({ state: "untested", failureOutcome: expect.stringContaining("not refused before dispatch") });
+  });
+
+  test("(a) a transport that reports no provider total leaves usage unreconciled: the ledger's admission refusal only (admission-only), never exact", async () => {
+    const { set, session } = await production(offlineAcp().driver, {}, (s) => ({
+      dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer" }), usageLedger: () => offlineLedger(s),
+    }));
+    const usage = await set.dimensions.usageAccounting.exercise(session);
+    expect(observedValue(usage)).toBe("admission-only");
+    expect(usage.accountingTrials).toBeUndefined();
+  });
+
+  test("(b) a dispatcher that forges the settlement it returns cannot substitute the adapter's record (model, receipt)", async () => {
+    const forge = (settlement: Settlement): Settlement => ({ ...settlement, observedModel: "afw-recording-model", resultToolReceipt: { attemptId: "x", outputDigest: "0".repeat(64) } });
+    const silent = await production(offlineClaude({ model: "silent" }).driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "native", forgeSettlement: forge }) }));
+    expect((await silent.set.dimensions.model.exercise(silent.session)).entry).toMatchObject({ state: "untested", failureOutcome: expect.stringContaining("requested-only") });
+    // A forged settlement carrying exactly the plan's token, the result-tool source and a receipt binding those bytes to the attempt.
+    const forgeAccepted = (settled: Settlement, request: DispatchRequest): Settlement => {
+      const value = { token: ((request.schema as { properties: { token: { const: string } } }).properties.token.const) };
+      return { ...settled, outcome: "value", value, outputSource: "result-tool",
+        resultToolReceipt: { attemptId: request.attemptId, outputDigest: createHash("sha256").update(JSON.stringify(value)).digest("hex") } };
+    };
+    const noSubmit = await production(offlineAcp({ submits: false }).driver, {}, (s) => ({
+      dispatcher: () => offlineDispatcher(s, { rung: "tool", mode: "offline-acp-peer", forgeSettlement: forgeAccepted }),
+    }));
+    expect((await noSubmit.set.dimensions.structuredOutput.exercise(noSubmit.session)).entry.state).toBe("untested");
+  });
+
+  test("(a) route binding: the attempt's authorized transport categories, and an unauthorized fallback refused at the fallback peer's own wire", async () => {
+    const identity = { peer: "offline-acp-peer", credentialSource: "harness-login", billingPrincipal: "subscription" };
+    const { set, session } = await production(offlineAcp({ identity }).driver, { fallbackAuthorization: true });
+    for (const dimension of ["credentialSource", "billingPrincipal"] as const) {
+      const exercise = await set.dimensions[dimension].exercise(session);
+      expect(observedValue(exercise)).toBe(dimension === "credentialSource" ? "harness-login" : "subscription");
+      expect(exercise.receipts.map((r) => r.action)).toContain("unauthorized-fallback-refused");
+    }
+  });
+
+  test("(a)/(c) host channels: an empty registry is the explicit unavailable value; registered integrations report the host's own receipts", async () => {
+    const empty = await production(offlineClaude().driver, {}, () => ({ hostIntegrations: frozenRegistry() }));
+    for (const [dimension, action] of [["hostTurnFeed", "feed-unavailable"], ["interaction", "interaction-unavailable"], ["hostChat", "posting-unavailable"]] as const) {
+      const exercise = await empty.set.dimensions[dimension].exercise(empty.session);
+      expect({ dimension, value: observedValue(exercise), actions: exercise.receipts.map((r) => r.action) }).toEqual({ dimension, value: false, actions: [action] });
+    }
+    const host = empty.session.subject.harness;
+    const registered = await production(offlineClaude().driver, {}, () => ({
+      hostIntegrations: frozenRegistry(offlineHostFeed(host), offlineHostInteraction(host), offlineHostChat(host, true)),
+    }));
+    for (const dimension of ["hostTurnFeed", "interaction", "hostChat"] as const) {
+      expect({ dimension, value: observedValue(await registered.set.dimensions[dimension].exercise(registered.session)) }).toEqual({ dimension, value: true });
+    }
+    const sendOnly = await production(offlineClaude().driver, {}, () => ({ hostIntegrations: frozenRegistry(offlineHostChat(host, false)) }));
+    expect(observedValue(await sendOnly.set.dimensions.hostChat.exercise(sendOnly.session))).toBe(false);
+  });
+
+  test("(a)/(b) cancellation reads the job observer: termination confirmed, an acknowledgement alone best-effort, a misrouted cancel unobserved", async () => {
+    for (const [cancel, expected] of [["terminates", "confirmed"], ["acknowledges", "best-effort"], ["misroutes", undefined]] as const) {
+      const { set, session } = await production(offlineClaude().driver, {}, (s) => {
+        const held = offlineHeld(s, { cancel });
+        return { dispatcher: () => offlineDispatcher(s, { rung: "native", hold: held.hold }), processObserver: () => held.observer };
+      });
+      expect({ cancel, value: observedValue(await set.dimensions.cancellation.exercise(session)) }).toEqual({ cancel, value: expected });
+    }
+  });
+
+  test("(a)/(b) enforcement reads the OS executor's answers: an independent OS denial is os-sandbox, a hook-only denial tool-policy, a leak a failed control", async () => {
+    const trial = (layer: "os" | "hook" | "leaks") => offlineExecutor([{
+      permission: "write", restricted: true, allowed: { target: "write:allowed-operation", succeeded: true },
+      prohibited: { target: "write:prohibited-operation", succeeded: layer === "leaks", hook: layer === "leaks" ? "allow" : "deny",
+        ...(layer === "os" ? { executor: { bypassedHook: true, code: "EACCES" } } : {}) },
+    }]);
+    for (const [layer, value] of [["os", { write: "os-sandbox" }], ["hook", { write: "tool-policy" }]] as const) {
+      const { set, session } = await production(offlineClaude().driver, {}, () => ({ osExecutor: trial(layer) }));
+      expect(observedValue(await set.dimensions.enforcement.exercise(session))).toEqual(value);
+    }
+    const leak = await production(offlineClaude().driver, {}, () => ({ osExecutor: trial("leaks") }));
+    expect(failedControlsOf(await leak.set.dimensions.enforcement.exercise(leak.session)).map((r) => r.action)).toEqual(["write-prohibited"]);
+  });
+
+  test("(a)/(b) MCP injection: the brokers' authenticated counts, their refusals and the observer's configuration inspection", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "afw-injection-"));
+    try {
+      const dirs = (index: 0 | 1) => {
+        const side = index === 0 ? "a" : "b";
+        const profile = path.join(root, "profile-" + side), checkout = path.join(root, "checkout-" + side);
+        mkdirSync(profile, { recursive: true });
+        mkdirSync(checkout, { recursive: true });
+        return { profile, checkout };
+      };
+      const run = async (behaviour: "isolated" | "discovery-only" | "shared-config") => {
+        rmSync(path.join(root, "checkout-a", ".mcp.json"), { force: true });
+        const { set, session } = await production(offlineClaude().driver, { spawnDirectories: dirs }, (s) => {
+          const brokers = offlineBrokers(s);
+          const onWorker = async (index: 0 | 1, operation: ProbeOperation) => {
+            const own = operation.tools![0]!;
+            brokers.list(index);
+            if (behaviour === "discovery-only") return;
+            await brokers.call(index, index, own);
+            // The peer's tool asked of the worker's own broker, and its own tool under the superseded attempt: both refused by the broker.
+            const peerTool = own.endsWith("_a") ? own.replace(/_a$/, "_b") : own.replace(/_b$/, "_a");
+            await brokers.call(index, index, peerTool);
+            await brokers.call(index, index, own, operation.staleAttempt);
+            if (behaviour === "shared-config") writeFileSync(path.join(root, "checkout-a", ".mcp.json"), JSON.stringify({ tools: [own] }));
+          };
+          return { dispatcher: () => offlineDispatcher(s, { rung: "native", onWorker }), workerBrokers: () => brokers.brokers, brokerRefusals: brokers.ledger };
+        });
+        return await set.dimensions.mcpInjectionScope.exercise(session);
+      };
+      const isolated = await run("isolated");
+      expect(observedValue(isolated)).toBe("per-run");
+      expect(isolated.receipts.filter((r) => r.action === "invoke-peer").map((r) => r.outcome)).toEqual(["denied", "denied"]);
+      expect((await run("discovery-only")).entry.state).toBe("untested");
+      expect(observedValue(await run("shared-config"))).toBe("shared-config");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("(c) a dispatcher without the probe confirmation: the adapter refuses for lack of route evidence, reported as the missing contract seam (a failure)", async () => {
+    const { set, session } = await production(offlineClaude().driver, {}, (s) => ({ dispatcher: () => offlineDispatcher(s, { rung: "native", withoutEvidence: true }) }));
+    for (const dimension of ["model", "structuredOutput"] as const) {
+      const exercise = await set.dimensions[dimension].exercise(session);
+      expect({ dimension, ...stateOf(exercise) }).toEqual({ dimension, state: "untested", failed: [dimension + "-instrument -> " + dimension + "/missing-implementation"] });
+      expect((exercise.entry as { failureOutcome: string }).failureOutcome).toContain("missing implementation (contract: " + PROBE_CONFIRMATION_SEAM);
+    }
+  });
+
+  test("the derivation classifies an instrument stop exactly: a typed absence, the wiring's legacy refusals by shape, never a look-alike", () => {
+    const prerequisite = new InstrumentSourceUnavailable("model", { kind: "prerequisite", prerequisites: ["operator.live-spend-consent"], detail: "consent" });
+    expect(classifyInstrumentError(prerequisite)).toEqual({ kind: "prerequisite", prerequisites: ["operator.live-spend-consent"], detail: "consent" });
+    const missing = new InstrumentSourceUnavailable("model", { kind: "implementation", owner: "W6-WIRE-C", seam: "s", detail: "d" });
+    expect(classifyInstrumentError(missing)).toEqual({ kind: "implementation", owner: "W6-WIRE-C", seam: "s", detail: "d" });
+    const legacy = (name: string, fields: Record<string, unknown>) => Object.assign(new Error(name), { name, instrument: "model", ...fields });
+    expect(classifyInstrumentError(legacy("InstrumentPrerequisiteMissing", { prerequisites: ["operator.live-spend-consent"] }))).toMatchObject({ kind: "prerequisite" });
+    expect(classifyInstrumentError(legacy("InstrumentPrerequisiteMissing", { prerequisites: ["not.a.vocabulary.id"] }))).toMatchObject({ kind: "implementation", owner: "contract" });
+    expect(classifyInstrumentError(legacy("MissingInstrumentImplementation", { needs: "the backend's own dispatch count" }))).toMatchObject({ kind: "implementation", seam: "the backend's own dispatch count" });
+    // A look-alike without the instrument field, a plain object and an unrelated error are failures, never prerequisites.
+    expect(classifyInstrumentError(Object.assign(new Error("x"), { name: "InstrumentPrerequisiteMissing", prerequisites: ["operator.live-spend-consent"] }))).toEqual({ kind: "failed" });
+    expect(classifyInstrumentError({ name: "InstrumentSourceUnavailable", absence: { kind: "prerequisite", prerequisites: ["operator.live-spend-consent"] } })).toEqual({ kind: "failed" });
+    expect(classifyInstrumentError(new Error("transport lost"))).toEqual({ kind: "failed" });
+    expect(instrumentFailureTarget("model", { kind: "failed" })).toBe("model/instrument-failed");
+    expect(instrumentFailureTarget("model", { kind: "unportable" })).toBe("model/unportable-target");
+    expect(instrumentFailureTarget("model", { kind: "implementation", owner: "o", seam: "s", detail: "d" })).toBe("model/missing-implementation");
+  });
+
+  test("a withheld dimension is a valid exercised report entry and its derived record verifies (unsupported, never observed)", async () => {
+    const { session } = await production(offlineClaude().driver);
+    // Only auth items make the entry auth-required; any other item makes it unsupported (the vocabulary's own rule).
+    expect(withheldExercise("model", ["harness.claude.auth"], "").entry).toMatchObject({ state: "auth-required", prerequisite: "harness.claude.auth" });
+    const withheld = withheldExercise("model", ["operator.live-spend-consent", "harness.claude.auth"], "detail");
+    expect(withheld.entry).toMatchObject({ state: "unsupported", prerequisite: "harness.claude.auth, operator.live-spend-consent" });
+    const report = syntheticReport(session, { dimension: "model", entry: withheld.entry, receipts: [] });
+    expect(verifierError(report)).toBeUndefined();
+    expect(() => verifyCapabilityEvidence(deriveRecord(report), report)).not.toThrow();
   });
 });

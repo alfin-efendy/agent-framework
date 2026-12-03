@@ -4,6 +4,7 @@ import type { BrokeredMount } from "../contracts/broker.ts";
 import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } from "../structured/result-tool.ts";
 import { admittedObservedModel, dispatchRung, deliveryFailure, verifiedSettings } from "./dispatch-policy.ts";
 import type { CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
+import { openWireLog, type WireLogWriter } from "./wire-record.ts";
 
 export interface ToolReply {
   readonly text: string;
@@ -42,9 +43,24 @@ export function toolFailure(driver: string, route: string, req: DispatchRequest,
 
 export class ToolProcessOperations {
   private readonly active = new Map<string, AbortController>();
+  /** The owning adapter's wire record writer (`./wire-record.ts`); absent for an ownerless instance. */
+  private readonly wire: WireLogWriter | undefined;
+
+  /** `owner` is the adapter whose wire record this instance writes (opened once, here). */
+  constructor(owner?: { readonly id: string; readonly version: string }) {
+    this.wire = owner ? openWireLog(owner, () => ({ id: owner.id, version: owner.version })) : undefined;
+  }
 
   async run(driver: { id: string; version: string }, mode: string, transport: ToolProcessTransport,
     args: readonly string[], req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    const settlement = await this.runOnWire(driver, mode, transport, args, req, ctx);
+    this.wire?.settled(req, settlement);
+    return settlement;
+  }
+
+  private async runOnWire(driver: { id: string; version: string }, mode: string, transport: ToolProcessTransport,
+    args: readonly string[], req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    const wire = this.wire;
     const fail = (code: string, message: string) => toolFailure(driver.id, mode, req, code, message);
     let source;
     try { source = dispatchRung(driver, mode, req, ctx); }
@@ -69,12 +85,15 @@ export class ToolProcessOperations {
       const descriptor = session && mount ? { ...session.descriptor(), endpoint: mount.endpoint } : undefined;
       if (descriptor && deliveryFailure(req, ctx, descriptor)) return fail("credential-bearing-input", "The mounted tool descriptor failed delivery inspection.");
       signal.throwIfAborted();
+      // The request reaches the transport here: the worker connection is opened for it.
+      wire?.send(req, source !== "text");
       connection = await transport.connect(args, descriptor, req, ctx, signal);
       if (mount && (!await connection.discover(mount) || !mount.wasListed?.())) {
         return fail("result-tool-absent", "The worker did not discover the result tool on its own authenticated connection.");
       }
       signal.throwIfAborted();
       prompted = true;
+      wire?.prompt(req);
       const reply = await connection.prompt();
       signal.throwIfAborted();
       const observedModel = admittedObservedModel(reply.model, ctx);
@@ -85,7 +104,12 @@ export class ToolProcessOperations {
         ...(reply.sessionId ? { nativeSessionId: reply.sessionId } : {}),
         ...(observedModel !== undefined ? { observedModel } : {}),
       };
-      if (session) return { ...base, ...settleResultToolRung({ callable: true, session, expected: binding }) };
+      if (session) {
+        const settled = settleResultToolRung({ callable: true, session, expected: binding });
+        // The receipt the broker-invoked result-tool session itself accepted.
+        wire?.resultReceipt(req, session.receipt());
+        return { ...base, ...settled };
+      }
       if (typeof reply.text !== "string") throw new Error("Invalid text terminal");
       return { ...base, outcome: "value", value: reply.text, outputSource: "text" };
     } catch (error) {

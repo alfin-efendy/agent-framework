@@ -14,8 +14,25 @@
 //     workers or no wired instrument leaves the dimension unobserved; an instrument that
 //     fails before completing its control set yields a FAILED control (outcome `fail`),
 //     never a weaker claim and never an observed one.
+//   - `classifyInstrumentError` tells the three ways an instrument can stop apart, in the
+//     vocabulary the probe-report schema already has (Round C W67-INSTR):
+//       * a MISSING IMPLEMENTATION (a trusted source not provided: the owner and seam are
+//         named) is a FAILED control `<dimension>-instrument` whose target is
+//         `<dimension>/missing-implementation` (spec 14: a failure, never `unsupported`);
+//       * a MISSING PREREQUISITE (a runner or operator item from the closed vocabulary) is
+//         the schema's prerequisite-bearing unobserved entry (`unsupported` or
+//         `auth-required` with `prerequisite` naming the ids, canonical order) and no
+//         control — the dimension is withheld, never observed and never passed;
+//       * any other instrument failure stays the FAILED control, target
+//         `<dimension>/instrument-failed` (`<dimension>/unportable-target` for a machine path).
+//     An honest weaker observation (requested-only, free text, an unknown category) is the
+//     plain `untested` entry the exercisers already write.
 
-import { evidenceDigest, formatErrors, requiredActions, validate } from "@afw/schemas";
+import {
+  canonicalPrerequisites, evidenceDigest, formatErrors, formatPrerequisiteReason, isProvisioningItemId, prerequisiteStateOf, requiredActions, validate,
+  type ProvisioningItemId,
+} from "@afw/schemas";
+import { isInstrumentSourceUnavailable } from "@afw/workflow";
 import { PROBE_DIMENSIONS } from "../lib/phase1.ts";
 import { ReceiptWriter, UnportableEvidenceError, type ReceiptExtras } from "./receipts.ts";
 import type {
@@ -74,6 +91,76 @@ export function failedExercise<D extends ProbeDimension>(
     dimension, entry: unobserved("failed control " + action + ": " + reason) as DimensionExercise<D>["entry"],
     receipts: [...(options.receipts ?? []), failed],
   };
+}
+
+/** How an instrument stopped before completing its control set. */
+export type InstrumentFailure =
+  | { readonly kind: "prerequisite"; readonly prerequisites: readonly ProvisioningItemId[]; readonly detail: string }
+  | { readonly kind: "implementation"; readonly owner: string; readonly seam: string; readonly detail: string }
+  | { readonly kind: "unportable" }
+  | { readonly kind: "failed" };
+
+/** A legacy composition error recognised by its exact shape (the wiring's own typed refusals). */
+function legacyFailure(error: unknown): InstrumentFailure | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const fields = error as Error & { readonly prerequisites?: unknown; readonly needs?: unknown; readonly instrument?: unknown };
+  if (typeof fields.instrument !== "string") return undefined;
+  if (error.name === "InstrumentPrerequisiteMissing" && Array.isArray(fields.prerequisites)) {
+    const ids = fields.prerequisites as unknown[];
+    return ids.length > 0 && ids.every(isProvisioningItemId)
+      ? { kind: "prerequisite", prerequisites: canonicalPrerequisites(ids as string[]), detail: error.message }
+      : { kind: "implementation", owner: "contract", seam: "the provisioning vocabulary", detail: `a withheld instrument named no vocabulary prerequisite: ${error.message}` };
+  }
+  if (error.name === "MissingInstrumentImplementation" && typeof fields.needs === "string" && fields.needs.trim() !== "") {
+    return { kind: "implementation", owner: "W67-INSTR", seam: fields.needs, detail: error.message };
+  }
+  return undefined;
+}
+
+/**
+ * Classify an error an instrument threw: the typed `InstrumentSourceUnavailable` (its
+ * absence, prerequisites re-validated against the vocabulary), the wiring's legacy typed
+ * refusals by exact shape, an unportable control target, or a plain instrument failure.
+ * Anything not positively recognised is a failure — never a prerequisite.
+ */
+export function classifyInstrumentError(error: unknown): InstrumentFailure {
+  if (isInstrumentSourceUnavailable(error)) {
+    const absence = error.absence;
+    if (absence.kind === "prerequisite") return { kind: "prerequisite", prerequisites: [...absence.prerequisites], detail: absence.detail };
+    return { kind: "implementation", owner: absence.owner, seam: absence.seam, detail: absence.detail };
+  }
+  const legacy = legacyFailure(error);
+  if (legacy) return legacy;
+  if (error instanceof UnportableEvidenceError) return { kind: "unportable" };
+  return { kind: "failed" };
+}
+
+/** The failed control's target for a failure (a portable label carrying its kind). */
+export function instrumentFailureTarget(subject: string, failure: Exclude<InstrumentFailure, { kind: "prerequisite" }>): string {
+  return `${subject}/${failure.kind === "implementation" ? "missing-implementation" : failure.kind === "unportable" ? "unportable-target" : "instrument-failed"}`;
+}
+
+/** The reason a failed instrument control records. */
+export function instrumentFailureReason(failure: Exclude<InstrumentFailure, { kind: "prerequisite" }>): string {
+  switch (failure.kind) {
+    case "implementation": return `missing implementation (${failure.owner}: ${failure.seam}): ${failure.detail}`;
+    case "unportable": return "the instrument reported an unportable control target";
+    case "failed": return "the trusted instrument failed before completing the control set";
+  }
+}
+
+/**
+ * A dimension WITHHELD on missing runner prerequisites: the schema's prerequisite-bearing
+ * unobserved entry, no control. It is never observed and never passes; the composition
+ * reports the named items.
+ */
+export function withheldExercise<D extends ProbeDimension>(dimension: D, prerequisites: readonly ProvisioningItemId[], detail: string): DimensionExercise<D> {
+  const ids = canonicalPrerequisites(prerequisites);
+  const entry = {
+    state: prerequisiteStateOf(ids), prerequisite: ids.join(", "),
+    failureOutcome: `withheld: ${formatPrerequisiteReason(ids)}${detail.trim() ? ` (${detail.trim()})` : ""}`,
+  };
+  return { dimension, entry: entry as unknown as DimensionExercise<D>["entry"], receipts: [] };
 }
 
 /** The failed controls of an exercise: a non-empty list makes the route's report `failed`. */
@@ -164,10 +251,9 @@ export async function exerciseWith<D extends ProbeDimension, Plan, Observation>(
     result = await body((plan) => instrument(session, plan), writer);
   } catch (error) {
     if (error instanceof ExerciserDefect) throw error;
-    const reason = error instanceof UnportableEvidenceError
-      ? "the instrument reported an unportable control target"
-      : "the trusted instrument failed before completing the control set";
-    return failedExercise(dimension, writer, dimension + "-instrument", dimension, reason);
+    const failure = classifyInstrumentError(error);
+    if (failure.kind === "prerequisite") return withheldExercise(dimension, failure.prerequisites, failure.detail);
+    return failedExercise(dimension, writer, dimension + "-instrument", instrumentFailureTarget(dimension, failure), instrumentFailureReason(failure));
   }
   return selfVerify(session, result);
 }

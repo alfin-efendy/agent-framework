@@ -43,8 +43,8 @@ export interface StructuredOutputPlan {
 }
 /** One schema-bearing dispatch through the selected rung, as the transport settled it. */
 export interface StructuredOutputObservation {
-  /** The rung the route selected BEFORE prompting, from its verified capability. */
-  readonly selected: "native" | "tool" | "repair";
+  /** The rung the route selected BEFORE prompting (absent: the route selects no schema-bearing rung). */
+  readonly selected?: "native" | "tool" | "repair";
   readonly operationId: string;
   readonly attemptId: string;
   readonly outcome: "value" | "failure";

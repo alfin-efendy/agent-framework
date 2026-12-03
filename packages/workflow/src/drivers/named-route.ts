@@ -8,6 +8,7 @@ import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } fr
 import type { BrokeredMount } from "../contracts/broker.ts";
 import { admittedObservedModel, deliveryFailure, dispatchRung, verifiedSettings } from "./dispatch-policy.ts";
 import type { DispatchRequest, DriverContext, OutputSource, Settlement } from "./types.ts";
+import type { WireLogWriter } from "./wire-record.ts";
 
 export interface AuthorizedOpenCodeSession {
   readonly sessionId: string;
@@ -174,7 +175,13 @@ export class NamedRouteOperations {
     return this.options.httpSession?.installResultTool ? "result-tool" : undefined;
   }
 
-  async dispatch(driver: Driver, route: string, mode: "tool" | "repair", req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+  /**
+   * Dispatch one named-route operation. `wire` is the owning adapter's wire record writer
+   * (`./wire-record.ts`): the send is recorded where the request reaches the child or the
+   * authorized HTTP session, and each prompt turn where it is delivered.
+   */
+  async dispatch(driver: Driver, route: string, mode: "tool" | "repair", req: DispatchRequest, ctx?: DriverContext,
+    wire?: WireLogWriter): Promise<Settlement> {
     const source: OutputSource = req.schema === undefined ? "text" : mode === "tool" ? "result-tool" : "repair";
     const changes = new Set<string>();
     // The model the route's own events or HTTP acceptance reported (never the request echoed).
@@ -227,6 +234,8 @@ export class NamedRouteOperations {
           ["run", "--standalone", "--format", "json", "--model", req.model + "#" + req.effort];
         const rejected = deliveryFailure(req, ctx, args);
         if (rejected) return { ...base, outcome: "failure", failure: rejected };
+        wire?.send(req, source !== "text");
+        wire?.prompt(req);
         const child = await this.options.launcher.open(req, hermes ? "hermes" : "opencode", args, route, source);
         const reply = await cliResult(child, hermes, req, ctx, signal, changes);
         reportedModel = reply.model;
@@ -234,7 +243,10 @@ export class NamedRouteOperations {
       }
       const bound = session!;
       if (deliveryFailure(req, ctx, bound.sessionId)) return failure("credential-bearing-input", "Unsafe session locator.");
-      ctx.onBackendHandle?.({ kind: "session", value: bound.sessionId, wireMethod: "POST /session/:id/message", field: "sessionID", lookup: "GET /session/:id" });
+      wire?.send(req, source !== "text");
+      const sessionHandle: BackendHandle = { kind: "session", value: bound.sessionId, wireMethod: "POST /session/:id/message", field: "sessionID", lookup: "GET /session/:id" };
+      ctx.onBackendHandle?.(sessionHandle);
+      wire?.handle(req, sessionHandle);
       const binding = { runId: req.runId, stepId: req.stepId, attemptId: req.attemptId };
       const tool = source === "result-tool" ? new ResultToolSession(binding, req.schema!) : undefined;
       if (tool) {
@@ -249,6 +261,8 @@ export class NamedRouteOperations {
         if (deliveryFailure(req, ctx, body)) throw new Error("delivery refused");
         signal.throwIfAborted();
         accepting = true;
+        wire?.prompt(req);
+        if (attemptId !== req.attemptId) wire?.repairTurn(req);
         const response = await bound.request("/session/" + encodeURIComponent(bound.sessionId) + "/message",
           { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
         accepting = false;
@@ -266,6 +280,7 @@ export class NamedRouteOperations {
           const handle: BackendHandle = { kind: "turn", value: info.id, wireMethod: "POST /session/:id/message", field: "info.id", lookup: "GET /session/:id/message/:messageID" };
           const report = ctx.observed?.report;
           if (report?.outcome === "exercised" && matchesBackendHandle(report.recoveryMapping, handle)) ctx.onBackendHandle?.(handle);
+          wire?.handle(req, handle);
           reportedModel = eventModel(info.modelID, info.providerID);
         }
         return { sessionId: info.sessionID, turnId: info.id, text: parts.filter(p => p.type === "text").map(p => p.text).join("") };
@@ -277,6 +292,8 @@ export class NamedRouteOperations {
         const reply = await turn(req.attemptId);
         if (reply.sessionId !== bound.sessionId) return failure("session-mismatch", "The HTTP response came from another session.");
         rung = tool ? settleResultToolRung({ callable: true, session: tool, expected: binding, nativeSessionId: reply.sessionId }) : settleText(reply.text, reply.sessionId);
+        // The receipt the broker-invoked result-tool session itself accepted.
+        if (tool) wire?.resultReceipt(req, tool.receipt());
       }
       return { ...base, ...rung, ...observedEffects() };
     } catch (error) {

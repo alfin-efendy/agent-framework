@@ -178,6 +178,12 @@ export interface OfflineSessionOptions {
   readonly exclusions?: (index: 0 | 1) => readonly { readonly component: string; readonly kind: string; readonly revision: string; readonly decision: "excluded"; readonly reason: string }[];
   /** Change the components worker `index`'s bootstrap reports as loaded (default: exactly the expected set). */
   readonly loadedComponents?: (index: 0 | 1, expected: readonly { readonly name: string; readonly revision: string }[]) => readonly unknown[];
+  /** The operator's live-spend consent the session carries (default false). */
+  readonly liveSpend?: boolean;
+  /** Seal the production fallback authorization (worker 1's issued assignment and the driver's route identity) into the context. */
+  readonly fallbackAuthorization?: boolean;
+  /** Real directories for worker `index`'s issued profile and checkout (default: work-root-relative labels only). */
+  readonly spawnDirectories?: (index: 0 | 1) => { readonly profile: string; readonly checkout: string };
 }
 
 /** The receiver-recorded per-control targets a cross-run entry carries. */
@@ -305,8 +311,9 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
       jobObject: `afw-probe-job-${d.side}-${nonce}`, breakaway: "disabled", writableRoots: ownAccessOf(d.grant) === "write" ? [d.worktree] : [],
       egress: { mode: "default-deny", allow: [d.brokerEndpoint] },
       // The issued profile: the framework components its bootstrap must load, minus what it excluded (`createWorkerProfile`).
-      profile: { directory: `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}`, exclusions: [...exclusions],
+      profile: { directory: options.spawnDirectories?.(index as 0 | 1).profile ?? `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}`, exclusions: [...exclusions],
         components: BOOTSTRAP_COMPONENTS.filter((component) => !exclusions.some((exclusion) => exclusion.component === component)) },
+      ...(options.spawnDirectories ? { checkout: options.spawnDirectories(index as 0 | 1).checkout } : {}),
       route: subject.mode, executable: OFFLINE_EXECUTABLE,
       executableRevision: evidenceDigest("offline-harness-image"), grantCanonical: grantCanonicalString(d.grant), launcherRevision: OFFLINE_LAUNCHER_REVISION,
       challenge: d.workerChallenge, outputSource: "text",
@@ -367,6 +374,12 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     harnessVersion: subject.harnessVersion, probeRevision: OFFLINE_REVISION, signal: abort.signal,
     broker: { endpoint: workers[0].brokerEndpoint, workerId: workers[0].confinement.spawn.workerId, permittedCallbacks: () => [],
       async mount() { throw new Error("the offline session mounts no broker tool"); } },
+    ...(options.fallbackAuthorization && driver.routeIdentity ? {
+      fallbackAuthorization: {
+        ...driver.routeIdentity, runId: drafts[0].runId, stepId: "probe", attemptId: drafts[0].attemptId, opId: drafts[0].opId,
+        launch: "os-process" as const, grant: drafts[0].grant,
+      },
+    } : {}),
   };
   let state: "established" | "closed" = "established";
   const views = workers.map((w) => issuanceOf(w.confinement)!);
@@ -449,7 +462,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   }
   let receipt = 0;
   const session = probeSessionFromAttempt(attempt, {
-    revision: OFFLINE_REVISION, liveSpend: false, signal: abort.signal, daemon: {} as ProbeSession["daemon"], crossRun,
+    revision: OFFLINE_REVISION, liveSpend: options.liveSpend ?? false, signal: abort.signal, daemon: {} as ProbeSession["daemon"], crossRun,
     receiptId: (action) => `${OFFLINE_REVISION}/${++receipt}/${action}`,
   });
   const records = new Map(workers.map((w) => [issuanceOf(w.confinement)!.issuanceDigest, issuanceOf(w.confinement)!.issuance]));

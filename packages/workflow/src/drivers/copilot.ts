@@ -32,7 +32,7 @@ export class CopilotDriver implements AgentDriver, SelectedRouteRowAdapter {
   private readonly primary: CopilotTransport;
   private readonly useFallback: boolean;
   private readonly fallback: AgentDriver | undefined;
-  private readonly operations = new ToolProcessOperations();
+  private readonly operations = new ToolProcessOperations(this);
   private readonly activeFallbacks = new Set<string>();
 
   constructor(primary: CopilotTransport, fallback?: AgentDriver) {

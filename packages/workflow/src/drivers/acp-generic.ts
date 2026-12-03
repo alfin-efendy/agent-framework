@@ -31,6 +31,7 @@
 
 import { relativeWorktreePath } from "./worktree-path.ts";
 import { confinedNamedRoutes, type NamedRouteOperations, type NamedRouteOptions } from "./named-route.ts";
+import { openWireLog, type WireLogWriter } from "./wire-record.ts";
 import { admittedObservedModel, attestWriterRung, deliveryFailure, dispatchRung, type WriterOutputSource } from "./dispatch-policy.ts";
 import type { OperationLookup, OperationLookupResult } from "../contracts/backend-handle.ts";
 import type { BrokeredMount } from "../contracts/broker.ts";
@@ -120,6 +121,12 @@ export interface AcpTransport {
   readonly launch?: "os-process" | "scripted";
   readonly route?: string;
   readonly routeIdentity?: { readonly peer: string; readonly credentialSource: string; readonly billingPrincipal: string } | undefined;
+  /**
+   * The transport surfaces the harness's own advertised tools in `sessionNew`'s
+   * `reportedTools` (the GATE-2 tool inspection reads them from the adapter's wire
+   * record). A transport that omits this reports no harness tool listing.
+   */
+  readonly reportsTools?: boolean;
   closeSession?(sessionId: string): void;
   cancel?(sessionId: string): Promise<void>;
   /**
@@ -527,6 +534,9 @@ export class AcpPermissionBroker {
   }
 }
 
+/** Each ACP-based adapter's own wire record writer (`./wire-record.ts`). */
+const wires = new WeakMap<object, WireLogWriter>();
+
 function settingUnsupported(detail: string): ErrorEnvelope {
   return makeErrorEnvelope({
     code: "setting-unsupported",
@@ -570,6 +580,12 @@ export abstract class AcpDriverBase implements AgentDriver {
     this.launch = transport?.launch === "scripted" ? "in-process" : "os-process";
     this.now = opts.now ?? (() => Date.now());
     this.permissionDeadlineMs = opts.permissionDeadlineMs;
+    // The wire record of this adapter's transport. An ACP session lists the harness's own
+    // tools only through `session/new`'s reported tools, and only a transport that declares
+    // it surfaces them (`reportsTools`); the `tools/list` probe answers the injected result
+    // tool, which is the framework's, never the harness's.
+    wires.set(this, openWireLog(this, () => ({ id: this.id, version: this.version }),
+      transport?.reportsTools === true ? { toolListing: "session/new" } : {}));
   }
 
   abstract capability(ctx: DriverContext): Promise<CapabilityRecord>;
@@ -617,7 +633,14 @@ export abstract class AcpDriverBase implements AgentDriver {
   }
 
   async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    const settlement = await this.dispatchOnWire(req, ctx);
+    wires.get(this)?.settled(req, settlement);
+    return settlement;
+  }
+
+  private async dispatchOnWire(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     const route = this.selectedRoute();
+    const wire = wires.get(this);
     let source: OutputSource = !hasAuthorSchema(req.schema) ? "text" : this.mode === "tool" ? "result-tool" : "repair";
     // The model the PEER itself reported (its confirmed configuration, or its terminal
     // turn evidence); never the request echoed and never the worker's text.
@@ -626,7 +649,7 @@ export abstract class AcpDriverBase implements AgentDriver {
       makeErrorEnvelope({ code, message, remediation: "Verify this attempt's route and worker configuration.", retriable: false }), source, sessionId, observedModel);
     const refused = this.preflight(req, ctx);
     if (refused) return this.failureSettlement(req, refused, source);
-    if (route.kind !== "acp") return this.named.dispatch(this, route.name, this.mode, req, ctx);
+    if (route.kind !== "acp") return this.named.dispatch(this, route.name, this.mode, req, ctx, wire);
     const transport = this.transport!;
     try {
       const observed = dispatchRung(this, route.name, req, ctx);
@@ -660,6 +683,9 @@ export abstract class AcpDriverBase implements AgentDriver {
       try {
         inspect({ prompt: request.prompt, schema: request.schema ?? null, model: request.model, effort: request.effort });
         accepting = true;
+        // Every prompt turn of the operation reaches the transport here (a repair retry included).
+        wire?.prompt(req);
+        if (request.attemptId !== req.attemptId) wire?.repairTurn(req);
         const reply = await transport.prompt(sessionId, request, { permissions, inspect });
         check();
         if (deliveryFailure(req, ctx, [reply.sessionId, reply.turnId])) throw new Error("delivery-projection-failed");
@@ -693,11 +719,20 @@ export abstract class AcpDriverBase implements AgentDriver {
         };
       }
       check();
-      const { sessionId } = await transport.sessionNew(descriptor, req, source, owner.controller.signal);
+      // The request reaches the transport here: `session/new` opens the peer's session.
+      wire?.send(req, source !== "text");
+      const { sessionId, reportedTools } = await transport.sessionNew(descriptor, req, source, owner.controller.signal);
       if (!sessionId) throw new Error("Missing ACP session");
       owner.sessionId = sessionId;
       if (deliveryFailure(req, ctx, sessionId)) return fail("credential-bearing-input", "The peer returned an unsafe session locator.");
-      ctx?.onBackendHandle?.({ kind: "session", value: sessionId, wireMethod: "session/new", field: "sessionId", lookup: "session/load" });
+      const sessionHandle = { kind: "session" as const, value: sessionId, wireMethod: "session/new", field: "sessionId", lookup: "session/load" };
+      ctx?.onBackendHandle?.(sessionHandle);
+      wire?.handle(req, sessionHandle);
+      // The harness's own advertised tools (only a transport that declares `reportsTools`
+      // surfaces them; the framework's injected result tool is never the harness's).
+      if (transport.reportsTools === true && Array.isArray(reportedTools) && !deliveryFailure(req, ctx, reportedTools)) {
+        wire?.toolListing(req, reportedTools.filter((name) => name !== descriptor?.name), "session/new");
+      }
       if (owner.controller.signal.aborted) { await transport.cancel?.(sessionId); check(); }
       const negotiation = await this.negotiate(sessionId, req, ctx);
       observedModel = negotiation.model;
@@ -711,6 +746,8 @@ export abstract class AcpDriverBase implements AgentDriver {
           if (reply.sessionId !== sessionId) return fail("result-tool-binding-mismatch", "The peer changed sessions.", sessionId);
         }
         rung = settleResultToolRung({ callable, session, expected: binding, nativeSessionId: sessionId });
+        // The receipt the broker-invoked result-tool session itself accepted (never the settlement's claim).
+        wire?.resultReceipt(req, session.receipt());
       } else if (source === "repair") {
         const turns = new Set<string>();
         rung = await runRepairRung({
@@ -763,6 +800,8 @@ export abstract class AcpDriverBase implements AgentDriver {
     }
     const applied = await this.transport.setConfigOption(sessionId, { model: req.model, effort: req.effort }, req);
     if (!applied.applied) return { failure: settingUnsupported("the peer did not accept both controls") };
+    // The peer's own confirmation of the effective pair (recorded even when it conflicts).
+    wires.get(this)?.confirmed(req, { model: applied.model, effort: applied.effort }, "set-config-option");
     const model = admittedObservedModel(applied.model, ctx);
     const observed = model !== undefined ? { model } : {};
     if (applied.model !== req.model || applied.effort !== req.effort) {

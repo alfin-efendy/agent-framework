@@ -66,13 +66,14 @@ export function structuredOutputExerciser(instrument?: DimensionInstruments["str
         const schema = { type: "object", required: ["token"], additionalProperties: false, properties: { token: { const: token } } };
         const observed = await run({ token, schema });
         const missing = shortfall(observed, token);
-        if (missing) return unobservedExercise("structuredOutput", "not observed: " + missing);
-        const accepted = writer.issue("accepted-" + observed.selected, observed.attemptId, "pass", writer.worker());
-        const witness = `Attempt ${observed.attemptId} (operation ${observed.operationId}) settled through the ${observed.selected} rung selected before prompting, ` +
+        const selected = observed.selected;
+        if (missing || selected === undefined) return unobservedExercise("structuredOutput", "not observed: " + (missing ?? "the route selected no schema-bearing rung"));
+        const accepted = writer.issue("accepted-" + selected, observed.attemptId, "pass", writer.worker());
+        const witness = `Attempt ${observed.attemptId} (operation ${observed.operationId}) settled through the ${selected} rung selected before prompting, ` +
           "and the trusted side accepted exactly the probe token.";
         return {
           dimension: "structuredOutput",
-          entry: observedEntry("structuredOutput", observed.selected, [accepted], witness, STRUCTURED_OUTPUT_FAILURE),
+          entry: observedEntry("structuredOutput", selected, [accepted], witness, STRUCTURED_OUTPUT_FAILURE),
           receipts: [accepted],
         };
       }),

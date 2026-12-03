@@ -10,7 +10,16 @@ import {
 import type { AgentDriver, CancelResult, DispatchRequest, DriverContext, RouteIdentity, Settlement } from "./types.ts";
 import type { DriverRouteRow, SelectedRouteRowAdapter } from "./route-table.ts";
 import { AcpGenericDriver } from "./acp-generic.ts";
+import { openWireLog, type WireLogWriter } from "./wire-record.ts";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+
+/** Each native adapter's own wire record writer (`./wire-record.ts`). */
+const wires = new WeakMap<object, WireLogWriter>();
+
+/** The provider's output-token total a terminal frame carries (`usage.output_tokens`), or undefined. */
+function terminalOutputTokens(frame: Frame): unknown {
+  return object(frame.usage)?.output_tokens;
+}
 
 export type Frame = Record<string, unknown>;
 export function object(value: unknown): Frame | undefined {
@@ -182,6 +191,14 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
     if (owner?.routeIdentity) this.routeIdentity = { ...owner.routeIdentity };
     this.launch = this.fallback ? (this.fallback.launch === "in-process" ? "in-process" : "os-process")
       : transport.launch === "scripted" ? "in-process" : "os-process";
+    // The wire record of this adapter's OWN transport (a named fallback owner keeps its own).
+    // Claude Code's `system/init` frame lists the harness's tools; Claude Code's terminal
+    // `result` frame and Codex exec's `turn.completed` frame carry the provider's
+    // output-token total. No other native transport is claimed to report either.
+    wires.set(this, openWireLog(this, () => ({ id: this.id, version: this.version }), {
+      ...(route.id === "claude-cli" ? { toolListing: "init-frame" as const } : {}),
+      ...(route.id === "claude-cli" || (route.id === "codex-exec" && route.mode === "exec") ? { providerUsage: true } : {}),
+    }));
   }
 
   /**
@@ -250,7 +267,14 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
   }
 
   async dispatch(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
+    const settlement = await this.dispatchOnWire(req, ctx);
+    wires.get(this)?.settled(req, settlement);
+    return settlement;
+  }
+
+  private async dispatchOnWire(req: DispatchRequest, ctx?: DriverContext): Promise<Settlement> {
     const route = this.route;
+    const wire = wires.get(this);
     const changes = new Set<string>();
     let sent = false;
     // The model the TRANSPORT itself reported (an init or turn frame, or its confirmed
@@ -293,11 +317,15 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
       if (ctx?.redactor?.admitArgs(handle).kind !== "admitted") throw new NativeWireError();
       try { ctx.onBackendHandle?.(handle); }
       catch { throw new NativeWireError("backend-handle-checkpoint-failed"); }
+      wire?.handle(req, handle);
     };
     const onFrame = (value: unknown) => {
       const frame = object(value);
       if (!frame || typeof (this.id === "agy-cli" ? frame.event : frame.type) !== "string") throw new NativeWireError();
       const event = this.id === "agy-cli" ? agyEvent(frame) : frame;
+      // The first setting a transport frame itself confirmed (an init frame's model and effort),
+      // recorded before any conflict check so a substituted setting stays visible.
+      if (event.model !== undefined || event.effort !== undefined) wire?.confirmed(req, { model: event.model, effort: event.effort }, "init-frame");
       const observedId = this.id === "codex-exec" ? frame.thread_id : event.session_id;
       if (observedId !== undefined) {
         if (typeof observedId !== "string" || !observedId.trim() || (session && session !== observedId)) throw new NativeWireError();
@@ -314,6 +342,15 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
         checkpoint({ kind:"turn", value:turn, field:"turn.id", wireMethod:"turn/start", lookup:"thread/read" });
       }
       collectChanges(frame, edits, addChange);
+      // The harness's own tool listing (Claude Code `system/init`), admitted by the credential inspector.
+      if (this.id === "claude-cli" && frame.type === "system" && frame.subtype === "init" && Array.isArray(frame.tools) &&
+          ctx?.redactor?.admitArgs(frame.tools).kind === "admitted") {
+        wire?.toolListing(req, frame.tools, "init-frame");
+      }
+      // The provider's terminal output-token total, from the transport's own terminal frame.
+      if ((this.id === "claude-cli" && frame.type === "result") || (this.id === "codex-exec" && route.mode === "exec" && frame.type === "turn.completed")) {
+        wire?.providerUsage(req, terminalOutputTokens(frame));
+      }
       const reported = frameModel(this.id, frame);
       if (reportedModel === undefined && typeof reported === "string" && reported) reportedModel = reported;
       if (frame.type === "assistant") {
@@ -334,11 +371,16 @@ export class NativeDriver implements AgentDriver, SelectedRouteRowAdapter {
       if (outgoing) return fail(outgoing);
       if (signal.aborted) return fail(error("operation-cancelled"));
       sent = true;
+      // The request reaches the transport here (one prompt turn per one-shot or thread turn).
+      wire?.send(req, req.schema !== undefined);
+      wire?.prompt(req);
       const hooks: NativeHooks = { onFrame, signal, inspect: payload => {
         if (deliveryFailure(req, ctx, payload)) throw new NativeWireError("credential-bearing-input");
       }};
       const reply = route.mode === "app-server"
         ? await this.transport.withThread!(args, req, hooks, async (settings, send) => {
+            // The transport's own confirmed thread settings, recorded as confirmed even when they conflict.
+            wire?.confirmed(req, settings, "thread-settings");
             if (settings.model !== req.model || settings.effort !== req.effort) throw new NativeWireError("setting-unsupported");
             if (signal.aborted) throw new NativeWireError("operation-cancelled");
             return send();

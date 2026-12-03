@@ -13,7 +13,9 @@
 // Each mapped field carries a receipt (action `providerKey` / `operationLocator`) with
 // its lookup trial, which the verifier binds to the mapping.
 
-import { ExerciserDefect, failedControlsOf, syntheticReport, verifierError } from "./derive.ts";
+import {
+  classifyInstrumentError, ExerciserDefect, failedControlsOf, instrumentFailureTarget, syntheticReport, verifierError,
+} from "./derive.ts";
 import { isCount, present } from "./facts.ts";
 import { ReceiptWriter } from "./receipts.ts";
 import type { DimensionInstruments, LookupTrialObservation } from "./instruments.ts";
@@ -75,8 +77,12 @@ export function recoveryMappingExerciser(instrument?: DimensionInstruments["reco
         return selfVerifyMapping(session, { recoveryMapping: { providerKey, operationLocator }, receipts });
       } catch (error) {
         if (error instanceof ExerciserDefect) throw error;
-        // An instrument failure or an unportable target is a FAILED control, never a weaker mapping.
-        const failed = writer.issue("recoveryMapping-instrument", "recoveryMapping", "fail", writer.observer);
+        // A missing runner prerequisite withholds the trials (the mapping stays unavailable,
+        // no control ran); a missing implementation, an instrument failure or an unportable
+        // target is a FAILED control naming its kind, never a weaker mapping.
+        const failure = classifyInstrumentError(error);
+        if (failure.kind === "prerequisite") return { recoveryMapping: UNAVAILABLE, receipts: [] };
+        const failed = writer.issue("recoveryMapping-instrument", instrumentFailureTarget("recoveryMapping", failure), "fail", writer.observer);
         return { recoveryMapping: UNAVAILABLE, receipts: [failed] };
       }
     },

@@ -57,7 +57,7 @@ export class PiRpcDriver implements AgentDriver, SelectedRouteRowAdapter {
   readonly launch: "os-process" | "in-process";
   private readonly owner: PiTransport;
   private readonly useFallback: boolean;
-  private readonly operations = new ToolProcessOperations();
+  private readonly operations = new ToolProcessOperations(this);
 
   constructor(primary: PiTransport, fallback?: PiTransport) {
     this.useFallback = primary.available === false;

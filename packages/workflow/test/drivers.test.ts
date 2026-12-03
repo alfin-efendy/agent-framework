@@ -8,7 +8,7 @@ import { ScriptedClaudeTransport } from "./support/native.ts";
 import { ScriptedAcpTransport } from "./support/acp-transports.ts";
 import { describe, expect, test } from "bun:test";
 import { validate } from "@afw/schemas";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import * as path from "node:path";
 import {
   ClaudeCliDriver,
@@ -48,10 +48,10 @@ function dispatchRequest(over: Partial<DispatchRequest> = {}): DispatchRequest {
 
 describe("fake driver", () => {
   test("records a dispatch counter and the op ids, and probes a valid capability record", async () => {
-    const counterPath = path.join(
-      mkdtempSync(path.join(process.env.AFW_WORK_ROOT ?? ".", "suites", "fake-")),
-      "counter.log",
-    );
+    // A fresh work root has no suites directory yet: create it, so the test does not depend on run order.
+    const suites = path.join(process.env.AFW_WORK_ROOT ?? ".", "suites");
+    mkdirSync(suites, { recursive: true });
+    const counterPath = path.join(mkdtempSync(path.join(suites, "fake-")), "counter.log");
     const driver = new FakeDriver({ counterPath });
     expect(driver.dispatchCount()).toBe(0);
     await driver.dispatch(dispatchRequest({ opId: "op-a", prompt: "a" }));

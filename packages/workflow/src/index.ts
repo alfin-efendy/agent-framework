@@ -608,3 +608,9 @@ export {
 export type { RouteExercise, RouteExerciseKind, RouteExerciseChannel, RouteExerciseStep } from "./boundary/route-exercise.ts";
 export type { ReadReceipt } from "./execution-boundary.ts";
 
+// --- Phase-1 Round C W67-INSTR: the trusted measurement sources of the GATE-2 instruments ---
+// Trusted composition only: the readers over the shipped adapters' own wire record, the
+// broker counts, the configuration inspection, the host integration registry and the
+// fallback admission trial, the fail-closed absence vocabulary and the exact seams other
+// owners supply (none is a test double).
+export * from "./instruments/index.ts";

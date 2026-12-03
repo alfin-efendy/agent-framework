@@ -9,7 +9,7 @@
 // serializes an exercised route only through the contract's `inspectedTools` guard, so
 // an empty result can never become an exercised report.
 
-import { syntheticReport, verifierError } from "./derive.ts";
+import { classifyInstrumentError, instrumentFailureReason, syntheticReport, verifierError } from "./derive.ts";
 import { present, unique } from "./facts.ts";
 import { ReceiptWriter } from "./receipts.ts";
 import type { DimensionInstruments } from "./instruments.ts";
@@ -31,8 +31,16 @@ export function toolInspector(instrument?: DimensionInstruments["tools"]): ToolI
       let tools: readonly ProbedTool[];
       try {
         tools = (await instrument(session, {})).tools;
-      } catch {
-        return failed("failed control tool-inspected: the trusted tools instrument failed before listing the tools");
+      } catch (error) {
+        // A missing runner prerequisite withholds the inspection (no control ran, the reason
+        // names the items); a missing implementation is a FAILED inspection naming its owner.
+        const failure = classifyInstrumentError(error);
+        if (failure.kind === "prerequisite") {
+          return noTools(`the tool inspection is withheld on missing prerequisite(s) ${failure.prerequisites.join(", ")}: ${failure.detail}`);
+        }
+        return failed(failure.kind === "implementation"
+          ? `failed control tool-inspected: ${instrumentFailureReason(failure)}`
+          : "failed control tool-inspected: the trusted tools instrument failed before listing the tools");
       }
       const names = tools.map((tool) => tool.toolName);
       if (!names.every(present) || !unique(names)) return failed("failed control tool-inspected: the harness listed a nameless or duplicated tool");
