@@ -683,6 +683,45 @@ this section and a later section follows this section and raises the conflict.
    unchanged neutral brief, after rounds 20 and 23 (one verbatim retry each, no rewording) — so the round's
    independent verdict is the Anthropic one, and the last completed OpenAI review of the contract is its
    re-review of round 24.
+   After that review: contract rounds 26 and 27, the review's minors, and the first hosted run. Round 26
+   answered the review's contract items: one receipt belongs to one dimension and is cited once; the leased
+   broker is pinned through a binding nothing can replace (the boundary's endpoint makes its broker a fixed
+   own data property); a principal returns to the pool only on the launcher's own reading of the owner
+   directory; and the fence and release observations are typed and bounded, with named pending reasons. The
+   owners closed the minors: the detached proof waits for a child's streams to drain and reports a missing
+   observation by its own reason — the cause was the runtime delivering a child's exit before its pending
+   output on Windows when the reader was busy; the supervisor keeps, retries and names a held operation
+   worker, exposes no live worker credential and closes the worker's broker before sealing its tool record;
+   tests that spawn carry budgets above their children's timeouts.
+   The first hosted run of the pushed chain was green on Linux and red on Windows. Test rigs took their
+   worker principals from the machine's disabled non-administrator local accounts, of which the development
+   runner has four and a stock hosted image two. Every rig now needs at most two native accounts at once,
+   gives additional workers principals that only the launcher's composed account lookup answers, names a
+   shortage instead of capping silently, and honours a test-only limit so the hosted condition can be
+   reproduced locally (contract round 27 for the contract's rig; the supervisor's fixture; GATE-2's
+   rehearsal; one integration fixture call). Round 26 in turn regressed the GATE-2 self-test on Linux unseen:
+   the rehearsal's revoke of the owner-directory grant did nothing on a POSIX host, so the launcher's new
+   re-read kept every release pending. The contract owner's sandbox cannot run Linux and the stagings ran on
+   Windows; the regression was found before any push and fixed in the rehearsal. Three rules follow: every
+   staging and parity run on Windows also runs with the native-account limit set to two; a contract pass that
+   changes the launcher is run through the acceptance self-tests on Linux before it is committed; and before a
+   push the hosted workflow's suite sequence is run on both hosts from a clean checkout.
+   The harness-turn round is in progress and NOT live. Landed, each verified on its own: the per-route
+   registry of turn exercises with a pinned prompt template; strict checks that can examine a turn as a turn;
+   the plugin hook's consultation record; and the boundary's observer — a job timeline, native audit readers,
+   a runner with a failure table, a verifier, and a read-only detector for the new provisioning item
+   `os.denial-audit`. Not landed: the contract pass that lets the launcher accept such a turn and hand the
+   runner a broker mount (held until every consumer has adopted its tightened evidence shapes), the
+   consumers' adoption, the integration's wiring, and the route conditions. An independent Anthropic review of
+   the landed boundary delivery returned needs-rework, and its majors are OPEN: as built, the hook leg
+   identifies the hook in a way no shipped route satisfies (the shipped targets run the hook as a plain
+   runtime process on the installed adapter, or in-process); a successful write to the hook target is not
+   classed as a leak; the observer would set an inheritable audit entry on a directory that contains worker
+   checkouts; and a failed turn does not yet prevent the weaker value from being issued, which only the held
+   contract pass closes. None of this is reachable at this HEAD: without the contract pass every turn ends
+   before any audit entry is set, the integration composes no turn, and the not-yet-live list and the runbook
+   still name the harness-turn path as missing. The fix round lands before the integration makes a turn
+   reachable.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
@@ -1285,6 +1324,12 @@ W6-OSB, its registration per route in W6-PROBE, its composition in W67-INT. Unti
 `unsupported` row is the stated condition of a missing implementation, named by the integration's
 not-yet-live list and the gate runbook; the rule of §1.1 that a missing implementation never surfaces
 as a provisioning item is restored only when that deliverable lands.
+
+**Status of that deliverable (in progress).** The registry of turn exercises, the turn-aware strict checks,
+the hook's consultation record and the boundary's observer, runner and verifier have landed; the launcher's
+acceptance of a turn, the consumers' adoption, the integration's wiring and the route conditions have not,
+and an independent review of the landed observer has open majors (§1.1). The statement above therefore holds
+unchanged at this HEAD: no production path produces the stronger value.
 
 ---
 
