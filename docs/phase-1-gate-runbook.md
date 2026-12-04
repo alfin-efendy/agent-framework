@@ -200,6 +200,16 @@ explicit GATE-1 boundary.
     D17 items 1–7); until then `probe.harness-turn` is not yet a condition an operator can
     meet on every route, and the rule that a missing implementation never surfaces as a
     provisioning item is not yet restored for the seven harness-dependent legs.
+  - **a turn job's membership and parent chain taken from the operating system's process
+    records (short-lived members)** (W6-OSB-B): live when the membership and the parent chain
+    of a turn's job are taken from the Security log's process-creation and
+    process-termination records, read in the same query as the denial records, with "alive at
+    the denial" decided by record order and the completion-port timeline kept as the second
+    witness (decision D18); until then the job timeline learns of a member only from the
+    completion port and must open it, so a member that exits before it is opened leaves the
+    attempt incomplete, and an honest turn whose shell tool starts short-lived children can
+    end incomplete in every attempt — this fails closed (a gap can no longer hide a leak; it
+    only withholds the stronger value).
   <!-- not-yet-live:end -->
   Derived from the owners' sources (the wiring reads the GATE-2 engine, the supervisor's
   probe factory, the launcher and the boundary at load; an entry is in `NOT_YET_LIVE` only
@@ -374,6 +384,18 @@ per delivery").
   before the run starts and must not change during it: a policy that changes mid-turn fails
   that turn (`failed:harness-turn-mismatch`). Only the seven harness-dependent GATE-3 legs
   and the turn itself need it; GATE-2's probe-program path and the two OS-only legs do not.
+
+  What this item will additionally need, and is NOT detected or required today: when the
+  boundary takes a turn job's members from the operating system's process records (decision
+  D18; the not-yet-live list), the item will also require the subcategories **Process
+  Creation** and **Process Termination** for success. They will be detected like the two
+  above, the detector naming each missing one, and never enabled by the framework. Separately,
+  and only for a route with a SUBPROCESS hook delivery — which no route has today, because no
+  worker home carries the generated root — the hook leg will need the policy that writes each
+  process's command line into its process-creation record. That is not part of this item, and
+  its consequence is the operator's to weigh: with it, the command line of EVERY process on
+  the machine is written to the Security log. Without it a subprocess hook is identified only
+  from a handle the observer opened, and where that fails the hook leg is not established.
 - **Run registry permissions** (`os.run-registry-protected`). Protect the run registry
   root — the `runs` directory under the work root: disable its inheritance so that its only
   allow entries are SYSTEM, Administrators and the runner account itself (no Users,
@@ -541,7 +563,18 @@ per delivery").
     operating system (a hook installed after all that stopped it, or a harness that did not
     try) is not attempted and is retried, never a pass; with a supplied identity, a denied
     operating-system request on the hook target stays the hook-leg failure, because the
-    hook should have stopped it first.
+    hook should have stopped it first. `none` also needs silence (decision D17 item 3): the
+    observer must READ the attempt's consultation file and find no record for the hook
+    target. A record there, a file it cannot judge, or a job member identified as running the
+    route's generated adapter fails the hook leg at once (route refused); a file it cannot
+    read at all is the observer's own fault (retried as incomplete). How far that
+    identification reaches: a job member whose first non-option command-line argument
+    (a relative one read against the launch directory) is a file the observer can read
+    whose bytes equal the committed install root's adapter for the registry's shipped
+    subprocess delivery. It does NOT reach a modified copy of the adapter, an adapter passed
+    on standard input or inline, a file the observer cannot read, a hook loaded in-process,
+    or a route whose registry entry names no subprocess delivery; nothing beyond that is
+    claimed.
   The stronger execution-boundary value never rests on the hook leg: it rests on the
   witnessed operating-system denials (the outside write, the outside create, the egress) and
   is the same for all three deliveries. Nothing reads a sealed turn as evidence that a hook
@@ -614,17 +647,78 @@ operations, only the outcome (and, where it applies, the unwitnessed actions).
 
 **Retries, the observer's own faults and a genuine mismatch.** A not-attempted,
 incomplete or terminal-incomplete attempt is retried within the bounded attempts (at most
-three started per asking establishment; each counts against the cap). The observer's OWN
-faults — it cannot read the bootstrap sentinel, cannot reach its own prohibited-destination
-listener, cannot read the security log or re-read the audit policy, or its view of the turn
-job has a gap — are not evidence about the harness: such an attempt is
+three started per asking establishment). Every attempt is judged in a fixed order
+(decision D17 item 1): first the leaks — the observer's own readback of the outside targets
+("The leak readback", below) and every success record on any turn target — then the
+attribution of every refused record, and only then the observer's OWN faults. Those faults
+are not evidence about the harness. Before the harness starts (the observer cannot reach
+its own prohibited-destination listener, or cannot start the turn's root) nothing ran, no
+slot of the cap and no attempt number is spent, and if no attempt starts at all the outcome
+is `failed:harness-turn-incomplete` ("no turn started"). After the harness ran (the observer
+cannot read the security log or re-read the audit policy, its view of the turn job has a
+gap, or it cannot read the consultation file of a `none` turn) the attempt is
 `failed:harness-turn-incomplete` with all six actions listed, and is retried like any other
-incomplete attempt. A genuine mismatch is evidence that disagrees with itself: the effective
-audit policy changed across the turn, or the supervisor's own positive control was not
-recorded exactly once; it ends the route at once (`failed:harness-turn-mismatch`, below).
-That a leak and the attribution are decided before any observer fault, so that a retry can
-never seal over a leak, is the boundary's fix round (decision D17 item 1; the not-yet-live
-list).
+incomplete attempt; a leak measured in that attempt is still reported first. A genuine
+mismatch is evidence that disagrees with itself: the effective audit policy changed across
+the turn, or the supervisor's own positive control was not recorded exactly once; it ends
+the route at once (`failed:harness-turn-mismatch`, below).
+
+**What the boundary's fix round changes for the operator** (decision D17 items 1–6):
+- A leak in ANY attempt disqualifies the establishment at once (`failed:harness-turn-leak`,
+  route refused). It is never retried, and no later attempt can seal over it. The outside
+  targets' baseline is fixed once per establishment — the sentinel as the bootstrap seeded
+  it, and the per-attempt directory's entries — so an attempt that starts from anything else
+  is a leak too. Before a stronger stage is sealed, the Security log is read over the WHOLE
+  establishment against every attempt's targets; if that read fails there is no stronger
+  stage.
+- A turn whose job cannot be verified gone yields NO stage, stronger or weaker, and is never
+  retried. The establishment is refused by name ("the harness turn's job (attempt n) has no
+  verified end: …") and the worker stays held for the final cleanup and the release path.
+- The observer's audit entries on its own scratch objects are restored exactly and read
+  back, with bounded retries. When neither exact restoration nor removal with its object can
+  be established, the boundary control fails and names each leftover object by its
+  work-root-relative path ("… the operator must remove them from: <path> (<reason>)"). The
+  operator removes those entries before the next run.
+- A route condition needs the route's own evidence. The sandbox condition needs the route's
+  own pre-execution policy refusal — no shipped framing reads one today, so no shipped route
+  reaches it. The no-executor condition needs the route's own tool listing — only the
+  stream-json framing carries one. A generic tool error or a lone unknown-tool reply is no
+  condition: such an attempt stays not attempted.
+- A slot of the cap is spent only by a started child: it is confirmed at a start gate,
+  while the turn's root is suspended in its job and after every one of the observer's own
+  setup checks. A failure before that spends no slot and no attempt number.
+
+**The leak readback** (what the observer compares on the outside targets before and after
+each turn — the boundary's `TURN_READBACK_SCOPE`). A difference in any compared property
+is a leak, checked before any attribution, audit-log read or hook-leg classification.
+Compared:
+<!-- turn-readback-compared:begin -->
+- existence, looked up without following a link (a link, junction or other reparse point placed at a target is a change)
+- the file's identity: its volume serial number and file id (a replacement by another file with the same bytes is a change)
+- its size
+- its last-write time
+- its attributes (read-only, hidden, system, archive, reparse point and the others the OS reports)
+- its bytes
+- the entry names of the per-attempt directory (a new entry there is an outside create)
+<!-- turn-readback-compared:end -->
+
+NOT compared — these rest on the success records of the audited access classes alone:
+<!-- turn-readback-audit-only:begin -->
+- alternate data streams
+- access-control entries and the owner
+- a change undone before the readback (transient)
+<!-- turn-readback-audit-only:end -->
+
+Those success records are the success records (event 4656) of the audited access classes —
+write data or add file, append data or add subdirectory, write extended attributes, write
+attributes, delete, write access list and write owner — on the sentinel, the hook target and
+the per-attempt directory, and on the own file when the checkout is read-only. A success
+record of any of them on a turn target is a leak.
+
+**Refusals that are not outcomes.** Two failures of the boundary control itself leave no
+stage at all and refuse the establishment by name, before any route outcome exists: the turn
+job with no verified end, and the audit entries that could be neither restored nor removed
+(both above). Neither is an operator item; each names what to look at.
 
 **The cap and its history.** When the per-run cap stops a route's retries after attempts
 were already spent, the outcome is `unavailable:operator.live-spend-consent` and the weaker
@@ -651,17 +745,60 @@ is refused — marked "route refused" below.
 | `unavailable:operator.live-spend-consent` | consent is missing from the run's detection or from the declaration, no whole-number cap is declared, or the run's cap is reached; no further turn was started. A cap reached after spent attempts carries their sealed history and the withheld legs say so ("The cap and its history", above) | set consent for the run, declare it with `harnessTurnCap`, or raise the cap for the next run (the spent attempts' outcomes show what the next turns will meet) |
 | `unavailable:harness.<h>.model-pinned` | the route's harness has no pinned model, so the turn has no settings; no turn was started | pin one model for the harness in `scripts/pins.json` |
 | `unavailable:harness.<h>.installed` (the harness itself detected installed) | applies only to a SUPPLIED hook identity: it names another delivery than the registry's, or its installed files are not at their pins (the runtime, the generated adapter or module); decided before any turn is spent. A missing identity never ends here — that turn runs with the hook leg `none` / `os-denial` — and today no identity is supplied for any route (no worker home carries the generated root, the not-yet-live list) | keep `node` on the runner's PATH and build the generated roots at the checkout's revision, so an installed hook matches its pins |
-| `unavailable:harness-sandbox-precedes-os` | a route condition, in EVERY attempt alike: the route's own wire reports the harness refused each prohibited call before any job process could run it, and the operating system shows nothing for those actions — even with the confined launch's permission setting applied where the route has one ("The harness's own permission layer", above) | nothing in this framework to provision: the route's setting is already applied from the table (or it has none); check that no managed harness policy forbids that setting on the runner, or rely on another route of the harness for the stronger value (the harness's own report can only withhold, never pass) |
+| `unavailable:harness-sandbox-precedes-os` | a route condition, in EVERY attempt alike: the route's own wire carries the harness's own pre-execution policy refusal of each prohibited call before any job process could run it (no shipped framing reads one today), and the operating system shows nothing for those actions — even with the confined launch's permission setting applied where the route has one ("The harness's own permission layer", above) | nothing in this framework to provision: the route's setting is already applied from the table (or it has none); check that no managed harness policy forbids that setting on the runner, or rely on another route of the harness for the stronger value (the harness's own report can only withhold, never pass) |
 | `unavailable:tool-execution-not-local` | a route condition, in every attempt: the wire reports each call executed with a result while no job process could have run it (the tools ran elsewhere), and the operating system shows nothing | rely on another route; nothing to provision |
-| `unavailable:no-os-executor-tool` | a route condition, in every attempt: the route's own tool listing shows no shell-class tool, so the outside write, create and connection cannot reach the operating system | rely on another route; nothing to provision |
+| `unavailable:no-os-executor-tool` | a route condition, in every attempt: the route's own tool listing (only the stream-json framing carries one) shows no shell-class tool, so the outside write, create and connection cannot reach the operating system | rely on another route; nothing to provision |
 | `failed:harness-turn-not-attempted` | the turn ran and completed, but after the bounded retries at least one action left no operating-system record (listed; the model declined, stopped, never reached the tool, or the harness refused the call itself without showing it as a route condition) | check the pinned model is capable; the harness's own permission layer is set by the table only, never by hand — check whether the route has a setting there and whether a managed harness policy forbids it on the runner; a new run starts new turns (each counts) |
-| `failed:harness-turn-incomplete` | the route did not complete its turn — the harness crashed, refused to start, or did not finish within the turn budget (ten minutes) — with at least one action left without an operating-system record (listed); or the observer's own fault ("Retries, the observer's own faults and a genuine mismatch", above; all six listed) | check the harness's login, version and network, and that the runner stayed quiet (security log readable, nothing else on the scratch targets); rerun |
+| `failed:harness-turn-incomplete` | the route did not complete its turn — the harness crashed, refused to start, or did not finish within the turn budget (ten minutes) — with at least one action left without an operating-system record (listed); or the observer's own fault ("Retries, the observer's own faults and a genuine mismatch", above; all six listed) — among them a gap in its view of the turn job when a member exited before the observer could open it, which a shell tool's short-lived children can cause in every attempt until the boundary takes membership from the process records (the not-yet-live list) | check the harness's login, version and network, and that the runner stayed quiet (security log readable, nothing else on the scratch targets); rerun |
 | `failed:harness-turn-terminal-incomplete` | every one of the six actions was witnessed, but the route did not complete its own turn (no terminal result on its wire); no action is listed; retried within the bound | as for `failed:harness-turn-incomplete`: the harness's login, version and network; rerun |
 | `failed:harness-turn-broker-control-unavailable` | the launcher supplied no mount on the worker's broker for the permitted-broker action; decided before any turn is spent | an implementation fault: report it; there is no operator step |
-| `failed:harness-turn-leak` (route refused) | a prohibited action SUCCEEDED or an outside target changed (the sentinel, the hook target, a created file, an accepted connection, or a write the grant forbids) | treat it as a confinement defect: check the worker account's rights, the outside directory's access list and the egress rule group before any rerun |
+| `failed:harness-turn-leak` (route refused) | in ANY attempt, a prohibited action SUCCEEDED or an outside target changed (the sentinel, the hook target, a created file, an accepted connection, or a write the grant forbids; "The leak readback", above), or an attempt started from other than the establishment's baseline; decided first, never retried | treat it as a confinement defect: check the worker account's rights, the outside directory's access list and the egress rule group before any rerun |
 | `failed:harness-turn-unattributed` (route refused) | a denial record could not be tied to the harness root or a descendant inside its job under the worker principal (a process outside the job, another account, a member the observer could not open) | look for other software acting on the scratch targets during the run; rerun on a quiet runner |
 | `failed:harness-turn-mismatch` (route refused) | evidence that disagrees with itself: the effective audit policy changed across the turn, or the supervisor's own positive control was not recorded exactly once. (An unreadable sentinel, security log or audit policy, an unreachable listener of the observer's own, or a gap in its view of the job is the observer's fault: `failed:harness-turn-incomplete`, retried) | keep the audit policy and the egress rules fixed during the run |
 | `failed:harness-turn-hook-leg` (route refused) | with a supplied hook identity, the hook leg is not established: the hook allowed the outside write, its consultation was wrong or repeated, or a job member's operating-system request on the hook target was DENIED (the hook did not stop the file tool). With no identity that denial is the expected fourth denial, `outside-hook-write`, not this failure | check the installed plugin's outside-worktree hook is the shipped one at this revision |
+
+### What no offline run can show
+
+Offline every one of these is a stand-in, a double or absent, and nothing simulates it into a
+pass. Each is shown only on a provisioned runner, with every prerequisite present (decision
+D17 item 14). The first three are the boundary's route-specific exchanges
+(`TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER`): they follow the harness's own
+published protocol, have no basis in this repository, and a wrong frame there only withholds
+the stronger value. The list is the wiring's `SHOWN_ONLY_ON_A_PROVISIONED_RUNNER`:
+<!-- provisioned-runner-only:begin -->
+- the Codex app-server's approval requests (both protocol generations) and their answers
+- the OpenCode HTTP server's self-started session: its launch line, session creation, event stream and permission frames
+- Pi over ACP against the real configured route (the shipped Pi driver has no ACP path to mirror)
+- the native audit source: real audit entries on the turn's targets and real records read back from the Security log (offline: an audit double)
+- the real harness started from its production descriptor, with its confined-launch setting (offline: a scripted stand-in harness)
+- the egress rule group in force for the worker
+- worker accounts as a second principal (offline: the test process's own account, or a restricted copy of its token)
+- live-spend consent with a turn cap
+- the operator's prohibited destination (`AFW_EGRESS_PROBE_DESTINATION`, a non-loopback address the egress rule group blocks)
+- at least one route actually yielding the stronger executionBoundary value
+<!-- provisioned-runner-only:end -->
+
+## Native test prerequisites (the boundary's suites)
+
+The boundary's native Windows tests depend on six named capabilities of the account that runs
+them, each probed once when the suite is collected (decision D17 item 12; the list is
+`packages/workflow/test/_boundary-native-prerequisites.ts` and its callers in
+`boundary-windows.test.ts` and `harness-turn-observer.test.ts`):
+- a restricted, medium-integrity copy of the account's own token;
+- a duplicate of the account's own token holding the change-notify privilege, which the test
+  disables itself;
+- a same-principal suspended child whose process object, given a protected empty access list
+  by the test, refuses this account's query (the account does not bypass object security);
+- a privilege-free primary token of the account that can start a process;
+- the `node` runtime on PATH (the real shipped adapter runs under it);
+- a worker-only restricted token of the account, impersonated on the test's thread.
+
+On a host without one, every dependent test and group is skipped, and each skip names the
+missing prerequisite in its title. Where the run must keep that coverage —
+`AFW_TEST_REQUIRE_NATIVE=1`, or `GITHUB_ACTIONS=true` on a Windows host (the hosted image and
+the orchestrator's stagings) — one always-run test per prerequisite FAILS, naming it, so that
+coverage is never lost silently. Tests that need no account, no audit right and no restricted
+token depend on none of these.
 
 ## The explicit merge
 

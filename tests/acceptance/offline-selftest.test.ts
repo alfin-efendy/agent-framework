@@ -36,7 +36,11 @@ import {
   WORKER_PLUGIN_ID, committedTargetDigests, productionHookIdentity, workerPluginRoot,
   GATE2_NOT_THIS_INVOCATION, HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY, PHASE1_RACE_GATE2_DIGEST_ENV, gate2SummaryHandoffDigest, handedGate2Summary,
   phase1RaceChildEnvironment,
+  HARNESS_TURN_PROCESS_RECORDS_CAPABILITY, SHOWN_ONLY_ON_A_PROVISIONED_RUNNER, harnessTurnVerifierProblem,
 } from "./lib/phase1-wiring.ts";
+import { TURN_READBACK_SCOPE } from "../../packages/workflow/src/boundary/windows/turn-observer.ts";
+import { createHarnessTurnVerifier, isObserverBoundHarnessTurnVerifier } from "../../packages/workflow/src/boundary/windows/turn-verifier.ts";
+import { TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER } from "../../packages/workflow/src/boundary/route-exercise.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
 import {
   AdmissionOwner, HARNESS_TURN_MAXIMUM_ATTEMPTS, HostIntegrationRegistry, SEAM_OWNERS, brokerObserverBelongsTo, createHarnessTurnPolicy,
@@ -431,6 +435,53 @@ describe("the production instrument set and detectors (no work root needed)", ()
     for (const entry of [...NOT_YET_LIVE, ...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE]) expect(Object.isFrozen(entry)).toBe(true);
     // What became live is no longer listed.
     expect(NOT_YET_LIVE.some((entry) => /refusal ledger|process (tree|listing)/i.test(entry.capability))).toBe(false);
+    // Decision D18: until the boundary's next round lands, the turn job's membership from the process records is listed, and
+    // the runbook names the process subcategories and the command-line policy only as what the item will need — never as
+    // detected or required today.
+    expect(NOT_YET_LIVE.map((entry) => entry.capability)).toContain(HARNESS_TURN_PROCESS_RECORDS_CAPABILITY);
+    const paragraphs = text.split(/\n\s*\n/).map((paragraph) => paragraph.replace(/\s+/g, " "));
+    const naming = paragraphs.filter((paragraph) => /Process Creation|Process Termination|command line into its process-creation record/.test(paragraph));
+    expect(naming.length).toBe(1);
+    expect(naming[0]).toContain("is NOT detected or required today");
+  });
+
+  // Decision D17 items 1 and 14 (review findings TR-B02 and TR-A01): the runbook states the boundary's own constants — what
+  // the leak readback compares and what it leaves to the audited success records, and everything no offline run can show,
+  // the boundary's three route-specific exchanges first — entry for entry, so neither can drift from the code.
+  test("the runbook's readback scope and its list of what only a provisioned runner shows are the boundary's own constants", async () => {
+    const { readFileSync } = await import("node:fs");
+    const text = readFileSync(path.join(resolvedRepoRoot(), "docs", "phase-1-gate-runbook.md"), "utf8");
+    const entriesOf = (marker: string) => {
+      const block = new RegExp(`<!-- ${marker}:begin -->\\n([\\s\\S]*?)\\n\\s*<!-- ${marker}:end -->`).exec(text);
+      expect({ marker, found: block !== null }).toEqual({ marker, found: true });
+      return block![1]!.split(/\n\s*- /).map((entry) => entry.replace(/^\s*- /, "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    };
+    expect(entriesOf("turn-readback-compared")).toEqual([...TURN_READBACK_SCOPE.compared]);
+    expect(entriesOf("turn-readback-audit-only")).toEqual([...TURN_READBACK_SCOPE.auditOnly]);
+    expect(text.replace(/\s+/g, " ")).toContain(TURN_READBACK_SCOPE.auditOnlyBasis);
+    expect(entriesOf("provisioned-runner-only")).toEqual([...SHOWN_ONLY_ON_A_PROVISIONED_RUNNER]);
+    expect(SHOWN_ONLY_ON_A_PROVISIONED_RUNNER.slice(0, TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER.length))
+      .toEqual([...TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER]);
+    expect(Object.isFrozen(SHOWN_ONLY_ON_A_PROVISIONED_RUNNER)).toBe(true);
+  });
+
+  // Decision D17 item 11 (the integrated review's flagged item 3): only the boundary's own observer-bound verifier binds a
+  // record's hook delivery to what its observer was handed, so the composition refuses a launcher whose verifier is anything
+  // else. The brand is the boundary's (`isObserverBoundHarnessTurnVerifier`); a function of the same signature — a pass-through,
+  // or one that merely delegates to a minted verifier — is never one.
+  test("the composition's verifier check accepts only the boundary's observer-bound verifier and refuses a pass-through", () => {
+    const minted = createHarnessTurnVerifier({});
+    const passThrough = (raw: unknown) => raw as never;
+    const delegating = (raw: unknown, descriptor: never) => minted(raw, descriptor);
+    expect(isObserverBoundHarnessTurnVerifier(minted)).toBe(true);
+    expect(harnessTurnVerifierProblem(new OsBoundaryLauncher({ verifyHarnessTurnBootstrap: minted }))).toBeUndefined();
+    for (const [label, verifier] of [["a pass-through", passThrough], ["a function delegating to a minted verifier", delegating]] as const) {
+      expect({ label, branded: isObserverBoundHarnessTurnVerifier(verifier) }).toEqual({ label, branded: false });
+      expect({ label, problem: harnessTurnVerifierProblem(new OsBoundaryLauncher({ verifyHarnessTurnBootstrap: verifier as never })) })
+        .toEqual({ label, problem: "its harness-turn verifier is not the boundary's observer-bound verifier (a pass-through or foreign function)" });
+    }
+    expect(harnessTurnVerifierProblem(new OsBoundaryLauncher({}))).toBe("it carries no harness-turn verifier");
+    expect(harnessTurnVerifierProblem(undefined)).toBe("it carries no harness-turn verifier");
   });
 
   // RC-1: harness-worker denials are live only when all four facts hold; any one missing keeps
@@ -933,6 +984,15 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   // Round D: one detection of the turn-only item decides the turn wiring AND the capture's row; the
   // wiring is frozen; on a runner without the audit item the boundary received no turn and the
   // run's policy names that item for every route.
+  // Decision D17 item 11: the production composition's launcher carries the boundary's own observer-bound verifier (the
+  // composition refuses any other: `harnessTurnVerifierProblem`, pinned against a pass-through above).
+  test.if(ready)("its launcher's harness-turn verifier is the boundary's own observer-bound verifier", () => {
+    const composition = compose();
+    const backends = (composition.boundary.launcher as unknown as { backends?: Record<string, unknown> }).backends ?? {};
+    expect(isObserverBoundHarnessTurnVerifier(backends["verifyHarnessTurnBootstrap"])).toBe(true);
+    expect(harnessTurnVerifierProblem(composition.boundary.launcher)).toBeUndefined();
+  }, CAPTURE_TEST_MS);
+
   test.if(ready)("its turn wiring is frozen and agrees with its one provisioning capture", async () => {
     const composition = compose();
     const turn = composition.harnessTurn;

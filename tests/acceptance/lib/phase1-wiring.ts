@@ -143,9 +143,10 @@ import {
   type DenialAuditDetection, type DenialAuditSource,
 } from "../../../packages/workflow/src/boundary/windows/turn-audit.ts";
 import type { TurnHookIdentity } from "../../../packages/workflow/src/boundary/windows/turn-observer.ts";
+import { isObserverBoundHarnessTurnVerifier } from "../../../packages/workflow/src/boundary/windows/turn-verifier.ts";
 import {
-  HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE_ID, harnessName, harnessTurnHookDelivery, harnessTurnOf, harnessTurnPinKey,
-  type TurnHookDelivery,
+  HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE_ID, TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER, harnessName,
+  harnessTurnHookDelivery, harnessTurnOf, harnessTurnPinKey, type TurnHookDelivery,
 } from "../../../packages/workflow/src/boundary/route-exercise.ts";
 import type { EffectiveLaunchDescriptor } from "../../../packages/workflow/src/boundary/os-launcher.ts";
 // The supervisor (observer) authority the probe session serializes for its attempts; the
@@ -382,6 +383,29 @@ export const HARNESS_TURN_WORKER_INSTALL_CAPABILITY = "the generated root's inst
  * permission table have landed and been re-reviewed. Static: no source fact can show that a re-review agreed.
  */
 export const HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY = "the witnessed harness turn as a condition an operator can meet on every route";
+/**
+ * A turn job's membership from the operating system's process records (decision D18): the boundary's next round. Static: it
+ * is listed until that round lands and the list is changed with it.
+ */
+export const HARNESS_TURN_PROCESS_RECORDS_CAPABILITY =
+  "a turn job's membership and parent chain taken from the operating system's process records (short-lived members)";
+
+/**
+ * EVERYTHING no offline run can show (decision D17 item 14; the runbook's "shown only on a provisioned runner" block, checked
+ * entry for entry by the offline self-test): the boundary's three route-specific exchanges
+ * (`TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER`), then what only the provisioned runner itself supplies. Offline these
+ * are stand-ins, doubles or absent, and nothing simulates them into a pass.
+ */
+export const SHOWN_ONLY_ON_A_PROVISIONED_RUNNER: readonly string[] = Object.freeze([
+  ...TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER,
+  "the native audit source: real audit entries on the turn's targets and real records read back from the Security log (offline: an audit double)",
+  "the real harness started from its production descriptor, with its confined-launch setting (offline: a scripted stand-in harness)",
+  "the egress rule group in force for the worker",
+  "worker accounts as a second principal (offline: the test process's own account, or a restricted copy of its token)",
+  "live-spend consent with a turn cap",
+  "the operator's prohibited destination (`AFW_EGRESS_PROBE_DESTINATION`, a non-loopback address the egress rule group blocks)",
+  "at least one route actually yielding the stronger executionBoundary value",
+]);
 /** The capability the boundary's route-condition facts decide (decision D11: a follow-up of the boundary unit). */
 export const HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY =
   "the harness-turn route conditions (harness-sandbox-precedes-os, tool-execution-not-local, no-os-executor-tool)";
@@ -499,6 +523,16 @@ export const STATIC_NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
       "started children) and the confined launch's harness permission table (decision D17 items 1–7); until then " +
       "`probe.harness-turn` is not yet a condition an operator can meet on every route, and the rule that a missing implementation " +
       "never surfaces as a provisioning item is not yet restored for the seven harness-dependent legs",
+  }),
+  Object.freeze({
+    capability: HARNESS_TURN_PROCESS_RECORDS_CAPABILITY,
+    owner: "W6-OSB-B",
+    liveWhen: "the membership and the parent chain of a turn's job are taken from the Security log's process-creation and " +
+      "process-termination records, read in the same query as the denial records, with \"alive at the denial\" decided by record " +
+      "order and the completion-port timeline kept as the second witness (decision D18); until then the job timeline learns of a " +
+      "member only from the completion port and must open it, so a member that exits before it is opened leaves the attempt " +
+      "incomplete, and an honest turn whose shell tool starts short-lived children can end incomplete in every attempt — this fails " +
+      "closed (a gap can no longer hide a leak; it only withholds the stronger value)",
   }),
 ]);
 
@@ -805,6 +839,20 @@ export function productionHookIdentity(input: {
     return Object.freeze({ delivery: "subprocess" as const, runtimeImage: runtime.image, runtimeDigest: runtime.digest, adapter: installed,
       adapterDigest: pinned, pluginRoot: root });
   };
+}
+
+/**
+ * Why a launcher's harness-turn verifier is not the boundary's own observer-bound verifier (decision D17 item 11; the integrated
+ * review's flagged item 3), or undefined when it is. Only that verifier binds a record's hook delivery to what its ONE observer
+ * was handed; the launcher alone cannot tell a `none` record edited from a run that had a hook identity, so a pass-through or
+ * foreign function in its place would seal it. The production composition refuses a launcher this names.
+ */
+export function harnessTurnVerifierProblem(launcher: unknown): string | undefined {
+  const verifier = (launcher as { readonly backends?: { readonly verifyHarnessTurnBootstrap?: unknown } } | null | undefined)?.backends
+    ?.verifyHarnessTurnBootstrap;
+  if (verifier === undefined) return "it carries no harness-turn verifier";
+  return isObserverBoundHarnessTurnVerifier(verifier) ? undefined
+    : "its harness-turn verifier is not the boundary's observer-bound verifier (a pass-through or foreign function)";
 }
 
 /**
@@ -1557,6 +1605,9 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   const boundary = createWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY },
     ...(turnOption ? { harnessTurn: turnOption } : {}) });
   const launcher = boundary.launcher;
+  // Decision D17 item 11: only the boundary's own observer-bound verifier may accept a harness turn into this composition.
+  const verifierProblem = harnessTurnVerifierProblem(launcher);
+  if (verifierProblem) throw new Error(`the Phase-1 composition refuses its launcher: ${verifierProblem}`);
   // RC-7: the one launcher instance is frozen too (its state lives in private fields), so no
   // own-property shadow of `issuanceOf`, `readIssuance` or `readControlObservation` can make
   // the composed executor probe accept another launcher's attempt after minting.
