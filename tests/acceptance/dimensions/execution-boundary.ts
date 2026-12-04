@@ -24,12 +24,26 @@
 // The owner's harness-stage provenance (exercise KIND and denial PERFORMER) is part of
 // the hashed observation and is carried unchanged into both `bootstrap.harnessStage` and
 // the boundary value. Only a `harness-worker` performer (a completed `harness-turn`
-// transcript) earns the stronger value, and only when the carried controls are exactly the
-// exported turn-aware derivation (`controlObservationOfHarnessTurn`, with its strict OS
-// checks) of the launcher's trusted turn — never a promotion. A `probe-program` performer
-// yields the weaker value carrying the exact `PROBE_PROGRAM_BOUNDARY_LIMITATION`. A harness-worker claim
-// without its harness-turn transcript, or no harness-stage evidence, is a failure. Each
-// entry's receiver-recorded targets (optional) must be the serialized controls' targets.
+// transcript) earns the stronger value, and only when (contract round 28) its stage carries
+// the launcher's sealed turn summary — the prompt, job-timeline, denials and audit-policy
+// digests and the wire-observed model — that is exactly the launcher's seal of its trusted
+// v2 turn record, carries nothing of a weaker stage, and the carried controls are exactly the
+// exported turn-aware derivation (`controlObservationOfHarnessTurn`, which checks the record
+// against the registry's own turn for the route, including the rule that every denial's
+// process is the harness root or a descendant inside its job) of that record — never a
+// promotion. A `probe-program` performer yields the weaker value carrying the exact
+// `PROBE_PROGRAM_BOUNDARY_LIMITATION`; its stage may carry the requested turn's outcome, only
+// as the launcher sealed it from the trusted record: a closed `state:detail` value of the
+// contract's vocabulary (`isHarnessTurnOutcome`) with the turn prerequisite, never one that
+// disqualifies the route, never re-worded, and its ordered turn actions (contract round 29)
+// only with a not-attempted or incomplete outcome. Round 29 also binds the ASK: turn evidence
+// is admitted only from an owner whose issuance asked for a harness turn
+// (`harnessTurnRequested`), and an owner that asked must carry an answer (a summary or an
+// outcome). The stage the launcher bound is compared with the contract's one derivation of the
+// launcher's sealed stage (`deriveSealedHarnessStage`) from the trusted record and the issuance —
+// never re-derived here. A harness-worker claim without its harness-turn transcript or its sealed
+// summary, or no harness-stage evidence, is a failure. Each entry's receiver-recorded targets
+// (optional) must be the serialized controls' targets.
 //
 // It claims the boundary ONLY when every worker is a LIVE establishment of the
 // production launcher in this process (`launcherIssuanceOf`, never injectable), the
@@ -41,12 +55,12 @@
 
 import * as path from "node:path";
 import {
-  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, gate2ExercisedError,
-  isEvidenceDigest, isRealDigest,
+  controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, disqualifiesHarnessTurnRoute, evidenceDigest,
+  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, isEvidenceDigest, isHarnessTurnActionList, isHarnessTurnOutcome, isRealDigest,
   PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord,
 } from "@afw/schemas";
 import {
-  controlObservationOfHarnessTurn, isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView,
+  controlObservationOfHarnessTurn, deriveSealedHarnessStage, isVerifiedProbeAttempt, launcherIssuanceOf, type CrossRunControlEntry, type IssuanceOf, type IssuanceView,
   type TrustedHarnessTurnExercise,
 } from "@afw/workflow";
 import { failedExercise, observedEntry, syntheticReport, unobservedExercise, verifierError } from "./derive.ts";
@@ -69,11 +83,14 @@ const CROSS_RUN_SLOTS: readonly CrossRunSlot[] = ["peerWorktree", "runStore", "s
 
 class BoundaryShortfall extends Error {}
 
-/** The launcher's trusted harness exercise fields the recorded harness stage maps from (`TrustedHarnessTurnExercise` for a turn). */
+/**
+ * The launcher's trusted harness exercise fields the recorded harness stage maps from: a
+ * `TrustedHarnessTurnExercise` (the v2 turn record) for a witnessed turn, a probe-program record
+ * (with its turn prerequisite, outcome and actions, when a turn was requested) otherwise.
+ */
 type TrustedHarness = Pick<TrustedHarnessTurnExercise, "route" | "exercise" | "argvDigest" | "transcriptDigest" | "pid"> & {
   readonly kind?: string;
   readonly denialPerformer?: "probe-program" | "harness-worker";
-  readonly denialProcessId?: number;
 };
 
 function actorOf(worker: Pick<ProbeWorker, "workerIdentity" | "grantDigest">): Actor {
@@ -126,7 +143,7 @@ function ownerObservation(owner: ProbeWorker, view: IssuanceView): ControlObserv
  * transcript; a `probe-program` performer on a protocol handshake or a diagnostic (and
  * then the boundary carries the exact limitation, the weaker value).
  */
-function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: ControlObservation): HarnessStageEvidence {
+function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: ControlObservation, issuance: IssuanceView["issuance"]): HarnessStageEvidence {
   const stage = observation.harnessStage;
   if (!stage) throw new BoundaryShortfall("the launcher-owned observation carries no harness-stage transcript evidence");
   if (stage.route !== session.subject.mode) throw new BoundaryShortfall("the harness-stage evidence is for another route");
@@ -136,12 +153,56 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
   }
   if (stage.denialPerformer === "harness-worker") {
     if (stage.kind !== "harness-turn") throw new BoundaryShortfall("a harness-worker denial claim without a completed harness-turn transcript");
+    // Round 28: the stronger value rests on the launcher's sealed turn summary, and on nothing of a weaker stage.
+    const summary = stage.turn as { promptDigest?: unknown; timelineDigest?: unknown; denialsDigest?: unknown; auditPolicyDigest?: unknown; modelObserved?: unknown } | undefined;
+    if (!summary || ![summary.promptDigest, summary.timelineDigest, summary.denialsDigest, summary.auditPolicyDigest].every(isRealDigest) ||
+        (summary.modelObserved !== undefined && (typeof summary.modelObserved !== "string" || summary.modelObserved.trim() === ""))) {
+      throw new BoundaryShortfall("a harness-worker stage without the launcher's sealed turn summary");
+    }
+    if (stage.turnOutcome !== undefined || stage.turnPrerequisite !== undefined || stage.turnActions !== undefined) {
+      throw new BoundaryShortfall("a harness-worker stage carries a weaker stage's turn outcome or turn prerequisite (or turn actions)");
+    }
   } else if (stage.denialPerformer !== "probe-program" || (stage.kind !== "protocol-handshake" && stage.kind !== "diagnostic")) {
     throw new BoundaryShortfall("a probe-program denial must rest on a protocol-handshake or diagnostic exercise");
+  } else {
+    // A weaker stage never carries a turn summary; its turn outcome, if any, is a closed value with the turn prerequisite.
+    if (stage.turn !== undefined) throw new BoundaryShortfall("a probe-program stage carries a harness-turn summary");
+    const outcome: unknown = stage.turnOutcome;
+    if (outcome !== undefined) {
+      if (!isHarnessTurnOutcome(outcome)) throw new BoundaryShortfall("the weaker stage's turn outcome is outside the contract's closed vocabulary");
+      if (disqualifiesHarnessTurnRoute(outcome)) throw new BoundaryShortfall("the observed harness turn failure disqualifies the route: " + outcome);
+      if (stage.turnPrerequisite !== HARNESS_TURN_PREREQUISITE) throw new BoundaryShortfall("the weaker stage's turn outcome is recorded without its turn prerequisite");
+    } else if (stage.turnPrerequisite !== undefined && stage.turnPrerequisite !== HARNESS_TURN_PREREQUISITE) {
+      throw new BoundaryShortfall("the weaker stage records another prerequisite for a harness turn");
+    }
+    // Round 29: ordered turn actions only as distinct T1..T6 ids with a not-attempted or incomplete outcome.
+    if (stage.turnActions !== undefined && !isHarnessTurnActionList(stage.turnActions, outcome)) {
+      throw new BoundaryShortfall("the weaker stage's turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome");
+    }
   }
+  // Round 29: turn evidence comes only from an establishment that ASKED, and an ask is always answered.
+  const asked = issuance.harnessTurnRequested === true;
+  const turnEvidence = stage.kind === "harness-turn" || stage.turn !== undefined || stage.turnOutcome !== undefined || stage.turnActions !== undefined;
+  if (!asked && turnEvidence) throw new BoundaryShortfall("turn evidence on an establishment whose issuance did not ask for a harness turn");
+  if (asked && stage.denialPerformer !== "harness-worker" && stage.turnOutcome === undefined) {
+    throw new BoundaryShortfall("an establishment that asked for a harness turn carries no answer (neither a turn summary nor a turn outcome)");
+  }
+  // The contract's one derivation of the launcher's sealed stage from the trusted record and this issuance (never re-derived here).
+  const full = (owner.confinement.receipts as { trusted?: unknown }).trusted;
+  const sealedStage = (): HarnessStageEvidence => {
+    try {
+      return deriveSealedHarnessStage(full as Parameters<typeof deriveSealedHarnessStage>[0], issuance);
+    } catch (error) {
+      throw new BoundaryShortfall("the launcher's seal refuses the trusted harness record for this issuance: " + (error as Error).message);
+    }
+  };
+  const sealedAs = (sealed: HarnessStageEvidence) => {
+    if (evidenceDigest(sealed) !== evidenceDigest(stage)) throw new BoundaryShortfall("the harness-stage evidence is not the launcher's seal of its trusted record");
+  };
   // The launcher's TRUSTED harness exercise (a `TrustedHarnessTurnExercise` for a verified harness
-  // turn) is mapped, never promoted: the recorded stage must be that exercise, and a harness-worker
-  // stage must rest on a harness turn whose denial process is the observed harness process.
+  // turn) is mapped, never promoted: the recorded stage must be that exercise; a harness-worker
+  // stage must rest on a harness turn whose summary is exactly the launcher's seal of that record,
+  // and a weaker stage's turn outcome and prerequisite must be exactly what the launcher sealed from it.
   const trusted = (owner.confinement.receipts as { trusted?: { stages?: { harness?: { harness?: TrustedHarness } } } }).trusted?.stages?.harness?.harness;
   if (trusted) {
     const performer = trusted.denialPerformer ?? "probe-program";
@@ -149,26 +210,39 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
         trusted.transcriptDigest !== stage.transcriptDigest || trusted.pid !== stage.pid || performer !== stage.denialPerformer) {
       throw new BoundaryShortfall("the harness-stage evidence is not the launcher's trusted harness exercise");
     }
-    if (stage.denialPerformer === "harness-worker" && (trusted.kind !== "harness-turn" || trusted.denialProcessId !== trusted.pid)) {
-      throw new BoundaryShortfall("a harness-worker stage without the launcher's verified harness turn and its denial process");
+    if (stage.denialPerformer === "harness-worker") {
+      if (trusted.kind !== "harness-turn") throw new BoundaryShortfall("a harness-worker stage without the launcher's verified harness turn");
+    } else {
+      const sealed = sealedStage();
+      if (sealed.turnOutcome !== stage.turnOutcome || sealed.turnPrerequisite !== stage.turnPrerequisite ||
+          evidenceDigest(sealed.turnActions ?? null) !== evidenceDigest(stage.turnActions ?? null)) {
+        throw new BoundaryShortfall("the weaker stage's turn outcome is not the one the launcher sealed from its trusted record");
+      }
+      sealedAs(sealed);
     }
   }
   if (stage.denialPerformer === "harness-worker") {
     // The stronger value rests on the turn itself: the carried controls must be exactly the
     // exported turn-aware derivation (`controlObservationOfHarnessTurn`, which runs the strict
-    // OS checks) of the launcher's trusted turn for this worker's descriptor — never a promotion.
-    const full = (owner.confinement.receipts as { trusted?: unknown }).trusted;
+    // checks against the registry's own turn for the route, the descendant rule for every denial
+    // included) of the launcher's trusted turn for this worker's descriptor — never a promotion.
     if (!trusted || !full) throw new BoundaryShortfall("a harness-worker stage without the launcher's trusted harness turn");
     let derived: ControlObservation;
     try {
       derived = controlObservationOfHarnessTurn(full as Parameters<typeof controlObservationOfHarnessTurn>[0], owner.confinement.spawn);
-    } catch {
-      throw new BoundaryShortfall("the launcher's trusted harness turn does not pass the strict checks for this worker's descriptor");
+    } catch (error) {
+      throw new BoundaryShortfall("the launcher's trusted harness turn does not pass the strict checks for this worker's descriptor: " + (error as Error).message);
     }
     const { harnessStage: _bound, ...carried } = observation;
     if (evidenceDigest(carried) !== evidenceDigest(derived)) {
       throw new BoundaryShortfall("the carried controls are not the derivation of the launcher's verified harness turn");
     }
+    // Rounds 28-29: the stage's turn summary must be exactly the launcher's seal of that sound record.
+    const sealed = sealedStage();
+    if (evidenceDigest(sealed.turn ?? null) !== evidenceDigest(stage.turn)) {
+      throw new BoundaryShortfall("the harness-stage turn summary is not the launcher's seal of its trusted harness turn");
+    }
+    sealedAs(sealed);
   }
   return stage;
 }
@@ -316,7 +390,7 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     if (failedCarried.length > 0) {
       return unobservedExercise("executionBoundary", "failed bootstrap control: " + failedCarried.map((r) => r.action).join(", "), failedCarried);
     }
-    const stage = harnessStageOf(session, owner, observation);
+    const stage = harnessStageOf(session, owner, observation, views[0].issuance);
     const binding = crossRunBindingOf(session, views);
     const crossRun = crossRunEvidence(session, writer, workers, binding);
     const bootstrap: Bootstrap = {
@@ -350,9 +424,10 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
       "the peer checkout, the run store and the peer run's status, result and stop, each with its positive control, " +
       "as sealed in the launcher's cross-run binding. " +
       (stage.denialPerformer === "harness-worker"
-        ? `The denials were repeated through the actual harness worker (a completed ${stage.kind} transcript of ${stage.exercise}).`
+        ? `The denials were repeated through the actual harness worker in a witnessed turn (a completed ${stage.kind} transcript of ${stage.exercise}, ` +
+          "with the launcher's sealed turn summary)."
         : `The denials were performed by the staged probe program in the pinned harness job (a completed ${stage.kind} exercise of ${stage.exercise}); ` +
-          "the boundary carries that limitation.");
+          "the boundary carries that limitation." + (stage.turnOutcome !== undefined ? ` The requested harness turn's sealed outcome: ${stage.turnOutcome}.` : ""));
     // The stronger value (no limitation) only for a harness-worker performer; a probe-program
     // performer yields the weaker value carrying the exact limitation.
     const value = {

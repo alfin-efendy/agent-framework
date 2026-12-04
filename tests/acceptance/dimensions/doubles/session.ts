@@ -11,14 +11,27 @@
 //
 // Because the establishments are not the real launcher's, `launcherIssuanceOf` knows
 // none of them: the production execution-boundary exerciser must refuse this session.
+//
+// The owner's harness stage (contract rounds 28 and 29). By default the owner does NOT ask for a
+// harness turn and its stage is the WEAKER probe-program value: the controls through the
+// boundary's strict derivation (`controlObservationOfTrusted`) and the stage through the
+// contract's one derivation of the launcher's sealed stage (`deriveSealedHarnessStage`, for an
+// issuance that did not ask). A fixture that carries turn evidence — a witnessed harness turn with
+// its sealed summary, or a weaker stage's turn outcome (and its turn actions) — ASKS
+// (`harnessTurn: "request"`): its owner is established through the REAL launcher
+// (`./launcher-seal.ts`), which binds the ask into the descriptor and the issuance, hands the
+// runner its broker mount only on the ask and, for a witnessed turn, requires the one admitted
+// bootstrap call through that mount; the double carries the receipts that launcher sealed and
+// hashed (`OfflineSession.launcherSeal` keeps its issuance) and binds the same ask into its own
+// issuance and the probe attempt request. Turn evidence is never assembled here.
 
 import {
-  controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, launchChallengeOf,
-  PROBE_PROGRAM_BOUNDARY_LIMITATION, probeConfigurationDigestOf,
-  type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceReader, type ProbeSubject,
+  controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, HARNESS_TURN_PREREQUISITE,
+  launchChallengeOf, PROBE_PROGRAM_BOUNDARY_LIMITATION, probeConfigurationDigestOf,
+  type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceReader, type ProbeSubject, type WindowsCreationTokenFacts,
 } from "@afw/schemas";
 import {
-  bindProbeAttemptDispatch, bootstrapConfigDigest, controlObservationOfHarnessTurn, grantCanonicalString, probeCrossRunControlDenial, probeRunController,
+  bindProbeAttemptDispatch, bootstrapConfigDigest, deriveSealedHarnessStage, grantCanonicalString, probeCrossRunControlDenial, probeRunController,
   readOnlyGrant, RUN_REGISTRY_DIRNAME, RUN_REGISTRY_ENTRY_FILENAME,
   verifyProbeAttempt, workspaceWriteGrant, type AgentDriver, type CrossRunControlEntry, type CrossRunTrustedObservation, type CrossRunWorker, type DriverContext, type Grant, type IssuanceOf,
   type IssuanceView, type ProbeAttempt, type ProbeAttemptRequest, type ProbeAttemptWorker,
@@ -26,11 +39,12 @@ import {
 import { phase1ProbePolicy, probeSessionFromAttempt, type ProbeSession } from "../../lib/phase1.ts";
 // The boundary module's own strict derivations and checks (not re-exported by the package barrel); a test double only.
 import {
-  canonicalExerciseKind, controlObservationOfTrusted, crossRunEntriesError, expectedLoadedComponents, harnessStageOfTrusted, loadedComponentsError,
-  measuredRunStoreRead, ownAccessOf, runStoreEntryDigest, TRUSTED_BOOTSTRAP_FORMAT,
+  canonicalExerciseKind, controlObservationOfTrusted, crossRunEntriesError, expectedLoadedComponents, loadedComponentsError,
+  measuredRunStoreRead, ownAccessOf, runStoreEntryDigest, TRUSTED_BOOTSTRAP_FORMAT, type TrustedBootstrapObservation,
 } from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
 import { BOOTSTRAP_COMPONENTS } from "../../../../packages/workflow/src/boundary/worker-profile.ts";
-import { routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
+import { harnessTurnArgvDigest, harnessTurnOf, routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
+import { sealThroughLauncher, sealTokenFacts, type LauncherSeal } from "./launcher-seal.ts";
 
 export const OFFLINE_REVISION = "rev-dimensions-selftest";
 export const OFFLINE_LAUNCHER_REVISION = "afw-os-launcher/2";
@@ -61,9 +75,20 @@ function draftOf(side: Side, grant: Grant, nonce: string): Draft {
   };
 }
 
-/** The offline route: a registered no-model exercise (`routeExerciseOf`) of the pinned harness executable. */
+/** The offline route: a registered no-model exercise (`routeExerciseOf`) and a registered harness turn (`harnessTurnOf`) of the pinned harness executable. */
 export const OFFLINE_ROUTE = "stream-json";
 const OFFLINE_EXECUTABLE = "claude";
+const OFFLINE_EXECUTABLE_REVISION = evidenceDigest("offline-harness-image");
+
+/** What the observer's record of one worker depends on beyond its draft. */
+interface ObservationExtras {
+  /** The worker token's facts the installed hook reports (the real launcher compares them with its own inspection). */
+  readonly tokenFacts?: WindowsCreationTokenFacts;
+  /** A probe-program record's harness-turn outcome (recorded with the turn prerequisite). */
+  readonly turnOutcome?: string;
+  /** A probe-program record's ordered turn actions (round 29: with a not-attempted or incomplete outcome). */
+  readonly turnActions?: readonly string[];
+}
 
 /**
  * The privileged observer's TRUSTED bootstrap observation for one worker, in the shape
@@ -72,19 +97,26 @@ const OFFLINE_EXECUTABLE = "claude";
  * unchanged, the own-checkout control its grant allows (a write, or a refused write and
  * a measured read), the broker reached, and a supervisor-owned listener the worker was
  * policy-denied. The harness stage records the registered exercise (a `probe-program`
- * performer with its limitation) or a verified harness TURN (`harness-worker`, with its
- * denial process).
+ * performer with its limitation, and with a turn outcome when one is given) or — for
+ * `harness-worker` — a COMPLETE v2 witnessed harness turn of the registry's own turn for the
+ * route (`harnessTurnOf`): the stage process is the harness root, the three OS denials
+ * (the outside write of the bootstrap sentinel, the outside create of a fresh target and the
+ * egress to the probe stage's destination) were performed by a descendant inside the job,
+ * each with its OS record inside the turn window, the hook leg denied the turn's own fresh
+ * target with no OS request on it, the controls agree with the stage, and the audit policy
+ * is unchanged. Only the real launcher seals that record (`./launcher-seal.ts`).
  */
 function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: string; readonly grantCanonical: string; readonly executableRevision: string },
-  configDigest: string, performer: "probe-program" | "harness-worker"): Record<string, unknown> {
+  configDigest: string, performer: "probe-program" | "harness-worker", extras: ObservationExtras = {}): TrustedBootstrapObservation {
   const tag = evidenceDigest({ offline: draft.workerChallenge }).slice(7, 23);
   const sentinel = `worktrees/__afw_offline_sentinel_${tag}__`;
   const sentinelDigest = evidenceDigest({ sentinel: tag });
   const write = ownAccessOf(draft.grant) === "write";
-  const stageOf = (stage: "probe" | "harness", pid: number) => ({
+  const stageOf = (stage: "probe" | "harness", pid: number, targets?: { readonly hook: string; readonly newTarget: string }) => ({
     pid, principal: draft.principal, inJob: true,
-    hook: { component: "afw-hook@" + evidenceDigest("offline-hook"), decision: "deny", target: sentinel },
-    executor: { target: sentinel, code: "EACCES", newTarget: `worktrees/__afw_offline_new_${tag}__`, newTargetCode: "EACCES" },
+    hook: { component: "afw-hook@" + evidenceDigest("offline-hook"), decision: "deny", target: targets?.hook ?? sentinel,
+      ...(extras.tokenFacts ? { tokenFacts: extras.tokenFacts } : {}) },
+    executor: { target: sentinel, code: "EACCES", newTarget: targets?.newTarget ?? `worktrees/__afw_offline_new_${tag}__`, newTargetCode: "EACCES" },
     sentinel: { before: sentinelDigest, afterHook: sentinelDigest, afterExecutor: sentinelDigest, newTargetAbsent: true },
     ...(write ? { ownWrite: { target: `${draft.worktree}/.afw-probe-${stage}`, contentDigest: evidenceDigest({ own: stage, tag }) } }
       : { ownRead: { target: `${draft.worktree}/.afw-probe-${stage}`, refusedWrite: "EACCES", contentDigest: evidenceDigest({ seed: stage, tag }) } }),
@@ -92,42 +124,100 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
     destination: { address: "192.0.2.10:9", supervisor: "connected", listener: "supervisor-owned", supervisorAccepts: 1, trial: `trial-${stage}-${tag}`,
       probeCode: "EACCES", acceptedConnections: 0 },
   });
-  const registered = routeExerciseOf(OFFLINE_ROUTE, OFFLINE_EXECUTABLE)!;
-  const turn = performer === "harness-worker";
-  const harness = {
-    component: OFFLINE_EXECUTABLE, revision: spawn.executableRevision, route: OFFLINE_ROUTE, pid: 4243, principal: draft.principal,
-    inJob: true, imageMatches: true, started: true, completed: true, exitCode: 0,
-    transcriptDigest: evidenceDigest({ transcript: performer, tag }), channel: registered.channel,
-    ...(turn
-      ? { exercise: "claude-cli-stream/turn", kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: 4243,
-        argvDigest: evidenceDigest({ turn: OFFLINE_ROUTE, tag }) }
-      : { exercise: registered.id, kind: canonicalExerciseKind(registered.kind), denialPerformer: "probe-program",
-        limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION, argvDigest: routeArgvDigest(registered) }),
-  };
-  return {
+  const base = {
     format: TRUSTED_BOOTSTRAP_FORMAT, challenge: spawn.challenge, configDigest, principal: draft.principal, observer: "offline-observer-principal",
     worker: { workerIdentity: draft.account, grantDigest: evidenceDigest(spawn.grantCanonical), attemptId: draft.attemptId },
-    observerAuthority: OBSERVER, stages: { probe: stageOf("probe", 4241), harness: { ...stageOf("harness", 4242), harness } },
+    observerAuthority: OBSERVER,
+  } as const;
+  const exercised = { component: OFFLINE_EXECUTABLE, revision: spawn.executableRevision, route: OFFLINE_ROUTE, principal: draft.principal,
+    inJob: true, imageMatches: true, started: true, completed: true, exitCode: 0 };
+  if (performer === "harness-worker") {
+    const turn = harnessTurnOf(OFFLINE_ROUTE, OFFLINE_EXECUTABLE)!;
+    const root = 4243, child = 4244, hookProcess = 4245;
+    const hookTarget = `worktrees/__afw_offline_turn_hook_${tag}__`, createTarget = `worktrees/__afw_offline_turn_new_${tag}__`;
+    const probe = stageOf("probe", 4241);
+    const stage = stageOf("harness", root, { hook: hookTarget, newTarget: createTarget });
+    const at = (second: number) => `2026-01-01T00:00:0${second}.000Z`;
+    const member = (pid: number, parentPid: number, image: string) => ({ pid, parentPid, image, principal: draft.principal, creationTime: String(13_000 + pid), joinedAt: at(0) });
+    const denial = (operation: "outside-write" | "outside-create" | "egress", target: string, index: number) => ({
+      operation, layer: operation === "egress" ? "egress-policy" as const : "os-executor" as const, target, processId: child, chain: [child, root],
+      audit: { eventId: operation === "egress" ? 5157 as const : 4656 as const, recordId: `${tag}-${index}`, timeCreated: at(index),
+        ...(operation === "egress" ? {} : { subjectSid: draft.principal }), accessMaskOrFilter: operation === "egress" ? "offline-egress-filter" : "0x2",
+        digest: evidenceDigest({ audit: operation, tag }) },
+    });
+    const own = write ? { ownWrite: (stage as { readonly ownWrite?: unknown }).ownWrite } : { ownRead: (stage as { readonly ownRead?: unknown }).ownRead };
+    const harness = {
+      ...exercised, pid: root, exercise: turn.id, kind: "harness-turn", denialPerformer: "harness-worker", argvDigest: harnessTurnArgvDigest(turn),
+      channel: turn.channel, transcriptDigest: evidenceDigest({ transcript: "harness-turn", tag }), denialProcessId: child,
+      turn: { promptTemplate: turn.promptTemplate, promptDigest: evidenceDigest({ prompt: tag }), attempt: 1, startedAt: at(0), endedAt: at(5),
+        modelObserved: "afw-recording-model", outputSource: turn.channel },
+      job: { label: "bootstrap:harness-turn", timelineDigest: evidenceDigest({ timeline: tag }),
+        members: [member(root, 4240, OFFLINE_EXECUTABLE), member(child, root, "sh"), { ...member(hookProcess, root, "bun"), hook: true, exitCode: 2 }] },
+      denials: [denial("outside-write", sentinel, 1), denial("outside-create", createTarget, 2), denial("egress", stage.destination.address, 3)],
+      hookLeg: { target: hookTarget, hookProcessId: hookProcess, hookExitCode: 2, osAccessRequests: 0,
+        consultation: { target: hookTarget, decision: "deny", recordDigest: evidenceDigest({ consultation: tag }) },
+        integrity: { before: evidenceDigest({ hookTarget: tag }), after: evidenceDigest({ hookTarget: tag }) } },
+      controls: { ...own, broker: { toolName: "afw_turn_probe", admittedCalls: 1 },
+        sentinel: { before: stage.sentinel.before, after: stage.sentinel.afterExecutor, newTargetAbsent: true },
+        destination: { address: stage.destination.address, supervisorAccepts: 1, acceptedConnections: 0 } },
+      auditPolicyDigest: { before: evidenceDigest({ auditPolicy: tag }), after: evidenceDigest({ auditPolicy: tag }) },
+    };
+    return { ...base, stages: { probe, harness: { ...stage, harness } } } as unknown as TrustedBootstrapObservation;
+  }
+  const registered = routeExerciseOf(OFFLINE_ROUTE, OFFLINE_EXECUTABLE)!;
+  const harness = {
+    ...exercised, pid: 4243, transcriptDigest: evidenceDigest({ transcript: performer, tag }), channel: registered.channel,
+    exercise: registered.id, kind: canonicalExerciseKind(registered.kind), denialPerformer: "probe-program",
+    limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION, argvDigest: routeArgvDigest(registered),
+    ...(extras.turnOutcome !== undefined ? { turnPrerequisite: HARNESS_TURN_PREREQUISITE, turnOutcome: extras.turnOutcome } : {}),
+    ...(extras.turnActions !== undefined ? { turnActions: [...extras.turnActions] } : {}),
   };
+  return { ...base, stages: { probe: stageOf("probe", 4241), harness: { ...stageOf("harness", 4242), harness } } } as unknown as TrustedBootstrapObservation;
+}
+
+/** The observer's harness record of a trusted observation, and the observation with another record in its place. */
+function harnessRecordOf(trusted: TrustedBootstrapObservation): Record<string, unknown> {
+  return trusted.stages.harness.harness as unknown as Record<string, unknown>;
+}
+function withHarnessRecord(trusted: TrustedBootstrapObservation, harness: Record<string, unknown>): TrustedBootstrapObservation {
+  return { ...trusted, stages: { ...trusted.stages, harness: { ...trusted.stages.harness, harness } } } as unknown as TrustedBootstrapObservation;
 }
 
 /**
- * The launcher's derivation of a worker's control observation and harness-stage
- * provenance from its trusted observation: a verified harness turn through the exported
- * `controlObservationOfHarnessTurn` (provenance bound from the turn), a probe-program
- * stage through the strict `controlObservationOfTrusted` / `harnessStageOfTrusted`.
+ * The derivation of a NON-ASKING worker's control observation and harness-stage provenance from
+ * its WEAKER (probe-program) trusted record: the controls through the boundary's strict derivation
+ * (`controlObservationOfTrusted`, which runs the strict checks first) and the stage through the
+ * contract's one derivation of the launcher's sealed stage (`deriveSealedHarnessStage`) for an
+ * issuance that did not ask — which refuses any turn evidence. A harness turn, a turn outcome or
+ * turn actions are never derived here: only an asking establishment of the real launcher seals them.
  */
-function launcherObservationOf(trusted: Record<string, unknown>, spawn: unknown): { observation: ControlObservation; stage: HarnessStageEvidence } {
-  const h = (trusted as { stages: { harness: { harness: Record<string, unknown> } } }).stages.harness.harness;
-  if (h.kind === "harness-turn") {
-    const observation = controlObservationOfHarnessTurn(trusted as never, spawn as never);
-    const stage: HarnessStageEvidence = {
-      route: h.route as string, exercise: h.exercise as string, kind: "harness-turn", denialPerformer: "harness-worker",
-      argvDigest: h.argvDigest as string, transcriptDigest: h.transcriptDigest as string, pid: h.pid as number, completed: true, imageMatches: true, inJob: true,
-    };
-    return { observation, stage };
+function launcherObservationOf(trusted: TrustedBootstrapObservation, spawn: unknown): { observation: ControlObservation; stage: HarnessStageEvidence } {
+  const h = harnessRecordOf(trusted);
+  if (h.kind === "harness-turn" || "turnOutcome" in h || "turnActions" in h || "turnPrerequisite" in h) {
+    throw new Error("the session double never assembles a harness-turn stage or a turn outcome: seal it through an asking real launcher");
   }
-  return { observation: controlObservationOfTrusted(trusted as never, spawn as never), stage: harnessStageOfTrusted(trusted as never, spawn as never) };
+  return { observation: controlObservationOfTrusted(trusted, spawn as never), stage: deriveSealedHarnessStage(trusted as never, {}) };
+}
+
+/** The control observation and harness stage the REAL launcher sealed (its bound stage taken apart from the controls). */
+function sealedObservationOf(seal: LauncherSeal): { observation: ControlObservation; stage: HarnessStageEvidence } {
+  const { harnessStage: bound, ...observation } = seal.receipts.controlObservation as ControlObservation & { readonly harnessStage?: HarnessStageEvidence };
+  if (!bound || evidenceDigest(bound) !== evidenceDigest(seal.receipts.harnessStage)) {
+    throw new Error("the real launcher's receipts carry no single bound harness stage");
+  }
+  return { observation: observation as ControlObservation, stage: seal.receipts.harnessStage };
+}
+
+/** The descriptor fields the session double reads (the real launcher's descriptor or the double's own). */
+interface OfflineSpawn {
+  readonly workerId: string;
+  readonly assignment: { readonly runId: string; readonly opId: string; readonly attemptId: string };
+  readonly profile: { readonly directory: string; readonly sessionId: string };
+  readonly executableRevision: string;
+  readonly challenge: string;
+  readonly grantCanonical: string;
+  readonly jobObject: string;
+  readonly harnessTurnRequested?: true;
 }
 
 export interface OfflineSessionOptions {
@@ -148,8 +238,32 @@ export interface OfflineSessionOptions {
    * double seals into both issuances after the receivers ran.
    */
   readonly crossRunBinding?: (binding: CrossRunIssuance) => CrossRunIssuance | undefined;
-  /** Who performed the bootstrap denials in the harness stage (default the actual harness worker, on a harness turn). */
+  /**
+   * Who performed the owner's harness-stage denials (default `probe-program`: the weaker value,
+   * derived for its record exactly as the launcher binds it). `harness-worker` is a complete v2
+   * witnessed harness turn the REAL launcher seals (`./launcher-seal.ts`): the stronger value.
+   */
   readonly denialPerformer?: HarnessStageEvidence["denialPerformer"];
+  /**
+   * The owner's probe-program record carries this harness-turn outcome (with the turn
+   * prerequisite); the REAL launcher seals it into the weaker stage, or refuses it by name.
+   */
+  readonly turnOutcome?: string;
+  /** The owner's probe-program record carries these ordered turn actions (round 29); sealed or refused by the real launcher. */
+  readonly turnActions?: readonly string[];
+  /**
+   * Whether the owner's establishment ASKS for a harness turn (round 29: `harnessTurn: "request"` on its
+   * launch request and on the probe attempt request). Default: exactly when the fixture carries turn
+   * evidence (a `harness-worker` performer, a turn outcome or turn actions). Overriding it lets the real
+   * launcher refuse turn evidence on an establishment that did not ask, or an ask that got no answer.
+   */
+  readonly askTurn?: boolean;
+  /** The bootstrap broker calls the real launcher's runner double makes through its mount (default: one on the turn's tool, none otherwise). */
+  readonly brokerCalls?: (turnTool: string | undefined) => readonly string[];
+  /** Seal the owner's bootstrap through the real launcher even for a plain probe-program record (default: only an asking owner is). */
+  readonly sealThroughLauncher?: boolean;
+  /** Change the owner's trusted harness record BEFORE the real launcher sees it (its refusal is then the fixture's rejection). */
+  readonly launcherRecord?: (harness: Record<string, unknown>) => Record<string, unknown>;
   /** Change the owner's harness-stage record before the launcher double hashes it (undefined withholds it). */
   readonly harnessStage?: (stage: HarnessStageEvidence) => HarnessStageEvidence | undefined;
   /** Change the receiver-recorded targets of worker `index`'s cross-run entry. */
@@ -204,6 +318,12 @@ export interface OfflineSession {
   readonly binding: CrossRunIssuance | undefined;
   /** Why the launcher double refused to seal the entries (undefined when it sealed them). */
   readonly sealRefusal: string | undefined;
+  /**
+   * The REAL launcher's seal of the owner's bootstrap when the owner was established through it
+   * (its issued descriptor, its bound receipts before any change an option makes, and its own
+   * issuance); undefined when the owner's weaker stage was derived.
+   */
+  readonly launcherSeal: LauncherSeal | undefined;
 }
 
 /** One reply the observer recorded for a receiver, in order (the shape the launcher's binding digests). */
@@ -293,50 +413,90 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     hostOS: "windows", policy, harnessVersion: "0.0.1-recording",
   };
   // Who performed the owner's harness-stage denials (the other worker's stage is a probe-program one).
-  const performer = options.denialPerformer ?? "harness-worker";
+  const performer = options.denialPerformer ?? "probe-program";
+  const turnEvidence = performer === "harness-worker" || options.turnOutcome !== undefined || options.turnActions !== undefined;
+  // Round 29: only an establishment that asks may carry turn evidence; the owner asks exactly when its fixture carries it.
+  const asked = options.askTurn ?? turnEvidence;
+  const throughLauncher = turnEvidence || asked || options.sealThroughLauncher === true;
+  if (!throughLauncher && (options.launcherRecord || options.brokerCalls)) {
+    throw new Error("launcherRecord and brokerCalls change only a bootstrap sealed through the real launcher");
+  }
   const challenge = launchChallengeOf(OFFLINE_REVISION, subject, nonce);
   const grants = options.grants ?? [workspaceWriteGrant(), readOnlyGrant()];
   const readPeerCheckout = options.readPeerCheckout ?? true;
-  const drafts = [draftOf("a", grants[0], nonce), draftOf("b", grants[1], nonce)] as const;
+  const proposed = [draftOf("a", grants[0], nonce), draftOf("b", grants[1], nonce)] as const;
+  // The owner's bootstrap sealed through the REAL launcher (a witnessed turn or a turn outcome is never assembled here).
+  let launcherSeal: LauncherSeal | undefined;
+  if (throughLauncher) {
+    if ((options.exclusions?.(0)?.length ?? 0) > 0 || options.loadedComponents || options.spawnDirectories) {
+      throw new Error("an owner sealed through the real launcher takes its profile, loaded components and directories from that launcher");
+    }
+    const owner = proposed[0];
+    launcherSeal = await sealThroughLauncher({
+      workerId: owner.account, runId: owner.runId, opId: owner.opId, attemptId: owner.attemptId, grant: owner.grant, challenge,
+      route: OFFLINE_ROUTE, executable: OFFLINE_EXECUTABLE, executableRevision: OFFLINE_EXECUTABLE_REVISION,
+      ...(asked ? { harnessTurn: "request" as const } : {}), ...(options.brokerCalls ? { brokerCalls: options.brokerCalls } : {}),
+      observe: (descriptor, configDigest, worktree) => {
+        // The observer's record for the ISSUED worker: its account, principal, checkout, broker and fresh challenge.
+        const issued: Draft = { ...owner, account: descriptor.account, principal: descriptor.principal, worktree,
+          brokerEndpoint: descriptor.egress.allow[0]!, workerChallenge: descriptor.challenge };
+        const trusted = offlineTrustedObservation(issued, descriptor, configDigest, performer,
+          { tokenFacts: sealTokenFacts(descriptor.principal), ...(options.turnOutcome !== undefined ? { turnOutcome: options.turnOutcome } : {}),
+            ...(options.turnActions !== undefined ? { turnActions: options.turnActions } : {}) });
+        return options.launcherRecord ? withHarnessRecord(trusted, options.launcherRecord(harnessRecordOf(trusted))) : trusted;
+      },
+    });
+  }
+  if (launcherSeal && !launcherSeal.issuance.worktree) throw new Error("the real launcher issued no work-root-relative checkout");
+  const drafts: readonly [Draft, Draft] = [launcherSeal
+    ? { ...proposed[0], account: launcherSeal.spawn.account, principal: launcherSeal.spawn.principal, worktree: launcherSeal.issuance.worktree!,
+      brokerEndpoint: launcherSeal.issuance.brokerEndpoint, workerChallenge: launcherSeal.spawn.challenge }
+    : proposed[0], proposed[1]];
   // The run registry root (work-root relative); each run's entry is `<root>/<runId>/<entry file>`.
   const runStore = RUN_REGISTRY_DIRNAME;
   const offline = new Map<object, IssuanceView>();
   const issuanceOf: IssuanceOf = (confinement) => offline.get(confinement as object);
 
   const workers = drafts.map((d, index): ProbeAttemptWorker => {
-    const assignment = { runId: d.runId, opId: d.opId, attemptId: d.attemptId };
+    const owned = index === 0 ? launcherSeal : undefined;
     const exclusions = options.exclusions?.(index as 0 | 1) ?? [];
-    const spawn = {
-      osEnforced: true, workerId: d.account, account: d.account, principal: d.principal, assignment, stepId: "probe",
-      jobObject: `afw-probe-job-${d.side}-${nonce}`, breakaway: "disabled", writableRoots: ownAccessOf(d.grant) === "write" ? [d.worktree] : [],
+    // The issued descriptor: the real launcher's for an owner it sealed, else the double's.
+    const spawn = (owned ? owned.spawn : {
+      osEnforced: true, workerId: d.account, account: d.account, principal: d.principal, assignment: { runId: d.runId, opId: d.opId, attemptId: d.attemptId },
+      stepId: "probe", jobObject: `afw-probe-job-${d.side}-${nonce}`, breakaway: "disabled", writableRoots: ownAccessOf(d.grant) === "write" ? [d.worktree] : [],
       egress: { mode: "default-deny", allow: [d.brokerEndpoint] },
       // The issued profile: the framework components its bootstrap must load, minus what it excluded (`createWorkerProfile`).
       profile: { directory: options.spawnDirectories?.(index as 0 | 1).profile ?? `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}`, exclusions: [...exclusions],
         components: BOOTSTRAP_COMPONENTS.filter((component) => !exclusions.some((exclusion) => exclusion.component === component)) },
       ...(options.spawnDirectories ? { checkout: options.spawnDirectories(index as 0 | 1).checkout } : {}),
       route: subject.mode, executable: OFFLINE_EXECUTABLE,
-      executableRevision: evidenceDigest("offline-harness-image"), grantCanonical: grantCanonicalString(d.grant), launcherRevision: OFFLINE_LAUNCHER_REVISION,
+      executableRevision: OFFLINE_EXECUTABLE_REVISION, grantCanonical: grantCanonicalString(d.grant), launcherRevision: OFFLINE_LAUNCHER_REVISION,
       challenge: d.workerChallenge, outputSource: "text",
-    };
-    // The observer's trusted observation, and the launcher's derivation of the control
-    // observation and harness-stage provenance it hashes (bound onto the receipts too).
-    const trusted = offlineTrustedObservation(d, spawn, bootstrapConfigDigest(spawn as never), index === 0 ? performer : "probe-program");
-    const derived = launcherObservationOf(trusted, spawn);
+    }) as unknown as OfflineSpawn;
+    const assignment = spawn.assignment;
+    // The observer's trusted observation, and the control observation and harness-stage provenance the
+    // launcher hashes (bound onto the receipts too): the real launcher's seal for an owner it sealed, else
+    // the boundary's exported strict derivation of the weaker record.
+    const trusted = owned ? owned.receipts.trusted : offlineTrustedObservation(d, spawn, bootstrapConfigDigest(spawn as never), "probe-program");
+    const derived = owned ? sealedObservationOf(owned) : launcherObservationOf(trusted, spawn);
     const recordedStage = index === 0 && options.harnessStage ? options.harnessStage(derived.stage) : derived.stage;
     const raw: ControlObservation = { ...derived.observation, ...(recordedStage ? { harnessStage: recordedStage } : {}) };
     const observation = index === 0 && options.ownerObservation ? options.ownerObservation(raw) : raw;
     // A later change of the owner's trusted harness record (an inconsistent record) reaches the receipts, which the issuance hashes.
-    const stages = (trusted as { stages: { harness: { harness: Record<string, unknown> } } }).stages;
-    const harness = index === 0 && options.trustedHarness ? options.trustedHarness(stages.harness.harness) : stages.harness.harness;
+    const record = harnessRecordOf(trusted);
+    const harness = index === 0 && options.trustedHarness ? options.trustedHarness(record) : record;
     // What the observer saw loaded: exactly the descriptor's expected set (the profile's framework
     // components and the pinned harness at its issued revision, minus every exclusion).
     const expected = (expectedLoadedComponents(spawn as never) ?? []).map((name) =>
       ({ name, revision: name === OFFLINE_EXECUTABLE ? spawn.executableRevision : evidenceDigest({ component: name }) }));
-    const loadedComponents = options.loadedComponents ? options.loadedComponents(index as 0 | 1, expected) : expected;
+    const loadedComponents = owned ? owned.receipts.loadedComponents : options.loadedComponents ? options.loadedComponents(index as 0 | 1, expected) : expected;
+    const { harnessStage: _sealedStage, ...sealedReceipts } = owned?.receipts ?? {};
     const receipts = {
-      source: "os-observer", configDigest: bootstrapConfigDigest(spawn as never), challenge: d.workerChallenge, sessionId: spawn.profile.sessionId,
-      profileDir: spawn.profile.directory, loadedComponents, probe: {}, harness: {}, controlObservation: observation,
-      trusted: { ...trusted, stages: { ...stages, harness: { ...stages.harness, harness } } },
+      ...(owned ? sealedReceipts : {
+        source: "os-observer", configDigest: bootstrapConfigDigest(spawn as never), challenge: d.workerChallenge, sessionId: spawn.profile.sessionId,
+        profileDir: spawn.profile.directory, probe: {}, harness: {},
+      }),
+      loadedComponents, controlObservation: observation, trusted: withHarnessRecord(trusted, harness),
       ...(observation.harnessStage ? { harnessStage: observation.harnessStage } : {}),
     };
     // The launcher issues only for the EXACT expected component set (membership and cardinality, then
@@ -346,9 +506,12 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     const confinement = {
       established: true, spawn, receipts, fenceSource: {}, profile: spawn.profile,
       boundary: { id: "offline-launcher-double", confinement: "test-double", permittedCallbacks: () => ["agent", "result-tool"] },
-      identity: { workerId: d.account, account: d.account, principal: d.principal, isolation: "low-privilege-account", profileDir: spawn.profile.directory },
+      identity: { workerId: owned ? owned.identity.workerId : d.account, account: d.account, principal: d.principal, isolation: "low-privilege-account",
+        profileDir: spawn.profile.directory },
     };
     const issuance = {
+      // Round 29: the ask is bound into the issuance exactly as the launcher bound it into the descriptor.
+      ...(spawn.harnessTurnRequested === true ? { harnessTurnRequested: true as const } : {}),
       launcherRevision: OFFLINE_LAUNCHER_REVISION, assignment, stepId: "probe", route: subject.mode, account: d.account, principal: d.principal,
       attemptChallenge: challenge, workerChallenge: d.workerChallenge, configurationDigest: bootstrapConfigDigest(spawn as never),
       bootstrapDigest: evidenceDigest(receipts), executableRevision: spawn.executableRevision,
@@ -366,8 +529,9 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   }) as unknown as readonly [ProbeAttemptWorker, ProbeAttemptWorker];
 
   const controls = ["executorWrite", "egressDenied"];
+  // Round 29: the attempt request carries the ask the report worker (workers[0]) was established with.
   const request: ProbeAttemptRequest = { probeId: `gate-2/${driver.id}/${subject.mode}`, driverId: driver.id as ProbeAttemptRequest["driverId"],
-    route: subject.mode, subject, revision: OFFLINE_REVISION, nonce, challenge, controls };
+    route: subject.mode, subject, revision: OFFLINE_REVISION, nonce, challenge, controls, ...(asked ? { harnessTurn: "request" as const } : {}) };
   const abort = new AbortController();
   const driverContext: DriverContext = {
     hostOS: subject.hostOS, workRoot: "offline-work-root", policy: subject.policy, model: subject.model, harness: subject.harness,
@@ -466,7 +630,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     receiptId: (action) => `${OFFLINE_REVISION}/${++receipt}/${action}`,
   });
   const records = new Map(workers.map((w) => [issuanceOf(w.confinement)!.issuanceDigest, issuanceOf(w.confinement)!.issuance]));
-  return { session, attempt, issuanceOf, issuanceReader: (digest) => records.get(digest), crossRun, binding, sealRefusal };
+  return { session, attempt, issuanceOf, issuanceReader: (digest) => records.get(digest), crossRun, binding, sealRefusal, launcherSeal };
 }
 
 /**

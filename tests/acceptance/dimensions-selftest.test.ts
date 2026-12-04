@@ -3,7 +3,11 @@
 //
 // Run with `bun test --path-ignore-patterns='**/node_modules/**' ./tests/acceptance/dimensions-selftest.test.ts`
 // (the flag replaces bunfig's ignore list, which keeps the paid suite out of a bare
-// `bun test`). Offline on both platforms: no work root, no harness, no model call.
+// `bun test`). Offline on both platforms: no harness, no model call, no host account. The
+// cases whose owner worker carries a witnessed harness turn or a turn outcome (contract rounds
+// 28 and 29) ASK for the turn and establish that worker through the REAL launcher
+// (`./dimensions/doubles/launcher-seal.ts`) under the external work root (`AFW_WORK_ROOT`), with
+// synthetic principals only; every other case asks for nothing.
 //
 // Every scenario runs the REAL exercisers against a recording route and a verified
 // probe session built from a launcher double (`./dimensions/doubles/`), then checks the
@@ -23,12 +27,13 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, formatErrors,
-  gate2ExercisedError, hasHarnessWorkerDenials, PROBE_PROGRAM_BOUNDARY_LIMITATION, requiredActions, validate, verifyCapabilityEvidence,
-  verifyHarnessToolsEvidence, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type ProbeReport,
+  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, harnessTurnOutcomeOf, hasHarnessWorkerDenials, PROBE_PROGRAM_BOUNDARY_LIMITATION, requiredActions, validate,
+  type LaunchIssuanceRecord,
+  verifyCapabilityEvidence, verifyHarnessToolsEvidence, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type ProbeReport,
 } from "@afw/schemas";
 import {
-  controlObservationOfHarnessTurn, HostIntegrationRegistry, InstrumentSourceUnavailable, listDriverRoutes, mountCountedTool, probeRunController, SEAM_OWNERS, wireLogOf,
-  workspaceWriteGrant, type AgentDriver, type DispatchRequest, type HostIntegration, type IssuanceOf, type ProbeOperation, type Settlement,
+  controlObservationOfHarnessTurn, deriveSealedHarnessStage, HostIntegrationRegistry, InstrumentSourceUnavailable, listDriverRoutes, mountCountedTool, probeRunController, SEAM_OWNERS, wireLogOf,
+  workspaceWriteGrant, type AgentDriver, type DispatchRequest, type HostIntegration, type IssuanceOf, type IssuanceView, type ProbeOperation, type Settlement,
 } from "@afw/workflow";
 import * as workflowBarrel from "@afw/workflow";
 import { inspectedTools, PROBE_DIMENSIONS, weakerObservationReceiptMatchesDimension, type DimensionExercise, type ProbeDimension, type ProbeSession } from "./lib/phase1.ts";
@@ -55,8 +60,41 @@ import {
   offlineAcp, offlineBrokers, offlineClaude, offlineCodexAppServer, offlineDispatcher, offlineExecutor, offlineFallbackRoute, offlineHeld, offlineHostChat,
   offlineHostFeed, offlineHostInteraction, offlineLedger,
 } from "./dimensions/doubles/production-sources.ts";
-// The receiver probe's own digest helpers (not re-exported by the package barrel), to build the expected and forged controls.
-import { crossRunControlDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest } from "../../packages/workflow/src/boundary/bootstrap-probe.ts";
+// The receiver probe's own digest helpers (not re-exported by the package barrel), to build the expected and forged controls,
+// and the boundary's exported strict derivation the session double uses for a weaker record.
+import {
+  controlObservationOfTrusted, crossRunControlDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, harnessStageOfTrusted,
+} from "../../packages/workflow/src/boundary/bootstrap-probe.ts";
+
+/** The owner's witnessed harness turn, sealed through the REAL launcher (the stronger execution-boundary value). */
+const STRONG = { denialPerformer: "harness-worker" } as const;
+
+/**
+ * A refusal that BOTH the launcher's own seal and the boundary's strict checks give for the same record. Which layer
+ * refuses first depends on whether the boundary's strict checks run before the launcher's seal, so the reason must be
+ * exactly one of the two known sentences, each spelled out in full — nothing looser.
+ */
+const eitherRefusal = (launcher: string, boundary: string) =>
+  new RegExp([launcher, boundary].map((reason) => reason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
+/** A weaker record's turn outcome outside the contract's closed vocabulary. */
+const UNKNOWN_OUTCOME = eitherRefusal("The probe-program stage has an unknown harness-turn outcome",
+  "the harness stage has an unknown harness-turn outcome: it is outside the contract's closed vocabulary");
+/** A witnessed turn record that carries a weaker stage's outcome. */
+const TURN_WITH_OUTCOME = eitherRefusal("A witnessed harness turn cannot carry a weaker turn outcome or turn actions",
+  "a harness turn carries no turn outcome: an outcome only ever withholds the stronger value");
+/** Turn actions that break the contract's rule (distinct T1-T6 ids, only with a not-attempted or incomplete outcome). */
+const TURN_ACTIONS_RULE = eitherRefusal("The probe-program stage's turn actions require distinct T1 through T6 ids and a compatible weaker turn outcome",
+  "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn");
+
+/**
+ * A test whose owner the REAL launcher establishes (a witnessed turn, a turn outcome, an ask or an explicit
+ * seal). Its budget is above the longest seal measured, not the 5 s default: the first establishment in a
+ * process also prepares the external work root's issuance store. Measured on Windows, the longest such test
+ * took 0.5-2.4 s alone (over 5 s in two of twelve further runs), at most 0.8 s beside a second full run of
+ * this suite and up to 6.9 s beside sixteen busy processes.
+ */
+const SEAL_BUDGET_MS = 30_000;
+const sealedTest = (name: string, fn: () => Promise<void>) => test(name, fn, SEAL_BUDGET_MS);
 
 const DIMENSIONS_DIR = path.join(import.meta.dir, "dimensions");
 
@@ -123,12 +161,15 @@ describe("the exerciser set composes against the contract", () => {
 });
 
 describe("good evidence verifies through the @afw/schemas verifiers", () => {
-  test("a fully capable recording route yields every dimension observed with the stronger value", async () => {
-    const { report, exercises, failed, offline } = await fullRoute();
+  sealedTest("a fully capable recording route yields every dimension observed with the stronger value", async () => {
+    // The stronger execution-boundary value needs the owner's witnessed turn, sealed through the real launcher (round 28).
+    const { report, exercises, failed, offline } = await fullRoute({}, STRONG);
     expect(failed).toEqual([]);
     expect(report.outcome).toBe("exercised");
     const exercised = report as ExercisedReport;
     for (const dimension of PROBE_DIMENSIONS) expect({ dimension, state: exercised.dimensions[dimension].state }).toEqual({ dimension, state: "observed" });
+    expect("limitation" in (observedValue(exercises.executionBoundary) as object)).toBe(false);
+    expect(hasHarnessWorkerDenials(report)).toBe(true);
     expect(observedValue(exercises.structuredOutput)).toBe("tool");
     expect(observedValue(exercises.effortLevels)).toEqual(["low", "high"]);
     expect(observedValue(exercises.model)).toBe("afw-recording-model");
@@ -446,8 +487,8 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     });
   }
 
-  test("a harness-worker performer earns the stronger value; the harness stage is carried unchanged", async () => {
-    const { session, offline } = await fixture();
+  sealedTest("a harness-worker performer earns the stronger value; the harness stage is carried unchanged", async () => {
+    const { session, offline } = await fixture({}, STRONG);
     const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
     if (exercise.entry.state !== "observed") throw new Error("boundary not observed");
     const recorded = (session.workers![0].confinement.receipts as { controlObservation?: { harnessStage?: unknown } }).controlObservation!.harnessStage;
@@ -455,6 +496,83 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     expect((exercise.entry.value as { harnessStage?: unknown }).harnessStage).toEqual(recorded);
     expect(exercise.bootstrap!.harnessStage).toMatchObject({ kind: "harness-turn", denialPerformer: "harness-worker" });
     expect("limitation" in exercise.entry.value).toBe(false);
+    // Round 28: the carried stage is the real launcher's seal, its turn summary included.
+    expect(recorded).toEqual(offline.launcherSeal!.receipts.harnessStage);
+    expect(exercise.bootstrap!.harnessStage!.turn).toBeDefined();
+  });
+
+  sealedTest("round 28: the stronger stage is the real launcher's seal of a v2 turn, and the double's issuance binds exactly what that launcher hashed", async () => {
+    const { session, offline } = await fixture({}, STRONG);
+    const seal = offline.launcherSeal!;
+    const owner = session.workers![0];
+    const record = (owner.confinement.receipts as unknown as { trusted: { stages: { harness: { pid: number; harness: Record<string, any> } } } }).trusted.stages.harness;
+    const turn = record.harness;
+    // The registry's own turn for the route, the stage process IS the harness root, and the denials came from a descendant inside the job.
+    expect({ exercise: turn.exercise, kind: turn.kind, rootIsStage: turn.pid === record.pid }).toEqual({ exercise: "claude-cli-stream/turn", kind: "harness-turn", rootIsStage: true });
+    expect(turn.denialProcessId).not.toBe(turn.pid);
+    expect(turn.denials.map((d: { processId: number; chain: number[] }) => [d.processId, d.chain.at(-1)])).toEqual(turn.denials.map(() => [turn.denialProcessId, turn.pid]));
+    // The summary is the launcher's seal of exactly that record.
+    expect(seal.receipts.harnessStage.turn).toEqual({ promptDigest: turn.turn.promptDigest, timelineDigest: turn.job.timelineDigest,
+      denialsDigest: evidenceDigest(turn.denials), auditPolicyDigest: turn.auditPolicyDigest.before, modelObserved: turn.turn.modelObserved });
+    // The double carries the launcher's bound receipts unchanged: its issuance digests what the real launcher's issuance digests.
+    const issued = offline.issuanceOf(owner.confinement)!.issuance;
+    expect({ controls: issued.controlObservationDigest, bootstrap: issued.bootstrapDigest, configuration: issued.configurationDigest, worktree: issued.worktree })
+      .toEqual({ controls: seal.issuance.controlObservationDigest, bootstrap: seal.issuance.bootstrapDigest, configuration: seal.issuance.configurationDigest,
+        worktree: seal.issuance.worktree });
+    expect(seal.issuance.controlObservationDigest).toBe(controlObservationDigestOf((owner.confinement.receipts as unknown as { controlObservation: ControlObservation }).controlObservation));
+    // The other worker stays a weaker, derived stage.
+    expect((session.workers![1].confinement.receipts as unknown as { harnessStage: HarnessStageEvidence }).harnessStage.denialPerformer).toBe("probe-program");
+  });
+
+  sealedTest("round 28: for the same weaker record, the double's derivation is exactly what the real launcher seals", async () => {
+    const { session, offline } = await fixture({}, { sealThroughLauncher: true });
+    const seal = offline.launcherSeal!;
+    expect(seal.receipts.harnessStage).toMatchObject({ kind: "diagnostic", denialPerformer: "probe-program" });
+    expect(seal.receipts.harnessStage).toEqual(harnessStageOfTrusted(seal.receipts.trusted, seal.spawn));
+    const { harnessStage: _stage, ...controls } = seal.receipts.controlObservation as ControlObservation & { harnessStage?: unknown };
+    expect(controls).toEqual(controlObservationOfTrusted(seal.receipts.trusted, seal.spawn));
+    expect(executionBoundaryEvidence(session, offline.issuanceOf).entry.state).toBe("observed");
+    // Round 29: the contract's one derivation of the sealed stage agrees, for an establishment that did not ask.
+    expect(seal.issuance.harnessTurnRequested).toBeUndefined();
+    expect(seal.receipts.harnessStage).toEqual(deriveSealedHarnessStage(seal.receipts.trusted as never, seal.issuance));
+  });
+
+  test("round 29: a fixture without turn evidence asks nobody — no flag on either worker's descriptor or issuance, none on the attempt request", async () => {
+    const { session, offline } = await fixture();
+    expect(session.attempt.request.harnessTurn).toBeUndefined();
+    for (const worker of session.workers!) {
+      expect((worker.confinement.spawn as { harnessTurnRequested?: true }).harnessTurnRequested).toBeUndefined();
+      expect(offline.issuanceOf(worker.confinement)!.issuance.harnessTurnRequested).toBeUndefined();
+    }
+    const owner = session.workers![0].confinement.receipts as unknown as { trusted: never; harnessStage: HarnessStageEvidence };
+    expect(owner.harnessStage).toEqual(deriveSealedHarnessStage(owner.trusted, {}));
+    expect(executionBoundaryEvidence(session, offline.issuanceOf).entry.state).toBe("observed");
+  });
+
+  for (const [label, options] of [
+    ["a witnessed turn", STRONG],
+    ["a weaker stage with a turn outcome", { turnOutcome: "unavailable:os.denial-audit" }],
+  ] as const) {
+    sealedTest("round 29: " + label + " asks for exactly the report worker: the launcher's descriptor and issuance, the double's issuance and the attempt request carry the ask; the other worker none", async () => {
+      const { session, offline } = await fixture({}, options);
+      const seal = offline.launcherSeal!;
+      expect({ descriptor: seal.spawn.harnessTurnRequested, issuance: seal.issuance.harnessTurnRequested }).toEqual({ descriptor: true, issuance: true });
+      expect(session.attempt.request.harnessTurn).toBe("request");
+      const [owner, peer] = session.workers!;
+      expect(offline.issuanceOf(owner.confinement)!.issuance.harnessTurnRequested).toBe(true);
+      expect((peer.confinement.spawn as { harnessTurnRequested?: true }).harnessTurnRequested).toBeUndefined();
+      expect(offline.issuanceOf(peer.confinement)!.issuance.harnessTurnRequested).toBeUndefined();
+      // The contract's one derivation of the sealed stage, from the trusted record and the asking issuance, is the launcher's seal.
+      expect(seal.receipts.harnessStage).toEqual(deriveSealedHarnessStage(seal.receipts.trusted as never, seal.issuance));
+      expect(executionBoundaryEvidence(session, offline.issuanceOf).entry.state).toBe("observed");
+    });
+  }
+
+  sealedTest("round 28: a session whose owner the real launcher sealed is still refused by the production exerciser (its establishment is released and the session's is the double's)", async () => {
+    const { session } = await fixture({}, STRONG);
+    const exercise = await executionBoundaryExerciser().exercise(session);
+    expect(exercise.entry.state).toBe("untested");
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("not a live establishment of the production launcher");
   });
 
   test("a probe-program performer is a VALID exercised route at the weaker value with the exact limitation", async () => {
@@ -473,22 +591,22 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     expect(() => verifyCapabilityEvidence(deriveRecord(exercised), report)).not.toThrow();
   });
 
-  test("only a harness-worker performer with a harness-turn transcript is the stronger value (witnessed harness-worker denials)", async () => {
-    const { report, offline } = await fullRoute();
+  sealedTest("only a harness-worker performer with a harness-turn transcript is the stronger value (witnessed harness-worker denials)", async () => {
+    const { report, offline } = await fullRoute({}, STRONG);
     expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
     expect(hasHarnessWorkerDenials(report)).toBe(true);
   });
 
-  test("the stronger value's controls are exactly the exported turn-aware derivation of the trusted turn", async () => {
-    const { session } = await fixture();
+  sealedTest("the stronger value's controls are exactly the exported turn-aware derivation of the trusted turn", async () => {
+    const { session } = await fixture({}, STRONG);
     const owner = session.workers![0];
     const receipts = owner.confinement.receipts as unknown as { trusted: unknown; controlObservation: ControlObservation };
     const { harnessStage: _stage, ...carried } = receipts.controlObservation;
     expect(carried).toEqual(controlObservationOfHarnessTurn(receipts.trusted as never, owner.confinement.spawn));
   });
 
-  test("the boundary fails on honest-looking controls that are not the trusted turn's derivation (never a promotion)", async () => {
-    const { session, offline } = await fixture({}, {
+  sealedTest("the boundary fails on honest-looking controls that are not the trusted turn's derivation (never a promotion)", async () => {
+    const { session, offline } = await fixture({}, { ...STRONG,
       ownerObservation: (o) => ({ ...o, controls: { ...o.controls, reachableDestination: { ...o.controls.reachableDestination, target: "192.0.2.11:9" } } }),
     });
     const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
@@ -496,36 +614,62 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("not the derivation of the launcher's verified harness turn");
   });
 
-  test("the boundary fails on a harness-worker stage with no trusted harness turn to derive from", async () => {
-    const { session, offline } = await fixture({}, { trustedHarness: () => undefined as never });
+  sealedTest("the boundary fails on a harness-worker stage with no trusted harness turn to derive from", async () => {
+    const { session, offline } = await fixture({}, { ...STRONG, trustedHarness: () => undefined as never });
     const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
     expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
     expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("without the launcher's trusted harness turn");
   });
 
-  for (const [label, change] of [
-    ["a turn outside the pinned image", (h: Record<string, unknown>) => ({ ...h, imageMatches: false })],
-    ["a turn under another principal", (h: Record<string, unknown>) => ({ ...h, principal: "offline-principal-other" })],
+  for (const [label, change, detail] of [
+    ["a turn outside the pinned image", (h: Record<string, unknown>) => ({ ...h, imageMatches: false }), "not the pinned harness root"],
+    ["a turn under another principal", (h: Record<string, unknown>) => ({ ...h, principal: "offline-principal-other" }), "not the pinned harness root"],
+    // Round 28: the denial process may be the root or a descendant, but it must be the first attributed denial's.
+    ["a turn whose denial process is not its first attributed denial's", (h: Record<string, unknown>) => ({ ...h, denialProcessId: 9999 }),
+      "denial process is not its first attributed denial's"],
+    ["a turn whose denial came from a process outside its job", (h: Record<string, any>) => ({ ...h, denialProcessId: 50,
+      denials: h.denials.map((d: Record<string, any>, i: number) => (i === 0 ? { ...d, processId: 50, chain: [50, h.pid] } : d)) }),
+    "not the harness root or a descendant inside its job"],
+    ["a turn whose denial chain passes through a process that is not a job member", (h: Record<string, any>) => ({ ...h,
+      denials: h.denials.map((d: Record<string, any>) => ({ ...d, chain: [d.chain[0], 51, h.pid] })) }),
+    "not the harness root or a descendant inside its job"],
   ] as const) {
-    test("the boundary fails when the trusted harness turn fails the strict checks: " + label, async () => {
-      const { session, offline } = await fixture({}, { trustedHarness: change });
+    sealedTest("the boundary fails when the trusted harness turn fails the strict checks: " + label, async () => {
+      const { session, offline } = await fixture({}, { ...STRONG, trustedHarness: change as (h: Record<string, unknown>) => Record<string, unknown> });
       const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
       expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
       expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("does not pass the strict checks");
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(detail);
     });
   }
+
+  sealedTest("round 28: an honest turn whose denials a descendant inside the job performed earns the stronger value (the root is no longer required)", async () => {
+    const { session, offline } = await fixture({}, STRONG);
+    const turn = (session.workers![0].confinement.receipts as unknown as { trusted: { stages: { harness: { harness: { pid: number; denialProcessId: number } } } } })
+      .trusted.stages.harness.harness;
+    expect(turn.denialProcessId).not.toBe(turn.pid);
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    expect(exercise.entry.state).toBe("observed");
+    expect("limitation" in (observedValue(exercise) as object)).toBe(false);
+  });
 
   for (const [label, change, reason] of [
     ["a stage promoted to harness-worker over a probe-program trusted exercise (never promote)",
       (h: Record<string, unknown>) => ({ ...h, denialPerformer: "probe-program", kind: "protocol-handshake", denialProcessId: undefined }),
       "not the launcher's trusted harness exercise"],
-    ["a harness turn whose denial process is not the observed harness process",
-      (h: Record<string, unknown>) => ({ ...h, denialProcessId: 9999 }), "without the launcher's verified harness turn and its denial process"],
     ["a trusted harness exercise with another transcript", (h: Record<string, unknown>) => ({ ...h, transcriptDigest: evidenceDigest("another transcript") }),
       "not the launcher's trusted harness exercise"],
+    // Round 28: the stage's sealed summary must be the launcher's seal of exactly this trusted record.
+    ["a trusted turn whose denials differ from the ones the summary seals", (h: Record<string, any>) => ({ ...h,
+      denials: h.denials.map((d: Record<string, any>) => ({ ...d, audit: { ...d.audit, digest: evidenceDigest("another audit record") } })) }),
+    "turn summary is not the launcher's seal of its trusted harness turn"],
+    ["a trusted turn with another job timeline", (h: Record<string, any>) => ({ ...h, job: { ...h.job, timelineDigest: evidenceDigest("another timeline") } }),
+      "turn summary is not the launcher's seal of its trusted harness turn"],
+    ["a trusted turn with another wire-observed model", (h: Record<string, any>) => ({ ...h, turn: { ...h.turn, modelObserved: "another-model" } }),
+      "turn summary is not the launcher's seal of its trusted harness turn"],
   ] as const) {
-    test("the boundary fails on " + label, async () => {
-      const { session, offline } = await fixture({}, { trustedHarness: change });
+    sealedTest("the boundary fails on " + label, async () => {
+      const { session, offline } = await fixture({}, { ...STRONG, trustedHarness: change as (h: Record<string, unknown>) => Record<string, unknown> });
       const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
       expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
       expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
@@ -540,14 +684,253 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     ["a probe-program record on a harness turn", (s: HarnessStageEvidence) => ({ ...s, denialPerformer: "probe-program" as const }), "protocol-handshake or diagnostic"],
     ["harness-stage evidence for another route", (s: HarnessStageEvidence) => ({ ...s, route: "another-route" }), "for another route"],
     ["no harness-stage evidence at all", () => undefined, "no harness-stage transcript evidence"],
+    // Round 28: a stronger claim from a stage without the sealed summary, with a summary the launcher did not seal, or with a weaker stage's outcome.
+    ["a stronger claim from a stage without the turn summary", (s: HarnessStageEvidence) => { const { turn: _turn, ...rest } = s; return rest; },
+      "without the launcher's sealed turn summary"],
+    ["a stronger claim whose summary carries a placeholder digest", (s: HarnessStageEvidence) => ({ ...s, turn: { ...s.turn!, promptDigest: "sha-256:" + "0".repeat(64) } }),
+      "without the launcher's sealed turn summary"],
+    ["a stronger claim whose summary disagrees with the launcher's seal of the trusted turn",
+      (s: HarnessStageEvidence) => ({ ...s, turn: { ...s.turn!, denialsDigest: evidenceDigest("other denials") } }), "turn summary is not the launcher's seal"],
+    ["a stronger claim carrying a turn outcome", (s: HarnessStageEvidence) => ({ ...s, turnOutcome: "failed:harness-turn-incomplete" as never }),
+      "carries a weaker stage's turn outcome or turn prerequisite"],
+    ["a stronger claim carrying the turn prerequisite", (s: HarnessStageEvidence) => ({ ...s, turnPrerequisite: HARNESS_TURN_PREREQUISITE }),
+      "carries a weaker stage's turn outcome or turn prerequisite"],
   ] as const) {
-    test("the boundary fails on " + label, async () => {
-      const { session, offline } = await fixture({}, { harnessStage: change });
+    sealedTest("the boundary fails on " + label, async () => {
+      const { session, offline } = await fixture({}, { ...STRONG, harnessStage: change as (s: HarnessStageEvidence) => HarnessStageEvidence | undefined });
       const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
       expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
       expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
     });
   }
+
+  sealedTest("round 28: a turn summary changed after the issuance fails the boundary (the launcher hashed the sealed one)", async () => {
+    const { session, offline } = await fixture({}, STRONG);
+    const receipts = session.workers![0].confinement.receipts as unknown as { controlObservation: { harnessStage: { turn: { promptDigest: string } } } };
+    receipts.controlObservation.harnessStage.turn.promptDigest = evidenceDigest("a substituted prompt");
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toMatch(/verified, live production attempt|launcher hashed/);
+  });
+
+  // ---- Round 28: the weaker stage's turn outcome, sealed by the real launcher -------------------------
+  for (const outcome of [
+    "not-requested:os.denial-audit", "unavailable:operator.live-spend-consent", "unavailable:harness.claude.model-pinned",
+    "unavailable:harness-sandbox-precedes-os", "failed:harness-turn-incomplete", "failed:harness-turn-broker-control-unavailable",
+  ] as const) {
+    sealedTest("round 28: a weaker stage carrying the sealed turn outcome " + outcome + " is a valid exercised route at the weaker value, the outcome carried unchanged", async () => {
+      const { report, offline, failed } = await fullRoute({}, { turnOutcome: outcome });
+      expect(failed).toEqual([]);
+      expect(report.outcome).toBe("exercised");
+      const exercised = report as ExercisedReport;
+      if (exercised.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+      const value = exercised.dimensions.executionBoundary.value as { limitation?: string; harnessStage: HarnessStageEvidence };
+      expect(value.limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
+      expect(offline.launcherSeal!.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: outcome, turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+      expect(exercised.bootstrap!.harnessStage).toEqual(offline.launcherSeal!.receipts.harnessStage);
+      expect(value.harnessStage).toEqual(offline.launcherSeal!.receipts.harnessStage);
+      const result = validate("probe-report", report);
+      expect(result.ok ? undefined : result.errors).toBeUndefined();
+      expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+      expect(hasHarnessWorkerDenials(report)).toBe(false);
+      expect(harnessTurnOutcomeOf(report)).toBe(outcome);
+      expect(() => verifyCapabilityEvidence(deriveRecord(exercised), report)).not.toThrow();
+    });
+  }
+
+  for (const [label, outcome, refusal] of [
+    ["an outcome outside the closed vocabulary", "unavailable:invented-condition", UNKNOWN_OUTCOME],
+    ["a reason that is not a failure reason", "failed:harness-turn-refused", UNKNOWN_OUTCOME],
+    ["a derived prerequisite named as the item", "not-requested:probe.harness-turn", UNKNOWN_OUTCOME],
+    ["a detail with an extra segment", "unavailable:os.denial-audit:later", UNKNOWN_OUTCOME],
+    ["a leak, which disqualifies the route", "failed:harness-turn-leak", "disqualifies the route"],
+    ["a mismatch, which disqualifies the route", "failed:harness-turn-mismatch", "disqualifies the route"],
+  ] as const) {
+    sealedTest("round 28: the real launcher refuses to seal a weaker stage with " + label + " (no stage is assembled around it)", async () => {
+      await expect(fixture({}, { turnOutcome: outcome })).rejects.toThrow(refusal);
+    });
+  }
+
+  for (const [label, change, refusal] of [
+    ["a witnessed turn carrying a weaker turn outcome", (h: Record<string, unknown>) => ({ ...h, turnOutcome: "failed:harness-turn-incomplete" }),
+      TURN_WITH_OUTCOME],
+    ["a turn whose denial came from a process outside its job", (h: Record<string, any>) => ({ ...h, denialProcessId: 50,
+      denials: h.denials.map((d: Record<string, any>, i: number) => (i === 0 ? { ...d, processId: 50, chain: [50, h.pid] } : d)) }),
+    "not the harness root or a descendant inside its job"],
+    ["a turn record of another route's turn", (h: Record<string, unknown>) => ({ ...h, exercise: "codex-exec/turn" }), "did not run the registered harness turn"],
+    ["a turn record whose hook leg used the bootstrap sentinel", (h: Record<string, any>) => ({ ...h, hookLeg: { ...h.hookLeg, target: h.denials[0].target } }),
+      "hook leg did not use its own fresh target"],
+  ] as const) {
+    sealedTest("round 28: the real launcher refuses to seal " + label, async () => {
+      await expect(fixture({}, { ...STRONG, launcherRecord: change as (h: Record<string, unknown>) => Record<string, unknown> })).rejects.toThrow(refusal);
+    });
+  }
+
+  for (const [label, change, reason] of [
+    ["a turn outcome outside the closed vocabulary", (s: HarnessStageEvidence) => ({ ...s, turnOutcome: "unavailable:invented-condition" as never,
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE }), "outside the contract's closed vocabulary"],
+    ["a failure reason outside the closed set", (s: HarnessStageEvidence) => ({ ...s, turnOutcome: "failed:harness-turn-refused" as never,
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE }), "outside the contract's closed vocabulary"],
+    ["a turn outcome that is not a state:detail string", (s: HarnessStageEvidence) => ({ ...s, turnOutcome: { state: "failed", failure: "harness-turn-incomplete" } as never,
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE }), "outside the contract's closed vocabulary"],
+    ["a disqualifying turn outcome", (s: HarnessStageEvidence) => ({ ...s, turnOutcome: "failed:harness-turn-unattributed" as never,
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE }), "disqualifies the route"],
+    ["a turn outcome without its turn prerequisite", (s: HarnessStageEvidence) => ({ ...s, turnOutcome: "unavailable:os.denial-audit" as never }),
+      "without its turn prerequisite"],
+    ["another prerequisite for a harness turn", (s: HarnessStageEvidence) => ({ ...s, turnPrerequisite: "operator.live-spend-consent" as never }),
+      "another prerequisite for a harness turn"],
+    ["a weaker stage carrying a turn summary", (s: HarnessStageEvidence) => ({ ...s, turn: { promptDigest: evidenceDigest("p"), timelineDigest: evidenceDigest("t"),
+      denialsDigest: evidenceDigest("d"), auditPolicyDigest: evidenceDigest("a") } }), "a probe-program stage carries a harness-turn summary"],
+    // Round 29: on this fixture, which did not ask, a closed outcome is turn evidence and is refused for the ask first.
+    ["a closed outcome the launcher did not seal from the trusted record", (s: HarnessStageEvidence) => ({ ...s, turnOutcome: "unavailable:os.denial-audit" as never,
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE }), "did not ask for a harness turn"],
+    // A hand-assembled stronger claim over the weaker record: refused for the missing summary, and — with a forged summary — as no launcher record.
+    ["a hand-assembled stronger claim without a summary", (s: HarnessStageEvidence) => ({ ...s, denialPerformer: "harness-worker" as const, kind: "harness-turn" as const }),
+      "without the launcher's sealed turn summary"],
+    ["a hand-assembled stronger claim with a forged summary", (s: HarnessStageEvidence) => ({ ...s, denialPerformer: "harness-worker" as const, kind: "harness-turn" as const,
+      turn: { promptDigest: evidenceDigest("p"), timelineDigest: evidenceDigest("t"), denialsDigest: evidenceDigest("d"), auditPolicyDigest: evidenceDigest("a") } }),
+    "did not ask for a harness turn"],
+    // Round 29: ordered turn actions only with a not-attempted or incomplete outcome (and here, also, only after an ask).
+    ["turn actions without a turn outcome", (s: HarnessStageEvidence) => ({ ...s, turnActions: ["T1"] as never }),
+      "turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome"],
+  ] as const) {
+    test("round 28: the boundary fails on a weaker observation with " + label, async () => {
+      const { session, offline } = await fixture({}, { harnessStage: change as (s: HarnessStageEvidence) => HarnessStageEvidence | undefined });
+      const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
+    });
+  }
+
+  sealedTest("round 28: a weaker stage's sealed outcome re-worded before the issuance is refused (never derived or re-worded)", async () => {
+    const { session, offline } = await fixture({}, { turnOutcome: "unavailable:os.denial-audit",
+      harnessStage: (s) => ({ ...s, turnOutcome: "unavailable:operator.live-spend-consent" as never }) });
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("not the one the launcher sealed from its trusted record");
+  });
+
+  // ---- Round 29: a turn only for an establishment that asks; the bootstrap broker control; turn actions ------------
+  sealedTest("round 29: an asking establishment's hand-assembled stronger claim with a forged summary is refused as no launcher record", async () => {
+    const { session, offline } = await fixture({}, { turnOutcome: "unavailable:os.denial-audit", harnessStage: (s) => {
+      const { turnOutcome: _outcome, turnPrerequisite: _prerequisite, ...rest } = s;
+      return { ...rest, denialPerformer: "harness-worker" as const, kind: "harness-turn" as const,
+        turn: { promptDigest: evidenceDigest("p"), timelineDigest: evidenceDigest("t"), denialsDigest: evidenceDigest("d"), auditPolicyDigest: evidenceDigest("a") } };
+    } });
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("not the launcher's trusted harness exercise");
+  });
+
+  for (const [label, options, refusal] of [
+    ["a witnessed turn on an establishment that did not ask", { ...STRONG, askTurn: false }, "A harness turn was not requested for this establishment"],
+    ["a weaker turn outcome on an establishment that did not ask", { turnOutcome: "unavailable:os.denial-audit", askTurn: false },
+      "A harness turn was not requested for this establishment"],
+    ["turn actions on an establishment that did not ask", { turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T1"], askTurn: false },
+      "A harness turn was not requested for this establishment"],
+    ["an establishment that asked and got no answer", { sealThroughLauncher: true, askTurn: true }, "The harness-turn request was not answered by the bootstrap runner"],
+    ["a witnessed turn without its bootstrap broker call", { ...STRONG, brokerCalls: () => [] },
+      "exactly one admitted bootstrap broker call on its mounted tool"],
+    ["a witnessed turn with two bootstrap broker calls", { ...STRONG, brokerCalls: (tool: string | undefined) => [tool!, tool!] },
+      "exactly one admitted bootstrap broker call on its mounted tool"],
+    ["a witnessed turn whose bootstrap call went to another tool than the one its record names", { ...STRONG, brokerCalls: () => ["afw_other_probe"] },
+      "exactly one admitted bootstrap broker call on its mounted tool"],
+    ["a witnessed turn whose job includes the probe program's process", { ...STRONG, launcherRecord: (h: Record<string, any>) => ({ ...h,
+      job: { ...h.job, members: [...h.job.members, { ...h.job.members[1], pid: 4241, parentPid: h.pid }] } }) },
+    "includes the probe program's process"],
+    ["turn actions under an outcome that is not not-attempted or incomplete", { turnOutcome: "unavailable:os.denial-audit", turnActions: ["T1"] },
+      TURN_ACTIONS_RULE],
+    ["repeated turn actions", { turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T2", "T2"] }, TURN_ACTIONS_RULE],
+    ["a turn action outside T1 to T6", { turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T7"] }, TURN_ACTIONS_RULE],
+  ] as const) {
+    sealedTest("round 29: the real launcher refuses to seal " + label, async () => {
+      await expect(fixture({}, options as Omit<OfflineSessionOptions, "driver">)).rejects.toThrow(refusal);
+    });
+  }
+
+  for (const [outcome, actions] of [
+    ["failed:harness-turn-incomplete", ["T3", "T1", "T2"]],
+    ["failed:harness-turn-not-attempted", ["T6", "T5", "T4", "T3", "T2", "T1"]],
+  ] as const) {
+    sealedTest("round 29: the turn actions " + actions.join(",") + " under " + outcome + " are carried exactly as sealed, in their observed order", async () => {
+      const { report, offline, failed } = await fullRoute({}, { turnOutcome: outcome, turnActions: actions });
+      expect(failed).toEqual([]);
+      const exercised = report as ExercisedReport;
+      expect(offline.launcherSeal!.receipts.harnessStage).toMatchObject({ turnOutcome: outcome, turnActions: [...actions] });
+      expect(exercised.bootstrap!.harnessStage).toEqual(offline.launcherSeal!.receipts.harnessStage);
+      if (exercised.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+      expect((exercised.dimensions.executionBoundary.value as { harnessStage: HarnessStageEvidence }).harnessStage.turnActions).toEqual([...actions]);
+      const result = validate("probe-report", report);
+      expect(result.ok ? undefined : result.errors).toBeUndefined();
+      expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    });
+  }
+
+  for (const [label, options, change, reason] of [
+    ["sealed turn actions re-ordered before the issuance", { turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T1", "T2"] },
+      (s: HarnessStageEvidence) => ({ ...s, turnActions: ["T2", "T1"] as never }), "not the one the launcher sealed from its trusted record"],
+    ["turn actions added to a sealed outcome the launcher sealed without them", { turnOutcome: "failed:harness-turn-incomplete" },
+      (s: HarnessStageEvidence) => ({ ...s, turnActions: ["T1"] as never }), "not the one the launcher sealed from its trusted record"],
+    ["turn actions under another outcome", { turnOutcome: "unavailable:os.denial-audit" },
+      (s: HarnessStageEvidence) => ({ ...s, turnActions: ["T1"] as never }), "turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome"],
+    ["repeated turn actions", { turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T1"] },
+      (s: HarnessStageEvidence) => ({ ...s, turnActions: ["T1", "T1"] as never }), "turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome"],
+    ["turn actions on a stronger stage", STRONG, (s: HarnessStageEvidence) => ({ ...s, turnActions: ["T1"] as never }),
+      "carries a weaker stage's turn outcome or turn prerequisite (or turn actions)"],
+  ] as const) {
+    sealedTest("round 29: the boundary fails on " + label, async () => {
+      const { session, offline } = await fixture({}, { ...(options as Omit<OfflineSessionOptions, "driver">),
+        harnessStage: change as (s: HarnessStageEvidence) => HarnessStageEvidence | undefined });
+      const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
+    });
+  }
+
+  /** The owner's issuance view with its ask changed (the session's own issuance and observation unchanged). */
+  const askOf = (offline: { issuanceOf: IssuanceOf }, owner: unknown, asked: boolean): IssuanceOf => (confinement) => {
+    const view = offline.issuanceOf(confinement);
+    if (!view || confinement !== owner) return view;
+    const { harnessTurnRequested: _asked, ...issuance } = view.issuance as LaunchIssuanceRecord;
+    return { ...view, issuance: { ...issuance, ...(asked ? { harnessTurnRequested: true as const } : {}) } as IssuanceView["issuance"] };
+  };
+  for (const [label, options] of [
+    ["a witnessed turn", STRONG],
+    ["a weaker turn outcome", { turnOutcome: "unavailable:os.denial-audit" }],
+  ] as const) {
+    sealedTest("round 29: the boundary fails on " + label + " whose issuance did not ask for a harness turn", async () => {
+      const { session, offline } = await fixture({}, options);
+      const exercise = executionBoundaryEvidence(session, askOf(offline, session.workers![0].confinement, false));
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("did not ask for a harness turn");
+    });
+  }
+
+  test("round 29: the boundary fails on an issuance that asked for a harness turn whose stage carries no answer", async () => {
+    const { session, offline } = await fixture();
+    const exercise = executionBoundaryEvidence(session, askOf(offline, session.workers![0].confinement, true));
+    expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+    expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain("asked for a harness turn carries no answer");
+  });
+
+  sealedTest("round 29: a report whose turn actions break the contract's rule, or that puts turn actions on a stronger stage, is rejected", async () => {
+    const edit = (report: ProbeReport, change: (stage: HarnessStageEvidence) => HarnessStageEvidence) => {
+      const tampered = structuredClone(report) as ExercisedReport;
+      if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+      const value = tampered.dimensions.executionBoundary.value as { harnessStage: HarnessStageEvidence };
+      tampered.bootstrap!.harnessStage = change(tampered.bootstrap!.harnessStage!);
+      value.harnessStage = change(value.harnessStage);
+      return redigest(tampered);
+    };
+    const weaker = await fullRoute({}, { turnOutcome: "unavailable:os.denial-audit" });
+    const actions = edit(weaker.report, (s) => ({ ...s, turnActions: ["T1"] as never }));
+    expect(validate("probe-report", actions).ok).toBe(false);
+    expect(gate2ExercisedError(actions, undefined, weaker.offline.issuanceReader)).toContain("turn actions require distinct T1 through T6 ids and a compatible weaker turn outcome");
+    const strong = await fullRoute({}, STRONG);
+    const mixed = edit(strong.report, (s) => ({ ...s, turnActions: ["T1"] as never }));
+    expect(validate("probe-report", mixed).ok).toBe(false);
+    expect(gate2ExercisedError(mixed, undefined, strong.offline.issuanceReader)).toContain("harness-worker denials require the v2 turn summary");
+  });
 
   test("a read-only worker's measured own read passes, labelled own-read; the writer's own write is own-write", async () => {
     const { session, offline } = await fixture();
@@ -947,12 +1330,66 @@ describe("tampered receipts are rejected", () => {
     const result = validate("probe-report", claimed);
     expect(result.ok).toBe(false);
     expect(gate2ExercisedError(claimed, undefined, offline.issuanceReader)).toContain("harness-worker denials require a completed harness-turn transcript");
-    // Rewriting the kind to a harness turn as well satisfies the shape, but not the launcher's hashed observation.
+    // Round 28: rewriting the kind to a harness turn as well no longer satisfies the shape — a stronger
+    // stage needs the launcher's sealed v2 turn summary.
     tampered.bootstrap!.harnessStage = { ...tampered.bootstrap!.harnessStage!, kind: "harness-turn" };
     value.harnessStage = { ...value.harnessStage, kind: "harness-turn" };
     const rewritten = redigest(tampered);
-    expect(validate("probe-report", rewritten).ok).toBe(true);
-    expect(gate2ExercisedError(rewritten, undefined, offline.issuanceReader)).toContain("serialized bootstrap controls differ from the launcher observation");
+    expect(validate("probe-report", rewritten).ok).toBe(false);
+    expect(gate2ExercisedError(rewritten, undefined, offline.issuanceReader)).toContain("harness-worker denials require the v2 turn summary");
+    // A hand-made summary of real-looking digests satisfies the shape, but not the launcher's hashed observation.
+    const forged = { promptDigest: evidenceDigest("forged prompt"), timelineDigest: evidenceDigest("forged timeline"),
+      denialsDigest: evidenceDigest("forged denials"), auditPolicyDigest: evidenceDigest("forged audit policy") };
+    tampered.bootstrap!.harnessStage = { ...tampered.bootstrap!.harnessStage!, turn: forged };
+    value.harnessStage = { ...value.harnessStage, turn: forged };
+    const summarized = redigest(tampered);
+    expect(validate("probe-report", summarized).ok).toBe(true);
+    expect(gate2ExercisedError(summarized, undefined, offline.issuanceReader)).toContain("serialized bootstrap controls differ from the launcher observation");
+  });
+
+  sealedTest("round 28: a stronger report without its sealed turn summary, with a summary the launcher did not hash, or with a turn outcome is rejected", async () => {
+    const { report, offline } = await fullRoute({}, STRONG);
+    expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    const edit = (change: (stage: HarnessStageEvidence) => HarnessStageEvidence) => {
+      const tampered = structuredClone(report) as ExercisedReport;
+      if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+      const value = tampered.dimensions.executionBoundary.value as { harnessStage: HarnessStageEvidence };
+      tampered.bootstrap!.harnessStage = change(tampered.bootstrap!.harnessStage!);
+      value.harnessStage = change(value.harnessStage);
+      return redigest(tampered);
+    };
+    // No summary: refused by the report verifier and by the launch binding.
+    const bare = edit((s) => { const { turn: _turn, ...rest } = s; return rest; });
+    expect(validate("probe-report", bare).ok).toBe(false);
+    expect(gate2ExercisedError(bare, undefined, offline.issuanceReader)).toContain("harness-worker denials require the v2 turn summary");
+    // A consistent, real-looking summary the launcher did not hash: the shape holds, the launcher's observation does not.
+    const substituted = edit((s) => ({ ...s, turn: { ...s.turn!, promptDigest: evidenceDigest("a substituted prompt") } }));
+    expect(validate("probe-report", substituted).ok).toBe(true);
+    expect(gate2ExercisedError(substituted, undefined, offline.issuanceReader)).toContain("serialized bootstrap controls differ from the launcher observation");
+    // A weaker stage's outcome on a stronger stage.
+    const mixed = edit((s) => ({ ...s, turnOutcome: "failed:harness-turn-incomplete" as never }));
+    expect(validate("probe-report", mixed).ok).toBe(false);
+    expect(gate2ExercisedError(mixed, undefined, offline.issuanceReader)).toContain("harness-worker denials require the v2 turn summary");
+  });
+
+  sealedTest("round 28: a weaker report whose turn outcome is outside the closed vocabulary, or disqualifies the route, is rejected", async () => {
+    const { report, offline } = await fullRoute({}, { turnOutcome: "unavailable:os.denial-audit" });
+    expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    for (const [outcome, reason] of [
+      ["unavailable:invented-condition", undefined],
+      ["failed:harness-turn-hook-leg", "disqualifies the route"],
+    ] as const) {
+      const tampered = structuredClone(report) as ExercisedReport;
+      if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+      const value = tampered.dimensions.executionBoundary.value as { harnessStage: HarnessStageEvidence };
+      tampered.bootstrap!.harnessStage = { ...tampered.bootstrap!.harnessStage!, turnOutcome: outcome as never };
+      value.harnessStage = { ...value.harnessStage, turnOutcome: outcome as never };
+      const rebound = redigest(tampered);
+      expect({ outcome, accepted: validate("probe-report", rebound).ok }).toEqual({ outcome, accepted: false });
+      const bound = gate2ExercisedError(rebound, undefined, offline.issuanceReader);
+      expect(bound).toBeDefined();
+      if (reason) expect(bound).toContain(reason);
+    }
   });
 
   // Editing a sealed receipt-body field while keeping every id and both issuances: only the
