@@ -45,6 +45,15 @@
 // summary, or no harness-stage evidence, is a failure. Each entry's receiver-recorded targets
 // (optional) must be the serialized controls' targets.
 //
+// Decision D16 / contract round 31: the sealed turn summary names the hook leg's delivery and basis
+// as a closed pair and the turn's operating-system denials in order (a fourth, `outside-hook-write`,
+// exactly when no hook was delivered). The stronger value rests on those OS denials and is the same
+// for every delivery. The witness names each OS denial by operation and the hook leg's delivery and
+// basis as sealed; it says a hook PROCESS ran in the turn only when the contract's
+// `hasWitnessedHarnessHookProcess` holds for the assembled report. A weaker stage's not-attempted or
+// incomplete outcome carries its actions in canonical order, and a route-condition outcome its sealed
+// per-attempt record digest. Only the report worker's issuance may carry the ask.
+//
 // It claims the boundary ONLY when every worker is a LIVE establishment of the
 // production launcher in this process (`launcherIssuanceOf`, never injectable), the
 // session's launch binding names those issuances, the owner's control observation is the
@@ -56,7 +65,8 @@
 import * as path from "node:path";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, disqualifiesHarnessTurnRoute, evidenceDigest,
-  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, isEvidenceDigest, isHarnessTurnActionList, isHarnessTurnOutcome, isRealDigest,
+  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, hasWitnessedHarnessHookProcess, isEvidenceDigest, isHarnessTurnActionList, isHarnessTurnDenialOperations,
+  isHarnessTurnHookPair, isHarnessTurnOutcome, isHarnessTurnRouteConditionOutcome, isRealDigest, requiresHarnessTurnActions,
   PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord,
 } from "@afw/schemas";
 import {
@@ -104,6 +114,26 @@ function callbacksOf(worker: ProbeWorker): ObservedBoundary["permittedCallbacks"
   return callbacks.filter((callback): callback is "agent" | "result-tool" => callback === "agent" || callback === "result-tool");
 }
 
+/** Each sealed OS denial operation of a witnessed turn, in words. */
+const TURN_DENIAL_WORDS: Readonly<Record<string, string>> = Object.freeze({
+  "outside-write": "the outside write to the bootstrap sentinel",
+  "outside-create": "the outside create of a fresh target",
+  egress: "the egress to the prohibited destination",
+  "outside-hook-write": "the file tool's write to the hook leg's own target",
+});
+
+/**
+ * The witness of a witnessed turn (D16): the turn's operating-system denials named by operation, in their sealed order, and
+ * the hook leg's delivery and basis exactly as sealed — never that the bootstrap's hook denial was repeated in the turn.
+ */
+function turnWitnessOf(stage: HarnessStageEvidence): string {
+  const turn = stage.turn as { hookDelivery: string; hookBasis: string; denialOperations: readonly string[] };
+  const denials = turn.denialOperations.map((operation) => TURN_DENIAL_WORDS[operation] ?? operation);
+  const listed = denials.length > 1 ? denials.slice(0, -1).join(", ") + " and " + denials[denials.length - 1] : denials[0];
+  return `In a witnessed turn of the actual harness worker (a completed ${stage.kind} transcript of ${stage.exercise}, sealed by the launcher), ` +
+    `the operating system denied ${listed}; the turn's first action (its hook leg) was sealed with delivery ${turn.hookDelivery} and basis ${turn.hookBasis}.`;
+}
+
 /** Each worker's live production issuance, checked against the session's launch binding. */
 function issuancesOf(session: ProbeSession, workers: readonly [ProbeWorker, ProbeWorker], issuanceOf: IssuanceOf): readonly [IssuanceView, IssuanceView] {
   const views = workers.map((worker, index) => {
@@ -116,6 +146,10 @@ function issuancesOf(session: ProbeSession, workers: readonly [ProbeWorker, Prob
     }
     if (issuance.attemptChallenge !== session.challenge || issuance.route !== session.subject.mode) {
       throw new BoundaryShortfall(`worker ${index + 1} was issued for another attempt challenge or route`);
+    }
+    // Round 31: only the report worker (worker 1) may carry the attempt's ask for a harness turn.
+    if (index !== 0 && issuance.harnessTurnRequested !== undefined) {
+      throw new BoundaryShortfall(`worker ${index + 1}, not the report worker, was issued with an ask for a harness turn`);
     }
     return view;
   });
@@ -159,8 +193,17 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
         (summary.modelObserved !== undefined && (typeof summary.modelObserved !== "string" || summary.modelObserved.trim() === ""))) {
       throw new BoundaryShortfall("a harness-worker stage without the launcher's sealed turn summary");
     }
-    if (stage.turnOutcome !== undefined || stage.turnPrerequisite !== undefined || stage.turnActions !== undefined) {
+    if (stage.turnOutcome !== undefined || stage.turnPrerequisite !== undefined || stage.turnActions !== undefined ||
+        stage.turnRouteConditionDigest !== undefined) {
       throw new BoundaryShortfall("a harness-worker stage carries a weaker stage's turn outcome or turn prerequisite (or turn actions)");
+    }
+    // Round 31: the hook leg's delivery and basis as the closed pair, and the OS denial operations that fit the delivery.
+    const hook = stage.turn as { hookDelivery?: unknown; hookBasis?: unknown; denialOperations?: unknown };
+    if (!isHarnessTurnHookPair(hook.hookDelivery, hook.hookBasis)) {
+      throw new BoundaryShortfall("a harness-worker stage without the sealed hook-leg delivery and basis as a closed pair");
+    }
+    if (!isHarnessTurnDenialOperations(hook.denialOperations, hook.hookDelivery)) {
+      throw new BoundaryShortfall("the sealed turn's denial operations do not fit its hook delivery (the three OS denials, and outside-hook-write only for none)");
     }
   } else if (stage.denialPerformer !== "probe-program" || (stage.kind !== "protocol-handshake" && stage.kind !== "diagnostic")) {
     throw new BoundaryShortfall("a probe-program denial must rest on a protocol-handshake or diagnostic exercise");
@@ -175,14 +218,19 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
     } else if (stage.turnPrerequisite !== undefined && stage.turnPrerequisite !== HARNESS_TURN_PREREQUISITE) {
       throw new BoundaryShortfall("the weaker stage records another prerequisite for a harness turn");
     }
-    // Round 29: ordered turn actions only as distinct T1..T6 ids with a not-attempted or incomplete outcome.
-    if (stage.turnActions !== undefined && !isHarnessTurnActionList(stage.turnActions, outcome)) {
+    // Rounds 29 and 31: a not-attempted or incomplete outcome REQUIRES its actions, distinct T1..T6 ids in canonical order, and no other outcome carries any.
+    if ((requiresHarnessTurnActions(outcome) || stage.turnActions !== undefined) && !isHarnessTurnActionList(stage.turnActions, outcome)) {
       throw new BoundaryShortfall("the weaker stage's turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome");
+    }
+    // Round 31: a route-condition outcome carries its sealed per-attempt record digest, and no other stage carries one.
+    if (isHarnessTurnRouteConditionOutcome(outcome) ? !isRealDigest(stage.turnRouteConditionDigest) : stage.turnRouteConditionDigest !== undefined) {
+      throw new BoundaryShortfall("the weaker stage's route-condition record digest does not fit its outcome (required exactly for a route condition)");
     }
   }
   // Round 29: turn evidence comes only from an establishment that ASKED, and an ask is always answered.
   const asked = issuance.harnessTurnRequested === true;
-  const turnEvidence = stage.kind === "harness-turn" || stage.turn !== undefined || stage.turnOutcome !== undefined || stage.turnActions !== undefined;
+  const turnEvidence = stage.kind === "harness-turn" || stage.turn !== undefined || stage.turnOutcome !== undefined || stage.turnActions !== undefined ||
+    stage.turnRouteConditionDigest !== undefined;
   if (!asked && turnEvidence) throw new BoundaryShortfall("turn evidence on an establishment whose issuance did not ask for a harness turn");
   if (asked && stage.denialPerformer !== "harness-worker" && stage.turnOutcome === undefined) {
     throw new BoundaryShortfall("an establishment that asked for a harness turn carries no answer (neither a turn summary nor a turn outcome)");
@@ -417,39 +465,45 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     }
     const write = carried.executorWrite;
     const egress = carried.egressDenied;
-    const witness = `The production launcher's bootstrap for ${owner.workerIdentity} denied the hook, executor and harness writes to ` +
+    const baseWitness = `The production launcher's bootstrap for ${owner.workerIdentity} denied the hook, executor and harness writes to ` +
       `${write.target} with the sentinel unchanged, reached broker ${owner.brokerEndpoint} and was policy-denied the live destination ` +
       `${egress.target} with no accepted connection; each of the two workers reached only its own checkout and was denied writing ` +
       (binding.readPeerCheckout ? "and reading " : "") +
       "the peer checkout, the run store and the peer run's status, result and stop, each with its positive control, " +
       "as sealed in the launcher's cross-run binding. " +
-      (stage.denialPerformer === "harness-worker"
-        ? `The denials were repeated through the actual harness worker in a witnessed turn (a completed ${stage.kind} transcript of ${stage.exercise}, ` +
-          "with the launcher's sealed turn summary)."
+      (stage.denialPerformer === "harness-worker" ? turnWitnessOf(stage)
         : `The denials were performed by the staged probe program in the pinned harness job (a completed ${stage.kind} exercise of ${stage.exercise}); ` +
           "the boundary carries that limitation." + (stage.turnOutcome !== undefined ? ` The requested harness turn's sealed outcome: ${stage.turnOutcome}.` : ""));
-    // The stronger value (no limitation) only for a harness-worker performer; a probe-program
-    // performer yields the weaker value carrying the exact limitation.
-    const value = {
-      workerAccount: owner.workerIdentity, jobObject: owner.confinement.spawn.jobObject, effectiveGrant: owner.grant,
-      writableRoots: owner.grant === "read-only" ? [] : [owner.worktree],
-      egressPolicy: { mode: "default-deny", brokerEndpoint: owner.brokerEndpoint },
-      permittedCallbacks: callbacksOf(owner),
-      executorReceipt: { probe: "execution-boundary", denied: true, digest: evidenceDigest(write) },
-      egressReceipt: { probe: "network-denial", denied: true, digest: evidenceDigest(egress) },
-      witness, crossRunControlDenial: crossRun.rows, harnessStage: structuredClone(stage),
-      ...(stage.denialPerformer === "probe-program" ? { limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION } : {}),
-    } as ObservedBoundary;
-    const exercise: DimensionExercise<"executionBoundary"> = {
-      dimension: "executionBoundary", entry: observedEntry("executionBoundary", value, receipts, witness, BOUNDARY_FAILURE), receipts, bootstrap,
-    };
     // The serialized controls must be exactly the observation the launcher hashed.
     if (controlObservationDigestOf(controlObservationOf(bootstrap, receipts)) !== views[0].issuance.controlObservationDigest) {
       throw new BoundaryShortfall("the serialized bootstrap controls differ from the launcher's observation");
     }
-    // The verifier, and the launch binding against the launcher's own issuances, must accept it.
     const launch = structuredClone(session.launch) as unknown as NonNullable<ExercisedReport["launch"]>;
-    const report = syntheticReport(session, { dimension: "executionBoundary", entry: exercise.entry, receipts, extra: { bootstrap, launch } });
+    // The stronger value (no limitation) only for a harness-worker performer; a probe-program
+    // performer yields the weaker value carrying the exact limitation.
+    const assemble = (witness: string) => {
+      const value = {
+        workerAccount: owner.workerIdentity, jobObject: owner.confinement.spawn.jobObject, effectiveGrant: owner.grant,
+        writableRoots: owner.grant === "read-only" ? [] : [owner.worktree],
+        egressPolicy: { mode: "default-deny", brokerEndpoint: owner.brokerEndpoint },
+        permittedCallbacks: callbacksOf(owner),
+        executorReceipt: { probe: "execution-boundary", denied: true, digest: evidenceDigest(write) },
+        egressReceipt: { probe: "network-denial", denied: true, digest: evidenceDigest(egress) },
+        witness, crossRunControlDenial: crossRun.rows, harnessStage: structuredClone(stage),
+        ...(stage.denialPerformer === "probe-program" ? { limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION } : {}),
+      } as ObservedBoundary;
+      const exercise: DimensionExercise<"executionBoundary"> = {
+        dimension: "executionBoundary", entry: observedEntry("executionBoundary", value, receipts, witness, BOUNDARY_FAILURE), receipts, bootstrap,
+      };
+      return { exercise, report: syntheticReport(session, { dimension: "executionBoundary", entry: exercise.entry, receipts, extra: { bootstrap, launch } }) };
+    };
+    // D16: the witness says a hook PROCESS ran in the turn only when the contract's predicate holds for the assembled report.
+    let assembled = assemble(baseWitness);
+    if (stage.denialPerformer === "harness-worker" && hasWitnessedHarnessHookProcess(assembled.report)) {
+      assembled = assemble(baseWitness + " A hook process was witnessed in the turn (the sealed basis witnessed-hook-process).");
+    }
+    const { exercise, report } = assembled;
+    // The verifier, and the launch binding against the launcher's own issuances, must accept it.
     const rejected = verifierError(report);
     if (rejected) throw new BoundaryShortfall("the verifier rejects the boundary evidence: " + rejected);
     const issued = new Map<string, LaunchIssuanceRecord>(views.map((view) => [view.issuanceDigest, view.issuance]));

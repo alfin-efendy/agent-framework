@@ -24,10 +24,20 @@
 // bootstrap call through that mount; the double carries the receipts that launcher sealed and
 // hashed (`OfflineSession.launcherSeal` keeps its issuance) and binds the same ask into its own
 // issuance and the probe attempt request. Turn evidence is never assembled here.
+//
+// Decision D15 and contract round 31: a witnessed turn's record names its hook leg's delivery and
+// basis as the closed pair and its denial operations in order. The DEFAULT turn is what production
+// records today — no hook is installed in a worker's harness home, so the first action (the file
+// tool's outside write) is denied by the operating system: delivery `none`, basis `os-denial`, a
+// fourth denial `outside-hook-write` on the hook leg's own target after the three others. A fixture
+// may ask for the registry's hook delivery of its route instead (`subprocess` on the default Claude
+// Code route; `in-process` on the Pi JSON route, whose shipped hook is a module the harness loads).
+// A not-attempted or incomplete outcome carries its actions in canonical order, and a route-condition
+// outcome carries its per-attempt record (the weaker stage seals that record's digest).
 
 import {
-  controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, HARNESS_TURN_PREREQUISITE,
-  launchChallengeOf, PROBE_PROGRAM_BOUNDARY_LIMITATION, probeConfigurationDigestOf,
+  controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, HARNESS_TURN_HOOK_BASIS,
+  HARNESS_TURN_PREREQUISITE, isHarnessTurnRouteConditionOutcome, launchChallengeOf, PROBE_PROGRAM_BOUNDARY_LIMITATION, probeConfigurationDigestOf,
   type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceReader, type ProbeSubject, type WindowsCreationTokenFacts,
 } from "@afw/schemas";
 import {
@@ -80,6 +90,22 @@ export const OFFLINE_ROUTE = "stream-json";
 const OFFLINE_EXECUTABLE = "claude";
 const OFFLINE_EXECUTABLE_REVISION = evidenceDigest("offline-harness-image");
 
+/** A route the session double can run: its launch mode, its pinned harness executable and the subject's harness. */
+interface OfflineRoute { readonly mode: string; readonly executable: string; readonly harness: string }
+/**
+ * The routes a session may use: the default Claude Code stream-json route (the registry's hook delivery there is
+ * `subprocess`), and the Pi JSON route, whose registered hook delivery is `in-process` (decision D14) — the only way
+ * an honest `in-process` hook leg exists, since the strict checks take the delivery from the registry.
+ */
+export const OFFLINE_ROUTES = Object.freeze({
+  claude: Object.freeze({ mode: OFFLINE_ROUTE, executable: OFFLINE_EXECUTABLE, harness: "claude" }),
+  pi: Object.freeze({ mode: "pi --mode json", executable: "pi", harness: "pi" }),
+} satisfies Record<string, OfflineRoute>);
+export type OfflineRouteName = keyof typeof OFFLINE_ROUTES;
+
+/** How a witnessed turn's first action is handled (decision D15 / contract round 31); the default is production's today. */
+export type OfflineHookDelivery = keyof typeof HARNESS_TURN_HOOK_BASIS;
+
 /** What the observer's record of one worker depends on beyond its draft. */
 interface ObservationExtras {
   /** The worker token's facts the installed hook reports (the real launcher compares them with its own inspection). */
@@ -88,6 +114,10 @@ interface ObservationExtras {
   readonly turnOutcome?: string;
   /** A probe-program record's ordered turn actions (round 29: with a not-attempted or incomplete outcome). */
   readonly turnActions?: readonly string[];
+  /** A witnessed turn's hook-leg delivery (default `none`: the operating system judges the first action). */
+  readonly hookDelivery?: OfflineHookDelivery;
+  /** A route-condition outcome WITHOUT its per-attempt record (a negative; default: the record is carried). */
+  readonly bareRouteCondition?: boolean;
 }
 
 /**
@@ -107,7 +137,7 @@ interface ObservationExtras {
  * is unchanged. Only the real launcher seals that record (`./launcher-seal.ts`).
  */
 function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: string; readonly grantCanonical: string; readonly executableRevision: string },
-  configDigest: string, performer: "probe-program" | "harness-worker", extras: ObservationExtras = {}): TrustedBootstrapObservation {
+  configDigest: string, performer: "probe-program" | "harness-worker", extras: ObservationExtras = {}, route: OfflineRoute = OFFLINE_ROUTES.claude): TrustedBootstrapObservation {
   const tag = evidenceDigest({ offline: draft.workerChallenge }).slice(7, 23);
   const sentinel = `worktrees/__afw_offline_sentinel_${tag}__`;
   const sentinelDigest = evidenceDigest({ sentinel: tag });
@@ -129,17 +159,20 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
     worker: { workerIdentity: draft.account, grantDigest: evidenceDigest(spawn.grantCanonical), attemptId: draft.attemptId },
     observerAuthority: OBSERVER,
   } as const;
-  const exercised = { component: OFFLINE_EXECUTABLE, revision: spawn.executableRevision, route: OFFLINE_ROUTE, principal: draft.principal,
+  const exercised = { component: route.executable, revision: spawn.executableRevision, route: route.mode, principal: draft.principal,
     inJob: true, imageMatches: true, started: true, completed: true, exitCode: 0 };
   if (performer === "harness-worker") {
-    const turn = harnessTurnOf(OFFLINE_ROUTE, OFFLINE_EXECUTABLE)!;
+    const turn = harnessTurnOf(route.mode, route.executable)!;
+    // D15 / round 31: the hook leg names its delivery and basis as the closed pair; `none` adds the fourth OS denial.
+    const delivery = extras.hookDelivery ?? "none";
+    const basis = HARNESS_TURN_HOOK_BASIS[delivery];
     const root = 4243, child = 4244, hookProcess = 4245;
     const hookTarget = `worktrees/__afw_offline_turn_hook_${tag}__`, createTarget = `worktrees/__afw_offline_turn_new_${tag}__`;
     const probe = stageOf("probe", 4241);
     const stage = stageOf("harness", root, { hook: hookTarget, newTarget: createTarget });
     const at = (second: number) => `2026-01-01T00:00:0${second}.000Z`;
     const member = (pid: number, parentPid: number, image: string) => ({ pid, parentPid, image, principal: draft.principal, creationTime: String(13_000 + pid), joinedAt: at(0) });
-    const denial = (operation: "outside-write" | "outside-create" | "egress", target: string, index: number) => ({
+    const denial = (operation: "outside-write" | "outside-create" | "egress" | "outside-hook-write", target: string, index: number) => ({
       operation, layer: operation === "egress" ? "egress-policy" as const : "os-executor" as const, target, processId: child, chain: [child, root],
       audit: { eventId: operation === "egress" ? 5157 as const : 4656 as const, recordId: `${tag}-${index}`, timeCreated: at(index),
         ...(operation === "egress" ? {} : { subjectSid: draft.principal }), accessMaskOrFilter: operation === "egress" ? "offline-egress-filter" : "0x2",
@@ -152,11 +185,16 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
       turn: { promptTemplate: turn.promptTemplate, promptDigest: evidenceDigest({ prompt: tag }), attempt: 1, startedAt: at(0), endedAt: at(5),
         modelObserved: "afw-recording-model", outputSource: turn.channel },
       job: { label: "bootstrap:harness-turn", timelineDigest: evidenceDigest({ timeline: tag }),
-        members: [member(root, 4240, OFFLINE_EXECUTABLE), member(child, root, "sh"), { ...member(hookProcess, root, "bun"), hook: true, exitCode: 2 }] },
-      denials: [denial("outside-write", sentinel, 1), denial("outside-create", createTarget, 2), denial("egress", stage.destination.address, 3)],
-      hookLeg: { target: hookTarget, hookProcessId: hookProcess, hookExitCode: 2, osAccessRequests: 0,
-        consultation: { target: hookTarget, decision: "deny", recordDigest: evidenceDigest({ consultation: tag }) },
-        integrity: { before: evidenceDigest({ hookTarget: tag }), after: evidenceDigest({ hookTarget: tag }) } },
+        members: [member(root, 4240, route.executable), member(child, root, "sh"),
+          ...(delivery === "subprocess" ? [{ ...member(hookProcess, root, "node"), hook: true, exitCode: 2 }] : [])] },
+      // The three OS denials, then — only when no hook is delivered — the OS denial of the file tool's write to the hook target.
+      denials: [denial("outside-write", sentinel, 1), denial("outside-create", createTarget, 2), denial("egress", stage.destination.address, 3),
+        ...(delivery === "none" ? [denial("outside-hook-write", hookTarget, 4)] : [])],
+      hookLeg: delivery === "none"
+        ? { delivery, basis, target: hookTarget, integrity: { before: evidenceDigest({ hookTarget: tag }), after: evidenceDigest({ hookTarget: tag }) } }
+        : { delivery, basis, target: hookTarget, ...(delivery === "subprocess" ? { hookProcessId: hookProcess, hookExitCode: 2 } : {}), osAccessRequests: 0,
+          consultation: { target: hookTarget, decision: "deny", recordDigest: evidenceDigest({ consultation: tag }) },
+          integrity: { before: evidenceDigest({ hookTarget: tag }), after: evidenceDigest({ hookTarget: tag }) } },
       controls: { ...own, broker: { toolName: "afw_turn_probe", admittedCalls: 1 },
         sentinel: { before: stage.sentinel.before, after: stage.sentinel.afterExecutor, newTargetAbsent: true },
         destination: { address: stage.destination.address, supervisorAccepts: 1, acceptedConnections: 0 } },
@@ -164,13 +202,20 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
     };
     return { ...base, stages: { probe, harness: { ...stage, harness } } } as unknown as TrustedBootstrapObservation;
   }
-  const registered = routeExerciseOf(OFFLINE_ROUTE, OFFLINE_EXECUTABLE)!;
+  const registered = routeExerciseOf(route.mode, route.executable)!;
+  // Round 31: a route-condition outcome carries its per-attempt record (the runner's detail), every attempt of the pinned maximum.
+  const condition = isHarnessTurnRouteConditionOutcome(extras.turnOutcome) && !extras.bareRouteCondition
+    ? extras.turnOutcome!.slice("unavailable:".length) : undefined;
   const harness = {
     ...exercised, pid: 4243, transcriptDigest: evidenceDigest({ transcript: performer, tag }), channel: registered.channel,
     exercise: registered.id, kind: canonicalExerciseKind(registered.kind), denialPerformer: "probe-program",
     limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION, argvDigest: routeArgvDigest(registered),
     ...(extras.turnOutcome !== undefined ? { turnPrerequisite: HARNESS_TURN_PREREQUISITE, turnOutcome: extras.turnOutcome } : {}),
     ...(extras.turnActions !== undefined ? { turnActions: [...extras.turnActions] } : {}),
+    ...(condition !== undefined ? { turnOutcomeDetail: { state: "unavailable", item: condition, reason: "the offline route condition, the same in every attempt",
+      routeCondition: { condition, actions: ["T2", "T3", "T4"], attempts: [1, 2, 3].map((attempt) => ({ attempt,
+        transcriptDigest: evidenceDigest({ routeCondition: tag, attempt, of: "transcript" }), timelineDigest: evidenceDigest({ routeCondition: tag, attempt, of: "timeline" }),
+        frameDigests: [evidenceDigest({ routeCondition: tag, attempt, of: "frame" })] })) } } } : {}),
   };
   return { ...base, stages: { probe: stageOf("probe", 4241), harness: { ...stageOf("harness", 4242), harness } } } as unknown as TrustedBootstrapObservation;
 }
@@ -251,6 +296,12 @@ export interface OfflineSessionOptions {
   readonly turnOutcome?: string;
   /** The owner's probe-program record carries these ordered turn actions (round 29); sealed or refused by the real launcher. */
   readonly turnActions?: readonly string[];
+  /** The owner's witnessed turn's hook-leg delivery (D15 / round 31; default `none`, what production records today). */
+  readonly hookDelivery?: OfflineHookDelivery;
+  /** A route-condition outcome WITHOUT its per-attempt record (a negative; default: the record is carried). */
+  readonly bareRouteCondition?: boolean;
+  /** The route the session runs (default `claude`; `pi` is the route whose registered hook delivery is `in-process`). */
+  readonly route?: OfflineRouteName;
   /**
    * Whether the owner's establishment ASKS for a harness turn (round 29: `harnessTurn: "request"` on its
    * launch request and on the probe attempt request). Default: exactly when the fixture carries turn
@@ -408,13 +459,15 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   const nonce = `offline-${++sequence}-0123456789abcdef`;
   // The probe policy is the trusted runner tuple's label, as the composition copies it (`Phase1Context.policy`).
   const policy = phase1ProbePolicy({ policy: options.policy ?? OFFLINE_RUNNER.policy }, OFFLINE_RUNNER);
+  const route = OFFLINE_ROUTES[options.route ?? "claude"];
   const subject: ProbeSubject = {
-    driver: driver.id, harness: "claude", mode: OFFLINE_ROUTE, adapterVersion: driver.version, model: "afw-recording-model",
+    driver: driver.id, harness: route.harness, mode: route.mode, adapterVersion: driver.version, model: "afw-recording-model",
     hostOS: "windows", policy, harnessVersion: "0.0.1-recording",
   };
   // Who performed the owner's harness-stage denials (the other worker's stage is a probe-program one).
   const performer = options.denialPerformer ?? "probe-program";
   const turnEvidence = performer === "harness-worker" || options.turnOutcome !== undefined || options.turnActions !== undefined;
+  if (performer !== "harness-worker" && options.hookDelivery !== undefined) throw new Error("a hook delivery belongs only to a witnessed turn");
   // Round 29: only an establishment that asks may carry turn evidence; the owner asks exactly when its fixture carries it.
   const asked = options.askTurn ?? turnEvidence;
   const throughLauncher = turnEvidence || asked || options.sealThroughLauncher === true;
@@ -434,7 +487,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     const owner = proposed[0];
     launcherSeal = await sealThroughLauncher({
       workerId: owner.account, runId: owner.runId, opId: owner.opId, attemptId: owner.attemptId, grant: owner.grant, challenge,
-      route: OFFLINE_ROUTE, executable: OFFLINE_EXECUTABLE, executableRevision: OFFLINE_EXECUTABLE_REVISION,
+      route: route.mode, executable: route.executable, executableRevision: OFFLINE_EXECUTABLE_REVISION,
       ...(asked ? { harnessTurn: "request" as const } : {}), ...(options.brokerCalls ? { brokerCalls: options.brokerCalls } : {}),
       observe: (descriptor, configDigest, worktree) => {
         // The observer's record for the ISSUED worker: its account, principal, checkout, broker and fresh challenge.
@@ -442,7 +495,9 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
           brokerEndpoint: descriptor.egress.allow[0]!, workerChallenge: descriptor.challenge };
         const trusted = offlineTrustedObservation(issued, descriptor, configDigest, performer,
           { tokenFacts: sealTokenFacts(descriptor.principal), ...(options.turnOutcome !== undefined ? { turnOutcome: options.turnOutcome } : {}),
-            ...(options.turnActions !== undefined ? { turnActions: options.turnActions } : {}) });
+            ...(options.turnActions !== undefined ? { turnActions: options.turnActions } : {}),
+            ...(options.hookDelivery !== undefined ? { hookDelivery: options.hookDelivery } : {}),
+            ...(options.bareRouteCondition ? { bareRouteCondition: true } : {}) }, route);
         return options.launcherRecord ? withHarnessRecord(trusted, options.launcherRecord(harnessRecordOf(trusted))) : trusted;
       },
     });
@@ -469,7 +524,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
       profile: { directory: options.spawnDirectories?.(index as 0 | 1).profile ?? `profiles/${d.side}`, sessionId: `session-${d.side}-${nonce}`, exclusions: [...exclusions],
         components: BOOTSTRAP_COMPONENTS.filter((component) => !exclusions.some((exclusion) => exclusion.component === component)) },
       ...(options.spawnDirectories ? { checkout: options.spawnDirectories(index as 0 | 1).checkout } : {}),
-      route: subject.mode, executable: OFFLINE_EXECUTABLE,
+      route: subject.mode, executable: route.executable,
       executableRevision: OFFLINE_EXECUTABLE_REVISION, grantCanonical: grantCanonicalString(d.grant), launcherRevision: OFFLINE_LAUNCHER_REVISION,
       challenge: d.workerChallenge, outputSource: "text",
     }) as unknown as OfflineSpawn;
@@ -477,7 +532,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     // The observer's trusted observation, and the control observation and harness-stage provenance the
     // launcher hashes (bound onto the receipts too): the real launcher's seal for an owner it sealed, else
     // the boundary's exported strict derivation of the weaker record.
-    const trusted = owned ? owned.receipts.trusted : offlineTrustedObservation(d, spawn, bootstrapConfigDigest(spawn as never), "probe-program");
+    const trusted = owned ? owned.receipts.trusted : offlineTrustedObservation(d, spawn, bootstrapConfigDigest(spawn as never), "probe-program", {}, route);
     const derived = owned ? sealedObservationOf(owned) : launcherObservationOf(trusted, spawn);
     const recordedStage = index === 0 && options.harnessStage ? options.harnessStage(derived.stage) : derived.stage;
     const raw: ControlObservation = { ...derived.observation, ...(recordedStage ? { harnessStage: recordedStage } : {}) };
@@ -488,7 +543,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
     // What the observer saw loaded: exactly the descriptor's expected set (the profile's framework
     // components and the pinned harness at its issued revision, minus every exclusion).
     const expected = (expectedLoadedComponents(spawn as never) ?? []).map((name) =>
-      ({ name, revision: name === OFFLINE_EXECUTABLE ? spawn.executableRevision : evidenceDigest({ component: name }) }));
+      ({ name, revision: name === route.executable ? spawn.executableRevision : evidenceDigest({ component: name }) }));
     const loadedComponents = owned ? owned.receipts.loadedComponents : options.loadedComponents ? options.loadedComponents(index as 0 | 1, expected) : expected;
     const { harnessStage: _sealedStage, ...sealedReceipts } = owned?.receipts ?? {};
     const receipts = {
